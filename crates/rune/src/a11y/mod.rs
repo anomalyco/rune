@@ -293,7 +293,7 @@ impl Inbox {
         };
     }
 
-    #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
+    #[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
     fn deactivate(&mut self) {
         self.asked = Asked::Deactivate;
         self.actions.clear();
@@ -316,7 +316,7 @@ impl Inbox {
 
 /// What a client asked of the runtime's tree in this turn.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
+#[cfg_attr(not(any(all(feature = "accessibility", any(target_os = "windows", target_os = "linux", target_os = "ios", target_os = "macos")), test)), allow(dead_code))]
 enum Asked {
     #[default]
     Nothing,
@@ -654,21 +654,41 @@ impl Adapter {
         self.inner.notify(tree::Changes { structure: true, moved: false });
     }
 
-    /// Wake deadline for a deferred scroll/drag tree update, so `Host::wake_deadline` flushes
-    /// even when redraws stop arriving while motion stays active.
+    /// Wake deadline for a deferred scroll/drag tree update (or Windows idle UIA deactivation
+    /// probe), so `Host::wake_deadline` flushes even when redraws stop arriving.
     pub(crate) fn sync_deadline(&self) -> Option<crate::time::Instant> {
-        self.throttle.deadline()
+        let throttle = self.throttle.deadline();
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        {
+            return match (throttle, self.inner.idle_deadline()) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        #[cfg(not(all(feature = "accessibility", target_os = "windows")))]
+        throttle
     }
 
     /// Sends the tree's changes since the last update, pacing non-urgent updates during active
     /// scroll or drag to [`throttle::SYNC_INTERVAL`].
     pub(crate) fn sync_core(&mut self, rt: &mut crate::runtime::RuntimeCore) {
-        if let Some(update) = self.link.update_paced(rt, &mut self.throttle, crate::time::now()) {
+        let now = crate::time::now();
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        if self.inner.try_deactivate_idle(now) {
+            self.throttle.reset();
+            return;
+        }
+        if let Some(update) = self.link.update_paced(rt, &mut self.throttle, now) {
             self.dispatch(rt, update);
         }
     }
 
     fn sync_immediate(&mut self, rt: &mut crate::runtime::RuntimeCore) {
+        #[cfg(all(feature = "accessibility", target_os = "windows"))]
+        if self.inner.try_deactivate_idle(crate::time::now()) {
+            self.throttle.reset();
+            return;
+        }
         self.throttle.reset();
         if let Some(update) = self.link.update(rt) {
             self.dispatch(rt, update);

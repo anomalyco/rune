@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use accesskit_windows::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
@@ -18,9 +19,79 @@ use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::machine::Effects;
 
-use super::{Actions, Activation};
+use super::{Actions, Activation, Inbox};
 
 const SUBCLASS_ID: usize = 0x5255_4e41; // "RUNA"
+/// Grace period after activation / most recent `WM_GETOBJECT` before checking whether a one-off
+/// UIA probe (`TextInputHost.exe`, Snap Assist, PowerToys, screen capture) left no live client.
+const IDLE_DEACTIVATE_GRACE: Duration = Duration::from_secs(10);
+/// Minimum spacing between lazy active-turn checks after the initial one-shot wake saw a live UIA
+/// client or external COM reference, so `UiaClientsAreListening` never runs per frame and an idle
+/// window with a real screen reader arms zero background timer wakes.
+const IDLE_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Mode of the Windows UIA idle-deactivation probe.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum IdleProbe {
+    /// Adapter is `Inactive`; no timer armed and no deactivation check needed.
+    #[default]
+    Inactive,
+    /// Adapter was activated or refreshed via `WM_GETOBJECT` and holds a one-shot wake deadline at
+    /// `due` so even an otherwise idle window releases a one-off probe's UIA tree.
+    Armed { due: crate::time::Instant },
+    /// A live UIA client or external COM reference remained when the one-shot wake fired. No
+    /// background timer stays armed (`deadline() == None`); future active turns re-check lazily at
+    /// most once per [`IDLE_RECHECK_INTERVAL`] starting at `next_check`.
+    Listening { next_check: crate::time::Instant },
+}
+
+impl IdleProbe {
+    #[inline]
+    fn deadline(&self) -> Option<crate::time::Instant> {
+        match *self {
+            Self::Armed { due } => Some(due),
+            Self::Inactive | Self::Listening { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleProbeEvent {
+    GetObject { now: crate::time::Instant },
+    Turn { now: crate::time::Instant },
+    Deactivated,
+    StillActive { now: crate::time::Instant },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleProbeEffect {
+    ProbeNow,
+}
+
+fn step_idle_probe(state: &mut IdleProbe, event: IdleProbeEvent) -> Effects<IdleProbeEffect> {
+    match event {
+        IdleProbeEvent::GetObject { now } => {
+            *state = IdleProbe::Armed { due: now + IDLE_DEACTIVATE_GRACE };
+            Effects::none()
+        }
+        IdleProbeEvent::Deactivated => {
+            *state = IdleProbe::Inactive;
+            Effects::none()
+        }
+        IdleProbeEvent::StillActive { now } => {
+            *state = IdleProbe::Listening { next_check: now + IDLE_RECHECK_INTERVAL };
+            Effects::none()
+        }
+        IdleProbeEvent::Turn { now } => match *state {
+            IdleProbe::Inactive => Effects::none(),
+            IdleProbe::Armed { due } if now >= due => Effects::one(IdleProbeEffect::ProbeNow),
+            IdleProbe::Listening { next_check } if now >= next_check => {
+                Effects::one(IdleProbeEffect::ProbeNow)
+            }
+            IdleProbe::Armed { .. } | IdleProbe::Listening { .. } => Effects::none(),
+        },
+    }
+}
 
 /// A live reading of Win32's foreground window and owner-thread keyboard focus for one window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +202,7 @@ struct State {
     adapter: accesskit_windows::Adapter,
     activation: Activation,
     focus: HostFocus,
+    idle_probe: IdleProbe,
 }
 
 struct SharedState {
@@ -145,7 +217,7 @@ impl SharedState {
         let focus = HostFocus::from_native(native);
         let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions);
         Self {
-            state: RefCell::new(State { adapter, activation, focus }),
+            state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
             reconcile_pending: Cell::new(false),
         }
     }
@@ -229,6 +301,56 @@ fn update_with(
     flush_pending_focus(shared, hwnd, sample, raise);
 }
 
+fn try_deactivate_idle_with<F, D>(
+    shared: &SharedState,
+    hwnd: isize,
+    now: crate::time::Instant,
+    probe: F,
+    sample: &impl Fn(isize) -> NativeFocus,
+    raise: &mut impl FnMut(accesskit_windows::QueuedEvents),
+) -> bool
+where
+    F: FnOnce(&mut accesskit_windows::Adapter) -> Option<D>,
+    D: FnOnce(),
+{
+    let deactivated = match shared.state.try_borrow_mut() {
+        Ok(mut s) => {
+            let mut should_probe = false;
+            for IdleProbeEffect::ProbeNow in step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Turn { now }) {
+                should_probe = true;
+            }
+            if !should_probe {
+                return false;
+            }
+            if !s.adapter.is_active() {
+                let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
+                return false;
+            }
+            match probe(&mut s.adapter) {
+                Some(disconnect) => {
+                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::Deactivated);
+                    Some((s.activation.0.clone(), disconnect))
+                }
+                None => {
+                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::StillActive { now });
+                    None
+                }
+            }
+        }
+        Err(_) => return false,
+    };
+    let Some((inbox, disconnect)) = deactivated else {
+        return false;
+    };
+    // Push `Inbox::deactivate` before disconnecting UIA providers so a re-entrant `WM_GETOBJECT`
+    // arriving during `UiaDisconnectProvider` upgrades `Deactivate -> Reactivate` cleanly.
+    inbox.push(Inbox::deactivate);
+    // All `RefCell` and `Context` locks are released before calling `UiaDisconnectProvider`.
+    disconnect();
+    flush_pending_focus(shared, hwnd, sample, raise);
+    true
+}
+
 pub(super) struct Adapter {
     hwnd: isize,
     shared: Rc<SharedState>,
@@ -259,7 +381,11 @@ unsafe extern "system" fn subclass(hwnd: windows_sys::Win32::Foundation::HWND, m
             // `WM_GETOBJECT` or focus message: drop the `RefCell` borrow before converting it.
             let result = shared.state.try_borrow_mut().ok().and_then(|mut s| {
                 let s = &mut *s;
-                s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation)
+                let res = s.adapter.handle_wm_getobject(WPARAM(wparam), LPARAM(lparam), &mut s.activation);
+                if res.is_some() {
+                    let _ = step_idle_probe(&mut s.idle_probe, IdleProbeEvent::GetObject { now: crate::time::now() });
+                }
+                res
             });
             flush_pending_focus(&shared, hwnd as isize, &sample_focus, &mut raise_events);
             if let Some(result) = result {
@@ -315,6 +441,21 @@ impl Adapter {
 
     pub(super) fn update(&mut self, update: accesskit::TreeUpdate) {
         update_with(&self.shared, self.hwnd, update, &sample_focus, &mut raise_events);
+    }
+
+    pub(super) fn idle_deadline(&self) -> Option<crate::time::Instant> {
+        self.shared.state.try_borrow().ok().and_then(|s| s.idle_probe.deadline())
+    }
+
+    pub(super) fn try_deactivate_idle(&mut self, now: crate::time::Instant) -> bool {
+        try_deactivate_idle_with(
+            &self.shared,
+            self.hwnd,
+            now,
+            |adapter| adapter.try_deactivate_idle(IDLE_DEACTIVATE_GRACE),
+            &sample_focus,
+            &mut raise_events,
+        )
     }
 }
 

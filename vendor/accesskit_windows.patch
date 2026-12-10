@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index af3df8048..f2db9c66c 100644
+index af3df80..f2db9c6 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -11,12 +11,11 @@ index af3df8048..f2db9c66c 100644
  version = "0.35.2"
  authors = ["The AccessKit contributors"]
  build = false
-
 diff --git a/src/adapter.rs b/src/adapter.rs
-index 38044d3..59bf60f 100644
+index 38044d3..7a76509 100644
 --- a/src/adapter.rs
 +++ b/src/adapter.rs
-@@ -9,20 +9,120 @@ use accesskit::{
+@@ -9,20 +9,121 @@ use accesskit::{
  use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
  use hashbrown::{HashMap, HashSet};
  use std::fmt::{Debug, Formatter};
@@ -25,6 +24,7 @@ index 38044d3..59bf60f 100644
 -    Foundation::*,
 -    UI::{Accessibility::*, WindowsAndMessaging::*},
 +use std::sync::{Arc, OnceLock, atomic::Ordering};
++use std::time::{Duration, Instant};
 +use windows::{
 +    Win32::{
 +        Foundation::*,
@@ -43,7 +43,7 @@ index 38044d3..59bf60f 100644
 +    util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide},
      window_handle::WindowHandle,
  };
-
+ 
 +// Rune (vendor/accesskit_windows.patch): raise UIA `UiaRaiseNotificationEvent` (Windows 10 1709+)
 +// for `Tx::announce` and live-region updates, falling back cleanly at runtime to legacy
 +// `UIA_LiveRegionChangedEventId` when `UiaRaiseNotificationEvent` is unavailable.
@@ -142,7 +142,7 @@ index 38044d3..59bf60f 100644
  fn focus_event(context: &Arc<Context>, node_id: FullNodeId) -> QueuedEvent {
      let platform_node = context.get_or_create_platform_node(node_id);
      let element: IRawElementProviderSimple = platform_node.into_interface();
-@@ -52,7 +152,7 @@ impl<'a> AdapterChangeHandler<'a> {
+@@ -52,7 +153,7 @@ impl<'a> AdapterChangeHandler<'a> {
  
  impl AdapterChangeHandler<'_> {
      fn insert_text_change_if_needed_parent(&mut self, node: NodeRef) {
@@ -151,7 +151,7 @@ index 38044d3..59bf60f 100644
              return;
          }
          let id = node.id();
-@@ -74,7 +174,38 @@ impl AdapterChangeHandler<'_> {
+@@ -74,7 +175,38 @@ impl AdapterChangeHandler<'_> {
          self.text_changed.insert(id);
      }
  
@@ -190,7 +190,7 @@ index 38044d3..59bf60f 100644
          if node.role() != Role::TextRun {
              return;
          }
-@@ -253,13 +384,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -253,13 +385,10 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
                  event_id: UIA_Window_WindowOpenedEventId,
              });
          }
@@ -208,7 +208,7 @@ index 38044d3..59bf60f 100644
          }
          if wrapper.is_selection_item_pattern_supported() && wrapper.is_selected() {
              self.handle_selection_state_change(node, true);
-@@ -310,17 +438,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
+@@ -310,17 +439,21 @@ impl TreeChangeHandler for AdapterChangeHandler<'_> {
              &element,
              &mut old_wrapper,
          );
@@ -241,8 +241,46 @@ index 38044d3..59bf60f 100644
          }
          if old_node_was_filtered_out && new_node.is_dialog() {
              let platform_node = self.context.get_or_create_platform_node(new_node.id());
-@@ -469,7 +601,7 @@ impl Adapter {
-             State::Placeholder(context) => {
+@@ -379,8 +512,14 @@ enum State {
+         is_window_focused: bool,
+         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
+     },
+-    Placeholder(Arc<Context>),
+-    Active(Arc<Context>),
++    Placeholder {
++        context: Arc<Context>,
++        activated_at: Instant,
++    },
++    Active {
++        context: Arc<Context>,
++        activated_at: Instant,
++    },
+ }
+ 
+ impl Debug for State {
+@@ -396,8 +535,10 @@ impl Debug for State {
+                 .field("is_window_focused", is_window_focused)
+                 .field("action_handler", &"ActionHandler")
+                 .finish(),
+-            State::Placeholder(context) => f.debug_tuple("Placeholder").field(context).finish(),
+-            State::Active(context) => f.debug_tuple("Active").field(context).finish(),
++            State::Placeholder { context, .. } => {
++                f.debug_tuple("Placeholder").field(context).finish()
++            }
++            State::Active { context, .. } => f.debug_tuple("Active").field(context).finish(),
+         }
+     }
+ }
+@@ -466,22 +607,30 @@ impl Adapter {
+     ) -> Option<QueuedEvents> {
+         match &self.state {
+             State::Inactive { .. } => None,
+-            State::Placeholder(context) => {
++            State::Placeholder {
++                context,
++                activated_at,
++            } => {
++                let activated_at = *activated_at;
                  let is_window_focused = context.read_tree().state().is_host_focused();
                  let tree = Tree::new(update_factory(), is_window_focused);
 -                *context.tree.write().unwrap() = tree;
@@ -250,50 +288,174 @@ index 38044d3..59bf60f 100644
                  context.is_placeholder.store(false, Ordering::SeqCst);
                  let result = context
                      .read_tree()
-@@ -481,7 +613,7 @@ impl Adapter {
+                     .state()
+                     .focus()
+                     .map(|node| QueuedEvents(vec![focus_event(context, node.id())]));
+-                self.state = State::Active(Arc::clone(context));
++                let context = Arc::clone(context);
++                self.state = State::Active {
++                    context,
++                    activated_at,
++                };
+                 result
              }
-             State::Active(context) => {
+-            State::Active(context) => {
++            State::Active { context, .. } => {
                  let mut handler = AdapterChangeHandler::new(context);
 -                let mut tree = context.tree.write().unwrap();
 +                let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                  tree.update_and_process_changes(update_factory(), &mut handler);
                  handler.enqueue_selection_changes(&tree);
                  Some(QueuedEvents(handler.queue))
-@@ -507,13 +639,13 @@ impl Adapter {
+@@ -505,15 +654,15 @@ impl Adapter {
+                 *is_window_focused = is_focused;
+                 None
              }
-             State::Placeholder(context) => {
+-            State::Placeholder(context) => {
++            State::Placeholder { context, .. } => {
                  let mut handler = AdapterChangeHandler::new(context);
 -                let mut tree = context.tree.write().unwrap();
 +                let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                  tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                  Some(QueuedEvents(handler.queue))
              }
-             State::Active(context) => {
+-            State::Active(context) => {
++            State::Active { context, .. } => {
                  let mut handler = AdapterChangeHandler::new(context);
 -                let mut tree = context.tree.write().unwrap();
 +                let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                  tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                  Some(QueuedEvents(handler.queue))
              }
-@@ -572,12 +704,12 @@ impl Adapter {
+@@ -546,7 +695,8 @@ impl Adapter {
+             return None;
+         }
+ 
+-        let (hwnd, platform_node) = match &self.state {
++        let now = Instant::now();
++        let (hwnd, platform_node) = match &mut self.state {
+             State::Inactive {
+                 hwnd,
+                 is_window_focused,
+@@ -558,7 +708,10 @@ impl Adapter {
+                     let context = Context::new(hwnd, tree, Arc::clone(action_handler), false);
+                     let node_id = context.read_tree().state().root_id();
+                     let platform_node = context.get_or_create_platform_node(node_id);
+-                    self.state = State::Active(context);
++                    self.state = State::Active {
++                        context,
++                        activated_at: now,
++                    };
+                     (hwnd, platform_node)
+                 }
+                 None => {
+@@ -572,13 +725,26 @@ impl Adapter {
                      let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
                      let context =
                          Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
 -                    let platform_node = PlatformNode::unspecified_root(&context);
+-                    self.state = State::Placeholder(context);
 +                    let platform_node = context.get_or_create_placeholder_root();
-                     self.state = State::Placeholder(context);
++                    self.state = State::Placeholder {
++                        context,
++                        activated_at: now,
++                    };
                      (hwnd, platform_node)
                  }
              },
 -            State::Placeholder(context) => (context.hwnd, PlatformNode::unspecified_root(context)),
-+            State::Placeholder(context) => (context.hwnd, context.get_or_create_placeholder_root()),
-             State::Active(context) => {
+-            State::Active(context) => {
++            State::Placeholder {
++                context,
++                activated_at,
++            } => {
++                *activated_at = now;
++                (context.hwnd, context.get_or_create_placeholder_root())
++            }
++            State::Active {
++                context,
++                activated_at,
++            } => {
++                *activated_at = now;
                  let node_id = context.read_tree().state().root_id();
                  (context.hwnd, context.get_or_create_platform_node(node_id))
-@@ -593,6 +725,57 @@ impl Adapter {
+             }
+@@ -591,6 +757,128 @@ impl Adapter {
+             el,
+         })
      }
- }
- 
++
++    /// Returns whether this adapter currently holds a `Placeholder` or `Active` UIA tree context.
++    pub fn is_active(&self) -> bool {
++        !matches!(self.state, State::Inactive { .. })
++    }
++
++    /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,
++    /// at least `min_idle` elapsed since the most recent `WM_GETOBJECT` activation or probe, and
++    /// no external COM reference or uncached provider remains live, resets to `Inactive` and
++    /// returns a cleanup thunk that disconnects each extracted provider via
++    /// `UiaDisconnectProvider`.
++    ///
++    /// Invoke the returned closure **after** releasing any lock or `RefCell` borrow guarding
++    /// `self`, because `UiaDisconnectProvider` may re-enter window messages.
++    pub fn try_deactivate_idle(&mut self, min_idle: Duration) -> Option<impl FnOnce() + use<>> {
++        self.try_deactivate_idle_with(Instant::now(), min_idle, || {
++            // SAFETY: queries UI Automation's process-wide client-listener flag; takes no arguments.
++            unsafe { UiaClientsAreListening() }.as_bool()
++        })
++    }
++
++    /// Deterministic seam for headless tests (avoids wall-clock sleeps and host UIA client state).
++    #[doc(hidden)]
++    pub fn try_deactivate_idle_at(
++        &mut self,
++        now: Instant,
++        min_idle: Duration,
++        clients_listening: bool,
++    ) -> Option<impl FnOnce() + use<>> {
++        self.try_deactivate_idle_with(now, min_idle, || clients_listening)
++    }
++
++    fn try_deactivate_idle_with(
++        &mut self,
++        now: Instant,
++        min_idle: Duration,
++        clients_listening: impl FnOnce() -> bool,
++    ) -> Option<impl FnOnce() + use<>> {
++        let (State::Placeholder {
++            context,
++            activated_at,
++        }
++        | State::Active {
++            context,
++            activated_at,
++        }) = &self.state
++        else {
++            return None;
++        };
++        if now.saturating_duration_since(*activated_at) < min_idle {
++            return None;
++        }
++        if clients_listening() {
++            return None;
++        }
++        let nodes = context.try_take_if_unreferenced()?;
++        let hwnd = context.hwnd;
++        let is_window_focused = context.read_tree().state().is_host_focused();
++        let action_handler = Arc::clone(&context.action_handler);
++        self.state = State::Inactive {
++            hwnd,
++            is_window_focused,
++            action_handler,
++        };
++        Some(move || {
++            for node in nodes {
++                disconnect_platform_node(node);
++            }
++        })
++    }
++}
++
 +fn disconnect_platform_node(node: ComObject<PlatformNode>) {
 +    let el: IRawElementProviderSimple = node.into_interface();
 +    // SAFETY: `el` is a live COM `IRawElementProviderSimple` backed by `PlatformNode`, and no
@@ -312,7 +474,8 @@ index 38044d3..59bf60f 100644
 +// `UiaDisconnectProvider` inside `update_if_active` where callers may hold borrows.
 +impl Drop for Adapter {
 +    fn drop(&mut self) {
-+        let (State::Placeholder(context) | State::Active(context)) = &self.state else {
++        let (State::Placeholder { context, .. } | State::Active { context, .. }) = &self.state
++        else {
 +            return;
 +        };
 +        context.mark_disconnected();
@@ -343,12 +506,10 @@ index 38044d3..59bf60f 100644
 +            disconnect_platform_node(node);
 +        }
 +    }
-+}
-+
+ }
+ 
  fn init_uia() {
-     // `UiaLookupId` is a cheap way of forcing UIA to initialize itself.
-     unsafe {
-@@ -662,6 +845,28 @@ impl QueuedEvents {
+@@ -662,6 +950,28 @@ impl QueuedEvents {
                      }
                      .unwrap();
                  }
@@ -377,7 +538,7 @@ index 38044d3..59bf60f 100644
              }
          }
      }
-@@ -671,3 +876,431 @@ impl QueuedEvents {
+@@ -671,3 +981,534 @@ impl QueuedEvents {
  // so implement Send even though windows-rs doesn't implement it for all
  // contained types. This is safe because we're not using COM threading.
  unsafe impl Send for QueuedEvents {}
@@ -808,9 +969,112 @@ index 38044d3..59bf60f 100644
 +            "uiautomationcore.dll on Windows 10 1709+ must export UiaRaiseNotificationEvent"
 +        );
 +    }
++
++    #[test]
++    fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
++        let mut root = Node::new(Role::Window);
++        let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
++        root.set_children(child_ids.clone());
++        let mut nodes = Vec::with_capacity(257);
++        nodes.push((NodeId(0), root));
++        for &id in &child_ids {
++            nodes.push((id, Node::new(Role::Label)));
++        }
++        let context = make_context(nodes);
++        let full_ids: Vec<FullNodeId> = {
++            let tree = context.read_tree();
++            tree.state().root().children().map(|n| n.id()).collect()
++        };
++        for &id in &full_ids {
++            let _ = context.get_or_create_platform_node(id);
++        }
++        let peak_cap = context.platform_nodes_capacity();
++        assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
++
++        // Removing 250 of 256 entries drops len to 6, triggering 2x hysteresis shrink toward floor 64.
++        for &id in &full_ids[..250] {
++            context.remove_platform_node(id);
++        }
++        let shrunk_cap = context.platform_nodes_capacity();
++        assert!(
++            shrunk_cap < peak_cap && shrunk_cap >= 64,
++            "expected shrunk capacity in [64, {peak_cap}), got {shrunk_cap}",
++        );
++    }
++
++    #[test]
++    fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
++        struct AsyncActivation;
++        impl ActivationHandler for AsyncActivation {
++            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
++                None
++            }
++        }
++
++        let mut adapter = Adapter::with_wrapped_action_handler(
++            HWND::default(),
++            true,
++            Arc::new(DummyActionHandler),
++        );
++        let grace = Duration::from_secs(10);
++        let now = Instant::now();
++        assert!(!adapter.is_active());
++        assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
++
++        // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
++        //    external COM ref remains on placeholder_root.
++        let mut act = AsyncActivation;
++        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
++        assert!(res.is_some());
++        drop(res);
++        assert!(adapter.is_active());
++
++        // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
++        let before_grace = Instant::now() + Duration::from_secs(5);
++        assert!(adapter.try_deactivate_idle_at(before_grace, grace, false).is_none());
++        assert!(adapter.is_active());
++
++        // 3. After grace period while a UIA client listens: must refuse deactivation.
++        let after_grace = Instant::now() + Duration::from_secs(15);
++        assert!(adapter.try_deactivate_idle_at(after_grace, grace, true).is_none());
++        assert!(adapter.is_active());
++
++        // 4. Transition Placeholder -> Active and hold an external COM ref to root via WM_GETOBJECT.
++        drop(adapter.update_if_active(|| TreeUpdate {
++            nodes: vec![(NodeId(0), Node::new(Role::Window))],
++            tree: Some(TreeInfo::new(NodeId(0))),
++            tree_id: TreeId::ROOT,
++            focus: NodeId(0),
++        }));
++        let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
++        assert!(held.is_some());
++        let after_held = Instant::now() + Duration::from_secs(20);
++        assert!(
++            adapter.try_deactivate_idle_at(after_held, grace, false).is_none(),
++            "held external COM ref must block idle deactivation",
++        );
++        assert!(adapter.is_active());
++
++        // 5. Drop the external COM ref -> idle deactivation succeeds, resets to Inactive, and
++        //    preserves host-focus state across subsequent re-activation.
++        drop(held);
++        let disconnect = adapter
++            .try_deactivate_idle_at(after_held, grace, false)
++            .expect("unreferenced idle adapter must deactivate");
++        assert!(!adapter.is_active());
++        disconnect();
++
++        // 6. Subsequent WM_GETOBJECT cleanly re-activates Inactive -> Placeholder -> Active.
++        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
++        assert!(res2.is_some());
++        drop(res2);
++        assert!(adapter.is_active());
++        let dbg = format!("{adapter:?}");
++        assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
++    }
 +}
 diff --git a/src/context.rs b/src/context.rs
-index 54cd3ed..0cef79b 100644
+index 54cd3ed..651a99f 100644
 --- a/src/context.rs
 +++ b/src/context.rs
 @@ -7,8 +7,11 @@ use accesskit::{ActionHandler, ActionRequest, Point};
@@ -823,7 +1087,7 @@ index 54cd3ed..0cef79b 100644
 +    Arc, Mutex, RwLock, RwLockReadGuard, Weak,
 +    atomic::{AtomicBool, Ordering},
 +};
-+use windows::core::{ComObject, Result};
++use windows::core::{ComObject, IUnknownImpl, Result};
  
  use crate::{node::PlatformNode, util::*, window_handle::WindowHandle};
  
@@ -883,7 +1147,7 @@ index 54cd3ed..0cef79b 100644
          if let Some(result) = platform_nodes.get(&id) {
              return result.clone();
          }
-@@ -91,8 +110,38 @@ impl Context {
+@@ -91,8 +110,94 @@ impl Context {
          result
      }
  
@@ -903,9 +1167,17 @@ index 54cd3ed..0cef79b 100644
 +
      pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
 -        let mut platform_nodes = self.platform_nodes.lock().unwrap();
+-        platform_nodes.remove(&id);
++        const SHRINK_MIN_CAP: usize = 64;
 +        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-         platform_nodes.remove(&id);
-     }
++        if platform_nodes.remove(&id).is_some() {
++            let cap = platform_nodes.capacity();
++            let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
++            if cap > target {
++                platform_nodes.shrink_to(target);
++            }
++        }
++    }
 +
 +    pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {
 +        let mut placeholder_root = self
@@ -922,6 +1194,55 @@ index 54cd3ed..0cef79b 100644
 +        }
 +        platform_nodes.drain().map(|(_, node)| node).collect()
 +    }
++
++    /// If no UIA client or COM caller holds any external reference to this context or its cached
++    /// providers (no in-flight `Context::upgrade`, no external COM ref on `placeholder_root` or any
++    /// cached `PlatformNode`, and no uncached `PlatformNode` / `PlatformTextRange` holding a
++    /// `Weak<Context>`), marks the context disconnected and drains all cached providers so the
++    /// caller can call `UiaDisconnectProvider` outside all locks.
++    pub(crate) fn try_take_if_unreferenced(
++        self: &Arc<Self>,
++    ) -> Option<Vec<ComObject<PlatformNode>>> {
++        let mut placeholder_root = self
++            .placeholder_root
++            .lock()
++            .unwrap_or_else(|e| e.into_inner());
++        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
++        if Arc::strong_count(self) != 1 {
++            return None;
++        }
++        if placeholder_root
++            .as_ref()
++            .is_some_and(|root| !root.is_reference_count_one())
++        {
++            return None;
++        }
++        if !platform_nodes
++            .values()
++            .all(|node| node.is_reference_count_one())
++        {
++            return None;
++        }
++        let cached_weak = platform_nodes.len() + usize::from(placeholder_root.is_some());
++        if Arc::weak_count(self) != cached_weak {
++            return None;
++        }
++        self.mark_disconnected();
++        let mut nodes = Vec::with_capacity(cached_weak);
++        if let Some(root) = placeholder_root.take() {
++            nodes.push(root);
++        }
++        nodes.extend(platform_nodes.drain().map(|(_, node)| node));
++        Some(nodes)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn platform_nodes_capacity(&self) -> usize {
++        self.platform_nodes
++            .lock()
++            .unwrap_or_else(|e| e.into_inner())
++            .capacity()
+     }
  }
 diff --git a/src/lib.rs b/src/lib.rs
 index 7aee09b..890b9b3 100644
@@ -935,7 +1256,7 @@ index 7aee09b..890b9b3 100644
  mod node;
  mod text;
  mod util;
-diff --git a/src/long_text.rs b/src/long_text.rs
+diff --git a/new/src/long_text.rs b/src/long_text.rs
 new file mode 100644
 index 0000000..dcadab3
 --- /dev/null
@@ -3547,7 +3868,7 @@ index 45b1d47..4bffa92 100644
 +        .map_or(start, |i| start + i + 1);
 +    &wide[start..end]
  }
-
+ 
  impl Write for WideString<'_> {
 @@ -343,6 +363,13 @@ pub(crate) enum QueuedEvent {
          old_value: VARIANT,
@@ -3561,5 +3882,5 @@ index 45b1d47..4bffa92 100644
 +        activity_id: BSTR,
 +    },
  }
-
+ 
  pub(crate) fn not_implemented() -> Error {

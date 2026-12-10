@@ -870,3 +870,93 @@ fn a11y_gauge_tracks_activation_and_releases_on_drop() {
     rt.a11y_deactivate();
     assert!(rt.core().host.a11y().is_none(), "a11y_deactivate drops A11yTree and releases its lease");
 }
+
+#[test]
+fn readonly_selectable_multiline_clips_offscreen_text_runs_and_preserves_selected_line() {
+    let body: String = (0..60).map(|i| format!("Line {i:02}\n")).collect();
+    let body = body.trim_end_matches('\n').to_owned();
+    let expected_full = body.clone();
+    let mut rt = Runtime::new(
+        body,
+        |content: &String, _: &mut Cx<String>| {
+            col().size(320.0, 120.0).child(
+                text(content.clone())
+                    .key("code")
+                    .font(crate::TextStyle::new(14.0, 400.0).lh(20.0))
+                    .selectable(true)
+                    .caret_browsing(true)
+                    .w_full(),
+            )
+        },
+        (320.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.a11y_activate("ClipTest");
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("initial tree");
+
+    let runs_of = |tree: &TreeUpdate| -> (&Node, Vec<&Node>) {
+        let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("code")).expect("code");
+        let runs = node.children().iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect();
+        (node, runs)
+    };
+    let tree = rt.accessibility_tree();
+    let (code_node, runs) = runs_of(&tree);
+    assert_eq!(code_node.value(), Some(expected_full.as_str()));
+    assert!(!runs.is_empty() && runs.len() < 30, "expected viewport-clipped runs, got {}", runs.len());
+    assert!(runs.iter().any(|r| r.value().is_some_and(|v| v.starts_with("Line 00"))));
+    assert!(!runs.iter().any(|r| r.value().is_some_and(|v| v.starts_with("Line 59"))));
+
+    // Focus and jump caret-browsing selection to offscreen Line 59: Line 59 stays emitted so
+    // TextSelection references a live TextRun while unrelated offscreen lines stay clipped.
+    rt.key(crate::KeyEvent { key: crate::Key::Tab, mods: crate::Mods::default() });
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    let doc_end = if cfg!(target_os = "macos") {
+        crate::KeyEvent { key: crate::Key::Down, mods: crate::Mods { cmd: true, ..crate::Mods::default() } }
+    } else {
+        crate::KeyEvent { key: crate::Key::End, mods: crate::Mods { ctrl: true, ..crate::Mods::default() } }
+    };
+    rt.key(doc_end);
+    rt.frame(0.0);
+    let _ = rt.a11y_update().expect("caret move emits AccessKit update");
+
+    let after = rt.accessibility_tree();
+    let (code_after, runs_after) = runs_of(&after);
+    let sel = code_after.text_selection().expect("caret selection published");
+    let (_, focus_run) = after.nodes.iter().find(|(id, _)| *id == sel.focus.node).expect("live focus run");
+    assert_eq!(focus_run.role(), Role::TextRun);
+    assert!(focus_run.value().is_some_and(|v| v.starts_with("Line 59")));
+    assert!(!runs_after.iter().any(|r| r.value().is_some_and(|v| v.starts_with("Line 35"))));
+}
+
+#[test]
+fn inbox_deactivate_and_reactivate_lifecycle_drops_tree_and_rebuilds_cleanly() {
+    fn view(_: &(), _: &mut Cx<()>) -> El { col().size(240.0, 120.0).child(text("Hello").key("greeting")) }
+    let mut rt = Runtime::new((), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut link = AccessibilityLink::new();
+    link.activate();
+    assert!(link.service(&mut rt, "Demo").expect("initial full tree").tree.is_some());
+    assert!(rt.core().host.a11y().is_some());
+    let rev1 = link.published_revision();
+
+    link.deactivate();
+    assert!(link.service(&mut rt, "Demo").is_none());
+    assert!(rt.core().host.a11y().is_none());
+
+    link.activate();
+    assert!(link.service(&mut rt, "Demo").expect("reactivated full tree").tree.is_some());
+    assert!(rt.core().host.a11y().is_some());
+    assert!(link.published_revision() > rev1);
+
+    // Coalesced deactivate -> activate (re-entrant probe during disconnect) rebuilds cleanly.
+    link.deactivate();
+    link.activate();
+    assert!(link.service(&mut rt, "Demo").expect("coalesced reactivate full tree").tree.is_some());
+    assert!(rt.core().host.a11y().is_some());
+}

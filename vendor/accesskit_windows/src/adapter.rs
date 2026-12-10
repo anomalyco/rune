@@ -10,6 +10,7 @@ use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHand
 use hashbrown::{HashMap, HashSet};
 use std::fmt::{Debug, Formatter};
 use std::sync::{Arc, OnceLock, atomic::Ordering};
+use std::time::{Duration, Instant};
 use windows::{
     Win32::{
         Foundation::*,
@@ -511,8 +512,14 @@ enum State {
         is_window_focused: bool,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     },
-    Placeholder(Arc<Context>),
-    Active(Arc<Context>),
+    Placeholder {
+        context: Arc<Context>,
+        activated_at: Instant,
+    },
+    Active {
+        context: Arc<Context>,
+        activated_at: Instant,
+    },
 }
 
 impl Debug for State {
@@ -528,8 +535,10 @@ impl Debug for State {
                 .field("is_window_focused", is_window_focused)
                 .field("action_handler", &"ActionHandler")
                 .finish(),
-            State::Placeholder(context) => f.debug_tuple("Placeholder").field(context).finish(),
-            State::Active(context) => f.debug_tuple("Active").field(context).finish(),
+            State::Placeholder { context, .. } => {
+                f.debug_tuple("Placeholder").field(context).finish()
+            }
+            State::Active { context, .. } => f.debug_tuple("Active").field(context).finish(),
         }
     }
 }
@@ -598,7 +607,11 @@ impl Adapter {
     ) -> Option<QueuedEvents> {
         match &self.state {
             State::Inactive { .. } => None,
-            State::Placeholder(context) => {
+            State::Placeholder {
+                context,
+                activated_at,
+            } => {
+                let activated_at = *activated_at;
                 let is_window_focused = context.read_tree().state().is_host_focused();
                 let tree = Tree::new(update_factory(), is_window_focused);
                 *context.tree.write().unwrap_or_else(|e| e.into_inner()) = tree;
@@ -608,10 +621,14 @@ impl Adapter {
                     .state()
                     .focus()
                     .map(|node| QueuedEvents(vec![focus_event(context, node.id())]));
-                self.state = State::Active(Arc::clone(context));
+                let context = Arc::clone(context);
+                self.state = State::Active {
+                    context,
+                    activated_at,
+                };
                 result
             }
-            State::Active(context) => {
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_and_process_changes(update_factory(), &mut handler);
@@ -637,13 +654,13 @@ impl Adapter {
                 *is_window_focused = is_focused;
                 None
             }
-            State::Placeholder(context) => {
+            State::Placeholder { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
                 Some(QueuedEvents(handler.queue))
             }
-            State::Active(context) => {
+            State::Active { context, .. } => {
                 let mut handler = AdapterChangeHandler::new(context);
                 let mut tree = context.tree.write().unwrap_or_else(|e| e.into_inner());
                 tree.update_host_focus_state_and_process_changes(is_focused, &mut handler);
@@ -678,7 +695,8 @@ impl Adapter {
             return None;
         }
 
-        let (hwnd, platform_node) = match &self.state {
+        let now = Instant::now();
+        let (hwnd, platform_node) = match &mut self.state {
             State::Inactive {
                 hwnd,
                 is_window_focused,
@@ -690,7 +708,10 @@ impl Adapter {
                     let context = Context::new(hwnd, tree, Arc::clone(action_handler), false);
                     let node_id = context.read_tree().state().root_id();
                     let platform_node = context.get_or_create_platform_node(node_id);
-                    self.state = State::Active(context);
+                    self.state = State::Active {
+                        context,
+                        activated_at: now,
+                    };
                     (hwnd, platform_node)
                 }
                 None => {
@@ -705,12 +726,25 @@ impl Adapter {
                     let context =
                         Context::new(hwnd, placeholder_tree, Arc::clone(action_handler), true);
                     let platform_node = context.get_or_create_placeholder_root();
-                    self.state = State::Placeholder(context);
+                    self.state = State::Placeholder {
+                        context,
+                        activated_at: now,
+                    };
                     (hwnd, platform_node)
                 }
             },
-            State::Placeholder(context) => (context.hwnd, context.get_or_create_placeholder_root()),
-            State::Active(context) => {
+            State::Placeholder {
+                context,
+                activated_at,
+            } => {
+                *activated_at = now;
+                (context.hwnd, context.get_or_create_placeholder_root())
+            }
+            State::Active {
+                context,
+                activated_at,
+            } => {
+                *activated_at = now;
                 let node_id = context.read_tree().state().root_id();
                 (context.hwnd, context.get_or_create_platform_node(node_id))
             }
@@ -721,6 +755,76 @@ impl Adapter {
             wparam,
             lparam,
             el,
+        })
+    }
+
+    /// Returns whether this adapter currently holds a `Placeholder` or `Active` UIA tree context.
+    pub fn is_active(&self) -> bool {
+        !matches!(self.state, State::Inactive { .. })
+    }
+
+    /// If the adapter is `Placeholder` or `Active` with no live UI Automation clients listening,
+    /// at least `min_idle` elapsed since the most recent `WM_GETOBJECT` activation or probe, and
+    /// no external COM reference or uncached provider remains live, resets to `Inactive` and
+    /// returns a cleanup thunk that disconnects each extracted provider via
+    /// `UiaDisconnectProvider`.
+    ///
+    /// Invoke the returned closure **after** releasing any lock or `RefCell` borrow guarding
+    /// `self`, because `UiaDisconnectProvider` may re-enter window messages.
+    pub fn try_deactivate_idle(&mut self, min_idle: Duration) -> Option<impl FnOnce() + use<>> {
+        self.try_deactivate_idle_with(Instant::now(), min_idle, || {
+            // SAFETY: queries UI Automation's process-wide client-listener flag; takes no arguments.
+            unsafe { UiaClientsAreListening() }.as_bool()
+        })
+    }
+
+    /// Deterministic seam for headless tests (avoids wall-clock sleeps and host UIA client state).
+    #[doc(hidden)]
+    pub fn try_deactivate_idle_at(
+        &mut self,
+        now: Instant,
+        min_idle: Duration,
+        clients_listening: bool,
+    ) -> Option<impl FnOnce() + use<>> {
+        self.try_deactivate_idle_with(now, min_idle, || clients_listening)
+    }
+
+    fn try_deactivate_idle_with(
+        &mut self,
+        now: Instant,
+        min_idle: Duration,
+        clients_listening: impl FnOnce() -> bool,
+    ) -> Option<impl FnOnce() + use<>> {
+        let (State::Placeholder {
+            context,
+            activated_at,
+        }
+        | State::Active {
+            context,
+            activated_at,
+        }) = &self.state
+        else {
+            return None;
+        };
+        if now.saturating_duration_since(*activated_at) < min_idle {
+            return None;
+        }
+        if clients_listening() {
+            return None;
+        }
+        let nodes = context.try_take_if_unreferenced()?;
+        let hwnd = context.hwnd;
+        let is_window_focused = context.read_tree().state().is_host_focused();
+        let action_handler = Arc::clone(&context.action_handler);
+        self.state = State::Inactive {
+            hwnd,
+            is_window_focused,
+            action_handler,
+        };
+        Some(move || {
+            for node in nodes {
+                disconnect_platform_node(node);
+            }
         })
     }
 }
@@ -743,7 +847,8 @@ fn disconnect_platform_node(node: ComObject<PlatformNode>) {
 // `UiaDisconnectProvider` inside `update_if_active` where callers may hold borrows.
 impl Drop for Adapter {
     fn drop(&mut self) {
-        let (State::Placeholder(context) | State::Active(context)) = &self.state else {
+        let (State::Placeholder { context, .. } | State::Active { context, .. }) = &self.state
+        else {
             return;
         };
         context.mark_disconnected();
@@ -1302,5 +1407,108 @@ mod notification_tests {
             resolve_uia_raise_notification_event().is_some(),
             "uiautomationcore.dll on Windows 10 1709+ must export UiaRaiseNotificationEvent"
         );
+    }
+
+    #[test]
+    fn platform_nodes_shrinks_with_2x_hysteresis_after_removals() {
+        let mut root = Node::new(Role::Window);
+        let child_ids: Vec<NodeId> = (1..=256).map(NodeId).collect();
+        root.set_children(child_ids.clone());
+        let mut nodes = Vec::with_capacity(257);
+        nodes.push((NodeId(0), root));
+        for &id in &child_ids {
+            nodes.push((id, Node::new(Role::Label)));
+        }
+        let context = make_context(nodes);
+        let full_ids: Vec<FullNodeId> = {
+            let tree = context.read_tree();
+            tree.state().root().children().map(|n| n.id()).collect()
+        };
+        for &id in &full_ids {
+            let _ = context.get_or_create_platform_node(id);
+        }
+        let peak_cap = context.platform_nodes_capacity();
+        assert!(peak_cap >= 256, "expected peak capacity >= 256, got {peak_cap}");
+
+        // Removing 250 of 256 entries drops len to 6, triggering 2x hysteresis shrink toward floor 64.
+        for &id in &full_ids[..250] {
+            context.remove_platform_node(id);
+        }
+        let shrunk_cap = context.platform_nodes_capacity();
+        assert!(
+            shrunk_cap < peak_cap && shrunk_cap >= 64,
+            "expected shrunk capacity in [64, {peak_cap}), got {shrunk_cap}",
+        );
+    }
+
+    #[test]
+    fn try_deactivate_idle_respects_grace_listener_com_refs_and_reactivates() {
+        struct AsyncActivation;
+        impl ActivationHandler for AsyncActivation {
+            fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+                None
+            }
+        }
+
+        let mut adapter = Adapter::with_wrapped_action_handler(
+            HWND::default(),
+            true,
+            Arc::new(DummyActionHandler),
+        );
+        let grace = Duration::from_secs(10);
+        let now = Instant::now();
+        assert!(!adapter.is_active());
+        assert!(adapter.try_deactivate_idle_at(now + grace, grace, false).is_none());
+
+        // 1. WM_GETOBJECT transitions Inactive -> Placeholder; drop WmGetObjectResult so no
+        //    external COM ref remains on placeholder_root.
+        let mut act = AsyncActivation;
+        let res = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res.is_some());
+        drop(res);
+        assert!(adapter.is_active());
+
+        // 2. Before grace period: must refuse deactivation even when no UIA clients listen.
+        let before_grace = Instant::now() + Duration::from_secs(5);
+        assert!(adapter.try_deactivate_idle_at(before_grace, grace, false).is_none());
+        assert!(adapter.is_active());
+
+        // 3. After grace period while a UIA client listens: must refuse deactivation.
+        let after_grace = Instant::now() + Duration::from_secs(15);
+        assert!(adapter.try_deactivate_idle_at(after_grace, grace, true).is_none());
+        assert!(adapter.is_active());
+
+        // 4. Transition Placeholder -> Active and hold an external COM ref to root via WM_GETOBJECT.
+        drop(adapter.update_if_active(|| TreeUpdate {
+            nodes: vec![(NodeId(0), Node::new(Role::Window))],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        }));
+        let held = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(held.is_some());
+        let after_held = Instant::now() + Duration::from_secs(20);
+        assert!(
+            adapter.try_deactivate_idle_at(after_held, grace, false).is_none(),
+            "held external COM ref must block idle deactivation",
+        );
+        assert!(adapter.is_active());
+
+        // 5. Drop the external COM ref -> idle deactivation succeeds, resets to Inactive, and
+        //    preserves host-focus state across subsequent re-activation.
+        drop(held);
+        let disconnect = adapter
+            .try_deactivate_idle_at(after_held, grace, false)
+            .expect("unreferenced idle adapter must deactivate");
+        assert!(!adapter.is_active());
+        disconnect();
+
+        // 6. Subsequent WM_GETOBJECT cleanly re-activates Inactive -> Placeholder -> Active.
+        let res2 = adapter.handle_wm_getobject(WPARAM(0), LPARAM(OBJID_CLIENT.0 as isize), &mut act);
+        assert!(res2.is_some());
+        drop(res2);
+        assert!(adapter.is_active());
+        let dbg = format!("{adapter:?}");
+        assert!(dbg.contains("is_host_focused: true"), "focus preserved across reactivation: {dbg}");
     }
 }

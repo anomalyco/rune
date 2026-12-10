@@ -11,7 +11,7 @@ use std::sync::{
     Arc, Mutex, RwLock, RwLockReadGuard, Weak,
     atomic::{AtomicBool, Ordering},
 };
-use windows::core::{ComObject, Result};
+use windows::core::{ComObject, IUnknownImpl, Result};
 
 use crate::{node::PlatformNode, util::*, window_handle::WindowHandle};
 
@@ -125,8 +125,15 @@ impl Context {
     }
 
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
+        const SHRINK_MIN_CAP: usize = 64;
         let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        platform_nodes.remove(&id);
+        if platform_nodes.remove(&id).is_some() {
+            let cap = platform_nodes.capacity();
+            let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
+            if cap > target {
+                platform_nodes.shrink_to(target);
+            }
+        }
     }
 
     pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {
@@ -143,5 +150,54 @@ impl Context {
             return Vec::new();
         }
         platform_nodes.drain().map(|(_, node)| node).collect()
+    }
+
+    /// If no UIA client or COM caller holds any external reference to this context or its cached
+    /// providers (no in-flight `Context::upgrade`, no external COM ref on `placeholder_root` or any
+    /// cached `PlatformNode`, and no uncached `PlatformNode` / `PlatformTextRange` holding a
+    /// `Weak<Context>`), marks the context disconnected and drains all cached providers so the
+    /// caller can call `UiaDisconnectProvider` outside all locks.
+    pub(crate) fn try_take_if_unreferenced(
+        self: &Arc<Self>,
+    ) -> Option<Vec<ComObject<PlatformNode>>> {
+        let mut placeholder_root = self
+            .placeholder_root
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(self) != 1 {
+            return None;
+        }
+        if placeholder_root
+            .as_ref()
+            .is_some_and(|root| !root.is_reference_count_one())
+        {
+            return None;
+        }
+        if !platform_nodes
+            .values()
+            .all(|node| node.is_reference_count_one())
+        {
+            return None;
+        }
+        let cached_weak = platform_nodes.len() + usize::from(placeholder_root.is_some());
+        if Arc::weak_count(self) != cached_weak {
+            return None;
+        }
+        self.mark_disconnected();
+        let mut nodes = Vec::with_capacity(cached_weak);
+        if let Some(root) = placeholder_root.take() {
+            nodes.push(root);
+        }
+        nodes.extend(platform_nodes.drain().map(|(_, node)| node));
+        Some(nodes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn platform_nodes_capacity(&self) -> usize {
+        self.platform_nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .capacity()
     }
 }
