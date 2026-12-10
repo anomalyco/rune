@@ -123,14 +123,17 @@ impl Theme {
             let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or(format!("theme: unknown colour {val:?}"))?;
             hex(p).ok_or(format!("theme: bad hex {p:?} for {val:?}"))
         };
-        let mut colors = HashMap::new();
+        let mut colors =
+            HashMap::with_capacity(tokens.len() + palette.map_or(0, serde_json::Map::len));
         for (k, val) in tokens {
             let Some(s) = val.as_str() else { continue };
             colors.insert(k.clone(), resolve(s).map_err(|e| format!("{e} (token {k})"))?);
         }
         if let Some(p) = palette {
             for (k, val) in p {
-                if let (false, Some(c)) = (colors.contains_key(k), val.as_str().and_then(hex)) {
+                if !colors.contains_key(k)
+                    && let Some(c) = val.as_str().and_then(hex)
+                {
                     colors.insert(k.clone(), c);
                 }
             }
@@ -141,14 +144,17 @@ impl Theme {
             let over = blend.and_then(|b| b.get("over")).and_then(Value::as_str).unwrap_or("");
             blend_bg = colors.get(over).copied();
         }
-        let mut numbers = HashMap::new();
-        if let Some(n) = v.get("numbers").and_then(Value::as_object) {
+        let numbers = if let Some(n) = v.get("numbers").and_then(Value::as_object) {
+            let mut map = HashMap::with_capacity(n.len());
             for (k, val) in n {
                 if let Some(f) = val.as_f64() {
-                    numbers.insert(k.clone(), f as f32);
+                    map.insert(k.clone(), f as f32);
                 }
             }
-        }
+            map
+        } else {
+            HashMap::new()
+        };
         let name = v.get("name").and_then(Value::as_str).unwrap_or("theme").to_owned();
         Ok(Theme { name, dark, blend_bg, colors, numbers })
     }
@@ -168,9 +174,9 @@ impl Theme {
     #[track_caller]
     pub fn color(&self, name: &str) -> Color {
         self.try_color(name).unwrap_or_else(|| {
-            let mut near: Vec<&String> =
-                self.colors.keys().filter(|k| k.contains(name.split('-').next_back().unwrap_or(name))).collect();
-            near.sort();
+            let tail = name.rsplit_once('-').map_or(name, |(_, t)| t);
+            let mut near: Vec<&String> = self.colors.keys().filter(|k| k.contains(tail)).collect();
+            near.sort_unstable();
             near.truncate(6);
             panic!("theme {:?} has no colour {name:?}; similar: {near:?}", self.name)
         })

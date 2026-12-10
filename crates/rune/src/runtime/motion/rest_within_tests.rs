@@ -83,6 +83,15 @@ fn live_offset_rest_within_cuts_subpixel_tail_and_lands_exact() {
         def_frames - cus_frames >= 20,
         "half-px threshold should stop >= 20 frames earlier at 120 Hz: default={def_frames}, custom={cus_frames}"
     );
+    let last_outside = cus_xs
+        .iter()
+        .rposition(|x| x.abs() >= 0.5 / scale)
+        .expect("slide starts well outside half device pixel")
+        + 1;
+    assert!(
+        cus_frames - last_outside <= 2,
+        "must settle within <= 2 frames of last frame >= 0.5 device px: custom={cus_frames}, last_outside={last_outside}"
+    );
     assert_eq!(anim_frames, cus_frames, "AnimExt::rest_within matches Binding::rest_within");
     assert_eq!(anim_xs, cus_xs);
 

@@ -15,8 +15,8 @@ use super::{Kind, Motion};
 use crate::pixels::{Backing, ImageAtlas};
 use crate::{ImageCache, ImageError, ImageLimits, Mip, mip_chain};
 
-fn solid_mips(rgba: [u8; 4]) -> Arc<Vec<Mip>> {
-    Arc::new(mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips)
+fn solid_mips(rgba: [u8; 4]) -> Arc<[Mip]> {
+    Arc::from(mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips)
 }
 
 fn make_test_stream(frames: usize) -> Arc<StreamMotion> {
@@ -197,7 +197,7 @@ impl FrameCursor for MockCursor {
         }
     }
 
-    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<Vec<Mip>>, ImageError> {
+    fn finish_raw(&self, _stream: &StreamMotion, raw: Self::RawFrame) -> Result<Arc<[Mip]>, ImageError> {
         self.finished_mips.fetch_add(1, Ordering::SeqCst);
         Ok(solid_mips([(raw * 17) as u8, 100, 200, 255]))
     }
@@ -883,7 +883,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     let _sub = img.pixels().source.subscribe(&wake);
 
     // Seed frame 1 (green) deterministically into the stream's `next` slot.
-    let green_mips = Arc::new(mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips);
+    let green_mips = Arc::from(mip_chain(16, 16, &[0, 255, 0, 255].repeat(16 * 16)).unwrap().mips);
     let _ = stream.test_step(SlotEvent::Request { target: 1, wake: false });
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     let _ = stream.finish(0, FinishOutcome::Frame { index: 1, mips: green_mips, reached_target: true });
@@ -900,7 +900,7 @@ fn backing_gpu_snapshots_streamed_pending_write_and_falls_back_on_reconstruction
     atlas.drain_page_uploads(placed.page, false, |_, _, w, h, bytes| {
         uploaded_pending.push((w, h, bytes[..4].to_vec()));
     });
-    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<Vec<Mip>> snapshot");
+    assert_eq!(uploaded_pending, vec![(16, 16, vec![0, 255, 0, 255])], "pending write must hold its own Arc<[Mip]> snapshot");
 
     // Force full reconstruction (texture resize / wake / device loss) while stream is trimmed:
     // must fall back to frame 0 (red) and wake pixels.source for a redraw!

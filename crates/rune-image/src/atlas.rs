@@ -259,7 +259,7 @@ impl ImageAtlas {
         let mut shown = 0;
         let mut next = None;
         let mut animated = false;
-        let mut stream_frame: Option<Arc<Vec<crate::Mip>>> = None;
+        let mut stream_frame: Option<Arc<[crate::Mip]>> = None;
         let premultiplied = matches!(data, FrameData::Mips(_));
         let static_rgba = matches!(data, FrameData::Rgba(..) | FrameData::SharedRgba(..));
         let gamut = data.gamut();
@@ -282,7 +282,7 @@ impl ImageAtlas {
                             .map(|s| s.frame);
                         let (i, change, streamed) = control.select_for_atlas(motion, eff_now, existing, &pixels.source, paused, Some(stamp));
                         (shown, next) = (i, change.zip(sample).map(|(at, s)| s.to_raw(at)));
-                        if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                        if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
                         else if existing == Some(i) { &decoded.mips[..] }
                         else { motion.eager_frame(&decoded.mips, i) }
                     }
@@ -297,13 +297,13 @@ impl ImageAtlas {
                                 .map(|s| s.frame);
                             let (i, streamed) = motion.select_paused(sample.eff - start, existing, &pixels.source);
                             (shown, next) = (i, None);
-                            if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                            if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
                             else if existing == Some(i) { &decoded.mips[..] }
                             else { motion.eager_frame(&decoded.mips, i) }
                         } else {
                             let (i, change, streamed) = motion.select(sample.eff - start);
                             (shown, next) = (i, change.map(|t| sample.to_raw(start + t)));
-                            if let Some(arc) = streamed { stream_frame.insert(arc).as_slice() }
+                            if let Some(arc) = streamed { &stream_frame.insert(arc)[..] }
                             else { motion.eager_frame(&decoded.mips, i) }
                         }
                     }

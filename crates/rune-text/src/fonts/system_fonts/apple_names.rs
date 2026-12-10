@@ -88,7 +88,11 @@ pub(super) fn fallback_files(
 /// request for another Chinese family (Heiti SC) with PingFang, so the name asked for says
 /// nothing.
 pub(super) fn is_pingfang(family: &str, file: Option<&Path>) -> bool {
-    let named = |name: &str| name.to_ascii_lowercase().contains("pingfang");
+    let named = |name: &str| {
+        name.as_bytes()
+            .windows(8)
+            .any(|w| w.eq_ignore_ascii_case(b"pingfang"))
+    };
     named(family)
         || file
             .and_then(Path::file_name)

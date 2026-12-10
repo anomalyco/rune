@@ -1,0 +1,343 @@
+//! State owned by the app for a [`Table`](super::Table): sort, resized/hidden/reordered columns,
+//! row selection, keyboard cursor, and horizontal column windowing.
+
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+
+use rune::{Drag, KeyEvent, Tx};
+use rune_headless::table::{self as htable, ColumnResizeDrag, ColumnResizeUpdate, SortDir};
+
+use super::{TableColumn, order, window};
+use crate::grip::Grip;
+use crate::list_nav::{NavAction, NavPolicy, page_size};
+
+/// Names row `i`.
+type IdAt<'a> = dyn Fn(usize) -> Cow<'a, str> + 'a;
+
+pub(super) enum KeyOutcome {
+    Ignored,
+    Handled,
+    Moved,
+    Open(usize),
+}
+
+/// What the table adds to the app's rows, kept in the app's state: the sort, resized, hidden
+/// and reordered columns, the selection and the keyboard cursor. Rows are named by the ids
+/// [`super::Table::new`]'s `row_id` gives, so the selection follows a row through a re-sort.
+pub struct TableState {
+    pub(super) key: String,
+    /// `key`'s viewport child, built once so a scrolling build needn't format it every frame.
+    pub(super) viewport_key: String,
+    /// `key`'s viewport child when wrapped by [`super::Table::scroll_bar`] (`wrap_scroll_area`).
+    pub(super) viewport_bar_key: String,
+    pub(super) multi: bool,
+    pub(super) sort: Option<(String, SortDir)>,
+    pub(super) widths: HashMap<String, f32>,
+    pub(super) hidden: HashSet<String>,
+    /// Column ids in the order the user dragged them into (empty: declared order).
+    pub(super) order: Vec<String>,
+    /// A header pressed or dragged sideways to move its column.
+    pub(super) reorder: Grip<order::ColumnLift>,
+    /// Each column's laid-out width, for starting a drag.
+    pub(super) laid_out: HashMap<String, f32>,
+    pub(super) resize: Grip<ColumnResizeDrag>,
+    pub(super) selected: HashSet<String>,
+    pub(super) cursor: Option<String>,
+    /// Where the cursor's row was last seen, to find it again without a scan.
+    pub(super) cursor_hint: std::cell::Cell<usize>,
+    pub(super) anchor: Option<String>,
+    /// Where the anchor's row was last seen, to extend selections without a scan.
+    pub(super) anchor_hint: std::cell::Cell<usize>,
+    pub(super) viewport: f32,
+    pub(super) row_height: f32,
+    pub(super) columns: window::ColumnWindow,
+}
+
+impl Default for TableState {
+    fn default() -> Self { Self::new() }
+}
+
+impl TableState {
+    pub fn new() -> TableState {
+        TableState {
+            key: "table".into(),
+            viewport_key: "table/viewport".into(),
+            viewport_bar_key: "table/viewport-scroll-area/viewport".into(),
+            multi: false,
+            sort: None,
+            widths: HashMap::new(),
+            hidden: HashSet::new(),
+            order: Vec::new(),
+            reorder: Grip::Idle,
+            laid_out: HashMap::new(),
+            resize: Grip::Idle,
+            selected: HashSet::new(),
+            cursor: None,
+            cursor_hint: std::cell::Cell::new(0),
+            anchor: None,
+            anchor_hint: std::cell::Cell::new(0),
+            viewport: 0.0,
+            row_height: 28.0,
+            columns: window::ColumnWindow::default(),
+        }
+    }
+    /// The table's element key (`"table"` by default). Its rows are keyed by id inside it, and
+    /// [`Self::reveal`] looks for the row there, so give each table on screen its own.
+    pub fn key(mut self, key: impl Into<String>) -> Self {
+        self.key = key.into();
+        self.viewport_key = format!("{}/viewport", self.key);
+        self.viewport_bar_key = format!("{}/viewport-scroll-area/viewport", self.key);
+        self
+    }
+    /// Several rows can be selected (Shift, Cmd-click, Cmd-A).
+    pub fn multi_select(mut self, on: bool) -> Self { self.multi = on; self }
+
+    /// The sort the header shows: a column id and direction.
+    pub fn sort(&self) -> Option<(&str, SortDir)> { self.sort.as_ref().map(|(c, d)| (c.as_str(), *d)) }
+    pub fn set_sort(&mut self, column: impl Into<String>, dir: SortDir) { self.sort = Some((column.into(), dir)); }
+    pub fn clear_sort(&mut self) { self.sort = None; }
+    /// What a click on `column`'s header sorts by: the other way if it's the sort column,
+    /// otherwise ascending.
+    pub fn next_sort(&self, column: &str) -> SortDir { htable::next_sort(self.sort(), column) }
+
+    /// The width the user gave `column` by dragging, if any.
+    pub fn column_width(&self, column: &str) -> Option<f32> { self.widths.get(column).copied() }
+    /// Sets `column`'s width as a drag does (the table clamps it to the column's bounds).
+    pub fn set_column_width(&mut self, column: impl Into<String>, w: f32) { self.widths.insert(column.into(), w); }
+    /// Puts `column` back to its declared width.
+    pub fn reset_column_width(&mut self, column: &str) { self.widths.remove(column); }
+
+    /// Hides `column` from the table's header, rows, and wide scroll width while preserving any
+    /// resized width in [`Self::column_width`].
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::TableState;
+    /// let mut state = TableState::new();
+    /// state.set_column_width("size", 140.0);
+    /// state.hide_column("size");
+    /// assert!(state.is_column_hidden("size"));
+    /// assert_eq!(state.column_width("size"), Some(140.0));
+    /// ```
+    pub fn hide_column(&mut self, column: impl Into<String>) { self.hidden.insert(column.into()); }
+    /// Shows a previously hidden `column`, restoring any resized width it had before hiding.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::TableState;
+    /// let mut state = TableState::new();
+    /// state.hide_column("size");
+    /// state.show_column("size");
+    /// assert!(!state.is_column_hidden("size"));
+    /// ```
+    pub fn show_column(&mut self, column: &str) { self.hidden.remove(column); }
+    /// Sets whether `column` is hidden (`true`) or visible (`false`), preserving any resized
+    /// width in [`Self::column_width`].
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::TableState;
+    /// let mut state = TableState::new();
+    /// state.set_column_hidden("kind", true);
+    /// assert!(state.is_column_hidden("kind"));
+    /// state.set_column_hidden("kind", false);
+    /// assert!(!state.is_column_hidden("kind"));
+    /// ```
+    pub fn set_column_hidden(&mut self, column: impl Into<String>, hidden: bool) {
+        if hidden {
+            self.hidden.insert(column.into());
+        } else {
+            self.hidden.remove(&column.into());
+        }
+    }
+    /// Whether `column` is currently hidden.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::TableState;
+    /// assert!(!TableState::new().is_column_hidden("name"));
+    /// let mut state = TableState::new();
+    /// state.hide_column("name");
+    /// assert!(state.is_column_hidden("name"));
+    /// ```
+    pub fn is_column_hidden(&self, column: &str) -> bool { self.hidden.contains(column) }
+
+    pub fn selected(&self) -> impl Iterator<Item = &str> { self.selected.iter().map(String::as_str) }
+    pub fn selected_len(&self) -> usize { self.selected.len() }
+    pub fn is_selected(&self, id: &str) -> bool { self.selected.contains(id) }
+    /// The keyboard cursor's row.
+    pub fn cursor(&self) -> Option<&str> { self.cursor.as_deref() }
+    /// Selects `id` alone and puts the cursor on it.
+    pub fn select(&mut self, id: impl Into<String>) {
+        let id = id.into();
+        self.selected.clear();
+        self.selected.insert(id.clone());
+        self.cursor = Some(id.clone());
+        self.anchor = Some(id);
+    }
+    pub fn clear_selection(&mut self) { self.selected.clear(); }
+    /// Selects `id` and scrolls its row into view.
+    pub fn reveal(&mut self, id: impl Into<String>, tx: &mut Tx) {
+        let id = id.into();
+        tx.scroll_into_view_in(self.key.clone(), id.clone());
+        self.select(id);
+    }
+
+    /// Moves the cursor and single selection to row `target` (`id`) and scrolls it into view.
+    pub(super) fn move_cursor_to(&mut self, target: usize, id: String, tx: &mut Tx) {
+        self.cursor_hint.set(target);
+        self.anchor_hint.set(target);
+        self.select(id.clone());
+        tx.scroll_into_view_in(self.key.clone(), id);
+    }
+
+    fn find_at(id: &str, hint: &std::cell::Cell<usize>, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
+        let h = hint.get();
+        if h < len && id_at(h) == id {
+            return Some(h);
+        }
+        let i = (0..len).find(|&i| id_at(i) == id)?;
+        hint.set(i);
+        Some(i)
+    }
+
+    /// The cursor's row index among `len` rows.
+    pub(super) fn cursor_row(&self, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
+        Self::find_at(self.cursor.as_deref()?, &self.cursor_hint, len, id_at)
+    }
+
+    fn anchor_row(&self, len: usize, id_at: &IdAt<'_>) -> Option<usize> {
+        Self::find_at(self.anchor.as_deref()?, &self.anchor_hint, len, id_at)
+    }
+
+    /// A click on row `i` with `mods`, as [`super::Table`] handles it.
+    pub(super) fn click(&mut self, i: usize, len: usize, mods: rune::Mods, id_at: &IdAt<'_>) {
+        let anchor_idx = if self.multi && mods.shift { self.anchor_row(len, id_at) } else { None };
+        let (cur_idx, anc_idx) = htable::apply_row_click(
+            &mut self.selected,
+            &mut self.cursor,
+            &mut self.anchor,
+            anchor_idx,
+            i,
+            self.multi,
+            mods,
+            |j| id_at(j).into_owned(),
+        );
+        self.cursor_hint.set(cur_idx);
+        self.anchor_hint.set(anc_idx);
+    }
+
+    /// Selects from the anchor to row `i`.
+    fn extend(&mut self, i: usize, len: usize, id_at: &IdAt<'_>) {
+        let anchor = self.anchor_row(len, id_at).unwrap_or_else(|| {
+            self.anchor = Some(id_at(i).into_owned());
+            self.anchor_hint.set(i);
+            i
+        });
+        let (a, b) = (anchor.min(i), anchor.max(i));
+        self.selected = (a..=b).map(|j| id_at(j).into_owned()).collect();
+        self.cursor = Some(id_at(i).into_owned());
+        self.cursor_hint.set(i);
+    }
+
+    /// Applies a key to `len` rows named by `id_at`. Returns `Some(row)` for Return on a row.
+    pub(super) fn handle_key(&mut self, ev: &KeyEvent, len: usize, id_at: &IdAt<'_>, tx: &mut Tx) -> KeyOutcome {
+        if len == 0 {
+            return KeyOutcome::Ignored;
+        }
+        let at = self.cursor_row(len, id_at);
+        let page = page_size(self.viewport, self.row_height);
+        let Some(action) = NavPolicy::list(self.multi).decode(ev, page) else {
+            return KeyOutcome::Ignored;
+        };
+        let (target, extend) = match action {
+            NavAction::SelectAll => {
+                self.selected = (0..len).map(|i| id_at(i).into_owned()).collect();
+                return KeyOutcome::Handled;
+            }
+            NavAction::Activate => {
+                return match at {
+                    Some(_) if tx.key_repeat() => KeyOutcome::Handled,
+                    Some(r) => KeyOutcome::Open(r),
+                    None => KeyOutcome::Ignored,
+                };
+            }
+            NavAction::Escape if self.multi && self.selected.len() > 1 => {
+                if let Some(r) = at {
+                    self.cursor_hint.set(r);
+                    self.anchor_hint.set(r);
+                    self.select(id_at(r).into_owned());
+                } else {
+                    self.clear_selection();
+                }
+                return KeyOutcome::Handled;
+            }
+            NavAction::Escape => return KeyOutcome::Ignored,
+            NavAction::Move { step, extend } => match step.target(at, len, false) {
+                Some(target) => (target, extend),
+                None => return KeyOutcome::Ignored,
+            },
+        };
+        let before = self.cursor.clone();
+        if extend && self.multi {
+            self.extend(target, len, id_at);
+        } else {
+            self.cursor_hint.set(target);
+            self.anchor_hint.set(target);
+            self.select(id_at(target).into_owned());
+        }
+        tx.scroll_into_view_in(self.key.clone(), id_at(target).into_owned());
+        if self.cursor != before { KeyOutcome::Moved } else { KeyOutcome::Handled }
+    }
+
+    pub(super) fn report_column_width(&mut self, id: &str, width: f32, live_only: bool, tx: &mut Tx) {
+        if self.laid_out.get(id).copied() == Some(width) {
+            tx.live_only();
+        } else {
+            self.laid_out.insert(id.to_owned(), width);
+            if live_only {
+                tx.live_only();
+            }
+        }
+    }
+
+    pub(super) fn sort_click(&mut self, id: &str) -> SortDir {
+        let dir = self.next_sort(id);
+        self.set_sort(id, dir);
+        dir
+    }
+
+    pub(super) fn handle_horizontal_key(&self, ev: &KeyEvent, viewport_path: &str, total_width: f32, tx: &mut Tx) -> bool {
+        self.columns.step_horizontal_key(ev, viewport_path, total_width, tx)
+    }
+
+    pub(super) fn update_viewport(&mut self, x: f32, width: f32, height: f32, row_height: f32, tx: &mut Tx) {
+        self.columns.set_viewport_bounds(x, width);
+        if self.viewport == height && self.row_height == row_height {
+            tx.live_only();
+        }
+        self.viewport = height;
+        self.row_height = row_height;
+    }
+
+    pub(super) fn update_scroll_x(&mut self, content_x: f32, band: window::BandParams, tx: &mut Tx) {
+        self.columns.observe_content_x(content_x, band, tx);
+    }
+
+    pub(super) fn set_focused_column(&mut self, id: &str, within: bool, in_base_window: bool, tx: &mut Tx) {
+        self.columns.set_focused_column(id, within, in_base_window, tx);
+    }
+
+    pub(super) fn resizing_column(&self) -> Option<&str> { self.resize.get().map(|d| d.id.as_str()) }
+
+    pub(super) fn resize_drag(&mut self, c: &TableColumn, d: &Drag) {
+        let id = &c.id;
+        let current = self.column_width(id);
+        let laid_out = self.laid_out.get(id).copied();
+        match htable::step_column_resize(&mut self.resize, id, current, laid_out, c.min, c.max, d) {
+            Some(ColumnResizeUpdate::Set(w)) => self.set_column_width(id.clone(), w),
+            Some(ColumnResizeUpdate::Reset) => self.reset_column_width(id),
+            None => {}
+        }
+    }
+}

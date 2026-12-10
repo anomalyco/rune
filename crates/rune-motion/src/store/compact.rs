@@ -130,13 +130,14 @@ impl AnimationStore {
             let old_l0 = self.t_lane0[old_t] as usize;
             let n = self.t_n[old_t] as usize;
             let new_l0 = l_target.len() as u32;
-            for l in old_l0..old_l0 + n {
-                l_target.push(self.l_target[l]);
-                l_origin.push(self.l_origin[l]);
-                l_value.push(self.l_value[l]);
-                l_vel.push(self.l_vel[l]);
-                l_layer.push(self.l_layer[l]);
-                l_curve.push(self.l_curve[l]);
+            let old_lanes = old_l0..old_l0 + n;
+            l_target.extend_from_slice(&self.l_target[old_lanes.clone()]);
+            l_origin.extend_from_slice(&self.l_origin[old_lanes.clone()]);
+            l_value.extend_from_slice(&self.l_value[old_lanes.clone()]);
+            l_vel.extend_from_slice(&self.l_vel[old_lanes.clone()]);
+            l_layer.extend_from_slice(&self.l_layer[old_lanes.clone()]);
+            l_curve.extend_from_slice(&self.l_curve[old_lanes.clone()]);
+            for l in old_lanes {
                 let mut m_head = NONE;
                 let mut m_tail = NONE;
                 let mut cur = self.l_more[l];

@@ -86,11 +86,11 @@ pub(crate) enum Motion {
 pub(crate) enum ReconstructedFrame<'a> {
     Borrowed(&'a [Mip]),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    StreamExact(Arc<Vec<Mip>>),
+    StreamExact(Arc<[Mip]>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     StreamFallback {
         actual_frame: usize,
-        mips: Option<Arc<Vec<Mip>>>,
+        mips: Option<Arc<[Mip]>>,
     },
 }
 
@@ -127,7 +127,7 @@ impl Motion {
     /// For eager animations, returns `(frame_index, next_change, None)` and the caller borrows
     /// from [`Self::eager_frame`]. For streamed animations, returns `Some(arc)` when showing a
     /// non-zero streamed frame, or `None` when showing frame 0 from `Decoded::mips`.
-    pub(crate) fn select(&self, t: f64) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
+    pub(crate) fn select(&self, t: f64) -> (usize, Option<f64>, Option<Arc<[Mip]>>) {
         match self {
             Motion::Eager(m) => {
                 let (i, change) = at_ends(&m.ends, m.plays, t);
@@ -146,7 +146,7 @@ impl Motion {
         t: f64,
         existing_frame: Option<usize>,
         wake_source: &Arc<rune_core::live::Source>,
-    ) -> (usize, Option<Arc<Vec<Mip>>>) {
+    ) -> (usize, Option<Arc<[Mip]>>) {
         match self {
             Motion::Eager(m) => (at_ends(&m.ends, m.plays, t).0, None),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -221,7 +221,7 @@ impl Motion {
         target: usize,
         _prefetch: Option<usize>,
         _wake_source: &Arc<rune_core::live::Source>,
-    ) -> (usize, Option<Arc<Vec<Mip>>>, bool) {
+    ) -> (usize, Option<Arc<[Mip]>>, bool) {
         match self {
             Motion::Eager(m) => (target.min(m.ends.len().saturating_sub(1)), None, true),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

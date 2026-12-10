@@ -16,8 +16,9 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = Vec::new();
-    for raw in languages {
+    let iter = languages.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for raw in iter {
         push_tag(&mut out, raw.as_ref());
     }
     out
@@ -61,11 +62,18 @@ pub fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
     let names = var("LANGUAGE").unwrap_or_default();
     let singles = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| var(name).unwrap_or_default());
     for value in names.split(':').chain(singles.iter().map(String::as_str)) {
-        let tag = value.split(['.', '@']).next().unwrap_or("").trim().replace('_', "-");
-        if tag.is_empty() || tag == "C" || tag == "POSIX" || out.contains(&tag) {
+        let head = value.split(['.', '@']).next().unwrap_or("").trim();
+        if head.is_empty() || head == "C" || head == "POSIX" {
             continue;
         }
-        out.push(tag);
+        if head.contains('_') {
+            let tag = head.replace('_', "-");
+            if !out.contains(&tag) {
+                out.push(tag);
+            }
+        } else if !out.iter().any(|existing| existing == head) {
+            out.push(head.to_owned());
+        }
     }
     out
 }

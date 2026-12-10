@@ -441,7 +441,7 @@ impl BaselineLayoutStore {
         self.last_computed = self.by_key.len();
         self.tree
             .compute_layout_with_measure(root_id, available_space, |inputs, _id, ctx, style| {
-                let cs = CompactStyle::from_style(style.clone());
+                let cs = CompactStyle::from_style_ref(style);
                 measure_leaf(inputs, ctx.copied(), &cs)
             })
             .unwrap();

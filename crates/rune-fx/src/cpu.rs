@@ -244,7 +244,8 @@ fn fork_walk(hk: u32, len: f32) -> [f32; FORK_SAMPLES] {
 
 /// Fork envelope: (grow 0..1 as the branch shoots out, brightness, heat 1 -> 0 as it cools).
 fn fork_env(age: f32, life: f32) -> (f32, f32, f32) {
-    let grow = 1.0 - (1.0 - (age / 0.035).min(1.0)).powi(3);
+    let inv = 1.0 - (age / 0.035).min(1.0);
+    let grow = 1.0 - inv * inv * inv;
     let lifee = ss(0.0, 0.01, age) * (-age / (life * 0.4)).exp() * (1.0 - ss(0.75 * life, life, age));
     (grow, lifee, 1.0 - age / life)
 }
@@ -295,7 +296,8 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
     data.push([bright[0], bright[1], bright[2], 0.0]);
     match p.style {
         ElectricStyle::Arc { a, b } => {
-            let l = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt().max(1.0);
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let l = (dx * dx + dy * dy).sqrt().max(1.0);
             let n = (l.ceil() as usize).clamp(32, 1024).next_multiple_of(4);
             let step = l / (n - 1) as f32;
             let amp = arc_amp(p, l);
@@ -315,7 +317,7 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             for v in &paths[..strands] {
                 push_samples(data, &blur3(v, p.glow * 1.2 / step, false));
             }
-            let dir = [(b[0] - a[0]) / l, (b[1] - a[1]) / l];
+            let dir = [dx / l, dy / l];
             let nrm = [-dir[1], dir[0]];
             let mut forks = 0;
             'strikes: for j in 0..2 {
@@ -530,7 +532,9 @@ pub(crate) const SPARKLE_MAX_SCALE: f32 = 1.16 * 1.35;
 fn star_scale(a: f32) -> f32 {
     let x = (a / 0.22).min(1.0);
     let c = 2.2;
-    let back = 1.0 + (c + 1.0) * (x - 1.0).powi(3) + c * (x - 1.0).powi(2);
+    let u = x - 1.0;
+    let u2 = u * u;
+    let back = 1.0 + (c + 1.0) * (u2 * u) + c * u2;
     back * (1.0 - ss(0.55, 1.0, a))
 }
 

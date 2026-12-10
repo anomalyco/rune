@@ -761,7 +761,7 @@ impl AnimationControl {
         wake_source: &Arc<rune_core::live::Source>,
         paused: bool,
         stamp: Option<ClockStamp>,
-    ) -> (usize, Option<f64>, Option<Arc<Vec<Mip>>>) {
+    ) -> (usize, Option<f64>, Option<Arc<[Mip]>>) {
         let eval = self.evaluate_at(now, motion.effective_ends(), paused, stamp, time::now());
         let next = (!paused).then_some(eval.next).flatten();
         let prefetch = (!paused).then_some(eval.prefetch).flatten();

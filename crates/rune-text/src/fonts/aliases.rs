@@ -21,6 +21,46 @@ use parley::fontique::{Collection, FamilyId, FontInfo};
 use skrifa::string::StringId;
 use skrifa::{FontRef, MetadataProvider};
 
+/// Runs `f` with the Unicode-lowercased form of `s`, using zero heap allocations for ASCII
+/// strings up to 128 bytes (borrowing `s` directly when already lowercase, or folding into a
+/// stack buffer) and preserving full Unicode case folding for non-ASCII strings.
+pub(crate) fn with_lowercase<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if s.is_ascii() {
+        if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return f(s);
+        }
+        let mut buf = [0u8; 128];
+        if s.len() <= buf.len() {
+            for (dst, &src) in buf.iter_mut().zip(s.as_bytes()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            if let Ok(lower) = std::str::from_utf8(&buf[..s.len()]) {
+                return f(lower);
+            }
+        }
+        return f(&s.to_ascii_lowercase());
+    }
+    f(&s.to_lowercase())
+}
+
+/// Allocates the Unicode-lowercased form of `s`, taking the fast ASCII path when `s.is_ascii()`.
+pub(crate) fn to_lowercase_owned(s: &str) -> String {
+    if s.is_ascii() { s.to_ascii_lowercase() } else { s.to_lowercase() }
+}
+
+/// Returns whether `s.to_lowercase() == raw.to_lowercase()`, where `non_ascii_lower` is
+/// `(!raw.is_ascii()).then(|| raw.to_lowercase())`. Uses a zero-allocation ASCII fast path
+/// whenever both strings are ASCII and preserves exact Unicode case folding otherwise.
+#[cfg(any(target_vendor = "apple", target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) fn eq_ignore_case_with_lower(s: &str, raw: &str, non_ascii_lower: Option<&str>) -> bool {
+    match non_ascii_lower {
+        None if s.is_ascii() => s.eq_ignore_ascii_case(raw),
+        None => s.to_lowercase().eq_ignore_ascii_case(raw),
+        Some(w) if s.is_ascii() => w.is_ascii() && s.eq_ignore_ascii_case(w),
+        Some(w) => s.to_lowercase() == w,
+    }
+}
+
 struct SharedAliasTable {
     map: HashMap<String, String>,
     gauge: procwatch::Lease,
@@ -111,48 +151,63 @@ impl FamilyAliases {
         data: &[u8],
         registered: &[(FamilyId, Vec<FontInfo>)],
     ) {
+        let mut scratch = String::new();
         for (id, fonts) in registered {
-            let Some(canonical) = collection.family_name(*id).map(str::to_owned) else {
+            let Some(canonical) = collection.family_name(*id) else {
                 continue;
             };
-            let canonical_lower = canonical.to_lowercase();
-            for font in fonts {
-                self.record_face_names(data, font.index(), &canonical, &canonical_lower);
-            }
+            with_lowercase(canonical, |canonical_lower| {
+                for font in fonts {
+                    self.record_face_names(data, font.index(), canonical, canonical_lower, &mut scratch);
+                }
+            });
         }
     }
 
-    fn record_face_names(&mut self, data: &[u8], index: u32, canonical: &str, canonical_lower: &str) {
+    fn record_face_names(
+        &mut self,
+        data: &[u8],
+        index: u32,
+        canonical: &str,
+        canonical_lower: &str,
+        scratch: &mut String,
+    ) {
         let Ok(face) = FontRef::from_index(data, index) else {
             return;
         };
         let mut has_typographic = false;
         for s in face.localized_strings(StringId::TYPOGRAPHIC_FAMILY_NAME) {
-            let name: String = s.chars().collect();
-            if !name.trim().is_empty() {
+            scratch.clear();
+            scratch.extend(s.chars());
+            if !scratch.trim().is_empty() {
                 has_typographic = true;
-                self.insert(&name, canonical, canonical_lower);
+                self.insert(scratch, canonical, canonical_lower);
             }
         }
         for s in face.localized_strings(StringId::WWS_FAMILY_NAME) {
-            let name: String = s.chars().collect();
-            if !name.trim().is_empty() {
-                self.insert(&name, canonical, canonical_lower);
+            scratch.clear();
+            scratch.extend(s.chars());
+            if !scratch.trim().is_empty() {
+                self.insert(scratch, canonical, canonical_lower);
             }
         }
         // Legacy ID 1: always read when ID 16 is absent (matching `fontique`'s family selection),
         // and also on base faces whose ID 1 carries the canonical family name without a subfamily
         // suffix (for fonts that set ID 16 only in English and put localized names in ID 1).
-        let id1_names: Vec<String> = face
-            .localized_strings(StringId::FAMILY_NAME)
-            .map(|s| s.chars().collect::<String>())
-            .filter(|s| !s.trim().is_empty())
-            .collect();
         let include_id1 = !has_typographic
-            || id1_names.iter().any(|name| name.to_lowercase() == canonical_lower);
+            || face.localized_strings(StringId::FAMILY_NAME).any(|s| {
+                scratch.clear();
+                scratch.extend(s.chars());
+                !scratch.trim().is_empty()
+                    && with_lowercase(scratch, |lower| lower == canonical_lower)
+            });
         if include_id1 {
-            for name in id1_names {
-                self.insert(&name, canonical, canonical_lower);
+            for s in face.localized_strings(StringId::FAMILY_NAME) {
+                scratch.clear();
+                scratch.extend(s.chars());
+                if !scratch.trim().is_empty() {
+                    self.insert(scratch, canonical, canonical_lower);
+                }
             }
         }
     }
@@ -173,42 +228,42 @@ impl FamilyAliases {
         let [id] = added else {
             return false;
         };
-        let Some(canonical) = collection.family_name(*id).map(str::to_owned) else {
+        let Some(canonical) = collection.family_name(*id) else {
             return false;
         };
-        let canonical_lower = canonical.to_lowercase();
-        self.insert(requested, &canonical, &canonical_lower)
+        with_lowercase(canonical, |canonical_lower| {
+            self.insert(requested, canonical, canonical_lower)
+        })
     }
 
     fn insert(&mut self, alias: &str, canonical: &str, canonical_lower: &str) -> bool {
-        let key = alias.to_lowercase();
-        if key.is_empty() || key == canonical_lower {
-            return false;
-        }
-        match &mut self.inner {
-            FamilyAliasesInner::Private(map) => match map.entry(key) {
-                std::collections::hash_map::Entry::Occupied(_) => false,
-                std::collections::hash_map::Entry::Vacant(vac) => {
-                    vac.insert(canonical.to_owned());
+        with_lowercase(alias, |key| {
+            if key.is_empty() || key == canonical_lower {
+                return false;
+            }
+            match &mut self.inner {
+                FamilyAliasesInner::Private(map) => {
+                    if map.contains_key(key) {
+                        return false;
+                    }
+                    map.insert(key.to_owned(), canonical.to_owned());
                     true
                 }
-            },
-            FamilyAliasesInner::Shared(shared) => {
-                let mut table = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
-                match table.map.entry(key) {
-                    std::collections::hash_map::Entry::Occupied(_) => false,
-                    std::collections::hash_map::Entry::Vacant(vac) => {
-                        vac.insert(canonical.to_owned());
-                        shared.count.store(table.map.len(), Ordering::Release);
-                        if procwatch::gauges_enabled() {
-                            let bytes = alias_map_heap_bytes(&table.map);
-                            table.gauge.set(bytes);
-                        }
-                        true
+                FamilyAliasesInner::Shared(shared) => {
+                    let mut table = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
+                    if table.map.contains_key(key) {
+                        return false;
                     }
+                    table.map.insert(key.to_owned(), canonical.to_owned());
+                    shared.count.store(table.map.len(), Ordering::Release);
+                    if procwatch::gauges_enabled() {
+                        let bytes = alias_map_heap_bytes(&table.map);
+                        table.gauge.set(bytes);
+                    }
+                    true
                 }
             }
-        }
+        })
     }
 
     /// Resolves `name` to a `FamilyId` in `collection`, checking direct canonical names first and
@@ -218,10 +273,9 @@ impl FamilyAliases {
             if self.is_empty() {
                 return None;
             }
-            let lower = name.to_lowercase();
-            match &self.inner {
+            with_lowercase(name, |lower| match &self.inner {
                 FamilyAliasesInner::Private(map) => {
-                    let canonical = map.get(&lower)?;
+                    let canonical = map.get(lower)?;
                     collection.family_id(canonical)
                 }
                 FamilyAliasesInner::Shared(shared) => {
@@ -231,11 +285,11 @@ impl FamilyAliases {
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
                         .map
-                        .get(&lower)
+                        .get(lower)
                         .cloned()?;
                     collection.family_id(&canonical)
                 }
-            }
+            })
         })
     }
 
@@ -245,10 +299,9 @@ impl FamilyAliases {
         if self.is_empty() || collection.family_id(name).is_some() {
             return Cow::Borrowed(name);
         }
-        let lower = name.to_lowercase();
-        match &self.inner {
+        with_lowercase(name, |lower| match &self.inner {
             FamilyAliasesInner::Private(map) => map
-                .get(&lower)
+                .get(lower)
                 .map(|s| Cow::Borrowed(s.as_str()))
                 .unwrap_or(Cow::Borrowed(name)),
             FamilyAliasesInner::Shared(shared) => shared
@@ -256,11 +309,11 @@ impl FamilyAliases {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .map
-                .get(&lower)
+                .get(lower)
                 .cloned()
                 .map(Cow::Owned)
                 .unwrap_or(Cow::Borrowed(name)),
-        }
+        })
     }
 
     /// Rewrites any aliased `FontFamilyName::Named` entries in `families` to their canonical name
@@ -268,50 +321,42 @@ impl FamilyAliases {
     pub(crate) fn resolve_family_names<'a>(
         &'a self,
         collection: &mut Collection,
-        families: Vec<FontFamilyName<'a>>,
+        mut families: Vec<FontFamilyName<'a>>,
     ) -> Vec<FontFamilyName<'a>> {
         if self.is_empty() {
             return families;
         }
         match &self.inner {
-            FamilyAliasesInner::Private(map) => families
-                .into_iter()
-                .map(|entry| match entry {
-                    FontFamilyName::Named(name) => {
-                        if collection.family_id(&name).is_some() {
-                            FontFamilyName::Named(name)
-                        } else if let Some(canonical) = map.get(&name.to_lowercase()) {
-                            FontFamilyName::Named(Cow::Borrowed(canonical.as_str()))
-                        } else {
-                            FontFamilyName::Named(name)
-                        }
+            FamilyAliasesInner::Private(map) => {
+                for entry in &mut families {
+                    if let FontFamilyName::Named(name) = entry
+                        && collection.family_id(name.as_ref()).is_none()
+                        && let Some(canonical) = with_lowercase(name.as_ref(), |lower| map.get(lower))
+                    {
+                        *name = Cow::Borrowed(canonical.as_str());
                     }
-                    generic => generic,
-                })
-                .collect(),
-            FamilyAliasesInner::Shared(shared) => families
-                .into_iter()
-                .map(|entry| match entry {
-                    FontFamilyName::Named(name) => {
-                        if collection.family_id(&name).is_some() {
-                            FontFamilyName::Named(name)
-                        } else if let Some(canonical) = shared
-                            .by_lower
-                            .read()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .map
-                            .get(&name.to_lowercase())
-                            .cloned()
-                        {
-                            FontFamilyName::Named(Cow::Owned(canonical))
-                        } else {
-                            FontFamilyName::Named(name)
-                        }
+                }
+            }
+            FamilyAliasesInner::Shared(shared) => {
+                for entry in &mut families {
+                    if let FontFamilyName::Named(name) = entry
+                        && collection.family_id(name.as_ref()).is_none()
+                        && let Some(canonical) = with_lowercase(name.as_ref(), |lower| {
+                            shared
+                                .by_lower
+                                .read()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .map
+                                .get(lower)
+                                .cloned()
+                        })
+                    {
+                        *name = Cow::Owned(canonical);
                     }
-                    generic => generic,
-                })
-                .collect(),
+                }
+            }
         }
+        families
     }
 }
 

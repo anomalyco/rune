@@ -237,9 +237,13 @@ fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
             }
             let keep_siblings = max_bins.saturating_sub(1);
             if siblings.len() > keep_siblings {
-                siblings.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-                for (_, _, path) in siblings.into_iter().skip(keep_siblings) {
-                    remove_file_quiet(&path);
+                if keep_siblings > 0 {
+                    siblings.select_nth_unstable_by(keep_siblings, |a, b| {
+                        b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1))
+                    });
+                }
+                for (_, _, path) in &siblings[keep_siblings..] {
+                    remove_file_quiet(path);
                 }
             }
         }

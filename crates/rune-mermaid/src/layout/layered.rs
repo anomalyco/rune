@@ -373,7 +373,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
 
     // 7. Cluster boxes from their members (nested ones included).
     let mut depth_order: Vec<usize> = (0..g.clusters.len()).collect();
-    depth_order.sort_by_key(|&c| std::cmp::Reverse(chains[c].len()));
+    depth_order.sort_unstable_by_key(|&c| std::cmp::Reverse(chains[c].len()));
     let rect = |x: &[f32], v: usize| {
         let (node, cx) = (&nodes[v], x[v]);
         let cy = y[node.rank];

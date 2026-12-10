@@ -135,10 +135,15 @@ pub fn oklab_de(a: Color, b: Color) -> f32 {
         let [r, g, b, al] = over(c.premul(1.0), bg.premul(1.0));
         seen(Color { r, g, b, a: al })
     };
-    [Color::BLACK, Color::WHITE].into_iter().map(|bg| {
-        let (x, y) = (on(a, bg), on(b, bg));
-        ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2) + (x[2] - y[2]).powi(2)).sqrt()
-    }).fold(0.0, f32::max)
+    [Color::BLACK, Color::WHITE]
+        .into_iter()
+        .map(|bg| {
+            let (x, y) = (on(a, bg), on(b, bg));
+            let (dl, da, db) = (x[0] - y[0], x[1] - y[1], x[2] - y[2]);
+            dl * dl + da * da + db * db
+        })
+        .fold(0.0, f32::max)
+        .sqrt()
 }
 
 /// How much a change over `area` pt² counts against a 40×40 control: a large surface's

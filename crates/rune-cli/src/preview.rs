@@ -7,6 +7,7 @@
 mod cli_args;
 mod io;
 
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::json;
@@ -326,6 +327,17 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
     Ok(())
 }
 
+fn write_json_pretty_stdout(value: &serde_json::Value, err_prefix: &str) -> Result<(), CliError> {
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))
+}
+
 fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {
     let manifest = load_manifest(bundle_dir).map_err(CliError::new)?;
     verify_bundle_assets(bundle_dir, &manifest).map_err(CliError::new)?;
@@ -342,9 +354,7 @@ fn run_verify(bundle_dir: &Path, json_output: bool) -> Result<(), CliError> {
             "interactive_available": manifest.capabilities.interactive_available,
             "requires_jspi": manifest.capabilities.requires_jspi,
         });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|e| CliError::new(format!("failed to encode JSON output: {e}")))?;
-        println!("{text}");
+        write_json_pretty_stdout(&payload, "failed to encode JSON output")?;
     } else {
         println!(
             "rune preview: verified {} (story {:?}, {} viewport(s), {} hashed asset(s))",
@@ -617,9 +627,7 @@ fn print_build_summary(
             "oversized_interactive_warning": manifest.interactive.as_ref().is_some_and(|s| s.oversized_warning),
             "asset_count": manifest.assets.len(),
         });
-        let text = serde_json::to_string_pretty(&payload)
-            .map_err(|e| CliError::new(format!("failed to encode JSON summary: {e}")))?;
-        println!("{text}");
+        write_json_pretty_stdout(&payload, "failed to encode JSON summary")?;
         return Ok(());
     }
 

@@ -1,5 +1,7 @@
 //! Springs parameterised by perceptual duration and bounce, exactly like SwiftUI.
 
+use core::fmt::Write as _;
+
 use crate::layer::{Eps, Layer};
 
 /// A critically/under/over-damped spring with mass 1, described the way people tune it.
@@ -125,11 +127,12 @@ impl Spring {
     pub fn css_linear(self) -> (String, u32) {
         let total = self.settling_duration(0.002).max(1.0 / 60.0);
         let n = ((total * 60.0).ceil() as usize).clamp(2, 240);
-        let mut s = String::from("linear(0");
+        let mut s = String::with_capacity(11 + (n - 1) * 7);
+        s.push_str("linear(0");
         for i in 1..n {
             let t = total * i as f32 / n as f32;
             let (x, _) = self.sample(0.0, 0.0, 1.0, t);
-            s.push_str(&format!(",{}", (x * 1000.0).round() / 1000.0));
+            write!(s, ",{}", (x * 1000.0).round() / 1000.0).ok();
         }
         s.push_str(",1)");
         (s, (total * 1000.0).round() as u32)

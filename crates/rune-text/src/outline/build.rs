@@ -188,9 +188,11 @@ fn cubic_quads_step(p: [[f64; 2]; 4], n: usize, out: &mut Vec<Quad>) {
             [2.0 * m[0] - (a[0] + b[0]) / 2.0, 2.0 * m[1] - (a[1] + b[1]) / 2.0]
         };
         // A control point far off the chord means an inflection: the midpoint fit is safer.
-        let chord = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
-        let off = ((c[0] - (a[0] + b[0]) / 2.0).powi(2) + (c[1] - (a[1] + b[1]) / 2.0).powi(2)).sqrt();
-        let c = if den.abs() > 1e-12 && off <= chord * 2.0 { c } else {
+        let (cdx, cdy) = (b[0] - a[0], b[1] - a[1]);
+        let (odx, ody) = (c[0] - (a[0] + b[0]) / 2.0, c[1] - (a[1] + b[1]) / 2.0);
+        let chord2 = cdx * cdx + cdy * cdy;
+        let off2 = odx * odx + ody * ody;
+        let c = if den.abs() > 1e-12 && off2 <= chord2 * 4.0 { c } else {
             let m = at((t0 + t1) / 2.0);
             [2.0 * m[0] - (a[0] + b[0]) / 2.0, 2.0 * m[1] - (a[1] + b[1]) / 2.0]
         };

@@ -124,7 +124,8 @@ fn draws(q: &Instance, apron: bool) -> Vec<Draw> {
             let hw = q.params[0];
             let b = [x0.min(x1) - hw, y0.min(y1) - hw, x0.max(x1) + hw, y0.max(y1) + hw];
             let area = ((b[2] - b[0]) * (b[3] - b[1])).max(1e-3);
-            let len = ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt();
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let len = (dx * dx + dy * dy).sqrt();
             out.push(Draw { outer: b, ..solid(q.fill, ((len + 2.0 * hw) * 2.0 * hw / area).min(1.0)) });
         }
         Some(Kind::Triangle) => {

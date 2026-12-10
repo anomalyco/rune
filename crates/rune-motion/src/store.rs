@@ -502,30 +502,30 @@ impl AnimationStore {
         }
         let n = init.len();
         assert!(n > 0 && n <= MAX_LANES);
-        let l0 = self.lane_free[n].pop().unwrap_or_else(|| {
+        let l0 = if let Some(l0) = self.lane_free[n].pop() {
+            let range = l0 as usize..l0 as usize + n;
+            self.l_target[range.clone()].copy_from_slice(init);
+            self.l_origin[range.clone()].copy_from_slice(init);
+            self.l_value[range.clone()].copy_from_slice(init);
+            self.l_vel[range.clone()].fill(0.0);
+            self.l_layer[range.clone()].fill(Layer::REST);
+            self.l_more[range.clone()].fill(NONE);
+            self.l_pending[range.clone()].fill(NONE);
+            self.l_curve[range].fill(Curve::Instant);
+            l0
+        } else {
             let l0 = self.l_target.len();
             let end = l0 + n;
-            self.l_target.resize(end, 0.0);
-            self.l_origin.resize(end, 0.0);
-            self.l_value.resize(end, 0.0);
+            self.l_target.extend_from_slice(init);
+            self.l_origin.extend_from_slice(init);
+            self.l_value.extend_from_slice(init);
             self.l_vel.resize(end, 0.0);
             self.l_layer.resize(end, Layer::REST);
             self.l_more.resize(end, NONE);
             self.l_pending.resize(end, NONE);
             self.l_curve.resize(end, Curve::Instant);
             l0 as u32
-        });
-        for (i, &x) in init.iter().enumerate() {
-            let l = l0 as usize + i;
-            self.l_target[l] = x;
-            self.l_origin[l] = x;
-            self.l_value[l] = x;
-            self.l_vel[l] = 0.0;
-            self.l_layer[l] = Layer::REST;
-            self.l_more[l] = NONE;
-            self.l_pending[l] = NONE;
-            self.l_curve[l] = Curve::Instant;
-        }
+        };
         let head = self.node_head.get(&node.0).copied().unwrap_or(NONE);
         let clock = if self.node_clock.is_empty() { 0 } else { self.node_clock.get(&node.0).copied().unwrap_or(0) };
         let t = match self.track_free.pop() {
@@ -584,17 +584,17 @@ impl AnimationStore {
     pub(crate) fn set_raw(&mut self, t: u32, values: &[f32]) {
         let t = t as usize;
         let l0 = self.t_lane0[t] as usize;
-        for (i, &x) in values.iter().enumerate() {
-            let l = l0 + i;
+        let range = l0..l0 + values.len();
+        for l in range.clone() {
             self.cancel_pending(l);
             self.free_extra(l);
-            self.l_layer[l] = Layer::REST;
-            self.l_target[l] = x;
-            self.l_origin[l] = x;
-            self.l_value[l] = x;
-            self.l_vel[l] = 0.0;
-            self.l_curve[l] = Curve::Instant;
         }
+        self.l_layer[range.clone()].fill(Layer::REST);
+        self.l_target[range.clone()].copy_from_slice(values);
+        self.l_origin[range.clone()].copy_from_slice(values);
+        self.l_value[range.clone()].copy_from_slice(values);
+        self.l_vel[range.clone()].fill(0.0);
+        self.l_curve[range].fill(Curve::Instant);
         self.t_next_due[t] = f64::INFINITY;
         self.t_settle_at[t] = f64::NEG_INFINITY;
         self.take_token(t, false);

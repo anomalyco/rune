@@ -31,8 +31,11 @@ fn paint_traffic_lights_with(
     for (r, c) in lights.iter().zip(COLORS) {
         let (cx, cy, rad) = ((r[0] + r[2] / 2.0) * scale, (r[1] + r[3] / 2.0) * scale, r[2] / 2.0 * scale);
         for y in (cy - rad - 1.0) as i64..=(cy + rad + 1.0) as i64 {
+            let dy = y as f32 + 0.5 - cy;
+            let dy2 = dy * dy;
             for x in (cx - rad - 1.0) as i64..=(cx + rad + 1.0) as i64 {
-                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt();
+                let dx = x as f32 + 0.5 - cx;
+                let d = (dx * dx + dy2).sqrt();
                 put(x, y, c, (rad - d + 0.5).clamp(0.0, 1.0));
             }
         }

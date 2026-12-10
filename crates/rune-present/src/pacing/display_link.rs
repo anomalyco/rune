@@ -3,14 +3,29 @@
 //! Kept free of CoreVideo / Objective-C so every transition and multi-second stream test runs
 //! headless on every host with a deterministic clock.
 
+mod machine;
 mod rules;
 
 use std::time::Duration;
 
 use super::drain::{DrainPhase, PresentDrain, TickDecision};
-pub use rules::*;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
+
+pub use super::frame_cap::{STEERED_IDLE, SteeredRun};
+pub use super::frame_cap::{Steering, SteeringEvent, step_steering};
+pub use machine::{
+    KEEP_ALIVE, KEEP_ALIVE_MAX_TICKS, KEEP_ALIVE_MIN_TICKS, LOW_POWER_FRAME, LinkEffect, LinkEvent,
+    LinkState, POWER_POLL_INTERVAL, PRECISE_SCROLL_WINDOW, THERMAL_CRITICAL_AMBIENT_FRAME,
+    THERMAL_CRITICAL_STEERED_FRAME, THERMAL_SERIOUS_AMBIENT_FRAME, ThermalState, UrgentAdmission,
+    UrgentEffect, UrgentEvent, keep_alive_ticks, power_poll_due, step, step_urgent,
+};
+pub use rules::{
+    Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_is_fresh,
+    tick_is_fresh_for_scroll,
+};
+#[doc(hidden)]
+pub use rules::{opportunity, permits};
 
 /// Saved pre-claim pacing state returned by [`DisplayLinkCore::rollback_snapshot`] /
 /// [`DisplayLinkCore::claim_with_rollback`] so an unchanged quiet display tick can release its
@@ -80,28 +95,24 @@ impl DisplayLinkCore {
         self.period
     }
 
-    pub fn frame_period(&self) -> Duration {
-        let mut period = self.period;
-        if self.capped {
-            period = period.max(LOW_POWER_FRAME);
-        }
+    fn base_cap(&self) -> Option<Duration> {
+        let mut cap = self.capped.then_some(LOW_POWER_FRAME);
         if let Some(thermal) = self.thermal.steered_period() {
-            period = period.max(thermal);
+            cap = Some(cap.map_or(thermal, |cur| cur.max(thermal)));
         }
-        period
+        cap
+    }
+
+    pub fn frame_period(&self) -> Duration {
+        self.base_cap()
+            .map_or(self.period, |cap| self.period.max(cap))
     }
 
     /// Longest active pacing cap at `now` (Low Power Mode, thermal pressure, and—when
     /// unsteered—opt-in `ambient_period` and `unfocused_period`), or `None` when uncapped.
     pub fn cap_period_at(&self, now: Instant) -> Option<Duration> {
-        let mut cap: Option<Duration> = None;
+        let mut cap = self.base_cap();
         let mut apply = |d: Duration| cap = Some(cap.map_or(d, |cur| cur.max(d)));
-        if self.capped {
-            apply(LOW_POWER_FRAME);
-        }
-        if let Some(thermal) = self.thermal.steered_period() {
-            apply(thermal);
-        }
         if !self.steering.is_steered(now) {
             if let Some(thermal) = self.thermal.ambient_period() {
                 apply(thermal);

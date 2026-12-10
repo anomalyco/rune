@@ -410,7 +410,7 @@ pub fn uber_msl_with(wgsl_src: &str, bind_entries: &[wgpu::BindGroupLayoutEntry]
         let mut result = msl::EntryPointResources::default();
         let (mut buffer, mut texture, mut sampler) = (0, 0, 0);
         let mut entries = bind_entries.to_vec();
-        entries.sort_by_key(|entry| entry.binding);
+        entries.sort_unstable_by_key(|entry| entry.binding);
         for entry in entries {
             if !entry.visibility.contains(stage) { continue; }
             assert!(entry.count.is_none(), "passthrough binding arrays need an audit");

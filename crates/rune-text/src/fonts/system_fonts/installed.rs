@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::OnceLock;
 
+use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
+
 /// A font family installed on the current system, returned by [`installed_families`].
 ///
 /// Pass [`name`](Self::name) to `AppSpec::families`, `Tx::set_font_families`,
@@ -268,7 +270,8 @@ pub(super) fn select_family_face_from_paths(
     use skrifa::attribute::Style;
     use skrifa::string::StringId;
 
-    let wanted = name.to_lowercase();
+    let wanted = (!name.is_ascii()).then(|| name.to_lowercase());
+    let mut scratch = String::new();
     let mut best: Option<((u8, u8, u32, u32), FamilyFace)> = None;
     for path in paths {
         let Some(blob) = super::blobs::load_blob(&path) else {
@@ -283,8 +286,15 @@ pub(super) fn select_family_face_from_paths(
             let name_matches = [StringId::TYPOGRAPHIC_FAMILY_NAME, StringId::FAMILY_NAME]
                 .into_iter()
                 .any(|id| {
-                    face.localized_strings(id)
-                        .any(|s| s.to_string().trim().to_lowercase() == wanted)
+                    face.localized_strings(id).any(|s| {
+                        scratch.clear();
+                        scratch.extend(s.chars());
+                        crate::fonts::aliases::eq_ignore_case_with_lower(
+                            scratch.trim(),
+                            name,
+                            wanted.as_deref(),
+                        )
+                    })
                 });
             let name_rank = u8::from(!name_matches);
             let attrs = face.attributes();
@@ -400,19 +410,11 @@ fn default_face_cache() -> &'static std::sync::Mutex<DefaultFaceCache> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_default_face(name: &str) -> Option<FamilyFace> {
-    let key = name.to_lowercase();
-    if let Some(hit) = default_face_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&key)
-    {
+    if let Some(hit) = with_lowercase(name, |k| default_face_cache().lock().unwrap_or_else(|e| e.into_inner()).get(k)) {
         return hit;
     }
     let resolved = resolve_default_face_uncached(name);
-    default_face_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, resolved.clone());
+    default_face_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(to_lowercase_owned(name), resolved.clone());
     resolved
 }
 
@@ -496,27 +498,25 @@ pub(super) fn finalize(raw: Vec<RawFamily>) -> Vec<InstalledFamily> {
     let mut by_lower: HashMap<String, usize> = HashMap::with_capacity(raw.len());
     let mut entries: Vec<(String, InstalledFamily)> = Vec::with_capacity(raw.len());
 
-    for item in raw {
-        let name = item.name.trim();
-        if name.is_empty() || name.starts_with('.') {
-            continue;
-        }
-        let lower = name.to_lowercase();
-        if let Some(&idx) = by_lower.get(&lower) {
+    for mut item in raw {
+        let trimmed = item.name.trim();
+        let trimmed_len = trimmed.len();
+        if trimmed_len == 0 || trimmed.starts_with('.') { continue; }
+        if let Some(idx) = with_lowercase(trimmed, |lower| by_lower.get(lower).copied()) {
             let existing = &mut entries[idx].1;
             existing.monospace |= item.monospace;
             existing.weights.extend(item.weights.into_iter().map(|w| w.clamp(100, 900)));
         } else {
-            let idx = entries.len();
-            by_lower.insert(lower.clone(), idx);
-            let weights = item.weights.into_iter().map(|w| w.clamp(100, 900)).collect();
-            entries.push((
-                lower,
-                InstalledFamily { name: name.to_owned(), monospace: item.monospace, weights },
-            ));
+            by_lower.insert(to_lowercase_owned(trimmed), entries.len());
+            let name = if trimmed_len == item.name.len() { item.name } else { trimmed.to_owned() };
+            item.weights.iter_mut().for_each(|w| *w = (*w).clamp(100, 900));
+            entries.push((String::new(), InstalledFamily { name, monospace: item.monospace, weights: item.weights }));
         }
     }
 
+    for (lower, idx) in by_lower {
+        entries[idx].0 = lower;
+    }
     for (_, family) in &mut entries {
         family.weights.sort_unstable();
         family.weights.dedup();
@@ -726,7 +726,7 @@ fn parse_sfnt_family_name(table: &[u8]) -> Option<String> {
             1 if encoding == 0 => {
                 let r = rank_base + if language == 0 { 2 } else { 3 };
                 let s: String = raw.iter().filter(|&&b| b != 0).map(|&b| char::from(b)).collect();
-                (r, (!s.trim().is_empty()).then(|| s.trim().to_owned()))
+                (r, trim_owned(s))
             }
             _ => continue,
         };
@@ -742,14 +742,19 @@ fn parse_sfnt_family_name(table: &[u8]) -> Option<String> {
 }
 
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+fn trim_owned(s: String) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() { None } else if t.len() == s.len() { Some(s) } else { Some(t.to_owned()) }
+}
+
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 fn decode_utf16_be(raw: &[u8]) -> Option<String> {
     if raw.len() < 2 || !raw.len().is_multiple_of(2) {
         return None;
     }
     let units = raw.as_chunks::<2>().0.iter().map(|c| u16::from_be_bytes(*c));
     let s: String = char::decode_utf16(units).filter_map(Result::ok).filter(|&c| c != ' ').collect();
-    let trimmed = s.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    trim_owned(s)
 }
 
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]

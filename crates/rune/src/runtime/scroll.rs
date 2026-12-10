@@ -7,7 +7,6 @@ pub(super) mod bottom;
 pub(super) mod drag_edge;
 pub(super) mod drawn;
 pub(super) mod edge;
-pub(super) mod lock;
 pub(super) mod mode;
 pub(super) mod nudge;
 pub(super) mod offset;

@@ -64,12 +64,9 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                                         .collect()
                                 })
                                 .unwrap_or_default();
-                            let variant = match attr_val(&attrs, "variant")
-                                .map(|s| s.trim().to_ascii_lowercase())
-                                .as_deref()
-                            {
-                                Some("compact") => FamilyVariant::Compact,
-                                Some("elegant") => FamilyVariant::Elegant,
+                            let variant = match attr_val(&attrs, "variant").map(str::trim) {
+                                Some(v) if v.eq_ignore_ascii_case("compact") => FamilyVariant::Compact,
+                                Some(v) if v.eq_ignore_ascii_case("elegant") => FamilyVariant::Elegant,
                                 _ => FamilyVariant::Default,
                             };
                             current_family = Some(PendingFamily {
@@ -98,8 +95,8 @@ pub(super) fn parse_familyset(xml: &str, mut resolve_file: impl FnMut(&str) -> O
                 {
                     let weight = attr_val(&attrs, "weight").and_then(parse_weight).unwrap_or(400);
                     let italic = attr_val(&attrs, "style").is_some_and(|s| {
-                        let lower = s.trim().to_ascii_lowercase();
-                        lower == "italic" || lower == "oblique"
+                        let t = s.trim();
+                        t.eq_ignore_ascii_case("italic") || t.eq_ignore_ascii_case("oblique")
                     });
                     let index = attr_val(&attrs, "index")
                         .and_then(|s| s.trim().parse::<u32>().ok())

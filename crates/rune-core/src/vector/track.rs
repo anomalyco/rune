@@ -181,7 +181,7 @@ impl VectorLerp for ShapeGradient {
             for &(p, _) in s1 {
                 positions.push(p);
             }
-            positions.sort_by(|a, b| a.total_cmp(b));
+            positions.sort_unstable_by(f32::total_cmp);
             let mut unique: Vec<f32> = Vec::with_capacity(positions.len().min(MAX_GRADIENT_STOPS));
             for p in positions {
                 if unique.last().is_none_or(|&prev| (p - prev).abs() > STOP_DEDUP_EPS) {

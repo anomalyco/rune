@@ -2,6 +2,9 @@
 //! cache of the OS cursors made from them. On web the browser decodes and scales the PNG
 //! itself, from the CSS [`css`] writes.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
+
 use crate::cursor::CursorImage;
 
 /// Pixels per point in a [`CursorImage`] PNG.
@@ -92,7 +95,7 @@ struct Entry<T> {
 /// A failure is kept too, so it's decoded and logged once.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct ImageCursors<T> {
-    entries: Vec<Entry<T>>,
+    entries: VecDeque<Entry<T>>,
     bytes: usize,
     pub decodes: usize,
 }
@@ -100,17 +103,19 @@ pub(crate) struct ImageCursors<T> {
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: Clone> ImageCursors<T> {
     pub const fn new() -> Self {
-        ImageCursors { entries: Vec::new(), bytes: 0, decodes: 0 }
+        ImageCursors { entries: VecDeque::new(), bytes: 0, decodes: 0 }
     }
 
     /// `Some` once `image` at `scale` has been made: its cursor, or `None` if it failed.
     pub fn cached(&mut self, image: CursorImage, scale: f32) -> Option<Option<T>> {
         let key = (image, scale.to_bits());
         let i = self.entries.iter().position(|e| e.key == key)?;
-        let entry = self.entries.remove(i);
-        let cursor = entry.cursor.clone();
-        self.entries.push(entry);
-        Some(cursor)
+        if i + 1 < self.entries.len()
+            && let Some(entry) = self.entries.remove(i)
+        {
+            self.entries.push_back(entry);
+        }
+        Some(self.entries.back()?.cursor.clone())
     }
 
     /// The OS cursor for `image` at `scale`, decoded and handed to `make` the first time.
@@ -126,9 +131,11 @@ impl<T: Clone> ImageCursors<T> {
             }
         };
         self.bytes += bytes;
-        self.entries.push(Entry { key: (image, scale.to_bits()), cursor: cursor.clone(), bytes });
+        self.entries.push_back(Entry { key: (image, scale.to_bits()), cursor: cursor.clone(), bytes });
         while self.entries.len() > 1 && (self.entries.len() > MAX_ENTRIES || self.bytes > MAX_BYTES) {
-            self.bytes -= self.entries.remove(0).bytes;
+            if let Some(evicted) = self.entries.pop_front() {
+                self.bytes -= evicted.bytes;
+            }
         }
         cursor
     }
