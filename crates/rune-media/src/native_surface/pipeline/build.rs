@@ -1,0 +1,330 @@
+use super::{Blend, Building, SurfaceImporter, SurfaceRenderer, WGSL};
+#[cfg(not(target_arch = "wasm32"))]
+use super::{TIMING_SLOTS, TimingPool, completion};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Arc;
+
+/// Clears a video's place by its coverage, colour and alpha alike: the window's pixels there go
+/// transparent and the clip's own layer underneath shows (`video::windows::layer`).
+#[cfg(target_os = "windows")]
+const PUNCH: wgpu::BlendState = wgpu::BlendState { color: CLEAR, alpha: CLEAR };
+#[cfg(target_os = "windows")]
+const CLEAR: wgpu::BlendComponent = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+
+fn blend_state(blend: Blend) -> wgpu::BlendState {
+    match blend {
+        Blend::SourceOver => wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        Blend::PlusLighter => {
+            let add = wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            };
+            wgpu::BlendState { color: add, alpha: add }
+        }
+    }
+}
+
+fn texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+impl SurfaceRenderer {
+    /// Creates a native surface renderer targeting `format`.
+    ///
+    /// Blending defaults to sRGB-encoded (`srgb_blend() == true`) for 8-bit non-sRGB targets
+    /// (`Rgba8Unorm` and `Bgra8Unorm`), and to linear light (`srgb_blend() == false`) for
+    /// `*Srgb` (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) and floating-point HDR (`Rgba16Float`)
+    /// targets. Override with [`Self::set_srgb_blend`].
+    ///
+    /// ```no_run
+    /// # fn demo(device: &wgpu::Device) {
+    /// use rune_media::native_surface::SurfaceRenderer;
+    ///
+    /// let srgb = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba8Unorm);
+    /// assert!(srgb.srgb_blend());
+    /// let linear = SurfaceRenderer::new(device, wgpu::TextureFormat::Rgba8UnormSrgb);
+    /// assert!(!linear.srgb_blend());
+    /// # }
+    /// ```
+    pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let layout = Self::bind_layout(device);
+        let pipeline = Self::pipeline(device, &layout, format, Blend::SourceOver);
+        Self::with_pipeline(device, format, layout, pipeline)
+    }
+
+    /// Starts compiling the renderer's pipeline on a thread of its own, and runs `done` once
+    /// it's ready. The shader compiler takes hundreds of milliseconds (FXC on Windows), which
+    /// on the UI thread froze a window's input and held the first picture back.
+    #[doc(hidden)]
+    pub fn build(device: &wgpu::Device, format: wgpu::TextureFormat, done: Box<dyn FnOnce() + Send>) -> Building {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = device;
+            done();
+            Building { format }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let layout = Self::bind_layout(device);
+            let (sender, built) = std::sync::mpsc::sync_channel(1);
+            let (punch_sender, punch) = std::sync::mpsc::sync_channel(1);
+            let (device_for, layout_for) = (device.clone(), layout.clone());
+            let spawned = std::thread::Builder::new().name("rune-video-pipeline".into()).spawn(move || {
+                sender.send(Self::pipeline(&device_for, &layout_for, format, Blend::SourceOver)).ok();
+                done();
+                // A clip's layer (Windows) needs the punch; it compiles once the pictures can show.
+                #[cfg(target_os = "windows")]
+                punch_sender.send(Self::pipeline_with(&device_for, &layout_for, format, PUNCH)).ok();
+                #[cfg(not(target_os = "windows"))]
+                drop(punch_sender);
+            });
+            let ok = spawned.is_ok();
+            Building { format, layout, built: ok.then_some(built), punch: std::sync::Mutex::new(ok.then_some(punch)) }
+        }
+    }
+
+    /// The renderer `building` made, once its pipeline is ready; a build whose thread couldn't
+    /// start compiles here.
+    #[doc(hidden)]
+    pub fn finish(device: &wgpu::Device, building: &Building) -> Option<Self> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Some(Self::new(device, building.format))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let pipeline = match &building.built {
+                Some(built) => built.try_recv().ok()?,
+                None => Self::pipeline(device, &building.layout, building.format, Blend::SourceOver),
+            };
+            let mut renderer = Self::with_pipeline(device, building.format, building.layout.clone(), pipeline);
+            // The punch arrives on this later.
+            renderer.punch_building = crate::lock::lock(&building.punch).take();
+            Some(renderer)
+        }
+    }
+
+    fn with_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, layout: wgpu::BindGroupLayout, pipeline: wgpu::RenderPipeline) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        let timing_pool = device.features().contains(wgpu::Features::TIMESTAMP_QUERY).then(|| {
+            Arc::new(TimingPool {
+                queries: device.create_query_set(&wgpu::QuerySetDescriptor {
+                    label: Some("video frame timestamps"),
+                    ty: wgpu::QueryType::Timestamp,
+                    count: TIMING_SLOTS * 2,
+                }),
+                free: std::sync::Mutex::new((0..TIMING_SLOTS).map(|i| i * 2).collect()),
+                buffers: std::sync::Mutex::new(Vec::new()),
+                #[cfg(test)]
+                allocated_buffers: std::sync::atomic::AtomicUsize::new(0),
+            })
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let resolves = Arc::new(completion::Parked::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        let completion = completion::CompletionWorker::spawn(device.clone(), resolves.clone());
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video linear"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("video nearest"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            timing_queue: std::sync::OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            completion,
+            #[cfg(not(target_arch = "wasm32"))]
+            resolves,
+            #[cfg(not(target_arch = "wasm32"))]
+            device: device.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            timing_pool,
+            #[cfg(not(target_arch = "wasm32"))]
+            queries: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            queries_used: std::sync::atomic::AtomicBool::new(false),
+            pipeline,
+            format,
+            extra: Vec::new(),
+            additive: None,
+            layout,
+            sampler,
+            sampler_nearest,
+            importer: SurfaceImporter::new(device),
+            draws: Vec::new(),
+            punched: Vec::new(),
+            punch: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            punch_building: None,
+            srgb_blend: matches!(format, wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm),
+            edr_headroom: 1.0,
+            staging: None,
+            #[cfg(test)]
+            uniform_writes: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn bind_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("video"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture_entry(1),
+                texture_entry(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        })
+    }
+
+    fn pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: Blend) -> wgpu::RenderPipeline {
+        Self::pipeline_with(device, layout, format, blend_state(blend))
+    }
+
+    fn pipeline_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: wgpu::BlendState) -> wgpu::RenderPipeline {
+        #[cfg(target_os = "windows")]
+        if let Some(pipeline) = crate::native_surface::dxbc::pipeline(device, |vertex, fragment| Self::make_pipeline(device, layout, format, blend, vertex, fragment)) {
+            return pipeline;
+        }
+        Self::wgsl_pipeline(device, layout, format, blend)
+    }
+
+    fn wgsl_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, blend: wgpu::BlendState) -> wgpu::RenderPipeline {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("video"),
+            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
+        });
+        Self::make_pipeline(device, layout, format, blend, &shader, &shader)
+    }
+
+    /// The pipeline from WGSL whatever the precompiled bytecode is, for `regen_dxbc` and its
+    /// freshness test, which take the HLSL wgpu logs while it compiles.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn compile_wgsl_now(device: &wgpu::Device, format: wgpu::TextureFormat) {
+        let layout = Self::bind_layout(device);
+        drop(Self::wgsl_pipeline(device, &layout, format, blend_state(Blend::SourceOver)));
+    }
+
+    fn make_pipeline(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        format: wgpu::TextureFormat,
+        blend: wgpu::BlendState,
+        vertex: &wgpu::ShaderModule,
+        fragment: &wgpu::ShaderModule,
+    ) -> wgpu::RenderPipeline {
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("video"),
+            bind_group_layouts: &[Some(layout)],
+            immediate_size: 0,
+        });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("video"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: vertex,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleStrip, ..Default::default() },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: fragment,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    #[doc(hidden)]
+    pub fn add_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if format != self.format && !self.extra.iter().any(|(f, _)| *f == format) {
+            self.extra.push((format, Self::pipeline(device, &self.layout, format, Blend::SourceOver)));
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn add_plus_lighter(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
+        if self.additive.as_ref().is_none_or(|(f, _)| *f != format) {
+            self.additive = Some((format, Self::pipeline(device, &self.layout, format, Blend::PlusLighter)));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    /// Punches these surfaces' places out of the window's pixels from the next `prepare` on,
+    /// once the punch pipeline has compiled (`punch_ready`).
+    pub fn set_punched(&mut self, keys: Vec<usize>) {
+        self.punched = keys;
+    }
+
+    /// The punch pipeline has compiled. A renderer made without `build` starts compiling it here,
+    /// on a thread of its own as `build` does.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)]
+    pub fn punch_ready(&mut self) -> bool {
+        if self.punch.is_some() {
+            return true;
+        }
+        if self.punch_building.is_none() {
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let (device, layout, format) = (self.device.clone(), self.layout.clone(), self.format);
+            let spawned = std::thread::Builder::new()
+                .name("rune-video-punch".into())
+                .spawn(move || drop(sender.send(Self::pipeline_with(&device, &layout, format, PUNCH))));
+            if spawned.is_err() {
+                return false;
+            }
+            self.punch_building = Some(receiver);
+        }
+        if let Some(p) = self.punch_building.as_ref().and_then(|b| b.try_recv().ok()) {
+            self.punch = Some(p);
+            self.punch_building = None;
+        }
+        self.punch.is_some()
+    }
+}
