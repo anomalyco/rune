@@ -17,15 +17,54 @@ use super::ycbcr_blit::BlitInFlight;
 
 /// Per-frame temporary resources held until the GPU copy/blit submission completes.
 pub(super) struct InFlightFrame {
-    // Field order matters: Vulkan blit source objects destroy/drop first, then `target` (retaining
-    // the pooled `wgpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop
-    // callback), then `lease` (keeping the 3-slot pool entry occupied), then `ahb` releases its
-    // NDK refcount (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
+    // Field order matters: Vulkan blit descriptor/source handles destroy/drop first, then
+    // `src_lease` (keeping the cached blit source slot occupied), then `target` (retaining the
+    // pooled `wgpu::Texture` and its blit `VkFramebuffer`/`VkImageView`/`VkImage` drop callback),
+    // then `lease` (keeping the 3-slot pool entry occupied), then `ahb` releases its NDK refcount
+    // (`AHardwareBuffer_release`), and finally `release` notifies the producer once.
     pub(super) blit: Option<BlitInFlight>,
+    pub(super) src_lease: Option<Arc<()>>,
     pub(super) target: Option<wgpu::Texture>,
     pub(super) lease: Option<Arc<()>>,
-    pub(super) ahb: Option<OwnedAhb>,
+    pub(super) ahb: Option<Arc<OwnedAhb>>,
     pub(super) release: Option<Arc<release::ReleaseGuard>>,
+}
+
+impl InFlightFrame {
+    /// Retires every owned resource in strict dependency order once GPU work finishes (or when
+    /// tearing down unsubmitted work).
+    pub(super) fn retire(mut self, device: Option<&wgpu::Device>) {
+        if let Some(blit) = self.blit.take()
+            && let Some(dev) = device
+        {
+            blit.destroy(dev);
+        }
+        drop(self.src_lease.take());
+        drop(self.target.take());
+        drop(self.lease.take());
+        drop(self.ahb.take());
+        drop(self.release.take());
+    }
+}
+
+/// Destroys staged binary `VkSemaphore`s when dropped after the waiting direct-sample submission
+/// completes on the GPU.
+pub(crate) struct WaitSemGuard {
+    device: wgpu::Device,
+    semaphores: Vec<vk::Semaphore>,
+}
+
+impl WaitSemGuard {
+    pub(super) fn new(device: wgpu::Device, semaphores: Vec<vk::Semaphore>) -> Self {
+        Self { device, semaphores }
+    }
+}
+
+impl Drop for WaitSemGuard {
+    fn drop(&mut self) {
+        let sems = std::mem::take(&mut self.semaphores);
+        destroy_semaphores(&self.device, sems);
+    }
 }
 
 /// Imports a dup'd Android `sync_file` fd into a temporary binary `VkSemaphore`.
@@ -136,19 +175,8 @@ pub(super) fn finish_batch(
         if let Some(dev) = &dev {
             destroy_semaphores(dev, wait_sems);
         }
-        for mut frame in in_flight {
-            if let Some(blit) = frame.blit.take()
-                && let Some(dev) = &dev
-            {
-                blit.destroy(dev);
-            }
-            // Drop in strict order: `blit` (destroyed above) -> `target` (`wgpu::Texture` owning
-            // the blit `VkFramebuffer`/`VkImageView`/`VkImage`) -> `lease` (releases pool slot) ->
-            // `ahb` (`AHardwareBuffer_release`) -> `release` (fires producer `on_release` once).
-            drop(frame.target.take());
-            drop(frame.lease.take());
-            drop(frame.ahb.take());
-            drop(frame.release.take());
+        for frame in in_flight {
+            frame.retire(dev.as_ref());
         }
     });
     if let Err((submission, f)) = reads.send((submission, cleanup)) {

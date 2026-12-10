@@ -868,6 +868,9 @@ pub struct Texture {
     format: wgt::TextureFormat,
     copy_size: crate::CopyExtent,
     identity: ResourceIdentity<vk::Image>,
+    /// Rune: component swizzle applied when creating `VkImageView`s for this texture
+    /// (default `IDENTITY`; used to force alpha = `ONE` for direct-sampled Android `RGBX8` AHBs).
+    view_components: vk::ComponentMapping,
 
     // The `drop_guard` field must be the last field of this struct so it is dropped last.
     // Do not add new fields after it.

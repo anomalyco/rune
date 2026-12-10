@@ -1,5 +1,8 @@
 use super::super::*;
 pub(crate) use super::imported::Imported;
+use super::imported::needs_submit_tracking;
+#[cfg(target_os = "macos")]
+use super::imported::stage_wgpu_waits;
 pub use super::imported::{ImportResidency, ImportedSurface};
 use super::{supports_16bit_unorm, upload};
 #[cfg(not(target_arch = "wasm32"))]
@@ -445,7 +448,23 @@ impl SurfaceImporter {
             .collect();
         #[cfg(target_os = "macos")]
         stage_wgpu_waits(queue, in_flight.iter());
-        encoder.on_submitted_work_done(move || drop(in_flight));
+        #[cfg(target_os = "android")]
+        let (android_barriers, android_sems) = android::prepare_direct_submit(
+            &self.device,
+            queue,
+            in_flight.iter().filter_map(|imp| match &imp.frame.source {
+                Source::HardwareBuffer(b) => Some(b),
+                _ => None,
+            }),
+        );
+        encoder.on_submitted_work_done(move || {
+            #[cfg(target_os = "android")]
+            drop(android_sems);
+            drop(in_flight);
+        });
+        #[cfg(target_os = "android")]
+        let index = android::submit_with_barriers(queue, encoder, android_barriers);
+        #[cfg(not(target_os = "android"))]
         let index = queue.submit([encoder.finish()]);
         #[cfg(target_os = "windows")]
         for (planes, value) in decoded {
@@ -753,6 +772,13 @@ impl SurfaceImporter {
             out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
             out.allocations = out.allocations.saturating_add(slots);
         }
+        #[cfg(target_os = "android")]
+        if let Some(ahb) = &self.android {
+            let (bytes, slots) = ahb.idle_pool_residency();
+            out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);
+            out.evictable_bytes = out.evictable_bytes.saturating_add(bytes);
+            out.allocations = out.allocations.saturating_add(slots);
+        }
         out
     }
 
@@ -766,42 +792,4 @@ enum ImportResult {
     Ready(Imported),
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows"))]
     Deferred(fence::WaitStep),
-}
-
-fn needs_submit_tracking(imported: &Imported) -> bool {
-    if imported._lease.is_some() {
-        return true;
-    }
-    #[cfg(target_os = "macos")]
-    if let Source::PixelBuffer(b) = &imported.frame.source && b.needs_gpu_wait() {
-        return true;
-    }
-    #[cfg(target_os = "windows")]
-    if matches!(imported.frame.source, Source::Decoded(..)) {
-        return true;
-    }
-    #[cfg(target_os = "linux")]
-    if matches!(imported.frame.source, Source::Dmabuf(..)) {
-        return true;
-    }
-    #[cfg(target_os = "android")]
-    if matches!(imported.frame.source, Source::HardwareBuffer(..)) {
-        return true;
-    }
-    false
-}
-
-#[cfg(target_os = "macos")]
-pub(super) fn stage_wgpu_waits<'a>(
-    queue: &wgpu::Queue,
-    frames: impl IntoIterator<Item = &'a Arc<Imported>>,
-) {
-    let mut seen: Vec<usize> = Vec::new();
-    for imp in frames {
-        let ptr = Arc::as_ptr(&imp.frame) as usize;
-        if seen.contains(&ptr) { continue; }
-        if let Source::PixelBuffer(b) = &imp.frame.source && b.stage_wgpu_wait(queue) {
-            seen.push(ptr);
-        }
-    }
 }

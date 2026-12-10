@@ -234,3 +234,40 @@ pub(crate) fn copy_slot_bytes(textures: &[wgpu::Texture; 2]) -> (u64, u32) {
     }
 }
 
+pub(super) fn needs_submit_tracking(imported: &Imported) -> bool {
+    if imported._lease.is_some() {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if let Source::PixelBuffer(b) = &imported.frame.source && b.needs_gpu_wait() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    if matches!(imported.frame.source, Source::Decoded(..)) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(imported.frame.source, Source::Dmabuf(..)) {
+        return true;
+    }
+    #[cfg(target_os = "android")]
+    if matches!(imported.frame.source, Source::HardwareBuffer(..)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn stage_wgpu_waits<'a>(
+    queue: &wgpu::Queue,
+    frames: impl IntoIterator<Item = &'a Arc<Imported>>,
+) {
+    let mut seen: Vec<usize> = Vec::new();
+    for imp in frames {
+        let ptr = Arc::as_ptr(&imp.frame) as usize;
+        if seen.contains(&ptr) { continue; }
+        if let Source::PixelBuffer(b) = &imp.frame.source && b.stage_wgpu_wait(queue) {
+            seen.push(ptr);
+        }
+    }
+}

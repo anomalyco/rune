@@ -520,9 +520,22 @@ impl SurfaceRenderer {
             surface.report(t.clone());
         }
         #[cfg(target_os = "macos")]
-        super::importer::stage_wgpu_waits(
+        super::imported::stage_wgpu_waits(
             queue,
             frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
+        );
+        #[cfg(target_os = "android")]
+        let (android_barriers, android_sems) = android::prepare_direct_submit(
+            &self.device,
+            queue,
+            frames
+                .iter()
+                .map(|(_, imp, _)| imp)
+                .chain(direct.iter())
+                .filter_map(|imp| match &imp.frame.source {
+                    Source::HardwareBuffer(b) => Some(b),
+                    _ => None,
+                }),
         );
         // A caller may use Renderer::draw_timed with its own query set. Never resolve our
         // unwritten counters in that case; CPU submission/completion notifications still work.
@@ -544,6 +557,8 @@ impl SurfaceRenderer {
                 let completed_at = rune_core::time::now();
                 // The video render submission has finished on the GPU, so drop imported frame
                 // references now instead of holding pooled surfaces through timestamp readback.
+                #[cfg(target_os = "android")]
+                drop(android_sems);
                 drop(direct);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
@@ -601,6 +616,8 @@ impl SurfaceRenderer {
             });
         } else {
             encoder.on_submitted_work_done(move || {
+                #[cfg(target_os = "android")]
+                drop(android_sems);
                 drop(direct);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 for (s, mut t) in timings {
@@ -609,6 +626,9 @@ impl SurfaceRenderer {
                 }
             });
         }
+        #[cfg(target_os = "android")]
+        let index = android::submit_with_barriers(queue, encoder, android_barriers);
+        #[cfg(not(target_os = "android"))]
         let index = queue.submit([encoder.finish()]);
         self.release_decoded(queue);
         #[cfg(target_os = "windows")]
