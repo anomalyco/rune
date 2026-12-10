@@ -408,12 +408,12 @@ use fonts::hidden_axes::hidden_axes;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 use fonts::platform_face;
 #[cfg(test)]
-use fonts::fallback::Route;
+use fonts::fallback::{self, Route};
 #[cfg(test)]
 use fonts::system_fonts::{CJK_FONT_FILES, system_font_files};
 use fonts::system_fonts::{LoadedFiles, family_list, named_list, named_list_uses_system_mono, names_system_mono};
 use fonts::trak::{Trak, Traks, font_trak};
-use fonts::{fallback, families, system_fonts, system_weight};
+use fonts::{families, system_fonts, system_weight};
 use icon::anim::AnimatedIcons;
 use icon::color::ColorIcons;
 use icon::rasterize_icon;

@@ -55,24 +55,24 @@ pub(crate) fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: 
     let mut parts: Vec<String> = Vec::with_capacity(families.len() + 2);
     let mut seen: Vec<String> = Vec::with_capacity(families.len() + 2);
 
-    let mut push_keyword = |kw: &str| {
+    fn push_keyword(seen: &mut Vec<String>, parts: &mut Vec<String>, kw: &str) {
         let lower = kw.to_ascii_lowercase();
         if !seen.contains(&lower) {
             seen.push(lower);
             parts.push(kw.to_owned());
         }
-    };
+    }
 
     for family in families {
         match family {
-            FontFamilyName::Generic(g) => push_keyword(generic_css_keyword(*g)),
+            FontFamilyName::Generic(g) => push_keyword(&mut seen, &mut parts, generic_css_keyword(*g)),
             FontFamilyName::Named(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(PLATFORM_FAMILY_NAME) {
                     continue;
                 }
                 if let Some(kw) = css_keyword_name(trimmed) {
-                    push_keyword(kw);
+                    push_keyword(&mut seen, &mut parts, kw);
                     continue;
                 }
                 let sanitized: String = trimmed
@@ -103,11 +103,11 @@ pub(crate) fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: 
     }
 
     if is_mono {
-        push_keyword("ui-monospace");
-        push_keyword("monospace");
+        push_keyword(&mut seen, &mut parts, "ui-monospace");
+        push_keyword(&mut seen, &mut parts, "monospace");
     } else {
-        push_keyword("system-ui");
-        push_keyword("sans-serif");
+        push_keyword(&mut seen, &mut parts, "system-ui");
+        push_keyword(&mut seen, &mut parts, "sans-serif");
     }
 
     parts.join(", ")
@@ -234,6 +234,7 @@ impl PlatformFamilyScope {
 /// on `wasm32` so runs delegated to `platform_face` inherit the exact requested sans, mono, or
 /// named browser/system font families.
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown")), allow(unused_variables))]
 pub(crate) fn build_layout_into(
     builder: parley::RangedBuilder<'_, crate::Ink>,
     layout: &mut parley::Layout<crate::Ink>,
@@ -284,7 +285,6 @@ pub(crate) fn build_layout_into(
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let _ = (sans, mono, mono_style, spans, span_families);
         parley_engine::with_byte_order_ltr(byte_order, || {
             parley_engine::with_no_wrap_analysis(no_wrap_analysis, || {
                 builder.build_into(layout, text);

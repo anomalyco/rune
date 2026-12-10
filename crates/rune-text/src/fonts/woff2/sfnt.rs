@@ -1,13 +1,22 @@
 //! SFNT (TTF/OTF) and TrueType Collection (`ttcf`) table materialization and assembly for decoded
 //! WOFF2 streams.
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
 use super::{
     CollectionDirectory, HEAD_CHECKSUM_MAGIC, TTC_V2, TableEntry, Woff2Error, glyf, round4,
 };
 
+#[derive(Clone)]
+struct SharedBlob {
+    id: usize,
+    data: Rc<[u8]>,
+}
+
 enum TablePayload<'a> {
     Borrowed(&'a [u8]),
-    Owned(Vec<u8>),
+    Shared(SharedBlob),
 }
 
 impl TablePayload<'_> {
@@ -15,22 +24,230 @@ impl TablePayload<'_> {
     fn as_slice(&self) -> &[u8] {
         match self {
             Self::Borrowed(s) => s,
-            Self::Owned(v) => v.as_slice(),
+            Self::Shared(b) => &b.data,
         }
     }
 }
 
-pub(super) struct MaterializedTable<'a> {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum PayloadKey {
+    Entry(usize),
+    Shared(usize),
+}
+
+struct MaterializedTable<'a> {
     entry_index: usize,
     tag: [u8; 4],
     data: TablePayload<'a>,
 }
 
-pub(super) fn materialize_font_tables<'a>(
+impl MaterializedTable<'_> {
+    #[inline]
+    fn payload_key(&self) -> PayloadKey {
+        match &self.data {
+            TablePayload::Borrowed(_) => PayloadKey::Entry(self.entry_index),
+            TablePayload::Shared(b) => PayloadKey::Shared(b.id),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedGlyf {
+    glyf: SharedBlob,
+    loca: SharedBlob,
+    index_format: u16,
+    x_mins: Rc<[i16]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct HmtxCacheKey {
+    hmtx_idx: usize,
+    hhea_idx: usize,
+    maxp_idx: usize,
+    glyf_idx: usize,
+    loca_idx: usize,
+    /// Only participates when `glyf` is untransformed (to read `head.indexToLocFormat`).
+    head_idx: Option<usize>,
+}
+
+/// Caches reconstructed transformed tables (and patched `head` tables) across fonts in a WOFF2
+/// collection and enforces a strict cumulative reconstructed-bytes budget `<= max_bytes`.
+struct ReconstructionCache {
+    glyf: HashMap<(usize, usize), CachedGlyf>,
+    hmtx: HashMap<HmtxCacheKey, SharedBlob>,
+    head: HashMap<(usize, Option<u16>), SharedBlob>,
+    charged_raw: Vec<bool>,
+    used_bytes: usize,
+    max_bytes: usize,
+    next_id: usize,
+}
+
+impl ReconstructionCache {
+    fn new(num_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            glyf: HashMap::new(),
+            hmtx: HashMap::new(),
+            head: HashMap::new(),
+            charged_raw: vec![false; num_entries],
+            used_bytes: 0,
+            max_bytes,
+            next_id: 0,
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.max_bytes.saturating_sub(self.used_bytes)
+    }
+
+    fn charge(&mut self, bytes: usize) -> Result<(), Woff2Error> {
+        let next = self
+            .used_bytes
+            .checked_add(bytes)
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: self.max_bytes })?;
+        if next > self.max_bytes {
+            return Err(Woff2Error::SizeLimitExceeded { limit: self.max_bytes });
+        }
+        self.used_bytes = next;
+        Ok(())
+    }
+
+    fn charge_untransformed(&mut self, entry_idx: usize, len: usize) -> Result<(), Woff2Error> {
+        if !self.charged_raw[entry_idx] {
+            let padded = round4(len)
+                .ok_or(Woff2Error::SizeLimitExceeded { limit: self.max_bytes })?;
+            self.charge(padded)?;
+            self.charged_raw[entry_idx] = true;
+        }
+        Ok(())
+    }
+
+    fn store_shared(&mut self, bytes: Vec<u8>) -> SharedBlob {
+        let id = self.next_id;
+        self.next_id += 1;
+        SharedBlob {
+            id,
+            data: Rc::from(bytes),
+        }
+    }
+
+    fn get_or_reconstruct_glyf(
+        &mut self,
+        glyf_idx: usize,
+        loca_idx: usize,
+        raw_glyf: &[u8],
+        loca_orig_len: usize,
+    ) -> Result<CachedGlyf, Woff2Error> {
+        let key = (glyf_idx, loca_idx);
+        if let Some(hit) = self.glyf.get(&key) {
+            return Ok(hit.clone());
+        }
+        let remaining = self.remaining();
+        let max_bytes = self.max_bytes;
+        let rg = glyf::reconstruct_glyf_and_loca(raw_glyf, loca_orig_len, remaining)
+            .map_err(|e| map_size_limit(e, max_bytes))?;
+        let glyf_padded = round4(rg.glyf.len())
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+        let loca_padded = round4(rg.loca.len())
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+        let total = glyf_padded
+            .checked_add(loca_padded)
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+        self.charge(total)?;
+        let cached = CachedGlyf {
+            glyf: self.store_shared(rg.glyf),
+            loca: self.store_shared(rg.loca),
+            index_format: rg.index_format,
+            x_mins: Rc::from(rg.x_mins),
+        };
+        self.glyf.insert(key, cached.clone());
+        Ok(cached)
+    }
+
+    fn get_or_reconstruct_hmtx(
+        &mut self,
+        key: HmtxCacheKey,
+        raw_slices: &[&[u8]],
+        cached_glyf: Option<&CachedGlyf>,
+    ) -> Result<SharedBlob, Woff2Error> {
+        if let Some(hit) = self.hmtx.get(&key) {
+            return Ok(hit.clone());
+        }
+        let hhea = raw_slices[key.hhea_idx];
+        let maxp = raw_slices[key.maxp_idx];
+        let extracted_xmins;
+        let x_mins: &[i16] = if let Some(cg) = cached_glyf {
+            &cg.x_mins
+        } else {
+            let head_idx = key
+                .head_idx
+                .ok_or(Woff2Error::InvalidTransform("transformed hmtx requires head"))?;
+            let head = raw_slices[head_idx];
+            if head.len() < 54 || maxp.len() < 6 {
+                return Err(Woff2Error::InvalidTransform("head or maxp too short for hmtx"));
+            }
+            let num_glyphs = usize::from(u16::from_be_bytes([maxp[4], maxp[5]]));
+            let idx_fmt = u16::from_be_bytes([head[50], head[51]]);
+            extracted_xmins = glyf::extract_untransformed_xmins(
+                raw_slices[key.glyf_idx],
+                raw_slices[key.loca_idx],
+                num_glyphs,
+                idx_fmt,
+            )?;
+            &extracted_xmins
+        };
+        let remaining = self.remaining();
+        let max_bytes = self.max_bytes;
+        let hmtx = glyf::reconstruct_hmtx(raw_slices[key.hmtx_idx], hhea, maxp, x_mins, remaining)
+            .map_err(|e| map_size_limit(e, max_bytes))?;
+        let padded = round4(hmtx.len())
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+        self.charge(padded)?;
+        let shared = self.store_shared(hmtx);
+        self.hmtx.insert(key, shared.clone());
+        Ok(shared)
+    }
+
+    fn get_or_build_head(
+        &mut self,
+        head_idx: usize,
+        raw_head: &[u8],
+        glyf_index_format: Option<u16>,
+    ) -> Result<SharedBlob, Woff2Error> {
+        if raw_head.len() < 54 {
+            return Err(Woff2Error::InvalidHeader("head table shorter than 54 bytes"));
+        }
+        let key = (head_idx, glyf_index_format);
+        if let Some(hit) = self.head.get(&key) {
+            return Ok(hit.clone());
+        }
+        let padded = round4(raw_head.len())
+            .ok_or(Woff2Error::SizeLimitExceeded { limit: self.max_bytes })?;
+        self.charge(padded)?;
+        let mut head = raw_head.to_vec();
+        head[8..12].fill(0);
+        if let Some(idx_fmt) = glyf_index_format {
+            head[50..52].copy_from_slice(&(idx_fmt as i16).to_be_bytes());
+        }
+        let shared = self.store_shared(head);
+        self.head.insert(key, shared.clone());
+        Ok(shared)
+    }
+}
+
+#[inline]
+fn map_size_limit(err: Woff2Error, max_bytes: usize) -> Woff2Error {
+    match err {
+        Woff2Error::SizeLimitExceeded { .. } => Woff2Error::SizeLimitExceeded { limit: max_bytes },
+        other => other,
+    }
+}
+
+fn materialize_font_tables<'a>(
     indices: &[usize],
     entries: &[TableEntry],
     raw_slices: &[&'a [u8]],
-    max_bytes: usize,
+    cache: &mut ReconstructionCache,
 ) -> Result<Vec<MaterializedTable<'a>>, Woff2Error> {
     let find_tag = |tag: &[u8; 4]| indices.iter().copied().find(|&i| &entries[i].tag == tag);
     let glyf_idx = find_tag(b"glyf");
@@ -46,73 +263,68 @@ pub(super) fn materialize_font_tables<'a>(
         return Err(Woff2Error::InvalidTransform("glyf and loca transform flags must match"));
     }
 
-    let mut reconstructed_glyf = None;
-    if glyf_transformed {
+    let cached_glyf = if glyf_transformed {
         let g_idx = glyf_idx.ok_or(Woff2Error::InvalidTransform("missing glyf table"))?;
         let l_idx = loca_idx.ok_or(Woff2Error::InvalidTransform("missing loca table"))?;
-        reconstructed_glyf = Some(glyf::reconstruct_glyf_and_loca(
+        Some(cache.get_or_reconstruct_glyf(
+            g_idx,
+            l_idx,
             raw_slices[g_idx],
             entries[l_idx].orig_len,
-            max_bytes,
-        )?);
-    }
-
-    let reconstructed_hmtx = if let Some(h_idx) = hmtx_idx
-        && entries[h_idx].transformed
-    {
-        let hhea = raw_slices[hhea_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires hhea"))?];
-        let maxp = raw_slices[maxp_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires maxp"))?];
-        let x_mins = if let Some(ref rg) = reconstructed_glyf {
-            rg.x_mins.clone()
-        } else {
-            let g_idx = glyf_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires glyf"))?;
-            let l_idx = loca_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires loca"))?;
-            let head = raw_slices[head_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires head"))?];
-            if head.len() < 54 || maxp.len() < 6 {
-                return Err(Woff2Error::InvalidTransform("head or maxp too short for hmtx"));
-            }
-            let num_glyphs = usize::from(u16::from_be_bytes([maxp[4], maxp[5]]));
-            let idx_fmt = u16::from_be_bytes([head[50], head[51]]);
-            glyf::extract_untransformed_xmins(raw_slices[g_idx], raw_slices[l_idx], num_glyphs, idx_fmt)?
-        };
-        Some(glyf::reconstruct_hmtx(raw_slices[h_idx], hhea, maxp, &x_mins, max_bytes)?)
+        )?)
     } else {
         None
     };
 
-    let mut glyf_index_format = reconstructed_glyf.as_ref().map(|r| r.index_format);
-    let (mut glyf_slot, mut loca_slot) = match reconstructed_glyf {
+    let cached_hmtx = if let Some(h_idx) = hmtx_idx
+        && entries[h_idx].transformed
+    {
+        let hhea_i = hhea_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires hhea"))?;
+        let maxp_i = maxp_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires maxp"))?;
+        let g_idx = glyf_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires glyf"))?;
+        let l_idx = loca_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires loca"))?;
+        let head_for_key = if cached_glyf.is_some() {
+            None
+        } else {
+            Some(head_idx.ok_or(Woff2Error::InvalidTransform("transformed hmtx requires head"))?)
+        };
+        let key = HmtxCacheKey {
+            hmtx_idx: h_idx,
+            hhea_idx: hhea_i,
+            maxp_idx: maxp_i,
+            glyf_idx: g_idx,
+            loca_idx: l_idx,
+            head_idx: head_for_key,
+        };
+        Some(cache.get_or_reconstruct_hmtx(key, raw_slices, cached_glyf.as_ref())?)
+    } else {
+        None
+    };
+
+    let glyf_index_format = cached_glyf.as_ref().map(|r| r.index_format);
+    let (mut glyf_slot, mut loca_slot) = match cached_glyf {
         Some(rg) => (Some(rg.glyf), Some(rg.loca)),
         None => (None, None),
     };
-    let mut hmtx_slot = reconstructed_hmtx;
+    let mut hmtx_slot = cached_hmtx;
 
     let mut out = Vec::with_capacity(indices.len());
     for &idx in indices {
         let tag = entries[idx].tag;
         let data = if Some(idx) == glyf_idx
-            && let Some(bytes) = glyf_slot.take()
+            && let Some(blob) = glyf_slot.take()
         {
-            TablePayload::Owned(bytes)
+            TablePayload::Shared(blob)
         } else if Some(idx) == loca_idx
-            && let Some(bytes) = loca_slot.take()
+            && let Some(blob) = loca_slot.take()
         {
-            TablePayload::Owned(bytes)
+            TablePayload::Shared(blob)
         } else if Some(idx) == hmtx_idx
-            && let Some(bytes) = hmtx_slot.take()
+            && let Some(blob) = hmtx_slot.take()
         {
-            TablePayload::Owned(bytes)
+            TablePayload::Shared(blob)
         } else if Some(idx) == head_idx {
-            let raw = raw_slices[idx];
-            if raw.len() < 54 {
-                return Err(Woff2Error::InvalidHeader("head table shorter than 54 bytes"));
-            }
-            let mut head = raw.to_vec();
-            head[8..12].fill(0);
-            if let Some(idx_fmt) = glyf_index_format.take() {
-                head[50..52].copy_from_slice(&(idx_fmt as i16).to_be_bytes());
-            }
-            TablePayload::Owned(head)
+            TablePayload::Shared(cache.get_or_build_head(idx, raw_slices[idx], glyf_index_format)?)
         } else {
             TablePayload::Borrowed(raw_slices[idx])
         };
@@ -126,7 +338,28 @@ pub(super) fn materialize_font_tables<'a>(
     Ok(out)
 }
 
-pub(super) fn assemble_sfnt(
+pub(super) fn assemble_single(
+    flavor: u32,
+    entries: &[TableEntry],
+    raw_slices: &[&[u8]],
+    max_bytes: usize,
+) -> Result<Vec<u8>, Woff2Error> {
+    let header_len = 12usize
+        .checked_add(entries.len().checked_mul(16).ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?)
+        .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
+    let mut cache = ReconstructionCache::new(entries.len(), max_bytes);
+    cache.charge(header_len)?;
+    for (idx, entry) in entries.iter().enumerate() {
+        if !entry.transformed && &entry.tag != b"head" {
+            cache.charge_untransformed(idx, raw_slices[idx].len())?;
+        }
+    }
+    let all_indices: Vec<usize> = (0..entries.len()).collect();
+    let tables = materialize_font_tables(&all_indices, entries, raw_slices, &mut cache)?;
+    assemble_sfnt(flavor, &tables, max_bytes)
+}
+
+fn assemble_sfnt(
     flavor: u32,
     tables: &[MaterializedTable<'_>],
     max_bytes: usize,
@@ -192,22 +425,12 @@ pub(super) fn assemble_collection(
     raw_slices: &[&[u8]],
     max_bytes: usize,
 ) -> Result<Vec<u8>, Woff2Error> {
-    let mut per_font: Vec<Vec<MaterializedTable<'_>>> = Vec::with_capacity(coll.fonts.len());
-    for font in &coll.fonts {
-        per_font.push(materialize_font_tables(
-            &font.table_indices,
-            entries,
-            raw_slices,
-            max_bytes,
-        )?);
-    }
-
     let ttc_header_len = 12usize + coll.fonts.len() * 4 + if coll.version == TTC_V2 { 12 } else { 0 };
     let mut font_offsets = Vec::with_capacity(coll.fonts.len());
     let mut cursor_off = ttc_header_len;
-    for tables in &per_font {
+    for font in &coll.fonts {
         font_offsets.push(cursor_off);
-        let dir_len = 12usize + tables.len() * 16;
+        let dir_len = 12usize + font.table_indices.len() * 16;
         cursor_off = cursor_off
             .checked_add(dir_len)
             .ok_or(Woff2Error::SizeLimitExceeded { limit: max_bytes })?;
@@ -216,13 +439,35 @@ pub(super) fn assemble_collection(
         }
     }
 
-    // Deduplicate identical table payloads across fonts in the collection by entry index.
-    let mut shared_offsets: Vec<Option<(usize, u32, usize)>> = vec![None; entries.len()];
+    let mut cache = ReconstructionCache::new(entries.len(), max_bytes);
+    cache.charge(cursor_off)?;
+    for font in &coll.fonts {
+        for &idx in &font.table_indices {
+            let entry = &entries[idx];
+            if !entry.transformed && &entry.tag != b"head" {
+                cache.charge_untransformed(idx, raw_slices[idx].len())?;
+            }
+        }
+    }
+
+    let mut per_font: Vec<Vec<MaterializedTable<'_>>> = Vec::with_capacity(coll.fonts.len());
+    for font in &coll.fonts {
+        per_font.push(materialize_font_tables(
+            &font.table_indices,
+            entries,
+            raw_slices,
+            &mut cache,
+        )?);
+    }
+
+    // Deduplicate identical table payloads across fonts in the collection.
+    let mut shared_offsets: HashMap<PayloadKey, (usize, u32, usize)> = HashMap::new();
     let mut payloads: Vec<&[u8]> = Vec::new();
     let mut payload_off = cursor_off;
     for tables in &per_font {
         for t in tables {
-            if shared_offsets[t.entry_index].is_some() {
+            let key = t.payload_key();
+            if shared_offsets.contains_key(&key) {
                 continue;
             }
             let slice = t.data.as_slice();
@@ -234,7 +479,7 @@ pub(super) fn assemble_collection(
             if next_off > max_bytes {
                 return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
             }
-            shared_offsets[t.entry_index] = Some((payload_off, opentype_checksum(slice), slice.len()));
+            shared_offsets.insert(key, (payload_off, opentype_checksum(slice), slice.len()));
             payloads.push(slice);
             payload_off = next_off;
         }
@@ -260,7 +505,9 @@ pub(super) fn assemble_collection(
             .map_err(|_| Woff2Error::InvalidCollection("too many tables in collection font"))?;
         write_sfnt_header(&mut out, font.flavor, num_tables);
         for t in tables {
-            let (off, checksum, len) = shared_offsets[t.entry_index]
+            let (off, checksum, len) = shared_offsets
+                .get(&t.payload_key())
+                .copied()
                 .ok_or(Woff2Error::InvalidCollection("missing deduplicated table offset"))?;
             let off32 = u32::try_from(off)
                 .map_err(|_| Woff2Error::SizeLimitExceeded { limit: max_bytes })?;

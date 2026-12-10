@@ -60,6 +60,9 @@ pub(super) fn reconstruct_glyf_and_loca(
     if expected_loca_len != 0 && expected_loca_len != expected_loca {
         return Err(Woff2Error::InvalidTransform("loca origLength disagrees with glyf numGlyphs/indexFormat"));
     }
+    if expected_loca > max_bytes {
+        return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
+    }
 
     let n_contour_size = header.read_u32()? as usize;
     let n_points_size = header.read_u32()? as usize;
@@ -92,7 +95,9 @@ pub(super) fn reconstruct_glyf_and_loca(
     let mut bbox_cursor = Cursor::new(&bbox_bytes[bitmap_len..]);
 
     let align = if index_format == 0 { 2 } else { 4 };
-    let mut glyf_out = Vec::with_capacity(data.len().min(256 * 1024));
+    let mut glyf_out = Vec::with_capacity(
+        data.len().min(256 * 1024).min(max_bytes.saturating_sub(expected_loca)),
+    );
     let mut offsets: Vec<usize> = Vec::with_capacity(num_glyphs + 1);
     let mut x_mins: Vec<i16> = Vec::with_capacity(num_glyphs);
     let mut points: Vec<(i32, i32, bool)> = Vec::new();
@@ -250,7 +255,7 @@ pub(super) fn reconstruct_glyf_and_loca(
             return Err(Woff2Error::InvalidTransform("invalid negative contour count"));
         }
 
-        if glyf_out.len() > max_bytes {
+        if glyf_out.len().saturating_add(expected_loca) > max_bytes {
             return Err(Woff2Error::SizeLimitExceeded { limit: max_bytes });
         }
     }

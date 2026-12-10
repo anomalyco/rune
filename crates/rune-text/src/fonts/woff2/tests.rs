@@ -50,21 +50,21 @@ fn brotli_stored(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() + 8);
     let mut bit_buf: u64 = 0;
     let mut bit_cnt: u32 = 0;
-    let mut push = |val: u64, n: u32| {
-        bit_buf |= val << bit_cnt;
-        bit_cnt += n;
-        while bit_cnt >= 8 {
-            out.push((bit_buf & 0xFF) as u8);
-            bit_buf >>= 8;
-            bit_cnt -= 8;
+    fn push(out: &mut Vec<u8>, bit_buf: &mut u64, bit_cnt: &mut u32, val: u64, n: u32) {
+        *bit_buf |= val << *bit_cnt;
+        *bit_cnt += n;
+        while *bit_cnt >= 8 {
+            out.push((*bit_buf & 0xFF) as u8);
+            *bit_buf >>= 8;
+            *bit_cnt -= 8;
         }
-    };
-    push(0, 1); // WBITS = 16
+    }
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 1); // WBITS = 16
     if !data.is_empty() {
-        push(0, 1); // ISLAST = 0
-        push(0, 2); // MNIBBLES = 4 (16-bit MLEN)
-        push((data.len() - 1) as u64, 16);
-        push(1, 1); // ISUNCOMPRESSED = 1
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 1); // ISLAST = 0
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 0, 2); // MNIBBLES = 4 (16-bit MLEN)
+        push(&mut out, &mut bit_buf, &mut bit_cnt, (data.len() - 1) as u64, 16);
+        push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISUNCOMPRESSED = 1
         if bit_cnt > 0 {
             out.push((bit_buf & 0xFF) as u8);
             bit_buf = 0;
@@ -72,8 +72,8 @@ fn brotli_stored(data: &[u8]) -> Vec<u8> {
         }
         out.extend_from_slice(data);
     }
-    push(1, 1); // ISLAST = 1
-    push(1, 1); // ISLASTEMPTY = 1
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISLAST = 1
+    push(&mut out, &mut bit_buf, &mut bit_cnt, 1, 1); // ISLASTEMPTY = 1
     if bit_cnt > 0 {
         out.push((bit_buf & 0xFF) as u8);
     }
@@ -478,4 +478,150 @@ fn rejects_malformed_corrupt_and_oversized_woff2_inputs() {
 
     // Ensure default limit matches `MAX_FONT_BYTES` (64 MiB).
     assert_eq!(MAX_WOFF2_DECOMPRESSED_BYTES, 64 * 1024 * 1024);
+}
+
+/// Builds a transformed `glyf` table with `num_glyphs` (`>= 2`): glyph 0 empty and glyphs
+/// `1..num_glyphs` simple triangles (`xMin = 100`), suitable for testing multi-font TTC sharing
+/// and cumulative memory limits.
+fn transformed_glyf_with_triangles(num_glyphs: u16) -> Vec<u8> {
+    assert!(num_glyphs >= 2);
+    let tri_count = usize::from(num_glyphs - 1);
+    let mut n_contour = Vec::with_capacity(usize::from(num_glyphs) * 2);
+    n_contour.extend_from_slice(&0i16.to_be_bytes());
+    for _ in 0..tri_count {
+        n_contour.extend_from_slice(&1i16.to_be_bytes());
+    }
+    let n_points = vec![3u8; tri_count];
+    let mut flags = Vec::with_capacity(tri_count * 3);
+    let mut glyph_stream = Vec::with_capacity(tri_count * 6);
+    for _ in 0..tri_count {
+        flags.extend_from_slice(&[11u8, 11u8, 122u8]);
+        glyph_stream.extend_from_slice(&[100u8, 200u8, 0x06, 0x41, 0xF4, 0u8]);
+    }
+    let bitmap_len = usize::from(num_glyphs).div_ceil(32) * 4;
+    let bbox_stream = vec![0u8; bitmap_len];
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0u16.to_be_bytes()); // reserved
+    out.extend_from_slice(&0u16.to_be_bytes()); // optionFlags
+    out.extend_from_slice(&num_glyphs.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes()); // indexFormat = 0 (short loca)
+    for len in [
+        n_contour.len(),
+        n_points.len(),
+        flags.len(),
+        glyph_stream.len(),
+        0usize,
+        bbox_stream.len(),
+        0usize,
+    ] {
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+    }
+    out.extend_from_slice(&n_contour);
+    out.extend_from_slice(&n_points);
+    out.extend_from_slice(&flags);
+    out.extend_from_slice(&glyph_stream);
+    out.extend_from_slice(&bbox_stream);
+    out
+}
+
+#[test]
+fn collection_shares_transformed_tables_and_enforces_cumulative_budget() {
+    let num_glyphs: u16 = 250;
+    let head = minimal_head(0);
+    let hhea = minimal_hhea(1);
+    let maxp = minimal_maxp(num_glyphs);
+    let glyf = transformed_glyf_with_triangles(num_glyphs);
+    let loca_orig_len = u32::from(num_glyphs + 1) * 2;
+    let hmtx_orig_len = 4 + u32::from(num_glyphs - 1) * 2;
+    let mut hmtx = vec![0x03u8]; // reconstruct both proportional & monospace LSBs from glyf xMin
+    hmtx.extend_from_slice(&600u16.to_be_bytes());
+
+    // 200 fonts all sharing the exact same transformed glyf/loca/hmtx entries.
+    // Rebuilding per font without sharing would exceed 1 MiB; shared output fits under 32 KiB.
+    let num_fonts: u8 = 200;
+    let mut coll = Vec::new();
+    coll.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // TTC v1
+    coll.push(num_fonts);
+    for _ in 0..num_fonts {
+        coll.push(6); // head, hhea, hmtx, maxp, glyf, loca
+        coll.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        coll.extend_from_slice(&[0, 1, 2, 3, 4, 5]);
+    }
+
+    let woff2 = build_woff2(
+        0x7474_6366, // "ttcf"
+        512,         // forged small totalSfntSize to verify actual output bounds
+        &[
+            (1, None, head.len() as u32, None, &head),
+            (2, None, hhea.len() as u32, None, &hhea),
+            (3 | (1 << 6), None, hmtx_orig_len, Some(hmtx.len() as u32), &hmtx),
+            (4, None, maxp.len() as u32, None, &maxp),
+            (10, None, 8192, Some(glyf.len() as u32), &glyf),
+            (11, None, loca_orig_len, Some(0), &[]),
+        ],
+        &coll,
+        None,
+    );
+
+    let tight_limit = 32 * 1024;
+    let ttc = decode_woff2_with_limit(&woff2, tight_limit)
+        .expect("200-font shared transformed TTC must decode within tight 32 KiB cap");
+    assert_eq!(&ttc[0..4], b"ttcf");
+    assert!(ttc.len() <= tight_limit);
+
+    for face_idx in [0u32, u32::from(num_fonts - 1)] {
+        let face = FontRef::from_index(&ttc, face_idx).expect("shared TTC face must parse");
+        let hmtx_bytes = face.table_data(Tag::new(b"hmtx")).expect("hmtx present");
+        assert_eq!(hmtx_bytes.as_bytes().len(), hmtx_orig_len as usize);
+        assert_eq!(u16::from_be_bytes([hmtx_bytes.as_bytes()[0], hmtx_bytes.as_bytes()[1]]), 600);
+        assert_eq!(i16::from_be_bytes([hmtx_bytes.as_bytes()[4], hmtx_bytes.as_bytes()[5]]), 100);
+        let mut pen = RecordPen::default();
+        face.outline_glyphs()
+            .get(GlyphId::new(1))
+            .expect("triangle glyph present")
+            .draw(DrawSettings::unhinted(Size::unscaled(), LocationRef::default()), &mut pen)
+            .expect("shared triangle glyph must draw");
+        assert!(!pen.0.is_empty());
+    }
+
+    // Reducing max_bytes by a single byte below the deduplicated output size must fail cleanly.
+    let over_by_one = ttc.len() - 1;
+    assert_eq!(
+        decode_woff2_with_limit(&woff2, over_by_one),
+        Err(Woff2Error::SizeLimitExceeded { limit: over_by_one }),
+    );
+
+    // 4 fonts with DISTINCT transformed glyf/loca entries (each ~6.5 KiB < 16 KiB individually,
+    // ~26 KiB cumulatively) must fail cleanly before exceeding max_bytes = 16 KiB.
+    let mut distinct_coll = Vec::new();
+    distinct_coll.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+    distinct_coll.push(4);
+    for i in 0u8..4 {
+        distinct_coll.push(4); // head(0), maxp(1), glyf(2+2i), loca(3+2i)
+        distinct_coll.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+        distinct_coll.extend_from_slice(&[0, 1, 2 + 2 * i, 3 + 2 * i]);
+    }
+    let distinct_woff2 = build_woff2(
+        0x7474_6366,
+        512,
+        &[
+            (1, None, head.len() as u32, None, &head),
+            (4, None, maxp.len() as u32, None, &maxp),
+            (10, None, 8192, Some(glyf.len() as u32), &glyf),
+            (11, None, loca_orig_len, Some(0), &[]),
+            (10, None, 8192, Some(glyf.len() as u32), &glyf),
+            (11, None, loca_orig_len, Some(0), &[]),
+            (10, None, 8192, Some(glyf.len() as u32), &glyf),
+            (11, None, loca_orig_len, Some(0), &[]),
+            (10, None, 8192, Some(glyf.len() as u32), &glyf),
+            (11, None, loca_orig_len, Some(0), &[]),
+        ],
+        &distinct_coll,
+        None,
+    );
+    assert_eq!(
+        decode_woff2_with_limit(&distinct_woff2, 16 * 1024),
+        Err(Woff2Error::SizeLimitExceeded { limit: 16 * 1024 }),
+    );
 }

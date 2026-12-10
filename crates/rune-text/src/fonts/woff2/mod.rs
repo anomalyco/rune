@@ -163,9 +163,7 @@ pub fn decode_woff2_with_limit(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>
     if let Some(coll) = collection {
         sfnt::assemble_collection(&coll, &entries, &raw_slices, max_bytes)
     } else {
-        let all_indices: Vec<usize> = (0..entries.len()).collect();
-        let tables = sfnt::materialize_font_tables(&all_indices, &entries, &raw_slices, max_bytes)?;
-        sfnt::assemble_sfnt(header.flavor, &tables, max_bytes)
+        sfnt::assemble_single(header.flavor, &entries, &raw_slices, max_bytes)
     }
 }
 
@@ -409,7 +407,7 @@ fn parse_collection_directory(
         if !is_single_flavor(flavor) {
             return Err(Woff2Error::InvalidCollection("unsupported collection font flavor"));
         }
-        let mut indices = Vec::with_capacity(usize::from(num_tables));
+        let mut indices: Vec<usize> = Vec::with_capacity(usize::from(num_tables));
         for _ in 0..num_tables {
             let idx = usize::from(cur.read_255_u16()?);
             if idx >= total_tables {
