@@ -19,6 +19,8 @@ mod chrome_tests;
 mod coverage;
 #[cfg(test)]
 mod coverage_tests;
+#[cfg(test)]
+mod pose_focus_hold_tests;
 mod fallback;
 pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]

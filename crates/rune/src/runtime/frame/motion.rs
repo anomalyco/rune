@@ -75,6 +75,23 @@ impl RuntimeCore {
         self.wake_for_motion(at);
     }
 
+    /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
+    /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
+    pub(in crate::runtime) fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
+        let Some(due) = due else {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        };
+        self.paint.note_cycle_other_deadline();
+        if !self.frame.live.visible() || self.time_scale <= 0.0 {
+            self.motion.set_scroll_hold_wake(None);
+            return;
+        }
+        let at = self.t + (due - self.clock).max(0.0) * self.time_scale as f64;
+        let wake = self.clock + (at - self.t).max(0.0) / self.time_scale as f64;
+        self.motion.set_scroll_hold_wake(Some((wake, at)));
+    }
+
     pub(in crate::runtime) fn catch_up_motion(&mut self, dt: f64) {
         let step = dt * self.time_scale as f64;
         self.t += step;
@@ -306,7 +323,7 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() { self.wake_for_icon_anim(at); }
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
-        if let Some(due) = hold_wake { self.wake_for_clock(due); }
+        if hold_wake.is_some() { self.wake_for_scroll_hold(hold_wake); }
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);

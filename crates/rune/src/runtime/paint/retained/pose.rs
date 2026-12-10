@@ -137,6 +137,19 @@ impl RuntimeCore {
             return false;
         }
 
+        // Keep the scroll hover-hold wake in sync with `st.hand_moved(now)` so active `PoseOnly`
+        // wheel bursts slide the trailing hover-resolve deadline forward instead of expiring the
+        // stale deadline from the arming frame 100 ms into a continuous scroll gesture.
+        if moved {
+            let earliest_hold_due = self
+                .scroll
+                .scrolls
+                .values()
+                .flat_map(|st| [st.nudge.due(), st.hand.due()])
+                .flatten()
+                .min_by(f64::total_cmp);
+            self.wake_for_scroll_hold(earliest_hold_due);
+        }
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return false;
         };
@@ -286,7 +299,13 @@ impl RuntimeCore {
             return Err(PoseRejectReason::DragOrResizeActive);
         }
         let now_clock = self.now_clock();
-        let timer_or_loop_due = self.caret_blink_eligible()
+        let caret_blink_due = self.edit.caret_blink.is_pulsing()
+            || self
+                .edit
+                .caret_blink
+                .due()
+                .is_some_and(|(_, due)| due <= now_clock);
+        let timer_or_loop_due = caret_blink_due
             || self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
             || self
                 .poll_wake_deadline()
