@@ -1,0 +1,88 @@
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, Tx, col, row, text};
+
+use super::*;
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == key { return Some(v); }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+#[test]
+fn flatten_visible_computes_depth_and_sibling_positions() {
+    let children: [&[usize]; 5] = [&[1, 2, 3], &[], &[], &[], &[]];
+    let flat = flatten_visible(&[0, 4], |n| children[n], |n| n == 0, |n| n != 2);
+    assert_eq!(
+        flat,
+        vec![
+            VisibleTreeRow { node: 0, depth: 0, pos_in_set: 1, set_size: 2 },
+            VisibleTreeRow { node: 1, depth: 1, pos_in_set: 1, set_size: 2 },
+            VisibleTreeRow { node: 3, depth: 1, pos_in_set: 2, set_size: 2 },
+            VisibleTreeRow { node: 4, depth: 0, pos_in_set: 2, set_size: 2 },
+        ]
+    );
+}
+
+#[test]
+fn tree_state_keyboard_expand_child_collapse_parent_home_end_and_typeahead() {
+    let mut st = TreeState::new();
+    assert!(st.insert(None, "src".into(), true));
+    assert!(st.insert(Some("src"), "alpha.rs".into(), false));
+    assert!(st.insert(Some("src"), "beta.rs".into(), false));
+    assert!(st.insert(None, "readme".into(), false));
+    let labels = ["src", "alpha.rs", "beta.rs", "readme"];
+    let mut tx = Tx::default();
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+
+    assert_eq!(st.handle_key(&key(Key::Home), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("src"));
+    assert_eq!(st.visible_len(), 2);
+
+    assert_eq!(st.handle_key(&key(Key::Right), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert!(st.is_expanded("src"));
+    assert_eq!(st.visible_len(), 4);
+    assert_eq!(st.sibling_position(1), Some((1, 2)));
+    assert_eq!(st.sibling_position(2), Some((2, 2)));
+
+    assert_eq!(st.handle_key(&key(Key::Right), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("alpha.rs"));
+
+    assert_eq!(st.handle_key(&key(Key::Text("b".into())), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("beta.rs"));
+
+    assert_eq!(
+        st.handle_key(&key(Key::Enter), &|i| labels[i], &mut tx),
+        TreeKey::Open("beta.rs".into())
+    );
+
+    assert_eq!(st.handle_key(&key(Key::Left), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("src"));
+    assert_eq!(st.handle_key(&key(Key::Left), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert!(!st.is_expanded("src"));
+
+    assert_eq!(st.handle_key(&key(Key::End), &|i| labels[i], &mut tx), TreeKey::Handled);
+    assert_eq!(st.cursor(), Some("readme"));
+}
+
+#[test]
+fn aria_tree_and_tree_item_wire_level_expanded_selected_and_set_pos() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let folder = TreeRow::new("src", 0).expanded(Some(true)).selected(false);
+        let file = TreeRow::new("lib", 1).selected(true);
+        aria_tree(col().key("files"), Some("Files"), true, Some("lib"))
+            .child(TreeItemAria::from_row(&folder).label("src").position(1, 2).apply(row().key("src").size(100.0, 20.0).child(text("src"))))
+            .child(TreeItemAria::from_row(&file).label("lib.rs").position(1, 1).apply(row().key("lib").size(100.0, 20.0).child(text("lib.rs"))))
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 80.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let root = find_a11y(&tree, "files").expect("tree root");
+    assert_eq!(root["role"], "tree");
+    assert_eq!(root["activeDescendant"], "lib");
+    let src = find_a11y(&tree, "src").expect("src item");
+    assert_eq!(src["role"], "tree-item");
+    assert_eq!(src["level"], 1);
+    assert_eq!(src["position"], 1);
+    let lib = find_a11y(&tree, "lib").expect("lib item");
+    assert_eq!(lib["level"], 2);
+}
