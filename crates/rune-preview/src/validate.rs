@@ -73,10 +73,7 @@ impl PreviewManifest {
             return Err("viewport_widths length must match viewports length".to_owned());
         }
         if self.actions.len() > MAX_ACTIONS {
-            return Err(format!(
-                "actions length {} exceeds maximum {MAX_ACTIONS}",
-                self.actions.len()
-            ));
+            return Err(len_exceeds_max_err_cold("actions", self.actions.len(), MAX_ACTIONS));
         }
         for action in &self.actions {
             if !(action.t_secs.is_finite() && (0.0..=86_400.0).contains(&action.t_secs)) {
@@ -90,10 +87,7 @@ impl PreviewManifest {
             check_opt_text("action.detail", action.detail.as_deref())?;
         }
         if self.assets.len() > MAX_ASSETS {
-            return Err(format!(
-                "assets length {} exceeds maximum {MAX_ASSETS}",
-                self.assets.len()
-            ));
+            return Err(len_exceeds_max_err_cold("assets", self.assets.len(), MAX_ASSETS));
         }
         let mut asset_paths = BTreeSet::new();
         let mut asset_paths_lower = BTreeSet::new();
@@ -233,10 +227,7 @@ impl PreviewManifest {
 
     fn validate_handoff_and_notes(&self) -> Result<(), String> {
         if self.handoff.len() > MAX_VIEWPORTS {
-            return Err(format!(
-                "handoff length {} exceeds maximum {MAX_VIEWPORTS}",
-                self.handoff.len()
-            ));
+            return Err(len_exceeds_max_err_cold("handoff", self.handoff.len(), MAX_VIEWPORTS));
         }
         for m in &self.handoff {
             if m.viewport_width_px == 0 {
@@ -249,10 +240,7 @@ impl PreviewManifest {
             check_opt_non_neg_finite("handoff.first_present_ms", m.first_present_ms)?;
         }
         if self.notes.len() > MAX_NOTES {
-            return Err(format!(
-                "notes length {} exceeds maximum {MAX_NOTES}",
-                self.notes.len()
-            ));
+            return Err(len_exceeds_max_err_cold("notes", self.notes.len(), MAX_NOTES));
         }
         for note in &self.notes {
             check_bounded_text("notes[]", note)?;
@@ -371,34 +359,56 @@ impl PreviewManifest {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn len_exceeds_max_err_cold(field: &str, len: usize, max: usize) -> String {
+    format!("{field} length {len} exceeds maximum {max}")
+}
+
 fn require_asset(known: &BTreeSet<&str>, field: &str, path: &str) -> Result<(), String> {
     if !is_safe_relative_asset_path(path) {
-        return Err(format!("{field} has unsafe relative asset path {path:?}"));
+        return Err(asset_ref_err_cold(field, "has unsafe relative asset path", path));
     }
     if !known.contains(path) {
-        return Err(format!("{field} references missing asset {path:?}"));
+        return Err(asset_ref_err_cold(field, "references missing asset", path));
     }
     Ok(())
 }
 
+#[cold]
+#[inline(never)]
+fn asset_ref_err_cold(field: &str, what: &str, path: &str) -> String {
+    format!("{field} {what} {path:?}")
+}
+
 fn check_non_empty_text(field: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
-        return Err(format!("{field} must not be empty"));
+        return Err(field_err_cold(field, "must not be empty"));
     }
     check_bounded_text(field, value)
 }
 
 fn check_bounded_text(field: &str, value: &str) -> Result<(), String> {
     if value.len() > MAX_TEXT_FIELD_BYTES {
-        return Err(format!(
-            "{field} length {} exceeds limit {MAX_TEXT_FIELD_BYTES}",
-            value.len()
-        ));
+        return Err(text_too_long_err_cold(field, value.len()));
     }
     if value.contains('\0') {
-        return Err(format!("{field} must not contain NUL bytes"));
+        return Err(field_err_cold(field, "must not contain NUL bytes"));
     }
     Ok(())
+}
+
+/// `{field} {what}` for rejected manifest text fields, outlined off the validation fast path.
+#[cold]
+#[inline(never)]
+fn field_err_cold(field: &str, what: &str) -> String {
+    [field, " ", what].concat()
+}
+
+#[cold]
+#[inline(never)]
+fn text_too_long_err_cold(field: &str, len: usize) -> String {
+    format!("{field} length {len} exceeds limit {MAX_TEXT_FIELD_BYTES}")
 }
 
 fn check_opt_text(field: &str, value: Option<&str>) -> Result<(), String> {

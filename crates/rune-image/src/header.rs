@@ -77,15 +77,39 @@ fn max_dims(a: (u32, u32), b: (u32, u32)) -> (u32, u32) {
 
 pub(crate) fn check_dimensions(w: u32, h: u32, limits: ImageLimits) -> Result<(), ImageError> {
     if w == 0 || h == 0 {
-        return Err(ImageError(format!("{w}×{h} has zero dimension")));
+        return Err(dims_err_cold(w, h, "has zero dimension"));
     }
     if w > limits.max_side() || h > limits.max_side() {
-        return Err(ImageError(format!("{w}×{h} is over {} pixels a side", limits.max_side())));
+        return Err(over_side_err_cold(w, h, limits.max_side()));
     }
     if !limits.fits(w, h, 4) {
-        return Err(ImageError(format!("{w}×{h} exceeds maximum decoded size")));
+        return Err(dims_err_cold(w, h, "exceeds maximum decoded size"));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn dims_err_cold(w: u32, h: u32, what: &str) -> ImageError {
+    ImageError(format!("{w}×{h} {what}"))
+}
+
+#[cold]
+#[inline(never)]
+fn over_side_err_cold(w: u32, h: u32, max_side: u32) -> ImageError {
+    ImageError(format!("{w}×{h} is over {max_side} pixels a side"))
+}
+
+#[cold]
+#[inline(never)]
+fn avis_frames_err_cold() -> ImageError {
+    ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit"))
+}
+
+#[cold]
+#[inline(never)]
+fn avis_duration_err_cold() -> ImageError {
+    ImageError(format!("AVIF sequence duration exceeds {MAX_AVIS_DURATION_SECS}s limit"))
 }
 
 fn check_png(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
@@ -475,9 +499,7 @@ fn check_avis_duration(timescale: u32, duration: u64) -> Result<(), ImageError> 
     }
     let max_ticks = u128::from(timescale) * u128::from(MAX_AVIS_DURATION_SECS);
     if u128::from(duration) > max_ticks {
-        return Err(ImageError(format!(
-            "AVIF sequence duration exceeds {MAX_AVIS_DURATION_SECS}s limit"
-        )));
+        return Err(avis_duration_err_cold());
     }
     Ok(())
 }
@@ -597,13 +619,11 @@ fn check_avis_track(data: &[u8], limits: ImageLimits) -> Result<Option<(u32, u32
     let frames = stsz_frames.ok_or_else(invalid)?;
     let (stts_frames, total_ticks) = stts.ok_or_else(invalid)?;
     if frames == 0 || frames > MAX_AVIS_FRAMES || stts_frames == 0 || stts_frames > MAX_AVIS_FRAMES {
-        return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
+        return Err(avis_frames_err_cold());
     }
     let max_ticks = u128::from(ts) * u128::from(MAX_AVIS_DURATION_SECS);
     if total_ticks > max_ticks {
-        return Err(ImageError(format!(
-            "AVIF sequence duration exceeds {MAX_AVIS_DURATION_SECS}s limit"
-        )));
+        return Err(avis_duration_err_cold());
     }
     Ok(Some(dims))
 }
@@ -641,7 +661,7 @@ fn check_avis_stbl(
                 let sample_size = be_u32(head, 4).ok_or_else(invalid)?;
                 let sample_count = be_u32(head, 8).ok_or_else(invalid)?;
                 if sample_count == 0 || sample_count > MAX_AVIS_FRAMES {
-                    return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
+                    return Err(avis_frames_err_cold());
                 }
                 if sample_size == 0 {
                     let needed = (sample_count as usize).checked_mul(4)
@@ -655,7 +675,7 @@ fn check_avis_stbl(
                 let head = payload.get(..8).ok_or_else(invalid)?;
                 let entry_count = be_u32(head, 4).ok_or_else(invalid)?;
                 if entry_count == 0 || entry_count > MAX_AVIS_FRAMES {
-                    return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
+                    return Err(avis_frames_err_cold());
                 }
                 let table = payload.get(8..).ok_or_else(invalid)?;
                 let needed = (entry_count as usize).checked_mul(8).ok_or_else(invalid)?;
@@ -667,7 +687,7 @@ fn check_avis_stbl(
                     let delta = be_u32(chunk, 4).ok_or_else(invalid)?;
                     total_frames = total_frames.saturating_add(count);
                     if total_frames > MAX_AVIS_FRAMES {
-                        return Err(ImageError(format!("AVIF sequence exceeds {MAX_AVIS_FRAMES} frame limit")));
+                        return Err(avis_frames_err_cold());
                     }
                     total_ticks = total_ticks.saturating_add(u128::from(count) * u128::from(delta));
                 }

@@ -280,8 +280,8 @@ pub(crate) fn draw(g: &Gantt, paint: &DiagramStyle) -> Option<Scene> {
     let small = small(paint);
     let bold = bold(small);
     let w = room(paint);
-    let rows: Vec<&Task> = g.tasks.iter().filter(|t| !t.tags.vert).collect();
-    let marks: Vec<&Task> = g.tasks.iter().filter(|t| t.tags.vert).collect();
+    // One pass splits vertical markers from bar rows, keeping each side in source order.
+    let (marks, rows): (Vec<&Task>, Vec<&Task>) = g.tasks.iter().partition(|t| t.tags.vert);
     let used: Vec<usize> = {
         let mut v: Vec<usize> = rows.iter().filter_map(|t| t.section).collect();
         v.dedup();
