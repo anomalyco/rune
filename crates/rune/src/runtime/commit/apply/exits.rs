@@ -745,7 +745,7 @@ pub(super) fn retire_removed_nodes(
                 input.edit.conceal();
                 if was_revealed && let Some(tn) = old.text_node.as_deref_mut() {
                     let spec = &mut tn.spec;
-                    spec.replace_content(input.edit.display().0);
+                    spec.replace_content(input.edit.display().0.into());
                     if input.edit.is_hidden_multiline() { spec.wrap = false; }
                     let w = (old.local.w - old_ins[0] - old_ins[2]).max(0.0);
                     let wrap = spec.wrap.then_some(w * scale);

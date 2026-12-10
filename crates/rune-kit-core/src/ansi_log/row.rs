@@ -201,7 +201,7 @@ impl RowLook {
     }
 }
 
-pub(super) fn build_styled_text(content: impl Into<String>, resolved: AnsiResolved) -> El {
+pub(super) fn build_styled_text(content: impl rune::IntoTextStr, resolved: AnsiResolved) -> El {
     let mut el = if resolved.spans.is_empty() {
         text(content)
     } else {

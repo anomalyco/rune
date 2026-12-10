@@ -367,7 +367,7 @@ impl timer_wake::FrameState {
                                     .flatten()
                                     .unwrap_or((None, None));
                                 rare.live_placeholder = Some(Box::new(crate::runtime::types::LivePlaceholder {
-                                    content: spec.content.clone(),
+                                    content: spec.content.as_str().to_owned(),
                                     shape: spec.shape(),
                                     inline_boxes: spec.cold.inline_boxes.clone(),
                                     single_line_size,
@@ -378,7 +378,7 @@ impl timer_wake::FrameState {
                             let old_metrics = (can_reflow && !is_fixed_box && tn.epoch == cur_epoch && cold.elided.is_none())
                                 .then(|| single_line_metrics(tn.layout.as_ref(), spec, scale))
                                 .flatten();
-                            spec.replace_content(live_text.to_string());
+                            spec.replace_content(crate::el::TextStr::from(&*live_text));
                             spec.remap_inline_boxes_for_live();
                             spec.apply_case();
                             node_text_changed = true;

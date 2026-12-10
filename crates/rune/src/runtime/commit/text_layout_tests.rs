@@ -71,7 +71,7 @@ fn elision_inline_boxes_shift_after_empty_cut_before_content_end() {
     // End-to-end Parley layout on `drawn` with the remapped inline boxes must not panic on UTF-8
     // boundaries and must place all 5 inline boxes.
     let mut ts = TextSystem::default();
-    let mut spec = TextSpec::new(content.to_owned());
+    let mut spec = TextSpec::new(content.into());
     spec.cold.inline_boxes = boxes.to_vec();
     let input = spec.as_text_input(2.0, false);
     let mut span_buf = Vec::new();

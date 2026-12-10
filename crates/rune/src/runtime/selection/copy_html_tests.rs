@@ -3,7 +3,7 @@ use crate::el::TextSpec;
 use crate::{Color, Cx, El, Env, Link, Runtime, Span, col, rich};
 
 fn color_runs_spec(lines: usize) -> TextSpec {
-    let mut spec = TextSpec::new("AB\n".repeat(lines));
+    let mut spec = TextSpec::new("AB\n".repeat(lines).into());
     spec.spans = (0..lines)
         .flat_map(|i| [
             Span::new(3 * i, 3 * i + 1).color(Color::BLACK),
@@ -31,7 +31,7 @@ fn overlapping_markup_spans_match_existing_html_byte_for_byte() {
     // Bytes: "0123456789" (0..10), "<&>\"\n" (10..15), "xy" (15..17), "é" (17..19), "あ" (19..22), "z" (22..23).
     let content = "0123456789<&>\"\nxyéあz".to_owned();
     let len = content.len();
-    let mut spec = TextSpec::new(content);
+    let mut spec = TextSpec::new(content.into());
     spec.spans = vec![
         // Overlapping bold (0..8), italic (4..12), mono (6..15), and a second bold (10..19).
         Span::new(0, 8).bold(),
@@ -42,7 +42,7 @@ fn overlapping_markup_spans_match_existing_html_byte_for_byte() {
         Span::new(0, len).weight(500.0),
         // Span covering multi-byte UTF-8 characters.
         Span::new(17, len).italic(),
-    ];
+    ].into();
     spec.cold.strikes = vec![(2, 10, None), (15, len as u32, Some(Color::BLACK))];
     // Non-URL link at index 0 shadows URL link at index 1 on their overlap (0..4).
     spec.cold.links = vec![
@@ -109,15 +109,17 @@ fn overlapping_markup_spans_match_existing_html_byte_for_byte() {
 fn many_overlapping_markup_spans_sweep_linearly() {
     let n = 512;
     let content = "a".repeat(n + 4);
-    let mut spec = TextSpec::new(content);
+    let mut spec = TextSpec::new(content.into());
+    let mut spans = Vec::with_capacity(n);
     for i in 0..n {
         let sp = match i % 3 {
             0 => Span::new(i, i + 4).bold(),
             1 => Span::new(i, i + 4).italic(),
             _ => Span::new(i, i + 4).mono(),
         };
-        spec.spans.push(sp);
+        spans.push(sp);
     }
+    spec.spans = spans.into();
     let span_count = spec.spans.len();
     let (html, visits) = count_span_visits(|| inline_html(&spec, 0, spec.content.len()));
 
@@ -137,7 +139,7 @@ fn many_overlapping_markup_spans_sweep_linearly() {
 #[test]
 fn base_style_redacted_uncopied_and_non_char_boundary_spans() {
     // Heading base weight (>= 600) suppresses <strong>; italic base suppresses <em>.
-    let mut heading = TextSpec::new("Hello world".to_owned());
+    let mut heading = TextSpec::new("Hello world".into());
     let mut st = heading.style;
     st.weight = 700.0;
     st.italic = true;
@@ -146,42 +148,42 @@ fn base_style_redacted_uncopied_and_non_char_boundary_spans() {
         Span::new(0, 5).bold(),
         Span::new(0, 11).italic(),
         Span::new(6, 11).mono(),
-    ];
+    ].into();
     let (html, visits) = count_span_visits(|| inline_html(&heading, 0, heading.content.len()));
     assert_eq!(html, "Hello <code>world</code>");
     assert!(visits <= 3 * heading.spans.len());
 
     // Paint-only spans inside a bold span add no extra boundaries.
-    let mut painted_bold = TextSpec::new("abcdef".to_owned());
+    let mut painted_bold = TextSpec::new("abcdef".into());
     painted_bold.spans = vec![
         Span::new(0, 6).bold(),
         Span::new(0, 2).color(Color::BLACK),
         Span::new(2, 4).bg(Color::WHITE, 2.0),
         Span::new(4, 6).underline(Color::BLACK).size(16.0),
-    ];
+    ].into();
     let (html, visits) = count_span_visits(|| inline_html(&painted_bold, 0, painted_bold.content.len()));
     assert_eq!(html, "<strong>abcdef</strong>");
     assert!(visits <= painted_bold.spans.len() + 2);
 
     // Redacted text emits nothing.
-    let mut secret = TextSpec::new("secret".to_owned());
+    let mut secret = TextSpec::new("secret".into());
     secret.redacted = true;
-    secret.spans = vec![Span::new(0, 6).bold()];
+    secret.spans = vec![Span::new(0, 6).bold()].into();
     assert_eq!(inline_html(&secret, 0, 6), "");
 
     // Uncopied slice inside a link does not split or close the link prematurely.
-    let mut uncopied = TextSpec::new("ab_cd".to_owned());
+    let mut uncopied = TextSpec::new("ab_cd".into());
     uncopied.cold.uncopied = vec![(2, 3)];
     uncopied.cold.links = vec![Link::new(0..5, "https://example.com")];
-    uncopied.spans = vec![Span::new(0, 2).bold(), Span::new(3, 5).bold()];
+    uncopied.spans = vec![Span::new(0, 2).bold(), Span::new(3, 5).bold()].into();
     assert_eq!(
         inline_html(&uncopied, 0, 5),
         "<a href=\"https://example.com\"><strong>ab</strong><strong>cd</strong></a>",
     );
 
     // Non-char-boundary span endpoints never panic or underflow.
-    let mut utf8 = TextSpec::new("éé".to_owned());
-    utf8.spans = vec![Span::new(1, 3).bold(), Span::new(1, 4).italic()];
+    let mut utf8 = TextSpec::new("éé".into());
+    utf8.spans = vec![Span::new(1, 3).bold(), Span::new(1, 4).italic()].into();
     assert_eq!(inline_html(&utf8, 0, utf8.content.len()), "éé");
 }
 
@@ -220,7 +222,7 @@ fn runtime_copy_html_matches_selectable_rich_text() {
 #[test]
 fn a_copied_link_goes_where_its_href_says_and_never_to_a_file() {
     let html = |link: Link| {
-        let mut spec = TextSpec::new("see docs".to_owned());
+        let mut spec = TextSpec::new("see docs".into());
         spec.cold.links = vec![link];
         inline_html(&spec, 0, 8)
     };
@@ -267,8 +269,8 @@ fn an_element_that_copies_its_own_text_gives_its_html_its_text_alone_or_by_defau
 
 #[test]
 fn double_strike_emits_s_tag_and_double_underline_keeps_plain_and_html_clean() {
-    let mut spec = TextSpec::new("old total ok".to_owned());
-    spec.spans = vec![Span::new(0, 3).bold(), Span::new(4, 9).italic()];
+    let mut spec = TextSpec::new("old total ok".into());
+    spec.spans = vec![Span::new(0, 3).bold(), Span::new(4, 9).italic()].into();
     spec.cold.double_strikes = vec![(0, 3, Some(Color::BLACK))];
     spec.cold.double_underlines = vec![(4, 9, Some(Color::WHITE))];
     assert_eq!(

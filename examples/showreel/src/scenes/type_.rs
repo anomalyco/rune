@@ -18,7 +18,7 @@ const SELECT: f64 = 3.9;
 const BODY: f32 = 17.0;
 const INK: u32 = 0xc9cad1;
 
-fn body(s: impl Into<String>, color: u32) -> El {
+fn body(s: impl rune::IntoTextStr, color: u32) -> El {
     text(s).font(TextStyle::new(BODY, 400.0)).color(c(color))
 }
 
