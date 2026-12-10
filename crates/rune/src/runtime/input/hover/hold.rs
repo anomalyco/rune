@@ -167,6 +167,18 @@ fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
 }
 
 impl RuntimeCore {
+    /// Whether a hand scroll should arm its hover-hold timer: a non-touch pointer is inside the
+    /// window and not holding a press or drag.
+    #[inline]
+    pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
+        self.pointer.pos.is_some()
+            && !self.pointer.left()
+            && !self.pointer.is_touch_input()
+            && !self.pointer.press.is_held()
+            && !self.pointer.long_press.has_active_drag()
+            && !self.edit.selectable.phase.dragging()
+    }
+
     /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.
     pub(super) fn hand_carries(&self, i: usize) -> bool {
         !self.scroll.scrolls.is_empty()

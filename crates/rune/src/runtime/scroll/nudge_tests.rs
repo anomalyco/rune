@@ -146,7 +146,7 @@ fn arm_for_holds_for_custom_duration_and_clear_drops_it() {
     nudge.tick(start + HAND_HOLD);
     assert!(!nudge.hold_at(start + HAND_HOLD));
     assert_eq!(nudge.due(), None);
-    let _ = nudge.arm_for(start + 1.0, HAND_HOLD);
+    assert_eq!(nudge.arm_for(start + 1.0, HAND_HOLD), Effects::one(Effect::WakeAt(start + 1.0 + HAND_HOLD)));
     nudge.clear();
     assert!(!nudge.hold_at(start + 1.0));
     assert_eq!(nudge.due(), None);

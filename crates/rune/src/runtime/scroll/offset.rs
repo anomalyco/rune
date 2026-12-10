@@ -604,7 +604,9 @@ impl ScrollState {
 
     /// Arms or extends this viewport's hand-scroll hover hold at `now`.
     pub(in crate::runtime) fn hand_moved(&mut self, now: f64) {
-        let _ = self.hand.arm_for(now, scroll_nudge::HAND_HOLD);
+        // The arm's due is collected from the state each frame (`step_nudges`), so a later arm in
+        // the same frame wins and nothing here has to keep the `WakeAt` effect.
+        for scroll_nudge::Effect::WakeAt(_) in self.hand.arm_for(now, scroll_nudge::HAND_HOLD) {}
     }
 }
 
@@ -681,18 +683,6 @@ impl requests::ScrollTables {
 }
 
 impl RuntimeCore {
-    /// Whether a hand scroll should arm its hover-hold timer: a non-touch pointer is inside the
-    /// window and not holding a press or drag.
-    #[inline]
-    pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
-        self.pointer.pos.is_some()
-            && !self.pointer.left()
-            && !self.pointer.is_touch_input()
-            && !self.pointer.press.is_held()
-            && !self.pointer.long_press.has_active_drag()
-            && !self.edit.selectable.phase.dragging()
-    }
-
     #[inline]
     pub(in crate::runtime) fn step_nudges(&mut self) -> Option<f64> {
         self.scroll.step_nudges(self.clock)
