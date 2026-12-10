@@ -50,6 +50,7 @@ mod max_len;
 mod motion_loops_brightness;
 mod multi_caret;
 mod no_motion;
+mod nowrap_paragraph;
 mod on_any_press;
 mod on_button;
 mod one_snap;

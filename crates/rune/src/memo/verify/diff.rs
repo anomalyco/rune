@@ -549,14 +549,14 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
         long_press, keymap, press_on_down, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
         app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows,
-        on_layout, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
+        on_layout, on_layout_exact, on_screen_layout, on_drawn_layout, on_visible, on_intersection, on_mount, drawn_rect,
         reveal_caret, on_scroll_offset, selection_copy, selection_copy_html, virtual_document_copy,
         on_selection_change, cursor, no_disabled_cursor, press_scale, press_offset, local_only, sites: _,
     } = b;
     if a.cursor != *cursor {
         return Some(diff(path, "cursor", Some(format!("{:?} -> {:?}", a.cursor, cursor))));
     }
-    let same_options = a.no_disabled_cursor == *no_disabled_cursor && opt_f32_eq(a.press_scale, *press_scale)
+    let same_options = a.on_layout_exact == *on_layout_exact && a.no_disabled_cursor == *no_disabled_cursor && opt_f32_eq(a.press_scale, *press_scale)
         && a.press_offset == *press_offset && a.local_only == *local_only && a.hover_delay == *hover_delay
         && a.hover_tracks_bounds == *hover_tracks_bounds && a.wheel_passes_below == *wheel_passes_below
         && a.drag_threshold == *drag_threshold && opt_f32_eq(a.click_slop, *click_slop)

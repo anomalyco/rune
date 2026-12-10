@@ -342,7 +342,12 @@ impl RuntimeCore {
             let r = [x * k + ox, y * k + oy, w * k, h * k];
             let old = last.get(&id).copied();
             let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
-            if !quiet && (moved(old.map(|(r, _)| r), Some(r)) || scale_changed) {
+            let rect_changed = if !screen && n.handlers.on_layout_exact {
+                old.is_none_or(|(prev, _)| prev.into_iter().zip(r).any(|(a, b)| (a - b).abs() > 0.0))
+            } else {
+                moved(old.map(|(r, _)| r), Some(r))
+            };
+            if !quiet && (rect_changed || scale_changed) {
                 let path = self.tree.nodes[i].path.clone();
                 queued = true;
                 if screen {

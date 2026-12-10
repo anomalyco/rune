@@ -585,7 +585,10 @@ impl TextSpec {
 
     /// Borrowed read-only layout inputs resolving plain input content against `input`.
     pub(crate) fn as_text_input_with<'a>(&'a self, input: Option<&'a crate::el::InputSpec>, scale: f32) -> crate::text::TextInput<'a> {
-        self.as_text_input_for(self.display_str(input), scale, input.is_some())
+        let single_line = input.is_some_and(|i| i.single_line);
+        let mut out = self.as_text_input_for(self.display_str(input), scale, input.is_some() && !single_line);
+        if single_line { out.by_paragraph = false; }
+        out
     }
 
     /// Borrowed read-only layout inputs over an already-resolved `content` slice.
@@ -696,7 +699,7 @@ impl TextSpec {
 
     /// Like [`Self::by_paragraph`], inspecting an already-resolved `content` slice.
     pub(crate) fn by_paragraph_for(&self, content: &str, input: bool) -> bool {
-        (input || self.by_line) && self.wrap && !self.redacted && !self.truncate && !self.truncate_fade
+        (input || self.by_line) && !self.redacted && !self.truncate && !self.truncate_fade
             && self.max_lines == 0 && self.cold.live.is_none() && self.cold.advance_in.is_none()
             && self.cold.inline_boxes.is_empty()
             && self.cold.trailing_last_line.is_none()
