@@ -409,7 +409,7 @@ fn verified_prefix_skip_preserves_shadow_telemetry_batches_damage_and_gpu_pixels
         let (_, stats0) = rig.render_and_check("cold seed");
         assert_eq!((stats0.prefix_hits, stats0.prefix_fallbacks), (0, 0));
 
-        for step in 1..=5 {
+        for step in 1usize..=5 {
             if !step.is_multiple_of(2) {
                 let msg = format!("streaming token {step} extra {}", "x".repeat(step * 3));
                 rig.step_tail(dt, &msg);
