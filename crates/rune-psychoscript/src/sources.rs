@@ -84,7 +84,7 @@ impl PsbcBytes {
         match self {
             PsbcBytes::Static(_) => 0,
             PsbcBytes::Shared(arc) => {
-                if seen_shared.insert(Arc::as_ptr(arc) as *const u8 as usize) {
+                if seen_shared.insert(Arc::as_ptr(arc).cast::<()>().addr()) {
                     (2 * std::mem::size_of::<usize>()).saturating_add(arc.len())
                 } else {
                     0
@@ -310,7 +310,7 @@ impl Sources {
             bytes = bytes
                 .saturating_add(k.capacity())
                 .saturating_add(std::mem::size_of::<(String, Arc<str>)>());
-            if !v.is_empty() && seen_shared.insert(Arc::as_ptr(v) as *const u8 as usize) {
+            if !v.is_empty() && seen_shared.insert(Arc::as_ptr(v).cast::<()>().addr()) {
                 bytes = bytes.saturating_add(RC_HEADER).saturating_add(v.len());
             }
         }

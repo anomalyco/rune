@@ -61,10 +61,10 @@ impl Dirs {
                 }
                 DirWork::Visit(b) => match b {
                     Block::Para(inl) | Block::Heading(_, inl) => {
-                        map.insert(std::ptr::from_ref(b) as usize, inline_dir(inl));
+                        map.insert(std::ptr::from_ref(b).addr(), inline_dir(inl));
                     }
                     Block::Table(t) => {
-                        map.insert(std::ptr::from_ref(b) as usize, table_dir(t));
+                        map.insert(std::ptr::from_ref(b).addr(), table_dir(t));
                     }
                     Block::Quote(inner) => {
                         stack.push(DirWork::FinishQuote(b, inner));
@@ -77,18 +77,18 @@ impl Dirs {
                         }
                     }
                     _ => {
-                        map.insert(std::ptr::from_ref(b) as usize, None);
+                        map.insert(std::ptr::from_ref(b).addr(), None);
                     }
                 },
                 DirWork::FinishQuote(b, inner) => {
-                    let d = inner.iter().find_map(|c| map.get(&(std::ptr::from_ref(c) as usize)).copied().flatten());
-                    map.insert(std::ptr::from_ref(b) as usize, d);
+                    let d = inner.iter().find_map(|c| map.get(&std::ptr::from_ref(c).addr()).copied().flatten());
+                    map.insert(std::ptr::from_ref(b).addr(), d);
                 }
                 DirWork::FinishList(b, items) => {
                     let d = items.iter().find_map(|item| {
-                        item.iter().find_map(|c| map.get(&(std::ptr::from_ref(c) as usize)).copied().flatten())
+                        item.iter().find_map(|c| map.get(&std::ptr::from_ref(c).addr()).copied().flatten())
                     });
-                    map.insert(std::ptr::from_ref(b) as usize, d);
+                    map.insert(std::ptr::from_ref(b).addr(), d);
                 }
             }
         }
@@ -97,7 +97,7 @@ impl Dirs {
 
     #[inline(always)]
     pub(super) fn of(&self, b: &Block) -> Option<Direction> {
-        self.0.get(&(std::ptr::from_ref(b) as usize)).copied().flatten()
+        self.0.get(&std::ptr::from_ref(b).addr()).copied().flatten()
     }
 
     #[cfg(test)]

@@ -153,7 +153,7 @@ pub(crate) fn configured_key(key: usize) -> u64 {
 }
 
 fn configured(surface: &wgpu::Surface) {
-    configured_key(std::ptr::from_ref(surface) as usize);
+    configured_key(std::ptr::from_ref(surface).addr());
 }
 
 #[cfg(test)]
@@ -165,7 +165,7 @@ pub(crate) fn generation_for_key(key: usize) -> u64 {
 /// another made at its address configures before it draws, so it never reads the old number.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn generation(surface: &wgpu::Surface) -> u64 {
-    let key = std::ptr::from_ref(surface) as usize;
+    let key = std::ptr::from_ref(surface).addr();
     crate::sync::lock_unpoisoned(&CONFIGURED).iter().find(|(k, _)| *k == key).map_or(0, |e| e.1)
 }
 
@@ -224,7 +224,7 @@ pub(crate) fn configure_then(
     }
     if let Some(scopes) = crate::platform::web::health::Scopes::push(&gpu.device) {
         let (w, h, fmt, alpha, present) = (config.width, config.height, config.format, config.alpha_mode, config.present_mode);
-        let key = std::ptr::from_ref(surface) as usize;
+        let key = std::ptr::from_ref(surface).addr();
         surface.configure(&gpu.device, config);
         scopes.pop(move |error| {
             let res = match error {

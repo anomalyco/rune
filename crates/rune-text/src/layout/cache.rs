@@ -665,12 +665,12 @@ impl TextSystem {
             let mut cache_only = rune_core::HashSet::default();
             for e in self.layouts.values() {
                 if Rc::strong_count(&e.value) == 1 && Rc::weak_count(&e.value) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value) as usize);
+                    cache_only.insert(Rc::as_ptr(&e.value).addr());
                 }
             }
             for e in self.elisions.values() {
                 if Rc::strong_count(&e.value.layout) == 1 && Rc::weak_count(&e.value.layout) > 0 {
-                    cache_only.insert(Rc::as_ptr(&e.value.layout) as usize);
+                    cache_only.insert(Rc::as_ptr(&e.value.layout).addr());
                 }
             }
             self.glyph_cache.trim_with(false, |ptr| cache_only.contains(&ptr));
