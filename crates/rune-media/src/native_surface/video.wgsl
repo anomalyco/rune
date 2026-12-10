@@ -3,6 +3,8 @@ struct Uniforms {
     clip: vec4<f32>, fade: vec4<u32>, color: vec4<f32>, sampling: vec4<f32>, orient: vec4<f32>,
     // [content_edr, target_edr, src_max_pq, dst_max_pq] for PQ/HLG BT.2390 EETF tone mapping.
     hdr: vec4<f32>,
+    // Clean-aperture crop rectangle [x, y, width, height] in coded buffer pixels.
+    crop: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var plane0: texture_2d<f32>;
@@ -262,21 +264,30 @@ fn ramp(d: f32, width: f32) -> f32 {
     let m = mat2x2<f32>(u.orient.xz, u.orient.yw);
     let size = abs(u.orient.xz) * u.image.z + abs(u.orient.yw) * u.image.w;
     let buffer = m * (local - u.image.zw * 0.5) + size * 0.5;
-    let uv = buffer / size;
+    let coded = vec2<f32>(textureDimensions(plane0));
+    let crop_origin = u.crop.xy;
+    let crop_size = u.crop.zw;
     var col: vec4<f32>;
     if u.sampling.x > 0.5 {
         // Integer device-pixel origin + pixel-centre positions: no interpolation, even at Retina 2x.
-        let texel = vec2<i32>(floor(buffer));
+        let lo = vec2<i32>(crop_origin);
+        let hi = vec2<i32>(crop_origin + crop_size) - vec2<i32>(1);
+        let texel = clamp(vec2<i32>(floor(buffer)) + lo, lo, hi);
         col = convert(textureLoad(plane0, texel, 0), textureLoad(plane1, texel / 2, 0).rg);
     } else {
+        let uv_crop = buffer / size;
+        let uv = (crop_origin + uv_crop * crop_size) / coded;
+        let uv_lo = (crop_origin + vec2<f32>(0.5)) / coded;
+        let uv_hi = (crop_origin + max(crop_size - vec2<f32>(0.5), vec2<f32>(0.5))) / coded;
+        let uv_scale = crop_size / coded;
         let ratio = u.sampling.yz / size;
         // Bounded area supersampling for large shrink ratios (up to 8x8 bilinear taps).
         // Convert each sample before accumulating so filtering is in linear light.
         let taps = vec2<i32>(clamp(ceil(ratio), vec2<f32>(1.0), vec2<f32>(8.0)));
         col = vec4<f32>(0.0);
         for (var y = 0; y < taps.y; y++) { for (var x = 0; x < taps.x; x++) {
-            let offset = (vec2<f32>(f32(x)+0.5, f32(y)+0.5) / vec2<f32>(taps) - 0.5) / size;
-            col += sample_linear(uv + offset);
+            let offset = ((vec2<f32>(f32(x)+0.5, f32(y)+0.5) / vec2<f32>(taps) - 0.5) / size) * uv_scale;
+            col += sample_linear(clamp(uv + offset, uv_lo, uv_hi));
         }}
         col /= f32(taps.x * taps.y);
     }

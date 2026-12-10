@@ -202,15 +202,19 @@ pub(crate) enum Source {
 #[doc(hidden)]
 pub struct Frame {
     pub id: u64,
+    /// Drops before `release` so backing handles release before pool callbacks run.
     pub(crate) source: Source,
-    /// Buffer size, before `orient`.
     pub size: [u32; 2],
     pub format: Format,
     pub color: ColorInfo,
-    /// Optional declared HDR content peak luminance in `cd/m²` (MaxCLL or mastering display).
     pub(crate) hdr_peak_nits: Option<f32>,
     pub orient: Orient,
+    pub(crate) meta: crate::frame::FrameMeta,
+    pub(crate) release: Option<Arc<release::ReleaseGuard>>,
 }
+
+pub(crate) use hdr::sanitize_peak_nits;
+pub(crate) use release::replace as replace_release;
 
 /// How a frame's buffer turns into its upright picture: a quarter-turn rotation and/or flip,
 /// applied while sampling without rotating the element's layout or hit-testing box. The matrix
@@ -223,7 +227,7 @@ pub struct Frame {
 /// element rectangle, so size the element to the upright dimensions (divided by display scale)
 /// to avoid letterboxing or cropping. [`NativeSurface::set_mirrored`] flips horizontally in
 /// upright (post-`orient`) image space.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Orient(pub [i8; 4]);
 
 impl Default for Orient {
@@ -449,7 +453,8 @@ impl NativeSurface {
         if frame.planes[0].len() != sizes[0] || frame.planes[1].len() != sizes[1] {
             return Err("video plane length does not match dimensions".into());
         }
-        self.replace(Frame { id: frame_id, size, format: frame.format, color: frame.color, hdr_peak_nits, orient, source: Source::Bytes(frame) });
+        let (format, color) = (frame.format, frame.color);
+        self.replace(Frame::from_source(frame_id, Source::Bytes(frame), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Cpu));
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -465,7 +470,7 @@ impl NativeSurface {
         let hdr_peak_nits = matches!(color.transfer, Transfer::Pq | Transfer::Hlg)
             .then(|| buffer.hdr_peak_nits())
             .flatten();
-        self.replace(Frame { id: frame_id, source: Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient });
+        self.replace(Frame::from_source(frame_id, Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu));
         Ok(())
     }
     /// Shows the frame in a D3D shared texture (`windows::SharedTexture`), read on Rune's D3D12
@@ -483,7 +488,7 @@ impl NativeSurface {
         gpu_frame::validate_gpu_size(size)?;
         gpu_frame::validate_biplanar_size(format, size)?;
         let hdr_peak_nits = gpu_frame::resolve_hdr_peak_nits(color.transfer, texture.hdr_peak_nits(), || None);
-        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits, source: Source::Shared(texture) });
+        self.replace(Frame::from_source(frame_id, Source::Shared(texture), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu));
         Ok(())
     }
     /// Shows the frame in a dmabuf (`linux::Dmabuf`), read on Rune's Vulkan device the first time
@@ -500,7 +505,7 @@ impl NativeSurface {
         let (size, format, color) = (frame.size(), frame.format(), frame.color());
         gpu_frame::validate_gpu_size(size)?;
         let hdr_peak_nits = gpu_frame::resolve_hdr_peak_nits(color.transfer, frame.hdr_peak_nits(), || None);
-        self.replace(Frame { id: frame_id, size, format, color, orient, hdr_peak_nits, source: Source::Dmabuf(frame) });
+        self.replace(Frame::from_source(frame_id, Source::Dmabuf(frame), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu));
         Ok(())
     }
     /// Shows a decoded NV12 picture (`video::windows`), sampled in place once its fence reaches
@@ -508,7 +513,7 @@ impl NativeSurface {
     #[cfg(target_os = "windows")]
     pub(crate) fn push_decoded(&self, planes: Arc<windows::DecodedPlanes>, value: u64, frame_id: u64, format: Format, color: ColorInfo, orient: Orient) {
         let size = planes.size;
-        self.replace(Frame { id: frame_id, size, format, color, hdr_peak_nits: None, orient, source: Source::Decoded(planes, value) });
+        self.replace(Frame::from_source(frame_id, Source::Decoded(planes, value), size, format, color, None, orient, crate::frame::FrameStorageKind::Gpu));
     }
     /// Shows the current decoded frame of a browser `<video>` element (`video::web`), copied into
     /// a pooled `Rgba8Unorm` GPU texture when imported.
@@ -518,26 +523,15 @@ impl NativeSurface {
             return Err("video size must be 1..16384".into());
         }
         // The player calls the waker after releasing its locks.
-        Ok(self.publish(Frame {
-            id: frame_id,
-            size,
-            format: Format::Bgra,
-            color: ColorInfo::default(),
-            orient: Orient::UP,
-            hdr_peak_nits: None,
-            source: Source::WebVideo(WebVideoFrame(video)),
-        }))
+        Ok(self.publish_arc(Arc::new(Frame::from_source(frame_id, Source::WebVideo(WebVideoFrame(video)), size, Format::Bgra, ColorInfo::default(), None, Orient::UP, crate::frame::FrameStorageKind::Gpu))))
     }
-    fn replace(&self, frame: Frame) {
-        if let Some(wake) = self.publish(frame) {
-            wake();
-        }
-    }
-    fn publish(&self, frame: Frame) -> Option<rune_core::Waker> {
+    fn replace(&self, frame: Frame) { self.replace_arc(Arc::new(frame)); }
+    pub(crate) fn replace_arc(&self, frame: Arc<Frame>) { if let Some(wake) = self.publish_arc(frame) { wake(); } }
+    fn publish_arc(&self, frame: Arc<Frame>) -> Option<rune_core::Waker> {
         let (old, wake) = {
             let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
             s.revision = next_revision();
-            (s.latest.replace(Arc::new(frame)), s.waker.clone())
+            (s.latest.replace(frame), s.waker.clone())
         };
         drop(old); // CoreVideo release never runs under the mailbox lock.
         wake

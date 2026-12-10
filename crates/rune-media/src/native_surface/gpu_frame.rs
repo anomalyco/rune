@@ -549,6 +549,89 @@ impl GpuFrame {
     pub fn into_handle(self) -> GpuFrameHandle {
         attach_sync(self.handle, self.fence, self.release)
     }
+
+    pub(crate) fn into_frame(
+        self,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<Frame, crate::frame::FrameError> {
+        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
+        let handle = attach_sync(handle, fence, release);
+        if !orient.is_valid() {
+            return Err(crate::frame::FrameError::InvalidOrient(orient));
+        }
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "android"
+        )))]
+        {
+            let _ = (frame_id, color, hdr_peak_nits);
+            match handle {}
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "windows",
+            target_os = "android"
+        ))]
+        match handle {
+            #[cfg(target_os = "macos")]
+            GpuFrameHandle::PixelBuffer(buffer) => {
+                let (size, format, detected_color) =
+                    buffer.info().map_err(crate::frame::FrameError::HandleInspectionFailed)?;
+                let color = color.unwrap_or(detected_color);
+                let hdr_peak_nits =
+                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
+                Ok(Frame::from_source(frame_id, Source::PixelBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
+            }
+            #[cfg(target_os = "linux")]
+            GpuFrameHandle::Dmabuf(mut dmabuf) => {
+                let size = dmabuf.size();
+                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
+                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
+                }
+                if let Some(color) = color {
+                    dmabuf = dmabuf.with_color(color);
+                }
+                let (format, color) = (dmabuf.format(), dmabuf.color());
+                let hdr_peak_nits =
+                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || dmabuf.hdr_peak_nits());
+                Ok(Frame::from_source(frame_id, Source::Dmabuf(dmabuf), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
+            }
+            #[cfg(target_os = "windows")]
+            GpuFrameHandle::SharedTexture(texture) => {
+                let size = texture.size();
+                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
+                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
+                }
+                let format = texture.format();
+                if format.biplanar_bpc().is_some() && (!size[0].is_multiple_of(2) || !size[1].is_multiple_of(2)) {
+                    return Err(crate::frame::FrameError::OddBiplanarDimensions { format, size });
+                }
+                let color = color.unwrap_or_else(|| texture.color());
+                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || {
+                    texture.hdr_peak_nits()
+                });
+                Ok(Frame::from_source(frame_id, Source::Shared(texture), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
+            }
+            #[cfg(target_os = "android")]
+            GpuFrameHandle::HardwareBuffer(mut buffer) => {
+                let size = buffer.size();
+                if size.contains(&0) || size.iter().any(|v| *v > crate::frame::MAX_FRAME_DIMENSION) {
+                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
+                }
+                if let Some(color) = color {
+                    buffer = buffer.with_color(color);
+                }
+                let (format, color) = (buffer.format(), buffer.color());
+                let hdr_peak_nits =
+                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
+                Ok(Frame::from_source(frame_id, Source::HardwareBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
+            }
+        }
+    }
 }
 
 fn attach_sync(
@@ -671,106 +754,8 @@ impl NativeSurface {
         frame_id: u64,
         orient: Orient,
     ) -> Result<(), String> {
-        let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = frame;
-        let handle = attach_sync(handle, fence, release);
-        validate_orient(orient)?;
-        #[cfg(not(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        )))]
-        {
-            let _ = (self, frame_id, color, hdr_peak_nits);
-            match handle {}
-        }
-        #[cfg(any(
-            target_os = "macos",
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "android"
-        ))]
-        match handle {
-            #[cfg(target_os = "macos")]
-            GpuFrameHandle::PixelBuffer(buffer) => {
-                let (size, format, detected_color) = buffer.info()?;
-                let color = color.unwrap_or(detected_color);
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                self.replace(Frame {
-                    id: frame_id,
-                    source: Source::PixelBuffer(buffer),
-                    size,
-                    format,
-                    color,
-                    hdr_peak_nits,
-                    orient,
-                });
-                Ok(())
-            }
-            #[cfg(target_os = "linux")]
-            GpuFrameHandle::Dmabuf(mut dmabuf) => {
-                let size = dmabuf.size();
-                validate_gpu_size(size)?;
-                if let Some(color) = color {
-                    dmabuf = dmabuf.with_color(color);
-                }
-                let (format, color) = (dmabuf.format(), dmabuf.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || dmabuf.hdr_peak_nits());
-                self.replace(Frame {
-                    id: frame_id,
-                    source: Source::Dmabuf(dmabuf),
-                    size,
-                    format,
-                    color,
-                    hdr_peak_nits,
-                    orient,
-                });
-                Ok(())
-            }
-            #[cfg(target_os = "windows")]
-            GpuFrameHandle::SharedTexture(texture) => {
-                let size = texture.size();
-                validate_gpu_size(size)?;
-                let format = texture.format();
-                validate_biplanar_size(format, size)?;
-                let color = color.unwrap_or_else(|| texture.color());
-                let hdr_peak_nits = resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || {
-                    texture.hdr_peak_nits()
-                });
-                self.replace(Frame {
-                    id: frame_id,
-                    source: Source::Shared(texture),
-                    size,
-                    format,
-                    color,
-                    hdr_peak_nits,
-                    orient,
-                });
-                Ok(())
-            }
-            #[cfg(target_os = "android")]
-            GpuFrameHandle::HardwareBuffer(mut buffer) => {
-                let size = buffer.size();
-                validate_gpu_size(size)?;
-                if let Some(color) = color {
-                    buffer = buffer.with_color(color);
-                }
-                let (format, color) = (buffer.format(), buffer.color());
-                let hdr_peak_nits =
-                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
-                self.replace(Frame {
-                    id: frame_id,
-                    source: Source::HardwareBuffer(buffer),
-                    size,
-                    format,
-                    color,
-                    hdr_peak_nits,
-                    orient,
-                });
-                Ok(())
-            }
-        }
+        let frame = frame.into_frame(frame_id, orient).map_err(String::from)?;
+        self.replace(frame);
+        Ok(())
     }
 }
