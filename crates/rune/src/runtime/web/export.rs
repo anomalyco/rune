@@ -91,29 +91,135 @@ impl RuntimeCore {
         self.export_subtree(self.app_root())
     }
 
+    fn export_root_box(&self, root: usize) -> css::RootBox {
+        if self.host.content_sizing.fits_height() || self.host.page.is_some() {
+            return css::RootBox::FitHeight;
+        }
+        // A scrollable playground stage (`Stage::Scroll`) wraps the story inside
+        // `playground-margin` so it grows vertically with its content.
+        if root > 0
+            && self.tree.nodes[root]
+                .parent()
+                .and_then(|p| self.tree.nodes[p].key.as_deref())
+                == Some("playground-margin")
+        {
+            return css::RootBox::FitHeight;
+        }
+        let h = self.viewport.1;
+        if h.is_finite() && h > 0.0 {
+            css::RootBox::FixedHeight(h)
+        } else {
+            css::RootBox::FitHeight
+        }
+    }
+
+    /// Whether inert node `i` is an in-flow element that occupies space in the exported frame.
+    fn inert_spacer_occupies_flow(&self, i: usize) -> bool {
+        let n = &self.tree.nodes[i];
+        let style = self.commit.layout.style(n.taffy).to_style();
+        if matches!(style.display, Display::None)
+            || matches!(style.position, Position::Absolute | Position::Fixed)
+        {
+            return false;
+        }
+        let [x0, y0, x1, y1] = n.target;
+        (x1 - x0) > 0.0 || (y1 - y0) > 0.0 || has_positive_margin(&style)
+    }
+
+    /// Whether inert subtree `i..end` is a layout-only spacer occupying in-flow flex/grid space
+    /// (no text, inputs, images, shapes, semantic controls, or secure nodes).
+    fn is_inert_layout_spacer(&self, i: usize, end: usize) -> bool {
+        if !self.inert_spacer_occupies_flow(i) {
+            return false;
+        }
+        let mut j = i;
+        while j < end {
+            let m = &self.tree.nodes[j];
+            if j > i && (m.hidden || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
+                j = self.subtree_end(j);
+                continue;
+            }
+            if !is_layout_only_node(m) {
+                return false;
+            }
+            j += 1;
+        }
+        true
+    }
+
+    /// Exports an inert layout-only spacer as a non-interactive `aria-hidden="true"` box carrying
+    /// its authored layout and paint CSS so sibling flex/grid geometry matches the live frame.
+    fn export_inert_spacer(
+        &self,
+        i: usize,
+        depth: usize,
+        inline: bool,
+        root_box: css::RootBox,
+    ) -> ExportNode {
+        let n = &self.tree.nodes[i];
+        let tag = if inline { "span" } else { "div" };
+        let style = self.commit.layout.style(n.taffy).to_style();
+        let mut decls = css::layout(&style, root_box);
+        let [x0, y0, x1, y1] = n.target;
+        css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
+        decls.push(("pointer-events", "none".into()));
+        ExportNode {
+            path: n.path.to_string(),
+            depth,
+            tag,
+            attrs: " aria-hidden=\"true\"".to_owned(),
+            inner: String::new(),
+            decls,
+            width: 0.0,
+            text: false,
+        }
+    }
+
     fn export_subtree(&self, root: usize) -> Vec<ExportNode> {
         let mut out = Vec::new();
         if root >= self.tree.nodes.len() { return out; }
         let limit = if root == 0 { self.tree.nodes.len() } else { self.subtree_end(root) };
+        let root_box = self.export_root_box(root);
         // Ancestors' tags, to keep inline content inside links, headings and buttons.
         let mut stack: Vec<(usize, &'static str)> = Vec::new();
         let selects = self.page_text_selects();
+        let mut inert_spacer_end = 0usize;
         let mut i = root;
         while i < limit {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.allowed(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
+            if !self.modal_member(i) || n.hidden || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
                 i = end;
                 continue;
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
+            let node_root = if i == root { root_box } else { css::RootBox::Child };
+            if n.inert {
+                let ok = if i < inert_spacer_end {
+                    self.inert_spacer_occupies_flow(i)
+                } else if self.is_inert_layout_spacer(i, end) {
+                    inert_spacer_end = end;
+                    true
+                } else {
+                    false
+                };
+                if !ok {
+                    i = end;
+                    continue;
+                }
+                let node = self.export_inert_spacer(i, stack.len(), inline, node_root);
+                stack.push((end, node.tag));
+                out.push(node);
+                i += 1;
+                continue;
+            }
             if n.input.is_some() {
-                out.push(self.export_input_placeholder(i, stack.len(), inline, i == root));
+                out.push(self.export_input_placeholder(i, stack.len(), inline, node_root));
                 i = end;
                 continue;
             }
-            let mut node = self.export_node(i, stack.len(), inline, i == root);
+            let mut node = self.export_node(i, stack.len(), inline, node_root);
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
             if let Some(&on) = selects.get(i) {
@@ -141,12 +247,12 @@ impl RuntimeCore {
     /// Exports a visible, non-secure text field as an inert, non-focusable, size/style-only
     /// placeholder box so sibling layout stays aligned before the live canvas takes over.
     /// Never reads model text, preedit, placeholder text, children, or measured layout size.
-    fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root: bool) -> ExportNode {
+    fn export_input_placeholder(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode {
         let n = &self.tree.nodes[i];
         let tag = if inline { "span" } else { "div" };
         let style = self.commit.layout.style(n.taffy).to_style();
-        let mut decls = css::layout(&style, root);
-        let fallback_h = if root {
+        let mut decls = css::layout(&style, root_box);
+        let fallback_h = if !matches!(root_box, css::RootBox::Child) {
             None
         } else if let Some((h, css_val)) = input_fallback_min_height(&style, n.text_spec()) {
             decls.push(("min-height", css_val));
@@ -180,7 +286,7 @@ impl RuntimeCore {
         }
     }
 
-    fn export_node(&self, i: usize, depth: usize, inline: bool, root: bool) -> ExportNode {
+    fn export_node(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode {
         let n = &self.tree.nodes[i];
         let mut attrs = String::new();
         let mut inner = String::new();
@@ -290,7 +396,7 @@ impl RuntimeCore {
             write!(attrs, " {}=\"{}\"", self.test_id_attribute(), escape(ti)).ok();
         }
         if n.a11y.hidden || n.role() == "list-marker" { attrs.push_str(" aria-hidden=\"true\""); }
-        let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root);
+        let mut decls = css::layout(&self.commit.layout.style(n.taffy).to_style(), root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
@@ -316,6 +422,44 @@ impl RuntimeCore {
         }
         ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() }
     }
+}
+
+fn positive_len(raw: CompactLength) -> bool {
+    matches!(raw.tag(), CompactLength::LENGTH_TAG | CompactLength::PERCENT_TAG)
+        && raw.value().is_finite()
+        && raw.value() > 0.0
+}
+
+fn has_positive_margin(style: &Style) -> bool {
+    [
+        style.margin.left.into_raw(),
+        style.margin.right.into_raw(),
+        style.margin.top.into_raw(),
+        style.margin.bottom.into_raw(),
+    ]
+    .into_iter()
+    .any(positive_len)
+}
+
+fn is_layout_only_node(n: &Node) -> bool {
+    !n.is_secure()
+        && n.input.is_none()
+        && n.text().is_none()
+        && n.native_view.is_none()
+        && matches!(n.role(), "group" | "none" | "presentation")
+        && !n.a11y.explicit_group
+        && n.label.as_deref().is_none_or(|s| s.trim().is_empty())
+        && n.a11y.more.as_deref().is_none_or(|m| m.href.is_none())
+        && n.vis.cold.get().is_none_or(|c| {
+            c.pixels.is_none()
+                && c.web_image.is_none()
+                && c.shape.is_none()
+                && c.shape_builder.is_none()
+                && c.icon.is_none()
+                && c.surface.is_none()
+                && c.grid.is_none()
+                && c.dot_cycle.is_none()
+        })
 }
 
 fn fixed_px(raw: CompactLength) -> Option<f32> {
@@ -388,3 +532,6 @@ fn input_fallback_min_height(style: &Style, spec: Option<&crate::el::TextSpec>) 
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+#[path = "export/window_tests.rs"]
+mod window_tests;
