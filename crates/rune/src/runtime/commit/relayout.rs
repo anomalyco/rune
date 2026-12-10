@@ -93,25 +93,19 @@ pub(in crate::runtime) fn apply_root_sizing(
     let width = if sizing.fits_width() { fit_dim(style.size().width) } else { length(viewport.0) };
     let height = if sizing.fits_height() { fit_dim(style.size().height) } else { length(viewport.1) };
     style.set_size(Size { width, height });
+    let clamp = |fit: bool, bound: f32, cur: LengthPercentageAuto, is_min: bool| -> Option<LengthPercentageAuto> {
+        (fit && bound.is_finite() && bound > 0.0).then(|| {
+            let v = cur.maybe_resolve(None, |_, _| 0.0).map_or(bound, |c| if is_min { c.max(bound) } else { c.min(bound) });
+            LengthPercentageAuto::length(v)
+        })
+    };
     if let Some((min_w, min_h)) = limits.0 {
-        if sizing.fits_width() && min_w.is_finite() && min_w > 0.0 {
-            let v = style.min_size().width.maybe_resolve(None, |_, _| 0.0).map_or(min_w, |c| c.max(min_w));
-            style.set_min_width(LengthPercentageAuto::length(v));
-        }
-        if sizing.fits_height() && min_h.is_finite() && min_h > 0.0 {
-            let v = style.min_size().height.maybe_resolve(None, |_, _| 0.0).map_or(min_h, |c| c.max(min_h));
-            style.set_min_height(LengthPercentageAuto::length(v));
-        }
+        if let Some(v) = clamp(sizing.fits_width(), min_w, style.min_size().width, true) { style.set_min_width(v); }
+        if let Some(v) = clamp(sizing.fits_height(), min_h, style.min_size().height, true) { style.set_min_height(v); }
     }
     if let Some((max_w, max_h)) = limits.1 {
-        if sizing.fits_width() && max_w.is_finite() && max_w > 0.0 {
-            let v = style.max_size().width.maybe_resolve(None, |_, _| 0.0).map_or(max_w, |c| c.min(max_w));
-            style.set_max_width(LengthPercentageAuto::length(v));
-        }
-        if sizing.fits_height() && max_h.is_finite() && max_h > 0.0 {
-            let v = style.max_size().height.maybe_resolve(None, |_, _| 0.0).map_or(max_h, |c| c.min(max_h));
-            style.set_max_height(LengthPercentageAuto::length(v));
-        }
+        if let Some(v) = clamp(sizing.fits_width(), max_w, style.max_size().width, false) { style.set_max_width(v); }
+        if let Some(v) = clamp(sizing.fits_height(), max_h, style.max_size().height, false) { style.set_max_height(v); }
     }
 }
 
@@ -166,10 +160,11 @@ impl RuntimeCore {
             // styles before `solve`; only a picture whose decoded aspect changed needs a rebuild.
             return if pixel_aspects_unchanged(&self.tree) { (CommitKind::Relayout, None) } else { (CommitKind::Rebuild, None) };
         }
+        use commit::remount::eligibility::RemountCheck;
         match self.remount_check() {
-            commit::remount::eligibility::RemountCheck::Ready => (CommitKind::Remount, None),
-            commit::remount::eligibility::RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
-            commit::remount::eligibility::RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
+            RemountCheck::Ready => (CommitKind::Remount, None),
+            RemountCheck::GlobalBlocked => (CommitKind::Rebuild, None),
+            RemountCheck::ListBlocked(path, blocker) => (CommitKind::Rebuild, Some((path, blocker))),
         }
     }
 
@@ -181,37 +176,41 @@ impl RuntimeCore {
     }
 
     fn remount_has_spine_motion(&self) -> bool {
-        if self.scene.store().active_len() == 0 {
-            return false;
-        }
-        if self.commit.virtuals.len() != 1 {
-            return true;
-        }
-        let Some(v) = self.commit.virtuals.values().next() else {
-            return false;
-        };
-        let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else {
+        if self.scene.store().active_len() == 0 { return false; }
+        if self.commit.virtuals.len() != 1 { return true; }
+        let Some(v) = self.commit.virtuals.values().next() else { return false };
+        let Some(&scroll_idx) = self.tree.path_ids.get(v.scroll_path.as_str()).and_then(|id| self.tree.node_index.get(id)) else {
             return true;
         };
-        let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else {
-            return true;
-        };
-        let mut cur = Some(scroll_idx);
-        let mut steps = 0usize;
+        let (mut cur, mut steps) = (Some(scroll_idx), 0usize);
         while let Some(idx) = cur {
-            let Some(n) = self.tree.nodes.get(idx) else {
-                return true;
-            };
-            if self.scene.store().is_node_animating(n.id) {
-                return true;
-            }
+            let Some(n) = self.tree.nodes.get(idx) else { return true };
+            if self.scene.store().is_node_animating(n.id) { return true; }
             steps += 1;
-            if steps > self.tree.nodes.len() {
-                return true;
-            }
+            if steps > self.tree.nodes.len() { return true; }
             cur = n.parent();
         }
         false
+    }
+
+    fn with_view_scopes<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let _blend = crate::theme::scope(self.paint.srgb_blend());
+        let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
+        let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
+        f(self)
+    }
+
+    fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
+        let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
+        let (window_size_read, edr_headroom_read) = (self.commit.reuse.window_size_read, self.host.edr_headroom_read);
+        let (mut m, text) = self.measurement(app, true);
+        m.layout_reads = reads;
+        m.caret_read = caret_read;
+        if view_reads {
+            m.window_size_read = window_size_read;
+            m.edr_headroom_read = edr_headroom_read;
+        }
+        (m, text)
     }
 
     /// Measures a commit: lays the last tree out again when only the viewport changed since it
@@ -232,95 +231,62 @@ impl RuntimeCore {
         if kind == CommitKind::Relayout {
             // The view keeps what it last read; `settle_layout_reads` and the caret check run it
             // when the new layout moves them.
-            let reads = self.commit.layout_seen.reads.clone();
-            let caret_read = self.edit.caret_watch;
             let selection = self.selection_by_path();
             let prev_above_fit = self.commit.reuse.above_fit_styles.clone();
-            let (mut m, text) = self.measurement(app, true);
-            m.layout_reads = reads;
-            m.caret_read = caret_read;
+            let (m, text) = self.reused_measurement(app, false);
             return match m.relayout(text, &prev_above_fit, tx) {
                 Some(measured) => Measured { selection, ..measured },
-                None => {
-                    self.refresh_layout_seen();
-                    self.measure(app, tx)
-                }
+                None => { self.refresh_layout_seen(); self.measure(app, tx) }
             };
         }
         if kind == CommitKind::Remount {
-            let _blend = crate::theme::scope(self.paint.srgb_blend());
-            let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
-            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
-            let reads = self.commit.layout_seen.reads.clone();
-            let caret_read = self.edit.caret_watch;
-            let window_size_read = self.commit.reuse.window_size_read;
-            let edr_headroom_read = self.host.edr_headroom_read;
-            let selection = self.selection_by_path();
-            let boundary_env = commit::remount::RemountBoundaryEnv {
-                has_active_selection: !selection.is_empty(),
-                has_focus_or_ime_pending: self.kbd.focus_request.is_some()
-                    || self.edit.caret_follow
-                    || self.edit.caret_follow_check.is_some()
-                    || self.edit.app_ime_owner.is_some(),
-                has_active_flights: !self.motion.flying.is_empty()
-                    || self.motion.launches().pending(),
-                has_above_fit_styles: !self.commit.reuse.above_fit_styles.is_empty(),
-                has_spine_motion: self.remount_has_spine_motion(),
-                #[cfg(test)]
-                force_full_solve: self.commit.reuse.force_full_remount_solve,
-                #[cfg(test)]
-                inject_mid_pass_epoch_bump: std::mem::take(
-                    &mut self.commit.reuse.inject_mid_pass_epoch_bump,
-                ),
-            };
-            let (mut m, text) = self.measurement(app, true);
-            m.layout_reads = reads;
-            m.caret_read = caret_read;
-            m.window_size_read = window_size_read;
-            m.edr_headroom_read = edr_headroom_read;
-            return match m.remount_virtuals(text, boundary_env) {
-                commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
-                commit::remount::RemountOutcome::Retry => {
-                    self.refresh_layout_seen();
-                    self.measure_retry(app, tx)
+            return self.with_view_scopes(|this| {
+                let selection = this.selection_by_path();
+                let boundary_env = commit::remount::RemountBoundaryEnv {
+                    has_active_selection: !selection.is_empty(),
+                    has_focus_or_ime_pending: this.kbd.focus_request.is_some()
+                        || this.edit.caret_follow
+                        || this.edit.caret_follow_check.is_some()
+                        || this.edit.app_ime_owner.is_some(),
+                    has_active_flights: !this.motion.flying.is_empty() || this.motion.launches().pending(),
+                    has_above_fit_styles: !this.commit.reuse.above_fit_styles.is_empty(),
+                    has_spine_motion: this.remount_has_spine_motion(),
+                    #[cfg(test)]
+                    force_full_solve: this.commit.reuse.force_full_remount_solve,
+                    #[cfg(test)]
+                    inject_mid_pass_epoch_bump: std::mem::take(&mut this.commit.reuse.inject_mid_pass_epoch_bump),
+                };
+                let (m, text) = this.reused_measurement(app, true);
+                match m.remount_virtuals(text, boundary_env) {
+                    commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
+                    commit::remount::RemountOutcome::Retry => { this.refresh_layout_seen(); this.measure_retry(app, tx) }
+                    commit::remount::RemountOutcome::Fallback => { this.refresh_layout_seen(); this.measure(app, tx) }
                 }
-                commit::remount::RemountOutcome::Fallback => {
-                    self.refresh_layout_seen();
-                    self.measure(app, tx)
-                }
-            };
+            });
         }
         if kind == CommitKind::Retained {
-            let _blend = crate::theme::scope(self.paint.srgb_blend());
-            let _bars = crate::platform::scroll_bars::scope(self.host.scroll_bars.state, self.host.scroll_bars.runtime_id);
-            let _companion = self.host.companion.scope(self.commit.commits.saturating_add(1));
-            let reads = self.commit.layout_seen.reads.clone();
-            let caret_read = self.edit.caret_watch;
-            let window_size_read = self.commit.reuse.window_size_read;
-            let edr_headroom_read = self.host.edr_headroom_read;
-            let selection = self.selection_by_path();
-            let (mut m, text) = self.measurement(app, true);
-            m.layout_reads = reads;
-            m.caret_read = caret_read;
-            m.window_size_read = window_size_read;
-            m.edr_headroom_read = edr_headroom_read;
-            return match m.splice_retained(text, tx) {
-                commit::retained::SpliceOutcome::Measured(measured) => {
-                    self.stats.layout_total_nodes = measured.nodes.len();
-                    self.stats.layout_commit_kind = Some("retained");
-                    if self.stats.layout_solver_visits == 0 {
-                        self.stats.layout_solver_visits = self.stats.layout_nodes;
+            return self.with_view_scopes(|this| {
+                let selection = this.selection_by_path();
+                let (m, text) = this.reused_measurement(app, true);
+                match m.splice_retained(text, tx) {
+                    commit::retained::SpliceOutcome::Measured(measured) => {
+                        this.stats.layout_total_nodes = measured.nodes.len();
+                        this.stats.layout_commit_kind = Some("retained");
+                        if this.stats.layout_solver_visits == 0 {
+                            this.stats.layout_solver_visits = this.stats.layout_nodes;
+                        }
+                        Measured { selection, ..measured }
                     }
-                    Measured { selection, ..measured }
+                    commit::retained::SpliceOutcome::Fallback => {
+                        this.commit.set_state_unchanged(false);
+                        this.refresh_layout_seen();
+                        this.measure(app, tx)
+                    }
                 }
-                commit::retained::SpliceOutcome::Fallback => {
-                    self.commit.set_state_unchanged(false);
-                    self.refresh_layout_seen();
-                    self.measure(app, tx)
-                }
-            };
+            });
         }
         if self.commit.retained.has_pending_live() {
+            use crate::memo::retained::RetainedFallbackReason as Reason;
             if self.commit.watch.cause & CommitWhy::RETAINED != 0 {
                 let env_changed = self.commit.relayout
                     || !self.commit.retained.env_matches(self.retained_env_stamp())
@@ -328,13 +294,12 @@ impl RuntimeCore {
                     || self.commit.reuse.srgb != Some(self.paint.srgb_blend())
                     || self.a11y_view_changed();
                 if env_changed {
-                    self.commit.retained.note_fallback(crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
+                    self.commit.retained.note_fallback(Reason::EnvironmentChanged);
                 } else if self.commit.state_unchanged {
                     let reason = if self.commit.watch.cause & CommitWhy::VIRTUAL != 0 {
-                        crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged
+                        Reason::LayoutBoundsChanged
                     } else {
-                        self.retained_global_blocker(tx)
-                            .unwrap_or(crate::memo::retained::RetainedFallbackReason::GlobalBlocked)
+                        self.retained_global_blocker(tx).unwrap_or(Reason::GlobalBlocked)
                     };
                     self.commit.retained.note_fallback(reason);
                 }
@@ -391,39 +356,12 @@ impl Measurement<'_> {
         taffy.set_style_and_mark_ancestors(root, style, std::iter::empty());
         // Restore authored unclamped styles on fitted anchored overlays and room styles on
         // `aspect_fit` elements so `solve` re-fits both against the new viewport.
-        for (i, orig) in prev_above_fit {
-            if let Some(n) = nodes.get(*i) {
-                taffy.set_style_and_mark_ancestors(
-                    n.taffy,
-                    orig.clone(),
-                    std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                );
-            }
-        }
-        for i in 0..nodes.len() {
-            if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                let parent_row = nodes[i].parent().is_some_and(|p| {
-                    matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
-                });
-                taffy.set_style_and_mark_ancestors(
-                    nodes[i].taffy,
-                    fit_room(&fit.1, parent_row),
-                    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                );
-            }
-        }
+        restore_fit_styles(&mut taffy, &nodes, prev_above_fit.iter().cloned());
         // As flattening does: secure leaves don't keep a measurement, and text leaves shaped at
         // an older font/fallback epoch must re-measure in the new fonts.
         text.sync_external_fonts();
         let text_epoch = text.text_epoch();
-        for n in nodes.iter().filter(|n| {
-            n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
-        }) {
-            taffy.mark_dirty_and_ancestors(
-                n.taffy,
-                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-            );
-        }
+        dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch));
         let (layout, mut nodes, above_fit_styles) = self.solve(text, taffy, root, nodes, &reused);
         if self.measure_virtuals(&nodes, false, Some(tx)) || self.windows_move(&nodes) {
             memo_reuse::restore_moved_nodes(self.nodes, &mut nodes, &reused);
@@ -530,12 +468,9 @@ impl Measurement<'_> {
         text.sync_external_fonts();
         let mut text_epoch = text.text_epoch();
         for span in reused {
-            for i in span.new_start..span.new_start + span.len {
-                if nodes[i].text().is_some() && nodes[i].text_epoch() != text_epoch {
-                    taffy.mark_dirty_and_ancestors(
-                        nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
+            for n in &nodes[span.new_start..span.new_start + span.len] {
+                if n.text().is_some() && n.text_epoch() != text_epoch {
+                    taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&nodes, n.parent()));
                 }
             }
         }
@@ -554,12 +489,7 @@ impl Measurement<'_> {
                     let now_epoch = text.text_epoch();
                     if now_epoch == text_epoch { break; }
                     text_epoch = now_epoch;
-                    for n in nodes.iter().filter(|n| n.text().is_some()) {
-                        taffy.mark_dirty_and_ancestors(
-                            n.taffy,
-                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                        );
-                    }
+                    dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
                     trailing_sizes = inline::measure_trailing_children_mut(&mut taffy, &mut nodes, text, scale);
                     text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 }
@@ -581,11 +511,7 @@ impl Measurement<'_> {
                 for n in &nodes {
                     if let Some(fit) = &n.aspect_fit {
                         let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
-                        taffy.set_style_and_mark_ancestors(
-                            n.taffy,
-                            style,
-                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                        );
+                        taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&nodes, n.parent()));
                         refit = true;
                     }
                 }
@@ -652,33 +578,8 @@ impl Measurement<'_> {
             if let Some(orig) = &orig_root_style {
                 taffy.set_style_and_mark_ancestors(root_id, orig.clone(), std::iter::empty());
             }
-            for (i, orig) in above_fit_styles.drain(..) {
-                if let Some(n) = nodes.get(i) {
-                    taffy.set_style_and_mark_ancestors(
-                        n.taffy,
-                        orig,
-                        std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
-                }
-            }
-            for i in 0..nodes.len() {
-                if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                    let parent_row = nodes[i].parent().is_some_and(|p| {
-                        matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
-                    });
-                    taffy.set_style_and_mark_ancestors(
-                        nodes[i].taffy,
-                        fit_room(&fit.1, parent_row),
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
-                }
-                if nodes[i].text().is_some() {
-                    taffy.mark_dirty_and_ancestors(
-                        nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
-                }
-            }
+            restore_fit_styles(&mut taffy, &nodes, above_fit_styles.drain(..));
+            dirty_text_nodes(&mut taffy, &nodes, |n| n.text().is_some());
         }
 
         if any_kept && self.committing {
@@ -692,6 +593,38 @@ impl Measurement<'_> {
         }
         (taffy, nodes, above_fit_styles)
     }
+}
+
+fn taffy_ancestors(nodes: &[Node], parent: Option<usize>) -> impl Iterator<Item = SlotId> + '_ {
+    std::iter::successors(parent, |&p| nodes[p].parent()).map(|p| nodes[p].taffy)
+}
+
+fn dirty_text_nodes(taffy: &mut LayoutEngine, nodes: &[Node], pred: impl Fn(&Node) -> bool) {
+    for n in nodes.iter().filter(|n| pred(n)) {
+        taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(nodes, n.parent()));
+    }
+}
+
+fn restore_fit_styles(taffy: &mut LayoutEngine, nodes: &[Node], above_fit: impl IntoIterator<Item = (usize, CompactStyle)>) {
+    for (i, orig) in above_fit {
+        if let Some(n) = nodes.get(i) {
+            taffy.set_style_and_mark_ancestors(n.taffy, orig, taffy_ancestors(nodes, n.parent()));
+        }
+    }
+    for n in nodes {
+        if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref()) {
+            let parent_row = n.parent().is_some_and(|p| {
+                matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
+            });
+            taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(nodes, n.parent()));
+        }
+    }
+}
+
+fn finish_text_layout(n: &mut Node, layout: Option<TextLayout>, elided: Option<text_layout::Elision>, epoch: u64) {
+    n.set_text_layout(layout);
+    n.set_elided(elided);
+    n.set_text_epoch(epoch);
 }
 
 /// Lays `n`'s text out again at the width it was laid out at.
@@ -733,10 +666,7 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     n.clear_tabular_layout();
     let Some(spec) = &n.text() else { return };
     if spec.positioned().is_some() {
-        n.set_text_layout(None);
-        n.set_elided(None);
-        n.set_text_epoch(text.text_epoch());
-        return;
+        return finish_text_layout(n, None, None, text.text_epoch());
     }
     // A cell of a run draws from the run's layout (and keeps it cached) instead of its own.
     let run = spec.cold.advance_in.as_ref().map(|(run, at)| (text.run_layout(run, spec.style, scale), *at));
@@ -759,27 +689,15 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
         }
         let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
             .then(|| (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * scale);
-        let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(
-            layout,
-            cols,
-            scale,
-            Some(w * scale),
-            col_h,
-        ));
-        n.set_text_layout(Some(TextLayout::Columns(col_layout)));
-        n.set_elided(elided);
-        n.set_text_epoch(text.text_epoch());
-        return;
+        let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
+        return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }
     if !live && text.has_measurer() {
         let input = spec.as_text_input_with(n.input.as_deref(), scale);
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
         if let Some(custom) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
-            n.set_text_layout(Some(custom));
-            n.set_elided(None);
-            n.set_text_epoch(text.text_epoch());
-            return;
+            return finish_text_layout(n, Some(custom), None, text.text_epoch());
         }
     }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
@@ -789,24 +707,10 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     } else {
         match text.layout_text(&spec.as_text_input_with(n.input.as_deref(), scale), is_input, scale, wrap, line_alignment(spec), n.text_layout()) {
             TextLayout::Single(l) => l,
-            TextLayout::Columns(c) => {
-                n.set_text_layout(Some(TextLayout::Columns(c)));
-                n.set_elided(None);
-                n.set_text_epoch(text.text_epoch());
-                return;
-            }
-            TextLayout::Custom(c) => {
-                n.set_text_layout(Some(TextLayout::Custom(c)));
-                n.set_elided(None);
-                n.set_text_epoch(text.text_epoch());
-                return;
-            }
+            other @ (TextLayout::Columns(_) | TextLayout::Custom(_)) => return finish_text_layout(n, Some(other), None, text.text_epoch()),
             TextLayout::Paragraphs(mut p) => {
                 text.prepare_highlights(&mut p, &spec.cold.highlights);
-                n.set_text_layout(Some(TextLayout::Paragraphs(p)));
-                n.set_elided(None);
-                n.set_text_epoch(text.text_epoch());
-                return;
+                return finish_text_layout(n, Some(TextLayout::Paragraphs(p)), None, text.text_epoch());
             }
         }
     };
@@ -820,7 +724,5 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32, l
     } else if let Some((cut, e)) = clamped(text, spec, content, scale, w * scale, &layout) {
         (layout, elided) = (cut, Some(e));
     }
-    n.set_text_layout(Some(TextLayout::Single(layout)));
-    n.set_elided(elided);
-    n.set_text_epoch(text.text_epoch());
+    finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
 }
