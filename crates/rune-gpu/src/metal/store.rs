@@ -319,8 +319,10 @@ impl Store {
         if register { slots.registered = true; }
         slots.write(offset, data);
         slots.swaps += 1;
+        // Publish with Release before unlocking `slots` so a pass observing `SWAPS` with Acquire
+        // cannot resolve the old storage under the new counter or miss the new allocation.
+        SWAPS.fetch_add(1, Ordering::Release);
         drop(slots);
-        SWAPS.fetch_add(1, Ordering::Relaxed);
         if register { shared.register_spare_store(self); }
         true
     }

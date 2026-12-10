@@ -7,12 +7,16 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use objc2_metal::{MTLCommandEncoder, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder};
+use objc2::rc::Retained;
+use objc2_metal::{
+    MTLCommandEncoder, MTLCullMode, MTLDepthClipMode, MTLIndexType, MTLRenderCommandEncoder,
+    MTLTriangleFillMode, MTLWinding,
+};
 use parking_lot::Mutex;
 
 use crate::bundle_check::PassContext;
 use crate::query_check::OcclusionTracker;
-use super::binding::recycle_pass_keep;
+use super::binding::{BoundGroup, StageSlots, StoreCache, recycle_pass_keep};
 use super::compute::PassBindings;
 use super::encode::Rec;
 use super::layout::{Counts, GroupRaw};
@@ -34,11 +38,28 @@ mod pass_tests;
 #[cfg(test)]
 thread_local! {
     static VERTEX_BIND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static RASTER_STATE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SLOT_BIND_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn note_vertex_bind() {
     VERTEX_BIND_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn note_raster_set() {
+    RASTER_STATE_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn note_slot_bind() {
+    SLOT_BIND_CALLS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+pub(super) fn slot_binds() -> usize {
+    SLOT_BIND_CALLS.with(std::cell::Cell::get)
 }
 
 #[cfg(test)]
@@ -61,6 +82,74 @@ struct VertexSlot {
     offset: u64,
 }
 
+/// Hardware rasterizer state currently programmed on `MTLRenderCommandEncoder`.
+///
+/// Initialized to Metal's documented per-encoder defaults (`MTLCullMode::None`,
+/// `MTLWinding::Clockwise`, `MTLTriangleFillMode::Fill`, `MTLDepthClipMode::Clip`) and
+/// preserved across `self.pipeline = None` (bundle boundaries or broken pipelines) because Metal
+/// keeps encoder rasterizer state until explicitly overwritten.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RasterState {
+    cull: MTLCullMode,
+    winding: MTLWinding,
+    fill: MTLTriangleFillMode,
+    depth_clip: MTLDepthClipMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RasterDiff {
+    cull: Option<MTLCullMode>,
+    winding: Option<MTLWinding>,
+    fill: Option<MTLTriangleFillMode>,
+    depth_clip: Option<MTLDepthClipMode>,
+}
+
+impl Default for RasterState {
+    fn default() -> Self {
+        Self {
+            cull: MTLCullMode::None,
+            winding: MTLWinding::Clockwise,
+            fill: MTLTriangleFillMode::Fill,
+            depth_clip: MTLDepthClipMode::Clip,
+        }
+    }
+}
+
+impl RasterState {
+    #[inline]
+    fn transition(&mut self, next: Self) -> RasterDiff {
+        let diff = RasterDiff {
+            cull: (next.cull != self.cull).then_some(next.cull),
+            winding: (next.winding != self.winding).then_some(next.winding),
+            fill: (next.fill != self.fill).then_some(next.fill),
+            depth_clip: (next.depth_clip != self.depth_clip).then_some(next.depth_clip),
+        };
+        *self = next;
+        diff
+    }
+}
+
+/// Mutable per-pass binding state shared between bind-group application, sizes/immediate uploads,
+/// and direct vertex buffer tracking.
+#[derive(Debug, Default)]
+struct PassBindState {
+    /// Bit `i` is set if a bind-group vertex buffer or inline vertex bytes wrote to
+    /// `vertex_slot(i)`, forcing the next `set_vertex_buffer` / `rebind` to re-emit the Metal
+    /// call.
+    vertex_clobbered: u8,
+    /// Inline hardware binding cache for vertex (`[0]`) and fragment (`[1]`) stages.
+    slots: [StageSlots; 2],
+}
+
+impl PassBindState {
+    #[inline]
+    fn reset_for_bundle(&mut self) {
+        self.vertex_clobbered = u8::MAX;
+        self.slots[0].reset();
+        self.slots[1].reset();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MetalPass {
     rec: Arc<Mutex<Rec>>,
@@ -70,6 +159,7 @@ pub(crate) struct MetalPass {
     keep: Keep,
     pipeline: Option<Arc<PipelineRaw>>,
     pipeline_invalid: bool,
+    raster: RasterState,
     bindings: PassBindings,
     index: Option<IndexBinding>,
     index_invalid: bool,
@@ -78,9 +168,7 @@ pub(crate) struct MetalPass {
     vertex_mask: u8,
     /// Bit `i` is set while `vertex[i]` is bound to a failed buffer allocation.
     vertex_invalid: u8,
-    /// Bit `i` is set if a bind-group vertex buffer or inline vertex bytes wrote to `vertex_slot(i)`,
-    /// forcing the next `set_vertex_buffer` / `rebind` to re-emit the Metal call.
-    vertex_clobbered: u8,
+    bind_state: PassBindState,
     /// Per-pass occlusion query tracker, allocated only when `occlusion_query_set` is set.
     occlusion: Option<Box<OcclusionTracker>>,
 }
@@ -107,9 +195,10 @@ impl MetalPass {
         occlusion: Option<Box<OcclusionTracker>>,
     ) -> Self {
         MetalPass {
-            rec, raw, context, keep, pipeline: None, pipeline_invalid: false, bindings: PassBindings::new(),
+            rec, raw, context, keep, pipeline: None, pipeline_invalid: false,
+            raster: RasterState::default(), bindings: PassBindings::new(),
             index: None, index_invalid: false, vertex: Default::default(), vertex_mask: 0, vertex_invalid: 0,
-            vertex_clobbered: 0, occlusion,
+            bind_state: PassBindState::default(), occlusion,
         }
     }
 
@@ -117,24 +206,31 @@ impl MetalPass {
     pub(super) fn is_open(&self) -> bool { self.raw.is_some() }
     pub(super) fn pass_context(&self) -> &PassContext { &self.context }
 
-    fn reset_depth_stencil(&mut self, enc: &Obj<dyn MTLRenderCommandEncoder>) -> bool {
-        let shared = self.rec.lock().shared_arc();
-        let Some(ds) = shared.default_depth_stencil() else { self.invalidate(); return false };
-        enc.setDepthStencilState(Some(ds));
-        enc.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
-        true
-    }
-
-    fn reset_pipeline_hw(&mut self, enc: &Obj<dyn MTLRenderCommandEncoder>, prev: &PipelineRaw) {
-        if prev.depth_stencil.is_some() && !self.reset_depth_stencil(enc) { return }
-        if prev.depth_clip != MTLDepthClipMode::Clip { enc.setDepthClipMode(MTLDepthClipMode::Clip); }
+    fn reset_pipeline_hw(&mut self, prev: &PipelineRaw) {
+        let needs_invalidate = {
+            let Some(enc) = self.raw.as_ref() else { return };
+            if prev.depth_stencil.is_some() && !try_reset_depth_stencil(&self.rec, enc) {
+                true
+            } else {
+                if self.raster.depth_clip != MTLDepthClipMode::Clip {
+                    enc.setDepthClipMode(MTLDepthClipMode::Clip);
+                    #[cfg(test)]
+                    note_raster_set();
+                    self.raster.depth_clip = MTLDepthClipMode::Clip;
+                }
+                false
+            }
+        };
+        if needs_invalidate {
+            self.invalidate();
+        }
     }
 
     /// Clears pipeline, bind-group, vertex, index, and immediate state before/after a bundle.
     /// Dynamic encoder state (viewport, scissor, blend constant, stencil ref) is preserved.
     pub(super) fn reset_bundle_state(&mut self) {
-        if let (Some(enc), Some(prev)) = (self.raw.clone(), self.pipeline.take()) {
-            self.reset_pipeline_hw(&enc, &prev);
+        if let Some(prev) = self.pipeline.take() {
+            self.reset_pipeline_hw(&prev);
         }
         self.pipeline_invalid = false;
         self.bindings.reset();
@@ -143,7 +239,7 @@ impl MetalPass {
         self.vertex = Default::default();
         self.vertex_mask = 0;
         self.vertex_invalid = 0;
-        self.vertex_clobbered = u8::MAX;
+        self.bind_state.reset_for_bundle();
     }
 
     fn invalidate(&mut self) {
@@ -165,21 +261,23 @@ impl MetalPass {
             let Some(bound) = &mut self.vertex[slot] else { continue };
             let Some(raw) = bound.store.current() else { continue };
             let bit = 1u8 << slot;
-            if Arc::ptr_eq(&bound.raw, &raw) && (self.vertex_clobbered & bit) == 0 { continue }
+            if Arc::ptr_eq(&bound.raw, &raw) && (self.bind_state.vertex_clobbered & bit) == 0 { continue }
+            let metal_slot = vertex_slot(slot as u32);
             // SAFETY: as in `set_vertex_buffer`.
-            unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), bound.offset as usize, vertex_slot(slot as u32)) };
+            unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), bound.offset as usize, metal_slot) };
             #[cfg(test)]
             note_vertex_bind();
-            self.keep.push(raw.clone());
+            self.bind_state.slots[0].invalidate_buffer(metal_slot);
+            self.keep.retain(&raw);
             bound.raw = raw;
-            self.vertex_clobbered &= !bit;
+            self.bind_state.vertex_clobbered &= !bit;
         }
         if let Some((store, raw, ..)) = &mut self.index
             && let Some(current) = store.current()
             && !Arc::ptr_eq(raw, &current)
         {
             *raw = current;
-            self.keep.push(raw.clone());
+            self.keep.retain(raw);
         }
     }
 
@@ -191,51 +289,108 @@ impl MetalPass {
         let layout = &pipeline.layout;
         let rec = &self.rec;
         self.bindings.flush(
-            layout, &mut self.keep, &mut self.vertex_clobbered,
-            |group, offsets, bases, keep, vc| apply(rec, enc, group, offsets, bases, keep, vc),
-            |groups, scratch, keep, vc| pipeline.sized.iter().enumerate().all(|(s, sized)| {
+            layout, &mut self.keep, &mut self.bind_state,
+            |bound, store_cache, bases, keep, state| apply(rec, enc, bound, store_cache, bases, keep, state),
+            |groups, scratch, keep, state| pipeline.sized.iter().enumerate().all(|(s, sized)| {
                 sized.is_empty() || layout.stages[s].sizes_buffer.is_none_or(|slot| {
-                    super::arg_buffer::upload_render_sizes(rec, enc, s, slot, groups, sized, scratch, keep, vc)
+                    state.slots[s].invalidate_buffer(usize::from(slot));
+                    super::arg_buffer::upload_render_sizes(rec, enc, s, slot, groups, sized, scratch, keep, &mut state.vertex_clobbered)
                 })
             }),
-            |immediates, vc| for s in 0..2 {
+            |immediates, state| for s in 0..2 {
                 if let Some(slot) = layout.stages[s].immediates_buffer {
-                    super::arg_buffer::set_render_bytes(enc, s, immediates, usize::from(slot), vc);
+                    state.slots[s].invalidate_buffer(usize::from(slot));
+                    super::arg_buffer::set_render_bytes(enc, s, immediates, usize::from(slot), &mut state.vertex_clobbered);
                 }
             },
         )
     }
 }
 
-fn apply(rec: &Mutex<Rec>, raw: &Obj<dyn MTLRenderCommandEncoder>, group: &GroupRaw, offsets: &[u32], bases: &[Counts; 3], keep: &mut Keep, vertex_clobbered: &mut u8) -> bool {
+fn try_reset_depth_stencil(rec: &Mutex<Rec>, enc: &Obj<dyn MTLRenderCommandEncoder>) -> bool {
+    let shared = rec.lock().shared_arc();
+    let Some(ds) = shared.default_depth_stencil() else { return false };
+    enc.setDepthStencilState(Some(ds));
+    enc.setDepthBias_slopeScale_clamp(0.0, 0.0, 0.0);
+    true
+}
+
+fn apply(
+    rec: &Mutex<Rec>,
+    raw: &Obj<dyn MTLRenderCommandEncoder>,
+    bound: &mut BoundGroup,
+    store_cache: &mut StoreCache,
+    bases: &[Counts; 3],
+    keep: &mut Keep,
+    state: &mut PassBindState,
+) -> bool {
+    if !bound.ensure_buffers(0..2, store_cache) { return false }
+    let Some(group) = bound.group.as_deref() else { return false };
+    let offsets = bound.offsets.as_slice();
+    let mut buffers = bound.resolved_buffers().iter();
     for (s, binds) in group.stages[..2].iter().enumerate() {
         let base = bases[s];
+        let stage_slots = &mut state.slots[s];
         for b in &binds.buffers {
-            let Some(buffer) = b.store.current() else { return false };
+            let Some(buffer) = buffers.next() else { return false };
             let dyn_off = match b.dynamic {
                 Some(i) => match offsets.get(i) { Some(&v) => u64::from(v), None => return false },
                 None => 0,
             };
             let Some(offset) = b.offset.checked_add(dyn_off).and_then(|o| usize::try_from(o).ok()) else { return false };
-            super::arg_buffer::set_render_buffer(raw, s, &buffer.raw, offset, usize::from(base.buffers + b.slot), vertex_clobbered);
-            keep.push(buffer);
+            let at = usize::from(base.buffers + b.slot);
+            let addr = Retained::as_ptr(&buffer.raw).cast::<()>().addr();
+            if stage_slots.bind_buffer(at, addr, offset) {
+                super::arg_buffer::set_render_buffer(raw, s, &buffer.raw, offset, at, &mut state.vertex_clobbered);
+                #[cfg(test)]
+                note_slot_bind();
+                keep.retain(buffer);
+            }
         }
         // SAFETY: slots come from the pipeline layout the shaders were compiled against, and the
         // resources stay alive in the pass's keep list.
         unsafe {
             for (slot, texture) in &binds.textures {
                 let at = usize::from(base.textures + slot);
-                if s == 0 { raw.setVertexTexture_atIndex(Some(texture), at) } else { raw.setFragmentTexture_atIndex(Some(texture), at) }
+                let addr = Retained::as_ptr(texture).cast::<()>().addr();
+                if stage_slots.bind_texture(at, addr) {
+                    if s == 0 {
+                        raw.setVertexTexture_atIndex(Some(texture), at);
+                    } else {
+                        raw.setFragmentTexture_atIndex(Some(texture), at);
+                    }
+                    #[cfg(test)]
+                    note_slot_bind();
+                }
             }
             for (slot, sampler) in &binds.samplers {
                 let at = usize::from(base.samplers + slot);
-                if s == 0 { raw.setVertexSamplerState_atIndex(Some(sampler), at) } else { raw.setFragmentSamplerState_atIndex(Some(sampler), at) }
+                let addr = Retained::as_ptr(sampler).cast::<()>().addr();
+                if stage_slots.bind_sampler(at, addr) {
+                    if s == 0 {
+                        raw.setVertexSamplerState_atIndex(Some(sampler), at);
+                    } else {
+                        raw.setFragmentSamplerState_atIndex(Some(sampler), at);
+                    }
+                    #[cfg(test)]
+                    note_slot_bind();
+                }
             }
         }
-        super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, vertex_clobbered);
+        if !binds.arg_buffers.is_empty() {
+            for (slot, _) in &binds.arg_buffers {
+                stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
+            }
+            super::arg_buffer::apply_render(raw, s, base.buffers, &binds.arg_buffers, &mut state.vertex_clobbered);
+        }
+        for (slot, _) in &binds.acceleration_structures {
+            stage_slots.invalidate_buffer(usize::from(base.buffers + slot));
+        }
     }
-    super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
-    super::ray_query::apply_render(rec, raw, group, bases, keep, vertex_clobbered)
+    if !group.indirect_resources.is_empty() {
+        super::arg_buffer::use_render_resources(raw, &group.indirect_resources);
+    }
+    super::ray_query::apply_render(rec, raw, group, bases, keep, &mut state.vertex_clobbered)
 }
 
 
@@ -259,30 +414,58 @@ impl Drop for MetalPass {
 
 impl MetalPass {
     pub(super) fn set_pipeline_raw(&mut self, next: &Arc<PipelineRaw>) {
-        let Some(enc) = self.raw.clone() else { return };
+        if self.raw.is_none() { return }
         if self.pipeline.as_ref().is_some_and(|p| Arc::ptr_eq(p, next)) { return }
         let Some(state) = &next.state else {
             self.pipeline_invalid = true;
-            if let Some(prev) = self.pipeline.take() { self.reset_pipeline_hw(&enc, &prev); }
+            if let Some(prev) = self.pipeline.take() { self.reset_pipeline_hw(&prev); }
             return;
         };
         let relayout = self.pipeline.as_ref().is_none_or(|p| !Arc::ptr_eq(&p.layout, &next.layout));
+        let had_ds = self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some());
+        if next.depth_stencil.is_none() && had_ds {
+            let ok = self.raw.as_ref().is_some_and(|enc| try_reset_depth_stencil(&self.rec, enc));
+            if !ok {
+                self.invalidate();
+                return;
+            }
+        }
+        let Some(enc) = self.raw.as_ref() else { return };
         if let Some((ds, bias)) = &next.depth_stencil {
             enc.setDepthStencilState(Some(ds));
             enc.setDepthBias_slopeScale_clamp(bias.constant as f32, bias.slope_scale, bias.clamp);
-        } else if self.pipeline.as_ref().is_some_and(|p| p.depth_stencil.is_some()) && !self.reset_depth_stencil(&enc) {
-            return;
         }
         enc.setRenderPipelineState(state);
-        enc.setCullMode(next.cull);
-        enc.setFrontFacingWinding(next.winding);
-        enc.setTriangleFillMode(next.fill);
-        let prev_clip = self.pipeline.as_ref().map_or(MTLDepthClipMode::Clip, |p| p.depth_clip);
-        if next.depth_clip != prev_clip { enc.setDepthClipMode(next.depth_clip); }
+        let diff = self.raster.transition(RasterState {
+            cull: next.cull,
+            winding: next.winding,
+            fill: next.fill,
+            depth_clip: next.depth_clip,
+        });
+        if let Some(cull) = diff.cull {
+            enc.setCullMode(cull);
+            #[cfg(test)]
+            note_raster_set();
+        }
+        if let Some(winding) = diff.winding {
+            enc.setFrontFacingWinding(winding);
+            #[cfg(test)]
+            note_raster_set();
+        }
+        if let Some(fill) = diff.fill {
+            enc.setTriangleFillMode(fill);
+            #[cfg(test)]
+            note_raster_set();
+        }
+        if let Some(depth_clip) = diff.depth_clip {
+            enc.setDepthClipMode(depth_clip);
+            #[cfg(test)]
+            note_raster_set();
+        }
         self.bindings.on_pipeline_change(relayout, next.layout.immediates);
         self.pipeline_invalid = false;
-        self.keep.push(next.clone());
-        self.pipeline = Some(next.clone());
+        self.keep.retain(next);
+        self.pipeline = Some(Arc::clone(next));
     }
 
     pub(super) fn set_bind_group_raw(&mut self, index: u32, group: Option<&Arc<GroupRaw>>, offsets: &[wgpu::DynamicOffset]) {
@@ -296,7 +479,7 @@ impl MetalPass {
             wgpu::IndexFormat::Uint16 => (MTLIndexType::UInt16, 2),
             wgpu::IndexFormat::Uint32 => (MTLIndexType::UInt32, 4),
         };
-        self.keep.push(raw.clone());
+        self.keep.retain(&raw);
         self.index = Some((store.clone(), raw, offset, kind, stride));
         self.index_invalid = false;
     }
@@ -309,19 +492,21 @@ impl MetalPass {
         }
         let Some(enc) = &self.raw else { return };
         let bit = 1u8 << slot_idx;
+        let metal_slot = vertex_slot(slot);
         let Some(store) = store else {
             self.vertex_invalid &= !bit;
-            if self.vertex[slot_idx].is_none() && (self.vertex_clobbered & bit) == 0 { return }
+            if self.vertex[slot_idx].is_none() && (self.bind_state.vertex_clobbered & bit) == 0 { return }
             // SAFETY: the slot is one the pipeline's vertex descriptor reads.
-            unsafe { enc.setVertexBuffer_offset_atIndex(None, offset as usize, vertex_slot(slot)) };
+            unsafe { enc.setVertexBuffer_offset_atIndex(None, offset as usize, metal_slot) };
             #[cfg(test)]
             note_vertex_bind();
+            self.bind_state.slots[0].invalidate_buffer(metal_slot);
             self.vertex[slot_idx] = None;
             self.vertex_mask &= !bit;
-            self.vertex_clobbered &= !bit;
+            self.bind_state.vertex_clobbered &= !bit;
             return;
         };
-        if (self.vertex_clobbered & bit) == 0 && (self.vertex_invalid & bit) == 0
+        if (self.bind_state.vertex_clobbered & bit) == 0 && (self.vertex_invalid & bit) == 0
             && let Some(bound) = &self.vertex[slot_idx]
             && Arc::ptr_eq(&bound.store, store) && bound.offset == offset
             && self.bindings.swaps_unchanged()
@@ -333,18 +518,19 @@ impl MetalPass {
             return;
         };
         self.vertex_invalid &= !bit;
-        if (self.vertex_clobbered & bit) == 0
+        if (self.bind_state.vertex_clobbered & bit) == 0
             && let Some(bound) = &self.vertex[slot_idx]
             && Arc::ptr_eq(&bound.raw, &raw) && bound.offset == offset
         { return }
         // SAFETY: the slot is one the pipeline's vertex descriptor reads; the buffer stays alive in keep.
-        unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), offset as usize, vertex_slot(slot)) };
+        unsafe { enc.setVertexBuffer_offset_atIndex(Some(&raw.raw), offset as usize, metal_slot) };
         #[cfg(test)]
         note_vertex_bind();
-        self.keep.push(raw.clone());
+        self.bind_state.slots[0].invalidate_buffer(metal_slot);
+        self.keep.retain(&raw);
         self.vertex[slot_idx] = Some(VertexSlot { store: store.clone(), raw, offset });
         self.vertex_mask |= bit;
-        self.vertex_clobbered &= !bit;
+        self.bind_state.vertex_clobbered &= !bit;
     }
 
     pub(super) fn set_immediates_raw(&mut self, offset: u32, data: &[u8]) {

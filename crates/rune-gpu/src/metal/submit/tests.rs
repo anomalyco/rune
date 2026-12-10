@@ -1,0 +1,184 @@
+//! Pure-Rust unit tests for [`Keep`] recent-pointer coalescing and usage balance.
+
+use std::any::Any;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::{KEEP_RECENT, Keep};
+
+#[test]
+fn keep_coalesces_repeated_objects_and_resets_on_clear() {
+    let mut keep = Keep::with_capacity(16);
+    let a = Arc::new(11u32);
+    let b = Arc::new(22u32);
+
+    // Interleaved `retain(&Arc<T>)` and `push(Arc<dyn Any>)` for the same allocation share the
+    // exact same data pointer address and coalesce to a single entry and single Arc clone.
+    for _ in 0..16 {
+        keep.retain(&a);
+        keep.push(Arc::clone(&a) as Arc<dyn Any + Send + Sync>);
+    }
+    assert_eq!(keep.objects_len(), 1);
+    assert_eq!(Arc::strong_count(&a), 2, "caller + single Keep entry");
+
+    // Up to KEEP_RECENT distinct items stay simultaneously deduplicated in the 8-way ring.
+    let others: Vec<Arc<u32>> = (0..KEEP_RECENT - 1).map(|i| Arc::new(i as u32)).collect();
+    for item in &others {
+        keep.retain(item);
+    }
+    assert_eq!(keep.objects_len(), KEEP_RECENT);
+    keep.retain(&a);
+    for item in &others {
+        keep.retain(item);
+    }
+    assert_eq!(
+        keep.objects_len(),
+        KEEP_RECENT,
+        "all KEEP_RECENT entries must stay coalesced"
+    );
+
+    // Pushing a (KEEP_RECENT + 1)-th distinct item evicts the oldest (`a`) from the ring;
+    // re-retaining `a` appends cleanly without losing any previously retained items.
+    keep.retain(&b);
+    assert_eq!(keep.objects_len(), KEEP_RECENT + 1);
+    keep.retain(&a);
+    assert_eq!(keep.objects_len(), KEEP_RECENT + 2);
+    assert_eq!(Arc::strong_count(&a), 3);
+
+    // `clear()` releases every retained Arc and resets the recent ring so subsequent retains land.
+    keep.clear();
+    assert_eq!(keep.objects_len(), 0);
+    assert_eq!(Arc::strong_count(&a), 1);
+    assert_eq!(Arc::strong_count(&b), 1);
+
+    keep.retain(&a);
+    assert_eq!(keep.objects_len(), 1);
+    assert_eq!(Arc::strong_count(&a), 2);
+}
+
+#[test]
+fn keep_coalesces_texture_uses_and_balances_to_zero_on_clear_and_drop() {
+    let mut keep = Keep::default();
+    let tex_a = Arc::new(AtomicUsize::new(0));
+
+    for _ in 0..100 {
+        keep.use_texture(&tex_a);
+    }
+    assert_eq!(tex_a.load(Ordering::Acquire), 1);
+    assert_eq!(keep.texture_uses_len(), 1);
+    assert_eq!(keep.texture_use_count(&tex_a), 1);
+    assert!(keep.uses_texture(&tex_a));
+
+    // Up to KEEP_RECENT distinct textures coalesce to 1 use each.
+    let ring: Vec<Arc<AtomicUsize>> = (0..KEEP_RECENT - 1)
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    for _ in 0..10 {
+        keep.use_texture(&tex_a);
+        for tex in &ring {
+            keep.use_texture(tex);
+        }
+    }
+    assert_eq!(keep.texture_uses_len(), KEEP_RECENT);
+    assert_eq!(tex_a.load(Ordering::Acquire), 1);
+    for tex in &ring {
+        assert_eq!(tex.load(Ordering::Acquire), 1);
+        assert_eq!(keep.texture_use_count(tex), 1);
+    }
+
+    // `clear()` restores every counter to 0 and resets the ring so reuse increments cleanly.
+    keep.clear();
+    assert_eq!(keep.texture_uses_len(), 0);
+    assert_eq!(tex_a.load(Ordering::Acquire), 0);
+    for tex in &ring {
+        assert_eq!(tex.load(Ordering::Acquire), 0);
+    }
+
+    // Exceeding KEEP_RECENT distinct textures still keeps exact atomic/vec balance across clear.
+    let many: Vec<Arc<AtomicUsize>> = (0..KEEP_RECENT + 4)
+        .map(|_| Arc::new(AtomicUsize::new(0)))
+        .collect();
+    for _ in 0..2 {
+        for tex in &many {
+            keep.use_texture(tex);
+        }
+    }
+    for tex in &many {
+        assert_eq!(
+            tex.load(Ordering::Acquire),
+            keep.texture_use_count(tex),
+            "in-flight atomic count must match exact entries in texture_uses"
+        );
+    }
+    keep.clear();
+    for tex in &many {
+        assert_eq!(tex.load(Ordering::Acquire), 0);
+    }
+
+    // Dropping `Keep` without explicit `clear()` must also balance every counter back to 0.
+    {
+        let mut scoped = Keep::default();
+        for _ in 0..5 {
+            scoped.use_texture(&tex_a);
+        }
+        assert_eq!(tex_a.load(Ordering::Acquire), 1);
+    }
+    assert_eq!(tex_a.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn keep_append_transfers_entries_and_resets_source_rings() {
+    let mut rec_keep = Keep::default();
+    let mut pass_keep = Keep::default();
+    let obj = Arc::new(7u32);
+    let tex = Arc::new(AtomicUsize::new(0));
+
+    for _ in 0..4 {
+        pass_keep.retain(&obj);
+        pass_keep.use_texture(&tex);
+    }
+    assert_eq!(pass_keep.objects_len(), 1);
+    assert_eq!(pass_keep.texture_uses_len(), 1);
+    assert_eq!(tex.load(Ordering::Acquire), 1);
+
+    rec_keep.append(&mut pass_keep);
+    assert_eq!(rec_keep.objects_len(), 1);
+    assert_eq!(rec_keep.texture_uses_len(), 1);
+    assert_eq!(pass_keep.objects_len(), 0);
+    assert_eq!(pass_keep.texture_uses_len(), 0);
+    assert_eq!(tex.load(Ordering::Acquire), 1);
+
+    // `pass_keep`'s rings were reset by `append`, so re-retaining on it does not skip entries.
+    pass_keep.retain(&obj);
+    pass_keep.use_texture(&tex);
+    assert_eq!(pass_keep.objects_len(), 1);
+    assert_eq!(pass_keep.texture_uses_len(), 1);
+    assert_eq!(tex.load(Ordering::Acquire), 2);
+
+    rec_keep.clear();
+    assert_eq!(tex.load(Ordering::Acquire), 1);
+    pass_keep.clear();
+    assert_eq!(tex.load(Ordering::Acquire), 0);
+    assert_eq!(Arc::strong_count(&obj), 1);
+}
+
+#[test]
+fn keep_extend_coalesces_duplicate_items() {
+    let mut keep = Keep::default();
+    let a = Arc::new(1u64);
+    let b = Arc::new(2u64);
+
+    keep.extend([
+        Arc::clone(&a) as Arc<dyn Any + Send + Sync>,
+        Arc::clone(&a) as Arc<dyn Any + Send + Sync>,
+        Arc::clone(&b) as Arc<dyn Any + Send + Sync>,
+        Arc::clone(&a) as Arc<dyn Any + Send + Sync>,
+    ]);
+    assert_eq!(keep.objects_len(), 2);
+    assert_eq!(Arc::strong_count(&a), 2);
+    assert_eq!(Arc::strong_count(&b), 2);
+
+    keep.clear();
+    assert_eq!(Arc::strong_count(&a), 1);
+    assert_eq!(Arc::strong_count(&b), 1);
+}
