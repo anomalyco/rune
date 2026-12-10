@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
 use super::super::{Dialect, InputTransform, ParsedDoc};
@@ -103,7 +104,7 @@ pub(super) struct VerifiedSlot {
 /// Count- and byte-bounded cache of hot verified streaming documents with active TTL/LRU eviction,
 /// idle `rest()` eviction, and exact `procwatch` gauge accounting.
 pub(super) struct VerifiedCache {
-    map: HashMap<VerifiedSlotKey, VerifiedSlot>,
+    map: HashMap<VerifiedSlotKey, VerifiedSlot, BuildHasherDefault<rune_motion::Fx>>,
     bytes: usize,
     max_bytes: usize,
     max_entries: usize,
@@ -115,7 +116,7 @@ pub(super) struct VerifiedCache {
 impl VerifiedCache {
     pub(super) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: HashMap::new(),
+            map: HashMap::default(),
             bytes: 0,
             max_bytes,
             max_entries: max_entries.max(1),

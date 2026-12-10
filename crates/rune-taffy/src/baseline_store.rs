@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
 
 use taffy::DetailedGridInfo;
 use taffy::geometry::Size;
@@ -76,12 +77,36 @@ struct BaselineSlot {
     mutated: bool,
 }
 
+#[derive(Default)]
+struct FxU64(u64);
+
+impl Hasher for FxU64 {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
 /// Drop-in `LayoutStore` equivalent backed by upstream `taffy::TaffyTree<usize>`.
 #[derive(Debug, Clone)]
 pub struct BaselineLayoutStore {
     tree: BaselineTaffyTree<usize>,
     slots: Vec<Option<BaselineSlot>>,
-    by_key: HashMap<u64, u32>,
+    by_key: HashMap<u64, u32, BuildHasherDefault<FxU64>>,
     free: Vec<u32>,
     child_scratch: Vec<u32>,
     last_root: Option<NodeId>,
@@ -108,7 +133,7 @@ impl BaselineLayoutStore {
         Self {
             tree,
             slots: Vec::with_capacity(capacity),
-            by_key: HashMap::with_capacity(capacity),
+            by_key: HashMap::with_capacity_and_hasher(capacity, BuildHasherDefault::default()),
             free: Vec::new(),
             child_scratch: Vec::with_capacity(64),
             last_root: None,

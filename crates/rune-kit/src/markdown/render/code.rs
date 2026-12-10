@@ -2,7 +2,7 @@
 //! deeply nested plain tails.
 
 use std::collections::{HashMap, VecDeque};
-use std::hash::Hash;
+use std::hash::{BuildHasherDefault, Hash};
 
 use super::super::*;
 use super::{Renderer, hash_of};
@@ -20,7 +20,7 @@ struct OverflowKey {
 
 #[derive(Default)]
 struct OverflowCache {
-    map: HashMap<OverflowKey, bool>,
+    map: HashMap<OverflowKey, bool, BuildHasherDefault<rune_motion::Fx>>,
     order: VecDeque<OverflowKey>,
 }
 
@@ -43,7 +43,7 @@ impl OverflowCache {
 
 #[derive(Default)]
 struct CodeMetricCaches {
-    ascii: HashMap<u64, AsciiMetrics>,
+    ascii: HashMap<u64, AsciiMetrics, BuildHasherDefault<rune_motion::Fx>>,
     overflow: OverflowCache,
 }
 

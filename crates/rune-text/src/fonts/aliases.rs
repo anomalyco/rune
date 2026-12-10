@@ -186,25 +186,27 @@ impl FamilyAliases {
             return false;
         }
         match &mut self.inner {
-            FamilyAliasesInner::Private(map) => {
-                if map.contains_key(&key) {
-                    return false;
+            FamilyAliasesInner::Private(map) => match map.entry(key) {
+                std::collections::hash_map::Entry::Occupied(_) => false,
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    vac.insert(canonical.to_owned());
+                    true
                 }
-                map.insert(key, canonical.to_owned());
-                true
-            }
+            },
             FamilyAliasesInner::Shared(shared) => {
                 let mut table = shared.by_lower.write().unwrap_or_else(|e| e.into_inner());
-                if table.map.contains_key(&key) {
-                    return false;
+                match table.map.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(_) => false,
+                    std::collections::hash_map::Entry::Vacant(vac) => {
+                        vac.insert(canonical.to_owned());
+                        shared.count.store(table.map.len(), Ordering::Release);
+                        if procwatch::gauges_enabled() {
+                            let bytes = alias_map_heap_bytes(&table.map);
+                            table.gauge.set(bytes);
+                        }
+                        true
+                    }
                 }
-                table.map.insert(key, canonical.to_owned());
-                shared.count.store(table.map.len(), Ordering::Release);
-                if procwatch::gauges_enabled() {
-                    let bytes = alias_map_heap_bytes(&table.map);
-                    table.gauge.set(bytes);
-                }
-                true
             }
         }
     }
