@@ -15,15 +15,15 @@ pub type Cull = (Vec<[u32; 4]>, std::sync::Arc<Runs>, bool);
 const UNIT_BLOCK: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct UnitBlock { digest: [u64; 2], has_layer: bool }
+pub struct UnitBlock { digest: [u64; 2], layer_digest: u64 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnitsCacheKey { size: (u32, u32), len: usize, has_layers: bool }
 
 /// Reusable per-renderer culling scratch shared across `arm_damage_culled` and `arm_loop`.
 /// Retains computed [`Units`] keyed by `(size, instances.len())` with a per-[`UNIT_BLOCK`]
-/// geometry digest so unchanged/colour-only blocks skip `pixel_bounds` and isolated non-layer
-/// dirty blocks patch in place.
+/// geometry digest and layer-marker digest so unchanged/colour-only blocks skip `pixel_bounds`
+/// and dirty blocks whose layer markers are unchanged patch in place.
 #[derive(Default)]
 pub struct CullScratch {
     pub units: Units,
@@ -67,28 +67,32 @@ impl CullScratch {
         let (max_dirty, mut dirty, mut last_layer_unit) = (total.max(4) / 4, 0usize, None);
         for (b, (block, slot)) in instances.chunks(UNIT_BLOCK).zip(self.unit_blocks.iter_mut()).enumerate() {
             let (start, meta) = (b * UNIT_BLOCK, *slot);
-            let digest = hash_block_geom(block, meta.has_layer);
+            let digest = hash_block_geom(block, meta.layer_digest != 0);
             if digest == meta.digest { continue; }
             dirty += 1;
-            if meta.has_layer || dirty > max_dirty || block.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd))) {
+            if dirty > max_dirty || hash_block_layers(block) != meta.layer_digest {
                 return false;
             }
             if !has_layers {
-                for (u, inst) in self.units[start..start + block.len()].iter_mut().zip(block) { u.1 = single_unit_bounds(inst, w, h); }
+                for (u, inst) in self.units[start..start + block.len()].iter_mut().zip(block) {
+                    u.1 = unit_bounds(inst, w, h);
+                }
             } else {
-                let u_idx = self.units.partition_point(|(r, _)| r.end <= start as u32);
-                let range = self.units[u_idx].0.clone();
-                if range.end - range.start > 1 {
-                    debug_assert!(range.start <= start as u32 && ((start + block.len()) as u32) <= range.end);
-                    if last_layer_unit != Some(u_idx) {
-                        self.units[u_idx].1 = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
-                        last_layer_unit = Some(u_idx);
+                let mut u_idx = self.units.partition_point(|(r, _)| r.end <= start as u32);
+                let block_end = (start + block.len()) as u32;
+                while let Some((range, bounds)) = self.units.get_mut(u_idx) {
+                    if range.start >= block_end {
+                        break;
                     }
-                } else {
-                    for (k, (u, inst)) in self.units[u_idx..u_idx + block.len()].iter_mut().zip(block).enumerate() {
-                        debug_assert_eq!(u.0, (start + k) as u32..(start + k + 1) as u32);
-                        u.1 = single_unit_bounds(inst, w, h);
+                    if range.end - range.start > 1 {
+                        if last_layer_unit != Some(u_idx) {
+                            *bounds = layer_scope_bounds(instances, range.start as usize, range.end as usize, w, h);
+                            last_layer_unit = Some(u_idx);
+                        }
+                    } else {
+                        *bounds = unit_bounds(&instances[range.start as usize], w, h);
                     }
+                    u_idx += 1;
                 }
             }
             slot.digest = digest;
@@ -109,9 +113,10 @@ impl CullScratch {
         let mut has_layers = false;
         self.unit_blocks.clear();
         self.unit_blocks.extend(instances.chunks(UNIT_BLOCK).map(|block| {
-            let has_layer = block.iter().any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)));
+            let layer_digest = hash_block_layers(block);
+            let has_layer = layer_digest != 0;
             has_layers |= has_layer;
-            UnitBlock { digest: hash_block_geom(block, has_layer), has_layer }
+            UnitBlock { digest: hash_block_geom(block, has_layer), layer_digest }
         }));
         self.units_key = Some(UnitsCacheKey { size, len: instances.len(), has_layers });
         #[cfg(any(test, feature = "test-hooks"))] { self.full_rebuilds += 1; }
@@ -182,20 +187,206 @@ fn hash_block_geom(block: &[Instance], has_layer: bool) -> [u64; 2] {
 }
 
 #[inline]
-fn single_unit_bounds(inst: &Instance, w: i32, h: i32) -> [i32; 4] {
-    match inst.kind() {
-        Some(Kind::Effect | Kind::BackdropBlur) => effect_pixel_bounds(inst, w, h),
-        Some(Kind::LayerEnd) => [0; 4],
-        _ => inst.pixel_bounds(w, h),
+pub(super) fn is_layer_marker(inst: &Instance) -> bool {
+    matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd))
+}
+
+/// Whether `a` and `b` differ in any field that can change `units` bounds (`rect`, `clip`,
+/// `params`, `uv`, or for `Kind::Layer`, transform fields `border` and `fill[..3]`, while keeping
+/// `fill[3]` opacity-only cycles on the geometry-unchanged fast path).
+#[inline]
+pub fn loop_instance_geom_changed(a: &Instance, b: &Instance) -> bool {
+    if a.rect != b.rect || a.clip != b.clip || a.params != b.params || a.uv != b.uv {
+        return true;
     }
+    (a.kind() == Some(Kind::Layer) || b.kind() == Some(Kind::Layer))
+        && (a.border != b.border || a.fill[..3] != b.fill[..3])
+}
+
+/// Non-zero 64-bit digest of every `Kind::Layer` / `Kind::LayerEnd` marker in `block`
+/// (index, kind, and for `Kind::Layer`, `rect`/`params`/`uv`/`clip`/`fill`/`border`).
+/// Returns `0` when `block` contains no layer markers.
+fn hash_block_layers(block: &[Instance]) -> u64 {
+    const K: [u64; 3] = [0x9E37_79B9_7F4A_7C15, 0xBF58_476D_1CE4_E5B9, 0x94D0_49BB_1331_11EB];
+    let mix = |mut x: u64, k: u64| { x = x.wrapping_mul(k); x ^ (x >> 31) };
+    let lane = |h: &mut u64, q: [f32; 4], k: u64| {
+        let a = u64::from(q[0].to_bits()) | (u64::from(q[1].to_bits()) << 32);
+        let b = u64::from(q[2].to_bits()) | (u64::from(q[3].to_bits()) << 32);
+        *h = (*h ^ a).wrapping_mul(k).rotate_left(27).wrapping_add(b);
+    };
+    let (mut found, mut h) = (false, 0x243F_6A88_85A3_08D3u64);
+    for (k, inst) in block.iter().enumerate() {
+        match inst.kind() {
+            Some(Kind::Layer) => {
+                found = true;
+                h = mix(h ^ (((k as u64) << 1) | 1), K[0]);
+                lane(&mut h, inst.rect, K[0]); lane(&mut h, inst.params, K[1]); lane(&mut h, inst.uv, K[2]);
+                lane(&mut h, inst.clip, K[0]); lane(&mut h, inst.fill, K[1]); lane(&mut h, inst.border, K[2]);
+            }
+            Some(Kind::LayerEnd) => { found = true; h = mix(h ^ ((k as u64) << 1), K[1]); }
+            _ => {}
+        }
+    }
+    if !found { 0 } else { mix(h, K[2]) | 1 }
 }
 
 fn layer_scope_bounds(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> [i32; 4] {
     let mut b = [0; 4];
     for inst in &instances[start..end] {
-        if inst.kind() != Some(Kind::LayerEnd) { b = rect_union(b, single_unit_bounds(inst, w, h)); }
+        if inst.kind() != Some(Kind::LayerEnd) { b = rect_union(b, unit_bounds(inst, w, h)); }
     }
     b
+}
+
+fn layer_scope_bounds_checked(instances: &[Instance], start: usize, end: usize, w: i32, h: i32) -> Option<[i32; 4]> {
+    let first = instances.get(start)?;
+    if first.kind() != Some(Kind::Layer) || end > instances.len() || end - start < 2 { return None; }
+    let (mut b, mut depth) = (first.pixel_bounds(w, h), 1u32);
+    for inst in &instances[start + 1..end] {
+        if depth == 0 { return None; }
+        match inst.kind() {
+            Some(Kind::Layer) => { depth += 1; b = rect_union(b, inst.pixel_bounds(w, h)); }
+            Some(Kind::LayerEnd) => depth -= 1,
+            Some(Kind::Effect | Kind::BackdropBlur) => b = rect_union(b, effect_pixel_bounds(inst, w, h)),
+            _ => b = rect_union(b, inst.pixel_bounds(w, h)),
+        }
+    }
+    (depth == 0).then_some(b)
+}
+
+/// Patches cached `units` in place for loop-stepped `patched` instance indices (updating each
+/// affected single-instance unit or recomputing its enclosing layer unit's bounds). Returns
+/// `false` if any patched slot is (or broke) a `Kind::Layer` / `Kind::LayerEnd` boundary or
+/// `units` does not cover `instances.len()`. On `false`, `units` may have been partially
+/// mutated and must be discarded and rebuilt via `units(instances, size)` by the caller.
+pub fn patch_loop_units(units: &mut Units, instances: &[Instance], patched: &[u32], size: (u32, u32)) -> bool {
+    if instances.is_empty() {
+        return units.is_empty();
+    }
+    if units.last().map_or(0, |(r, _)| r.end) as usize != instances.len() {
+        return false;
+    }
+    let ((w, h), mut last_layer_unit) = ((size.0 as i32, size.1 as i32), None);
+    for &slot in patched {
+        let idx = slot as usize;
+        let Some(inst) = instances.get(idx) else { return false };
+        if is_layer_marker(inst) {
+            return false;
+        }
+        let u_idx = if units.get(idx).is_some_and(|(r, _)| r.start == slot && r.end == slot + 1) {
+            idx
+        } else {
+            units.partition_point(|(r, _)| r.end <= slot)
+        };
+        let Some((range, bounds)) = units.get_mut(u_idx) else { return false };
+        if !range.contains(&slot) {
+            return false;
+        }
+        if range.end - range.start == 1 {
+            *bounds = unit_bounds(inst, w, h);
+        } else {
+            if slot == range.start || slot + 1 == range.end {
+                return false;
+            }
+            if last_layer_unit != Some(u_idx) {
+                let Some(b) = layer_scope_bounds_checked(instances, range.start as usize, range.end as usize, w, h) else {
+                    return false;
+                };
+                *bounds = b;
+                last_layer_unit = Some(u_idx);
+            }
+        }
+    }
+    true
+}
+
+/// Explicit synchronization state of `DamageState::loop_units` relative to `Renderer`'s held
+/// instance baseline (`Uploads::baseline`).
+///
+/// Only `Synced` may be reused or patched in place during `arm_loop`; any non-`arm_loop`
+/// upload (`on_prepare(false)` or `on_prepare` from `Synced`), disarm, armed rejection, or
+/// abandoned `PendingUpload` transitions back to `Unsynced` so a bypassed frame can never leave
+/// stale unit bounds for an untouched slot on a later `arm_loop`.
+#[derive(Default)]
+pub enum LoopUnitsState {
+    #[default]
+    Unsynced,
+    PendingUpload { key: (u64, (u32, u32)), units: std::sync::Arc<Units> },
+    Synced { key: (u64, (u32, u32)), units: std::sync::Arc<Units> },
+}
+
+impl LoopUnitsState {
+    #[inline] pub fn is_some(&self) -> bool { !matches!(self, Self::Unsynced) }
+    #[inline] pub fn is_none(&self) -> bool { matches!(self, Self::Unsynced) }
+    #[inline] pub fn invalidate(&mut self) { *self = Self::Unsynced; }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::PendingUpload { units, .. } | Self::Synced { units, .. } => {
+                units.capacity().saturating_mul(std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>())
+            }
+            Self::Unsynced => 0,
+        }
+    }
+
+    /// Synchronizes cached units for an `arm_loop` frame and transitions to `PendingUpload` until
+    /// `on_prepare` confirms the matching loop patch uploaded into `Uploads::baseline`.
+    pub fn sync_for_loop(
+        &mut self,
+        key: (u64, (u32, u32)),
+        instances: &[Instance],
+        patched: &[u32],
+        geom_changed: bool,
+        held_has_layer: bool,
+    ) -> Result<&std::sync::Arc<Units>, &'static str> {
+        let prev = std::mem::take(self);
+        let next = match prev {
+            Self::Synced { key: k, units: mut arc } if k == key => {
+                let hit = !geom_changed
+                    || (!held_has_layer
+                        && std::sync::Arc::get_mut(&mut arc)
+                            .is_some_and(|u| patch_loop_units(u, instances, patched, key.1)));
+                if hit {
+                    Ok(arc)
+                } else {
+                    units(instances, key.1).map(std::sync::Arc::new)
+                }
+            }
+            _ => units(instances, key.1).map(std::sync::Arc::new),
+        };
+        match next {
+            Ok(arc) => {
+                *self = Self::PendingUpload { key, units: arc };
+                match self {
+                    Self::PendingUpload { units, .. } => Ok(units),
+                    Self::Unsynced | Self::Synced { .. } => unreachable!(),
+                }
+            }
+            Err(e) => {
+                *self = Self::Unsynced;
+                Err(e)
+            }
+        }
+    }
+
+    /// Advances state after `Renderer::write_instances` updates `Uploads::baseline`.
+    /// Promotes `PendingUpload` to `Synced` only when `loop_armed_patch` confirms that the armed
+    /// `arm_loop` patch was uploaded; every other upload invalidates to `Unsynced`.
+    pub fn on_prepare(&mut self, loop_armed_patch: bool) {
+        *self = match (std::mem::take(self), loop_armed_patch) {
+            (Self::PendingUpload { key, units }, true) => Self::Synced { key, units },
+            _ => Self::Unsynced,
+        };
+    }
+
+    /// Drops an un-uploaded `PendingUpload` entry when a frame ends without preparing it,
+    /// while preserving a `Synced` entry matching `Uploads::baseline`.
+    pub fn on_frame_ended(&mut self) {
+        if matches!(self, Self::PendingUpload { .. }) {
+            *self = Self::Unsynced;
+        }
+    }
 }
 
 /// What a frame draws, in units: an instance, or a layer's whole scope (its own bounds and all it
@@ -597,3 +788,7 @@ impl PresentBaseline {
         *self = if drawn_ok || (hooked && clean_effect) { Self::Clean } else { Self::Stale };
     }
 }
+
+#[cfg(test)]
+#[path = "cull_tests.rs"]
+mod cull_tests;

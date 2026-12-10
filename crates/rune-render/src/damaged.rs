@@ -32,7 +32,7 @@ pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards,
 #[cfg(not(target_arch = "wasm32"))]
 pub use restore::restore_via_copy;
 #[cfg(not(target_arch = "wasm32"))]
-pub use cull::{PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, patched_bounds, units};
+pub use cull::{LoopUnitsState, PresentBaseline, Units, backdrop_effects_fit_present, gather_bounds, loop_instance_geom_changed, patch_loop_units, patched_bounds, units};
 
 use super::*;
 
@@ -102,9 +102,9 @@ pub struct DamageState {
     pub hazard_scratch: HazardScratch,
     /// The paint and target size `arm_cycle` last found its rectangles and runs for, and them.
     pub cycle: PaintCache<Result<std::sync::Arc<Cull>, &'static str>>,
-    /// The paint and target size `arm_loop` last found the units of, and them.
+    /// Explicit sync state of `arm_loop`'s cached culling units relative to `Uploads::baseline`.
     #[cfg(not(target_arch = "wasm32"))]
-    pub loop_units: PaintCache<Result<std::sync::Arc<Units>, &'static str>>,
+    pub loop_units: LoopUnitsState,
     pub layers_reached: bool,
     pub loop_armed: bool,
     pub use_copy: bool,
@@ -143,7 +143,7 @@ pub fn lock(damage: &std::sync::Mutex<DamageState>) -> std::sync::MutexGuard<'_,
         d.runs = None;
         (d.layers_reached, d.loop_armed, d.use_copy, d.drawn, d.last_restore) = (false, false, false, None, Default::default());
         #[cfg(not(target_arch = "wasm32"))]
-        { d.present_baseline = PresentBaseline::Stale; }
+        { d.present_baseline = PresentBaseline::Stale; d.loop_units.invalidate(); }
         d.sync_gauge();
         damage.clear_poison();
         d
@@ -388,10 +388,13 @@ impl Renderer {
         let patched: Vec<u32> = patched.iter().copied()
             .filter(|&i| bytemuck::bytes_of(&held[i as usize]) != bytemuck::bytes_of(&instances[i as usize]))
             .collect();
-        if patched.iter().any(|&i| { let (a, b) = (&held[i as usize], &instances[i as usize]); a.rect != b.rect || a.clip != b.clip }) {
-            lock(&self.damage).loop_units = None;
+        let geom_changed = patched.iter().any(|&i| loop_instance_geom_changed(&held[i as usize], &instances[i as usize]));
+        // Also catch a `Kind::Layer` / `Kind::LayerEnd` marker replaced by a non-marker.
+        let held_has_layer = geom_changed && patched.iter().any(|&i| cull::is_layer_marker(&held[i as usize]));
+        if let Err(e) = hazards::check_patched_slots(&patched, instances, Some(held), &self.layers.hazards) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err(e);
         }
-        hazards::check_patched_slots(&patched, instances, Some(held), &self.layers.hazards)?;
         let (w, h) = (size.0 as i32, size.1 as i32);
         let mut rects = gather_bounds(
             patched.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
@@ -405,20 +408,25 @@ impl Renderer {
         let tbdr_pixels = (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
             self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
             return Err("apple tbdr area");
         }
-        self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX)))?;
-        let units = self.cached_by_paint((paint, size), |d| &mut d.loop_units, || units(instances, size).map(std::sync::Arc::new))?;
+        if let Err(e) = self.check_i32_rects_in_place(compositor, &rects[..rect_count], size, Some(hazards::min_slot(&patched).unwrap_or(usize::MAX))) {
+            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            return Err(e);
+        }
         let (runs, layers) = {
             let mut guard = lock(&self.damage);
             let d = &mut *guard;
-            d.scratch.cull_into(&mut d.runs, instances, &units, &rects[..rect_count], &patched)
+            let units_ref = d.loop_units.sync_for_loop((paint, size), instances, &patched, geom_changed, held_has_layer)?;
+            d.scratch.cull_into(&mut d.runs, instances, units_ref, &rects[..rect_count], &patched)
         };
         self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {
+                d.loop_units.invalidate();
                 d.scratch.stash_runs(Some(runs));
                 d.sync_gauge();
                 return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));
@@ -445,6 +453,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let stale = {
             d.looped = false;
+            d.loop_units.on_frame_ended();
             // The check may wait on the GPU to resolve: not while the damage state is locked.
             let pixel = d.pixel.take();
             drop(d);
@@ -484,6 +493,8 @@ impl Renderer {
     pub fn disarm_damage(&self) {
         let mut d = lock(&self.damage);
         d.armed.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        if d.loop_armed { d.loop_units.invalidate(); }
         d.loop_armed = false;
         d.hazard_scratch.reset_armed();
         let old_runs = d.runs.take();
@@ -678,7 +689,6 @@ impl Renderer {
             } else {
                 self.flush_uploads(encoder);
             }
-            self.submit_uploads();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

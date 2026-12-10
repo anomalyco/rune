@@ -612,6 +612,8 @@ impl Renderer {
             atlas_gen_before,
         );
         let write_out = self.write_instances(device, &staging, instances, is_ui, &prefix_env, !arming_pose);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.sync_damage_loop_units_after_prepare(self.uploads.patched);
         // Geometry uploads must preserve a presentation timestamp already latched this frame.
         if self
             .uploads
