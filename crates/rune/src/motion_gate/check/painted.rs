@@ -154,7 +154,7 @@ fn z_order(rec: &Recording) -> Vec<(usize, Finding)> {
                 flipped.insert((a.min(b), a.max(b)));
                 out.push((who, Finding { kind, element: short(&tr[who].path), frame: k,
                     detail: format!("z-order: paints {} {} in one frame{}", if over { "over" } else { "under" }, short(&tr[other].path),
-                        back.map_or(String::new(), |j| format!(", and back at frame {j}"))) }));
+                        back.map_or_else(String::new, |j| format!(", and back at frame {j}"))) }));
             }
         }
         prev = cur;

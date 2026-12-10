@@ -1,3 +1,5 @@
+use std::fmt::Write as _;
+
 use super::lut::{
     Lut3d, LutError, LutInterpolation, MAX_CUBE_BYTES, MAX_LUT_SIZE, MIN_LUT_SIZE, f16_to_f32,
     f32_to_f16,
@@ -6,13 +8,13 @@ use super::lut::{
 fn build_cube_text(size: u32, header: &str, f: impl Fn(f32, f32, f32) -> [f32; 3]) -> String {
     let mut out = String::new();
     out.push_str(header);
-    out.push_str(&format!("LUT_3D_SIZE {size}\n"));
+    writeln!(out, "LUT_3D_SIZE {size}").ok();
     let denom = (size - 1) as f32;
     for b in 0..size {
         for g in 0..size {
             for r in 0..size {
                 let [or, og, ob] = f(r as f32 / denom, g as f32 / denom, b as f32 / denom);
-                out.push_str(&format!("{or:.6} {og:.6} {ob:.6}\n"));
+                writeln!(out, "{or:.6} {og:.6} {ob:.6}").ok();
             }
         }
     }

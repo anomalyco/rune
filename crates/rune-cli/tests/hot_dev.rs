@@ -365,7 +365,7 @@ fn sync_generated_lockfile_persists_standalone_lock_and_skips_pruned_workspace()
     let generated = b"# generated lock\nversion = 4\n";
     fs::write(mirror.join("external/Cargo.lock"), generated).unwrap();
 
-    let ws_root = fs::canonicalize(&app).map(strip_verbatim).unwrap_or(app.clone());
+    let ws_root = fs::canonicalize(&app).map(strip_verbatim).unwrap_or_else(|_| app.clone());
     assert!(sync_generated_lockfile(&mirror, &layout, &ws_root, &snap).unwrap());
     assert_eq!(fs::read(app.join("Cargo.lock")).unwrap(), generated);
 
@@ -402,7 +402,7 @@ fn sync_generated_lockfile_persists_standalone_lock_and_skips_pruned_workspace()
     let ws_mirror = tmp.path().join("ws-mirror");
     sync_mirror(&ws_mirror, &ws_layout.crate_key, &ws_snap).unwrap();
     fs::write(ws_mirror.join("external/Cargo.lock"), b"# partial").unwrap();
-    let ws_canon = fs::canonicalize(&ws).map(strip_verbatim).unwrap_or(ws.clone());
+    let ws_canon = fs::canonicalize(&ws).map(strip_verbatim).unwrap_or_else(|_| ws.clone());
     assert!(!sync_generated_lockfile(&ws_mirror, &ws_layout, &ws_canon, &ws_snap).unwrap());
     assert!(!ws.join("Cargo.lock").exists());
 }

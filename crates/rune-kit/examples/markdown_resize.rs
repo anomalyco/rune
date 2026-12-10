@@ -176,7 +176,7 @@ fn runtime(src: String, width: f32) -> Runtime<State> {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let value = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
-    let sizes: Vec<usize> = value("--sizes").map_or(vec![5, 50], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
+    let sizes: Vec<usize> = value("--sizes").map_or_else(|| vec![5, 50], |s| s.split(',').map(|n| n.parse().expect("--sizes 5,50")).collect());
     let step: f32 = value("--step").map_or(1.0, |s| s.parse().expect("--step 1"));
     let only = value("--only");
     let run = |case: &str| only.as_deref().is_none_or(|o| o.split(',').any(|o| o == case));

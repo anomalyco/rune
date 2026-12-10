@@ -1,6 +1,7 @@
 //! Freshness check for the committed `math` WebAssembly module and KaTeX font pack when
 //! `feature = "math"` is enabled (zero build-dependencies).
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -60,7 +61,7 @@ fn sha256_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for word in h {
         for b in word.to_be_bytes() {
-            out.push_str(&format!("{b:02x}"));
+            write!(out, "{b:02x}").ok();
         }
     }
     out
