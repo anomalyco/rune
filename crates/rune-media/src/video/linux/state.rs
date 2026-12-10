@@ -1,0 +1,444 @@
+//! Pure-Rust state machine, source validation, URI encoding, timing helpers, and diagnostics for
+//! the Linux GStreamer playback backend.
+//!
+//! Kept free of `unsafe` and Linux-only FFI so every unit test runs on Linux, macOS, and Windows.
+
+use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
+use super::super::{Control, Kind, MediaSource, MediaStream, Meta};
+use crate::native_surface::ByteFrame;
+use rune_core::time::Instant;
+use std::path::Path;
+use std::time::Duration;
+
+/// Nanoseconds per second in GStreamer's `GstClockTime`.
+pub(super) const GST_SECOND: u64 = 1_000_000_000;
+/// Sentinel value for an unset `GstClockTime` (`GST_CLOCK_TIME_NONE`).
+pub(super) const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
+
+/// Safety heartbeat while playing or waiting on a seek. The GStreamer worker thread wakes windows
+/// immediately when a new frame, seek completion, EOS, or error arrives; this only guarantees
+/// progress if a stream stalls.
+const HEARTBEAT: Duration = Duration::from_millis(250);
+
+/// Hint appended to runtime errors when GStreamer shared libraries or core plugins are absent.
+pub(super) const MISSING_GSTREAMER_HINT: &str =
+    "install GStreamer 1.0 runtime libraries (libgstreamer-1.0, libgstapp-1.0, libgstvideo-1.0) \
+     and plugins (gst-plugins-base, gst-plugins-good, gst-plugins-bad, gst-libav)";
+
+/// Formats a clear diagnostic when a required GStreamer shared library cannot be loaded via
+/// `dlopen` on a minimal Linux host.
+pub(super) fn format_missing_library_error(library: &str, detail: &str) -> String {
+    let detail = detail.trim();
+    if detail.is_empty() {
+        format!("GStreamer runtime library {library} is unavailable ({MISSING_GSTREAMER_HINT})")
+    } else {
+        format!(
+            "GStreamer runtime library {library} is unavailable ({detail}); {MISSING_GSTREAMER_HINT}"
+        )
+    }
+}
+
+/// Formats a clear diagnostic when a required GStreamer plugin element factory is missing.
+pub(super) fn format_missing_element_error(element: &str) -> String {
+    format!("GStreamer element '{element}' is not installed; {MISSING_GSTREAMER_HINT}")
+}
+
+/// Formats a GStreamer bus error message concisely without leaking raw multiline debug dumps.
+pub(super) fn format_gst_error(message: &str, debug: Option<&str>) -> String {
+    let msg = message.trim();
+    let base = if msg.is_empty() { "GStreamer playback error" } else { msg };
+    let hint = debug
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .and_then(|d| {
+            let lower = d.to_ascii_lowercase();
+            if lower.contains("missing") && lower.contains("plugin") {
+                Some("missing GStreamer codec plugin")
+            } else {
+                None
+            }
+        });
+    match hint {
+        Some(extra) => format!("{base} ({extra}; {MISSING_GSTREAMER_HINT})"),
+        None => base.to_owned(),
+    }
+}
+
+/// Validated playback target passed to the GStreamer pipeline builder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ResolvedSource {
+    /// A `file://`, `http(s)://`, or streaming URI understood by `playbin3` / `playbin`.
+    Uri(String),
+    /// An in-memory byte stream served via `appsrc://`.
+    AppSrc(MediaStream),
+}
+
+/// Validates HTTP request headers so neither names nor values contain NUL/CRLF characters.
+/// Header values are never included in returned error messages.
+pub(super) fn validate_headers(headers: &[(String, String)]) -> Result<(), String> {
+    for (name, value) in headers {
+        let trimmed = name.trim();
+        if trimmed.is_empty()
+            || trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n' || b == b':')
+        {
+            return Err("invalid HTTP request header name".into());
+        }
+        if value.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+            return Err(format!("invalid HTTP request header value for '{trimmed}'"));
+        }
+    }
+    Ok(())
+}
+
+/// Fast, side-effect-free syntax validation run when a [`Player`](super::super::Player) is
+/// constructed. Never touches the filesystem or loads GStreamer.
+pub(super) fn validate_source_syntax(
+    source: &MediaSource,
+    headers: &[(String, String)],
+) -> Result<(), String> {
+    validate_headers(headers)?;
+    match source {
+        MediaSource::File(path) => {
+            let Some(raw) = path.to_str() else {
+                return Err("media path is not valid UTF-8".into());
+            };
+            if raw.trim().is_empty() {
+                return Err("media path is empty".into());
+            }
+            if raw.bytes().any(|b| b == 0) {
+                return Err("media path contains a NUL byte".into());
+            }
+            Ok(())
+        }
+        MediaSource::Url(url) => validate_url(url).map(|_| ()),
+        MediaSource::Stream(stream) => {
+            if stream.is_empty() {
+                return Err("media stream is empty".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Validates a URL string for GStreamer playback. Rejects empty URLs, control characters,
+/// unsupported schemes, and remote `file://` hosts.
+pub(super) fn validate_url(url: &str) -> Result<String, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("media URL is empty".into());
+    }
+    if trimmed.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
+        return Err("media URL contains invalid control characters".into());
+    }
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
+        return Err("media URL is missing a scheme".into());
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    match scheme_lower.as_str() {
+        "http" | "https" | "rtsp" | "rtsps" | "rtp" | "udp" => {
+            if rest.is_empty() {
+                return Err("media URL has an empty host".into());
+            }
+            Ok(trimmed.to_owned())
+        }
+        "file" => {
+            // Only local file URLs (`file:///...` or `file://localhost/...`) are permitted.
+            if rest.starts_with('/') {
+                Ok(trimmed.to_owned())
+            } else if let Some(after) = rest.strip_prefix("localhost/") {
+                Ok(format!("file:///{after}"))
+            } else {
+                Err("unsupported file URL host (only local file:/// URLs are allowed)".into())
+            }
+        }
+        _ => Err(format!("unsupported media URL scheme '{scheme_lower}'")),
+    }
+}
+
+/// Percent-encodes an absolute POSIX path into a `file://` URI.
+pub(super) fn percent_encode_file_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity("file://".len() + path.len() + 16);
+    out.push_str("file://");
+    if !path.starts_with('/') {
+        out.push('/');
+    }
+    for &b in path.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Resolves a local filesystem path into a validated `file://` URI, verifying the target exists
+/// and is a regular file.
+pub(super) fn path_to_file_uri(path: &Path) -> Result<String, String> {
+    let Some(raw) = path.to_str() else {
+        return Err("media path is not valid UTF-8".into());
+    };
+    if raw.trim().is_empty() {
+        return Err("media path is empty".into());
+    }
+    if raw.bytes().any(|b| b == 0) {
+        return Err("media path contains a NUL byte".into());
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("could not resolve current directory: {e}"))?
+            .join(path)
+    };
+    let meta = std::fs::metadata(&abs).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("no such file: {}", path.display())
+        } else {
+            format!("cannot read {}: {e}", path.display())
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(format!("not a file: {}", path.display()));
+    }
+    let canonical = std::fs::canonicalize(&abs).unwrap_or(abs);
+    let Some(s) = canonical.to_str() else {
+        return Err("resolved media path is not valid UTF-8".into());
+    };
+    Ok(percent_encode_file_path(s))
+}
+
+/// Resolves a [`MediaSource`] into a [`ResolvedSource`] right before opening a GStreamer pipeline.
+pub(super) fn resolve_source_for_open(
+    source: &MediaSource,
+    headers: &[(String, String)],
+) -> Result<ResolvedSource, String> {
+    validate_headers(headers)?;
+    match source {
+        MediaSource::File(path) => path_to_file_uri(path).map(ResolvedSource::Uri),
+        MediaSource::Url(url) => validate_url(url).map(ResolvedSource::Uri),
+        MediaSource::Stream(stream) => {
+            if stream.is_empty() {
+                return Err("media stream is empty".into());
+            }
+            Ok(ResolvedSource::AppSrc(stream.clone()))
+        }
+    }
+}
+
+/// Converts seconds into a non-negative GStreamer nanosecond timestamp.
+pub(super) fn secs_to_gst_ns(seconds: f64) -> i64 {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return 0;
+    }
+    let ns = (seconds * (GST_SECOND as f64)).round();
+    if ns >= (i64::MAX as f64) { i64::MAX } else { ns as i64 }
+}
+
+/// Converts a GStreamer `GstClockTime` (nanoseconds) into seconds, returning `None` for
+/// `GST_CLOCK_TIME_NONE`.
+pub(super) fn gst_ns_to_secs(ns: u64) -> Option<f64> {
+    if ns == GST_CLOCK_TIME_NONE {
+        None
+    } else {
+        Some((ns as f64) / (GST_SECOND as f64))
+    }
+}
+
+/// Sanitizes a playback timestamp in seconds to a finite non-negative value.
+pub(super) fn sanitize_time(t: f64) -> f64 {
+    if t.is_finite() && t >= 0.0 { t } else { 0.0 }
+}
+
+/// Normalizes a queried GStreamer duration in nanoseconds into a `Meta.duration` value.
+/// Returns `f64::INFINITY` for live/unknown-length streams so `phases::step` does not mistake a
+/// zero duration for immediate EOS.
+pub(super) fn normalize_duration_ns(dur_ns: Option<i64>) -> f64 {
+    match dur_ns {
+        Some(ns) if ns > 0 => (ns as f64) / (GST_SECOND as f64),
+        _ => f64::INFINITY,
+    }
+}
+
+/// Abstract host for one Linux GStreamer playback session, implemented by the live GStreamer
+/// worker wrapper on Linux and by a mock host in cross-platform unit tests.
+pub(super) trait LinuxMediaHost {
+    fn has_worker(&self) -> bool;
+    fn start_worker(
+        &mut self,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        muted: bool,
+        volume: f32,
+    ) -> Result<(), String>;
+    fn stop_worker(&mut self);
+    fn item(&self) -> Item;
+    fn meta(&self) -> Option<Meta>;
+    fn set_muted(&mut self, muted: bool);
+    fn set_volume(&mut self, volume: f32);
+    fn seek_to(&mut self, at: f64, exact: bool, rate: f32);
+    fn set_rate(&mut self, rate: f32);
+    fn restart(&mut self, rate: f32);
+    fn current_time(&self) -> f64;
+    fn seeking(&self) -> bool;
+    fn ended(&self) -> bool;
+    fn take_frame(&mut self) -> Option<(ByteFrame, f64)>;
+    fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String>;
+}
+
+/// Applies one batch of [`phases::Effect`]s to `host`, converting `SnapForStep` and `StepBy` into
+/// exact seeks (GStreamer `playbin3` steps frame-accurately via `GST_SEEK_FLAG_ACCURATE`).
+fn carry_effects(
+    c: &mut Control,
+    host: &mut impl LinuxMediaHost,
+    effects: rune_core::machine::Effects<Effect>,
+) {
+    for effect in effects {
+        match effect {
+            Effect::Placeholder
+            | Effect::AskPoster(..)
+            | Effect::ShowPoster
+            | Effect::Orient
+            | Effect::SetOutputDevice
+            | Effect::MakePlayer => {}
+            Effect::DropPlayer => host.stop_worker(),
+            Effect::ReadFacts => {
+                if let Some(meta) = host.meta() {
+                    c.open(Ok(meta));
+                }
+            }
+            Effect::SetMuted(muted) => host.set_muted(muted),
+            Effect::SetVolume(volume) => host.set_volume(volume),
+            Effect::SeekTo { at, exact } => host.seek_to(at, exact, c.rate),
+            Effect::SnapForStep { attempt, .. } => {
+                let next = step(c, Event::SnapDone { attempt, finished: false });
+                carry_effects(c, host, next);
+            }
+            Effect::StepBy { fallback, .. } => host.seek_to(fallback, true, c.rate),
+            Effect::SetRate(rate) => host.set_rate(rate),
+            Effect::Restart(rate) => host.restart(rate),
+        }
+    }
+}
+
+/// Runs one pull (video) or drive turn (audio / edit reconciliation) through [`phases::step`]
+/// against `host`.
+///
+/// Returns `true` while the clip remains active (loading, playing, or awaiting a seek).
+pub(super) fn run_linux_turn(
+    c: &mut Control,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    host: &mut impl LinuxMediaHost,
+    now: Instant,
+    push_video: bool,
+) -> bool {
+    if c.failed() {
+        let eff = step(c, Event::Release);
+        carry_effects(c, host, eff);
+        if host.has_worker() {
+            host.stop_worker();
+        }
+        return false;
+    }
+
+    if !c.stage.has_player() || !host.has_worker() {
+        let resolved = match resolve_source_for_open(source, headers) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                c.fail(err);
+                return false;
+            }
+        };
+        if let Err(err) = host.start_worker(&resolved, headers, c.kind, c.muted, c.volume) {
+            c.fail(err);
+            return false;
+        }
+        let eff = step(c, Event::PlayerMade { created: now });
+        carry_effects(c, host, eff);
+    }
+
+    let item = host.item();
+    let eff = step(c, Event::Item { item, now });
+    carry_effects(c, host, eff);
+    if !c.stage.has_player() || c.failed() {
+        return false;
+    }
+    if c.stage.ready()
+        && let Some(meta) = host.meta()
+        && c.meta != Some(meta)
+    {
+        c.open(Ok(meta));
+    }
+
+    let eff = step(c, Event::Reconcile { now });
+    carry_effects(c, host, eff);
+
+    if !c.stage.ready() {
+        return true;
+    }
+
+    let mut frame_landed = None;
+    if c.kind == Kind::Video
+        && push_video
+        && !host.seeking()
+        && let Some((frame, pts)) = host.take_frame()
+    {
+        let id = c.next_frame_id();
+        match host.push_frame(frame, id) {
+            Ok(()) => {
+                let clean_pts = sanitize_time(pts);
+                frame_landed = Some(clean_pts);
+                let eff = step(c, Event::Framed { shown: clean_pts });
+                carry_effects(c, host, eff);
+            }
+            Err(err) => {
+                c.fail(err);
+                let eff = step(c, Event::Release);
+                carry_effects(c, host, eff);
+                return false;
+            }
+        }
+    }
+
+    if !host.seeking() {
+        let current = sanitize_time(host.current_time());
+        let stopped = host.ended();
+        let frame_time = if c.kind == Kind::Video {
+            Some(frame_landed.or(c.presented).unwrap_or(current))
+        } else {
+            None
+        };
+        let eff = step(c, Event::Follow { current, stopped, frame_time, now });
+        carry_effects(c, host, eff);
+    }
+
+    let eff = step(c, Event::Finish { now });
+    carry_effects(c, host, eff);
+
+    c.active() && !c.failed()
+}
+
+/// Computes the next wake deadline for a Linux video clip so paused clips sleep indefinitely and
+/// active clips wake on a gentle heartbeat if the worker has not already woken the window.
+pub(super) fn next_due(c: &Control, now: Instant) -> Option<Instant> {
+    if c.failed() {
+        return None;
+    }
+    match c.stage {
+        Stage::Loading { created, .. } => Some(created + LOAD_PATIENCE),
+        Stage::Ready { settle, .. } => {
+            if c.playing() || settle.waiting() {
+                Some(now + HEARTBEAT)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}

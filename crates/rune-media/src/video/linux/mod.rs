@@ -1,0 +1,296 @@
+//! Linux video and audio playback via runtime-loaded (`dlopen`) GStreamer 1.0 (`playbin3` /
+//! `playbin` + `appsink`), driven through Rune's [`phases::step`](super::phases::step) state
+//! machine.
+//!
+//! No `libgstreamer-dev` headers or link-time GStreamer libraries are required to build Rune on
+//! Linux. `libglib-2.0.so.0`, `libgobject-2.0.so.0`, `libgstreamer-1.0.so.0`, `libgstapp-1.0.so.0`,
+//! and `libgstvideo-1.0.so.0` load lazily on first playback or headless decode; missing runtime
+//! libraries or plugins fail cleanly with [`PlayerState::Failed`](super::PlayerState::Failed) and
+//! an actionable install hint.
+//!
+//! Video negotiates `NV12` (sampled directly on the GPU) or `BGRA` / `RGBA` into
+//! [`NativeSurface`](crate::NativeSurface). Audio clips (`Player::audio`) use `fakesink` for video
+//! so no video decoder or window is created, and idle players hold zero worker threads or
+//! GStreamer pipelines until drawn, preloaded, or played.
+
+#[cfg(target_os = "linux")]
+mod abi;
+mod caps;
+#[cfg(target_os = "linux")]
+mod ffi;
+#[cfg(target_os = "linux")]
+mod pipeline;
+mod state;
+#[cfg(target_os = "linux")]
+mod still;
+#[cfg(test)]
+mod tests;
+
+#[cfg(target_os = "linux")]
+use self::pipeline::WorkerHandle;
+#[cfg(target_os = "linux")]
+use self::still::StillDecoder;
+#[cfg(target_os = "linux")]
+use self::state::{
+    LinuxMediaHost, ResolvedSource, next_due, run_linux_turn, validate_source_syntax,
+};
+#[cfg(target_os = "linux")]
+use super::phases::Item;
+#[cfg(target_os = "linux")]
+use super::{Kind, MediaSource, Meta, Shared, playback_enabled};
+#[cfg(target_os = "linux")]
+use crate::lock::lock;
+#[cfg(target_os = "linux")]
+use crate::native_surface::{ByteFrame, NativeSurface};
+#[cfg(target_os = "linux")]
+use rune_core::time::Instant;
+#[cfg(target_os = "linux")]
+use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct Native {
+    worker: Option<WorkerHandle>,
+    still: Option<StillDecoder>,
+}
+
+#[cfg(target_os = "linux")]
+struct GstHost<'a> {
+    shared: &'a Arc<Shared>,
+    native: &'a mut Native,
+    /// Video frame deferred until after `shared.native` and `shared.ctl` locks drop, so any
+    /// `NativeSurface` waker callback runs with no player locks held.
+    pending_push: Option<(ByteFrame, u64)>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxMediaHost for GstHost<'_> {
+    fn has_worker(&self) -> bool {
+        self.native.worker.is_some()
+    }
+
+    fn start_worker(
+        &mut self,
+        source: &ResolvedSource,
+        headers: &[(String, String)],
+        kind: Kind,
+        muted: bool,
+        volume: f32,
+    ) -> Result<(), String> {
+        let handle = WorkerHandle::spawn(
+            self.shared,
+            source.clone(),
+            headers.to_vec(),
+            kind,
+            muted,
+            volume,
+        )?;
+        self.native.worker = Some(handle);
+        Ok(())
+    }
+
+    fn stop_worker(&mut self) {
+        self.native.worker = None;
+    }
+
+    fn item(&self) -> Item {
+        self.native.worker.as_ref().map_or(Item::Loading, WorkerHandle::item)
+    }
+
+    fn meta(&self) -> Option<Meta> {
+        self.native.worker.as_ref().and_then(WorkerHandle::meta)
+    }
+
+    fn set_muted(&mut self, muted: bool) {
+        if let Some(worker) = &self.native.worker {
+            worker.set_muted(muted);
+        }
+    }
+
+    fn set_volume(&mut self, volume: f32) {
+        if let Some(worker) = &self.native.worker {
+            worker.set_volume(volume);
+        }
+    }
+
+    fn seek_to(&mut self, at: f64, exact: bool, rate: f32) {
+        if let Some(worker) = &self.native.worker {
+            worker.seek_to(at, exact, rate);
+        }
+    }
+
+    fn set_rate(&mut self, rate: f32) {
+        if let Some(worker) = &self.native.worker {
+            worker.set_rate(rate);
+        }
+    }
+
+    fn restart(&mut self, rate: f32) {
+        if let Some(worker) = &self.native.worker {
+            worker.restart(rate);
+        }
+    }
+
+    fn current_time(&self) -> f64 {
+        self.native.worker.as_ref().map_or(0.0, WorkerHandle::current_time)
+    }
+
+    fn seeking(&self) -> bool {
+        self.native.worker.as_ref().is_some_and(WorkerHandle::seeking)
+    }
+
+    fn ended(&self) -> bool {
+        self.native.worker.as_ref().is_some_and(WorkerHandle::ended)
+    }
+
+    fn take_frame(&mut self) -> Option<(ByteFrame, f64)> {
+        self.native.worker.as_ref().and_then(WorkerHandle::take_frame)
+    }
+
+    fn push_frame(&mut self, frame: ByteFrame, frame_id: u64) -> Result<(), String> {
+        self.pending_push = Some((frame, frame_id));
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn created(shared: &Arc<Shared>) {
+    if let Err(err) = validate_source_syntax(&shared.source, &shared.headers) {
+        lock(&shared.ctl).fail(err);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn enable() {}
+
+#[cfg(target_os = "linux")]
+pub(super) fn probe(
+    native: &mut Native,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    kind: Kind,
+) -> Result<Meta, String> {
+    let (still, meta) = StillDecoder::open(source, headers, kind)?;
+    native.still = still;
+    Ok(meta)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn decode(
+    native: &mut Native,
+    source: &MediaSource,
+    headers: &[(String, String)],
+    at: f64,
+) -> Result<(ByteFrame, f64), String> {
+    if native.still.is_none() {
+        let _meta = probe(native, source, headers, Kind::Video)?;
+    }
+    native
+        .still
+        .as_mut()
+        .ok_or_else(|| "no playable video track".to_owned())?
+        .decode_at(at)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn apply(shared: &Arc<Shared>) {
+    if !playback_enabled() {
+        return;
+    }
+    let has_worker = lock(&shared.native).worker.is_some();
+    let should_drive = has_worker || {
+        let ctl = lock(&shared.ctl);
+        ctl.playing() || (shared.kind == Kind::Audio && ctl.pending.is_some())
+    };
+    if should_drive {
+        drive(shared);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn drive(shared: &Arc<Shared>) {
+    {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        let mut host = GstHost { shared, native: &mut native, pending_push: None };
+        let _active = run_linux_turn(
+            &mut ctl,
+            &shared.source,
+            &shared.headers,
+            &mut host,
+            rune_core::time::now(),
+            false,
+        );
+    }
+    shared.settle(true);
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn preload(shared: &Arc<Shared>) {
+    if shared.kind == Kind::Video {
+        drive(shared);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn is_seeking(shared: &Shared) -> bool {
+    let worker_seeking = lock(&shared.native)
+        .worker
+        .as_ref()
+        .is_some_and(WorkerHandle::seeking);
+    let ctl = lock(&shared.ctl);
+    if ctl.failed() {
+        return false;
+    }
+    if !playback_enabled() && !worker_seeking {
+        return false;
+    }
+    ctl.is_seeking() || worker_seeking
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn presented_time(shared: &Shared) -> Option<f64> {
+    lock(&shared.ctl).presented
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn live_time(shared: &Shared, live: bool) -> Option<f64> {
+    if !live {
+        return None;
+    }
+    let current = lock(&shared.native).worker.as_ref()?.current_time();
+    Some(lock(&shared.ctl).clamp_time(current))
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Instant) -> bool {
+    let (active, pending_push) = {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        let mut host = GstHost { shared, native: &mut native, pending_push: None };
+        let active = run_linux_turn(
+            &mut ctl,
+            &shared.source,
+            &shared.headers,
+            &mut host,
+            rune_core::time::now(),
+            true,
+        );
+        (active, host.pending_push)
+    };
+    if let Some((frame, frame_id)) = pending_push
+        && let Err(err) = surface.push_bytes(frame, frame_id)
+    {
+        let mut native = lock(&shared.native);
+        let mut ctl = lock(&shared.ctl);
+        ctl.fail(err);
+        native.worker = None;
+        return false;
+    }
+    active
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn due(shared: &Shared) -> Option<Instant> {
+    next_due(&lock(&shared.ctl), rune_core::time::now())
+}
