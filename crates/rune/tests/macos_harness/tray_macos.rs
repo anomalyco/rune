@@ -39,6 +39,7 @@ pub fn main() {
         TrayIcon::rgba(32, 32, vec![255; 32 * 32 * 4]).template(true),
     )
     .tooltip("Rune Tray Test")
+    .accept_file_drops(true)
     .menu(vec![
         TrayItem::action("open", "Open"),
         TrayItem::Separator,

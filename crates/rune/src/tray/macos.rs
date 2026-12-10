@@ -4,7 +4,9 @@
 //! send `TrayEvent::Menu`. With
 //! `TraySpec::menu_on_primary_click` a long-lived `NSMenu` is attached to `NSStatusItem` while
 //! the menu has items so AppKit opens it on mouse-down (`menuNeedsUpdate:` emits
-//! `TrayEvent::MenuOpened` before refilling).
+//! `TrayEvent::MenuOpened` before refilling). With `TraySpec::accept_file_drops` the status
+//! item's button registers for `NSPasteboardTypeFileURL` drops and emits one
+//! `TrayEvent::FilesDropped` per accepted local file drop without activating the app.
 //! `Tray::new` must run on the main thread; `set_menu`, `set_tooltip`, `set_accessibility_label`,
 //! `set_icon`, `set_icon_name`, `set_title`, `set_highlighted`, `rect` and `Drop` may be
 //! called from any thread (AppKit calls dispatch to the main queue when off the main thread).
@@ -31,7 +33,7 @@ use objc2_app_kit::{
     NSAccessibility, NSApplication, NSCellImagePosition, NSEvent, NSEventMask,
     NSEventModifierFlags, NSEventType, NSFont, NSFontWeightRegular, NSImage, NSImageScaling,
     NSMenu, NSMenuDelegate, NSScreen, NSStatusBar, NSStatusBarButton, NSStatusItem,
-    NSVariableStatusItemLength,
+    NSVariableStatusItemLength, NSView,
 };
 use objc2_foundation::{NSObject, NSString};
 
@@ -43,7 +45,8 @@ use menu::{
 
 use super::{
     Handler, MacClickAction, TrayError, TrayEvent, TrayIcon, TrayItem, TraySpec,
-    classify_mac_click, macos_screen_rect_to_physical, primary_click_opens_menu,
+    classify_mac_click, file_drop::TrayDropRegistration, macos_screen_rect_to_physical,
+    primary_click_opens_menu,
 };
 
 const DEFAULT_BAR_THICKNESS: f64 = 22.0;
@@ -57,14 +60,33 @@ struct Model {
     thickness: f64,
     menu: Vec<TrayItem>,
     menu_on_primary_click: bool,
+    accept_file_drops: bool,
     rect: Option<[i32; 4]>,
     highlighted: bool,
+}
+
+impl Model {
+    fn from_spec(spec: TraySpec, thickness: f64, accessibility_label: String) -> Self {
+        Self {
+            id: spec.id,
+            accessibility_label,
+            title: String::new(),
+            tooltip: spec.tooltip,
+            icon: spec.icon,
+            thickness,
+            menu: spec.menu,
+            menu_on_primary_click: spec.menu_on_primary_click,
+            accept_file_drops: spec.accept_file_drops,
+            rect: None,
+            highlighted: false,
+        }
+    }
 }
 
 /// Thin platform seam around `NSStatusBar` / `NSStatusItem` / `NSStatusBarButton`, so headless
 /// tests can drive image construction, menu building, click routing, updates and teardown without
 /// creating a visible item in the live macOS menu bar.
-trait StatusItemHost: 'static {
+pub(super) trait StatusItemHost: 'static {
     fn set_image(&self, image: &NSImage);
     fn set_title(&self, title: &str);
     fn set_tooltip(&self, tooltip: Option<&str>);
@@ -73,6 +95,7 @@ trait StatusItemHost: 'static {
     fn screen_rect(&self, mtm: MainThreadMarker) -> Option<[i32; 4]>;
     fn set_menu(&self, menu: Option<&NSMenu>);
     fn pop_up_menu(&self, menu: &NSMenu);
+    fn set_accept_file_drops(&self, _mtm: MainThreadMarker, _on_event: Option<Handler>) {}
     fn on_main(&self, work: Box<dyn FnOnce() + Send>) {
         crate::platform::main_queue::on_main(work);
     }
@@ -83,6 +106,7 @@ struct SystemStatusItem {
     bar: Retained<NSStatusBar>,
     item: Retained<NSStatusItem>,
     button: Retained<NSStatusBarButton>,
+    drop_target: RefCell<Option<TrayDropRegistration>>,
     removed: Cell<bool>,
 }
 
@@ -110,7 +134,7 @@ impl SystemStatusItem {
             button.setAction(Some(sel!(runeTrayClick:)));
         }
         let _ = button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
-        Ok(Self { bar, item, button, removed: Cell::new(false) })
+        Ok(Self { bar, item, button, drop_target: RefCell::new(None), removed: Cell::new(false) })
     }
 }
 
@@ -189,10 +213,25 @@ impl StatusItemHost for SystemStatusItem {
         self.item.setMenu(None);
     }
 
+    fn set_accept_file_drops(&self, mtm: MainThreadMarker, on_event: Option<Handler>) {
+        let previous = self.drop_target.borrow_mut().take();
+        drop(previous);
+        if self.removed.get() {
+            return;
+        }
+        if let Some(on_event) = on_event {
+            let button_view: &NSView = &self.button;
+            *self.drop_target.borrow_mut() =
+                Some(TrayDropRegistration::install(mtm, button_view, on_event));
+        }
+    }
+
     fn remove(&self) {
         if self.removed.replace(true) {
             return;
         }
+        let previous = self.drop_target.borrow_mut().take();
+        drop(previous);
         // SAFETY: main-thread button; clear the non-retaining target before dropping it.
         unsafe {
             self.button.setTarget(None);
@@ -418,12 +457,15 @@ fn install_native(
     image: &NSImage,
 ) -> Native {
     host.set_image(image);
-    let (spec_id, initial_label, initial_tip) = {
+    let (spec_id, initial_label, initial_tip, accept_file_drops) = {
         let m = model.lock().unwrap_or_else(|e| e.into_inner());
-        (m.id.clone(), m.accessibility_label.clone(), m.tooltip.clone())
+        (m.id.clone(), m.accessibility_label.clone(), m.tooltip.clone(), m.accept_file_drops)
     };
     host.set_accessibility(non_empty(&spec_id), non_empty(&initial_label));
     host.set_tooltip(non_empty(&initial_tip));
+    if accept_file_drops {
+        host.set_accept_file_drops(mtm, Some(target.ivars().on_event.clone()));
+    }
     model.lock().unwrap_or_else(|e| e.into_inner()).rect = host.screen_rect(mtm);
     ITEMS.with(|map| {
         map.borrow_mut().insert(id, LiveItem { host, target, model: model.clone() });
@@ -584,18 +626,7 @@ impl Native {
         let label = accessibility_label(&spec).to_owned();
         let image = make_image(&spec.icon, thickness, &label)?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let model = Arc::new(Mutex::new(Model {
-            id: spec.id,
-            accessibility_label: label,
-            title: String::new(),
-            tooltip: spec.tooltip,
-            icon: spec.icon,
-            thickness,
-            menu: spec.menu,
-            menu_on_primary_click: spec.menu_on_primary_click,
-            rect: None,
-            highlighted: false,
-        }));
+        let model = Arc::new(Mutex::new(Model::from_spec(spec, thickness, label)));
         let target = alloc_button_target(mtm, id, model.clone(), on_event);
         let host = Rc::new(SystemStatusItem::new(mtm, bar, &target)?);
         Ok(install_native(mtm, id, model, target, host, &image))
@@ -716,6 +747,23 @@ impl Drop for Native {
             crate::platform::main_queue::on_main(move || remove_item(id));
         }
     }
+}
+
+#[cfg(test)]
+pub(super) fn install_with_host_for_test(
+    mtm: MainThreadMarker,
+    spec: TraySpec,
+    on_event: Handler,
+    host: Rc<dyn StatusItemHost>,
+) -> Result<(Native, Box<dyn Fn(MacClickAction)>), TrayError> {
+    let label = accessibility_label(&spec).to_owned();
+    let image = make_image(&spec.icon, DEFAULT_BAR_THICKNESS, &label)?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let model = Arc::new(Mutex::new(Model::from_spec(spec, DEFAULT_BAR_THICKNESS, label)));
+    let target = alloc_button_target(mtm, id, model.clone(), on_event);
+    let click_target = target.clone();
+    let native = install_native(mtm, id, model, target, host, &image);
+    Ok((native, Box::new(move |action| click_target.handle_click(mtm, action))))
 }
 
 #[cfg(test)]

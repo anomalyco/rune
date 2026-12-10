@@ -9,6 +9,7 @@
 //! while a secondary click (`WM_RBUTTONUP`) or keyboard context menu (`WM_CONTEXTMENU`) sends
 //! `TrayEvent::MenuOpened` before opening a `TrackPopupMenu` menu; with
 //! `TraySpec::menu_on_primary_click`, primary actions also open the menu while it has items.
+//! `TraySpec::accept_file_drops` is unsupported on Windows and ignored as a no-op.
 
 #![allow(unsafe_code)]
 
