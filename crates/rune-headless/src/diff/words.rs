@@ -6,6 +6,7 @@
 //! `renderDiffWithHighlighter.js:146-175`), so `"MAX_RETRIES = 3"` against `"MAX_ATTEMPTS = 5"`
 //! produces one range covering the unchanged `" = "` between them.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 /// Lines longer than this (in UTF-16 units, as JavaScript counts) get no word changes.
@@ -15,8 +16,12 @@ const MAX_LINE_DIFF_LENGTH: usize = 1000;
 /// last; `None` on a side where nothing was removed or added, or when either line exceeds 1,000
 /// UTF-16 code units.
 pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<usize>>) {
-    let too_long =
-        |s: &str| s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH;
+    // Every UTF-8 codepoint uses at least as many bytes as UTF-16 code units, so lines within
+    // `MAX_LINE_DIFF_LENGTH` bytes never exceed the UTF-16 limit.
+    let too_long = |s: &str| {
+        s.len() > MAX_LINE_DIFF_LENGTH
+            && s.encode_utf16().take(MAX_LINE_DIFF_LENGTH + 1).count() > MAX_LINE_DIFF_LENGTH
+    };
     if too_long(old) || too_long(new) {
         return (None, None);
     }
@@ -30,18 +35,19 @@ pub fn word_diff(old: &str, new: &str) -> (Option<Range<usize>>, Option<Range<us
         *r = Some(r.as_ref().map_or(start, |r| r.start)..end);
     };
     for c in diff(&sa, &sb) {
+        let count = c.count as usize;
         match c.edit {
             Edit::Removed => {
-                span(&mut ra, &ta, a, a + c.count);
-                a += c.count;
+                span(&mut ra, &ta, a, a + count);
+                a += count;
             }
             Edit::Added => {
-                span(&mut rb, &tb, b, b + c.count);
-                b += c.count;
+                span(&mut rb, &tb, b, b + count);
+                b += count;
             }
             Edit::Kept => {
-                a += c.count;
-                b += c.count;
+                a += count;
+                b += count;
             }
         }
     }
@@ -80,7 +86,7 @@ fn tokens(s: &str) -> Vec<Range<usize>> {
             None
         }
     };
-    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut out: Vec<Range<usize>> = Vec::with_capacity((s.len() / 4).max(4));
     let mut prev = None;
     let mut chars = s.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
@@ -129,32 +135,40 @@ enum Edit {
 /// A run of tokens one edit covers.
 #[derive(Clone, Copy)]
 struct Component {
-    count: usize,
+    count: u32,
     edit: Edit,
 }
 
-/// A component in the shared list paths grow from, linked to the one before it.
+/// A component in the shared list paths grow from, linked to the one before it (1-based index).
 struct Node {
     c: Component,
-    prev: Option<usize>,
+    prev: Option<NonZeroU32>,
 }
 
-/// How far along a diagonal a path has reached, and its last component.
+/// How far along a diagonal a path has reached, and its last component (1-based index).
 #[derive(Clone, Copy)]
 struct Path {
-    old_pos: isize,
-    last: Option<usize>,
+    old_pos: i32,
+    last: Option<NonZeroU32>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<Component>() <= 8);
+    assert!(std::mem::size_of::<Node>() <= 12);
+    assert!(std::mem::size_of::<Path>() <= 8);
+    assert!(std::mem::size_of::<Option<Path>>() <= 12);
+};
 
 /// jsdiff's `Diff.diffWithOptionsObj` (`base.js:20-133`) without its time and edit limits:
 /// Myers' greedy search that branches from the path furthest along the old side, preferring a
 /// removal when both reach as far, and stops considering diagonals past the edit graph's edges.
 fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
-    let (old_len, new_len) = (old.len() as isize, new.len() as isize);
-    let mut nodes: Vec<Node> = Vec::new();
+    let (old_len, new_len) = (old.len() as i32, new.len() as i32);
+    let mut nodes: Vec<Node> = Vec::with_capacity(old.len() + new.len() + 1);
     let off = old_len + new_len + 1;
     let mut best: Vec<Option<Path>> = vec![None; (2 * off + 1) as usize];
-    let at = |d: isize| (d + off) as usize;
+    let at = |d: i32| (d + off) as usize;
     let mut first = Path {
         old_pos: -1,
         last: None,
@@ -164,7 +178,7 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
         return build(&nodes, first.last);
     }
     best[at(0)] = Some(first);
-    let (mut min_d, mut max_d) = (isize::MIN, isize::MAX);
+    let (mut min_d, mut max_d) = (i32::MIN, i32::MAX);
     for edit_len in 1..=old_len + new_len {
         let mut d = min_d.max(-edit_len);
         while d <= max_d.min(edit_len) {
@@ -204,9 +218,9 @@ fn diff(old: &[&str], new: &[&str]) -> Vec<Component> {
 
 /// `base.js:134-147`: one more token added or removed, extending the last component when it is
 /// the same edit.
-fn add_to_path(nodes: &mut Vec<Node>, path: Path, edit: Edit, old_inc: isize) -> Path {
-    let node = match path.last.map(|i| (i, &nodes[i])) {
-        Some((_, last)) if last.c.edit == edit => Node {
+fn add_to_path(nodes: &mut Vec<Node>, path: Path, edit: Edit, old_inc: i32) -> Path {
+    let node = match path.last.map(|i| &nodes[i.get() as usize - 1]) {
+        Some(last) if last.c.edit == edit => Node {
             c: Component {
                 count: last.c.count + 1,
                 edit,
@@ -221,7 +235,7 @@ fn add_to_path(nodes: &mut Vec<Node>, path: Path, edit: Edit, old_inc: isize) ->
     nodes.push(node);
     Path {
         old_pos: path.old_pos + old_inc,
-        last: Some(nodes.len() - 1),
+        last: NonZeroU32::new(nodes.len() as u32),
     }
 }
 
@@ -232,12 +246,12 @@ fn extract_common(
     nodes: &mut Vec<Node>,
     old: &[&str],
     new: &[&str],
-    d: isize,
-) -> isize {
-    let (old_len, new_len) = (old.len() as isize, new.len() as isize);
+    d: i32,
+) -> i32 {
+    let (old_len, new_len) = (old.len() as i32, new.len() as i32);
     let mut old_pos = path.old_pos;
     let mut new_pos = old_pos - d;
-    let mut common = 0;
+    let mut common = 0u32;
     while new_pos + 1 < new_len
         && old_pos + 1 < old_len
         && old[(old_pos + 1) as usize] == new[(new_pos + 1) as usize]
@@ -254,18 +268,19 @@ fn extract_common(
             },
             prev: path.last,
         });
-        path.last = Some(nodes.len() - 1);
+        path.last = NonZeroU32::new(nodes.len() as u32);
     }
     path.old_pos = old_pos;
     new_pos
 }
 
 /// The components from the first to `last` (`base.js:197-213`).
-fn build(nodes: &[Node], mut last: Option<usize>) -> Vec<Component> {
+fn build(nodes: &[Node], mut last: Option<NonZeroU32>) -> Vec<Component> {
     let mut out = Vec::new();
     while let Some(i) = last {
-        out.push(nodes[i].c);
-        last = nodes[i].prev;
+        let node = &nodes[i.get() as usize - 1];
+        out.push(node.c);
+        last = node.prev;
     }
     out.reverse();
     out
