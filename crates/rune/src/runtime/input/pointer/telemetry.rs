@@ -16,16 +16,15 @@ impl capture::PointerState {
     /// Telemetry snapshot for the pointer event currently being dispatched.
     ///
     /// Returns the host-scoped [`PointerTelemetry`] when present; otherwise falls back to the
-    /// active finger's touch ID (with `PointerKind::Touch`, `metrics: None`) while processing
-    /// touch input, or default [`PointerKind::Mouse`] telemetry.
+    /// active touch callback's or tracked finger's touch ID (with `PointerKind::Touch`,
+    /// `metrics: None`) while processing touch input, or default [`PointerKind::Mouse`] telemetry.
     #[inline]
     pub(in crate::runtime) fn current_telemetry(&self) -> PointerTelemetry {
         if let Some(telemetry) = self.telemetry.active {
             return telemetry;
         }
         if self.is_touch_input() {
-            let state = self.touch.state();
-            let id = state.single().map_or(0, |f| f.id);
+            let id = self.touch.event_id.or_else(|| self.touch.state().single().map(|f| f.id)).unwrap_or(0);
             return PointerTelemetry::touch(id, None);
         }
         PointerTelemetry::mouse()

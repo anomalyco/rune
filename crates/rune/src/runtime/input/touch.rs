@@ -232,6 +232,8 @@ pub(in crate::runtime) struct Touch {
     /// Keyboard modifiers held when the current single-finger touch started (`Drag::press_mods`
     /// for `El::on_edge_drag` swipes activated after crossing `TOUCH_SLOP`).
     pub(in crate::runtime) down_mods: crate::Mods,
+    /// Finger identifier of the active touch callback (`Some` inside `touch_down`/`move`/`up`).
+    pub(in crate::runtime) event_id: Option<u64>,
     /// Event timestamp of the active touch callback (`Some` inside `touch_down`/`move`/`up`).
     pub(in crate::runtime) event_time: Option<f64>,
     /// Event timestamp when the current single-finger touch started.
@@ -414,9 +416,11 @@ impl RuntimeCore {
     fn touch_down(&mut self, app: &mut dyn AppDriver, id: u64, x: f32, y: f32, time: f64) {
         self.cancel_pending_keymap();
         self.pointer.touch.in_touch = true;
+        self.pointer.touch.event_id = Some(id);
         self.pointer.touch.event_time = Some(time);
         self.touch_down_inner(app, id, x, y, time);
         self.pointer.touch.event_time = None;
+        self.pointer.touch.event_id = None;
         self.pointer.touch.in_touch = false;
     }
 
@@ -581,11 +585,13 @@ impl RuntimeCore {
 
     fn touch_move(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64) {
         let runtime_now = self.input_clock();
+        self.pointer.touch.event_id = Some(id);
         self.pointer.touch.event_time = Some(time);
         if self.pointer.gesture_arena.has_contact(id)
             && self.arena_pointer_move(app, id, (x, y), time, true)
         {
             self.pointer.touch.event_time = None;
+            self.pointer.touch.event_id = None;
             return;
         }
         if self.pointer.touch.state.single().is_some_and(|f| f.id == id) {
@@ -618,13 +624,16 @@ impl RuntimeCore {
         self.apply_touch_effects(app, effects);
         self.pointer.touch.pending_edge_vel = None;
         self.pointer.touch.event_time = None;
+        self.pointer.touch.event_id = None;
     }
 
     fn touch_up(&mut self, app: &dyn ViewDriver, id: u64, x: f32, y: f32, time: f64, cancelled: bool) {
         self.pointer.touch.in_touch = true;
+        self.pointer.touch.event_id = Some(id);
         self.pointer.touch.event_time = Some(time);
         self.touch_up_inner(app, id, x, y, time, cancelled);
         self.pointer.touch.event_time = None;
+        self.pointer.touch.event_id = None;
         self.pointer.touch.in_touch = false;
     }
 
