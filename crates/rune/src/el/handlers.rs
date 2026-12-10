@@ -1,38 +1,54 @@
 //! Handlers: queued, run between frames with `&mut S`.
 
 mod drag_drop;
+#[cfg(test)]
+mod erased_extra_tests;
+#[cfg(test)]
+mod erased_tests;
 mod handles;
+#[cfg(test)]
+mod handles_tests;
 mod into_press;
+#[cfg(test)]
+mod into_press_tests;
 pub(crate) mod keymap;
 mod long_press;
 mod observers;
 mod pointer;
-mod setters;
-mod text;
-#[cfg(test)]
-mod handles_tests;
-#[cfg(test)]
-mod into_press_tests;
-#[cfg(test)]
-mod erased_tests;
-#[cfg(test)]
-mod erased_extra_tests;
 #[cfg(test)]
 mod pointer_tests;
+mod setters;
+mod text;
 
+pub use drag_drop::{
+    AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler,
+    DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler,
+    PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler,
+};
+pub use handles::{
+    A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler,
+    MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler,
+    WheelHandler,
+};
+pub use into_press::IntoPressHandler;
 pub(crate) use keymap::ActionFn;
 pub use keymap::ActionHandler;
-pub use handles::{A11yActionHandler, BoolHandler, DragHandler, EditLens, KeyHandler, LayoutHandler, MagnifyHandler, PhysicalInputHandler, PointerHandler, StepHandler, TxHandler, ValueHandler, WheelHandler};
-pub use into_press::IntoPressHandler;
-pub use drag_drop::{AcceptsDragHandler, AcceptsPayloadHandler, DragPayloadHandler, DragPreviewHandler, DropFileHandlesHandler, DropFilesHandler, DropTextHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler, PayloadHoverHandler};
-pub use observers::{AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler, ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler};
-pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
+pub use observers::{
+    AnyPressHandler, ButtonHandler, DragEndHandler, GestureArenaHandler, RotateHandler,
+    ScrollBoolHandler, ScrollSnapHandler, SelectionChangeHandler, SmartMagnifyHandler,
+    SpellcheckLanguagesHandler, TouchHandler, VisibleRowsHandler,
+};
 pub(crate) use pointer::PointerTelemetry;
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use pointer::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) use pointer::android_tilt_orientation_to_tilt;
-pub use text::{FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler, PasteHandler, PillPressHandler};
+pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
+pub use text::{
+    FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
+    InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    PasteHandler, PillPressHandler,
+};
 
 use super::*;
 
@@ -127,15 +143,15 @@ impl El {
     /// [`Drag::cancelled`] before committing a drop or notifying an application callback.
     /// Save the original value on Down (in state, or [`Drag::data`]) and restore it on cancel.
     /// Move commits are instant unless the handler calls [`Tx::animated`].
-    pub fn on_drag<S: 'static>(mut self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
-        self.handlers.on_drag = Some(Rc::new(move |s, d, tx| f(downcast::<S>(s), d, tx)));
-        self
+    #[inline]
+    pub fn on_drag<S: 'static>(self, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
+        self.on_drag_handler(DragHandler::new(f))
     }
     /// [`El::on_drag`] for a component that doesn't read the app's state (a scroll bar that
     /// only scrolls through its `Tx`), so it works in any app.
-    pub fn on_drag_any(mut self, f: impl Fn(&mut Drag, &mut Tx) + 'static) -> Self {
-        self.handlers.on_drag = Some(Rc::new(move |_, d, tx| f(d, tx)));
-        self
+    #[inline]
+    pub fn on_drag_any(self, f: impl Fn(&mut Drag, &mut Tx) + 'static) -> Self {
+        self.on_drag_handler(DragHandler::any(f))
     }
     /// Drag this element out of the window into another app, as a file, image or text. Once
     /// the pointer travels [`crate::drag_out::DRAG_THRESHOLD`] from the press, `f` reads the
@@ -155,8 +171,14 @@ impl El {
     /// [`crate::PayloadDragOutcome::HandedOff`]). When `on_drag_payload` returns `None`, `drag_out`
     /// starts immediately on crossing the threshold. Without `on_drag_payload`, a `drag_out`
     /// element never runs its `on_drag`; a press released before the threshold still runs `on_press`.
-    pub fn drag_out<S: 'static>(mut self, f: impl Fn(&S) -> Option<crate::DragItem> + 'static) -> Self {
-        self.handlers.drag_out = Some(Rc::new(move |s| f(s.cast::<S>().expect("handler registered for a different state type than the app's"))));
+    pub fn drag_out<S: 'static>(
+        mut self,
+        f: impl Fn(&S) -> Option<crate::DragItem> + 'static,
+    ) -> Self {
+        self.handlers.drag_out = Some(Rc::new(move |s| {
+            f(s.cast::<S>()
+                .expect("handler registered for a different state type than the app's"))
+        }));
         self
     }
     /// A finger on this [`El::on_drag`] element drags it from where it lands: no 8-point slop,
@@ -229,13 +251,14 @@ impl El {
     ///     s.drawer = if d.phase == Phase::Up && d.cancelled() { 0.0 } else { d.dx.max(0.0) };
     /// });
     /// ```
-    pub fn on_edge_drag<S: 'static>(mut self, edge: SwipeEdge, width: f32, f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static) -> Self {
-        let w = if width.is_finite() { width.max(0.0) } else { 0.0 };
-        self.handlers
-            .edge_drags
-            .get_or_insert_with(Default::default)
-            .set(edge, w, Rc::new(move |s, d, tx| f(downcast::<S>(s), d, tx)));
-        self
+    #[inline]
+    pub fn on_edge_drag<S: 'static>(
+        self,
+        edge: SwipeEdge,
+        width: f32,
+        f: impl Fn(&mut S, &mut Drag, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_edge_drag_handler(edge, width, DragHandler::new(f))
     }
     /// A menu button: a mouse's primary button runs [`El::on_press`] as it goes down, and that
     /// press's release runs nothing (the web's Kobalte `Menu.Trigger` opens on `pointerdown`).
@@ -294,7 +317,11 @@ impl El {
     /// el().on_press(|s: &mut App| s.picked = true).click_slop(10.0).child(text("word").selectable(true));
     /// ```
     pub fn click_slop(mut self, points: f32) -> Self {
-        let slop = if points.is_finite() && points > 0.0 { points } else { 0.0 };
+        let slop = if points.is_finite() && points > 0.0 {
+            points
+        } else {
+            0.0
+        };
         self.handlers.click_slop = Some(slop);
         self
     }
@@ -311,14 +338,17 @@ impl El {
     ///     .on_drag_start(|s: &mut App, _| s.dragging = true)
     ///     .on_drag_end(|s: &mut App, _, _| s.dragging = false);
     /// ```
-    pub fn on_drag_start<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.handlers.on_drag_start = Some(Rc::new(move |s, tx| f(downcast::<S>(s), tx)));
-        self
+    #[inline]
+    pub fn on_drag_start<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        self.on_drag_start_handler(TxHandler::new(f))
     }
     /// Called once when a [`El::drag_out`] drag ends, with what the drop did.
-    pub fn on_drag_end<S: 'static>(mut self, f: impl Fn(&mut S, crate::DragOutcome, &mut Tx) + 'static) -> Self {
-        self.handlers.on_drag_end = Some(Rc::new(move |s, outcome, tx| f(downcast::<S>(s), outcome, tx)));
-        self
+    #[inline]
+    pub fn on_drag_end<S: 'static>(
+        self,
+        f: impl Fn(&mut S, crate::DragOutcome, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_drag_end_handler(DragEndHandler::new(f))
     }
 }
 
@@ -456,7 +486,11 @@ impl Drag {
     /// });
     /// ```
     pub fn direction(&self) -> crate::Direction {
-        if self.rtl { crate::Direction::Rtl } else { crate::Direction::Ltr }
+        if self.rtl {
+            crate::Direction::Rtl
+        } else {
+            crate::Direction::Ltr
+        }
     }
 
     /// The pointer in window points from the window's top-left, whatever scale the element
@@ -584,17 +618,20 @@ pub(crate) fn merge_chain_flags(tx: &mut Tx, (prev_live, prev_local): (bool, boo
     tx.local_only = !tx.live_only && prev_local && next_local;
 }
 
-pub(crate) type A11yActionFn = Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
+pub(crate) type A11yActionFn =
+    Rc<dyn Fn(crate::states::States<'_>, &str, accesskit::Action, &mut Tx) -> bool>;
 pub(crate) type AnimCompleteFn = Rc<dyn Fn(crate::states::States<'_>, u64, bool, &mut Tx)>;
 pub(crate) type PressFn = Rc<dyn Fn(crate::states::States<'_>, &mut Tx)>;
-pub(crate) type InputKeyFn = Rc<dyn Fn(crate::states::States<'_>, &crate::KeyEvent, &mut Tx) -> bool>;
+pub(crate) type InputKeyFn =
+    Rc<dyn Fn(crate::states::States<'_>, &crate::KeyEvent, &mut Tx) -> bool>;
 pub(crate) type SetValueFn = Rc<dyn Fn(crate::states::States<'_>, f64, &mut Tx)>;
 pub(crate) type StepFn = Rc<dyn Fn(crate::states::States<'_>, i32, &mut Tx)>;
 pub(crate) type StepLimitFn = Rc<dyn Fn(crate::states::States<'_>, bool, &mut Tx)>;
 
 pub(crate) type PointerFn = Rc<dyn Fn(crate::states::States<'_>, PointerEvent, &mut Tx)>;
 pub(crate) type PointerMotionFn = Rc<dyn Fn(crate::states::States<'_>, [f32; 2], &mut Tx)>;
-pub(crate) type AnyPressFn = Rc<dyn Fn(crate::states::States<'_>, crate::PointerButton, PointerEvent, &mut Tx)>;
+pub(crate) type AnyPressFn =
+    Rc<dyn Fn(crate::states::States<'_>, crate::PointerButton, PointerEvent, &mut Tx)>;
 pub(crate) type DragFn = Rc<dyn Fn(crate::states::States<'_>, &mut Drag, &mut Tx)>;
 pub(crate) type DragOutFn = Rc<dyn Fn(crate::states::StatesRef<'_>) -> Option<crate::DragItem>>;
 pub(crate) type DragEndFn = Rc<dyn Fn(crate::states::States<'_>, crate::DragOutcome, &mut Tx)>;
@@ -602,37 +639,20 @@ pub(crate) type DragEndFn = Rc<dyn Fn(crate::states::States<'_>, crate::DragOutc
 impl El {
     /// On the root, receive native window activation/deactivation (not text-field focus).
     /// Also works on interactive overlays. Headless hosts may call Runtime::window_focus.
-    pub fn on_window_focus<S: 'static>(mut self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
-        self.handlers.on_window_focus = Some(Rc::new(move |s, focused, tx| f(downcast::<S>(s), focused, tx)));
-        self
+    #[inline]
+    pub fn on_window_focus<S: 'static>(self, f: impl Fn(&mut S, bool, &mut Tx) + 'static) -> Self {
+        self.on_window_focus_handler(BoolHandler::new(f))
     }
-    /// On the root (or modal root), handle paste when no text field is focused.
-    /// Native clipboard reads are asynchronous. Script `paste` uses the same handler.
-    /// It hears the plain text; [`El::on_paste_content`] hears every form.
-    pub fn on_paste<S: 'static>(mut self, f: impl Fn(&mut S, &str, &mut Tx) + 'static) -> Self {
-        self.handlers.on_paste = Some(PasteFn {
-            rich: false,
-            call: Rc::new(move |s, content, tx| {
-                content.has_plain() && { f(downcast::<S>(s), content.text(), tx); true }
-            }),
-        });
-        self
-    }
-    /// [`El::on_paste`] with everything the clipboard held: plain text and, when the source
-    /// offered them, sanitised HTML and RTF. Replaces an `on_paste` on the same element.
-    pub fn on_paste_content<S: 'static>(mut self, f: impl Fn(&mut S, &crate::ClipboardContent, &mut Tx) + 'static) -> Self {
-        self.handlers.on_paste = Some(PasteFn {
-            rich: true,
-            call: Rc::new(move |s, content, tx| { f(downcast::<S>(s), content, tx); true }),
-        });
-        self
-    }
+
     /// Secondary release inside the captured element (right-click or macOS control-click), at a
     /// point in window points: a context menu's anchor. [`El::on_secondary_press_local`] gives
     /// the element's own points as well. The Menu key and Shift+F10 call it too, while this
     /// element, one inside it, or a container naming it with [`El::active_descendant`] is
     /// focused and no key handler took the key, at that element's bottom-left.
-    pub fn on_secondary_press<S: 'static>(mut self, f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static) -> Self {
+    pub fn on_secondary_press<S: 'static>(
+        mut self,
+        f: impl Fn(&mut S, PointerPress, &mut Tx) + 'static,
+    ) -> Self {
         self.handlers.on_secondary_press = Some(Rc::new(move |s, p, tx| {
             f(downcast::<S>(s), p.window(), tx);
         }));
@@ -652,57 +672,14 @@ impl El {
     /// })
     /// # ;
     /// ```
-    pub fn on_secondary_press_local<S: 'static>(mut self, f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static) -> Self {
-        self.handlers.on_secondary_press = Some(Rc::new(move |s, p, tx| f(downcast::<S>(s), p, tx)));
-        self
-    }
-    /// Passively observes any mouse button going down anywhere in the window without consuming
-    /// the press, taking hits, or changing focus or hover (like DOM capture-phase `pointerdown`
-    /// or AppKit's `addLocalMonitorForEventsMatchingMask:`).
-    ///
-    /// Receives the [`crate::PointerButton`] and a [`PointerEvent`] with the press point and
-    /// element size in this element's own layout points (`x`, `y`, `w`, `h`) and window points
-    /// (`window_x`, `window_y`), with `pressing == true` and [`Tx::button`] set to the pressed
-    /// button. Inside or outside is the observer's choice: compare `(p.x, p.y)` against
-    /// `(p.w, p.h)` or `(p.window_x, p.window_y)` against its layout rect.
-    ///
-    /// Only a button-down that starts a new gesture fires observers: a chorded button-down while
-    /// another button or pointer capture is held is ignored. Observers run before that press's
-    /// normal target actions in reverse tree order (topmost live, allowed, non-exiting observer
-    /// first), cannot cancel or redirect the press, and are skipped when inert, exiting, or
-    /// behind an open modal (observers inside an active modal still run). Windows with no
-    /// observer pay one cached boolean check per press.
-    ///
-    /// ```
-    /// # use rune::{Cx, El, Env, PointerButton, PointerEvent, Runtime, col, el};
-    /// # struct App { open: bool, clicks: u32 }
-    /// # fn view(s: &App, _: &mut Cx<App>) -> El {
-    /// #     col().size(200.0, 120.0)
-    /// #         .child(el().key("btn").size(80.0, 40.0).on_press(|s: &mut App| s.clicks += 1))
-    /// #         .children(s.open.then(|| {
-    /// #             el().key("popup").absolute(100.0, 10.0).size(80.0, 60.0)
-    /// #                 .on_any_press(|s: &mut App, _btn: PointerButton, p: PointerEvent, _| {
-    /// #                     if p.x < 0.0 || p.y < 0.0 || p.x > p.w || p.y > p.h {
-    /// #                         s.open = false;
-    /// #                     }
-    /// #                 })
-    /// #         }))
-    /// # }
-    /// let mut rt = Runtime::new(App { open: true, clicks: 0 }, view, (200.0, 120.0), Env::new(true, 1.0));
-    /// rt.frame(0.0);
-    /// rt.pointer_down(20.0, 20.0);
-    /// rt.pointer_up(20.0, 20.0);
-    /// rt.frame(0.0);
-    /// assert!(!rt.state.open);
-    /// assert_eq!(rt.state.clicks, 1);
-    /// ```
-    pub fn on_any_press<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, crate::PointerButton, PointerEvent, &mut Tx) + 'static,
+    #[inline]
+    pub fn on_secondary_press_local<S: 'static>(
+        self,
+        f: impl Fn(&mut S, PointerEvent, &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.on_any_press = Some(Rc::new(move |s, btn, p, tx| f(downcast::<S>(s), btn, p, tx)));
-        self
+        self.on_secondary_press_local_handler(PointerHandler::new(f))
     }
+
     /// Requests declarative pointer lock on this element for relative mouse-look (games, 3D
     /// viewports) on desktop windows and web browsers.
     ///
@@ -764,9 +741,12 @@ impl El {
         mut self,
         f: impl Fn(&mut S, [f32; 2], &mut Tx) + 'static,
     ) -> Self {
-        self.handlers.pointer_lock = Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
+        self.handlers.pointer_lock =
+            Some(Rc::new(move |s, delta, tx| f(downcast::<S>(s), delta, tx)));
         #[cfg(debug_assertions)]
-        { self.handlers.sites.pointer_lock = Some(std::panic::Location::caller()); }
+        {
+            self.handlers.sites.pointer_lock = Some(std::panic::Location::caller());
+        }
         self
     }
 
@@ -785,7 +765,11 @@ impl El {
     /// invalidation for that control.
     pub fn local_only(mut self, local_only: bool) -> Self {
         self.handlers.local_only = Some(local_only);
-        if let Some(input) = self.cold.get_mut_if_some().and_then(|c| c.input.as_deref_mut()) {
+        if let Some(input) = self
+            .cold
+            .get_mut_if_some()
+            .and_then(|c| c.input.as_deref_mut())
+        {
             input.local_only = local_only;
         }
         self
