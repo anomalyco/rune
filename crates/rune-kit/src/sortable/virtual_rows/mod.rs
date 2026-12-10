@@ -14,11 +14,11 @@ use std::rc::Rc;
 use rune::{El, GrowthSpec, LayoutHandler, Spring, col, el};
 
 use super::handlers::{
-    CanDropOntoFn, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
+    CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, MoveHandler, MultiMoveHandler, StateAccess,
 };
 use super::items::{
-    ItemStyleCtx, SortableDragPresentation, SortableItem, apply_item_slot_a11y,
-    attach_drop_indicator, attach_item_press_handlers, build_ghost_el, item_key, style_item_inner,
+    ItemStyleCtx, SortableDragPresentation, SortableItem, apply_item_slot_a11y, attach_drop_indicator,
+    attach_item_press_handlers, build_ghost_el, item_key, style_item_inner,
 };
 use super::labels::LabelsFn;
 use super::list::{ListContent, SortableList};
@@ -116,10 +116,7 @@ impl<S: 'static> SortableList<S> {
     ///
     /// Return either an `f32` or `Option<f32>` (`None` falls back to `estimated_row_height`). May
     /// be called before or after [`Self::virtual_rows`].
-    pub fn virtual_row_heights<H: Into<Option<f32>>>(
-        mut self,
-        height: impl Fn(&S, usize) -> H + 'static,
-    ) -> Self {
+    pub fn virtual_row_heights<H: Into<Option<f32>>>(mut self, height: impl Fn(&S, usize) -> H + 'static) -> Self {
         self.virtual_opts.heights = Some(Rc::new(move |s, i| height(s, i).into()));
         self
     }
@@ -188,10 +185,7 @@ impl<S: 'static> SortableList<S> {
     /// Forwards [`El::on_visible_rows`] for a virtualized list while preserving `SortableList`'s
     /// internal visible-range tracking. Return `true` if state read by the view changed. May be
     /// called before or after [`Self::virtual_rows`].
-    pub fn on_visible_rows(
-        mut self,
-        f: impl Fn(&mut S, Range<usize>) -> bool + 'static,
-    ) -> Self {
+    pub fn on_visible_rows(mut self, f: impl Fn(&mut S, Range<usize>) -> bool + 'static) -> Self {
         self.virtual_opts.on_visible_rows = Some(Rc::new(f));
         self
     }
@@ -266,64 +260,57 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     } = args;
 
     let count = spec.count;
-    let est_h = if spec.estimated_row_height.is_finite() {
-        spec.estimated_row_height.max(1.0)
-    } else {
-        32.0
-    };
+    let est_h = if spec.estimated_row_height.is_finite() { spec.estimated_row_height.max(1.0) } else { 32.0 };
     let held = snapshot.is_held();
     let vm = measure.virtual_measure();
     let build_gen = vm.begin_view_build(count, est_h, gap, held);
 
     let pointer_drag_info = match snapshot.phase() {
-        SortablePhase::PointerDragging { item_id, from_index, .. } => {
-            Some((item_id.clone(), *from_index))
-        }
+        SortablePhase::PointerDragging { item_id, from_index, .. } => Some((item_id.clone(), *from_index)),
         _ => None,
     };
     let pressed_or_dragged_id: Option<String> = match snapshot.phase() {
-        SortablePhase::Pressed { item_id, .. }
-        | SortablePhase::PointerDragging { item_id, .. } => Some(item_id.clone()),
+        SortablePhase::Pressed { item_id, .. } | SortablePhase::PointerDragging { item_id, .. } => {
+            Some(item_id.clone())
+        }
         _ => None,
     };
     let offscreen_lift = matches!(presentation, SortableDragPresentation::Lift)
         && pointer_drag_info.as_ref().is_some_and(|(_, from_idx)| !vm.is_row_visible(*from_idx));
 
-    let ghost = match (&pointer_drag_info, presentation) {
-        (Some((drag_id, _)), SortableDragPresentation::Ghost { opacity, .. }) => {
-            vm.cached_drag_content(drag_id).map(|content| {
-                measure.update_ghost_offset(snapshot.ghost_position());
-                build_ghost_el(&list_key, content, opacity, &snapshot, &measure, k)
-            })
-        }
-        (Some((drag_id, _)), SortableDragPresentation::Lift) if offscreen_lift => {
-            vm.cached_drag_content(drag_id).map(|content| {
-                measure.update_ghost_offset(snapshot.ghost_position());
-                build_ghost_el(&list_key, content, 1.0, &snapshot, &measure, k)
-            })
-        }
+    let ghost_opacity = match presentation {
+        SortableDragPresentation::Ghost { opacity, .. } => Some(opacity),
+        SortableDragPresentation::Lift if offscreen_lift => Some(1.0),
         _ => None,
     };
+    let ghost = pointer_drag_info.as_ref().zip(ghost_opacity).and_then(|((drag_id, _), opacity)| {
+        vm.cached_drag_content(drag_id).map(|content| {
+            measure.update_ghost_offset(snapshot.ghost_position());
+            build_ghost_el(&list_key, content, opacity, &snapshot, &measure, k)
+        })
+    });
 
     let default_drop_onto = default_drop_onto || can_drop_onto.is_some();
     let ctx = access.map(|state| {
         Rc::new(VirtualCtx {
-            list_key: list_key.clone(),
-            state,
+            core: DragHandlers {
+                list_key: list_key.clone(),
+                state,
+                on_move,
+                on_move_multi,
+                on_drop_onto,
+                can_drop_onto,
+                on_drag_start,
+                labels,
+                measure: measure.clone(),
+                scroll_key: active_scroll_key,
+                presentation,
+                keyboard_mode,
+            },
             id_fn: spec.id_fn.clone(),
             build_row: spec.build_row.clone(),
             selected: opts.selected.clone(),
             draggable: opts.draggable.clone(),
-            on_move,
-            on_move_multi,
-            on_drop_onto,
-            can_drop_onto,
-            on_drag_start,
-            labels,
-            measure: measure.clone(),
-            scroll_key: active_scroll_key,
-            presentation,
-            keyboard_mode,
         })
     });
 
@@ -336,10 +323,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         None => list,
     });
 
-    let active_target = snapshot
-        .target()
-        .filter(|t| !t.on_header && t.group.is_none() && !snapshot.is_target_noop())
-        .cloned();
+    let active_target =
+        snapshot.target().filter(|t| !t.on_header && t.group.is_none() && !snapshot.is_target_noop()).cloned();
     let drag_count = if pointer_drag_info.is_some() { snapshot.dragging_ids().len() } else { 0 };
     let show_drop_bar = match presentation {
         SortableDragPresentation::Lift => is_kbd_lifted_any || drag_count > 1,
@@ -348,7 +333,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     let key_list = list_key.clone();
     let key_id_fn = spec.id_fn.clone();
 
-
     let build_list_key = list_key.clone();
     let build_id_fn = spec.id_fn;
     let build_row_fn = spec.build_row;
@@ -356,10 +340,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     let build_draggable = opts.draggable;
     let build_measure = measure.clone();
     let build_snapshot = Rc::new(snapshot);
-    let cache_for_presentation = matches!(
-        presentation,
-        SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift
-    );
+    let cache_for_presentation =
+        matches!(presentation, SortableDragPresentation::Ghost { .. } | SortableDragPresentation::Lift);
     let kbd_focusable = ctx.is_some() && keyboard_mode != SortableKeyboardMode::Disabled;
 
     let row_builder = move |s: &S, index: usize| -> El {
@@ -372,23 +354,14 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         let is_draggable = item.draggable && pred_draggable;
 
         let vm = build_measure.virtual_measure();
-        let rect = vm.register_row(
-            build_gen,
-            index,
-            item_id.clone(),
-            allow_drop_onto,
-            is_selected,
-            item.draggable,
-        );
+        let rect = vm.register_row(build_gen, index, item_id.clone(), allow_drop_onto, is_selected, item.draggable);
 
         if cache_for_presentation && pressed_or_dragged_id.as_deref() == Some(item_id.as_str()) {
             vm.cache_drag_content(&item_id, item.content.clone());
         }
 
-        let is_pointer_dragged =
-            pointer_drag_info.as_ref().is_some_and(|(id, _)| id.as_str() == item_id.as_str());
-        let is_in_drag_group =
-            pointer_drag_info.is_some() && build_snapshot.is_dragging(&item_id);
+        let is_pointer_dragged = pointer_drag_info.as_ref().is_some_and(|(id, _)| id.as_str() == item_id.as_str());
+        let is_in_drag_group = pointer_drag_info.is_some() && build_snapshot.is_dragging(&item_id);
         let is_drop_onto_target = allow_drop_onto
             && !is_in_drag_group
             && pointer_drag_info.is_some()
@@ -434,46 +407,24 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         slot = attach_item_press_handlers(slot, item.on_press, item.on_double_press, kbd_focusable, &kit);
 
         if show_drop_bar {
-            slot = attach_drop_indicator(
-                slot,
-                &build_list_key,
-                gap,
-                index,
-                count,
-                active_target.as_ref(),
-                &kit,
-            );
+            slot = attach_drop_indicator(slot, &build_list_key, gap, index, count, active_target.as_ref(), &kit);
         }
 
         if let Some(ref c) = ctx {
-            slot = wire_virtual_item_handlers(
-                slot,
-                c,
-                index,
-                count,
-                item_id,
-                item.label,
-                is_selected,
-                is_draggable,
-                held,
-            );
+            slot =
+                wire_virtual_item_handlers(slot, c, index, count, item_id, item.label, is_selected, is_draggable, held);
         }
         slot
     };
 
     let vis_measure = measure.clone();
     let user_visible_rows = opts.on_visible_rows;
-    let mut body = col()
-        .key(format!("{list_key}-body"))
-        .w_full()
-        .gap(gap)
-        .growth(GrowthSpec::default())
-        .virtual_rows(
-            count,
-            est_h,
-            move |s: &S, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i))),
-            row_builder,
-        );
+    let mut body = col().key(format!("{list_key}-body")).w_full().gap(gap).growth(GrowthSpec::default()).virtual_rows(
+        count,
+        est_h,
+        move |s: &S, i| Cow::Owned(item_key(&key_list, &key_id_fn(s, i))),
+        row_builder,
+    );
 
     if let Some(heights) = opts.heights {
         body = body.virtual_row_heights(move |s: &S, i| heights(s, i));
@@ -500,12 +451,10 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     if let Some(decorate) = opts.decorate_body {
         body = decorate(body);
     }
-    body = body
-        .drawn_rect_into(measure.virtual_measure().body_rect())
-        .on_visible_rows(move |s: &mut S, range| {
-            vis_measure.virtual_measure().set_visible_range(range.clone());
-            user_visible_rows.as_ref().is_some_and(|f| f(s, range))
-        });
+    body = body.drawn_rect_into(measure.virtual_measure().body_rect()).on_visible_rows(move |s: &mut S, range| {
+        vis_measure.virtual_measure().set_visible_range(range.clone());
+        user_visible_rows.as_ref().is_some_and(|f| f(s, range))
+    });
 
     VirtualBuilt { body, ghost, wire_container }
 }
