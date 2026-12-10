@@ -19,6 +19,33 @@ use super::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
 use super::registry::TargetRegistry;
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
+/// Generates [`InlinePresenter`] methods forwarding their arguments unchanged to `self.engine`.
+macro_rules! forward {
+    () => {};
+    (
+        $(#[$m:meta])*
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $target:ident;
+        $($rest:tt)*
+    ) => {
+        $(#[$m])*
+        pub fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            self.engine.$target($($arg),*)
+        }
+        forward!($($rest)*);
+    };
+    (
+        $(#[$m:meta])*
+        fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)? => $target:ident;
+        $($rest:tt)*
+    ) => {
+        $(#[$m])*
+        pub fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            self.engine.$target($($arg),*)
+        }
+        forward!($($rest)*);
+    };
+}
+
 /// Synchronous single-thread presenter sharing identical state transitions with native
 /// `ThreadedPresenter`.
 #[derive(Debug)]
@@ -42,18 +69,12 @@ impl InlinePresenter {
         }
     }
 
-    #[inline]
-    pub fn config(&self) -> PresenterConfig {
-        self.engine.config()
-    }
-
-    /// Commits a full authoritative [`SceneSnapshot`] and emits one initial [`PresentedFrame`].
-    pub fn apply_snapshot(
-        &mut self,
-        snapshot: SceneSnapshot,
-        now_s: f64,
-    ) -> Option<Arc<PresentedFrame>> {
-        self.engine.apply_snapshot(snapshot, now_s)
+    forward! {
+        #[inline]
+        fn config(&self) -> PresenterConfig => config;
+        /// Commits a full authoritative [`SceneSnapshot`] and emits one initial [`PresentedFrame`].
+        fn apply_snapshot(&mut self, snapshot: SceneSnapshot, now_s: f64)
+            -> Option<Arc<PresentedFrame>> => apply_snapshot;
     }
 
     /// Applies one generation-fenced, sequence-checked incremental [`ScenePatch`].
@@ -79,48 +100,29 @@ impl InlinePresenter {
         Ok(last_t.and_then(|t| self.engine.flush_deferred_frame(t)))
     }
 
-    /// Emits a single tick frame if an animation or scroll momentum tick is due at `now_s`.
-    pub fn step_if_due(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
-        self.engine.sample_at(now_s)
-    }
-
-    /// Emits a single coalesced catch-up frame at `now_s` without stepping intermediate ticks.
-    pub fn sample_at(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> {
-        self.engine.sample_at(now_s)
-    }
-
-    /// Advances all scheduled ticks up to `now_s`, stopping immediately with zero idle work once
-    /// all motion settles.
-    pub fn advance_to(&mut self, now_s: f64) -> Vec<Arc<PresentedFrame>> {
-        self.engine.advance_to(now_s)
-    }
-
-    /// Triggers full-snapshot recovery matching a bounded channel overflow on the native executor.
-    pub fn notify_channel_overflow(&mut self) {
-        self.engine.handle_channel_overflow();
-    }
-
-    /// Signals a surface recreation/reconfiguration, invalidating stale-surface frames and
-    /// requesting an authoritative snapshot.
-    pub fn notify_surface_changed(&mut self, surface_gen: SurfaceGeneration) {
-        self.engine.notify_surface_changed(surface_gen);
-    }
-
-    /// Signals graphics device loss, invalidating stale-device frames and requesting an
-    /// authoritative snapshot.
-    pub fn notify_device_lost(&mut self, device_gen: DeviceGeneration) {
-        self.engine.notify_device_lost(device_gen);
-    }
-
-    /// Supplies the host display-link target scanout timestamp for the next emitted frame.
-    pub fn set_next_target_present_s(&mut self, target_present_s: f64) {
-        self.engine.set_next_target_present_s(target_present_s);
-    }
-
-    /// Updates the predicted scanout deadline of an already-submitted frame.
-    pub fn set_frame_target_present(&mut self, frame_id: FrameId, target_present_s: f64) -> bool {
-        self.engine
-            .set_frame_target_present(frame_id, target_present_s)
+    forward! {
+        /// Emits a single tick frame if an animation or scroll momentum tick is due at `now_s`.
+        fn step_if_due(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> => sample_at;
+        /// Emits a single coalesced catch-up frame at `now_s` without stepping intermediate ticks.
+        fn sample_at(&mut self, now_s: f64) -> Option<Arc<PresentedFrame>> => sample_at;
+        /// Advances all scheduled ticks up to `now_s`, stopping immediately with zero idle work
+        /// once all motion settles.
+        fn advance_to(&mut self, now_s: f64) -> Vec<Arc<PresentedFrame>> => advance_to;
+        /// Triggers full-snapshot recovery matching a bounded channel overflow on the native
+        /// executor.
+        fn notify_channel_overflow(&mut self) => handle_channel_overflow;
+        /// Signals a surface recreation/reconfiguration, invalidating stale-surface frames and
+        /// requesting an authoritative snapshot.
+        fn notify_surface_changed(&mut self, surface_gen: SurfaceGeneration)
+            => notify_surface_changed;
+        /// Signals graphics device loss, invalidating stale-device frames and requesting an
+        /// authoritative snapshot.
+        fn notify_device_lost(&mut self, device_gen: DeviceGeneration) => notify_device_lost;
+        /// Supplies the host display-link target scanout timestamp for the next emitted frame.
+        fn set_next_target_present_s(&mut self, target_present_s: f64) => set_next_target_present_s;
+        /// Updates the predicted scanout deadline of an already-submitted frame.
+        fn set_frame_target_present(&mut self, frame_id: FrameId, target_present_s: f64) -> bool
+            => set_frame_target_present;
     }
 
     /// Opt-in bridge stamping `frame_id`'s predicted scanout target from
@@ -138,24 +140,6 @@ impl InlinePresenter {
             }
             None => false,
         }
-    }
-
-    /// Upgrades `frame_id` from predicted submission to host-confirmed scanout and retires GPU
-    /// resource fences for strictly older frames while keeping hit-test history intact.
-    pub fn confirm_presented(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool {
-        self.engine.confirm_presented(frame_id, actual_present_s)
-    }
-
-    /// Explicitly marks an unconfirmed submitted frame as discarded so hit-testing never selects
-    /// it and immediately releases its GPU resource fences.
-    pub fn mark_discarded(&mut self, frame_id: FrameId) -> bool {
-        self.engine.mark_discarded(frame_id)
-    }
-
-    /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id` without
-    /// evicting them from the hit-test ring.
-    pub fn retire_gpu_frame(&mut self, frame_id: FrameId) {
-        self.engine.retire_gpu_frame(frame_id);
     }
 
     /// Opt-in bridge ingesting [`crate::timing::presented::FramePresented`] feedback relative to monotonic `epoch`.
@@ -179,14 +163,22 @@ impl InlinePresenter {
         }
     }
 
-    /// Records a host-reported GPU execution duration in milliseconds.
-    pub fn record_gpu_ms(&mut self, gpu_ms: f64) {
-        self.engine.record_gpu_ms(gpu_ms);
-    }
-
-    /// Resolves a pointer query against the exact [`PresentedFrame`] shown at `query.event_time_s`.
-    pub fn hit_test(&self, query: &HitQuery) -> HitOutcome {
-        self.engine.hit_test(query)
+    forward! {
+        /// Upgrades `frame_id` from predicted submission to host-confirmed scanout and retires GPU
+        /// resource fences for strictly older frames while keeping hit-test history intact.
+        fn confirm_presented(&mut self, frame_id: FrameId, actual_present_s: f64) -> bool
+            => confirm_presented;
+        /// Explicitly marks an unconfirmed submitted frame as discarded so hit-testing never
+        /// selects it and immediately releases its GPU resource fences.
+        fn mark_discarded(&mut self, frame_id: FrameId) -> bool => mark_discarded;
+        /// Explicitly retires GPU in-flight resource fences for all frames `<= frame_id` without
+        /// evicting them from the hit-test ring.
+        fn retire_gpu_frame(&mut self, frame_id: FrameId) => retire_gpu_frame;
+        /// Records a host-reported GPU execution duration in milliseconds.
+        fn record_gpu_ms(&mut self, gpu_ms: f64) => record_gpu_ms;
+        /// Resolves a pointer query against the exact [`PresentedFrame`] shown at
+        /// `query.event_time_s`.
+        fn hit_test(&self, query: &HitQuery) -> HitOutcome => hit_test;
     }
 
     pub(crate) fn select_frame_for_query(
@@ -203,14 +195,11 @@ impl InlinePresenter {
         self.engine.next_wake().map(|(_, due_s)| due_s)
     }
 
-    #[inline]
-    pub fn is_idle(&self) -> bool {
-        self.engine.is_idle()
-    }
-
-    #[inline]
-    pub fn state(&self) -> &PresentState {
-        self.engine.state()
+    forward! {
+        #[inline]
+        fn is_idle(&self) -> bool => is_idle;
+        #[inline]
+        fn state(&self) -> &PresentState => state;
     }
 
     #[inline]
@@ -238,18 +227,12 @@ impl InlinePresenter {
         self.engine.history().len()
     }
 
-    #[inline]
-    pub fn active_fence_count(&self) -> usize {
-        self.engine.active_fence_count()
-    }
-
-    #[inline]
-    pub fn stats(&self) -> &PresentCadenceStats {
-        self.engine.stats()
-    }
-
-    pub fn drain_feedback(&mut self) -> Vec<PresenterFeedback> {
-        self.engine.drain_feedback()
+    forward! {
+        #[inline]
+        fn active_fence_count(&self) -> usize => active_fence_count;
+        #[inline]
+        fn stats(&self) -> &PresentCadenceStats => stats;
+        fn drain_feedback(&mut self) -> Vec<PresenterFeedback> => drain_feedback;
     }
 
     /// `true` when un-drained released GPU resource fences spilled past `4,096` into overflow.
@@ -264,21 +247,13 @@ impl InlinePresenter {
         self.engine.released_fences().pending_len()
     }
 
-    /// Drains all unpinned released resource fences losslessly (primary + overflow).
-    pub fn drain_released_fences(&mut self) -> Vec<ResourceFence> {
-        self.engine.drain_released_fences()
-    }
-
-    /// Drains up to `max_count` unpinned released resource fences without discarding the rest.
-    pub fn drain_released_fences_batch(&mut self, max_count: usize) -> Vec<ResourceFence> {
-        self.engine.drain_released_fences_batch(max_count)
-    }
-
-    pub fn snapshot_at(&self, next_seq: u64, now_s: f64) -> SceneSnapshot {
-        self.engine.snapshot_at(next_seq, now_s)
-    }
-
-    pub fn shutdown(&mut self) {
-        self.engine.shutdown();
+    forward! {
+        /// Drains all unpinned released resource fences losslessly (primary + overflow).
+        fn drain_released_fences(&mut self) -> Vec<ResourceFence> => drain_released_fences;
+        /// Drains up to `max_count` unpinned released resource fences without discarding the rest.
+        fn drain_released_fences_batch(&mut self, max_count: usize) -> Vec<ResourceFence>
+            => drain_released_fences_batch;
+        fn snapshot_at(&self, next_seq: u64, now_s: f64) -> SceneSnapshot => snapshot_at;
+        fn shutdown(&mut self) => shutdown;
     }
 }
