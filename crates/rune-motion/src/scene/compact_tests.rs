@@ -648,7 +648,7 @@ fn active_store_compaction_runs_while_spring_animates_with_zero_discontinuity() 
 
         // Start active springs, a delayed pending segment, and stacked additive layers.
         let slow = Spring::new(0.8, 0.15);
-        s.animate(spinner, prop::ROTATION, 6.28, slow);
+        s.animate(spinner, prop::ROTATION, core::f32::consts::TAU, slow);
         s.animate(spinner, prop::OPACITY, 0.3, Spring::new(0.6, 0.0));
         s.set_frame(mover, Rect::new(180.0, 90.0, 200.0, 64.0), LayoutAnim::new(slow));
         s.animate(mover, prop::OFFSET, Vec2::new(24.0, -16.0), Spring::new(0.4, 0.0).delay(0.25));
