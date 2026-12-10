@@ -83,6 +83,8 @@ impl LoopSpec {
     /// assert!(LoopSpec::rotation(1.0).held(true));
     /// assert!(LoopTrack::new(spin, 0.0).sample(0.25, true) > 0.0);
     /// ```
+    #[inline]
+    #[must_use]
     pub const fn essential(mut self, on: bool) -> Self {
         self.essential = on;
         self

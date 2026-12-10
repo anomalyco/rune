@@ -3,7 +3,7 @@
 //! Each holds still by default.
 
 use rune::render::{KIND_GLYPH, KIND_RECT};
-use rune::{Cx, El, Env, Runtime, col};
+use rune::{Cx, El, Env, Runtime, col, el};
 use rune_kit::shell::{RowStatus, TabItem, TabItemStatus, TabOrientation};
 use rune_kit::{Kit, Loader, Progress, SidebarRow, Spinner, TabStrip};
 
@@ -99,5 +99,49 @@ fn activity_indicators_hold_still_under_reduced_motion_unless_essential() {
         assert_ne!(pose(&kept), start, "{part:?}: essential, it moved");
         assert_eq!(pose(&kept), pose(&free), "{part:?}: to the pose it has without reduced motion");
         assert!(kept.reduced_motion() && !free.reduced_motion());
+    }
+}
+
+#[test]
+fn essential_indicators_take_loop_only_steps_under_reduced_motion() {
+    // The spinner (alone, in a tab, in a sidebar row) is a dot cycle; the loader a paced rotation.
+    for part in [Part::Spinner, Part::Loader, Part::Tab, Part::Row] {
+        let mut kept = make(part, true, true);
+        assert!(!kept.frame(0.0), "{part:?}: paced, it sleeps between wakes");
+        let start = pose(&kept);
+        for step in 0..12 {
+            let dt = kept.wake_deadline().unwrap_or_else(|| panic!("{part:?} step {step}: no wake armed")) - kept.clock;
+            assert_eq!(kept.loop_step_checked_headless(dt), Ok((0, 0.0)), "{part:?} step {step}: a loop-only step draws what the frame draws");
+        }
+        assert_ne!(pose(&kept), start, "{part:?}: it moved");
+
+        // Held, there is no loop for a step to draw.
+        let mut held = make(part, true, false);
+        assert!(!held.frame(0.0));
+        assert_eq!(held.loop_step_checked_headless(1.0 / 30.0), Err("no loop"), "{part:?}: held");
+    }
+}
+
+#[test]
+fn busy_essential_leaves_a_custom_busy_indicator_in_place_in_either_order() {
+    fn custom(_: &Kit) -> El {
+        el().size(7.0, 3.0).fill(rune::Color::WHITE)
+    }
+    type S = bool;
+    fn view(custom_first: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(true);
+        let k = Kit::neutral(true);
+        let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
+            .tabs(vec![TabItem::new("a", "One").status(Some(TabItemStatus::Busy))])
+            .on_close(|_: &mut S, _, _| {});
+        let strip = if *custom_first { strip.busy_indicator(custom).busy_essential(true) } else { strip.busy_essential(true).busy_indicator(custom) };
+        col().key("root").size(240.0, 80.0).padding(8.0).child(strip.build(&k))
+    }
+    for custom_first in [true, false] {
+        let mut rt = Runtime::new(custom_first, view, (240.0, 80.0), Env::new(true, 2.0));
+        assert!(!rt.frame(0.0));
+        let drawn = rt.elements().iter().any(|e| (e.rect[2] - 7.0).abs() < 0.01 && (e.rect[3] - 3.0).abs() < 0.01);
+        assert!(drawn, "custom_first={custom_first}: the custom indicator is drawn");
+        assert_eq!(rt.wake_deadline(), None, "custom_first={custom_first}: the kit's spinner isn't");
     }
 }

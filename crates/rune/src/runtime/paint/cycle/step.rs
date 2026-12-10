@@ -165,6 +165,8 @@ impl RuntimeCore {
         let keep = &self.paint.keep.cycles;
         if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
+            // No slot, no tick. Under reduced motion only an essential cycle or dot cycle records
+            // one, so a window that didn't opt in stops here, as it did before loops could.
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())
             || keep.slots.len() != keep.drawn_loops.len() || keep.dot_cycles.len() != keep.dot_cycle_count
             || self.time_scale <= 0.0
@@ -203,7 +205,8 @@ impl RuntimeCore {
         self.loop_step_with_check(dt, checking())
     }
 
-    #[cfg(test)]
+    /// A loop-only step that only says what it would draw, for the ordinary frame that runs
+    /// instead to be compared with (`loop_checked`), whether or not `RUNE_LOOP_CHECK` is set.
     pub(crate) fn loop_step_checked(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> {
         self.loop_step_with_check(dt, true)
     }
@@ -236,6 +239,9 @@ impl RuntimeCore {
         let has_icons = !keep.icons.is_empty();
         let has_dot_cycles = keep.dot_cycle_count > 0;
         let has_loops = drawn_loops > 0 || !keep.dot_cycles.is_empty();
+        // Paint recorded a loop or dot cycle that runs. Under reduced motion only an essential one
+        // does (a held loop records no slot and arms no wake).
+        let has_running_loops = loops > 0 || has_dot_cycles;
         let has_track_slots = !keep.track_slots.is_empty();
         let has_live_slots = self.has_live_opacity_slots();
         let has_scroll_slots = !keep.scrolls.is_empty();
@@ -262,9 +268,10 @@ impl RuntimeCore {
             else if drawn_loops > 0 && loops != drawn_loops { self.loop_refusal() }
             else if has_dot_cycles && keep.dot_cycles.len() != keep.dot_cycle_count { "a dot cycle it can't step" }
             else if keep.mixed { "other motion or a commit" }
-            // Reduced motion leaves only essential loops and dot cycles with slots; animated icons
-            // it plays (explicit playback) keep ordinary frames.
-            else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && has_icons) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
+            // Reduced motion steps only for an essential loop or dot cycle: a window without one
+            // keeps ordinary frames for whatever else moves, and so does one whose animated icons
+            // play (explicit playback).
+            else if (self.wall_start.is_none() && !virtual_check) || (self.reduced_motion && (has_icons || !has_running_loops)) || self.time_scale <= 0.0 || !self.live_visible() || self.tracing() { "not live" }
             else if !dt.is_finite() || dt < 0.0 || ((self.animating || !has_icons) && dt > max_dt) { "late" }
             else if self.poll_wake_deadline().is_some_and(|d| d <= wall) { "timer due" }
             else if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { "a list filling" }

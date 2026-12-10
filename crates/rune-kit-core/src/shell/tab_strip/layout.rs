@@ -143,7 +143,7 @@ fn busy_ring(k: &Kit) -> El { busy_spinner(k, false) }
 fn busy_ring_essential(k: &Kit) -> El { busy_spinner(k, true) }
 
 /// The default busy indicator, sweeping under reduced motion too when `essential`.
-pub(super) fn default_busy(essential: bool) -> fn(&Kit) -> El {
+fn default_busy(essential: bool) -> fn(&Kit) -> El {
     if essential { busy_ring_essential } else { busy_ring }
 }
 
@@ -177,7 +177,10 @@ pub(super) struct TabStripCore<'a> {
     pub hover_none: bool,
     pub help_when_truncated: bool,
     pub scroll_x_wheel: bool,
-    pub busy: fn(&Kit) -> El,
+    /// A custom busy indicator ([`super::TabStrip::busy_indicator`]); `None` draws the kit's.
+    pub busy: Option<fn(&Kit) -> El>,
+    /// Whether the kit's busy indicator keeps sweeping under reduced motion.
+    pub busy_essential: bool,
     pub label: String,
     pub words: TabWords,
 }
@@ -214,7 +217,8 @@ impl<'a> TabStripCore<'a> {
             hover_none: false,
             help_when_truncated: true,
             scroll_x_wheel: true,
-            busy: busy_ring,
+            busy: None,
+            busy_essential: false,
             label: "Tabs".into(),
             words: TabWords::default(),
         }
@@ -397,7 +401,7 @@ impl<'a> TabStripCore<'a> {
             close_tab_stop: self.close_tab_stop,
             hover_none: self.hover_none,
             help_when_truncated: self.help_when_truncated,
-            busy: self.busy,
+            busy: self.busy.unwrap_or_else(|| default_busy(self.busy_essential)),
             words: self.words,
             auto,
             scroll_key: format!("{}-scroll", self.key),

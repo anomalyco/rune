@@ -7,6 +7,7 @@ use std::time::Duration;
 use super::*;
 use crate::el::icon;
 use crate::render::{KIND_GLYPH, KIND_RECT};
+use crate::motion_gate::AllowRow;
 use crate::{Color, Cycle, DotCycle, DotCycleDot, Easing, LoopSpec};
 
 const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
@@ -359,4 +360,279 @@ fn settle_lands_an_essential_finite_track_and_reduced_motion_does_not() {
     assert!(!settled.frame(0.0), "a settle finishes the essential finite slide");
     assert!(at(&settled, 75.0) && bar(&settled).loop_phase == Some(1.0), "{:?}", bar(&settled).rect);
     assert_eq!(settled.wake_deadline(), None);
+}
+
+#[test]
+fn essential_marquee_steps_loop_only_under_reduced_motion_and_a_held_one_holds_still() {
+    // What an indeterminate progress bar builds: one sideways slide under a clipped track.
+    fn view(essential: &bool, cx: &mut Cx<bool>) -> El {
+        cx.reduced_motion(true);
+        let spec = LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(*essential);
+        el().size(200.0, 40.0).fill(Color::BLACK).child(
+            el().key("track").absolute(20.0, 16.0).size(160.0, 8.0).clip_soft(0.0)
+                .child(el().key("fill").size(40.0, 8.0).fill(Color::WHITE).looping(spec)),
+        )
+    }
+    let frame = 1.0 / 60.0;
+
+    let mut held = Runtime::new(false, view, (200.0, 40.0), Env::new(true, 1.0));
+    assert!(!held.frame(0.0));
+    assert_eq!(held.wake_deadline(), None);
+    let rest = el_rect(&held, "fill");
+    assert!((rest[0] - 80.0).abs() < 0.01, "a held slide rests at its sweep's midpoint: {rest:?}");
+    assert_eq!(held.core_mut().loop_step_checked(frame), Err("no loop"));
+    held.frame(0.5);
+    assert_eq!(el_rect(&held, "fill"), rest);
+
+    let mut kept = Runtime::new(true, view, (200.0, 40.0), Env::new(true, 1.0));
+    assert!(kept.frame(0.0), "an essential display-rate slide asks for frames");
+    assert!(kept.frame(frame));
+    let start = el_rect(&kept, "fill");
+    let mut checked = 0;
+    for step in 0..30 {
+        let res = kept.core_mut().loop_step_checked(frame);
+        assert!(kept.frame(frame));
+        match kept.core_mut().loop_checked() {
+            Some(diff) => {
+                assert_eq!(diff, (0, 0.0), "step {step}: the step and the ordinary frame differ");
+                checked += 1;
+            }
+            None => assert_ne!(res, Err("not live"), "step {step}: reduced motion must not refuse an essential marquee"),
+        }
+    }
+    assert!(checked >= 24, "an essential marquee steps loop-only under reduced motion ({checked}/30)");
+    assert!(el_rect(&kept, "fill")[0] > start[0] + 1.0, "the segment swept");
+}
+
+#[test]
+fn an_animated_icon_holds_still_under_reduced_motion_and_leaves_an_essential_spinner_stepping() {
+    static TURN: crate::Icon = crate::Icon {
+        name: "essential-loops-turn",
+        view: 24.0,
+        body: r#"<rect x="10" y="2" width="4" height="10" rx="2" fill="currentColor"><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="0.5s" repeatCount="indefinite"/></rect>"#,
+    };
+    type S = (bool, Option<crate::AnimPlayback>);
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.reduced_motion(s.0);
+        let mut ic = icon(&TURN, 24.0).key("ic").color(Color::WHITE);
+        if let Some(playback) = s.1 { ic = ic.icon_playback(playback); }
+        col().size(120.0, 80.0).gap(8.0).padding(8.0).fill(Color::BLACK).child(spinner(true)).child(ic)
+    }
+
+    // Reduced motion never advances an icon's clip: left to itself it rests, asked to play it is
+    // paused, and an explicit seek shows one still pose. None is anything for a step to draw, so
+    // the essential spinner beside it steps, and the step draws what the frame draws.
+    for (label, playback) in [("auto", None), ("play", Some(crate::AnimPlayback::play().looping())), ("seek", Some(crate::AnimPlayback::progress(0.75)))] {
+        let mut rt = Runtime::new((true, playback), view, (120.0, 80.0), Env::new(true, 1.0));
+        assert!(!rt.frame(0.0), "{label}: only the spinner's timer asks for frames");
+        assert!(rt.instances.iter().any(|q| q.params[1] == KIND_GLYPH), "{label}: the icon draws");
+        for step in 0..8 {
+            let dt = until_wake(&rt);
+            assert!((dt - DT).abs() < 1e-9, "{label} step {step}: the icon arms no wake of its own");
+            checked_step(&mut rt, dt, &format!("{label} step {step}"));
+        }
+    }
+}
+
+#[test]
+fn essential_changes_nothing_while_motion_is_not_reduced() {
+    type S = (u8, bool);
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let e = s.1;
+        let body = match s.0 {
+            // A dot cycle, a cycle and a rotation, all paced.
+            0 => col().gap(8.0)
+                .child(spinner(e))
+                .child(el().key("dot").size(8.0, 8.0).fill(Color::WHITE).a11y_hidden()
+                    .looping(LoopSpec::cycle(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }).essential(e)))
+                .child(icon(&ARC, 16.0).key("spin").color(Color::WHITE).looping(LoopSpec::rotation(0.9).fps(30.0).essential(e))),
+            // A counter-sliding pair.
+            1 => {
+                let spec = |to: f32| LoopSpec::slide(1.2, [0.0, 0.0], [to, 0.0]).easing(Easing::LINEAR).essential(e);
+                el().key("window").size(80.0, 24.0).clip_fade(12.0, 0.0, 12.0, 0.0).looping(spec(1.0))
+                    .child(el().key("counter").size(80.0, 24.0).looping(spec(-1.0)).child(el().size(80.0, 24.0).fill(Color::WHITE)))
+            }
+            // A marquee, a pulsing scale and a finite slide.
+            _ => col().gap(8.0)
+                .child(el().size(160.0, 8.0).clip_soft(0.0)
+                    .child(el().size(40.0, 8.0).fill(Color::WHITE).looping(LoopSpec::slide(1.4, [-1.0, 0.0], [4.0, 0.0]).essential(e))))
+                .child(el().size(20.0, 20.0).fill(Color::WHITE).looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0).essential(e)))
+                .child(el().size(100.0, 8.0).clip_soft(0.0).child(el().w(25.0).h(8.0).fill(Color::WHITE)
+                    .looping(LoopSpec::slide(0.5, [-1.0, 0.0], [3.0, 0.0]).essential(e)).loop_times(2))),
+        };
+        el().size(200.0, 120.0).padding(12.0).fill(Color::BLACK).child(body)
+    }
+    for kind in 0..3u8 {
+        let make = |e| Runtime::new((kind, e), view, (200.0, 120.0), Env::new(true, 1.0));
+        let (mut on, mut off) = (make(true), make(false));
+        assert_eq!(on.frame(0.0), off.frame(0.0), "kind {kind}");
+        let mut checked = 0;
+        for step in 0..40 {
+            assert_eq!(on.wake_deadline(), off.wake_deadline(), "kind {kind} step {step}: the same wake");
+            let dt = on.wake_deadline().map_or(1.0 / 60.0, |due| due - on.clock);
+            let asked = on.core_mut().loop_step_checked(dt);
+            assert_eq!(asked, off.core_mut().loop_step_checked(dt), "kind {kind} step {step}: the same answer from a step");
+            assert_eq!(on.frame(dt), off.frame(dt), "kind {kind} step {step}");
+            let found = on.core_mut().loop_checked();
+            assert_eq!(found, off.core_mut().loop_checked(), "kind {kind} step {step}: the same parity");
+            if let Some((differ, worst)) = found {
+                assert!(differ == 0 && worst < 1e-6, "kind {kind} step {step}: {differ} instances differ, by {worst} at most");
+                checked += 1;
+            }
+            assert_eq!(bytemuck::cast_slice::<_, u8>(&on.instances), bytemuck::cast_slice::<_, u8>(&off.instances), "kind {kind} step {step}: the same picture");
+        }
+        if kind < 2 {
+            assert!(checked >= 30, "kind {kind}: both took loop-only steps ({checked}/40)");
+        }
+    }
+}
+
+#[test]
+fn the_web_tick_waits_out_a_held_loop_cooling_beside_an_essential_dot_cycle() {
+    let mut rt = Runtime::new(Mixed { pulse: true, slide: true }, mixed_view, (200.0, 160.0), Env::new(true, 1.0));
+    rt.core_mut().frame.set_test_clock(crate::ManualClock::new(120.0));
+    let seek = |rt: &mut Runtime<Mixed>, to: f64| rt.core_mut().frame.test_clock_mut().unwrap().seek(to);
+    assert!(!rt.frame(0.0));
+    // Resting beside held loops, each wake is a tick: no ordinary frame, the dots resampled.
+    let paint0 = rt.core().paint_count();
+    let before = dot_alphas(&rt);
+    for tick in 0..4 {
+        let due = rt.wake_deadline().expect("a wake is armed");
+        seek(&mut rt, due + 0.001);
+        assert!(rt.core_mut().paint_cycle_tick(), "tick {tick}: held-still loops must not refuse the tick");
+    }
+    assert_eq!(rt.core().paint_count(), paint0);
+    assert_ne!(dot_alphas(&rt), before);
+
+    // The pulse drops its loop and cools: the tick refuses, and ordinary frames draw the cool-down.
+    rt.update(|s, _| s.pulse = false);
+    let due = rt.wake_deadline().expect("a wake is armed");
+    seek(&mut rt, due + 0.001);
+    rt.frame(DT);
+    let mut poses = vec![el_rect(&rt, "pulse")];
+    let mut refused = 0;
+    loop {
+        let due = rt.wake_deadline().expect("a wake is armed");
+        seek(&mut rt, due + 0.001);
+        if rt.core_mut().paint_cycle_tick() { break; }
+        refused += 1;
+        rt.frame(DT);
+        poses.push(el_rect(&rt, "pulse"));
+        assert!(refused < 120, "the tick never resumed");
+    }
+    assert!(refused >= 3, "the cool-down spans several ordinary frames ({refused})");
+    assert!(poses.windows(2).any(|w| w[0] != w[1]), "the held pose moved while it cooled: {poses:?}");
+    // Rested, ticks carry on and the pulse holds.
+    let rested = el_rect(&rt, "pulse");
+    for tick in 0..4 {
+        let due = rt.wake_deadline().expect("a wake is armed");
+        seek(&mut rt, due + 0.001);
+        assert!(rt.core_mut().paint_cycle_tick(), "tick {tick} after the cool-down");
+    }
+    assert_eq!(el_rect(&rt, "pulse"), rested);
+}
+
+#[test]
+fn reduced_motion_without_an_essential_loop_refuses_steps_while_anything_else_moves() {
+    fn view(lit: &bool, cx: &mut Cx<bool>) -> El {
+        cx.reduced_motion(true);
+        let skeleton = el().key("skeleton").size(60.0, 8.0).fill(Color::WHITE).a11y_hidden()
+            .cycle(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 });
+        let loader = icon(&ARC, 16.0).key("loader").color(Color::WHITE).looping(LoopSpec::rotation(0.9).fps(30.0));
+        let fade = el().key("fade").size(40.0, 40.0).fill(Color::WHITE).opacity(if *lit { 1.0 } else { 0.3 });
+        col().size(200.0, 120.0).gap(8.0).padding(12.0).fill(Color::BLACK).child(skeleton).child(loader).child(fade)
+    }
+    let frame = 1.0 / 60.0;
+    let mut rt = Runtime::new(false, view, (200.0, 120.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0));
+    assert_eq!(rt.core_mut().loop_step_checked(frame), Err("no loop"), "at rest, held loops are no loops");
+    assert!(!rt.core_mut().paint_cycle_tick());
+
+    // Reduced motion keeps opacity's short fade. While it runs nothing may step.
+    rt.update(|lit, _| *lit = true);
+    assert!(rt.frame(frame), "the fade runs");
+    let mut refused = Vec::new();
+    while rt.animating {
+        refused.push(rt.core_mut().loop_step_checked(frame));
+        assert!(!rt.core_mut().paint_cycle_tick());
+        rt.frame(frame);
+        assert_eq!(rt.core_mut().loop_checked(), None, "no step was compared");
+        assert!(refused.len() < 120, "the fade never ended");
+    }
+    assert!(refused.len() >= 3, "the fade spans several frames ({})", refused.len());
+    assert!(refused.iter().all(|r| *r == Err("not live")), "a window that didn't opt in refuses as it always did: {refused:?}");
+    assert_eq!(rt.core_mut().loop_step_checked(frame), Err("no loop"));
+}
+
+/// The motion audit's cells (`scripts/motion-audit/scenarios/essential-loops.sh`): essential
+/// indicators beside held loops under reduced motion, a held loop dropped, and reduced motion
+/// switched on and off under them.
+#[derive(Clone, Copy)]
+struct Audit {
+    reduced: bool,
+    pulse: bool,
+    slide: bool,
+}
+
+fn audit_view(s: &Audit, cx: &mut Cx<Audit>) -> El {
+    cx.reduced_motion(s.reduced);
+    let shimmer = |to: f32| LoopSpec::slide(1.2, [0.0, 0.0], [to, 0.0]).easing(Easing::LINEAR).essential(true);
+    let working = el().key("working").size(80.0, 16.0).child(el().key("label").size(80.0, 16.0).fill(Color { r: 0.3, g: 0.3, b: 0.3, a: 1.0 }))
+        .child(el().key("sheen").absolute(0.0, 0.0).size(80.0, 16.0).clip_fade(12.0, 0.0, 12.0, 0.0).looping(shimmer(1.0))
+            .child(el().key("lit").size(80.0, 16.0).looping(shimmer(-1.0)).child(el().size(80.0, 16.0).fill(Color::WHITE))));
+    let loader = icon(&ARC, 16.0).key("loader").color(Color::WHITE).looping(LoopSpec::rotation(0.9).fps(30.0).essential(true));
+    let skeleton = el().key("skeleton").size(60.0, 8.0).fill(Color::WHITE).a11y_hidden()
+        .cycle(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 });
+    let mut pulse = el().key("pulse").size(20.0, 20.0).fill(Color::WHITE);
+    if s.pulse { pulse = pulse.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0)); }
+    let mut bar = el().key("bar").size(20.0, 8.0).fill(Color::WHITE);
+    if s.slide { bar = bar.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0])); }
+    col().size(240.0, 200.0).gap(8.0).padding(12.0).fill(Color::BLACK)
+        .child(spinner(true)).child(loader).child(working).child(skeleton).child(pulse)
+        .child(el().key("track").size(100.0, 8.0).clip_soft(0.0).child(bar))
+}
+
+fn record_audit(cell: &'static str) -> crate::motion_gate::Recording {
+    let start = Audit { reduced: cell != "toggle", pulse: true, slide: true };
+    let mut run = crate::motion_gate::Run::new(Runtime::new(start, audit_view, (240.0, 200.0), Env::new(true, 1.0)), 120.0);
+    run.idle(0.3);
+    run.step();
+    match cell {
+        // Essential indicators run beside held loops, and nothing else moves.
+        "steady" => run.play(2.0),
+        // Held loops dropped by elements that stay: they cool to rest beside the running ones.
+        "drop-held" => {
+            run.play(0.4);
+            run.act("drop the held pulse", |rt| rt.update(|s, _| s.pulse = false));
+            run.play(0.6);
+            run.act("drop the held slide", |rt| rt.update(|s, _| s.slide = false));
+            run.play(0.8);
+        }
+        // Reduced motion switched on, then off: essential loops keep their phase through both.
+        _ => {
+            run.play(0.6);
+            run.act("reduce motion", |rt| rt.update(|s, _| s.reduced = true));
+            run.play(0.8);
+            run.act("restore motion", |rt| rt.update(|s, _| s.reduced = false));
+            run.play(0.8);
+        }
+    }
+    run.rec
+}
+
+#[test]
+fn essential_loops_motion_gate() {
+    crate::motion_gate::gate_rows(
+        ["steady", "drop-held", "toggle"].into_iter().map(|cell| {
+            (format!("essential-loops/{cell}"), Box::new(move || record_audit(cell)) as crate::motion_gate::Job)
+        }).collect(),
+        // Switching reduced motion on holds every loop that isn't essential at its calm pose in
+        // that frame: that is what it is for. The essential spinner, loader and shimmer in the
+        // same cell must not show up here.
+        &[
+            AllowRow::new("loop-jump", "skeleton", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
+            AllowRow::new("loop-jump", "pulse", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
+            AllowRow::new("loop-jump", "track/bar", "essential-loops/toggle", "reduced motion turning on holds a loop that isn't essential").max(1),
+        ],
+    );
 }

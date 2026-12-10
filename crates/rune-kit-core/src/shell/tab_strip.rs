@@ -727,7 +727,11 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// a `HoverCard` or custom [`TabItem::decorate`] tips.
         [set] help_when_truncated(enabled: bool) => core.help_when_truncated;
         /// What a busy tab shows (default the kit's spinner at 14 points).
-        [set] busy_indicator(f: fn(&Kit) -> El) => core.busy;
+        [some] busy_indicator(f: fn(&Kit) -> El) => core.busy;
+        /// Whether the kit's busy indicator keeps sweeping while the window reduces motion
+        /// ([`crate::Spinner::essential`]); off by default. A custom [`Self::busy_indicator`]
+        /// decides for itself, whichever is set first.
+        [set] busy_essential(on: bool) => core.busy_essential;
         /// The tab list's accessible name (default "Tabs").
         /// What a screen reader hears of each tab beyond its title, in the app's language: its
         /// close button's name and its status. English by default.
@@ -755,11 +759,6 @@ impl<'a, S: 'static> TabStrip<'a, S> {
         /// Each move of a torn-out [`TabGroup`], and its return to the strip, while the button is down.
         [rc] on_group_tear_move(f: impl Fn(&mut S, TabGroupTearMove, &mut Tx) + 'static) => handlers.group_tear_move;
     }
-
-    /// Whether the default busy indicator keeps sweeping while the window reduces motion
-    /// ([`crate::Spinner::essential`]); off by default. It puts the default indicator back, so
-    /// a custom [`Self::busy_indicator`] goes after it and decides for itself.
-    pub fn busy_essential(mut self, on: bool) -> Self { self.core.busy = layout::default_busy(on); self }
 
     /// The strip. A torn-out tab stays inside the strip's clip; [`Self::build_layered`] lifts it out.
     pub fn build(self, k: &Kit) -> El { self.core.assemble(k, None, &self.handlers) }

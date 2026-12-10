@@ -247,6 +247,22 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn loop_step(&mut self, dt: f64) -> Result<Vec<u32>, &'static str> { self.core_mut().loop_step(dt) }
 
+    /// Headless tests: one loop-only step on the virtual clock, checked against the ordinary
+    /// frame of `dt` seconds that runs in its place (what `RUNE_LOOP_CHECK=1` does each frame).
+    /// `Ok` is how many instances the two drew differently and the largest difference
+    /// (`(0, 0.0)` when they agree). `Err` is why a step can't draw this frame; the ordinary
+    /// frame has run either way. An app's test uses it to hold an indicator to the loop-only path.
+    #[doc(hidden)]
+    pub fn loop_step_checked_headless(&mut self, dt: f64) -> Result<(usize, f32), &'static str> {
+        let asked = self.core_mut().loop_step_checked(dt);
+        self.frame(dt);
+        match (self.core_mut().loop_checked(), asked) {
+            (Some(found), _) => Ok(found),
+            (None, Err(why)) => Err(why),
+            (None, Ok(_)) => Err("the step ran unchecked"),
+        }
+    }
+
     #[inline(always)]
     pub(crate) fn loop_check_on(&self) -> bool { self.core().loop_check_on() }
 
