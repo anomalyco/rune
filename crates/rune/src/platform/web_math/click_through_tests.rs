@@ -235,7 +235,7 @@ fn active_drag_and_popup_menu_pin_capture_until_released() {
     // Opening a Tx::popup_menu also pins capture until resolved.
     rt.update(|_, tx| {
         let menu = PopupMenu::new().item(PopupItem::new("one", "One"));
-        tx.popup_menu(menu, "handle", |_: &mut State, _: Option<String>, _| {});
+        tx.popup_menu(menu, "handle", |_: &mut State, _: Option<&str>, _| {});
     });
     rt.frame(0.0);
     let (capture, _) = sync.sync(rt.core(), &mgr).expect("open popup menu pins capture");
