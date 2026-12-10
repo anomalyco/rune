@@ -1,6 +1,8 @@
 //! Lazy GPU pose uniform buffer allocation and per-page image/glyph bind-group construction for
 //! [`super::PoseGpuState`].
 
+#![forbid(unsafe_code)]
+
 use std::ops::Range;
 
 use rune_present::{POSE_MAX_CHROME_QUADS, POSE_PROJECTION_UNIFORM_BYTES};

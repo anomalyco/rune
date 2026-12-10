@@ -18,14 +18,31 @@ pub const POSE_CHROME_QUAD_BYTES: u64 = core::mem::size_of::<Instance>() as u64;
 
 const _: () = assert!(POSE_CHROME_QUAD_BYTES == 128);
 
+#[inline]
+fn opt_instance_bytes_eq(a: &Option<Instance>, b: &Option<Instance>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => bytemuck::bytes_of(x) == bytemuck::bytes_of(y),
+        _ => false,
+    }
+}
+
 /// One validated whole-instance GPU chrome patch in the static prefix or suffix strictly outside
 /// the posed retained range (`slot < retained_start || slot >= retained_end`).
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct PoseChromeQuad {
     /// Final instance-buffer index in `[0..prefix_end)` or `[retained_end..total_instances)`.
     pub slot: u32,
     /// Authoritative 128-byte device-pixel `Kind::Rect` instance for this frame.
     pub instance: Instance,
+}
+
+impl PartialEq for PoseChromeQuad {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.slot == other.slot
+            && bytemuck::bytes_of(&self.instance) == bytemuck::bytes_of(&other.instance)
+    }
 }
 
 impl Default for PoseChromeQuad {
@@ -111,7 +128,7 @@ pub struct VerticalNativeChromeSpec {
 
 /// Certified arm-time binding between one vertical native scrollbar's suffix paint/hit slots and
 /// its retained scroll viewport owner.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct ArmedScrollChrome {
     pub spec: VerticalNativeChromeSpec,
     /// Root-space `f64` origin `(x, y)` of the outer scroll-area wrapper in `Scene`.
@@ -143,8 +160,29 @@ pub struct ArmedScrollChrome {
     pub thumb_template: Option<Instance>,
 }
 
+impl PartialEq for ArmedScrollChrome {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.spec == other.spec
+            && self.outer_origin == other.outer_origin
+            && self.pinh_dxy == other.pinh_dxy
+            && self.pinh_rigid == other.pinh_rigid
+            && self.hit_clip_pt == other.hit_clip_pt
+            && self.dpi_scale == other.dpi_scale
+            && self.arm_logical_scroll_y == other.arm_logical_scroll_y
+            && self.arm_base_scroll_y == other.arm_base_scroll_y
+            && self.overlay == other.overlay
+            && self.track_node == other.track_node
+            && self.slot_node == other.slot_node
+            && self.thumb_node == other.thumb_node
+            && self.press_node == other.press_node
+            && self.base_thumb_slot == other.base_thumb_slot
+            && opt_instance_bytes_eq(&self.thumb_template, &other.thumb_template)
+    }
+}
+
 /// Pure same-frame evaluation output for an [`ArmedScrollChrome`] at a logical vertical scroll offset.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct EvaluatedScrollChrome {
     pub logical_scroll_y: f32,
     pub shows: bool,
@@ -156,6 +194,22 @@ pub struct EvaluatedScrollChrome {
     pub press_drawn_xywh_pt: [f32; 4],
     pub press_hit_rect_pt: [f32; 4],
     pub thumb_instance: Option<Instance>,
+}
+
+impl PartialEq for EvaluatedScrollChrome {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.logical_scroll_y == other.logical_scroll_y
+            && self.shows == other.shows
+            && self.track_local_rect == other.track_local_rect
+            && self.slot_local_rect == other.slot_local_rect
+            && self.thumb_local_rect == other.thumb_local_rect
+            && self.slot_drawn_xywh_pt == other.slot_drawn_xywh_pt
+            && self.thumb_drawn_xywh_pt == other.thumb_drawn_xywh_pt
+            && self.press_drawn_xywh_pt == other.press_drawn_xywh_pt
+            && self.press_hit_rect_pt == other.press_hit_rect_pt
+            && opt_instance_bytes_eq(&self.thumb_instance, &other.thumb_instance)
+    }
 }
 
 impl ArmedScrollChrome {
@@ -452,7 +506,7 @@ fn snap_chrome_box(
     s: f32,
 ) -> ([f32; 4], [f32; 4], [f32; 4]) {
     let shown = Rect::new(ox as f32, oy as f32, w.max(0.0), h.max(0.0));
-    let p_rect = rune_motion::snap_rect(shown, s);
+    let p_rect = rune_motion::snap::snap_rect(shown, s);
     let raw = p_rect.edges();
     let rect_pt = [
         raw[0] + pinh_dxy[0],
@@ -460,7 +514,7 @@ fn snap_chrome_box(
         raw[2] + pinh_dxy[0],
         raw[3] + pinh_dxy[1],
     ];
-    let r_exact = rect_pt.map(|v| rune_motion::grid(v, s) * s);
+    let r_exact = rect_pt.map(|v| rune_motion::snap::grid(v, s) * s);
     let quantize_px = |v: f32| {
         if v.abs() < 131_072.0 {
             (v * 64.0).round() / 64.0 + 0.0

@@ -367,8 +367,8 @@ impl RuntimeCore {
         };
         self.paint.present = Some(bridge);
         if res.is_ok() {
-            if let Some((root_node, chrome, eval)) = applied_chrome {
-                self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true);
+            if let Some((root_node, chrome, eval, changed)) = applied_chrome {
+                self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, true, changed);
             }
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
             self.pointer.hover_dirty = true;

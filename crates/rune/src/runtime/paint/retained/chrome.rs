@@ -211,36 +211,45 @@ impl RuntimeCore {
         };
 
         // Prove actual emitted suffix slot(s) in `self.instances` (never infer from sibling order).
-        let (track_inst_count, thumb_slot_opt) =
-            if self.paint.keep.recording && !self.paint.keep.in_lifted {
-                let tr = self.paint.keep.recs.get(track_idx)?.inst;
-                let th = self.paint.keep.recs.get(thumb_idx)?.inst;
-                if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
+        // Note: `self.paint.keep.in_lifted` remains `true` after Pass 1 whenever any unrelated
+        // lifted popover/tooltip/modal exists in the window; read Pass 0 `keep.recs` whenever
+        // `recording` is on while rejecting fail-closed if any node in `track_idx..track_end`
+        // itself painted in Pass 1 (`fallback_spans`).
+        let (track_inst_count, thumb_slot_opt) = if self.paint.keep.recording {
+            for j in track_idx..track_end {
+                let nid = self.tree.nodes[j].id;
+                if fallback_spans.iter().any(|&(sid, _, _, _)| sid == nid) {
                     return None;
                 }
-                let total = tr[1] - tr[0];
-                let thumb_only_one = (th[1] - th[0] == 1).then_some(th[0]);
-                (total, thumb_only_one)
-            } else {
-                let mut total = 0u32;
-                let mut thumb_span: Option<(u32, u32)> = None;
-                for j in track_idx..track_end {
-                    let nid = self.tree.nodes[j].id;
-                    for &(sid, start, end, opened_layer) in fallback_spans {
-                        if sid == nid {
-                            if opened_layer || end < start {
-                                return None;
-                            }
-                            total = total.saturating_add(end - start);
-                            if j == thumb_idx {
-                                thumb_span = Some((start, end));
-                            }
+            }
+            let tr = self.paint.keep.recs.get(track_idx)?.inst;
+            let th = self.paint.keep.recs.get(thumb_idx)?.inst;
+            if tr[1] < tr[0] || th[1] < th[0] || th[0] < tr[0] || th[1] > tr[1] {
+                return None;
+            }
+            let total = tr[1] - tr[0];
+            let thumb_only_one = (th[1] - th[0] == 1).then_some(th[0]);
+            (total, thumb_only_one)
+        } else {
+            let mut total = 0u32;
+            let mut thumb_span: Option<(u32, u32)> = None;
+            for j in track_idx..track_end {
+                let nid = self.tree.nodes[j].id;
+                for &(sid, start, end, opened_layer) in fallback_spans {
+                    if sid == nid {
+                        if opened_layer || end < start {
+                            return None;
+                        }
+                        total = total.saturating_add(end - start);
+                        if j == thumb_idx {
+                            thumb_span = Some((start, end));
                         }
                     }
                 }
-                let one = thumb_span.and_then(|(a, b)| (b - a == 1).then_some(a));
-                (total, one)
-            };
+            }
+            let one = thumb_span.and_then(|(a, b)| (b - a == 1).then_some(a));
+            (total, one)
+        };
 
         let (base_thumb_slot, thumb_template) = if !snap.visible {
             if track_inst_count != 0 {
@@ -321,6 +330,7 @@ impl RuntimeCore {
         chrome: &ArmedScrollChrome,
         eval: &EvaluatedScrollChrome,
         consume_scroll_mode: bool,
+        geom_changed: bool,
     ) {
         let Some(&vp_idx) = self.tree.node_index.get(&root_node) else {
             return;
@@ -348,8 +358,18 @@ impl RuntimeCore {
         };
         let at =
             self.build_viewport_scroll_pos(vp_idx, [x_off, eval.logical_scroll_y], max, source);
-        if consume_scroll_mode && let Some(st) = self.scroll.scrolls.get_mut(&root_node) {
-            st.chrome_watch.note_pose_told(at);
+        if let Some(st) = self.scroll.scrolls.get_mut(&root_node) {
+            if consume_scroll_mode {
+                st.chrome_watch.note_pose_told(at);
+            } else {
+                // Input-time sync applied an earlier or rolled-back `PresentedFrame`; clear
+                // `chrome_watch` so the next full frame re-runs `on_normal_scroll` against
+                // authoritative `ScrollState` instead of leaving `Bar`/`Scene` stuck.
+                st.chrome_watch.clear_told();
+            }
+        }
+        if !geom_changed {
+            return;
         }
         if let Some(driver) = driver {
             driver.commit_pose_scroll(
@@ -433,7 +453,7 @@ impl RuntimeCore {
 
     /// Synchronizes certified scroll-chrome hit/drawn geometry and saved `ScrollPos` to the exact
     /// [`crate::present::PresentedFrame`] visible at `present_event_time_s()` right before pointer
-    /// hit-testing or drag dispatch (single branch when no retained pose chrome is active).
+    /// hit-testing or drag dispatch (O(1) no-op when unchanged or no retained pose chrome is active).
     #[inline]
     pub(in crate::runtime) fn sync_presented_scroll_chrome_for_input(&mut self) {
         if self.pointer.captured() || !self.paint.has_active_retained_layers() {
@@ -451,19 +471,17 @@ impl RuntimeCore {
         let sampled = self
             .paint
             .present
-            .as_deref()
-            .and_then(|b| b.evaluate_presented_chrome_at(event_time_s));
+            .as_deref_mut()
+            .and_then(|b| b.sync_input_chrome_at(event_time_s));
         if let Some((root_node, chrome, eval)) = sampled {
-            self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, false);
+            self.apply_evaluated_scroll_chrome(root_node, &chrome, &eval, false, true);
         }
     }
 
-    /// Reconciles full content and scroll chrome synchronously after a prepared `PosePlan` is
-    /// rejected late by the GPU bridge, ensuring zero stale suffix chrome and zero double scroll.
-    pub(crate) fn reconcile_retired_pose_frame(&mut self) {
-        if !self.tree.built || !self.tree.built_matches() {
-            return;
-        }
+    /// Clears `chrome_watch` on the active retained scroll root when a prepared `PoseOnly` frame
+    /// is retired without settling so the next full frame re-dispatches `on_normal_scroll`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn clear_retained_pose_chrome_watch(&mut self) {
         let root_id = self
             .paint
             .present
@@ -474,6 +492,15 @@ impl RuntimeCore {
         {
             st.chrome_watch.clear_told();
         }
+    }
+
+    /// Reconciles full content and scroll chrome synchronously after a prepared `PosePlan` is
+    /// rejected late by the GPU bridge, ensuring zero stale suffix chrome and zero double scroll.
+    pub(crate) fn reconcile_retired_pose_frame(&mut self) {
+        if !self.tree.built || !self.tree.built_matches() {
+            return;
+        }
+        self.clear_retained_pose_chrome_watch();
         let had_unrelated_wake = self.live_pending();
         if self.tell_scroll_offsets(false) {
             if !had_unrelated_wake {

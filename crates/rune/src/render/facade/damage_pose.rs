@@ -616,6 +616,12 @@ impl Renderer {
     }
 
     #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_last_pose_submit(&mut self) -> Option<rune_present::PoseSubmit> {
+        self.core.take_last_pose_submit()
+    }
+
+    #[inline]
     pub fn pose_draws(&self) -> u64 {
         self.core.pose_draws()
     }

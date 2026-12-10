@@ -165,6 +165,7 @@ impl Renderer {
     pub fn clear_staged_pose(&mut self) {
         if let Some(pose) = self.pose.as_deref_mut() {
             pose.staged = None;
+            pose.last_submit = None;
         }
     }
 
@@ -172,6 +173,7 @@ impl Renderer {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn stage_pose_op(&mut self, device: &wgpu::Device, op: StagedPoseOp) {
         let pose = self.ensure_pose_state(device);
+        pose.last_submit = None;
         pose.staged = Some(op);
     }
 
@@ -399,6 +401,9 @@ impl Renderer {
         clear: [f32; 4],
         plan: PosePlan,
     ) -> Option<PoseSubmit> {
+        if let Some(pose) = self.pose.as_deref_mut() {
+            pose.last_submit = None;
+        }
         if !self.can_execute_pose_plan(&plan) {
             return None;
         }
@@ -737,6 +742,13 @@ impl Renderer {
     #[inline]
     pub fn last_pose_submit(&self) -> Option<PoseSubmit> {
         self.pose.as_deref().and_then(|p| p.last_submit)
+    }
+
+    /// Consumes and clears the most recent pose draw summary so subsequent frames never read stale stats.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn take_last_pose_submit(&mut self) -> Option<PoseSubmit> {
+        self.pose.as_deref_mut().and_then(|p| p.last_submit.take())
     }
 
     /// Total pose-only frames drawn by this renderer.

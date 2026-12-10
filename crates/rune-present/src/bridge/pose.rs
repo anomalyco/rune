@@ -558,41 +558,33 @@ impl PresentBridge {
         Some((content.root_node, chrome, eval))
     }
 
-    /// Evaluates the certified scroll-chrome state for a specific prepared `frame_id` (falling
-    /// back to `latest_frame`), updating `base_instances` and `thumb_only` `overlay_occluders` so
-    /// subsequent CPU re-composites and occlusion checks stay in lockstep with GPU pose draws.
-    pub fn apply_pose_chrome_for_frame(
+    fn sync_base_chrome_and_occluders(
         &mut self,
-        frame_id: FrameId,
-    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
-        if self.contents.len() != POSE_MAX_ARMED_LAYERS {
-            return None;
+        root_node: NodeId,
+        chrome: &ArmedScrollChrome,
+        eval: &EvaluatedScrollChrome,
+    ) -> bool {
+        let next_key = (root_node, eval.logical_scroll_y.to_bits());
+        if self.last_applied_chrome == Some(next_key) {
+            return false;
         }
-        let frame = self
-            .latest_frame()
-            .filter(|f| f.frame_id == frame_id || !f.is_discarded())?;
-        let content = &self.contents[0];
-        let chrome = content.scroll_chrome?;
-        let sample = frame.layer(content.layer_id)?;
-        let logical_y = chrome.logical_scroll_y_for_sample(sample.scroll_offset.y);
-        let prev_eval = chrome.evaluate(
-            chrome.logical_scroll_y_for_sample(
-                self.pose_state
-                    .armed_or_pending()
-                    .map_or(chrome.arm_base_scroll_y, |a| a.last_scroll_offset.y),
-            ),
-        );
-        let eval = chrome.evaluate(logical_y)?;
+        let prev_logical_y = self
+            .last_applied_chrome
+            .filter(|(n, _)| *n == root_node)
+            .map_or(chrome.arm_logical_scroll_y, |(_, bits)| {
+                f32::from_bits(bits)
+            });
+        let prev_eval = chrome.evaluate(prev_logical_y);
         if let (Some(base_slot), Some(inst)) = (chrome.base_thumb_slot, eval.thumb_instance)
             && let Some(dst) = self.base_instances.get_mut(base_slot as usize)
         {
             *dst = inst;
         }
-        if chrome.spec.thumb_only {
+        if chrome.spec.thumb_only && !self.contents.is_empty() {
             let old_rect = prev_eval
                 .as_ref()
                 .and_then(ArmedScrollChrome::press_present_rect);
-            let new_rect = ArmedScrollChrome::press_present_rect(&eval);
+            let new_rect = ArmedScrollChrome::press_present_rect(eval);
             let occluders = &mut self.contents[0].overlay_occluders;
             if let Some(old_r) = old_rect
                 && let Some(pos) = occluders.iter().position(|&r| r == old_r)
@@ -609,7 +601,46 @@ impl PresentBridge {
                 occluders.insert(0, nr);
             }
         }
-        Some((self.contents[0].root_node, chrome, eval))
+        self.last_applied_chrome = Some(next_key);
+        true
+    }
+
+    /// Evaluates the certified scroll-chrome state matching the exact [`PresentedFrame`] visible
+    /// at `event_time_s`, returning `Some` (and reverting `base_instances` + `.thumb_only()`
+    /// `overlay_occluders`) only when the visible frame's scroll offset differs from the last
+    /// applied chrome state (`None` O(1) no-op on repeated pointer moves at the same frame).
+    pub fn sync_input_chrome_at(
+        &mut self,
+        event_time_s: f64,
+    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome)> {
+        let (root_node, chrome, eval) = self.evaluate_presented_chrome_at(event_time_s)?;
+        if !self.sync_base_chrome_and_occluders(root_node, &chrome, &eval) {
+            return None;
+        }
+        Some((root_node, chrome, eval))
+    }
+
+    /// Evaluates the certified scroll-chrome state for a specific prepared `frame_id` (falling
+    /// back to `latest_frame`), updating `base_instances` and `thumb_only` `overlay_occluders` so
+    /// subsequent CPU re-composites and occlusion checks stay in lockstep with GPU pose draws.
+    pub fn apply_pose_chrome_for_frame(
+        &mut self,
+        frame_id: FrameId,
+    ) -> Option<(NodeId, ArmedScrollChrome, EvaluatedScrollChrome, bool)> {
+        if self.contents.len() != POSE_MAX_ARMED_LAYERS {
+            return None;
+        }
+        let frame = self
+            .latest_frame()
+            .filter(|f| f.frame_id == frame_id || !f.is_discarded())?;
+        let content = &self.contents[0];
+        let chrome = content.scroll_chrome?;
+        let sample = frame.layer(content.layer_id)?;
+        let logical_y = chrome.logical_scroll_y_for_sample(sample.scroll_offset.y);
+        let eval = chrome.evaluate(logical_y)?;
+        let root_node = content.root_node;
+        let changed = self.sync_base_chrome_and_occluders(root_node, &chrome, &eval);
+        Some((root_node, chrome, eval, changed))
     }
 
     /// Retires `encoded_frame_id` when GPU encoding, acquire, or submission failed so the failed
@@ -666,6 +697,7 @@ impl PresentBridge {
     pub(super) fn reset_pose_to_full_quiet(&mut self) {
         self.pending_pose_wheel = false;
         self.pose_burst_needs_hover_refresh = false;
+        self.last_applied_chrome = None;
         if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
             let _ = self.mark_discarded(plan.encoded_frame_id);
             self.retire_gpu_frame(plan.encoded_frame_id);

@@ -1,6 +1,8 @@
 //! Validation and bounded 128-byte GPU instance buffer patching for certified scroll-chrome
 //! quads during `PoseOnly` rendering.
 
+#![forbid(unsafe_code)]
+
 use rune_paint::{Instance, Kind};
 use rune_present::{POSE_MAX_CHROME_QUADS, PosePlan};
 

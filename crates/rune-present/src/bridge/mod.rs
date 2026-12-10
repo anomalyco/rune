@@ -273,6 +273,8 @@ pub struct PresentBridge {
     /// triggers a trailing hover refresh.
     pose_burst_needs_hover_refresh: bool,
     chrome_pose_dirty: bool,
+    /// Last `(root_node, logical_scroll_y_bits)` applied to runtime scroll chrome + base stream.
+    last_applied_chrome: Option<(NodeId, u32)>,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -375,6 +377,7 @@ impl PresentBridge {
             last_arm_attempted_rev: 0,
             pose_burst_needs_hover_refresh: false,
             chrome_pose_dirty: false,
+            last_applied_chrome: None,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -681,6 +684,7 @@ impl PresentBridge {
         self.drained_z_slots.clear();
         self.chrome_paint_spans.clear();
         self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
         self.built_this_frame = false;
         self.reset_pose_to_full_quiet();
         if self.has_base_stream {
@@ -714,6 +718,7 @@ impl PresentBridge {
         self.last_composited_frame_id = None;
         self.lazy_pose_arm = pose::LazyPoseArmRequest::Idle;
         self.chrome_pose_dirty = false;
+        self.last_applied_chrome = None;
         self.reset_pose_to_full_quiet();
     }
 

@@ -221,8 +221,8 @@ impl Host {
     ) {
         let submit = self
             .gpu
-            .as_ref()
-            .and_then(|(_, renderer)| renderer.last_pose_submit());
+            .as_mut()
+            .and_then(|(_, renderer)| renderer.take_last_pose_submit());
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             match submit {
                 Some(stats) => {
@@ -251,6 +251,9 @@ impl Host {
                 let _ = bridge.mark_discarded(encoded_frame_id);
                 bridge.retire_gpu_frame(encoded_frame_id);
             }
+        }
+        if pose_only {
+            self.app.rt_mut().clear_retained_pose_chrome_watch();
         }
     }
 

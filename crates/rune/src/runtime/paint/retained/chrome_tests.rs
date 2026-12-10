@@ -206,6 +206,15 @@ fn harness_view(s: &HarnessState, _: &mut Cx<HarnessState>) -> El {
         .h_full()
         .fill(BG)
         .child(attach_test_bar(vp, s.bar.clone()))
+        // Unrelated raised sibling exercises Pass 1 (`keep.in_lifted == true`) without blocking
+        // Pass 0 suffix scrollbar slot certification!
+        .child(
+            el().key("unrelated-lifted-badge")
+                .absolute(228.0, 8.0)
+                .size(20.0, 16.0)
+                .fill(BOX_BG)
+                .raise(),
+        )
 }
 
 #[test]
@@ -231,6 +240,17 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
         .expect("chrome_paint_spans must certify suffix thumb slot when PaintKeep is off");
     assert_eq!(arm_plan.chrome_count, 1);
 
+    // Also verify normal `PaintKeep::recording == true` certification succeeds with the unrelated
+    // `.raise()` sibling leaving `keep.in_lifted == true` after Pass 1!
+    rt.core_mut().build();
+    assert!(
+        rt.core().paint.keep.in_lifted,
+        "Pass 1 ran for raised sibling"
+    );
+    let _ = rt
+        .present_arm_pose_headless([390, 285])
+        .expect("unrelated raised sibling must not break Pass 0 suffix slot proof");
+
     // Step one valid PoseOnly scroll to y = 80 and settle it.
     rt.wheel_event(
         WheelEvent::new(0.0, -80.0)
@@ -241,6 +261,18 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
     );
     let _ = rt.present_step_pose_headless([390, 285]).unwrap();
     assert_eq!(bar.pos.get().offset[1], 80.0);
+
+    // Repeated pointer moves at the same presented frame must be an O(1) no-op (zero unbounded
+    // `keep.moved` growth).
+    let moved_before = rt.core().paint.keep.moved.len();
+    for step in 0..10 {
+        rt.pointer_move(40.0 + step as f32, 60.0);
+    }
+    assert_eq!(
+        rt.core().paint.keep.moved.len(),
+        moved_before,
+        "repeated pointer moves at unchanged presented frame must not push to keep.moved"
+    );
 
     // Step a second PoseOnly scroll to y = 180, then simulate GPU submit failure (`Discarded`)!
     rt.wheel_event(
@@ -272,6 +304,11 @@ fn slot_proof_holds_when_paint_keep_off_and_discarded_pose_frame_rolls_back_on_i
         bar.last_grabbed_offset.get(),
         Some(80.0),
         "event-time input lookup must ignore discarded pose frames and roll back to 80.0"
+    );
+    assert_eq!(
+        bar.pos.get().offset[1],
+        180.0,
+        "ensuing normal frame after rollback must re-run on_normal_scroll to authoritative 180.0"
     );
 }
 
