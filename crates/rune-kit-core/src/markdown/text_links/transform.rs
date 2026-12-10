@@ -96,27 +96,33 @@ struct MergedChildren {
     any_edits: bool,
 }
 
-fn merge_block_children(children: Vec<BlockOut>, orig_blocks: &[Block], orig_pres: &[Rc<PreBlock>]) -> MergedChildren {
-    let n = children.len();
-    let mut blocks = Vec::with_capacity(n);
-    let mut pres = Vec::with_capacity(n);
-    let mut edits = Vec::with_capacity(n);
-    let mut any_edits = false;
-    for (i, ch) in children.into_iter().enumerate() {
-        match ch {
-            BlockOut::Unchanged => {
-                blocks.push(orig_blocks[i].clone());
-                pres.push(orig_pres[i].clone());
-                edits.push(BlockEdits::None);
-            }
-            BlockOut::Changed(nb, np, ne) => {
-                any_edits |= !ne.is_none();
-                blocks.push(nb);
-                pres.push(np);
-                edits.push(ne);
-            }
-        }
+/// Splits per-child `(value, meta, edits)` triples into three parallel vectors.
+fn split3<A, B, C>(parts: impl ExactSizeIterator<Item = (A, B, C)>) -> (Vec<A>, Vec<B>, Vec<C>) {
+    let n = parts.len();
+    let mut out = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    for (a, b, c) in parts {
+        out.0.push(a);
+        out.1.push(b);
+        out.2.push(c);
     }
+    out
+}
+
+/// `BlockEdits::None` unless `any`, deferring the edits build.
+fn edits_if(any: bool, edits: impl FnOnce() -> BlockEdits) -> BlockEdits {
+    if any { edits() } else { BlockEdits::None }
+}
+
+fn merge_block_children(children: Vec<BlockOut>, orig_blocks: &[Block], orig_pres: &[Rc<PreBlock>]) -> MergedChildren {
+    let mut any_edits = false;
+    let parts = children.into_iter().enumerate().map(|(i, ch)| match ch {
+        BlockOut::Unchanged => (orig_blocks[i].clone(), orig_pres[i].clone(), BlockEdits::None),
+        BlockOut::Changed(nb, np, ne) => {
+            any_edits |= !ne.is_none();
+            (nb, np, ne)
+        }
+    });
+    let (blocks, pres, edits) = split3(parts);
     MergedChildren { blocks, pres: pres.into_boxed_slice(), edits: edits.into_boxed_slice(), any_edits }
 }
 
@@ -161,11 +167,8 @@ fn transform_block(
                                     _ => unreachable!(),
                                 };
                                 let new_pre = memo::precompute_block(&new_b, None);
-                                let block_edits = if edits.is_empty() {
-                                    BlockEdits::None
-                                } else {
-                                    BlockEdits::Inline(edits.into_boxed_slice())
-                                };
+                                let any = !edits.is_empty();
+                                let block_edits = edits_if(any, || BlockEdits::Inline(edits.into_boxed_slice()));
                                 BlockOut::Changed(new_b, new_pre, block_edits)
                             }
                         };
@@ -208,7 +211,7 @@ fn transform_block(
                     let Block::Quote(orig_inner) = orig_b else { unreachable!() };
                     let merged = merge_block_children(children, orig_inner, &orig_pre.inner);
                     let new_pre = memo::rebuild_quote_meta(merged.pres);
-                    let block_edits = if merged.any_edits { BlockEdits::Quote(merged.edits) } else { BlockEdits::None };
+                    let block_edits = edits_if(merged.any_edits, || BlockEdits::Quote(merged.edits));
                     BlockOut::Changed(Block::Quote(merged.blocks), new_pre, block_edits)
                 };
                 block_vals.push(cache::store_block(key, out));
@@ -230,28 +233,17 @@ fn transform_block(
                     BlockOut::Unchanged
                 } else {
                     let Block::List { items: orig_items, .. } = orig_b else { unreachable!() };
-                    let mut new_items = Vec::with_capacity(n);
-                    let mut new_item_pres = Vec::with_capacity(n);
-                    let mut edits = Vec::with_capacity(n);
                     let mut any_edits = false;
-                    for (k, it) in items_out.into_iter().enumerate() {
-                        match it {
-                            ItemOut::Unchanged => {
-                                new_items.push(orig_items[k].clone());
-                                new_item_pres.push(orig_pre.items[k].clone());
-                                edits.push(Box::default());
-                            }
-                            ItemOut::Changed(nb, np, ne) => {
-                                any_edits |= ne.iter().any(|e| !e.is_none());
-                                new_items.push(nb);
-                                new_item_pres.push(np);
-                                edits.push(ne);
-                            }
+                    let parts = items_out.into_iter().enumerate().map(|(k, it)| match it {
+                        ItemOut::Unchanged => (orig_items[k].clone(), orig_pre.items[k].clone(), Box::default()),
+                        ItemOut::Changed(nb, np, ne) => {
+                            any_edits |= ne.iter().any(|e| !e.is_none());
+                            (nb, np, ne)
                         }
-                    }
+                    });
+                    let (new_items, new_item_pres, edits) = split3(parts);
                     let new_pre = memo::rebuild_list_meta(start, new_item_pres.into_boxed_slice());
-                    let block_edits =
-                        if any_edits { BlockEdits::List(edits.into_boxed_slice()) } else { BlockEdits::None };
+                    let block_edits = edits_if(any_edits, || BlockEdits::List(edits.into_boxed_slice()));
                     BlockOut::Changed(Block::List { start, items: new_items }, new_pre, block_edits)
                 };
                 block_vals.push(cache::store_block(key, out));
@@ -287,13 +279,10 @@ fn transform_row(cells: &[Inline], maps: &[SpanMap], pre: Option<&PreRow>, wire:
             }
             Vec::new()
         };
-        if !cell_edits.is_empty() {
-            if out_edits.is_empty() {
-                out_edits.resize_with(j, Box::default);
-            }
+        // Once any cell has edits, every cell gets an entry (empty before the first).
+        if !(cell_edits.is_empty() && out_edits.is_empty()) {
+            out_edits.resize_with(j, Box::default);
             out_edits.push(cell_edits.into_boxed_slice());
-        } else if !out_edits.is_empty() {
-            out_edits.push(Box::default());
         }
     }
     let res = out_cells.map(|new_cells| {
@@ -306,65 +295,36 @@ fn transform_row(cells: &[Inline], maps: &[SpanMap], pre: Option<&PreRow>, wire:
     }
 }
 
-fn resolve_table_row(
-    res: Option<RowRes>,
-    orig_cells: &[Inline],
-    orig_pre: Option<&PreRow>,
-    any_edits: &mut bool,
-) -> RowRes {
-    match res {
-        Some((cells, pr, ed)) => {
-            *any_edits |= !ed.is_empty();
-            (cells, pr, ed)
-        }
-        None => (
-            orig_cells.to_vec(),
-            orig_pre.cloned().unwrap_or_else(|| memo::precompute_row(orig_cells, &[])),
-            Box::default(),
-        ),
-    }
+/// A transformed row, flagging `any_edits`, or the original `cells` with their metadata.
+fn resolve_table_row(res: Option<RowRes>, cells: &[Inline], pre: Option<&PreRow>, any_edits: &mut bool) -> RowRes {
+    let Some(res) = res else {
+        return (cells.to_vec(), pre.cloned().unwrap_or_else(|| memo::precompute_row(cells, &[])), Box::default());
+    };
+    *any_edits |= !res.2.is_empty();
+    res
 }
 
 fn transform_table(t: &Table, map: &BlockMap, pre: &Rc<PreBlock>, key: (u64, u64), wire: &TextLinksWire) -> BlockOut {
     let (head_maps, row_maps) =
         if let BlockMap::Table(tm) = map { (tm.head.as_slice(), tm.rows.as_slice()) } else { (&[][..], &[][..]) };
     let pre_table = pre.table.as_deref();
-    let head_res = transform_row(&t.head, head_maps, pre_table.map(|pt| &pt.head), wire);
-    let row_res: Vec<Option<RowRes>> = t
-        .rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            transform_row(
-                row,
-                row_maps.get(i).map_or(&[][..], Vec::as_slice),
-                pre_table.and_then(|pt| pt.rows.get(i)),
-                wire,
-            )
-        })
-        .collect();
+    let head_pre = pre_table.map(|pt| &pt.head);
+    let row_pre = |i: usize| pre_table.and_then(|pt| pt.rows.get(i));
+    let row_map = |i: usize| row_maps.get(i).map_or(&[][..], Vec::as_slice);
+    let head_res = transform_row(&t.head, head_maps, head_pre, wire);
+    let row_res: Vec<_> =
+        t.rows.iter().enumerate().map(|(i, row)| transform_row(row, row_map(i), row_pre(i), wire)).collect();
     if head_res.is_none() && row_res.iter().all(Option::is_none) {
         return cache::store_block(key, BlockOut::Unchanged);
     }
     let mut any_edits = false;
-    let (new_head, new_head_pre, head_edits) =
-        resolve_table_row(head_res, &t.head, pre_table.map(|pt| &pt.head), &mut any_edits);
-    let mut new_rows = Vec::with_capacity(t.rows.len());
-    let mut new_row_pres = Vec::with_capacity(t.rows.len());
-    let mut row_edits = Vec::with_capacity(t.rows.len());
-    for (i, res) in row_res.into_iter().enumerate() {
-        let (cells, pr, ed) =
-            resolve_table_row(res, &t.rows[i], pre_table.and_then(|pt| pt.rows.get(i)), &mut any_edits);
-        new_rows.push(cells);
-        new_row_pres.push(pr);
-        row_edits.push(ed);
-    }
+    let (new_head, new_head_pre, head_edits) = resolve_table_row(head_res, &t.head, head_pre, &mut any_edits);
+    let rows = row_res.into_iter().enumerate();
+    let parts = rows.map(|(i, res)| resolve_table_row(res, &t.rows[i], row_pre(i), &mut any_edits));
+    let (new_rows, new_row_pres, row_edits) = split3(parts);
     let new_table = Table { align: t.align.clone(), head: new_head, rows: new_rows, open: t.open };
     let new_pre = memo::rebuild_table_meta(&new_table, new_head_pre, new_row_pres);
-    let block_edits = if any_edits {
-        BlockEdits::Table { head: head_edits, rows: row_edits.into_boxed_slice() }
-    } else {
-        BlockEdits::None
-    };
+    let block_edits =
+        edits_if(any_edits, || BlockEdits::Table { head: head_edits, rows: row_edits.into_boxed_slice() });
     cache::store_block(key, BlockOut::Changed(Block::Table(new_table), new_pre, block_edits))
 }

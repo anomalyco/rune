@@ -31,29 +31,22 @@ macro_rules! impl_erased_handler_debug {
 }
 
 macro_rules! impl_erased_handler_tail {
-    ($article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
+    (@ $State:ident $ro:literal $article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
         #[doc = concat!("Creates a state-independent `", stringify!($Name), "` that works in any app.")]
         #[inline]
         pub fn any(f: impl Fn($($ArgTy),*) $(-> $Ret)? + 'static) -> Self {
             Self(std::rc::Rc::new(move |_ $(, $arg)*| f($($arg),*)))
         }
 
-        #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` operating directly on [`StateAccess`](crate::StateAccess).")]
+        #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` operating directly on ", $ro, "[`", stringify!($State), "`](crate::", stringify!($State), ").")]
         #[inline]
-        pub fn from_erased(
-            f: impl Fn(crate::states::StateAccess<'_> $(, $ArgTy)*) $(-> $Ret)? + 'static,
-        ) -> Self {
-            Self(std::rc::Rc::new(move |s $(, $arg)*| {
-                f(crate::states::StateAccess::new(s) $(, $arg)*)
-            }))
+        pub fn from_erased(f: impl Fn(crate::states::$State<'_> $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
+            Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$State::new(s) $(, $arg)*)))
         }
 
-        /// Invokes this handler using an active [`StateAccess`](crate::StateAccess) (for composing synthesized handlers).
+        #[doc = concat!("Invokes this handler using an active [`", stringify!($State), "`](crate::", stringify!($State), ") (for composing synthesized handlers).")]
         #[inline]
-        pub fn call(
-            &self,
-            state: crate::states::StateAccess<'_> $(, $arg: $ArgTy)*
-        ) $(-> $Ret)? {
+        pub fn call(&self, state: crate::states::$State<'_> $(, $arg: $ArgTy)*) $(-> $Ret)? {
             (self.0)(state.into_inner() $(, $arg)*)
         }
 
@@ -63,10 +56,14 @@ macro_rules! impl_erased_handler_tail {
             std::rc::Rc::ptr_eq(&self.0, &other.0)
         }
     };
+    ($article:literal $Name:ident : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?) => {
+        crate::el::handlers::handles::impl_erased_handler_tail!(@ StateAccess "" $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
+    };
 }
 
-macro_rules! define_erased_handler {
-    ($(
+// Shared body of `define_erased_handler` (`&mut S`) and `define_erased_ref_handler` (`&S`).
+macro_rules! define_erased {
+    (($Ref:ty) $cast:ident $ref_doc:literal $State:ident $ro:literal $(
         $(#[$meta:meta])*
         $article:literal $Name:ident ($Inner:ty) : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?;
     )*) => {
@@ -76,86 +73,34 @@ macro_rules! define_erased_handler {
             pub struct $Name(pub(crate) $Inner);
 
             impl $Name {
-                #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` that downcasts the active state to `&mut S`.")]
+                #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` that downcasts the active state to `", $ref_doc, "`.")]
                 #[inline]
-                pub fn new<S: 'static>(
-                    f: impl Fn(&mut S $(, $ArgTy)*) $(-> $Ret)? + 'static,
-                ) -> Self {
-                    Self(std::rc::Rc::new(move |s $(, $arg)*| {
-                        f(crate::states::downcast::<S>(s) $(, $arg)*)
-                    }))
+                pub fn new<S: 'static>(f: impl Fn($Ref $(, $ArgTy)*) $(-> $Ret)? + 'static) -> Self {
+                    Self(std::rc::Rc::new(move |s $(, $arg)*| f(crate::states::$cast::<S>(s) $(, $arg)*)))
                 }
 
-                crate::el::handlers::handles::impl_erased_handler_tail!(
-                    $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?
-                );
+                crate::el::handlers::handles::impl_erased_handler_tail!(@ $State $ro $article $Name : fn($($arg : $ArgTy),*) $(-> $Ret)?);
             }
 
             crate::el::handlers::handles::impl_erased_handler_debug!($Name);
         )*
+    };
+}
+
+macro_rules! define_erased_handler {
+    ($($body:tt)*) => {
+        crate::el::handlers::handles::define_erased!((&mut S) downcast "&mut S" StateAccess "" $($body)*);
     };
 }
 
 macro_rules! define_erased_ref_handler {
-    ($(
-        $(#[$meta:meta])*
-        $article:literal $Name:ident ($Inner:ty) : fn($($arg:ident : $ArgTy:ty),*) $(-> $Ret:ty)?;
-    )*) => {
-        $(
-            $(#[$meta])*
-            #[derive(Clone)]
-            pub struct $Name(pub(crate) $Inner);
-
-            impl $Name {
-                #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` that downcasts the active state to `&S`.")]
-                #[inline]
-                pub fn new<S: 'static>(
-                    f: impl Fn(&S $(, $ArgTy)*) $(-> $Ret)? + 'static,
-                ) -> Self {
-                    Self(std::rc::Rc::new(move |s $(, $arg)*| {
-                        f(crate::states::downcast_ref::<S>(s) $(, $arg)*)
-                    }))
-                }
-
-                #[doc = concat!("Creates a state-independent `", stringify!($Name), "` that works in any app.")]
-                #[inline]
-                pub fn any(f: impl Fn($($ArgTy),*) $(-> $Ret)? + 'static) -> Self {
-                    Self(std::rc::Rc::new(move |_ $(, $arg)*| f($($arg),*)))
-                }
-
-                #[doc = concat!("Creates ", $article, " `", stringify!($Name), "` operating directly on read-only [`StateRef`](crate::StateRef).")]
-                #[inline]
-                pub fn from_erased(
-                    f: impl Fn(crate::states::StateRef<'_> $(, $ArgTy)*) $(-> $Ret)? + 'static,
-                ) -> Self {
-                    Self(std::rc::Rc::new(move |s $(, $arg)*| {
-                        f(crate::states::StateRef::new(s) $(, $arg)*)
-                    }))
-                }
-
-                /// Invokes this handler using an active [`StateRef`](crate::StateRef) (for composing synthesized handlers).
-                #[inline]
-                pub fn call(
-                    &self,
-                    state: crate::states::StateRef<'_> $(, $arg: $ArgTy)*
-                ) $(-> $Ret)? {
-                    (self.0)(state.into_inner() $(, $arg)*)
-                }
-
-                /// Returns `true` when `self` and `other` share the same underlying `Rc` allocation.
-                #[inline]
-                pub fn ptr_eq(&self, other: &Self) -> bool {
-                    std::rc::Rc::ptr_eq(&self.0, &other.0)
-                }
-            }
-
-            crate::el::handlers::handles::impl_erased_handler_debug!($Name);
-        )*
+    ($($body:tt)*) => {
+        crate::el::handlers::handles::define_erased!((&S) downcast_ref "&S" StateRef "read-only " $($body)*);
     };
 }
 
 pub(super) use {
-    define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
+    define_erased, define_erased_handler, define_erased_ref_handler, impl_erased_handler_debug,
     impl_erased_handler_tail,
 };
 
@@ -272,10 +217,10 @@ impl EditLens {
     #[track_caller]
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
-        match self.try_call(state) {
-            Some(edit) => edit,
-            None => panic!("EditLens returned None; use EditLens::try_call for fallible lenses"),
-        }
+        let Some(edit) = self.try_call(state) else {
+            panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
+        };
+        edit
     }
 
     /// Projects the mutable [`TextEdit`] from `state` if present, returning `None` when a
