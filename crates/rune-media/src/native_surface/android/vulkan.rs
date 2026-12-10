@@ -4,11 +4,12 @@
 #![allow(unsafe_code)]
 
 use super::abi::{
-    ALPHA_FILL_WGSL, AccessMask, AhbBarrierSpec, ExternalQueueFamily, ImageLayout,
-    ImportCapabilities, ImportMode, PipelineStage, ReadTarget, TransferPhase, ValidatedAhbDesc,
-    VulkanAhbFormatInfo, plan_import_mode, select_memory_type, select_ycbcr_linear_filter,
+    ALPHA_FILL_WGSL, AhbBarrierSpec, ExternalQueueFamily, ImportCapabilities, ImportMode,
+    ReadTarget, TransferPhase, ValidatedAhbDesc, VulkanAhbFormatInfo, plan_import_mode,
+    select_memory_type, select_ycbcr_linear_filter,
 };
 use super::ycbcr_blit::BlitKey;
+use crate::native_surface::vk_sync_fd;
 use crate::native_surface::{ColorInfo, Matrix, pipeline};
 use ash::vk;
 use wgpu::hal::api::Vulkan;
@@ -52,36 +53,6 @@ fn is_ycbcr_vk_format(format: vk::Format) -> bool {
     )
 }
 
-fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
-    match layout {
-        ImageLayout::General => vk::ImageLayout::GENERAL,
-        ImageLayout::TransferSrcOptimal => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        ImageLayout::ShaderReadOnlyOptimal => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    }
-}
-
-fn vk_stage(stage: PipelineStage) -> vk::PipelineStageFlags {
-    match stage {
-        PipelineStage::TopOfPipe => vk::PipelineStageFlags::TOP_OF_PIPE,
-        PipelineStage::Transfer => vk::PipelineStageFlags::TRANSFER,
-        PipelineStage::FragmentShader => vk::PipelineStageFlags::FRAGMENT_SHADER,
-        PipelineStage::BottomOfPipe => vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        PipelineStage::AllCommands => vk::PipelineStageFlags::ALL_COMMANDS,
-    }
-}
-
-fn vk_access(access: AccessMask) -> vk::AccessFlags {
-    match access {
-        AccessMask::None => vk::AccessFlags::empty(),
-        AccessMask::TransferRead => vk::AccessFlags::TRANSFER_READ,
-        AccessMask::ShaderRead => vk::AccessFlags::SHADER_READ,
-        AccessMask::MemoryWrite => vk::AccessFlags::MEMORY_WRITE,
-        AccessMask::MemoryReadWrite => {
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-        }
-    }
-}
-
 /// Records `spec` for `images` into `cmd`.
 pub(super) fn encode_barrier_into(
     raw: &ash::Device,
@@ -89,49 +60,8 @@ pub(super) fn encode_barrier_into(
     spec: AhbBarrierSpec,
     images: &[vk::Image],
 ) {
-    if images.is_empty() {
-        return;
-    }
-    let barriers: Vec<vk::ImageMemoryBarrier<'_>> = images
-        .iter()
-        .map(|&image| {
-            vk::ImageMemoryBarrier::default()
-                .src_access_mask(vk_access(spec.src_access))
-                .dst_access_mask(vk_access(spec.dst_access))
-                .old_layout(vk_layout(spec.old_layout))
-                .new_layout(vk_layout(spec.new_layout))
-                .src_queue_family_index(spec.src_queue_family)
-                .dst_queue_family_index(spec.dst_queue_family)
-                .image(image)
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                })
-        })
-        .collect();
-    let mem_barrier = spec.memory_barrier.map(|m| {
-        vk::MemoryBarrier::default()
-            .src_access_mask(vk_access(m.src_access))
-            .dst_access_mask(vk_access(m.dst_access))
-    });
-    let mem_barriers: &[vk::MemoryBarrier<'_>] =
-        mem_barrier.as_ref().map_or(&[], std::slice::from_ref);
-    // SAFETY: `cmd` is recording on `raw`, and every image in `barriers` is a live single-mip,
-    // single-layer 2D `VkImage` on `raw`.
-    unsafe {
-        raw.cmd_pipeline_barrier(
-            cmd,
-            vk_stage(spec.src_stage),
-            vk_stage(spec.dst_stage),
-            vk::DependencyFlags::empty(),
-            mem_barriers,
-            &[],
-            &barriers,
-        );
-    }
+    let entries: Vec<_> = images.iter().map(|&img| (img, vk::ImageAspectFlags::COLOR)).collect();
+    vk_sync_fd::encode_barrier_into(raw, cmd, spec, &entries);
 }
 
 /// Records an acquire or release queue-family ownership barrier for `images` into a fresh
@@ -147,30 +77,15 @@ pub(super) fn encode_barrier_cb(
     if images.is_empty() {
         return None;
     }
-    let spec = AhbBarrierSpec::plan(phase, target, external, queue_family_index);
+    let spec = AhbBarrierSpec::plan_for(phase, target, external, queue_family_index);
     let label = match (phase, target) {
         (TransferPhase::Acquire, ReadTarget::TransferSrc) => "ahb copy acquire barrier",
         (TransferPhase::Release, ReadTarget::TransferSrc) => "ahb copy release barrier",
         (TransferPhase::Acquire, _) => "ahb sample acquire barrier",
         (TransferPhase::Release, _) => "ahb sample release barrier",
     };
-    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-        label: Some(label),
-    });
-    // SAFETY: borrows raw Vulkan device only to record `vkCmdPipelineBarrier`.
-    let hal_device = unsafe { device.as_hal::<Vulkan>() }?;
-    let mut recorded = false;
-    // SAFETY: `encoder` is fresh; `images` are live AHB images on `hal_device`.
-    unsafe {
-        encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
-            if let Some(hal_enc) = hal_enc {
-                encode_barrier_into(hal_device.raw_device(), hal_enc.raw_handle(), spec, images);
-                recorded = true;
-            }
-        });
-    }
-    drop(hal_device);
-    recorded.then(|| encoder.finish())
+    let entries: Vec<_> = images.iter().map(|&img| (img, vk::ImageAspectFlags::COLOR)).collect();
+    vk_sync_fd::encode_barrier_cb(device, label, spec, &entries)
 }
 
 /// Probes Android AHB external-memory Vulkan capabilities on `device`.

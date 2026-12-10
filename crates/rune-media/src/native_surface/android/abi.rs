@@ -1,8 +1,14 @@
 //! Android `AHardwareBuffer` ABI constants, descriptor validation, memory-type selection, and
 //! Vulkan barrier/filter planning shared by `native_surface::android` and cross-platform tests.
 
+#[cfg(test)]
+pub(crate) use crate::native_surface::dmabuf_barrier::{AccessMask, ImageLayout, PipelineStage};
+pub(crate) use crate::native_surface::dmabuf_barrier::{
+    BarrierSpec as AhbBarrierSpec, CacheLookup, ExternalQueueFamily, ExternalSlotRing, ReadTarget,
+    TransferPhase, VK_QUEUE_FAMILY_EXTERNAL, VK_QUEUE_FAMILY_FOREIGN_EXT,
+};
 use crate::native_surface::{Format, Transfer};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// Maximum width or height (in pixels) accepted for an imported `AHardwareBuffer`.
 pub(crate) const MAX_AHB_DIM: u32 = 16384;
@@ -37,11 +43,6 @@ pub const AHARDWAREBUFFER_USAGE_GPU_FRAMEBUFFER: u64 = 1 << 9;
 /// `AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT` (`1 << 14`): DRM-protected buffer (unsupported on
 /// non-protected Vulkan queues).
 pub const AHARDWAREBUFFER_USAGE_PROTECTED_CONTENT: u64 = 1 << 14;
-
-/// Matches `VK_QUEUE_FAMILY_EXTERNAL` (`~1u32` = `0xFFFF_FFFE`).
-pub(crate) const VK_QUEUE_FAMILY_EXTERNAL: u32 = !1;
-/// Matches `VK_QUEUE_FAMILY_FOREIGN_EXT` (`~2u32` = `0xFFFF_FFFD`).
-pub(crate) const VK_QUEUE_FAMILY_FOREIGN_EXT: u32 = !2;
 
 /// Inline WGSL fullscreen triangle forcing alpha to `1.0` for `R8G8B8X8_UNORM` direct copies
 /// (paired with `wgpu::ColorWrites::ALPHA` so copied RGB texels stay untouched).
@@ -259,172 +260,6 @@ pub(crate) const fn select_ycbcr_linear_filter(
     has_sampled_image_filter_linear && has_ycbcr_linear_filter
 }
 
-/// Which external queue family owns an imported `AHardwareBuffer` outside Rune's copy/blit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ExternalQueueFamily {
-    Foreign,
-    ExternalFallback,
-}
-
-impl ExternalQueueFamily {
-    pub(crate) const fn from_extension_support(has_queue_family_foreign: bool) -> Self {
-        if has_queue_family_foreign {
-            Self::Foreign
-        } else {
-            Self::ExternalFallback
-        }
-    }
-
-    pub(crate) const fn raw(self) -> u32 {
-        match self {
-            Self::Foreign => VK_QUEUE_FAMILY_FOREIGN_EXT,
-            Self::ExternalFallback => VK_QUEUE_FAMILY_EXTERNAL,
-        }
-    }
-}
-
-/// Direction of an AHB queue-family ownership transfer around Rune's GPU copy or YCbCr blit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TransferPhase {
-    Acquire,
-    Release,
-}
-
-/// Layout/stage target for an imported AHB image during Rune's read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReadTarget {
-    /// Direct `vkCmdCopyImage` source (`VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL`).
-    TransferSrc,
-    /// `VkSamplerYcbcrConversion` fragment blit source (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`).
-    ShaderRead,
-    /// Zero-copy direct-sampled AHB read by any shader stage (fragment, vertex, or compute)
-    /// inside Rune's main render pass or a custom compositor (`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`).
-    DirectSample,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ImageLayout {
-    General,
-    TransferSrcOptimal,
-    ShaderReadOnlyOptimal,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum PipelineStage {
-    TopOfPipe,
-    Transfer,
-    FragmentShader,
-    BottomOfPipe,
-    AllCommands,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AccessMask {
-    None,
-    TransferRead,
-    ShaderRead,
-    MemoryWrite,
-    MemoryReadWrite,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct MemoryBarrierSpec {
-    pub(crate) src_access: AccessMask,
-    pub(crate) dst_access: AccessMask,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct AhbBarrierSpec {
-    pub(crate) src_stage: PipelineStage,
-    pub(crate) dst_stage: PipelineStage,
-    pub(crate) src_access: AccessMask,
-    pub(crate) dst_access: AccessMask,
-    pub(crate) old_layout: ImageLayout,
-    pub(crate) new_layout: ImageLayout,
-    pub(crate) src_queue_family: u32,
-    pub(crate) dst_queue_family: u32,
-    pub(crate) memory_barrier: Option<MemoryBarrierSpec>,
-}
-
-impl AhbBarrierSpec {
-    /// Plans the acquire or release `vkCmdPipelineBarrier` for an imported `AHardwareBuffer`.
-    pub(crate) const fn plan(
-        phase: TransferPhase,
-        target: ReadTarget,
-        external: ExternalQueueFamily,
-        queue_family_index: u32,
-    ) -> Self {
-        let external_raw = external.raw();
-        let (read_layout, read_stage, read_access) = match target {
-            ReadTarget::TransferSrc => {
-                (ImageLayout::TransferSrcOptimal, PipelineStage::Transfer, AccessMask::TransferRead)
-            }
-            ReadTarget::ShaderRead => (
-                ImageLayout::ShaderReadOnlyOptimal,
-                PipelineStage::FragmentShader,
-                AccessMask::ShaderRead,
-            ),
-            ReadTarget::DirectSample => (
-                ImageLayout::ShaderReadOnlyOptimal,
-                PipelineStage::AllCommands,
-                AccessMask::ShaderRead,
-            ),
-        };
-        match (phase, external) {
-            (TransferPhase::Acquire, ExternalQueueFamily::Foreign) => Self {
-                src_stage: PipelineStage::TopOfPipe,
-                dst_stage: read_stage,
-                src_access: AccessMask::None,
-                dst_access: read_access,
-                old_layout: ImageLayout::General,
-                new_layout: read_layout,
-                src_queue_family: external_raw,
-                dst_queue_family: queue_family_index,
-                memory_barrier: None,
-            },
-            (TransferPhase::Release, ExternalQueueFamily::Foreign) => Self {
-                src_stage: read_stage,
-                dst_stage: PipelineStage::BottomOfPipe,
-                src_access: read_access,
-                dst_access: AccessMask::None,
-                old_layout: read_layout,
-                new_layout: ImageLayout::General,
-                src_queue_family: queue_family_index,
-                dst_queue_family: external_raw,
-                memory_barrier: None,
-            },
-            (TransferPhase::Acquire, ExternalQueueFamily::ExternalFallback) => Self {
-                src_stage: PipelineStage::AllCommands,
-                dst_stage: read_stage,
-                src_access: AccessMask::None,
-                dst_access: read_access,
-                old_layout: ImageLayout::General,
-                new_layout: read_layout,
-                src_queue_family: external_raw,
-                dst_queue_family: queue_family_index,
-                memory_barrier: Some(MemoryBarrierSpec {
-                    src_access: AccessMask::MemoryWrite,
-                    dst_access: read_access,
-                }),
-            },
-            (TransferPhase::Release, ExternalQueueFamily::ExternalFallback) => Self {
-                src_stage: read_stage,
-                dst_stage: PipelineStage::AllCommands,
-                src_access: read_access,
-                dst_access: AccessMask::None,
-                old_layout: read_layout,
-                new_layout: ImageLayout::General,
-                src_queue_family: queue_family_index,
-                dst_queue_family: external_raw,
-                memory_barrier: Some(MemoryBarrierSpec {
-                    src_access: read_access,
-                    dst_access: AccessMask::MemoryReadWrite,
-                }),
-            },
-        }
-    }
-}
-
 /// Selected Vulkan import strategy for an `AHardwareBuffer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ImportMode {
@@ -527,39 +362,15 @@ pub(crate) struct AhbCacheKey {
 /// `ImageReader` / `AImageReader` / `SurfaceTexture` rings with headroom).
 pub(crate) const MAX_CACHED_AHBS: usize = 8;
 
-/// Outcome of probing an [`AhbSlotRing`] for an existing cached import.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CacheLookup<T> {
-    /// Found an idle cached entry matching key and predicate; promoted to MRU and leased.
-    Hit { value: T, lease: Arc<()> },
-    /// Found a matching allocation key that is still leased by an active/in-flight frame.
-    /// Caller must use an uncached one-shot import to avoid concurrent ownership/layout races.
-    InUse,
-    /// No matching entry exists; caller may import and cache via [`AhbSlotRing::insert`].
-    Miss,
-}
-
-struct SlotEntry<T> {
-    key: AhbCacheKey,
-    value: T,
-    in_use: Weak<()>,
-}
-
 /// Bounded per-surface LRU ring of cached AHB Vulkan imports keyed by [`AhbCacheKey`].
 ///
 /// Each entry tracks active GPU/frame usage with a `Weak<()>` lease so an in-flight buffer is
 /// never concurrently reused or evicted from under an active submission.
-pub(crate) struct AhbSlotRing<T> {
-    entries: Vec<SlotEntry<T>>,
-}
+pub(crate) type AhbSlotRing<T> = ExternalSlotRing<AhbCacheKey, T>;
 
-impl<T: Clone> AhbSlotRing<T> {
+impl<T: Clone> ExternalSlotRing<AhbCacheKey, T> {
     pub(crate) fn new() -> Self {
-        Self { entries: Vec::new() }
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
+        Self::with_budget(MAX_CACHED_AHBS, u64::MAX)
     }
 
     /// Looks up `key` matching `predicate`. Promotes an idle hit to MRU and returns a fresh lease.
@@ -571,38 +382,13 @@ impl<T: Clone> AhbSlotRing<T> {
         key: AhbCacheKey,
         predicate: P,
     ) -> CacheLookup<T> {
-        let Some(idx) = self.entries.iter().position(|e| e.key == key) else {
-            return CacheLookup::Miss;
-        };
-        if self.entries[idx].in_use.strong_count() > 0 {
-            return CacheLookup::InUse;
-        }
-        let mut entry = self.entries.remove(idx);
-        if !predicate(&entry.value) {
-            return CacheLookup::Miss;
-        }
-        let lease = Arc::new(());
-        entry.in_use = Arc::downgrade(&lease);
-        let value = entry.value.clone();
-        self.entries.push(entry);
-        CacheLookup::Hit { value, lease }
+        self.lookup_by(|k| *k == key, predicate)
     }
 
     /// Inserts `(key, value)` as MRU and returns its lease, evicting the oldest idle entry when
     /// at [`MAX_CACHED_AHBS`]. Returns `None` without inserting if all slots are currently leased
     /// (caller treats the import as one-shot without exceeding the bound).
     pub(crate) fn insert(&mut self, key: AhbCacheKey, value: T) -> Option<Arc<()>> {
-        if self.entries.len() >= MAX_CACHED_AHBS {
-            let idle_idx = self.entries.iter().position(|e| e.in_use.strong_count() == 0)?;
-            self.entries.remove(idle_idx);
-        }
-        let lease = Arc::new(());
-        self.entries.push(SlotEntry { key, value, in_use: Arc::downgrade(&lease) });
-        Some(lease)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
+        self.insert_with_bytes(key, 0, value)
     }
 }

@@ -329,13 +329,13 @@ impl YcbcrBlitCache {
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ahb ycbcr blit"),
         });
-        let acquire_spec = AhbBarrierSpec::plan(
+        let acquire_spec = AhbBarrierSpec::plan_for(
             TransferPhase::Acquire,
             ReadTarget::ShaderRead,
             external_queue_family,
             queue_family_index,
         );
-        let release_spec = AhbBarrierSpec::plan(
+        let release_spec = AhbBarrierSpec::plan_for(
             TransferPhase::Release,
             ReadTarget::ShaderRead,
             external_queue_family,
