@@ -44,30 +44,24 @@ struct SpanEntry {
 const _: () = assert!(size_of::<SpanEntry>() <= 64);
 
 thread_local! {
-    // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest.
+    // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest,
+    // and soft-trimmed (stale entries swept, sparse capacity shrunk) while preserving live sibling windows.
     static SPAN_CACHE: RefCell<Budget<u64, SpanEntry>> = {
-        rune::register_thread_rest_hook(rest_span_cache);
-        rune::register_thread_trim_hook(trim_span_cache);
+        rune::register_thread_rest_hook(|| with_span_cache(Budget::rest));
+        rune::register_thread_trim_hook(|| with_span_cache(Budget::trim_unused));
         RefCell::new(Budget::with_gauge(SPAN_CACHE_BYTES, &crate::syntax::SYNTAX_GAUGE))
     };
 }
 
-fn rest_span_cache() {
-    SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.rest();
-        }
-    }).ok();
-}
-
-/// Soft-trims the resolved code-editor syntax span cache on this thread, sweeping stale entries
-/// and shrinking sparse backing capacity while preserving live sibling windows.
-fn trim_span_cache() {
-    SPAN_CACHE.try_with(|c| {
-        if let Ok(mut c) = c.try_borrow_mut() {
-            c.trim_unused();
-        }
-    }).ok();
+/// Runs `f` on this thread's span cache unless it's torn down or borrowed.
+fn with_span_cache(f: fn(&mut Budget<u64, SpanEntry>)) {
+    SPAN_CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                f(&mut c);
+            }
+        })
+        .ok();
 }
 
 /// Resolves syntax spans for `code`, cached per highlighter identity, language, theme, and buffer
@@ -82,92 +76,60 @@ pub(super) fn resolve_spans(
     if code.is_empty() {
         return Rc::from([]);
     }
-    match source {
+    let builtin;
+    let highlighter = match source {
         None => {
-            let Some(lang) = lang.filter(|l| !l.trim().is_empty()) else {
-                return Rc::from([]);
-            };
-            cached_syntax_spans(&Highlighter::builtin(), extra_key, Some(lang), theme, code)
+            builtin = Highlighter::builtin();
+            &builtin
         }
-        Some(HighlightSource::Syntax(h)) => {
-            if h.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
-                return Rc::from([]);
-            }
-            cached_syntax_spans(h, extra_key, lang, theme, code)
-        }
+        Some(HighlightSource::Syntax(h)) => h,
         Some(HighlightSource::Spans { f, id }) => {
-            let effective_id = match extra_key {
-                Some(ek) => hash_of((*id, ek)) | 1,
-                None => *id,
-            };
-            cached_custom_spans(effective_id, f.as_ref(), code)
+            let id = extra_key.map_or(*id, |ek| hash_of((*id, ek)) | 1);
+            return cached(hash_of((1u8, id, code)), id, None, 0, code, || {
+                let mut raw = f(code);
+                raw.retain(|s| {
+                    let (a, b) = (s.start as usize, s.end as usize);
+                    a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
+                });
+                raw.sort_by_key(|s| s.start);
+                raw.into()
+            });
         }
+    };
+    if highlighter.is_builtin() && lang.is_none_or(|l| l.trim().is_empty()) {
+        return Rc::from([]);
     }
-}
-
-fn cached_syntax_spans(
-    highlighter: &Highlighter,
-    extra_key: Option<u64>,
-    lang: Option<&str>,
-    theme: &SyntaxTheme,
-    code: &str,
-) -> Rc<[Span]> {
     let theme_hash = hash_of(*theme);
     let hl_id = hash_of((highlighter.is_builtin(), highlighter.id(), extra_key));
-    let key = hash_of((0u8, hl_id, lang, theme_hash, code));
-    if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
-        c.get(&key)
-            .filter(|e| e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_ref() == code)
-            .map(|e| e.spans.clone())
-    }) {
-        return hit;
-    }
-    let highlights = match extra_key {
-        Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
-        None => highlighter.highlight(lang, code),
-    };
-    let spans: Rc<[Span]> = theme.spans(&highlights, 0).into();
-    let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    SPAN_CACHE.with_borrow_mut(|c| {
-        c.insert(
-            key,
-            SpanEntry {
-                id: hl_id,
-                lang: lang.map(Into::into),
-                theme_hash,
-                src: code.into(),
-                spans: spans.clone(),
-            },
-            bytes,
-        );
-    });
-    spans
+    cached(hash_of((0u8, hl_id, lang, theme_hash, code)), hl_id, lang, theme_hash, code, || {
+        let highlights = match extra_key {
+            Some(ek) => highlighter.clone().key(ek).highlight(lang, code),
+            None => highlighter.highlight(lang, code),
+        };
+        theme.spans(&highlights, 0).into()
+    })
 }
 
-fn cached_custom_spans(id: u64, f: &HighlightSpanFn, code: &str) -> Rc<[Span]> {
-    let key = hash_of((1u8, id, code));
+/// The spans cached under `key` for exactly this highlighter `id`, `lang`, `theme_hash` and
+/// `code`, or `compute`'s spans, cached for the next call.
+fn cached(
+    key: u64,
+    id: u64,
+    lang: Option<&str>,
+    theme_hash: u64,
+    code: &str,
+    compute: impl FnOnce() -> Rc<[Span]>,
+) -> Rc<[Span]> {
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
-            .filter(|e| e.id == id && e.lang.is_none() && e.theme_hash == 0 && e.src.as_ref() == code)
+            .filter(|e| e.id == id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_ref() == code)
             .map(|e| e.spans.clone())
     }) {
         return hit;
     }
-    let mut raw = f(code);
-    raw.retain(|s| {
-        let a = s.start as usize;
-        let b = s.end as usize;
-        a < b && b <= code.len() && code.is_char_boundary(a) && code.is_char_boundary(b)
-    });
-    raw.sort_by_key(|s| s.start);
-    let spans: Rc<[Span]> = raw.into();
+    let spans = compute();
     let bytes = code.len() + spans.len() * size_of::<Span>() + 96;
-    SPAN_CACHE.with_borrow_mut(|c| {
-        c.insert(
-            key,
-            SpanEntry { id, lang: None, theme_hash: 0, src: code.into(), spans: spans.clone() },
-            bytes,
-        );
-    });
+    let entry = SpanEntry { id, lang: lang.map(Into::into), theme_hash, src: code.into(), spans: spans.clone() };
+    SPAN_CACHE.with_borrow_mut(|c| c.insert(key, entry, bytes));
     spans
 }
