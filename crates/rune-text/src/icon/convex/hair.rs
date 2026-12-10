@@ -20,9 +20,13 @@ pub(in super::super) fn render(path: &[El], ctm: Transform, width: f32, origin: 
     let (lines, quads, conics) = gather(path, ctm);
     // Every vertex: its position, its kind, and a line's coverage, a quad's (u, v) or a conic's
     // (k, l, m).
-    let mut pts: Vec<[f32; 2]> = Vec::new();
-    let mut attr: Vec<(Kind, [f32; 3])> = Vec::new();
-    let mut indices: Vec<usize> = Vec::new();
+    let n_lines = lines.len() / 2;
+    let n_curves = quads.len() / 3 + conics.len();
+    let vert_cap = n_lines * 6 + n_curves * 5;
+    let idx_cap = n_lines * 18 + n_curves * 9;
+    let mut pts: Vec<[f32; 2]> = Vec::with_capacity(vert_cap);
+    let mut attr: Vec<(Kind, [f32; 3])> = Vec::with_capacity(vert_cap);
+    let mut indices: Vec<usize> = Vec::with_capacity(idx_cap);
     for l in lines.as_chunks::<2>().0 {
         let Some(hex) = line(l[0], l[1], coverage) else { continue };
         let base = pts.len();

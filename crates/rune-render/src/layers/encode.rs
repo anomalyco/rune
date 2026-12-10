@@ -329,7 +329,7 @@ impl Renderer {
     /// Ensures lazy fixed-function composite pipelines exist for every non-`Normal` [`BlendMode`]
     /// used by visible standard layers this frame, across all active target formats.
     pub fn ensure_blend_mode_pipelines(&mut self, device: &wgpu::Device) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut mode_bits = 0u16;
         for l in &self.layers.plan {
             if l.planned == Planned::Hidden || l.blend_mode.is_normal() {
                 continue;
@@ -337,11 +337,9 @@ impl Renderer {
             if l.mask.is_some() || l.motion_blur.is_some() || matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))) {
                 continue;
             }
-            if !modes.contains(&l.blend_mode) {
-                modes.push(l.blend_mode);
-            }
+            mode_bits |= 1u16 << l.blend_mode.as_u8();
         }
-        if modes.is_empty() {
+        if mode_bits == 0 {
             return;
         }
         let mut formats: Vec<wgpu::TextureFormat> =
@@ -355,7 +353,10 @@ impl Renderer {
                 formats.push(fmt);
             }
         }
-        for mode in modes {
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) == 0 {
+                continue;
+            }
             for &fmt in &formats {
                 self.ensure_blend_mode_pipeline(device, fmt, mode);
             }
@@ -364,14 +365,17 @@ impl Renderer {
 
     /// Ensures any already-compiled [`BlendMode`] composite pipelines also exist for `format`.
     pub fn ensure_blend_modes_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = Vec::new();
+        let mut mode_bits = 0u16;
         for &(_, mode, _) in &self.layers.blend_pipelines {
-            if !modes.contains(&mode) {
-                modes.push(mode);
-            }
+            mode_bits |= 1u16 << mode.as_u8();
         }
-        for mode in modes {
-            self.ensure_blend_mode_pipeline(device, format, mode);
+        if mode_bits == 0 {
+            return;
+        }
+        for mode in BlendMode::ALL {
+            if (mode_bits & (1u16 << mode.as_u8())) != 0 {
+                self.ensure_blend_mode_pipeline(device, format, mode);
+            }
         }
     }
 

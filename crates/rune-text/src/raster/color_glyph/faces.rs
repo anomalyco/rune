@@ -1,6 +1,8 @@
 //! The faces the platform's text system has opened to draw colour glyphs from, kept between
 //! glyphs so a font's bytes are handed to it once, not once a glyph.
 
+use std::collections::VecDeque;
+
 /// The faces kept. A fifth replaces the one used longest ago: a text draws its emoji from one
 /// face, and an app's own colour fonts are few.
 pub(super) const MAX_FACES: usize = 4;
@@ -18,12 +20,12 @@ pub(super) const MAX_FACES: usize = 4;
 pub(crate) struct Faces<F> {
     /// Least recently used first. `None` is a face the platform couldn't open, kept so that it
     /// is asked once and not for each of the font's glyphs.
-    faces: Vec<((u64, u32), Option<F>)>,
+    faces: VecDeque<((u64, u32), Option<F>)>,
 }
 
 impl<F> Default for Faces<F> {
     fn default() -> Self {
-        Faces { faces: Vec::new() }
+        Faces { faces: VecDeque::new() }
     }
 }
 
@@ -31,17 +33,19 @@ impl<F> Faces<F> {
     /// The face of `key` (a font blob's id and the face's index in it): `open` makes it, the
     /// first time only, and `None` is a face it couldn't make.
     pub(super) fn get(&mut self, key: (u64, u32), open: impl FnOnce() -> Option<F>) -> Option<&F> {
-        let entry = match self.faces.iter().position(|(k, _)| *k == key) {
-            Some(at) => self.faces.remove(at),
-            None => {
-                if self.faces.len() == MAX_FACES {
-                    self.faces.remove(0);
-                }
-                (key, open())
+        if let Some(at) = self.faces.iter().position(|(k, _)| *k == key) {
+            if at + 1 != self.faces.len()
+                && let Some(entry) = self.faces.remove(at)
+            {
+                self.faces.push_back(entry);
             }
-        };
-        self.faces.push(entry);
-        self.faces.last().and_then(|(_, face)| face.as_ref())
+        } else {
+            if self.faces.len() == MAX_FACES {
+                self.faces.pop_front();
+            }
+            self.faces.push_back((key, open()));
+        }
+        self.faces.back().and_then(|(_, face)| face.as_ref())
     }
 
     /// Releases every cached platform colour face so idle emoji/colour font blobs can unmap.

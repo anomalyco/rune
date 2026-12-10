@@ -91,9 +91,9 @@ impl Mask {
 /// (0) and the tail (1).
 fn sort_and_link(edges: &mut [Edge]) {
     let mut order: Vec<usize> = (2..edges.len()).collect();
-    order.sort_by(|&a, &b| {
-        let (a, b) = (&edges[a], &edges[b]);
-        (a.upper_y, a.x, a.dx).cmp(&(b.upper_y, b.x, b.dx))
+    order.sort_unstable_by(|&a, &b| {
+        let (ea, eb) = (&edges[a], &edges[b]);
+        (ea.upper_y, ea.x, ea.dx, a).cmp(&(eb.upper_y, eb.x, eb.dx, b))
     });
     let mut prev = 0;
     for &i in &order {

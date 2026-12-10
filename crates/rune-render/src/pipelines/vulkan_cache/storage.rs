@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::{
-    HEADER_LEN, MAGIC, MAX_CACHE_BYTES, SaveCoordinator, TMP_ORPHAN_AGE, cache_file_path_in_dir,
-    cache_filename, key_hex_prefix,
+    HEADER_LEN, KeyHexPrefix, MAGIC, MAX_CACHE_BYTES, SaveCoordinator, TMP_ORPHAN_AGE,
+    cache_file_path_in_dir, cache_filename,
 };
 
 static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -211,7 +211,7 @@ fn prune_stale_files(dir: &Path, keep_name: &str, policy: PrunePolicy) {
         }
         PrunePolicy::Shared { max_bins } => {
             let now = rune_core::time::system_now();
-            let mut siblings: Vec<(SystemTime, String, PathBuf)> = Vec::new();
+            let mut siblings: Vec<(SystemTime, String, PathBuf)> = Vec::with_capacity(max_bins.min(64));
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name_str) = name.to_str() else {
@@ -269,7 +269,7 @@ pub fn write_cache_file_atomic_in_dir(
     let final_name = cache_filename(key);
     let final_path = cache_dir.join(&final_name);
     let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!("vk-{}-{}-{seq}.tmp", key_hex_prefix(key), std::process::id());
+    let tmp_name = format!("vk-{}-{}-{seq}.tmp", KeyHexPrefix(key), std::process::id());
     let tmp_path = cache_dir.join(tmp_name);
 
     let write_res = (|| -> io::Result<()> {

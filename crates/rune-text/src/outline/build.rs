@@ -221,20 +221,22 @@ fn dilation_elements(contour: &[Quad], out: &mut Vec<Element>) {
     if contour.is_empty() {
         return;
     }
-    let mut pieces: Vec<(Quad, u32)> = Vec::new();
+    let mut pieces: Vec<(Quad, u32)> = Vec::with_capacity(contour.len());
+    let mut split = Vec::with_capacity(3);
     for q in contour {
         let degenerate = q[0] == q[4] && q[1] == q[5];
         if degenerate {
             pieces.push((*q, code(0, 1)));
             continue;
         }
-        let mut split = Vec::with_capacity(3);
+        split.clear();
         monotone(q, &mut split);
-        for s in split {
+        for &s in &split {
             pieces.push((s, direction_code(&s)));
         }
     }
     let n = pieces.len();
+    out.reserve(n);
     for i in 0..n {
         let (q, c) = pieces[i];
         if q[1] != q[3] || q[1] != q[5] {
@@ -320,11 +322,15 @@ fn bands(elements: &[Element], y0: f64, y1: f64) -> Vec<[u32; 4]> {
         }
     }
     let f = |v: f64| (v as f32).to_bits();
-    let mut texels = vec![[1, r as u32, f(y0), (inv_h as f32).to_bits()]];
+    let total_texels = 1 + r + buckets.iter().map(Vec::len).sum::<usize>() * 2;
+    let mut texels = Vec::with_capacity(total_texels);
+    texels.push([1, r as u32, f(y0), (inv_h as f32).to_bits()]);
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in buckets.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
-            bucket.sort_by(|&a, &c| elements[c].x_max().total_cmp(&elements[a].x_max()));
+            bucket.sort_unstable_by(|&a, &c| {
+                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
+            });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
         for &k in bucket.iter() {
@@ -365,7 +371,8 @@ pub(crate) fn build_bounded_closed(
     let contours = if area < 0.0 { reverse(contours) } else { contours };
 
     let neutral = code(0, 0) | (code(0, 0) << 4);
-    let mut elements = Vec::new();
+    let total_quads: usize = contours.iter().map(Vec::len).sum();
+    let mut elements = Vec::with_capacity(total_quads.min(budget.max_total_curves));
     let mut split = Vec::with_capacity(3);
     for contour in &contours {
         for q in contour {
@@ -424,7 +431,9 @@ pub(crate) fn build_bounded_closed(
     texels.resize(1 + r, [0; 4]);
     for (b, bucket) in buckets.iter_mut().enumerate() {
         if bucket.len() > SORT_MIN {
-            bucket.sort_by(|&a, &c| elements[c].x_max().total_cmp(&elements[a].x_max()));
+            bucket.sort_unstable_by(|&a, &c| {
+                elements[c].x_max().total_cmp(&elements[a].x_max()).then_with(|| a.cmp(&c))
+            });
         }
         texels[1 + b] = [texels.len() as u32, bucket.len() as u32, 0, 0];
         for &k in bucket.iter() {
@@ -609,7 +618,7 @@ fn has_self_intersection(contours: &[Vec<Quad>]) -> bool {
     const EPS: f64 = 1.0e-7;
     const CURVE_SUBDIVS: usize = 4;
 
-    let mut segs: Vec<Seg> = Vec::new();
+    let mut segs: Vec<Seg> = Vec::with_capacity(contours.iter().map(Vec::len).sum());
     let mut contour_lens: Vec<usize> = Vec::with_capacity(contours.len());
 
     let push_seg =

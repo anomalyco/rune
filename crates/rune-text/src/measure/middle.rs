@@ -197,14 +197,27 @@ fn fit_middle_by(
         return MiddleFit { head: text.len(), tail: text.len(), truncated: false, width: full_w };
     }
 
-    let bounds: Vec<usize> = text
-        .grapheme_indices(true)
-        .map(|(i, _)| i)
-        .chain([text.len()])
-        .collect();
+    // In UAX #29, CR LF is the only multi-byte ASCII grapheme cluster, so plain ASCII without CR
+    // skips the grapheme state machine and allocates the exact boundary table in one shot.
+    let bounds: Vec<usize> = if text.is_ascii() && !text.as_bytes().contains(&b'\r') {
+        (0..=text.len()).collect()
+    } else {
+        text.grapheme_indices(true)
+            .map(|(i, _)| i)
+            .chain([text.len()])
+            .collect()
+    };
     let n = bounds.len() - 1;
     let ellipsis = options.ellipsis_str();
-    let blank = |g: usize| text[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
+    let blank = |g: usize| {
+        let cluster = &text[bounds[g]..bounds[g + 1]];
+        if cluster.is_ascii() {
+            // Matches Unicode `White_Space` on ASCII (including U+000B vertical tab).
+            cluster.bytes().all(|b| matches!(b, b' ' | 0x09..=0x0d))
+        } else {
+            cluster.chars().all(char::is_whitespace)
+        }
+    };
     let trim_head = |mut h: usize| {
         while h > 0 && blank(h - 1) {
             h -= 1;

@@ -385,7 +385,10 @@ impl Scratch {
 
 fn kernel(sigma: f32) -> Uniforms {
     let radius = (3.0 * sigma).ceil() as usize;
-    let weight = |x: usize| (-0.5 * (x as f32 / sigma).powi(2)).exp();
+    let weight = |x: usize| {
+        let d = x as f32 / sigma;
+        (-0.5 * d * d).exp()
+    };
     let sum = 1.0 + 2.0 * (1..=radius).map(weight).sum::<f32>();
     let mut u = Uniforms::zeroed();
     u.taps[0][1] = 1.0 / sum;

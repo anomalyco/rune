@@ -220,12 +220,12 @@ impl CompiledAnim {
         let mut total = std::mem::size_of::<Self>()
             + self.ops.len() * std::mem::size_of::<Op>()
             + self.tracks.len() * std::mem::size_of::<Track>();
-        for op in &self.ops {
+        for op in self.ops.iter() {
             if let Op::DrawShape { geom: BaseGeom::Path(els), .. } = op {
                 total += els.len() * std::mem::size_of::<convex::El>();
             }
         }
-        for tr in &self.tracks {
+        for tr in self.tracks.iter() {
             total += match &tr.values {
                 TrackValues::Scalar(v) => v.len() * std::mem::size_of::<KeyVal>(),
                 TrackValues::Dash(v) => v.len() * std::mem::size_of::<DashArray>(),
@@ -264,7 +264,7 @@ impl CompiledAnim {
     /// time `begin + dur` for indefinite tracks, `begin + dur * repeat` for finite tracks).
     pub(super) fn duration(&self) -> f64 {
         let mut max_end = 0.0f64;
-        for tr in &self.tracks {
+        for tr in self.tracks.iter() {
             let begin = (tr.begin as f64).max(0.0);
             let end = if tr.is_set {
                 begin + tr.dur.map_or(0.0, |d| (d as f64).max(0.0))
@@ -282,7 +282,7 @@ impl CompiledAnim {
 
     pub(super) fn state_at(&self, sample_t: f64, runtime_t: f64) -> AnimState {
         let mut state = AnimState::Finished;
-        for tr in &self.tracks {
+        for tr in self.tracks.iter() {
             let s = tr.sample(sample_t, runtime_t, false).1;
             state = merge_state(state, s);
         }
@@ -326,15 +326,16 @@ impl CompiledAnim {
         acc.fill(0);
         layers.reset();
         scope_stack.clear();
-        if overrides.len() < self.node_count {
-            overrides.resize_with(self.node_count, NodeOverrides::default);
+        let node_count = usize::from(self.node_count);
+        if overrides.len() < node_count {
+            overrides.resize_with(node_count, NodeOverrides::default);
         }
-        for ov in overrides.iter_mut().take(self.node_count) {
+        for ov in overrides.iter_mut().take(node_count) {
             ov.clear();
         }
 
         let mut combined_state = AnimState::Finished;
-        for tr in &self.tracks {
+        for tr in self.tracks.iter() {
             let (val, st) = tr.sample(sample_t, runtime_t, hold_end);
             combined_state = merge_state(combined_state, st);
             if let Some(sampled) = val
@@ -357,7 +358,7 @@ impl CompiledAnim {
         let root_paint = ResolvedPaint::default();
         let root_ctm = super::super::view_box::transform(self.view_box, size);
 
-        for op in &self.ops {
+        for op in self.ops.iter() {
             match op {
                 Op::PushGroup { node_id, transform, opacity, display_none, paint, .. } => {
                     let up_ctm = scope_stack.last().map_or(root_ctm, |sc| sc.ctm);
@@ -567,7 +568,7 @@ fn draw_compiled_shape(
             stack_path[1] = convex::El::Line(convex::V::new(x2, y2));
             area::Shape::Path(&stack_path[..2])
         }
-        BaseGeom::Path(els) => area::Shape::Path(els.as_slice()),
+        BaseGeom::Path(els) => area::Shape::Path(els.as_ref()),
     };
 
     let do_fill = p.fill.unwrap_or(!p.stroke);

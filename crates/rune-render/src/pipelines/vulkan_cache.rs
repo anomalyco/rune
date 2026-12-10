@@ -50,6 +50,7 @@
 //! error. Writes use a unique temp file in the same directory with `create_new(true)` (mode
 //! `0o600` on Unix) followed by atomic `rename`, then prune stale cache files.
 
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -158,19 +159,33 @@ pub fn compute_cache_key(input: &CacheKeyInput<'_>) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-pub fn key_hex_prefix(key: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(16);
-    for &byte in &key[..8] {
-        out.push(HEX[(byte >> 4) as usize] as char);
-        out.push(HEX[(byte & 0x0f) as usize] as char);
+/// Zero-allocation `Display` adapter writing the 16-char lowercase hex prefix of a 32-byte key.
+pub(super) struct KeyHexPrefix<'a>(pub(super) &'a [u8; 32]);
+
+impl fmt::Display for KeyHexPrefix<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 16];
+        for (i, &byte) in self.0[..8].iter().enumerate() {
+            buf[i * 2] = HEX[(byte >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        // Every byte comes from `HEX` (pure ASCII), so UTF-8 conversion is infallible.
+        f.write_str(std::str::from_utf8(&buf).unwrap_or(""))
     }
+}
+
+pub fn key_hex_prefix(key: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(16);
+    write!(out, "{}", KeyHexPrefix(key)).ok();
     out
 }
 
 /// Deterministic ASCII filename for `key` (`vk-<16 hex chars>.bin`).
 pub fn cache_filename(key: &[u8; 32]) -> String {
-    format!("vk-{}.bin", key_hex_prefix(key))
+    let mut out = String::with_capacity(23);
+    write!(out, "vk-{}.bin", KeyHexPrefix(key)).ok();
+    out
 }
 
 /// Full cache file path directly inside `cache_dir`.
@@ -230,13 +245,20 @@ pub enum EnvOverride {
 pub fn parse_env_override(value: Option<&str>) -> EnvOverride {
     let Some(raw) = value else { return EnvOverride::Default };
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return EnvOverride::Default;
-    }
-    match trimmed.to_ascii_lowercase().as_str() {
-        "1" | "true" | "on" | "yes" => EnvOverride::ForceOn,
-        "0" | "false" | "off" | "no" => EnvOverride::ForceOff,
-        _ => EnvOverride::Default,
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        EnvOverride::ForceOn
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        EnvOverride::ForceOff
+    } else {
+        EnvOverride::Default
     }
 }
 
@@ -249,7 +271,18 @@ pub fn env_allows_cache(value: Option<&str>) -> bool {
 /// Returns `true` when NVIDIA's own shader disk cache was explicitly disabled via
 /// `__GL_SHADER_DISK_CACHE=0` (or `"false"`).
 pub fn nvidia_disk_cache_disabled(value: Option<&str>) -> bool {
-    value.is_some_and(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "0" | "false"))
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "0" || trimmed.eq_ignore_ascii_case("false")
+    })
+}
+
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
 }
 
 /// Returns `true` for NVIDIA's proprietary Vulkan driver (`0x10DE`, excluding Mesa/NVK).
@@ -257,12 +290,10 @@ pub fn is_proprietary_nvidia(vendor: u32, driver: &str, driver_info: &str) -> bo
     if vendor != NVIDIA_VENDOR_ID {
         return false;
     }
-    let driver_low = driver.to_ascii_lowercase();
-    let info_low = driver_info.to_ascii_lowercase();
-    !driver_low.contains("nvk")
-        && !driver_low.contains("mesa")
-        && !info_low.contains("nvk")
-        && !info_low.contains("mesa")
+    !contains_ascii_ignore_case(driver, b"nvk")
+        && !contains_ascii_ignore_case(driver, b"mesa")
+        && !contains_ascii_ignore_case(driver_info, b"nvk")
+        && !contains_ascii_ignore_case(driver_info, b"mesa")
 }
 
 /// Decides whether `DeviceDiskCache::open` should create a persistent Vulkan `wgpu::PipelineCache`.
@@ -304,20 +335,17 @@ pub fn app_identity_from_exe_path(path: &Path) -> Option<String> {
 pub use super::{choose_pipeline_cache, pipeline_cache_enabled};
 
 #[cfg(target_os = "android")]
-static ANDROID_CACHE_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+static ANDROID_CACHE_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "android")]
 pub fn set_android_vulkan_cache_dir(path: PathBuf) {
     if !path.is_absolute() {
         return;
     }
-    let mut slot = ANDROID_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner());
-    if slot.is_none() {
-        *slot = Some(path);
-    }
+    ANDROID_CACHE_DIR.set(path).ok();
 }
 
 #[cfg(target_os = "android")]
 pub fn android_vulkan_cache_dir() -> Option<PathBuf> {
-    ANDROID_CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    ANDROID_CACHE_DIR.get().cloned()
 }

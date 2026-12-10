@@ -516,7 +516,7 @@ pub fn plan_batches(
             .collect();
     }
     // Preserve ascending `at` order within each distinct target pass.
-    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::with_capacity(inputs.len().min(4));
     for (idx, inp) in inputs.iter().enumerate() {
         if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
             list.push(idx);
@@ -531,8 +531,8 @@ pub fn plan_batches(
         frame_need[0] = frame_need[0].max(inp.plan.size[0]);
         frame_need[1] = frame_need[1].max(inp.plan.size[1]);
     }
-    let mut out = Vec::new();
-    let mut cand_plans: Vec<Plan> = Vec::new();
+    let mut out = Vec::with_capacity(inputs.len());
+    let mut cand_plans: Vec<Plan> = Vec::with_capacity(inputs.len());
     for (_, list) in by_target {
         if list.len() == 1 {
             let idx = list[0];

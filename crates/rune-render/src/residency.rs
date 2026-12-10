@@ -480,7 +480,7 @@ impl ResidencyLedger {
     /// Formats a human-readable summary for `procwatch::alloc::sites` dumps.
     pub fn format_pool_report(&self) -> String {
         let agg = self.aggregate();
-        let mut out = String::new();
+        let mut out = String::with_capacity(512);
         let (g, c) = (agg.gpu_logical, agg.cpu_heap);
         writeln!(
             out,
@@ -772,7 +772,7 @@ impl Renderer {
     pub fn format_residency_pools(&self) -> String {
         let snap = self.residency();
         let g = snap.gpu_logical_totals();
-        let mut out = String::new();
+        let mut out = String::with_capacity(512);
         writeln!(
             out,
             "residency epoch={} gpu_logical_alloc={} gpu_logical_used={} gpu_logical_pinned={} gpu_logical_evictable={} gpu_logical_in_flight={}",
