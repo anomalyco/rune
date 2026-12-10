@@ -768,3 +768,23 @@ fn snapshot_reveal_fades_multi_paragraph_pill_bare_and_color_icons() {
         assert!(!*used_group, "{name} at full opacity must not wrap in PushOpacityGroup");
     }
 }
+
+#[test]
+fn snapshot_isolates_mono_span_features_and_preserves_mono_element_features() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let prose = TextStyle::new(14.0, 400.0).features("'cv05' 1");
+        col().size(320.0, 120.0)
+            .child(rich("hi tag code", vec![Span::new(3, 6).color(Color::WHITE), Span::new(7, 11).mono()]).key("prose").font(prose).color(Color::WHITE))
+            .child(text("mono code").key("mono").font(prose.mono()).color(Color::WHITE))
+    }
+    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
+    let snap = rt.frame_snapshot(0.0).snapshot;
+    let runs = |k: &str| snap.commands.iter().filter_map(|c| match c { PaintCommand::Text(r) if r.key.as_deref() == Some(k) => Some(r), _ => None }).collect::<Vec<_>>();
+    let prose_runs = runs("prose");
+    let code = prose_runs.iter().find(|r| &r.display[r.bytes.clone()] == "code").expect("inline mono run");
+    assert_eq!((code.style.family, code.style.features), (crate::tok::Family::Mono, ""));
+    let plain = prose_runs.iter().find(|r| r.display[r.bytes.clone()].contains("hi")).expect("prose run");
+    assert_eq!((plain.style.family, plain.style.features), (crate::tok::Family::Sans, "'cv05' 1"));
+    let mono = runs("mono").into_iter().next().expect("mono element run");
+    assert_eq!((mono.style.family, mono.style.features), (crate::tok::Family::Mono, "'cv05' 1"));
+}

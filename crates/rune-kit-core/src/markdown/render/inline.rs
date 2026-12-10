@@ -254,6 +254,12 @@ impl Renderer<'_> {
                             sp = sp.bg(s.code_bg, s.inline_code_pad);
                         }
                     }
+                    if !s.code_block.features.is_empty() {
+                        let ss = rune::SpanStyle::new(a, b).features_css(s.code_block.features);
+                        if !ss.span_features().is_empty() {
+                            span_styles.push(ss);
+                        }
+                    }
                     code.push(sp);
                     continue;
                 }

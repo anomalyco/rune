@@ -389,7 +389,7 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
-        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family, &'static str), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (

@@ -452,20 +452,24 @@ impl TextSystem {
                 let stack = self.finish_family_stack(own, None, is_mono);
                 resolved.families.push((range.clone(), stack));
             }
-            let span_is_mono = match s.span_family() {
-                Some(fam) => fam.is_mono(),
-                None => mono_style || mono_spans.overlaps(range.clone()),
-            };
-            let wants_features = !s.span_features().is_empty()
-                || s.span_family().is_some_and(SpanFamily::is_mono);
-            if wants_features {
-                let base = if span_is_mono {
-                    unligated
+            let prose_base = ligated_base.unwrap_or(base_features);
+            if let Some(fam) = s.span_family() {
+                if !s.span_features().is_empty() || fam.is_mono() {
+                    let base = if fam.is_mono() { unligated } else { prose_base };
+                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
+                }
+            } else if !s.span_features().is_empty() {
+                if mono_style || !mono_spans.overlaps(range.clone()) {
+                    let base = if mono_style { unligated } else { prose_base };
+                    resolved.features.push((range.clone(), merge_parley_features(base, s.span_features())));
                 } else {
-                    ligated_base.unwrap_or(base_features)
-                };
-                let merged = merge_parley_features(base, s.span_features());
-                resolved.features.push((range.clone(), merged));
+                    mono_spans.for_each_in(range.clone(), |sub, cov| {
+                        if text.is_char_boundary(sub.start) && text.is_char_boundary(sub.end) {
+                            let base = if cov.is_some() { unligated } else { prose_base };
+                            resolved.features.push((sub, merge_parley_features(base, s.span_features())));
+                        }
+                    });
+                }
             }
             if let Some(offset) = s.span_baseline_offset()
                 && offset != 0.0

@@ -155,6 +155,7 @@ impl Renderer<'_> {
                 self.s.strong_weight.to_bits(),
                 self.s.shortcut_keycaps,
                 self.s.body.family,
+                self.s.code_block.features,
             );
             let head_rkey = self.table_row_width_key(
                 &t.head,

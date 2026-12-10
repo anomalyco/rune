@@ -678,6 +678,8 @@ mod hard_breaks_tests;
 #[cfg(test)]
 mod html_as_text_tests;
 #[cfg(test)]
+mod inline_code_features_tests;
+#[cfg(test)]
 mod justify_tests;
 #[cfg(test)]
 mod perf_tests;
