@@ -7,7 +7,7 @@ use super::{
 };
 
 #[inline]
-pub(super) fn is_blank_slice(s: &str) -> bool {
+pub(in crate::runtime::commit::text_layout) fn is_blank_slice(s: &str) -> bool {
     if s.is_ascii() {
         s.bytes().all(|b| matches!(b, b' ' | b'\t'..=b'\r'))
     } else {
