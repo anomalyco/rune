@@ -120,6 +120,7 @@ fn update_layer_paint_order_matches_full_sort_across_ranks_and_sticky() {
     assert!(rt.core().paint.order_next.is_empty());
     assert!(rt.core().paint.layer_paint_order().is_empty());
 }
+
 #[test]
 fn bitvec_boundary_indices_copy_iter_and_memory_accounting() {
     let mut bv = BitVec::new();
@@ -188,6 +189,34 @@ fn bitvec_boundary_indices_copy_iter_and_memory_accounting() {
     assert_eq!(bv, fresh);
     bv.shrink_tight(64);
     assert!(bv.word_capacity() >= 2);
+    // Non-64-multiple tail word (`len = 70`): copy across 63..70 (aligned) and 65..70 (unaligned)
+    // and verify trailing padding bits >= 70 stay zero for `iter_ones()` and `PartialEq`.
+    let mut tail_src = BitVec::new();
+    tail_src.clear_and_resize(70);
+    for idx in [0, 62, 63, 64, 67, 69] {
+        tail_src.set(idx, true);
+    }
+    let mut tail_aligned = BitVec::new();
+    tail_aligned.clear_and_resize(70);
+    tail_aligned.copy_range_from(63, &tail_src, 63, 7);
+    assert_eq!(tail_aligned.iter_ones().collect::<Vec<_>>(), vec![63, 64, 67, 69]);
+    let mut tail_expected = BitVec::new();
+    tail_expected.clear_and_resize(70);
+    for idx in [63, 64, 67, 69] {
+        tail_expected.set(idx, true);
+    }
+    assert_eq!(tail_aligned, tail_expected);
+
+    let mut tail_unaligned = BitVec::new();
+    tail_unaligned.clear_and_resize(70);
+    tail_unaligned.copy_range_from(65, &tail_src, 62, 5);
+    assert_eq!(tail_unaligned.iter_ones().collect::<Vec<_>>(), vec![65, 66, 67]);
+    let mut tail_unaligned_expected = BitVec::new();
+    tail_unaligned_expected.clear_and_resize(70);
+    for idx in [65, 66, 67] {
+        tail_unaligned_expected.set(idx, true);
+    }
+    assert_eq!(tail_unaligned, tail_unaligned_expected);
 }
 
 #[test]
@@ -275,4 +304,34 @@ fn paint_state_lazy_growth_and_scale_vecs_stay_zero_cap_until_needed() {
     assert_eq!(rt.core().paint.row_h.len(), n_growth);
     assert_eq!(rt.core().paint.row_mask.len(), n_growth);
     assert!(rt.core().paint.row_h_at(list_idx) >= 0.0, "growth stack publishes its row_h");
+}
+#[test]
+fn scaled_capture_preserves_empty_drawn_scale_and_keep_copy_materializes_lazily() {
+    let mut rt = Runtime::new(
+        (),
+        |_, _| col().size(200.0, 200.0).child(el().key("card").size(80.0, 40.0)),
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(rt.core().paint.drawn_scale.is_empty());
+    assert_eq!(rt.core().paint.drawn_scale.capacity(), 0);
+
+    let _scaled = rt
+        .paint_subtree_at_scale("card", 2.0)
+        .expect("2x subtree capture must succeed");
+    assert!(
+        rt.core().paint.drawn_scale.is_empty(),
+        "isolated 2x scaled capture must restore empty drawn_scale",
+    );
+
+    // `copy_kept_drawn_scale` keeps destination empty on all-1.0 slices and materializes
+    // `[1.0; n]` on the first non-unit copied scale.
+    let mut paint = PaintState::new();
+    paint.drawn.resize(6, [0.0; 4]);
+    paint.keep.drawn_scale = vec![1.0, 1.0, 0.5, 0.25, 1.0, 1.0];
+    paint.copy_kept_drawn_scale(0, 0, 2);
+    assert!(paint.drawn_scale.is_empty());
+    paint.copy_kept_drawn_scale(2, 2, 2);
+    assert_eq!(paint.drawn_scale, vec![1.0, 1.0, 0.5, 0.25, 1.0, 1.0]);
 }

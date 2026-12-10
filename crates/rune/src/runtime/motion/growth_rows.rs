@@ -67,7 +67,7 @@ impl RuntimeCore {
     }
 
     /// Fills `row_dy`, `row_h` and `row_mask` for this frame's nodes. Leaves all three
-    /// vectors empty (zero capacity) whenever no `GrowthSpec` stack is active in the frame.
+    /// vectors empty (`len == 0`, never allocating until a `GrowthSpec` stack is active).
     pub(in crate::runtime) fn place_growth_rows(&mut self) {
         let n_nodes = self.tree.nodes.len();
         self.paint.row_dy.clear();

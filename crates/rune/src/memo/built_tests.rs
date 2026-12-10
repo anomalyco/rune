@@ -4,7 +4,7 @@ use super::*;
 use crate::el::portal::scan_portal_flags;
 use crate::memo::retained::RetainedRegion;
 use crate::text::Span;
-use crate::{Cx, El, Pixels, TextEdit, TextStyle, col, el, text, text_input};
+use crate::{Cx, El, NativeSurface, Pixels, SurfaceFit, TextEdit, TextStyle, col, el, text, text_input};
 
 fn oracle_has_path_bind(e: &El) -> bool {
     e.cold.get().is_some_and(|c| {
@@ -210,4 +210,65 @@ fn single_pass_seal_shrinks_doubling_slack_and_prekeys_text_shapes() {
     assert_eq!(expanded.children.len(), 2);
     assert_eq!(expanded.children[0].key.as_deref(), Some("nested"));
     assert_eq!(expanded.children[1].key.as_deref(), Some("extra"));
+}
+#[test]
+fn single_pass_seal_handles_nested_memo_extended_duplicate_keys_and_surfaces() {
+    let surf = NativeSurface::new();
+
+    // Nested memo carrying a NativeSurface inside a parent memo propagates `has_surface` and
+    // `max_subtree_bytes` without double-counting the nested child's `own_bytes`.
+    let (child_built, child_key) = Built::new(
+        col()
+            .key("child-memo")
+            .child(el().key("video").size(32.0, 32.0).native_surface(&surf, SurfaceFit::Fill))
+            .child(text("x".repeat(4096)).key("payload")),
+        2.0,
+        false,
+        None,
+    );
+    assert!(child_built.has_surface);
+    assert!(child_built.children.has_surface);
+
+    let parent_el = col()
+        .key("parent")
+        .child(child_built.placeholder(child_key))
+        .child(text("sibling").key("sib"));
+    assert_built_matches_oracle(parent_el.clone(), 2.0, "nested-memo-with-surface");
+    let (parent_built, _) = Built::new(parent_el, 2.0, false, None);
+    assert!(parent_built.has_surface);
+    assert!(parent_built.children.has_surface);
+    assert!(parent_built.reusable);
+    assert!(parent_built.max_subtree_bytes >= child_built.own_bytes);
+    assert!(
+        parent_built.own_bytes < child_built.own_bytes,
+        "parent memo must not double-count nested memo subtree bytes ({} vs {})",
+        parent_built.own_bytes,
+        child_built.own_bytes,
+    );
+
+    // Surface inside a portal entry also sets `has_surface`.
+    let portal_surf = col().child(
+        el().key("trigger")
+            .portal("layer", el().size(16.0, 16.0).native_surface(&surf, SurfaceFit::Fit)),
+    );
+    assert_built_matches_oracle(portal_surf.clone(), 1.0, "portal-surface");
+    let (portal_surf_built, _) = Built::new(portal_surf, 1.0, false, None);
+    assert!(portal_surf_built.has_surface);
+    assert!(portal_surf_built.has_portal);
+
+    // Extended memo placeholder whose own child collides with a key inside `Shared::children`
+    // must flag `duplicate_keys` and disable flatten reuse.
+    let (ext_inner, ext_key) = Built::new(
+        col().key("ext-host").child(el().key("dup")),
+        1.0,
+        false,
+        None,
+    );
+    assert!(!ext_inner.children.duplicate_keys);
+    let extended_with_dup = col().child(ext_inner.placeholder(ext_key).child(el().key("dup")));
+    assert_built_matches_oracle(extended_with_dup.clone(), 1.0, "extended-placeholder-dup");
+    let (ext_built, _) = Built::new(extended_with_dup, 1.0, false, None);
+    assert!(ext_built.children.duplicate_keys);
+    assert!(!ext_built.children.reusable);
+    assert!(!ext_built.reusable);
 }

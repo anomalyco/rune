@@ -9,7 +9,7 @@ use crate::El;
 pub(in crate::memo) const CLOSURE_BOX_BYTES: usize = 64;
 
 #[inline]
-pub(super) fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
+fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
@@ -62,7 +62,7 @@ impl SealFlags {
     }
 
     #[inline(always)]
-    fn set(&mut self, flag: Self, on: bool) {
+    fn insert_if(&mut self, flag: Self, on: bool) {
         if on {
             self.0 |= flag.0;
         }
@@ -245,20 +245,20 @@ fn cold_heap_bytes(c: &crate::el::ElCold) -> usize {
 fn scan_portal_content_flags(el: &El) -> SealFlags {
     let mut flags = SealFlags::EMPTY;
     if own_has_pixels(el) {
-        flags.set(SealFlags::HAS_PIXELS, true);
+        flags.insert_if(SealFlags::HAS_PIXELS, true);
     }
     if el.vis.cold.get().is_some_and(|v| v.surface.is_some()) {
-        flags.set(SealFlags::HAS_SURFACE, true);
+        flags.insert_if(SealFlags::HAS_SURFACE, true);
     }
     if let Some(c) = el.cold.get() {
         if c.input.as_ref().is_some_and(|i| i.edit.focused) {
-            flags.set(SealFlags::FOCUSED_INPUT, true);
+            flags.insert_if(SealFlags::FOCUSED_INPUT, true);
         }
         if c.on_path.is_some() {
-            flags.set(SealFlags::HAS_PATH_BIND, true);
+            flags.insert_if(SealFlags::HAS_PATH_BIND, true);
         }
         if c.retained.is_some() {
-            flags.set(SealFlags::HAS_RETAINED, true);
+            flags.insert_if(SealFlags::HAS_RETAINED, true);
         }
         if let Some(p) = c.portal.as_deref() {
             for entry in &p.portals {
@@ -267,11 +267,11 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
         }
     }
     if let Some(m) = el.memo_children() {
-        flags.set(SealFlags::FOCUSED_INPUT, m.focused_input);
-        flags.set(SealFlags::HAS_PATH_BIND, m.has_path_bind);
-        flags.set(SealFlags::HAS_PIXELS, m.has_pixels);
-        flags.set(SealFlags::HAS_SURFACE, m.has_surface);
-        flags.set(SealFlags::HAS_RETAINED, m.has_retained);
+        flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
+        flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
+        flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
+        flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
     }
     for child in &el.children {
         flags = flags.union(scan_portal_content_flags(child));
@@ -368,24 +368,24 @@ pub(super) fn seal_memo_el(
         bytes = bytes.saturating_add(k.len());
     }
     if let Some(m) = el.memo_children() {
-        flags.set(SealFlags::FOCUSED_INPUT, m.focused_input);
-        flags.set(SealFlags::DUPLICATE_KEYS, m.duplicate_keys);
-        flags.set(SealFlags::HAS_PORTAL, m.has_portal);
-        flags.set(SealFlags::HAS_OVERLAY_TARGET, m.has_overlay_target);
-        flags.set(SealFlags::NOT_REUSABLE, !m.reusable || m.duplicate_keys);
-        flags.set(SealFlags::HAS_PATH_BIND, m.has_path_bind);
-        flags.set(SealFlags::HAS_PIXELS, m.has_pixels);
-        flags.set(SealFlags::HAS_SURFACE, m.has_surface);
-        flags.set(SealFlags::HAS_RETAINED, m.has_retained);
+        flags.insert_if(SealFlags::FOCUSED_INPUT, m.focused_input);
+        flags.insert_if(SealFlags::DUPLICATE_KEYS, m.duplicate_keys);
+        flags.insert_if(SealFlags::HAS_PORTAL, m.has_portal);
+        flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, m.has_overlay_target);
+        flags.insert_if(SealFlags::NOT_REUSABLE, !m.reusable || m.duplicate_keys);
+        flags.insert_if(SealFlags::HAS_PATH_BIND, m.has_path_bind);
+        flags.insert_if(SealFlags::HAS_PIXELS, m.has_pixels);
+        flags.insert_if(SealFlags::HAS_SURFACE, m.has_surface);
+        flags.insert_if(SealFlags::HAS_RETAINED, m.has_retained);
     }
     if let Some(t) = el.text.as_deref() {
         if t.redacted {
-            flags.set(SealFlags::NOT_REUSABLE, true);
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if let Some(tc) = t.cold.get()
             && tc.pills.iter().any(crate::text::PillChip::has_image)
         {
-            flags.set(SealFlags::HAS_PIXELS, true);
+            flags.insert_if(SealFlags::HAS_PIXELS, true);
         }
         let text_shared = shared.is_some_and(|r| {
             matches!((&el.text, &r.text), (Some(a), Some(b)) if crate::cold::SharedBox::ptr_eq(a, b))
@@ -413,10 +413,10 @@ pub(super) fn seal_memo_el(
     }
     if let Some(vc) = el.vis.cold.get() {
         if vc.pixels.is_some() || vc.image_menu.is_some() {
-            flags.set(SealFlags::HAS_PIXELS, true);
+            flags.insert_if(SealFlags::HAS_PIXELS, true);
         }
         if vc.surface.is_some() {
-            flags.set(SealFlags::HAS_SURFACE, true);
+            flags.insert_if(SealFlags::HAS_SURFACE, true);
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.vis.cold, &r.vis.cold)) {
             bytes = bytes.saturating_add(std::mem::size_of_val(vc));
@@ -424,7 +424,7 @@ pub(super) fn seal_memo_el(
     }
     if let Some(h) = el.handlers.get() {
         if h.modal.is_some() {
-            flags.set(SealFlags::NOT_REUSABLE, true);
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if !shared.is_some_and(|r| crate::cold::Cold::ptr_eq(&el.handlers, &r.handlers)) {
             bytes = bytes.saturating_add(handlers_heap_bytes(h));
@@ -442,25 +442,25 @@ pub(super) fn seal_memo_el(
             && !c.a11y.secure
             && c.input.as_ref().is_none_or(|i| !i.edit.is_secure());
         if !cold_reusable {
-            flags.set(SealFlags::NOT_REUSABLE, true);
+            flags.insert_if(SealFlags::NOT_REUSABLE, true);
         }
         if c.on_path.is_some() {
-            flags.set(SealFlags::HAS_PATH_BIND, true);
+            flags.insert_if(SealFlags::HAS_PATH_BIND, true);
         }
         if c.retained.is_some() {
-            flags.set(SealFlags::HAS_RETAINED, true);
+            flags.insert_if(SealFlags::HAS_RETAINED, true);
         }
         if let Some(inp) = c.input.as_deref() {
             if inp.edit.focused {
-                flags.set(SealFlags::FOCUSED_INPUT, true);
+                flags.insert_if(SealFlags::FOCUSED_INPUT, true);
             }
             if inp.has_pixel_closures() {
-                flags.set(SealFlags::HAS_PIXELS, true);
+                flags.insert_if(SealFlags::HAS_PIXELS, true);
             }
         }
         if let Some(p) = c.portal.as_deref() {
-            flags.set(SealFlags::HAS_PORTAL, !p.portals.is_empty());
-            flags.set(SealFlags::HAS_OVERLAY_TARGET, p.overlay_target.is_some());
+            flags.insert_if(SealFlags::HAS_PORTAL, !p.portals.is_empty());
+            flags.insert_if(SealFlags::HAS_OVERLAY_TARGET, p.overlay_target.is_some());
         }
         if !cold_shared {
             bytes = bytes
@@ -475,7 +475,7 @@ pub(super) fn seal_memo_el(
     {
         let shared_kids: &[El] = el.memo_children().map_or(&[], |m| &m.children);
         if !crate::input::key_diagnostics::unique(shared_kids, &el.children, hashes) {
-            flags.set(SealFlags::DUPLICATE_KEYS, true);
+            flags.insert_if(SealFlags::DUPLICATE_KEYS, true);
         }
     }
 

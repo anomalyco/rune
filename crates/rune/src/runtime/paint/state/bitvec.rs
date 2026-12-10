@@ -255,7 +255,7 @@ impl PaintState {
     }
 
     /// Materializes `row_dy`, `row_h`, and `row_mask` for `n_nodes` on the first active growth
-    /// stack in the frame; stays empty (0 capacity) when zero `GrowthSpec` stacks are active.
+    /// stack in the frame; stays empty (`len == 0`, unallocated until first use) otherwise.
     #[inline]
     pub(in crate::runtime) fn ensure_growth_rows(&mut self, n_nodes: usize) {
         if self.row_dy.is_empty() && n_nodes > 0 {

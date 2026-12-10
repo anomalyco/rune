@@ -208,7 +208,7 @@ fn a_fold_feathers_its_edge_shutting_too() {
     let group = |rt: &Runtime<bool>| rt.tree.nodes.iter().position(|n| n.named("group")).unwrap();
     let masks: Vec<f32> = (0..60).map(|_| {
         rt.frame(1.0 / 120.0);
-        rt.paint.row_mask[group(&rt)]
+        rt.paint.row_mask_at(group(&rt))
     }).collect();
     let peak = masks.iter().copied().fold(0.0, f32::max);
     assert!((peak - 16.0).abs() < 1e-3, "shutting, the moving edge feathers {peak} pt deep: {masks:?}");

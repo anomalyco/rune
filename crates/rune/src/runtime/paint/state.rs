@@ -70,7 +70,8 @@ pub(crate) struct PaintState {
     /// Frame requested by scale settling or pixel snapping in the last paint.
     pub(super) scale_frame: Option<AnotherFrame>,
     /// Per node index this frame: presented row top dy, row height override, and bottom feather
-    /// mask. Empty unless a `GrowthSpec` stack is active this frame (`row_*_at` returns defaults).
+    /// mask. Empty (`len == 0`, allocated lazily on first active `GrowthSpec` stack; `row_*_at`
+    /// returns defaults when empty).
     pub(in crate::runtime) row_dy: Vec<f32>,
     pub(in crate::runtime) row_h: Vec<f32>,
     pub(in crate::runtime) row_mask: Vec<f32>,
@@ -78,7 +79,8 @@ pub(crate) struct PaintState {
     /// `withheld` and `rewrap` never pull the bottom feather upward over already-revealed ink.
     pub(in crate::runtime) edge_top: HashMap<NodeId, f32>,
     /// The scale each node's text drew at (its own and its ancestors'), for text hit tests.
-    /// Empty unless a non-unit scale (`!= 1.0`) painted this frame (`drawn_scale_at` returns `1.0`).
+    /// Empty (`len == 0`, allocated lazily on first non-unit scale `!= 1.0`; `drawn_scale_at`
+    /// returns `1.0` when empty).
     pub(crate) drawn_scale: Vec<f32>,
     /// Per node: it drew inside its clip and the window in the last build (1 bit per node).
     pub(super) seen: BitVec,
