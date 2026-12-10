@@ -1,0 +1,329 @@
+//! Unit tests for [`VirtualWindowCertificate`] `O(1)` admission, remount-edge bounds,
+//! `on_visible_rows` boundary preservation, and presenter `BeginPose` / re-arm validation.
+
+use rune_motion::{NodeId, Vec2};
+
+use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
+use crate::geom::{PopulatedRange, PresentRect};
+use crate::pose::{
+    ArmedPoseLayer, PaintedCoverage, PoseFastPathEffect, PoseFastPathEvent, PoseFastPathState,
+    PoseFrameInput, PoseRejectReason, PoseTelemetry, step_pose_fast_path,
+};
+use crate::types::{
+    CompositingMode, DeviceGeneration, FrameId, RetainedLayerId, SceneGeneration, ScrollConfig,
+    SurfaceGeneration, TargetGeneration,
+};
+use crate::virtual_window::{
+    POSE_MAX_REARM_COMMITS, POSE_VIRTUAL_REBASE_LIMIT_PT, VirtualWindowCertificate,
+};
+
+fn sample_cert() -> VirtualWindowCertificate {
+    // 400 rows * 30pt = 12,000pt list inside a 200x150 viewport (`scroll_max_y = 11,850`).
+    // Mounted rows: 90..115 -> [2,700, 3,450] (overscan 2.0 vp = 300pt each side around [3,000, 3,150]).
+    // `edge_vp = 1.75` -> `edge_pt = 262.5`:
+    //   `!needs_window` requires `list_offset >= 2,700 + 262.5 = 2,962.5`
+    //   and `list_offset + 150 <= 3,450 - 262.5 = 3,187.5` -> `list_offset <= 3,037.5`!
+    VirtualWindowCertificate {
+        owner_node: NodeId(10),
+        list_node: NodeId(11),
+        commit_gen: 3,
+        nodes_gen: 5,
+        keys_gen: 1,
+        layout_gen: 2,
+        extents_gen: 2,
+        total_rows: 400,
+        mounted_start: 90,
+        mounted_end: 115,
+        content_origin: Vec2::new(20.0, 40.0),
+        viewport: PresentRect::new(0.0, 0.0, 320.0, 240.0),
+        dpi_scale: 2.0,
+        list_top_pt: 0.0,
+        list_pad_top_pt: 0.0,
+        list_viewport_pt: 150.0,
+        scroll_max_y_pt: 11_850.0,
+        max_list_offset_pt: 11_850.0,
+        edge_pt: 262.5,
+        mounted_start_end_pt: 2_700.0,
+        mounted_end_start_pt: 3_450.0,
+        painted_interval: PopulatedRange::vertical(2_700.0, 3_450.0),
+        has_visible_rows_observer: false,
+        observed_visible_start: 0,
+        observed_visible_end: 0,
+        visible_offset_min_pt: f64::NEG_INFINITY,
+        visible_offset_max_excl_pt: f64::INFINITY,
+        visible_bottom_min_excl_pt: f64::NEG_INFINITY,
+        visible_bottom_max_incl_pt: f64::INFINITY,
+    }
+}
+
+#[test]
+fn certificate_enforces_both_painted_interval_and_remount_edge_bounds() {
+    let cert = sample_cert();
+    let vp_size = Vec2::new(200.0, 150.0);
+    assert!(cert.validate_static(NodeId(10), PresentRect::new(0.0, 0.0, 320.0, 240.0), 2.0));
+    assert!(!cert.validate_static(NodeId(99), PresentRect::new(0.0, 0.0, 320.0, 240.0), 2.0));
+
+    // Inside `[2962.5, 3037.5]` (`0.25` vp safe window either side of `3,000.0`) -> admits!
+    assert!(cert.admits_scroll_offset(0.0, 3_000.0, vp_size));
+    assert!(cert.admits_scroll_offset(0.0, 2_962.5, vp_size));
+    assert!(cert.admits_scroll_offset(0.0, 3_037.5, vp_size));
+
+    // Even though `[2700, 3450]` is painted (`2_900 + 150 <= 3_450`), `2_962.0` crosses `edge_pt`
+    // (`needs_window == true`) and MUST reject so normal virtual refill runs on time!
+    assert!(!cert.admits_scroll_offset(0.0, 2_962.0, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, 3_038.0, vp_size));
+
+    // Conversely, if glyph/leaf culling shrank `painted_interval.max_y` to `3,165.0` (tighter than
+    // `3,037.5 + 150 = 3,187.5`), `3,020.0` MUST reject even though `!needs_window` holds!
+    let mut tighter_paint = cert;
+    tighter_paint.painted_interval = PopulatedRange::vertical(2_700.0, 3_165.0);
+    assert!(tighter_paint.admits_scroll_offset(0.0, 3_014.0, vp_size));
+    assert!(!tighter_paint.admits_scroll_offset(0.0, 3_020.0, vp_size));
+
+    // Rejects horizontal drift, non-finite, negative/overscrolled, and rebased (`>= 2^17`) offsets.
+    assert!(!cert.admits_scroll_offset(4.0, 3_000.0, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, f64::NAN, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, -2.0, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, POSE_VIRTUAL_REBASE_LIMIT_PT, vp_size));
+}
+
+#[test]
+fn certificate_with_header_offset_and_visible_rows_observer_stops_at_row_boundary() {
+    // List starts below a 50pt static header (`list_top_pt = 50.0`), with 80pt tall bands inside a
+    // 150pt viewport. At `scroll_y = 65.0` -> `list_offset = 15.0` (`[15, 165]` intersects bands
+    // `0` `[0, 80]`, `1` `[80, 160]`, and `2` `[160, 240]` -> `visible_range = 0..3`).
+    let mut cert = sample_cert();
+    cert.mounted_start = 0;
+    cert.mounted_end = 10;
+    cert.list_top_pt = 50.0;
+    cert.mounted_start_end_pt = 0.0;
+    cert.mounted_end_start_pt = 800.0;
+    cert.painted_interval = PopulatedRange::vertical(0.0, 850.0);
+    cert.has_visible_rows_observer = true;
+    cert.observed_visible_start = 0;
+    cert.observed_visible_end = 3;
+    cert.visible_offset_min_pt = f64::NEG_INFINITY;
+    cert.visible_offset_max_excl_pt = 80.0 - 1e-7;
+    cert.visible_bottom_min_excl_pt = 160.0 + 1e-7;
+    cert.visible_bottom_max_incl_pt = 240.0 - 1e-7;
+
+    let vp_size = Vec2::new(200.0, 150.0);
+    assert!(cert.admits_scroll_offset(0.0, 65.0, vp_size));
+    assert!(cert.admits_scroll_offset(0.0, 129.5, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, 59.0, vp_size));
+    assert!(!cert.admits_scroll_offset(0.0, 130.5, vp_size));
+}
+
+#[test]
+fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
+    let cert = sample_cert();
+    let bounds = PresentRect::new(20.0, 40.0, 200.0, 150.0);
+    let armed = ArmedPoseLayer {
+        layer_id: RetainedLayerId(1),
+        layer_generation: TargetGeneration(1),
+        root_node: NodeId(10),
+        content_key: LayerContentKey(1),
+        scene_gen: SceneGeneration(1),
+        surface_gen: SurfaceGeneration(1),
+        device_gen: DeviceGeneration(1),
+        viewport: cert.viewport,
+        dpi_scale: cert.dpi_scale,
+        base_bounds: bounds,
+        prefix_end: 1,
+        retained_len: 10,
+        total_instances: 12,
+        base_scroll_offset: Vec2::new(0.0, 3_000.0),
+        painted_coverage: PaintedCoverage::proven(
+            cert.painted_interval,
+            PresentRect::from_edges(0.0, 2_700.0, 200.0, 3_450.0),
+            true,
+            0,
+            false,
+        ),
+        virtual_window: Some(cert),
+        atlas_epoch: 1,
+        binding_epoch: 1,
+        last_frame_id: FrameId(1),
+        last_scroll_offset: Vec2::new(0.0, 3_000.0),
+        last_translation: Vec2::ZERO,
+    };
+
+    let mut state = PoseFastPathState::Full;
+    let mut tel = PoseTelemetry::default();
+    assert_eq!(
+        step_pose_fast_path(&mut state, PoseFastPathEvent::Arm(armed), &mut tel),
+        PoseFastPathEffect::None
+    );
+
+    let make_input = |fid: u64, off_y: f32| PoseFrameInput {
+        frame_id: FrameId(fid),
+        scene_gen: SceneGeneration(1),
+        surface_gen: SurfaceGeneration(1),
+        device_gen: DeviceGeneration(1),
+        viewport: cert.viewport,
+        dpi_scale: cert.dpi_scale,
+        target_size_px: [640, 480],
+        atlas_epoch: 1,
+        binding_epoch: 1,
+        sample: crate::frame::LayerSample {
+            id: RetainedLayerId(1),
+            content_id: Some(1),
+            generation: TargetGeneration(1),
+            local_bounds: bounds,
+            screen_bounds: bounds,
+            clip_rect: cert.viewport,
+            visible_bounds: Some(bounds),
+            translation: Vec2::ZERO,
+            snapped_translation: Vec2::ZERO,
+            translation_velocity: Vec2::ZERO,
+            scroll_offset: Vec2::new(0.0, off_y),
+            snapped_scroll_offset: Vec2::new(0.0, off_y),
+            scroll_velocity: Vec2::ZERO,
+            populated_scroll: Some(PopulatedRange::vertical(0.0, 12_000.0)),
+            clamped_edges: crate::geom::ClampedEdges::NONE,
+            opacity: 1.0,
+            compositing: CompositingMode::Direct,
+            has_active_motion: false,
+            pinned_for_composition: false,
+        },
+    };
+
+    assert!(matches!(
+        step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::BeginPose(make_input(2, 3_025.0)),
+            &mut tel,
+        ),
+        PoseFastPathEffect::DrawPose(_)
+    ));
+    let _ = step_pose_fast_path(
+        &mut state,
+        PoseFastPathEvent::SubmitSucceeded {
+            encoded_frame_id: FrameId(2),
+        },
+        &mut tel,
+    );
+
+    assert_eq!(
+        step_pose_fast_path(
+            &mut state,
+            PoseFastPathEvent::BeginPose(make_input(3, 3_045.0)),
+            &mut tel,
+        ),
+        PoseFastPathEffect::RequestFullCommit {
+            authoritative_offset: Some(Vec2::new(0.0, 3_045.0)),
+            residual_delta: Vec2::ZERO,
+            reason: PoseRejectReason::OutsidePaintedCoverage,
+        }
+    );
+
+    let vp = cert.viewport;
+    let mut bridge =
+        crate::bridge::PresentBridge::new(vp, 2.0, true, false, rune_core::time::now());
+    let spec = RetainedLayerSpec::new(RetainedLayerId(1)).with_scroll(ScrollConfig::vertical(
+        PopulatedRange::vertical(0.0, 12_000.0),
+        3_000.0,
+    ));
+    let inst = rune_paint::Instance {
+        rect: [40.0, 80.0, 400.0, 60.0],
+        clip: rune_paint::NO_CLIP,
+        params: [0.0, rune_paint::KIND_RECT, 0.0, 0.0],
+        ..bytemuck::Zeroable::zeroed()
+    };
+    let content = RetainedLayerContent {
+        key: LayerContentKey(1),
+        layer_id: RetainedLayerId(1),
+        root_node: NodeId(10),
+        base_bounds: bounds,
+        base_clip: vp,
+        base_scroll_offset: Vec2::new(0.0, 3_000.0),
+        dpi_scale: 2.0,
+        instances: vec![inst].into(),
+        marks: None,
+        z_slot: 0,
+        surface_slot: 0,
+        hit_slot: 0,
+        wheel_slot: 0,
+        help_slot: 0,
+        overlay_slot: 0,
+        overlay_occluders: Vec::new(),
+        occluders_overflowed: false,
+        targets: Vec::new(),
+        wheel_targets: Vec::new(),
+        help_targets: Vec::new(),
+        overlay_local_rects: Vec::new(),
+        glyph_pages_mask: 0,
+        painted_coverage: armed.painted_coverage,
+        virtual_window: Some(cert),
+        content_hash: 1,
+    };
+    bridge
+        .frame_captures
+        .push(crate::bridge::CapturedLayer::Eligible {
+            spec: Box::new(spec),
+            content: Box::new(content),
+        });
+    let f1 = bridge.commit_captures(vp, 2.0, 0.0).unwrap();
+    let (mut ib, mut mb, mut ob) = (Vec::new(), Vec::new(), Vec::new());
+    bridge.save_base_and_composite(
+        &f1,
+        &mut ib,
+        &mut mb,
+        &mut ob,
+        false,
+        core::iter::empty(),
+        core::iter::empty(),
+        core::iter::empty(),
+    );
+    let (armed_b, _) = bridge.plan_arm_single_layer(&f1, [640, 480], 1, 1).unwrap();
+    let _ = bridge.commit_armed_pose(armed_b);
+    assert!(!bridge.wants_lazy_pose_arm());
+
+    let _ = bridge.send_property(
+        crate::patch::PropertyUpdate::ScrollDelta {
+            id: RetainedLayerId(1),
+            delta: Vec2::new(0.0, 50.0),
+        },
+        0.016,
+    );
+    let mut ov = Vec::new();
+    assert_eq!(
+        bridge.try_begin_pose_frame(0.016, vp, 2.0, [640, 480], 1, 1, &mut ov),
+        Err(PoseRejectReason::OutsidePaintedCoverage)
+    );
+    assert!(
+        bridge.wants_lazy_pose_arm(),
+        "OutsidePaintedCoverage handoff must arm bounded same-gesture re-arm"
+    );
+
+    for step in 1..=POSE_MAX_REARM_COMMITS {
+        bridge.save_base_and_composite(
+            &f1,
+            &mut ib,
+            &mut mb,
+            &mut ob,
+            false,
+            core::iter::empty(),
+            core::iter::empty(),
+            core::iter::empty(),
+        );
+        assert!(
+            bridge.wants_lazy_pose_arm(),
+            "step {step} <= POSE_MAX_REARM_COMMITS must remain pending"
+        );
+    }
+    bridge.save_base_and_composite(
+        &f1,
+        &mut ib,
+        &mut mb,
+        &mut ob,
+        false,
+        core::iter::empty(),
+        core::iter::empty(),
+        core::iter::empty(),
+    );
+    assert!(
+        !bridge.wants_lazy_pose_arm(),
+        "must expire cleanly to Idle after POSE_MAX_REARM_COMMITS commits"
+    );
+}

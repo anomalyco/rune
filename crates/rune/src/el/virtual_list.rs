@@ -151,6 +151,9 @@ pub(crate) struct VirtualList {
     pub mounted: Option<Mounted>,
     /// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
     pinned_fill: PinnedFill,
+    keys_gen: u64,
+    layout_gen: u64,
+    last_committed_geom: Option<(u32, u32, u32, u32)>,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -403,9 +406,11 @@ impl VirtualList {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, extents: RowExtentIndex) {
+    fn finish_rekey(&mut self, keys: Vec<String>, places: Places, measured: Vec<Option<f32>>, known: Vec<Option<f32>>, estimates: Vec<Option<f32>>, row_no_anchor: Vec<bool>, born: Vec<u64>, mut extents: RowExtentIndex) {
+        extents.advance_extents_gen_from(self.extents.extents_gen());
         self.places = places; self.measured = measured; self.known = known; self.estimates = estimates; self.row_no_anchor = row_no_anchor; self.born = born;
         self.keys = keys; self.extents = extents;
+        self.keys_gen = self.keys_gen.wrapping_add(1); self.layout_gen = self.layout_gen.wrapping_add(1);
         self.heights_cache.clear_stamp(); self.heights_cache.clear_reconcile(); self.recount_height_layers(); self.reported_visible = None;
         #[cfg(debug_assertions)]
         { self.append_only_fast = false; }
@@ -433,12 +438,14 @@ impl VirtualList {
     pub(crate) fn set_overscan(&mut self, override_vp: Option<(f32, f32)>) -> bool {
         let changed = self.overscan_override != override_vp;
         self.overscan_override = override_vp;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
     }
 
     pub(crate) fn set_sticky_headers(&mut self, headers: Option<Rc<[usize]>>) -> bool {
         let changed = self.sticky_headers != headers;
         self.sticky_headers = headers;
+        if changed { self.layout_gen = self.layout_gen.wrapping_add(1); }
         changed
     }
 
@@ -659,18 +666,18 @@ impl VirtualList {
         let rows = self.row_count();
         let total = self.prefix(rows);
         let (start, end) = (row_range.start.min(rows), row_range.end.max(row_range.start).min(rows));
-        self.range = self.item_range_of_rows(start..end);
-        self.before_f64 = self.prefix(start);
-        self.after_f64 = if start < end { (total - self.row_end(end)).max(0.0) } else { (total - self.before_f64).max(0.0) };
+        let next_range = self.item_range_of_rows(start..end);
+        let next_before = self.prefix(start);
+        let next_after = if start < end { (total - self.row_end(end)).max(0.0) } else { (total - next_before).max(0.0) };
+        let prev = (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits(), self.pinned_header);
+        self.range = next_range;
+        (self.before_f64, self.after_f64) = (next_before, next_after);
         (self.before, self.after) = (self.before_f64 as f32, self.after_f64 as f32);
-        if self.should_rebase() {
-            self.layout_origin = self.before_f64;
-            self.tail_omitted = self.after_f64;
-        } else {
-            self.layout_origin = 0.0;
-            self.tail_omitted = 0.0;
-        }
+        (self.layout_origin, self.tail_omitted) = if self.should_rebase() { (self.before_f64, self.after_f64) } else { (0.0, 0.0) };
         self.pinned_header = if self.uses_growth_rows() { self.compute_pinned_header() } else { None };
+        if prev != (self.range.clone(), self.before_f64.to_bits(), self.after_f64.to_bits(), self.layout_origin.to_bits(), self.tail_omitted.to_bits(), self.pinned_header) {
+            self.layout_gen = self.layout_gen.wrapping_add(1);
+        }
     }
 
     fn anchor_at(&self, offset: f64) -> Option<(String, f64)> {

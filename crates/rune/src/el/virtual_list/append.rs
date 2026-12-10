@@ -138,6 +138,7 @@ impl VirtualList {
         } else {
             self.extents.append_default(added_rows);
         }
+        self.keys_gen = self.keys_gen.wrapping_add(1);
         self.keys_fresh = true;
         self.held = held;
         self.reported_visible = None;

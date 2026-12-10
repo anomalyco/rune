@@ -91,6 +91,12 @@ impl Fill {
         self.wake.is_some_and(|(_, due)| now >= due)
     }
 
+    /// Whether an incremental overscan fill run is currently active, waiting, or stalled.
+    #[inline]
+    pub(in crate::runtime) fn is_active(&self) -> bool {
+        !matches!(self.state, State::Idle) || self.wake.is_some()
+    }
+
     /// Arms this fill's deadline at `due` for `attempt`.
     fn arm(&mut self, attempt: Attempt, due: f64) {
         self.wake = Some((attempt, due));

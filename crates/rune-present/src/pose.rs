@@ -12,6 +12,7 @@ use super::types::{
     CompositingMode, DeviceGeneration, FrameId, RetainedLayerId, SceneGeneration,
     SurfaceGeneration, TargetGeneration, sanitize_scale,
 };
+use super::virtual_window::VirtualWindowCertificate;
 
 /// Phase 1 resource bound: at most one armed retained pose layer per window.
 pub const POSE_MAX_ARMED_LAYERS: usize = 1;
@@ -353,6 +354,7 @@ pub struct ArmedPoseLayer {
     pub total_instances: u32,
     pub base_scroll_offset: Vec2,
     pub painted_coverage: PaintedCoverage,
+    pub virtual_window: Option<VirtualWindowCertificate>,
     pub atlas_epoch: u64,
     pub binding_epoch: u64,
     pub last_frame_id: FrameId,
@@ -785,5 +787,6 @@ fn validate_pose_input(
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
     }
+    armed.validate_virtual_sample(input)?;
     Ok(())
 }

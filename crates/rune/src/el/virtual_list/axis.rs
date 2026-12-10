@@ -344,7 +344,10 @@ impl super::VirtualList {
         self.heights_cache.measured_count = 0;
         self.heights_cache.known_count = 0;
         self.heights_cache.estimates_count = 0;
+        let prev_ext_gen = self.extents.extents_gen();
         self.extents = super::RowExtentIndex::with_gap(rows, f64::from(self.estimate), f64::from(self.gap));
+        self.extents.advance_extents_gen_from(prev_ext_gen);
+        self.layout_gen = self.layout_gen.wrapping_add(1);
         self.reported_visible = None;
         true
     }

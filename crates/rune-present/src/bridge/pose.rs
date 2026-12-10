@@ -13,6 +13,18 @@ use crate::pose::{
     PoseTelemetry, compute_pose_projection, outer_clip_to_integer_scissor, step_pose_fast_path,
 };
 use crate::types::{CompositingMode, FrameId, sanitize_scale};
+use crate::virtual_window::POSE_MAX_REARM_COMMITS;
+
+/// Explicit bounded lazy/same-gesture arming request state machine on [`PresentBridge`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LazyPoseArmRequest {
+    #[default]
+    Idle,
+    Pending {
+        remaining_commits: u8,
+        requested_at_rev: u64,
+    },
+}
 
 impl OpenRetainedCapture {
     /// Narrows `proven_interval` strictly away from an omitted/unpainted device-pixel rectangle
@@ -134,20 +146,70 @@ impl PresentBridge {
     /// gesture targeted an eligible unarmed retained viewport.
     #[inline]
     pub fn request_lazy_pose_arm(&mut self) {
-        self.wants_lazy_pose_arm = true;
+        self.lazy_pose_arm = LazyPoseArmRequest::Pending {
+            remaining_commits: POSE_MAX_REARM_COMMITS,
+            requested_at_rev: self.base_stream_rev,
+        };
+    }
+
+    /// Carries a bounded same-gesture re-arm request across up to [`POSE_MAX_REARM_COMMITS`]
+    /// full/refill commits after an in-gesture painted-coverage or virtual-window handoff.
+    #[inline]
+    pub fn request_same_gesture_rearm(&mut self) {
+        self.request_lazy_pose_arm();
+    }
+
+    /// Clears any pending lazy or same-gesture pose arming request.
+    #[inline]
+    pub fn clear_lazy_pose_arm(&mut self) {
+        self.lazy_pose_arm = LazyPoseArmRequest::Idle;
+    }
+
+    /// Advances the bounded same-gesture re-arm budget by one committed base-stream revision.
+    #[inline]
+    pub(super) fn note_rearm_commit_advanced(&mut self) {
+        if let LazyPoseArmRequest::Pending {
+            remaining_commits,
+            requested_at_rev,
+        } = self.lazy_pose_arm
+            && self.base_stream_rev != requested_at_rev.wrapping_add(1)
+        {
+            self.lazy_pose_arm = if remaining_commits > 1 {
+                LazyPoseArmRequest::Pending {
+                    remaining_commits: remaining_commits - 1,
+                    requested_at_rev,
+                }
+            } else {
+                LazyPoseArmRequest::Idle
+            };
+        }
     }
 
     /// Returns `true` when a wheel/trackpad scroll gesture has requested lazy GPU pose arming.
     #[inline]
     pub fn wants_lazy_pose_arm(&self) -> bool {
-        self.wants_lazy_pose_arm
+        matches!(
+            self.lazy_pose_arm,
+            LazyPoseArmRequest::Pending {
+                remaining_commits,
+                ..
+            } if remaining_commits > 0
+        )
     }
 
-    /// Records that host arming was attempted for the current `base_stream_rev`.
+    /// Records that host arming succeeded/staged for the current `base_stream_rev`.
     #[inline]
     pub fn mark_arm_attempted_for_current_rev(&mut self) {
         self.last_arm_attempted_rev = self.base_stream_rev;
-        self.wants_lazy_pose_arm = false;
+        self.lazy_pose_arm = LazyPoseArmRequest::Idle;
+    }
+
+    /// Records that `plan_arm_single_layer` deferred arming on the current `base_stream_rev`
+    /// (e.g. while budgeted virtual overscan fill is still in flight) without dropping the
+    /// bounded same-gesture re-arm request for subsequent refill commits.
+    #[inline]
+    pub fn note_arm_deferred_for_current_rev(&mut self) {
+        self.last_arm_attempted_rev = self.base_stream_rev;
     }
 
     /// Consumes whether a completed pose-only scroll burst needs a trailing hover refresh.
@@ -226,6 +288,23 @@ impl PresentBridge {
         {
             return Err(PoseRejectReason::OutsidePaintedCoverage);
         }
+        if let Some(cert) = &content.virtual_window {
+            if !cert.validate_static(content.root_node, frame.viewport, frame.dpi_scale) {
+                return Err(PoseRejectReason::GenerationMismatch);
+            }
+            let vp_size = sample.local_bounds.size();
+            if !cert.admits_scroll_offset(
+                f64::from(sample.scroll_offset.x),
+                f64::from(sample.scroll_offset.y),
+                vp_size,
+            ) || !cert.admits_scroll_offset(
+                f64::from(sample.snapped_scroll_offset.x),
+                f64::from(sample.snapped_scroll_offset.y),
+                vp_size,
+            ) {
+                return Err(PoseRejectReason::OutsidePaintedCoverage);
+            }
+        }
         let Some(outer_clip_px) = sample_outer_clip_px(sample, frame.viewport, frame.dpi_scale)
         else {
             return Err(PoseRejectReason::EmptyOrClippedOut);
@@ -258,6 +337,7 @@ impl PresentBridge {
             total_instances: total_u32,
             base_scroll_offset: content.base_scroll_offset,
             painted_coverage: content.painted_coverage,
+            virtual_window: content.virtual_window,
             atlas_epoch,
             binding_epoch,
             last_frame_id: frame.frame_id,
@@ -282,7 +362,7 @@ impl PresentBridge {
     /// `[prefix, raw_retained_instances, suffix]`.
     pub fn commit_armed_pose(&mut self, armed: ArmedPoseLayer) -> PoseFastPathEffect {
         self.pending_pose_wheel = false;
-        self.wants_lazy_pose_arm = false;
+        self.lazy_pose_arm = LazyPoseArmRequest::Idle;
         step_pose_fast_path(
             &mut self.pose_state,
             PoseFastPathEvent::Arm(armed),
@@ -355,7 +435,12 @@ impl PresentBridge {
                 }
                 Ok(plan)
             }
-            PoseFastPathEffect::RequestFullCommit { reason, .. } => Err(reason),
+            PoseFastPathEffect::RequestFullCommit { reason, .. } => {
+                if reason == PoseRejectReason::OutsidePaintedCoverage {
+                    self.request_same_gesture_rearm();
+                }
+                Err(reason)
+            }
             PoseFastPathEffect::RetireEncodedPose {
                 encoded_frame_id, ..
             } => {

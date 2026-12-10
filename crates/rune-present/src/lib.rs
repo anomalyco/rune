@@ -37,6 +37,8 @@ mod scene;
 #[cfg(not(target_arch = "wasm32"))]
 mod threaded;
 mod types;
+#[doc(hidden)]
+pub mod virtual_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
@@ -57,6 +59,8 @@ mod recovery_tests;
 mod review_fixes_tests;
 #[cfg(test)]
 mod scene_tests;
+#[cfg(test)]
+mod virtual_window_tests;
 
 pub use composite::append_sampled_layer_instances;
 pub use composite::normalize_outer_clip_checked;
@@ -170,3 +174,6 @@ pub use types::SurfaceGeneration;
 pub use types::TargetGeneration;
 pub use types::TargetId;
 pub use types::composite_isolated_premul;
+pub use virtual_window::POSE_MAX_REARM_COMMITS;
+pub use virtual_window::POSE_VIRTUAL_REBASE_LIMIT_PT;
+pub use virtual_window::VirtualWindowCertificate;

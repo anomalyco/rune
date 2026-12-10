@@ -91,6 +91,7 @@ fn armed_layer(painted: PopulatedRange) -> ArmedPoseLayer {
             0,
             false,
         ),
+        virtual_window: None,
         atlas_epoch: 10,
         binding_epoch: 20,
         last_frame_id: FrameId(1),
@@ -475,6 +476,7 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
             0,
             false,
         ),
+        virtual_window: None,
         content_hash: 1,
     };
     bridge
@@ -642,6 +644,7 @@ fn too_short_painted_interval_never_collapses_into_false_viewport_coverage() {
         overlay_local_rects: Vec::new(),
         glyph_pages_mask: 0,
         painted_coverage: short_y,
+        virtual_window: None,
         content_hash: 2,
     };
     bridge
