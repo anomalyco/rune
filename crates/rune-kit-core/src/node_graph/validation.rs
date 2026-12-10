@@ -128,8 +128,8 @@ pub fn validate_connection(
     }
 
     let (from_ep, from_port, to_ep, to_port) = match port_a.direction {
-        PortDirection::Output => (a.clone(), port_a, b.clone(), port_b),
-        PortDirection::Input => (b.clone(), port_b, a.clone(), port_a),
+        PortDirection::Output => (a, port_a, b, port_b),
+        PortDirection::Input => (b, port_b, a, port_a),
     };
 
     if let (Some(ft), Some(tt)) = (&from_port.data_type, &to_port.data_type)
@@ -138,25 +138,25 @@ pub fn validate_connection(
         return Err(ConnectionError::TypeMismatch { from: ft.clone(), to: tt.clone() });
     }
 
-    if !rules.allow_parallel_edges && edges.iter().any(|e| e.from == from_ep && e.to == to_ep) {
+    if !rules.allow_parallel_edges && edges.iter().any(|e| &e.from == from_ep && &e.to == to_ep) {
         return Err(ConnectionError::DuplicateEdge);
     }
 
     if let Some(limit) = from_port.max_connections
-        && connection_count(edges, &from_ep) >= limit
+        && connection_count(edges, from_ep) >= limit
     {
-        return Err(ConnectionError::PortFull { endpoint: from_ep, limit });
+        return Err(ConnectionError::PortFull { endpoint: from_ep.clone(), limit });
     }
 
     if let Some(limit) = to_port.max_connections
-        && connection_count(edges, &to_ep) >= limit
+        && connection_count(edges, to_ep) >= limit
     {
-        return Err(ConnectionError::PortFull { endpoint: to_ep, limit });
+        return Err(ConnectionError::PortFull { endpoint: to_ep.clone(), limit });
     }
 
     if !rules.allow_cycles && would_create_cycle(edges, &from_ep.node, &to_ep.node) {
         return Err(ConnectionError::WouldCreateCycle);
     }
 
-    Ok(ConnectionRequest { from: from_ep, to: to_ep })
+    Ok(ConnectionRequest { from: from_ep.clone(), to: to_ep.clone() })
 }

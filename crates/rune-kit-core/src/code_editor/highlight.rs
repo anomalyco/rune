@@ -36,9 +36,12 @@ struct SpanEntry {
     id: u64,
     lang: Option<Box<str>>,
     theme_hash: u64,
-    src: String,
+    src: Box<str>,
     spans: Rc<[Span]>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<SpanEntry>() <= 64);
 
 thread_local! {
     // Pure font-independent resolved highlight spans shared across windows; rested once all runtimes rest.
@@ -114,7 +117,7 @@ fn cached_syntax_spans(
     let key = hash_of((0u8, hl_id, lang, theme_hash, code));
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
-            .filter(|e| e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src == code)
+            .filter(|e| e.id == hl_id && e.lang.as_deref() == lang && e.theme_hash == theme_hash && e.src.as_ref() == code)
             .map(|e| e.spans.clone())
     }) {
         return hit;
@@ -132,7 +135,7 @@ fn cached_syntax_spans(
                 id: hl_id,
                 lang: lang.map(Into::into),
                 theme_hash,
-                src: code.to_owned(),
+                src: code.into(),
                 spans: spans.clone(),
             },
             bytes,
@@ -145,7 +148,7 @@ fn cached_custom_spans(id: u64, f: &HighlightSpanFn, code: &str) -> Rc<[Span]> {
     let key = hash_of((1u8, id, code));
     if let Some(hit) = SPAN_CACHE.with_borrow_mut(|c| {
         c.get(&key)
-            .filter(|e| e.id == id && e.lang.is_none() && e.theme_hash == 0 && e.src == code)
+            .filter(|e| e.id == id && e.lang.is_none() && e.theme_hash == 0 && e.src.as_ref() == code)
             .map(|e| e.spans.clone())
     }) {
         return hit;
@@ -162,7 +165,7 @@ fn cached_custom_spans(id: u64, f: &HighlightSpanFn, code: &str) -> Rc<[Span]> {
     SPAN_CACHE.with_borrow_mut(|c| {
         c.insert(
             key,
-            SpanEntry { id, lang: None, theme_hash: 0, src: code.to_owned(), spans: spans.clone() },
+            SpanEntry { id, lang: None, theme_hash: 0, src: code.into(), spans: spans.clone() },
             bytes,
         );
     });

@@ -42,6 +42,7 @@ mod view;
 mod virtual_view;
 
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use rune::{Span, VirtualDocumentCopyRange};
@@ -572,9 +573,41 @@ impl AnsiLog {
             return Vec::new();
         }
         let mut out = Vec::new();
+        if case_sensitive {
+            for (line_idx, line) in self.buf.lines.iter().enumerate() {
+                if line.text.is_empty() {
+                    continue;
+                }
+                for (at, m) in line.text.match_indices(query) {
+                    out.push(AnsiMatch { line: line_idx, range: at..at + m.len() });
+                }
+            }
+            return out;
+        }
         let fold = Fold::default();
+        let ascii_needle = query.is_ascii().then_some(query.as_bytes());
         for (line_idx, line) in self.buf.lines.iter().enumerate() {
-            for range in find_in_line(&line.text, query, case_sensitive, fold) {
+            if line.text.is_empty() {
+                continue;
+            }
+            if let Some(needle) = ascii_needle
+                && line.text.is_ascii()
+            {
+                let hay = line.text.as_bytes();
+                if let Some(end) = hay.len().checked_sub(needle.len()) {
+                    let mut i = 0;
+                    while i <= end {
+                        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
+                            out.push(AnsiMatch { line: line_idx, range: i..i + needle.len() });
+                            i += needle.len();
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+            for range in fold.find(&line.text, query) {
                 out.push(AnsiMatch { line: line_idx, range });
             }
         }
@@ -601,7 +634,10 @@ impl From<String> for AnsiLog {
 
 #[inline]
 pub(super) fn format_row_key(seq: u64) -> String {
-    format!("l-{seq}")
+    let mut out = String::with_capacity(22);
+    out.push_str("l-");
+    write!(out, "{seq}").ok();
+    out
 }
 
 pub(super) fn find_in_line(text: &str, query: &str, case_sensitive: bool, fold: Fold) -> Vec<Range<usize>> {
