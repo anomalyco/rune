@@ -250,6 +250,20 @@ pub fn with_classic_shader_refused<R>(refuse: bool, f: impl FnOnce() -> R) -> R 
     f()
 }
 
+/// Tests: forces Windfoil uber shader creation to fail so a Classic renderer exercises the
+/// refused-adoption (`Uber::Unavailable`) path on any platform.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn with_windfoil_shader_refused<R>(refuse: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            REFUSE_WINDFOIL.with(|c| c.set(self.0));
+        }
+    }
+    let _guard = Guard(REFUSE_WINDFOIL.with(|c| c.replace(refuse)));
+    f()
+}
+
 /// Tests: forces both Windfoil and Classic uber shader creation to fail so `Renderer::try_new`
 /// exercises the full fallback-to-Classic and Classic-rejection path on any platform.
 #[cfg(any(test, feature = "test-hooks"))]
