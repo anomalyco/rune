@@ -19,7 +19,13 @@ pub trait Animatable: Copy {
         zip(self, other, |a, b| a - b)
     }
     fn scale(self, k: f32) -> Self {
-        zip(self, self, |a, _| a * k)
+        // One `write_lanes` pass: `zip(self, self, ..)` would encode the same value twice (for
+        // `Color`, that repeats the OKLab `powf`/`cbrt` work).
+        let mut x = lanes(&self);
+        for v in &mut x[..Self::LANES] {
+            *v *= k;
+        }
+        Self::read_lanes(&x[..Self::LANES])
     }
     /// Euclidean distance in lane space.
     fn distance(self, other: Self) -> f32 {

@@ -17,16 +17,14 @@ pub(crate) fn minify(src: &str) -> String {
         if !out.is_empty() {
             out.push('\n');
         }
-        let mut prev_ws = false;
-        for b in code.bytes() {
-            if b == b' ' || b == b'\t' {
-                if !prev_ws {
-                    out.push(' ');
-                    prev_ws = true;
-                }
-            } else {
-                out.push(b as char);
-                prev_ws = false;
+        // `code` is trimmed, so each run of spaces/tabs sits between two words: copy whole words
+        // with `push_str` (no per-byte `char` pushes) and join them with a single space.
+        let mut words = code.split([' ', '\t']).filter(|w| !w.is_empty());
+        if let Some(first) = words.next() {
+            out.push_str(first);
+            for word in words {
+                out.push(' ');
+                out.push_str(word);
             }
         }
     }
