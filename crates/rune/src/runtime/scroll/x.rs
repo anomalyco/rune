@@ -664,6 +664,9 @@ impl RuntimeCore {
     fn finish_wheel(&mut self, cancelled: bool) {
         let now = self.now_clock();
         self.scroll.wheel_ended_at(now, cancelled);
+        if self.paint.has_active_retained_layers() {
+            self.finish_retained_pose_wheel_burst();
+        }
         self.finish_phased_wheel_snaps();
         if self.scroll.trackpad_momentum() && !self.wheel_queued(None) {
             if cancelled { self.trackpad_lost(); } else { self.trackpad_ended(now); }

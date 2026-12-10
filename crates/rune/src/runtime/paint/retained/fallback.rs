@@ -11,13 +11,16 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 impl RuntimeCore {
-    /// Scans the subtree rooted at `root_idx` for static/runtime Phase 1 exclusion traits.
+    /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
+    /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
+    /// and external anchored overlays/popovers targeting a node inside this subtree).
     pub(super) fn detect_subtree_traits(
         &self,
         root_idx: usize,
         args: RetainedOpenArgs,
-    ) -> LayerTraits {
+    ) -> (LayerTraits, bool) {
         let mut traits = LayerTraits::SUPPORTED_2D;
+        let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
         if args.blur > 0.0 {
             traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
         }
@@ -55,6 +58,23 @@ impl RuntimeCore {
             if node.ime_cursor() && app_ime {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
             }
+            if node.ime_cursor() && self.kbd.focus.is(&node.path) {
+                pose_blocked = true;
+            }
+            if let Some(h) = node.handlers.get()
+                && (h.on_intersection.is_some()
+                    || h.on_visible.is_some()
+                    || h.on_drawn_layout.is_some()
+                    || h.drawn_rect.is_some()
+                    || h.reveal_caret.is_some()
+                    || h.on_scroll_offset.is_some()
+                    || h.on_at_bottom.is_some()
+                    || h.on_far_from_bottom.is_some()
+                    || h.on_visible_rows.is_some()
+                    || h.on_scroll_snap.is_some())
+            {
+                pose_blocked = true;
+            }
             if let Some(vc) = node.vis.cold.get() {
                 if vc.backdrop_blur > 0.0 {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
@@ -82,15 +102,64 @@ impl RuntimeCore {
                 {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
                 }
-                if c.input
-                    .as_deref()
-                    .is_some_and(|inp| inp.edit.preedit().is_some())
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+                if let Some(inp) = c.input.as_deref() {
+                    if inp.edit.preedit().is_some() {
+                        traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
+                    }
+                    if inp.edit.focused {
+                        pose_blocked = true;
+                    }
                 }
             }
         }
-        traits
+        (traits, pose_blocked)
+    }
+
+    /// Returns `true` when any external `El::above` / `El::anchored` overlay or backdrop tracked
+    /// in `last_anchor_targets` depends on an anchor target or boundary inside `root_idx`'s subtree.
+    fn has_anchored_overlay_in_subtree(&self, root_idx: usize) -> bool {
+        if self.paint.last_anchor_targets.is_empty() && !self.tree.has_above {
+            return false;
+        }
+        let nodes = &self.tree.nodes;
+        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
+        let exiting = |idx: usize| self.subtree_exiting(idx);
+        let in_subtree = |idx: usize| idx == root_idx || self.is_descendant_of(idx, root_idx);
+        let overlay_hits = |ov: usize| -> bool {
+            let Some(a) = nodes[ov].above.as_ref() else {
+                return false;
+            };
+            if !a.backdrop
+                && let Some(j) =
+                    crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
+                && in_subtree(j)
+            {
+                return true;
+            }
+            if nodes[ov].above_boundary.is_some()
+                && let Some(b) =
+                    crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
+                && in_subtree(b)
+            {
+                return true;
+            }
+            false
+        };
+        for id in self.paint.last_anchor_targets.keys() {
+            if let Some(&ov) = self.tree.node_index.get(id)
+                && overlay_hits(ov)
+            {
+                return true;
+            }
+        }
+        if let Some(indices) = self.tree.fresh_input_indices() {
+            for &ov in &indices.above_overlays {
+                if overlay_hits(ov) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and

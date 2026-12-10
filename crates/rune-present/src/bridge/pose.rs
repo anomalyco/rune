@@ -45,6 +45,24 @@ impl PresentBridge {
         self.base_stream_rev
     }
 
+    /// Returns `true` when host arming was already attempted for the current `base_stream_rev`.
+    #[inline]
+    pub fn already_attempted_arm_for_current_rev(&self) -> bool {
+        self.base_stream_rev == 0 || self.last_arm_attempted_rev == self.base_stream_rev
+    }
+
+    /// Records that host arming was attempted for the current `base_stream_rev`.
+    #[inline]
+    pub fn mark_arm_attempted_for_current_rev(&mut self) {
+        self.last_arm_attempted_rev = self.base_stream_rev;
+    }
+
+    /// Consumes whether a completed pose-only scroll burst needs a trailing hover refresh.
+    #[inline]
+    pub fn take_pose_burst_hover_refresh(&mut self) -> bool {
+        core::mem::take(&mut self.pose_burst_needs_hover_refresh)
+    }
+
     /// Records one wheel frame evaluated against the pose-only fast path.
     #[inline]
     pub fn record_pose_wheel_frame(&mut self) {
@@ -220,6 +238,7 @@ impl PresentBridge {
             &mut self.pose_telemetry,
         ) {
             PoseFastPathEffect::DrawPose(plan) => {
+                self.pose_burst_needs_hover_refresh = true;
                 if !self.contents[0].overlay_local_rects.is_empty() {
                     crate::composite::splice_presented_overlay_hits(
                         &self.base_overlay_hits,
@@ -320,6 +339,7 @@ impl PresentBridge {
     /// without double-counting rejection telemetry.
     pub(super) fn reset_pose_to_full_quiet(&mut self) {
         self.pending_pose_wheel = false;
+        self.pose_burst_needs_hover_refresh = false;
         if let PoseFastPathState::PosePending { plan, .. } = self.pose_state {
             let _ = self.mark_discarded(plan.encoded_frame_id);
             self.retire_gpu_frame(plan.encoded_frame_id);

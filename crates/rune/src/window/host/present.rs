@@ -125,8 +125,10 @@ impl Host {
         size: (u32, u32),
         has_alpha: bool,
         has_dirty_images: bool,
+        is_loop_frame: bool,
     ) -> bool {
-        if !self.app.rt().has_active_retained_layers()
+        if is_loop_frame
+            || !self.app.rt().has_active_retained_layers()
             || has_alpha
             || has_dirty_images
             || self.app.compositor_draws_own()
@@ -149,11 +151,22 @@ impl Host {
         };
         let (atlas_epoch, binding_epoch) = renderer.pose_epochs();
         let arm_plan = rt.paint.present.as_deref().and_then(|bridge| {
+            // Never re-arm on repeated non-pose frames that did not produce a new base commit
+            // (preserving partial-damage / loop-only fast paths on unrelated sibling updates).
+            if bridge.already_attempted_arm_for_current_rev() {
+                return None;
+            }
             let frame = bridge.latest_frame()?;
             let (_, plan) = bridge
                 .plan_arm_single_layer(&frame, [size.0, size.1], atlas_epoch, binding_epoch)
                 .ok()?;
-            Some((plan, bridge.base_stream_rev()))
+            let rev = bridge.base_stream_rev();
+            if renderer.is_armed_for(plan.layer_id, plan.content_key, rev, size)
+                && bridge.armed_pose_layer().is_some()
+            {
+                return None;
+            }
+            Some((plan, rev))
         });
         let Some((plan, base_stream_rev)) = arm_plan else {
             return false;
@@ -165,6 +178,9 @@ impl Host {
                 base_stream_rev,
             },
         );
+        if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
+            bridge.mark_arm_attempted_for_current_rev();
+        }
         true
     }
 

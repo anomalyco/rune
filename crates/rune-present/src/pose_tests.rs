@@ -400,6 +400,14 @@ fn static_validations_reject_budget_layers_epochs_and_preserve_relative_projecti
         .validate_direct_pose(10),
         Err(PoseRejectReason::InnerLayersOrEffects)
     );
+    assert_eq!(
+        PaintedCoverage {
+            has_pose_blocking_descendants: true,
+            ..cov
+        }
+        .validate_direct_pose(10),
+        Err(PoseRejectReason::UnsupportedSubtree)
+    );
     let layer_inst = Instance {
         params: [0.0, KIND_LAYER, 0.0, 1.0],
         ..Instance::zeroed()
@@ -489,6 +497,9 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         std::iter::empty(),
         std::iter::empty(),
     );
+    assert!(!bridge.already_attempted_arm_for_current_rev());
+    bridge.mark_arm_attempted_for_current_rev();
+    assert!(bridge.already_attempted_arm_for_current_rev());
     let (armed, _) = bridge.plan_arm_single_layer(&f1, [300, 200], 1, 1).unwrap();
     let _ = bridge.commit_armed_pose(armed);
 
@@ -507,6 +518,14 @@ fn bridge_encoded_pose_id_never_settles_latest_when_newer_frame_was_published() 
         .try_begin_pose_frame(0.016, vp, 1.0, [300, 200], 1, 1, &mut ov)
         .unwrap();
     assert_eq!(plan2.encoded_frame_id, f2.frame_id);
+    assert!(
+        bridge.take_pose_burst_hover_refresh(),
+        "pose frame must mark burst hover refresh"
+    );
+    assert!(
+        !bridge.take_pose_burst_hover_refresh(),
+        "burst hover refresh consumes once"
+    );
 
     let f3 = bridge
         .send_property(

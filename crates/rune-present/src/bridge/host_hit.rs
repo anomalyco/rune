@@ -7,7 +7,9 @@ use rune_motion::{NodeId, Vec2};
 use rune_paint::Instance;
 use rustc_hash::FxHashSet;
 
-use super::{Executor, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
+use super::{Executor, FallbackPose, MAX_PENDING_HOST_FRAMES, PendingHostFrame, PresentBridge, SelectedTargets};
+use crate::content::RetainedLayerSpec;
+use crate::types::CompositingMode;
 use crate::composite::{composite_presented_instances_with_captures, splice_presented_overlay_hits};
 use crate::content::RetainedLayerContent;
 use crate::feedback::PresenterFeedback;
@@ -25,6 +27,45 @@ const MAX_RETIRED_TARGET_GENS: usize = 4_096;
 use rune_core::time::{Instant, now};
 
 impl PresentBridge {
+    /// Computes the live pose to preserve when `spec.id` falls back to standard paint.
+    pub fn fallback_pose_for(&self, spec: &RetainedLayerSpec) -> FallbackPose {
+        let base_scroll = self
+            .contents
+            .iter()
+            .find(|c| c.layer_id == spec.id)
+            .or_else(|| self.prev_contents.get(&spec.id))
+            .map(|c| c.base_scroll_offset)
+            .unwrap_or_else(|| spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset));
+        if let Some(frame) = self.latest_frame()
+            && let Some(sample) = frame.layer(spec.id)
+        {
+            return FallbackPose {
+                translation: sample.snapped_translation,
+                opacity: sample.opacity,
+                scroll_delta: Vec2::new(
+                    sample.snapped_scroll_offset.x - base_scroll.x,
+                    sample.snapped_scroll_offset.y - base_scroll.y,
+                ),
+                force_isolated: spec.force_isolated
+                    || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+            };
+        }
+        if let Some(prev) = self.last_fallback_poses.get(&spec.id).copied() {
+            return FallbackPose {
+                translation: spec.translation,
+                opacity: spec.opacity,
+                scroll_delta: prev.scroll_delta,
+                force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            };
+        }
+        FallbackPose {
+            translation: spec.translation,
+            opacity: spec.opacity,
+            scroll_delta: Vec2::ZERO,
+            force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+        }
+    }
+
     /// Saves the non-retained base streams and composites `frame` into `instances` (+ `marks` +
     /// live `.hit()` `overlay_hits`).
     #[allow(clippy::too_many_arguments)]

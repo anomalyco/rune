@@ -40,6 +40,7 @@ pub(super) struct ArmedGpuLayout {
     pub(super) srgb_blend: bool,
     pub(super) atlas_epoch: u64,
     pub(super) binding_epoch: u64,
+    pub(super) base_stream_rev: u64,
 }
 
 /// One-shot pose operation staged by `prepare_window_render` and consumed once by `draw_ui` /
@@ -146,6 +147,30 @@ impl Renderer {
 
     /// Returns `true` when this renderer holds an armed GPU layout matching `plan` and has no
     /// active isolated layers, effects, backdrop blurs, or native surfaces requiring full draw.
+    /// Returns `true` when this renderer already holds an armed GPU layout for the given
+    /// `(layer_id, content_key, base_stream_rev, viewport)` and current atlas/binding epochs.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn is_armed_for(
+        &self,
+        layer_id: RetainedLayerId,
+        content_key: LayerContentKey,
+        base_stream_rev: u64,
+        viewport: (u32, u32),
+    ) -> bool {
+        let Some(armed) = self.pose.as_deref().and_then(|p| p.armed) else {
+            return false;
+        };
+        let (atlas_epoch, binding_epoch) = self.pose_epochs();
+        armed.layer_id == layer_id
+            && armed.content_key == content_key
+            && armed.base_stream_rev == base_stream_rev
+            && armed.viewport == viewport
+            && armed.format == self.format
+            && armed.srgb_blend == self.srgb_blend
+            && armed.atlas_epoch == atlas_epoch
+            && armed.binding_epoch == binding_epoch
+    }
+
     pub(crate) fn can_execute_pose_plan(&self, plan: &PosePlan) -> bool {
         let Some(pose) = self.pose.as_deref() else {
             return false;
@@ -154,6 +179,7 @@ impl Renderer {
             return false;
         };
         let (atlas_epoch, binding_epoch) = self.pose_epochs();
+        let [tw, th] = self.target_frame(None).1;
         armed.layer_id == plan.layer_id
             && armed.content_key == plan.content_key
             && armed.prefix_end == plan.prefix_end
@@ -161,6 +187,7 @@ impl Renderer {
             && armed.retained_end == plan.retained_end
             && armed.total_instances == plan.total_instances
             && self.count == plan.total_instances
+            && armed.viewport == (tw, th)
             && armed.format == self.format
             && armed.srgb_blend == self.srgb_blend
             && armed.atlas_epoch == atlas_epoch
@@ -259,6 +286,7 @@ impl Renderer {
             srgb_blend,
             atlas_epoch,
             binding_epoch,
+            base_stream_rev: 0,
         });
         true
     }
@@ -421,20 +449,23 @@ impl Renderer {
                     false
                 };
                 if arm_ok {
-                    if let Some(bridge) = rt.paint.present.as_deref_mut()
-                        && let Some(frame) = bridge.latest_frame()
-                    {
-                        let (atlas_epoch, binding_epoch) = self.pose_epochs();
-                        if let Ok((armed, _)) = bridge.plan_arm_single_layer(
-                            &frame,
-                            [size.0, size.1],
-                            atlas_epoch,
-                            binding_epoch,
-                        ) {
-                            let _ = bridge.commit_armed_pose(armed);
-                        }
+                    if let Some(armed) = self.pose.as_deref_mut().and_then(|p| p.armed.as_mut()) {
+                        armed.base_stream_rev = base_stream_rev;
                     }
                     if self.draw_pose_only(device, queue, encoder, target, clear, plan) {
+                        if let Some(bridge) = rt.paint.present.as_deref_mut()
+                            && let Some(frame) = bridge.latest_frame()
+                        {
+                            let (atlas_epoch, binding_epoch) = self.pose_epochs();
+                            if let Ok((armed, _)) = bridge.plan_arm_single_layer(
+                                &frame,
+                                [size.0, size.1],
+                                atlas_epoch,
+                                binding_epoch,
+                            ) {
+                                let _ = bridge.commit_armed_pose(armed);
+                            }
+                        }
                         return true;
                     }
                 }

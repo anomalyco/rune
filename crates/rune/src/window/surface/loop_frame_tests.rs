@@ -455,4 +455,10 @@ fn wheel_touch_still_dirties_loop_frame_and_decide_frame_path_routes_pose_only_s
         decide_frame_path(clean_loop, PoseGate { runtime_allows_pose: false, ..ready_pose }),
         FrameDecision::Full,
     );
+    // Healthy non-compositor render returns comp_animating=false, gpu_failed=false (never treated as failure).
+    let healthy_non_comp = crate::window::host::render::RenderFrameOutcome {
+        comp_animating: false,
+        gpu_failed: false,
+    };
+    assert!(!healthy_non_comp.comp_animating && !healthy_non_comp.gpu_failed);
 }

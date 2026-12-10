@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use rune_motion::Vec2;
 use rune_paint::{Kind, NO_CLIP};
 
 use super::state::PaintState;
@@ -177,27 +176,7 @@ impl RuntimeCore {
         false
     }
 
-    /// Computes expanded device-pixel cull bounds covering either the scrollable `PopulatedRange`
-    /// around `base_bounds` or open `NO_CLIP` (so off-screen drawers capture cleanly).
-    fn compute_capture_cull_px(
-        spec: &crate::present::RetainedLayerSpec,
-        base_bounds: PresentRect,
-        baked_offset: Vec2,
-        scale: f32,
-    ) -> [f32; 4] {
-        let Some(sc) = spec.scroll else {
-            return NO_CLIP;
-        };
-        let ox = base_bounds.x - baked_offset.x;
-        let oy = base_bounds.y - baked_offset.y;
-        let margin = 64.0 * scale;
-        [
-            (ox + sc.populated.min_x) * scale - margin,
-            (oy + sc.populated.min_y) * scale - margin,
-            (ox + sc.populated.max_x.max(sc.populated.min_x + base_bounds.w)) * scale + margin,
-            (oy + sc.populated.max_y.max(sc.populated.min_y + base_bounds.h)) * scale + margin,
-        ]
-    }
+
 
     /// Opens capture for node `args.node_index` when it carries `El::retained_layer`.
     ///
@@ -276,7 +255,8 @@ impl RuntimeCore {
         let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
         let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, baked_offset, s);
 
-        let mut detected = spec.traits.union(self.detect_subtree_traits(i, args));
+        let (subtree_traits, has_pose_blocking_descendants) = self.detect_subtree_traits(i, args);
+        let mut detected = spec.traits.union(subtree_traits);
         let duplicate_id = self
             .paint
             .present
@@ -335,6 +315,7 @@ impl RuntimeCore {
             cull_rect_px,
             dpi_scale: s,
             early_traits: detected,
+            has_pose_blocking_descendants,
             early_fallback,
             duplicate_id,
         });

@@ -187,6 +187,8 @@ impl FrameHost for WindowFrame<'_> {
         let has_active_retained = self.host.app.rt().has_active_retained_layers();
         let has_busy_retained = self.host.app.rt().has_busy_retained_layers();
         let runtime_pose = if has_active_retained { self.host.app.rt().can_pose_only_frame() } else { Err(crate::present::PoseRejectReason::NoArmedLayer) };
+        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend();
+        let compositor_draws_own = self.host.app.compositor_draws_own();
         self.state.frame_decision = crate::window::surface::decide_frame_path(
             loop_gate,
             crate::window::surface::PoseGate {
@@ -194,10 +196,15 @@ impl FrameHost for WindowFrame<'_> {
                 has_active_retained,
                 has_busy_retained,
                 runtime_allows_pose: runtime_pose.is_ok(),
-                compositor_draws_own: self.host.app.compositor_draws_own(),
-                srgb_matches: renderer.srgb_blend() == self.host.app.rt().srgb_blend(),
+                compositor_draws_own,
+                srgb_matches,
             },
         );
+        if has_active_retained && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly {
+            let wheel_only = touch == crate::window::surface::TouchKind::WheelOnly;
+            let other_input = touch == crate::window::surface::TouchKind::Other;
+            self.host.app.rt_mut().record_pose_gate_rejection(wheel_only, other_input, runtime_pose, loop_gate.live_resize || loop_gate.frame_moving, compositor_draws_own || !srgb_matches);
+        }
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
@@ -221,6 +228,9 @@ impl FrameHost for WindowFrame<'_> {
             { let nd = Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing); let p = &mut self.host.app.rt_mut().paint; p.set_native_materials(l.native.materials.native()); p.set_native_dot_cycles(nd); }
             #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
             { self.host.app.rt_mut().paint.set_windows_acrylic_materials(l.native.materials.native()); }
+            if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
+                self.state.frame_decision = crate::window::surface::FrameDecision::Full;
+            }
             if self.host.frame_reports.wanted() { self.host.frame_reports.set_refresh(display_hz(l)); }
             Gate::QuietTimer
         } else {
@@ -693,12 +703,12 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn render(&mut self, prepared: &mut PreparedWindowFrame, info: &StepInfo) -> bool {
-        let ok = render_window_frame(self.host, prepared, self.state.corners, &mut self.state.profile, info);
-        if !ok && let Some(fid) = prepared.encoded_present_frame_id.take() {
+        let out = render_window_frame(self.host, prepared, self.state.corners, &mut self.state.profile, info);
+        if out.gpu_failed && let Some(fid) = prepared.encoded_present_frame_id.take() {
             self.state.encoded_present_frame_id = None;
             self.host.retire_failed_retained_frame(fid, prepared.pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
         }
-        ok
+        out.comp_animating
     }
 
     fn submit_and_present(&mut self, prepared: PreparedWindowFrame, info: &StepInfo) -> Instant {

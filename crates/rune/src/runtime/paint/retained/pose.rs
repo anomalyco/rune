@@ -14,6 +14,28 @@ use crate::runtime::RuntimeCore;
 const CULL_LOCAL_EPS_PT: f32 = 1e-2;
 
 impl RuntimeCore {
+    /// Computes expanded device-pixel cull bounds covering either the scrollable `PopulatedRange`
+    /// around `base_bounds` or open `NO_CLIP` (so off-screen drawers capture cleanly).
+    pub(super) fn compute_capture_cull_px(
+        spec: &crate::present::RetainedLayerSpec,
+        base_bounds: PresentRect,
+        baked_offset: Vec2,
+        scale: f32,
+    ) -> [f32; 4] {
+        let Some(sc) = spec.scroll else {
+            return rune_paint::NO_CLIP;
+        };
+        let ox = base_bounds.x - baked_offset.x;
+        let oy = base_bounds.y - baked_offset.y;
+        let margin = 64.0 * scale;
+        [
+            (ox + sc.populated.min_x) * scale - margin,
+            (oy + sc.populated.min_y) * scale - margin,
+            (ox + sc.populated.max_x.max(sc.populated.min_x + base_bounds.w)) * scale + margin,
+            (oy + sc.populated.max_y.max(sc.populated.min_y + base_bounds.h)) * scale + margin,
+        ]
+    }
+
     /// Computes exact [`PaintedCoverage`] for a freshly captured retained slice `drained`,
     /// narrowing the painted interval strictly away from any descendant node culled during paint
     /// (`!self.paint.seen[j]`) so mounted-but-culled rows are never treated as painted coverage.
@@ -136,6 +158,7 @@ impl RuntimeCore {
             culled_any,
             enclosing_layer_depth: cap.layer_depth,
             has_inner_layers_or_effects,
+            has_pose_blocking_descendants: cap.has_pose_blocking_descendants,
             clip_provenance,
         }
     }
@@ -150,7 +173,17 @@ impl RuntimeCore {
         spec: &crate::present::RetainedLayerSpec,
     ) -> Vec2 {
         if let Some(st) = self.scroll.scrolls.get(&root_node) {
-            Vec2::new(st.x.offset as f32, st.offset as f32)
+            // Match the exact drawn scroll pose baked into child instances in `finish.rs:358-389`.
+            let y = match st.drawn {
+                crate::runtime::PixelHold::Unseen => st.offset as f32,
+                _ => st.drawn.y() as f32,
+            };
+            let x = if st.drawn_x != 0.0 || st.x.offset == 0.0 {
+                st.drawn_x
+            } else {
+                st.x.offset as f32
+            };
+            Vec2::new(x, y)
         } else {
             spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset)
         }
@@ -258,13 +291,24 @@ impl RuntimeCore {
         };
         if bridge.has_active_layers() {
             bridge.record_pose_wheel_frame();
-            bridge.set_pending_pose_wheel(false);
-            bridge.record_pose_rejection(reason);
+            let _ = bridge.invalidate_pose(reason, None, Vec2::ZERO);
         }
     }
 
-    /// Returns `true` when viewport `viewport_id` has no built-in scrollbar thumb, virtual list,
-    /// stick-bottom, scroll-snap, or scroll-observer callbacks requiring a full UI pass.
+    /// Schedules a trailing full-frame hover refresh when a pose-only scroll burst ends.
+    pub(in crate::runtime) fn finish_retained_pose_wheel_burst(&mut self) {
+        let needs_hover = self.paint.present.as_deref_mut().is_some_and(|b| {
+            b.set_pending_pose_wheel(false);
+            b.take_pose_burst_hover_refresh()
+        });
+        if needs_hover {
+            self.pointer.hover_dirty = true;
+        }
+    }
+
+    /// Returns `true` when viewport `viewport_id` has no virtual list, stick-bottom, scroll-snap,
+    /// or scroll-observer callbacks requiring a full UI pass (Rune overlay scrollbar thumbs
+    /// observe scroll via `on_scroll_offset`, which is rejected here with `UnsupportedSubtree`).
     fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
@@ -305,6 +349,19 @@ impl RuntimeCore {
         if !bridge.can_take_pose_only_frame() {
             return Err(PoseRejectReason::NoArmedLayer);
         }
+        if self.pointer.captured()
+            || self.pointer.drags_open > 0
+            || self.has_active_drag_out()
+            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
+        {
+            return Err(PoseRejectReason::DragOrResizeActive);
+        }
+        let now_clock = self.now_clock();
+        let timer_or_loop_due = self.caret_blink_eligible()
+            || self.motion.loop_wake().is_some_and(|w| w.0 <= now_clock)
+            || self
+                .poll_wake_deadline()
+                .is_some_and(|due| due <= now_clock);
         if self.needs_commit()
             || self.has_pending_input()
             || self.live_pending()
@@ -312,6 +369,7 @@ impl RuntimeCore {
             || self.has_pending_frame_captures()
             || self.has_pending_after_presented()
             || self.has_pending_subtree_captures()
+            || timer_or_loop_due
         {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
@@ -359,8 +417,37 @@ impl RuntimeCore {
         self.paint.present = Some(bridge);
         if res.is_ok() {
             self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
+            self.pointer.hover_dirty = true;
         }
         res
+    }
+
+    /// Records the exact host/runtime gate rejection reason in telemetry when a pose-eligible
+    /// wheel or presenter frame fell back to `FrameDecision::Full` at `WindowFrame::gate`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn record_pose_gate_rejection(
+        &mut self,
+        wheel_only: bool,
+        other_input: bool,
+        runtime_pose: Result<(), PoseRejectReason>,
+        resize_or_moving: bool,
+        comp_or_srgb: bool,
+    ) {
+        let Some(bridge) = self.paint.present.as_deref_mut() else {
+            return;
+        };
+        if !bridge.can_take_pose_only_frame() && !wheel_only {
+            return;
+        }
+        let reason = match runtime_pose {
+            Err(r) if r != PoseRejectReason::NoArmedLayer => r,
+            _ if resize_or_moving => PoseRejectReason::DragOrResizeActive,
+            _ if comp_or_srgb => PoseRejectReason::CompositorOrEffectPass,
+            _ if other_input => PoseRejectReason::UnrelatedDirtyOrCommit,
+            Err(r) => r,
+            Ok(()) => PoseRejectReason::UnrelatedDirtyOrCommit,
+        };
+        bridge.record_pose_rejection(reason);
     }
 
     /// Synchronizes presenter scroll tracks for retained layers rooted on real scroll viewports

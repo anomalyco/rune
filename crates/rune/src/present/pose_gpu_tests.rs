@@ -762,4 +762,73 @@ fn scroll_chain_handoff_and_scroll_observer_callback_reject_with_exact_reasons()
             .rejection_count(PoseRejectReason::UnsupportedSubtree),
         1
     );
+
+    // Descendant observer (`on_visible`) inside scrolled subtree MUST block arming with UnsupportedSubtree!
+    fn view_descendant_observer(_: &TwoScrollers, _: &mut Cx<TwoScrollers>) -> El {
+        let rows = (0..8).map(|i| {
+            let mut r = el().key(format!("d{i}")).size(120.0, 30.0).fill(ROW_A);
+            if i == 2 {
+                r = r.on_visible(|s: &mut TwoScrollers, v| {
+                    s.observed.push(if v { 1.0 } else { 0.0 })
+                });
+            }
+            r
+        });
+        let spec = RetainedLayerSpec::new(RetainedLayerId(7)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 240.0),
+            0.0,
+        ));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("desc-obs")
+                .absolute(0.0, 0.0)
+                .size(120.0, 120.0)
+                .scroll(ScrollSpec::default())
+                .children(rows)
+                .retained_layer(spec),
+        )
+    }
+    let mut rt_desc = Runtime::new(
+        TwoScrollers {
+            observed: Vec::new(),
+        },
+        view_descendant_observer,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_desc.frame(0.0);
+    {
+        let bridge = rt_desc.core().paint.present.as_deref().unwrap();
+        let frame = bridge.latest_frame().unwrap();
+        assert_eq!(
+            bridge.plan_arm_single_layer(&frame, [300, 200], 1, 1),
+            Err(PoseRejectReason::UnsupportedSubtree),
+            "descendant observer must prevent pose-only arming"
+        );
+    }
+
+    // Active pointer press/drag MUST reject pose-only with DragOrResizeActive!
+    let mut rt_drag = Runtime::new(
+        DocState::new(800.0),
+        doc_view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    let _ = rt_drag.frame(0.0);
+    {
+        let bridge = rt_drag.core_mut().paint.present.as_deref_mut().unwrap();
+        let frame = bridge.latest_frame().unwrap();
+        let (armed, _) = bridge
+            .plan_arm_single_layer(&frame, [320, 240], 1, 1)
+            .unwrap();
+        let _ = bridge.commit_armed_pose(armed);
+    }
+    rt_drag.pointer_move(60.0, 60.0);
+    rt_drag.pointer_down(60.0, 60.0);
+    rt_drag.wheel_event(WheelEvent::new(0.0, -24.0).at(60.0, 60.0).precise(true));
+    assert_eq!(
+        rt_drag.core().can_pose_only_frame(),
+        Err(PoseRejectReason::DragOrResizeActive),
+        "held pointer press/drag must reject pose-only"
+    );
 }

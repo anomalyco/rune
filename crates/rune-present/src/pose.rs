@@ -57,6 +57,9 @@ pub struct PaintedCoverage {
     /// `true` when the captured slice contains any `Kind::Layer`, `Kind::LayerEnd`, `Kind::Effect`,
     /// or `Kind::BackdropBlur` instance.
     pub has_inner_layers_or_effects: bool,
+    /// `true` when a descendant carries scroll/layout/visibility/intersection observers, a focused
+    /// text input/caret, or an external anchored overlay/popover targeting the scrolled subtree.
+    pub has_pose_blocking_descendants: bool,
     /// Provenance of the outer clip removed at capture.
     pub clip_provenance: ClipProvenance,
 }
@@ -77,6 +80,7 @@ impl PaintedCoverage {
             culled_any,
             enclosing_layer_depth,
             has_inner_layers_or_effects,
+            has_pose_blocking_descendants: false,
             clip_provenance: ClipProvenance::ProvenFixedRect,
         }
     }
@@ -94,6 +98,9 @@ impl PaintedCoverage {
         }
         if self.has_inner_layers_or_effects {
             return Err(PoseRejectReason::InnerLayersOrEffects);
+        }
+        if self.has_pose_blocking_descendants {
+            return Err(PoseRejectReason::UnsupportedSubtree);
         }
         if self.clip_provenance != ClipProvenance::ProvenFixedRect {
             return Err(PoseRejectReason::AmbiguousOuterClip);
