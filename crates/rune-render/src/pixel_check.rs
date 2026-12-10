@@ -77,6 +77,7 @@ impl Check {
         if rune_gpu::health::poll(&device, wgpu::PollType::wait_indefinitely()).is_err() { return; }
         let row = self.kept.padded_row();
         let row_bytes = self.kept.row_bytes();
+        let width_bytes = self.size.0 as usize * 4;
         let (mut any, mut far, mut bounds) = (0u64, 0u64, [u32::MAX, u32::MAX, 0, 0]);
         {
             let (Ok(ka), Ok(wb)) = (a.get_mapped_range(), b.get_mapped_range()) else {
@@ -88,8 +89,10 @@ impl Check {
                 let at = (y * row) as usize;
                 let (kr, wr) = (&ka[at..at + row_bytes], &wb[at..at + row_bytes]);
                 if kr == wr { continue; }
-                for x in 0..self.size.0 as usize {
-                    let (p, q) = (&kr[x * 4..x * 4 + 4], &wr[x * 4..x * 4 + 4]);
+                // Whole `[u8; 4]` pixels: no per-channel slice bounds checks in the per-pixel loop.
+                let kp = kr[..width_bytes].as_chunks::<4>().0;
+                let wp = wr[..width_bytes].as_chunks::<4>().0;
+                for (x, (p, q)) in kp.iter().zip(wp).enumerate() {
                     if p == q { continue; }
                     any += 1;
                     if p.iter().zip(q).any(|(u, v)| u.abs_diff(*v) > 2) {

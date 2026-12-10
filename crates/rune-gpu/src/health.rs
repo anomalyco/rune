@@ -22,13 +22,16 @@ pub enum Note {
 /// The errors a device has reported.
 #[derive(Default)]
 pub struct ErrorLog {
-    seen: Vec<String>,
+    /// Frozen messages: `Box<str>` is exact-size and 8 bytes smaller than `String` per entry.
+    seen: Vec<Box<str>>,
 }
 
 impl ErrorLog {
     pub fn note(&mut self, message: &str) -> Note {
-        if self.seen.len() > DIFFERENT || self.seen.iter().any(|m| m == message) { return Note::Quiet; }
-        self.seen.push(message.to_owned());
+        if self.seen.len() > DIFFERENT || self.seen.iter().any(|m| &**m == message) {
+            return Note::Quiet;
+        }
+        self.seen.push(message.into());
         match self.seen.len() {
             1 => Note::First,
             n if n > DIFFERENT => Note::Mute,

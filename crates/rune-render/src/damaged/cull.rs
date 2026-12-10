@@ -333,9 +333,8 @@ pub fn rect_area(r: &[i32; 4]) -> u64 {
 /// prefers merging overlapping/duplicate rectangles first and never overflows even when
 /// `area(a) + area(b) > u64::MAX`; ties break toward the smaller union box.
 #[inline]
-fn merge_cost(a: [i32; 4], b: [i32; 4], area_a: u64) -> (i128, u64) {
+fn merge_cost(a: [i32; 4], b: [i32; 4], area_a: u64, area_b: u64) -> (i128, u64) {
     let union_area = rect_area(&rect_union(a, b));
-    let area_b = rect_area(&b);
     let waste = i128::from(union_area) - i128::from(area_a) - i128::from(area_b);
     (waste, union_area)
 }
@@ -395,14 +394,21 @@ pub fn merge_min_waste(rects: &mut Vec<[i32; 4]>, max: usize) {
         prebin_grid(rects);
     }
     while rects.len() > max {
+        // A pass holds at most `PREBIN_CELLS` rectangles (`prebin_grid` bounds larger inputs), so
+        // each area is computed once per pass into a stack table instead of once per pair.
+        let n = rects.len();
+        debug_assert!(n <= PREBIN_CELLS);
+        let mut areas = [0u64; PREBIN_CELLS];
+        for (slot, r) in areas.iter_mut().zip(rects.iter()) {
+            *slot = rect_area(r);
+        }
         let mut best_a = 0usize;
         let mut best_b = 1usize;
         let mut best_cost = (i128::MAX, u64::MAX);
-        for a in 0..rects.len() {
-            let ra = rects[a];
-            let area_a = rect_area(&ra);
-            for b in a + 1..rects.len() {
-                let cost = merge_cost(ra, rects[b], area_a);
+        for a in 0..n {
+            let (ra, area_a) = (rects[a], areas[a]);
+            for b in a + 1..n {
+                let cost = merge_cost(ra, rects[b], area_a, areas[b]);
                 if cost < best_cost {
                     best_cost = cost;
                     best_a = a;

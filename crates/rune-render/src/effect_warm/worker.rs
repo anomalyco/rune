@@ -48,7 +48,9 @@ fn build_isolation(
                 .as_ref()
                 .and_then(|c| c.get_uber_pipeline(main_key))
                 .unwrap_or_else(|| build(format, "vs"));
-            let mut list = vec![(format, main_comp)];
+            // Exact capacity for the main and (when distinct) layer composite: no regrow on push.
+            let mut list = Vec::with_capacity(1 + usize::from(format != layer_format));
+            list.push((format, main_comp));
             if format != layer_format {
                 let layer_key = cache::UberPipelineKey { uber: uber_key, format: target_format, vertex_entry: "vs", blend: Blend::SourceOver };
                 let layer_comp = device_cache

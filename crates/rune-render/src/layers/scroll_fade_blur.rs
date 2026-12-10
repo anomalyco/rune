@@ -738,13 +738,16 @@ impl ScrollFadeBlurPipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = vec![BlendMode::Normal];
+        // At most `BlendMode::COUNT` distinct modes: dedup on the stack in first-seen order.
+        let mut modes = [BlendMode::Normal; BlendMode::COUNT];
+        let mut len = 1;
         for &(_, m, _) in &self.pass2_entries {
-            if !modes.contains(&m) {
-                modes.push(m);
+            if !modes[..len].contains(&m) {
+                modes[len] = m;
+                len += 1;
             }
         }
-        for mode in modes {
+        for &mode in &modes[..len] {
             self.ensure_pass2(device, format, mode);
         }
     }
