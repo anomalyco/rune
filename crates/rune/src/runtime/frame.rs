@@ -271,6 +271,7 @@ impl RuntimeCore {
         let shaped0 = self.text.shaped;
         self.settled = false;
         self.motion.clear_landing_holds();
+        self.motion.landed.begin_frame();
         // `RUNE_LOOP_CHECK=1`: the frame that runs instead of a checked step samples at its clock
         // and animation time so the two compare one instant.
         let check_t = self.paint.take_cycle_check_t();
