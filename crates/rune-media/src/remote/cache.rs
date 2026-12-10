@@ -3,7 +3,10 @@
 
 use super::RemoteError;
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -238,8 +241,7 @@ impl DiskStore {
 
         let tmp = self.temp_path(chunk_index);
         let final_path = self.chunk_path(chunk_index);
-        if fs::write(&tmp, data).is_err() {
-            remove_file_quiet(&tmp);
+        if write_temp_file(&tmp, data).is_err() {
             return evicted;
         }
         if fs::rename(&tmp, &final_path).is_err() {
@@ -254,8 +256,11 @@ impl DiskStore {
     }
 
     fn read_chunk(&mut self, chunk_index: u64, tick: u64) -> Option<Arc<[u8]>> {
-        let path = self.entries.get(&chunk_index)?.path.clone();
-        match fs::read(&path) {
+        let (path, expected_len) = {
+            let entry = self.entries.get(&chunk_index)?;
+            (entry.path.clone(), entry.len)
+        };
+        match read_bounded_regular_file(&path, expected_len) {
             Ok(bytes) => {
                 if let Some(entry) = self.entries.get_mut(&chunk_index) {
                     let old_tick = entry.last_tick;
@@ -266,7 +271,8 @@ impl DiskStore {
                 Some(Arc::from(bytes))
             }
             Err(_) => {
-                // File vanished externally; prune stale index entry.
+                // File vanished, is not a regular file, or changed length externally; prune stale
+                // index entry so callers re-fetch from origin.
                 if let Some(stale) = self.entries.remove(&chunk_index) {
                     let _removed_tick = self.lru.remove(&stale.last_tick);
                     self.bytes = self.bytes.saturating_sub(stale.len);
@@ -479,6 +485,51 @@ fn make_namespace_hex(key: &str) -> String {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     format!("{hash:016x}_{seq:08x}")
+}
+
+fn write_temp_file(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    if let Err(err) = file.write_all(data) {
+        drop(file);
+        remove_file_quiet(path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn read_bounded_regular_file(path: &Path, expected_len: u64) -> io::Result<Vec<u8>> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "disk cache entry is not a regular file",
+        ));
+    }
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "opened disk cache entry is not a regular file",
+        ));
+    }
+    let expected_usize = usize::try_from(expected_len).map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidData, "disk cache entry length overflows usize")
+    })?;
+    let mut bytes = Vec::with_capacity(expected_usize);
+    let _read = file.take(expected_len.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() != expected_usize {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "disk cache entry length mismatch",
+        ));
+    }
+    Ok(bytes)
 }
 
 fn remove_file_quiet(path: &Path) {

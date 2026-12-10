@@ -737,7 +737,7 @@ struct FetchedSpan {
 pub(super) fn populate_cache_from_span(cache: &mut ChunkCache, span_start: u64, bytes: &[u8]) {
     let chunk_size = cache.chunk_size();
     let chunk_u64 = chunk_size as u64;
-    if chunk_size == 0 || bytes.is_empty() || span_start % chunk_u64 != 0 {
+    if chunk_size == 0 || bytes.is_empty() || !span_start.is_multiple_of(chunk_u64) {
         return;
     }
     let first_chunk = span_start / chunk_u64;

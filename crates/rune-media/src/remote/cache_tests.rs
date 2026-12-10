@@ -98,6 +98,78 @@ fn disk_spill_promotes_evicted_chunks_and_enforces_disk_budget() {
     if std::fs::remove_dir(&dir).is_err() {}
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn disk_spill_rejects_tampered_size_and_non_regular_files() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TAMPER_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = TAMPER_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "rune_media_remote_cache_tamper_{}_{seq}",
+        std::process::id()
+    ));
+
+    let config = ChunkCacheConfig {
+        chunk_size: 64,
+        max_memory_bytes: 64, // 1 chunk in RAM so inserting chunk 1 spills chunk 0 to disk
+        max_chunks: 1,
+        disk_cache_dir: Some(dir.clone()),
+        max_disk_bytes: 256,
+        stale_while_offline: true,
+    };
+    let mut cache = ChunkCache::new(config, "https://cdn.example.com/tamper.mp4").unwrap();
+    assert_eq!(cache.insert(0, Arc::from(vec![7u8; 64])), ChunkInsertOutcome::Inserted);
+    assert_eq!(cache.insert(1, Arc::from(vec![8u8; 64])), ChunkInsertOutcome::Inserted);
+    assert_eq!(cache.stats().disk_chunks, 1);
+
+    let spilled_path = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.is_file())
+        .unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::symlink_metadata(&spilled_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Appending extra bytes beyond the recorded chunk length must be rejected by bounded read.
+    std::fs::write(&spilled_path, vec![7u8; 128]).unwrap();
+    assert!(cache.get(0).is_none());
+    assert_eq!(cache.stats().disk_chunks, 0);
+    if std::fs::remove_file(&spilled_path).is_err() {}
+
+    // Re-spill chunk 1, then replace with a symlink on Unix and verify symlink_metadata rejects it.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        assert_eq!(cache.insert(2, Arc::from(vec![9u8; 64])), ChunkInsertOutcome::Inserted);
+        let target = dir.join("symlink_target.bin");
+        std::fs::write(&target, vec![8u8; 64]).unwrap();
+        let chunk1_path = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.ends_with("0000000000000001.bin"))
+            })
+            .unwrap();
+        std::fs::remove_file(&chunk1_path).unwrap();
+        symlink(&target, &chunk1_path).unwrap();
+        assert!(cache.get(1).is_none());
+        assert_eq!(cache.stats().disk_chunks, 0);
+        if std::fs::remove_file(&chunk1_path).is_err() {}
+        if std::fs::remove_file(&target).is_err() {}
+    }
+
+    drop(cache);
+    if std::fs::remove_dir(&dir).is_err() {}
+}
+
 #[test]
 fn seek_coalescer_plans_sequential_lookahead_and_invalidates_on_seek() {
     let mut coalescer = SeekCoalescer::new(PrefetchConfig {

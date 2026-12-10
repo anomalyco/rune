@@ -56,6 +56,12 @@ pub struct FetchRequest {
     pub if_range: Option<String>,
     /// Per-request timeout budget.
     pub timeout: Duration,
+    /// Hard maximum response body bytes the fetcher should buffer before aborting.
+    ///
+    /// Always `0` for `HEAD` requests. For `GET` requests, implementations should cap body reads
+    /// at `max_body_bytes + 1` bytes (or fail early) so a misbehaving origin cannot force
+    /// unbounded memory allocation prior to response validation.
+    pub max_body_bytes: usize,
 }
 
 impl FetchRequest {
@@ -85,6 +91,7 @@ impl fmt::Debug for FetchRequest {
             .field("headers", &header_names)
             .field("if_range", &self.if_range)
             .field("timeout", &self.timeout)
+            .field("max_body_bytes", &self.max_body_bytes)
             .finish()
     }
 }
@@ -298,9 +305,10 @@ impl std::error::Error for FetchError {}
 ///
 /// Applications plug in their preferred HTTP client (OS-native `NSURLSession`/`WinHTTP`, `ureq`,
 /// blocking `reqwest`, or an authenticated tunnel) without forcing an HTTP/TLS stack into
-/// `rune-media`. Implementations should validate DNS-resolved IPs with [`UrlPolicy::validate_ip`]
-/// and return `3xx` responses without auto-following redirects so [`super::HttpRangeStream`]
-/// enforces redirect policy uniformly.
+/// `rune-media`. Implementations should validate DNS-resolved IPs with [`UrlPolicy::validate_ip`],
+/// enforce [`FetchRequest::max_body_bytes`] while reading response bodies, and return `3xx`
+/// responses without auto-following redirects so [`super::HttpRangeStream`] enforces redirect
+/// policy uniformly.
 pub trait RangeFetcher: Send + Sync {
     /// Executes one HTTP `HEAD` or `GET` request.
     fn fetch(&self, request: &FetchRequest) -> Result<FetchResponse, FetchError>;
@@ -395,6 +403,21 @@ pub(super) fn fetch_following_redirects(
 ) -> Result<RedirectOutcome, StepError> {
     let mut guard = RedirectGuard::new(initial_url);
     let mut saw_permanent = false;
+    let max_body_bytes = match method {
+        FetchMethod::Head => 0,
+        FetchMethod::Get => {
+            let range_cap = range.map_or(config.max_full_response_bytes, |r| {
+                usize::try_from(r.len())
+                    .unwrap_or(usize::MAX)
+                    .min(config.max_single_fetch_bytes)
+            });
+            if config.require_range_support {
+                range_cap
+            } else {
+                range_cap.max(config.max_full_response_bytes)
+            }
+        }
+    };
 
     loop {
         let req = FetchRequest {
@@ -404,6 +427,7 @@ pub(super) fn fetch_following_redirects(
             headers: active_headers.clone(),
             if_range: if_range.clone(),
             timeout: config.request_timeout,
+            max_body_bytes,
         };
         let resp = fetcher.fetch(&req).map_err(StepError::Transport)?;
 

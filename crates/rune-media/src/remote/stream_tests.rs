@@ -270,7 +270,7 @@ fn partial_read_retries_truncated_and_server_capped_206_responses() {
 
     let stream = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", fetcher.clone())
         .config(small_config())
-        .clock(Arc::clone(&clock))
+        .clock(clock.clone())
         .open()
         .unwrap();
 
@@ -302,7 +302,7 @@ fn simulated_30s_network_drop_transitions_reconnecting_offline_and_recovers() {
 
     let stream = HttpRangeStream::builder("https://cdn.example.com/stream.mp4", fetcher.clone())
         .config(small_config())
-        .clock(Arc::clone(&clock))
+        .clock(clock.clone())
         .waker(Arc::new(move || {
             wake_counter.fetch_add(1, Ordering::SeqCst);
         }))
@@ -345,7 +345,7 @@ fn offline_allows_cached_stale_reads_and_recovers_on_probe_reconnect() {
 
     let stream = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", fetcher.clone())
         .config(cfg)
-        .clock(Arc::clone(&clock))
+        .clock(clock.clone())
         .open()
         .unwrap();
 
@@ -411,7 +411,7 @@ fn full_200_fallback_respects_size_ceiling_and_populates_cache() {
 
     let stream = HttpRangeStream::builder("https://cdn.example.com/small.mp4", fetcher.clone())
         .config(small_config())
-        .clock(Arc::clone(&clock))
+        .clock(clock.clone())
         .open()
         .unwrap();
 
@@ -479,7 +479,7 @@ fn cross_origin_redirect_strips_authorization_and_blocks_ssrf_redirect() {
         .header("Authorization", "Bearer top-secret")
         .header("X-Client", "rune-test")
         .config(small_config())
-        .clock(Arc::clone(&clock))
+        .clock(clock.clone())
         .open()
         .unwrap();
 
@@ -526,4 +526,45 @@ fn head_405_falls_back_to_bytes_0_0_probe() {
     let mut tail = [0u8; 100];
     assert_eq!(stream.read_at(1400, &mut tail).unwrap(), 100);
     assert_eq!(&tail[..], &data[1400..1500]);
+}
+
+#[test]
+fn fetch_request_sets_max_body_bytes_cap_for_head_and_range_gets() {
+    let data = synthetic_media(1024);
+    let clock = Arc::new(ManualClock::new());
+    let fetcher = Arc::new(MockRangeFetcher::new(data, Arc::clone(&clock)));
+
+    let mut cfg = small_config();
+    cfg.require_range_support = true;
+    cfg.max_full_response_bytes = 8192;
+
+    let stream = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", fetcher.clone())
+        .config(cfg)
+        .clock(clock.clone())
+        .open()
+        .unwrap();
+
+    let mut buf = [0u8; 64];
+    assert_eq!(stream.read_at(0, &mut buf).unwrap(), 64);
+
+    let reqs = fetcher.requests();
+    assert_eq!(reqs[0].method, FetchMethod::Head);
+    assert_eq!(reqs[0].max_body_bytes, 0);
+    assert_eq!(reqs[1].method, FetchMethod::Get);
+    assert_eq!(reqs[1].max_body_bytes, 256);
+
+    // When 200 OK fallback is allowed, max_body_bytes permits up to max_full_response_bytes.
+    let mut fallback_cfg = small_config();
+    fallback_cfg.require_range_support = false;
+    fallback_cfg.max_full_response_bytes = 8192;
+    let fetcher2 = Arc::new(MockRangeFetcher::new(synthetic_media(1024), Arc::clone(&clock)));
+    let stream2 = HttpRangeStream::builder("https://cdn.example.com/clip.mp4", fetcher2.clone())
+        .config(fallback_cfg)
+        .clock(clock)
+        .open()
+        .unwrap();
+    assert_eq!(stream2.read_at(0, &mut buf).unwrap(), 64);
+    let reqs2 = fetcher2.requests();
+    assert_eq!(reqs2[0].max_body_bytes, 0);
+    assert_eq!(reqs2[1].max_body_bytes, 8192);
 }

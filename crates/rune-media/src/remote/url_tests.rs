@@ -85,6 +85,9 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
         "http://[::ffff:169.254.169.254]/clip.mp4",
         "http://[64:ff9b::169.254.169.254]/clip.mp4",
         "http://[2002:7f00:0001::1]/clip.mp4",
+        "http://[2001::1]/clip.mp4",
+        "http://[2001::4136:e378:8000:63bf:5601:5601]/clip.mp4",
+        "http://[2001:0:4136:e378:8000:63bf:80ff:fffe]/clip.mp4",
         "http://2130706433/clip.mp4",
         "http://0x7f000001/clip.mp4",
         "http://0177.0.0.1/clip.mp4",
@@ -97,8 +100,20 @@ fn blocks_ssrf_loopback_private_link_local_metadata_and_obfuscated_ips() {
     }
 
     assert!(policy.validate_ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))).is_ok());
+    assert!(
+        policy
+            .validate_ip(IpAddr::V6(Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888)))
+            .is_ok()
+    );
     assert!(policy.validate_ip(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))).is_err());
     assert!(policy.validate_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)).is_err());
+    assert!(
+        policy
+            .validate_ip(IpAddr::V6(Ipv6Addr::new(
+                0x2001, 0x0000, 0x4136, 0xe378, 0x8000, 0x63bf, 0x5601, 0x5601,
+            )))
+            .is_err()
+    );
 }
 
 #[test]
@@ -187,6 +202,7 @@ fn header_validation_blocks_crlf_and_reserved_headers_and_debug_redacts_secrets(
         headers: vec![("Authorization".into(), "Bearer super-secret-xyz".into())],
         if_range: None,
         timeout: Duration::from_secs(5),
+        max_body_bytes: 4096,
     };
     let dbg = format!("{req:?}");
     assert!(dbg.contains("Authorization"));
