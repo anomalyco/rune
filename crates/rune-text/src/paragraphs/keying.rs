@@ -262,13 +262,13 @@ pub(super) fn reuse_keys(
     let suffix = suffix.min(old.len().min(new.len()) - prefix);
     let ps = &prev.paragraphs;
     // Before the edit: its newline too. After it: the newline before it too.
-    let h = ps.partition_point(|p| next_line_start(old, p.end) <= prefix);
-    let t = ps.partition_point(|p| p.start + suffix <= old.len());
+    let h = ps.partition_point(|p| next_line_start(old, p.end_byte()) <= prefix);
+    let t = ps.partition_point(|p| p.start_byte() + suffix <= old.len());
     let moved = |at: usize| at + new.len() - old.len();
     Some(Reuse {
-        head: ps[..h].iter().map(|p| (p.start, p.end, p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        tail: ps[t..].iter().map(|p| (moved(p.start), moved(p.end), p.flow, p.key, Box::default(), p.run.then_some((p.height, p.widths[0], p.lines)))).collect(),
-        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow),
+        head: ps[..h].iter().map(|p| (p.start_byte(), p.end_byte(), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        tail: ps[t..].iter().map(|p| (moved(p.start_byte()), moved(p.end_byte()), p.flow(), p.key, Box::default(), p.is_run().then_some((p.height, p.widths[0], p.lines)))).collect(),
+        entering: t.checked_sub(1).map_or(start_flow, |i| ps[i].flow()),
     })
 }
 
