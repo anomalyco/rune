@@ -219,7 +219,7 @@ pub(super) enum FallbackResult {
     Script {
         index: usize,
         entries: Vec<PreloadedFont>,
-        mono_entries: Option<Box<Vec<PreloadedFont>>>,
+        mono_entries: Option<Box<[PreloadedFont]>>,
     },
     Cjk(Box<CjkResult>),
     MissingChars(Box<MissingCharsResult>),
@@ -454,7 +454,8 @@ fn run_job(job: FallbackJob) -> FallbackResult {
                 .take(16);
             let entries = blobs::preload_paths(files);
             let mono_entries = also_mono_scripts.then(|| {
-                Box::new(blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES)))
+                blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES))
+                    .into_boxed_slice()
             });
             FallbackResult::Script {
                 index,
@@ -629,7 +630,7 @@ impl TextSystem {
                 self.finish_script(
                     index,
                     FontSource::Preloaded(entries),
-                    mono_entries.map(|mono| FontSource::Preloaded(*mono)),
+                    mono_entries.map(|mono| FontSource::Preloaded(mono.into_vec())),
                 ) || self.font_files.len() > files_before
             }
             FallbackResult::Cjk(res) => {
