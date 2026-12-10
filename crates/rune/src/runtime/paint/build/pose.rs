@@ -720,3 +720,54 @@ pub(super) fn resolve_screen_text_scale(
     }
 }
 
+/// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).
+/// A slide may sweep wholly outside its clip, so visibility is judged at its resting place; a
+/// counter-sliding child's resting rect already cancels its parent's slide, so we remove only
+/// the net (self + parent) offset and test against the parent window's outer clip.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn loop_visible(
+    nodes: &[Node],
+    scene: &Scene,
+    i: usize,
+    counter_parent: Option<usize>,
+    r: [f32; 4],
+    clip: [f32; 4],
+    pinh_clip: [f32; 4],
+    vp: [f32; 4],
+    filter_margin: f32,
+    s: f32,
+    node_turn: Option<Turn>,
+    direct_shape_turn: bool,
+) -> bool {
+    let n = &nodes[i];
+    let home = match n.looping.as_ref().map(|l| l.kind) {
+        Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
+            let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            if let Some(p) = counter_parent {
+                let po = scene.get(nodes[p].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                o.x += po.x;
+                o.y += po.y;
+            }
+            [r[0] - o.x * s, r[1] - o.y * s, r[2] - o.x * s, r[3] - o.y * s]
+        }
+        _ => r,
+    };
+    match node_turn {
+        None => clip[2] > clip[0] && clip[3] > clip[1]
+            && home[2] > clip[0].max(vp[0] - filter_margin) && home[0] < clip[2].min(vp[2] + filter_margin)
+            && home[3] > clip[1].max(vp[1] - filter_margin) && home[1] < clip[3].min(vp[3] + filter_margin),
+        Some(t) if !t.is_singular() => {
+            let lc = if direct_shape_turn { NO_CLIP } else { intersect(pinh_clip, clip) };
+            let sh = t.bbox(home);
+            let oc = t.outer_clip;
+            lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
+                && home[2] > lc[0] - filter_margin && home[0] < lc[2] + filter_margin
+                && home[3] > lc[1] - filter_margin && home[1] < lc[3] + filter_margin
+                && sh[2] > oc[0].max(vp[0] - filter_margin) && sh[0] < oc[2].min(vp[2] + filter_margin)
+                && sh[3] > oc[1].max(vp[1] - filter_margin) && sh[1] < oc[3].min(vp[3] + filter_margin)
+        }
+        Some(_) => false,
+    }
+}
+
