@@ -1,0 +1,1 @@
+- **Paint / Shapes:** Reused transformed polyline endpoints across consecutive edges and closure and hoisted `pack_fade` once per stroke in `push_stroke_segments`, reducing vertex transforms from `2(n - 1)` (`2n` closed) to `n` while emitting bit-identical `KIND_SEGMENT` instances.
