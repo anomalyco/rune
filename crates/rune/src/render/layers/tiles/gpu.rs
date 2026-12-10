@@ -126,8 +126,7 @@ fn trim_retained_inner(
                 let mut evicted = layers.tiled.retained.swap_remove(i).target;
                 tiled_bytes = tiled_bytes.saturating_sub(Renderer::target_bytes(&evicted));
                 if let Some(pool) = recycled.as_deref_mut() {
-                    evicted.cache = None;
-                    evicted.clear_page_bindings();
+                    evicted.recycle();
                     pool.push(evicted);
                 }
             }
@@ -303,6 +302,7 @@ impl Renderer {
     pub(in crate::render::layers) fn commit_tiled_layers(
         &mut self,
         device: &wgpu::Device,
+        staging: &rune_staging::Staging,
         instances: &[Instance],
         tiled_plan: TiledFramePlan,
         spare_cap: u64,
@@ -319,6 +319,7 @@ impl Renderer {
             self.layers.tiled.by_layer.resize(self.layers.plan.len(), None);
         }
         let stamp = self.layers.frame_stamp;
+        let ctx = self.descriptor_ctx(staging);
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         for cand in &tiled_plan.accepted {
             drain_retained_matching(
@@ -401,9 +402,11 @@ impl Renderer {
             for (mi, tp) in cur.missing.iter().enumerate() {
                 let key = TileKey { node, sig, col: tp.col, row: tp.row };
                 let mut t = if let Some(mut r) = take_exact_bucket(&mut recycled, tp.bucket) {
+                    self.layers.slabs.reset_slot(r.slab_slot.index());
                     self.rebind_if_stale(device, &mut r);
                     r
                 } else if let Some(mut s) = take_exact_bucket(&mut self.layers.spare, tp.bucket) {
+                    self.layers.slabs.reset_slot(s.slab_slot.index());
                     self.rebind_if_stale(device, &mut s);
                     s
                 } else {
@@ -421,7 +424,7 @@ impl Renderer {
                 t.cache = Some((node, sig));
                 t.last_used = stamp;
                 t.content_size = [tp.rect[2], tp.rect[3]];
-                self.layers.slabs.write_projection(t.slab_slot.index(), tp.rect);
+                self.layers.slabs.write_projection_cached(t.slab_slot.index(), tp.rect, ctx, &mut self.layers.descriptor_commit);
                 cur.tiles.push(ActiveTile { key, rect: tp.rect, needs_render: true, visible_runs: Vec::new(), target: t });
             }
             cur.tiles.sort_unstable_by_key(|t| pack_tile_coord(t.key.col, t.key.row));
@@ -473,7 +476,7 @@ impl Renderer {
                     LayerSpec { opacity: l.opacity, blend: l.blend, ..Default::default() },
                 );
                 quad.fade = l.fade;
-                self.layers.slabs.write_quad(tile.target.slab_slot.index(), &quad);
+                self.layers.slabs.write_quad_cached(tile.target.slab_slot.index(), &quad, ctx, &mut self.layers.descriptor_commit);
             }
             let active_slot = self.layers.tiled.active.len();
             self.layers.tiled.by_layer[idx] = Some(active_slot);
@@ -722,8 +725,7 @@ fn drain_retained_matching(
     while i < retained.len() {
         if pred(&retained[i]) {
             let mut t = retained.swap_remove(i).target;
-            t.cache = None;
-            t.clear_page_bindings();
+            t.recycle();
             out.push(t);
         } else {
             i += 1;

@@ -116,8 +116,14 @@ impl Renderer {
 
     /// Returns `true` when the cached layer plan, targets, and pipelines remain valid for a
     /// same-length frame whose changed instances did not touch any layer scope.
-    pub(in crate::render) fn can_keep_unchanged_layers(&self, instance_len: usize, viewport: (u32, u32)) -> bool {
+    pub(in crate::render) fn can_keep_unchanged_layers(
+        &self,
+        instance_len: usize,
+        viewport: (u32, u32),
+        staging: &rune_staging::Staging,
+    ) -> bool {
         let layers = &self.layers;
+        let ctx = self.descriptor_ctx(staging);
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
@@ -147,14 +153,22 @@ impl Renderer {
                 | Disposition::ScrollFadeBlur { .. } => return false,
                 Disposition::Cached { cache: Some(key), .. } => {
                     any_target = true;
-                    if !layers.targets[i].as_ref().is_some_and(|t| t.cache == Some(key)) {
+                    if !layers.targets[i].as_ref().is_some_and(|t| {
+                        t.cache == Some(key) && layers.slabs.quad_has_bytes(t.slab_slot.index())
+                    }) {
                         return false;
                     }
                 }
                 Disposition::Render { cache: None, .. } => {
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
-                        t.cache.is_none() && (l.blur == 0.0 || t.blur.is_some()) && t.shader.is_none()
+                        let slot = t.slab_slot.index();
+                        t.cache.is_none()
+                            && t.shader.is_none()
+                            && layers.slabs.projection_has_bytes(slot)
+                            && layers.slabs.quad_has_bytes(slot)
+                            && (l.blur == 0.0
+                                || (t.blur.is_some() && layers.slabs.projection_is_confirmed(slot, ctx)))
                     }) {
                         return false;
                     }
@@ -501,7 +515,8 @@ impl Renderer {
     /// Marks uncached isolated targets whose exact encoded content fingerprint matches this
     /// frame (and their nested uncached descendants) with `skip_render = true` so fading or
     /// transforming unchanged control trees reuse their existing offscreen texture.
-    pub(super) fn update_layer_render_reuse(&mut self, instances: &[Instance]) {
+    pub(super) fn update_layer_render_reuse(&mut self, instances: &[Instance], staging: &rune_staging::Staging) {
+        let ctx = self.descriptor_ctx(staging);
         for index in 0..self.layers.plan.len() {
             let Some(Disposition::Render { rect, cache: None }) = self.layers.planner.dispositions.get(index).copied() else {
                 if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
@@ -516,10 +531,12 @@ impl Renderer {
                 continue;
             }
             let sig = self.compute_layer_render_sig(index, rect, instances);
-            if let Some(t) = self.layers.targets[index].as_mut() {
+            let layers = &mut self.layers;
+            if let Some(t) = layers.targets[index].as_mut() {
                 if let Some(sig) = sig
                     && t.rendered_sig == Some(sig)
                     && t.encoded.load(std::sync::atomic::Ordering::Acquire)
+                    && layers.slabs.projection_is_confirmed(t.slab_slot.index(), ctx)
                 {
                     t.skip_render = true;
                 } else {
@@ -532,9 +549,9 @@ impl Renderer {
     }
 
     /// Refreshes `skip_render` on the unchanged-layer fast path (`layers_kept == true`) so
-    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations
-    /// invalidate them immediately.
-    pub(in crate::render) fn sync_kept_layer_reuse(&mut self) {
+    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations or
+    /// unconfirmed descriptors (e.g. held/late-submitted encoders) re-upload and re-render.
+    pub(in crate::render) fn sync_kept_layer_reuse(&mut self, staging: &rune_staging::Staging) {
         let format = self.layer_format();
         let srgb_blend = self.srgb_blend;
         let fade_stops = [
@@ -544,32 +561,56 @@ impl Renderer {
         let bindings = self.layers.bindings;
         let atlas_gen = self.layers.atlas_content_gen;
         let image_gen = self.layers.image_content_gen;
+        let ctx = self.descriptor_ctx(staging);
         for index in 0..self.layers.plan.len() {
-            if !matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { cache: None, .. })) {
-                continue;
-            }
-            if self.ancestor_skip_render(index) {
-                if let Some(t) = self.layers.targets[index].as_mut() {
-                    t.skip_render = true;
+            match self.layers.planner.dispositions.get(index).copied() {
+                Some(Disposition::Cached { .. }) => {
+                    let layers = &mut self.layers;
+                    if let Some(t) = layers.targets[index].as_ref() {
+                        layers.slabs.reupload_quad_if_unconfirmed(
+                            t.slab_slot.index(), ctx, &mut layers.descriptor_commit,
+                        );
+                    }
                 }
-                continue;
-            }
-            if let Some(t) = self.layers.targets[index].as_mut() {
-                let valid = t.rendered_sig.is_some_and(|sig| {
-                    sig.format == format
-                        && sig.srgb_blend == srgb_blend
-                        && sig.fade_stops == fade_stops
-                        && sig.bindings == bindings
-                        && sig.atlas_gen == atlas_gen
-                        && (sig.image_gen == 0 || sig.image_gen == image_gen)
-                });
-                if valid {
-                    t.skip_render = t.encoded.load(std::sync::atomic::Ordering::Acquire);
-                } else {
-                    t.invalidate_render_reuse();
+                Some(Disposition::Render { cache: None, .. }) => {
+                    let ancestor_skip = self.ancestor_skip_render(index);
+                    let layers = &mut self.layers;
+                    let Some(t) = layers.targets[index].as_mut() else { continue };
+                    let slot = t.slab_slot.index();
+                    let proj_confirmed = layers.slabs.projection_is_confirmed(slot, ctx);
+                    if ancestor_skip {
+                        t.skip_render = true;
+                    } else {
+                        let valid = t.rendered_sig.is_some_and(|sig| {
+                            sig.format == format
+                                && sig.srgb_blend == srgb_blend
+                                && sig.fade_stops == fade_stops
+                                && sig.bindings == bindings
+                                && sig.atlas_gen == atlas_gen
+                                && (sig.image_gen == 0 || sig.image_gen == image_gen)
+                        });
+                        if valid && proj_confirmed {
+                            t.skip_render = t.encoded.load(std::sync::atomic::Ordering::Acquire);
+                        } else if valid {
+                            t.skip_render = false;
+                            t.encoded.store(false, std::sync::atomic::Ordering::Release);
+                        } else {
+                            t.invalidate_render_reuse();
+                        }
+                    }
+                    if !t.skip_render {
+                        layers.slabs.reupload_projection_if_unconfirmed(
+                            slot, ctx, &mut layers.descriptor_commit,
+                        );
+                    }
+                    layers.slabs.reupload_quad_if_unconfirmed(
+                        slot, ctx, &mut layers.descriptor_commit,
+                    );
                 }
+                _ => {}
             }
         }
+        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
     }
 }
 

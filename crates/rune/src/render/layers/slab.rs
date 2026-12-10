@@ -10,6 +10,7 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::{Arc, Mutex};
 
+use super::descriptor::{DescriptorCommit, DescriptorCtx, SlotMeta};
 use crate::render::{Globals, Instance};
 
 /// Byte size of one isolated layer's `vec4<f32>` projection uniform (`[x, y, w, h]`).
@@ -102,9 +103,9 @@ impl Drop for SlabSlot {
 }
 
 #[inline]
-fn valid_range(valid: &[bool]) -> Option<(u32, u32)> {
-    let lo = valid.iter().position(|&v| v)?;
-    let hi = valid.iter().rposition(|&v| v)?;
+fn valid_range(meta: &[SlotMeta]) -> Option<(u32, u32)> {
+    let lo = meta.iter().position(SlotMeta::has_bytes)?;
+    let hi = meta.iter().rposition(SlotMeta::has_bytes)?;
     Some((lo as u32, hi as u32))
 }
 
@@ -122,28 +123,29 @@ struct AllocatedSlab {
     proj_stride: u64,
     capacity: u32,
     proj_values: Vec<[f32; 4]>,
-    proj_valid: Vec<bool>,
+    proj_meta: Vec<SlotMeta>,
     proj_dirty: Option<(u32, u32)>,
     proj_upload: Vec<u8>,
     quad_values: Vec<Instance>,
-    quad_valid: Vec<bool>,
+    quad_meta: Vec<SlotMeta>,
     quad_dirty: Option<(u32, u32)>,
 }
 
 impl AllocatedSlab {
     fn create(device: &wgpu::Device, proj_stride: u64, capacity: u32) -> Self {
         let (projection, quad) = create_slab_buffers(device, proj_stride, capacity);
+        let cap = capacity as usize;
         Self {
             projection,
             quad,
             proj_stride,
             capacity,
-            proj_values: vec![[0.0; 4]; capacity as usize],
-            proj_valid: vec![false; capacity as usize],
+            proj_values: vec![[0.0; 4]; cap],
+            proj_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
             proj_dirty: None,
             proj_upload: Vec::new(),
-            quad_values: vec![bytemuck::Zeroable::zeroed(); capacity as usize],
-            quad_valid: vec![false; capacity as usize],
+            quad_values: vec![bytemuck::Zeroable::zeroed(); cap],
+            quad_meta: (0..cap).map(|_| SlotMeta::new()).collect(),
             quad_dirty: None,
         }
     }
@@ -153,21 +155,37 @@ impl AllocatedSlab {
         self.projection = projection;
         self.quad = quad;
         self.capacity = new_cap;
-        self.proj_values.resize(new_cap as usize, [0.0; 4]);
-        self.proj_valid.resize(new_cap as usize, false);
-        self.quad_values.resize(new_cap as usize, bytemuck::Zeroable::zeroed());
-        self.quad_valid.resize(new_cap as usize, false);
+        let cap = new_cap as usize;
+        self.proj_values.resize(cap, [0.0; 4]);
+        for m in &mut self.proj_meta {
+            m.on_new_buffer();
+        }
+        self.proj_meta.resize_with(cap, SlotMeta::new);
+        self.quad_values.resize(cap, bytemuck::Zeroable::zeroed());
+        for m in &mut self.quad_meta {
+            m.on_new_buffer();
+        }
+        self.quad_meta.resize_with(cap, SlotMeta::new);
         self.mark_all_valid_dirty();
     }
 
     fn mark_all_valid_dirty(&mut self) {
-        if let Some((lo, hi)) = valid_range(&self.proj_valid) {
+        if let Some((lo, hi)) = valid_range(&self.proj_meta) {
             expand_dirty(&mut self.proj_dirty, lo);
             expand_dirty(&mut self.proj_dirty, hi);
         }
-        if let Some((lo, hi)) = valid_range(&self.quad_valid) {
+        if let Some((lo, hi)) = valid_range(&self.quad_meta) {
             expand_dirty(&mut self.quad_dirty, lo);
             expand_dirty(&mut self.quad_dirty, hi);
+        }
+    }
+
+    #[inline]
+    fn reset_slot(&mut self, slot: u32) {
+        let idx = slot as usize;
+        if idx < self.proj_meta.len() {
+            self.proj_meta[idx].reset();
+            self.quad_meta[idx].reset();
         }
     }
 }
@@ -215,15 +233,15 @@ pub(in crate::render::layers) struct LayerSlabs {
 impl LayerSlabs {
     /// Allocates the lowest available slot index, creating or growing both GPU slabs if needed.
     pub(in crate::render::layers) fn alloc_slot(&mut self, device: &wgpu::Device) -> SlabSlot {
-        let index = {
+        let (index, reused) = {
             let mut st = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(Reverse(idx)) = st.free.pop() {
-                idx
+                (idx, true)
             } else {
                 let idx = st.next;
                 debug_assert!(st.next < MAX_SLAB_CAPACITY, "layer slab slot overflow");
                 st.next = st.next.saturating_add(1);
-                idx
+                (idx, false)
             }
         };
         let needed = index.saturating_add(1);
@@ -240,66 +258,203 @@ impl LayerSlabs {
                 alloc.grow(device, new_cap);
                 self.generation = self.generation.wrapping_add(1);
             }
-            SlabStorage::Allocated(_) => {}
+            SlabStorage::Allocated(alloc) => {
+                if reused {
+                    alloc.reset_slot(index);
+                }
+            }
         }
         SlabSlot { index, pool: Arc::clone(&self.pool) }
     }
 
-    /// Stages a target's `[x, y, w, h]` projection uniform in the CPU mirror for batched flush.
+    /// Stages a target's `[x, y, w, h]` projection uniform unless those exact bytes are proven
+    /// resident on the GPU for this physical slab slot with zero conflicting outstanding writers.
     #[inline]
-    pub(in crate::render::layers) fn write_projection(&mut self, slot: u32, rect: [f32; 4]) {
+    pub(in crate::render::layers) fn write_projection_cached(
+        &mut self,
+        slot: u32,
+        rect: [f32; 4],
+        ctx: DescriptorCtx,
+        commit: &mut DescriptorCommit,
+    ) {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
-            debug_assert!(false, "write_projection called with empty LayerSlabs");
+            debug_assert!(false, "write_projection_cached called with empty LayerSlabs");
             return;
         };
         let idx = slot as usize;
         if idx >= alloc.proj_values.len() {
-            debug_assert!(false, "write_projection slot out of bounds");
+            debug_assert!(false, "write_projection_cached slot out of bounds");
             return;
         }
-        if alloc.proj_valid[idx]
-            && alloc.proj_values[idx].map(f32::to_bits) == rect.map(f32::to_bits)
-        {
+        if ctx.device_lost {
+            alloc.proj_values[idx] = rect;
+            alloc.proj_meta[idx].mark_unconfirmed_bytes();
+            expand_dirty(&mut alloc.proj_dirty, slot);
+            commit.note(true);
             return;
         }
-        alloc.proj_values[idx] = rect;
-        alloc.proj_valid[idx] = true;
+        let same = alloc.proj_meta[idx].is_valid_for(ctx)
+            && alloc.proj_values[idx].map(f32::to_bits) == rect.map(f32::to_bits);
+        if same && alloc.proj_meta[idx].is_confirmed_for(ctx) {
+            commit.note(false);
+            return;
+        }
+        if !same {
+            alloc.proj_values[idx] = rect;
+            alloc.proj_meta[idx].stage_new_value(ctx);
+        }
         expand_dirty(&mut alloc.proj_dirty, slot);
+        commit.note(true);
     }
 
-    /// Stages a target's 128-byte composite quad instance in the CPU mirror for batched flush.
+    /// Stages a target's 128-byte composite quad instance unless those exact bytes are proven
+    /// resident on the GPU for this physical slab slot with zero conflicting outstanding writers.
     #[inline]
-    pub(in crate::render::layers) fn write_quad(&mut self, slot: u32, quad: &Instance) {
+    pub(in crate::render::layers) fn write_quad_cached(
+        &mut self,
+        slot: u32,
+        quad: &Instance,
+        ctx: DescriptorCtx,
+        commit: &mut DescriptorCommit,
+    ) {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
-            debug_assert!(false, "write_quad called with empty LayerSlabs");
+            debug_assert!(false, "write_quad_cached called with empty LayerSlabs");
             return;
         };
         let idx = slot as usize;
         if idx >= alloc.quad_values.len() {
-            debug_assert!(false, "write_quad slot out of bounds");
+            debug_assert!(false, "write_quad_cached slot out of bounds");
             return;
         }
-        if alloc.quad_valid[idx]
-            && bytemuck::bytes_of(&alloc.quad_values[idx]) == bytemuck::bytes_of(quad)
+        if ctx.device_lost {
+            alloc.quad_values[idx] = *quad;
+            alloc.quad_meta[idx].mark_unconfirmed_bytes();
+            expand_dirty(&mut alloc.quad_dirty, slot);
+            commit.note(true);
+            return;
+        }
+        let same = alloc.quad_meta[idx].is_valid_for(ctx)
+            && bytemuck::bytes_of(&alloc.quad_values[idx]) == bytemuck::bytes_of(quad);
+        if same && alloc.quad_meta[idx].is_confirmed_for(ctx) {
+            commit.note(false);
+            return;
+        }
+        if !same {
+            alloc.quad_values[idx] = *quad;
+            alloc.quad_meta[idx].stage_new_value(ctx);
+        }
+        expand_dirty(&mut alloc.quad_dirty, slot);
+        commit.note(true);
+    }
+
+    /// Marks a populated projection slot dirty for re-upload when a kept layer plan still has an
+    /// unconfirmed projection descriptor (e.g. held unsubmitted or late-submitted conflicting encoder).
+    #[inline]
+    pub(in crate::render::layers) fn reupload_projection_if_unconfirmed(
+        &mut self,
+        slot: u32,
+        ctx: DescriptorCtx,
+        commit: &mut DescriptorCommit,
+    ) {
+        let SlabStorage::Allocated(alloc) = &mut self.storage else { return };
+        let idx = slot as usize;
+        if idx >= alloc.proj_meta.len()
+            || !alloc.proj_meta[idx].has_bytes()
+            || alloc.proj_meta[idx].is_confirmed_for(ctx)
         {
             return;
         }
-        alloc.quad_values[idx] = *quad;
-        alloc.quad_valid[idx] = true;
-        expand_dirty(&mut alloc.quad_dirty, slot);
+        if ctx.device_lost {
+            alloc.proj_meta[idx].mark_unconfirmed_bytes();
+        } else if !alloc.proj_meta[idx].is_valid_for(ctx) {
+            alloc.proj_meta[idx].stage_new_value(ctx);
+        }
+        expand_dirty(&mut alloc.proj_dirty, slot);
+        commit.note(true);
     }
 
-    /// Marks every populated projection and quad slot dirty so the next `flush` re-uploads them
-    /// (called when `Staging` lost writes from an unsubmitted dropped draw encoder).
-    pub(in crate::render::layers) fn mark_all_dirty(&mut self) {
+    /// Marks a populated quad slot dirty for re-upload when a kept layer plan still has an
+    /// unconfirmed quad descriptor.
+    #[inline]
+    pub(in crate::render::layers) fn reupload_quad_if_unconfirmed(
+        &mut self,
+        slot: u32,
+        ctx: DescriptorCtx,
+        commit: &mut DescriptorCommit,
+    ) {
+        let SlabStorage::Allocated(alloc) = &mut self.storage else { return };
+        let idx = slot as usize;
+        if idx >= alloc.quad_meta.len()
+            || !alloc.quad_meta[idx].has_bytes()
+            || alloc.quad_meta[idx].is_confirmed_for(ctx)
+        {
+            return;
+        }
+        if ctx.device_lost {
+            alloc.quad_meta[idx].mark_unconfirmed_bytes();
+        } else if !alloc.quad_meta[idx].is_valid_for(ctx) {
+            alloc.quad_meta[idx].stage_new_value(ctx);
+        }
+        expand_dirty(&mut alloc.quad_dirty, slot);
+        commit.note(true);
+    }
+
+    #[inline]
+    pub(in crate::render::layers) fn projection_has_bytes(&self, slot: u32) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(SlotMeta::has_bytes))
+    }
+
+    #[inline]
+    pub(in crate::render::layers) fn quad_has_bytes(&self, slot: u32) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.quad_meta.get(slot as usize).is_some_and(SlotMeta::has_bytes))
+    }
+
+    #[inline]
+    pub(in crate::render::layers) fn projection_is_confirmed(&self, slot: u32, ctx: DescriptorCtx) -> bool {
+        matches!(&self.storage, SlabStorage::Allocated(a) if a.proj_meta.get(slot as usize).is_some_and(|m| m.is_confirmed_for(ctx)))
+    }
+
+    /// Resets cached identity for a recycled physical target/slot while retaining `SlotSync`.
+    #[inline]
+    pub(in crate::render::layers) fn reset_slot(&mut self, slot: u32) {
         if let SlabStorage::Allocated(alloc) = &mut self.storage {
-            alloc.mark_all_valid_dirty();
+            alloc.reset_slot(slot);
+        }
+    }
+
+    /// Invalidates confirmation for one physical slot while retaining cached bytes and `SlotSync`.
+    #[inline]
+    pub(in crate::render::layers) fn invalidate_slot(&mut self, slot: u32) {
+        if let SlabStorage::Allocated(alloc) = &mut self.storage {
+            let idx = slot as usize;
+            if idx < alloc.proj_meta.len() {
+                alloc.proj_meta[idx].invalidate();
+                alloc.quad_meta[idx].invalidate();
+            }
+        }
+    }
+
+    /// Invalidates confirmation on every slab slot while retaining cached bytes and `SlotSync`.
+    pub(in crate::render::layers) fn invalidate_all(&mut self) {
+        if let SlabStorage::Allocated(alloc) = &mut self.storage {
+            for m in &mut alloc.proj_meta {
+                m.invalidate();
+            }
+            for m in &mut alloc.quad_meta {
+                m.invalidate();
+            }
         }
     }
 
     /// Flushes dirty projection uniforms and composite quad vertices into the shared GPU slabs
-    /// in at most two `staging.write_buffer` calls.
-    pub(in crate::render::layers) fn flush(&mut self, staging: &rune_staging::Staging) {
+    /// in at most two `staging.write_buffer` calls and records every slot inside each flushed
+    /// range into `commit` so coalesced neighbor/gap writes stay tracked across held encoders.
+    pub(in crate::render::layers) fn flush_cached(
+        &mut self,
+        staging: &rune_staging::Staging,
+        ctx: DescriptorCtx,
+        commit: &mut DescriptorCommit,
+    ) {
         let SlabStorage::Allocated(alloc) = &mut self.storage else {
             return;
         };
@@ -313,6 +468,7 @@ impl LayerSlabs {
                 let dst_off = (slot - lo) as usize * stride;
                 alloc.proj_upload[dst_off..dst_off + PROJ_BYTES as usize]
                     .copy_from_slice(bytemuck::bytes_of(&alloc.proj_values[slot as usize]));
+                alloc.proj_meta[slot as usize].record_flushed_write(ctx, commit);
             }
             staging.write_buffer(
                 &alloc.projection,
@@ -322,8 +478,35 @@ impl LayerSlabs {
         }
         if let Some((lo, hi)) = alloc.quad_dirty.take() {
             let slice: &[u8] = bytemuck::cast_slice(&alloc.quad_values[lo as usize..=hi as usize]);
+            for slot in lo..=hi {
+                alloc.quad_meta[slot as usize].record_flushed_write(ctx, commit);
+            }
             staging.write_buffer(&alloc.quad, quad_offset(lo), slice);
         }
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::render::layers) fn write_projection(&mut self, slot: u32, rect: [f32; 4]) {
+        let mut commit = DescriptorCommit::default();
+        self.write_projection_cached(
+            slot, rect, DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: true }, &mut commit,
+        );
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::render::layers) fn write_quad(&mut self, slot: u32, quad: &Instance) {
+        let mut commit = DescriptorCommit::default();
+        self.write_quad_cached(
+            slot, quad, DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: true }, &mut commit,
+        );
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(in crate::render::layers) fn flush(&mut self, staging: &rune_staging::Staging) {
+        let mut commit = DescriptorCommit::default();
+        self.flush_cached(
+            staging, DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: true }, &mut commit,
+        );
     }
 
     #[inline]

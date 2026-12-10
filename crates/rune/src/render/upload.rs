@@ -246,6 +246,7 @@ impl Renderer {
     /// atlas fills staged after them.
     pub(super) fn flush_uploads(&self, encoder: &mut wgpu::CommandEncoder) {
         if let Some(s) = &self.uploads.staging { s.flush(encoder); }
+        self.layers.descriptor_commit.attach_to_encoder(encoder);
         self.encode_fills(encoder);
         if let Some(s) = &self.surfaces { s.encode_waits(encoder); }
         if let Some(i) = &self.surface_importer { i.encode_waits(encoder); }
@@ -261,6 +262,7 @@ impl Renderer {
     /// seals the compositor's writes recorded into it.
     pub(crate) fn before_submit(&self, encoder: &mut wgpu::CommandEncoder) {
         self.submit_uploads();
+        self.layers.descriptor_commit.attach_to_encoder(encoder);
         if let Some(s) = &self.uploads.frame_writes { s.flush(encoder); }
     }
 
@@ -553,7 +555,7 @@ impl Renderer {
         // A loop-only frame that draws no layer, or a same-length diff that leaves every layer
         // scope untouched under matching renderer state, keeps the last frame's layer plan.
         let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
-            || (has_layers && !layers_touched && self.can_keep_unchanged_layers(instances.len(), viewport));
+            || (has_layers && !layers_touched && self.can_keep_unchanged_layers(instances.len(), viewport, &staging));
         if !layers_kept {
             let scoped = has_layers && same_layer_structure;
             self.prepare_layers_inner(device, queue, if has_layers { instances } else { &[] }, viewport, scoped);
@@ -563,8 +565,7 @@ impl Renderer {
                 self.refresh_layer_bindings(device);
             }
             if self.surfaces.is_some() { self.position_layer_surfaces(queue); }
-            self.sync_kept_layer_reuse();
-            self.layers.flush_slabs(&staging);
+            self.sync_kept_layer_reuse(&staging);
         }
         self.sync_resident_caches(&mut atlas.resident_caches);
         self.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
@@ -825,11 +826,7 @@ impl Renderer {
         self.uploads.srgb = None;
         atlas.resend_rows();
         atlas.invalidate_outlines();
-        self.layers.bump_atlas_content_gen();
-        self.layers.bump_image_content_gen();
-        self.layers.invalidate_all_render_reuse();
-        self.layers.forget_blur_uniforms();
-        self.layers.mark_slabs_dirty();
+        self.layers.on_upload_loss();
     }
 }
 

@@ -453,6 +453,7 @@ impl Renderer {
             { layers.binds += 1; }
         }
         self.layers.scroll_fade_blur.invalidate_render_reuse();
+        self.layers.forget_descriptors();
     }
 
     /// Rebinds every live and parked target whose `base`, page, or parented-`composite` bind
@@ -499,6 +500,7 @@ impl Renderer {
             device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &self.image_sampler,
             &self.layers.slabs, t, generation, slab_gen,
         );
+        self.layers.slabs.invalidate_slot(t.slab_slot.index());
         #[cfg(test)]
         { self.layers.binds += 1; }
     }

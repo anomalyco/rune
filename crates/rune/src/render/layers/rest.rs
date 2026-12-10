@@ -260,9 +260,8 @@ impl Layers {
         if Renderer::target_bytes(&t) > limit {
             return;
         }
-        t.cache = None;
-        t.invalidate_render_reuse();
-        t.clear_page_bindings();
+        self.slabs.reset_slot(t.slab_slot.index());
+        t.recycle();
         self.spare.push(t);
         self.trim_spare(limit);
     }
@@ -351,6 +350,7 @@ impl Renderer {
             t.cache = None;
             t.invalidate_render_reuse();
         }
+        self.layers.forget_descriptors();
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         self.layers.clear_tiled_cache_tags(spare_bytes_for_bpp(bpp));
     }
@@ -610,6 +610,7 @@ impl Renderer {
             self.layers.slabs.shrink_scratch();
         }
         self.drop_cached_hit_scratches();
+        self.layers.forget_descriptors();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
         // none (a session's jump button had blurred what was under it, and Home doesn't). When
         // only a subset of formats stayed active (for example a layer-scoped blur closed while a
@@ -703,6 +704,7 @@ impl Renderer {
         } else {
             self.layers.slabs.shrink_scratch();
         }
+        self.layers.forget_descriptors();
         self.prune_images(images);
         if !self.backdrop_used {
             self.backdrops.clear();
