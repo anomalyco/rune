@@ -1,0 +1,206 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rune_cli::pins::{RUNE_PIN_FILE, RunePin, check_pinned_rev, check_pins, read_rune_pin};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const RUNE_URL: &str = "https://github.com/anomalyco/rune";
+const NEW_REV: &str = "2222222222222222222222222222222222222222";
+const OTHER_REV: &str = "6666666666666666666666666666666666666666";
+const PATCHES: [&str; 3] = ["naga", "wgpu-hal", "winit"];
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let id = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "rune-pins-check-test-{tag}-{}-{id}",
+            std::process::id()
+        ));
+        fs::remove_dir_all(&dir).ok();
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+fn write(path: &Path, text: &str) {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(path, text).unwrap();
+}
+
+/// An app manifest pinned to `rev` with Rune's three test patches.
+fn pinned_manifest(rev: &str) -> String {
+    let mut text = format!(
+        r#"[package]
+name = "pin-app"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rune = {{ git = "{RUNE_URL}", rev = "{rev}" }}
+
+[patch.crates-io]
+"#
+    );
+    for patch in PATCHES {
+        text.push_str(&format!(
+            "{patch} = {{ git = \"{RUNE_URL}\", rev = \"{rev}\" }}\n"
+        ));
+    }
+    text
+}
+
+fn required() -> Vec<String> {
+    PATCHES.map(str::to_string).to_vec()
+}
+
+/// A lockfile with Rune and `winit` from the git patch, plus `extra` packages.
+fn lock_with(extra: &str) -> String {
+    format!(
+        r#"version = 4
+
+[[package]]
+name = "rune"
+version = "0.0.1"
+source = "git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}"
+
+[[package]]
+name = "winit"
+version = "0.30.13"
+source = "git+{RUNE_URL}?rev={NEW_REV}#{NEW_REV}"
+{extra}"#
+    )
+}
+
+fn registry_package(name: &str, version: &str) -> String {
+    format!(
+        "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"
+    )
+}
+
+#[test]
+fn pin_file_checks_rev_mismatch_and_offline_cli_paths() {
+    let tmp = TempDir::new("pin-check");
+    let app = tmp.path().join("app");
+    let manifest = app.join("Cargo.toml");
+    let text = pinned_manifest(NEW_REV);
+    write(&manifest, &text);
+    write(&app.join("src/lib.rs"), "");
+
+    let pin = RunePin::new(NEW_REV, &required());
+    write(&app.join(RUNE_PIN_FILE), &pin.render());
+
+    let loaded = read_rune_pin(&app.join(RUNE_PIN_FILE)).unwrap().unwrap();
+    assert_eq!(loaded, pin);
+    assert!(check_pinned_rev(&text, &pin.rev).unwrap().is_empty());
+    assert!(
+        check_pins(&text, &pin.required_patches, None, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let mismatched = text.replace(NEW_REV, OTHER_REV);
+    let problems = check_pinned_rev(&mismatched, &pin.rev).unwrap();
+    assert!(
+        problems
+            .iter()
+            .any(|problem| problem.contains("does not match .rune-pin.json")),
+        "unexpected problems: {problems:?}"
+    );
+
+    // The binary uses .rune-pin.json for a fully offline check, with no --rune-manifest.
+    let exe = env!("CARGO_BIN_EXE_rune");
+    let manifest_arg = manifest.to_str().unwrap();
+    for command in [["check", "--pins-only"], ["pins", "check"]] {
+        let output = Command::new(exe)
+            .args(command)
+            .args(["--manifest-path", manifest_arg])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{command:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // A stale pin fails without network access and names the fix.
+    write(
+        &app.join(RUNE_PIN_FILE),
+        &RunePin::new(OTHER_REV, &pin.required_patches).render(),
+    );
+    let output = Command::new(exe)
+        .args(["pins", "check", "--manifest-path", manifest_arg])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("rune pins sync"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn pinned_rev_comparison_ignores_hex_case_and_accepts_abbreviations() {
+    let upper = pinned_manifest(&NEW_REV.to_ascii_uppercase().replace('2', "A"));
+    let pin = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert!(check_pinned_rev(&upper, pin).unwrap().is_empty());
+    assert!(
+        check_pinned_rev(&pinned_manifest("AAAAAAA"), pin)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        check_pinned_rev(&pinned_manifest("bbbbbbb"), pin)
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn registry_leak_check_allows_other_majors_but_flags_compatible_or_unpatched_copies() {
+    let text = pinned_manifest(NEW_REV);
+    let leak_problems = |lock: &str| -> Vec<String> {
+        check_pins(&text, &required(), Some(lock), None)
+            .unwrap()
+            .into_iter()
+            .filter(|problem| problem.contains("resolves from crates.io"))
+            .collect()
+    };
+
+    // The patch applied: winit 0.30 comes from git, and nothing else of a patched name is locked.
+    assert!(leak_problems(&lock_with("")).is_empty());
+
+    // Another crate pulls an older, incompatible winit from crates.io: patches don't cover it.
+    assert!(leak_problems(&lock_with(&registry_package("winit", "0.29.15"))).is_empty());
+
+    // A compatible crates.io winit beside the patched one means the patch missed it.
+    let problems = leak_problems(&lock_with(&registry_package("winit", "0.30.5")));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("winit 0.30.5 resolves from crates.io"));
+
+    // A patched name that resolved only from crates.io means the patch never applied.
+    let problems = leak_problems(&lock_with(&registry_package("naga", "27.0.3")));
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(problems[0].contains("naga 27.0.3 resolves from crates.io"));
+}
