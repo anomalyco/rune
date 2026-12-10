@@ -184,6 +184,8 @@ impl El {
     /// points of shift (using the larger axis shift when stuck on both axes), so it
     /// follows the scroll exactly: an elevation under a stuck header, or a hairline divider with
     /// `Shadow { y: 0.5, color, ..Default::default() }` under an opaque one. Several stack.
+    /// Horizontal shadow offsets (`Shadow.x`) mirror under
+    /// [`Direction::Rtl`](crate::Direction::Rtl) unless [`El::unmirrored`] keeps them physical.
     /// Active stuck shadows appear at their current fade in
     /// [`Runtime::presented_pose`](crate::Runtime::presented_pose) (`Pose::shadows`) and in
     /// `--tree` JSON under `shadows`.

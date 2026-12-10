@@ -170,6 +170,10 @@ macro_rules! node_cold_from {
         let rare = if $has_rare {
             let mut above = take_field!($mode, $c.above);
             if $m.mirror && let Some(a) = &mut above { crate::el::mirror_anchor(a); }
+            let mut sticky = take_field!($mode, $c.sticky);
+            if $m.mirror_shadows && let Some(st) = &mut sticky {
+                crate::el::mirror_shadows(&mut st.shadows);
+            }
             let matched = take_field!($mode, $c.matched).map(|id| (id, $c.motion));
             crate::cold::Cold::from_owned(NodeRare {
                 custom_role: $m.custom_role,
@@ -201,7 +205,7 @@ macro_rules! node_cold_from {
                 wheel_scrolls: take_field!($mode, $c.wheel_scrolls),
                 stick_bottom_stop: take_field!($mode, $c.stick_bottom_stop),
                 scroll_snap: take_field!($mode, $c.scroll_snap),
-                sticky: take_field!($mode, $c.sticky),
+                sticky,
                 growth: take_field!($mode, $c.growth),
                 glide: $c.glide,
                 pixel_aspect: $m.pixel_aspect,
