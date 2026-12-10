@@ -16,6 +16,9 @@ impl capture::PointerState {
     #[inline]
     pub(in crate::runtime) fn active_tracks_empty(&self) -> bool { self.hover_hold.active_tracks.is_empty() }
 
+    #[inline]
+    pub(in crate::runtime) fn flight_rests_mut(&mut self) -> &mut Vec<(NodeId, [f32; 4])> { &mut self.hover_hold.flight_rests }
+
     /// Hover may wait on moving layout: the pointer is in the window, holds no press, and
     /// hasn't moved since the motion started.
     #[inline]

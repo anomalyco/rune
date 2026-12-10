@@ -163,7 +163,7 @@ impl RuntimeCore {
         self.paint.unturned_drawn.clear();
         self.paint.self_origin_delta.clear();
         self.paint.offset_snap_now.clear();
-        self.paint.flight_rests.clear();
+        self.pointer.flight_rests_mut().clear();
         self.paint.inh_scratch.resize(n_nodes, Inh::default());
         self.paint.drawn.clear();
         self.paint.drawn.resize(n_nodes, [0.0; 4]);

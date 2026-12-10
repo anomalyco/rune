@@ -30,6 +30,8 @@ pub(in crate::runtime) struct HoverHold {
     pub(super) pending_alone: Option<NodeId>,
     /// Pre-commit hover flips carried across a tree-mutating commit (`carry.rs`).
     pub(super) carried: super::carry::CarriedInteraction,
+    /// Screen-space landing edges (`[x0, y0, x1, y1]` in points) for active matched flights painted this frame.
+    pub(super) flight_rests: Vec<(NodeId, [f32; 4])>,
     #[cfg(test)]
     pub(in crate::runtime) interaction_passes: usize,
 }
@@ -68,13 +70,11 @@ impl HoverHold {
         if self.hold == Hold::Released { self.hold = Hold::Free; }
     }
 
-    #[inline]
-    pub(in crate::runtime) fn has_carried(&self) -> bool { self.carried.ready }
-
     pub(in crate::runtime) fn rest(&mut self) {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.shared_hovered, 8);
         shrink_vec(&mut self.carried.flips, 8);
+        shrink_vec(&mut self.flight_rests, 16);
     }
 }
 
@@ -365,7 +365,7 @@ impl RuntimeCore {
     /// A matched flight drawn under the pointer that also lands under it brings its element
     /// to the pointer rather than sweeping unrelated content past it.
     fn flies_to_pointer(&self, k: usize) -> bool {
-        if self.pointer.left() || self.motion.flying.is_empty() || self.paint.flight_rests.is_empty() {
+        if self.pointer.left() || self.motion.flying.is_empty() || self.pointer.hover_hold.flight_rests.is_empty() {
             return false;
         }
         let Some((x, y)) = self.pointer.pos else { return false };
@@ -373,7 +373,7 @@ impl RuntimeCore {
         if !self.motion.flying.iter().any(|f| f.0 == id) {
             return false;
         }
-        let Some(&(_, rest)) = self.paint.flight_rests.iter().find(|&&(fid, _)| fid == id) else {
+        let Some(&(_, rest)) = self.pointer.hover_hold.flight_rests.iter().find(|&&(fid, _)| fid == id) else {
             return false;
         };
         let Some(&d) = self.paint.drawn.get(k) else { return false };
