@@ -431,6 +431,8 @@ pub struct ImagePage {
     /// Whether this shelf page grew in height since the last GPU upload while previously uploaded
     /// rows remain intact on the old GPU texture (allowing GPU-to-GPU row copy on non-Apple).
     pub(crate) resized: bool,
+    /// Whether this page's current live slots have been uploaded to a GPU texture.
+    pub(crate) gpu_uploaded: bool,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
     /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
@@ -590,6 +592,7 @@ impl ImagePage {
             active: true,
             full_upload: true,
             resized: false,
+            gpu_uploaded: false,
             pending: Vec::new(),
             dirty_rects: Vec::new(),
             dirty_overflow: false,
@@ -697,6 +700,7 @@ impl ImagePage {
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
         self.pending.clear();
+        self.gpu_uploaded = false;
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.bump_content_gen();
     }
@@ -708,6 +712,7 @@ impl ImagePage {
         self.dirty = None;
         self.full_upload = false;
         self.resized = false;
+        self.gpu_uploaded = false;
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
@@ -803,6 +808,7 @@ impl ImagePage {
             }
             self.full_upload = true;
             self.resized = false;
+            self.gpu_uploaded = false;
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
@@ -851,6 +857,7 @@ impl ImagePage {
                 self.data.resize(self.width as usize * self.height as usize * 4, 0);
             }
             self.resized = true;
+            self.gpu_uploaded = false;
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;

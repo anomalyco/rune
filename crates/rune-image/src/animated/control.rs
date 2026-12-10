@@ -215,7 +215,7 @@ impl AnimationControl {
         let data = lock_unpoisoned(&frame_inner.frame).data.clone();
         match data {
             FrameData::Mips(decoded) => Some(decoded),
-            FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) => None,
+            FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::GpuOnly { .. } => None,
         }
     }
 

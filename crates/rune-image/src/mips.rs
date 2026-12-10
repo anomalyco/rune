@@ -11,18 +11,7 @@ use halve::downsample_mip_rows;
 use srgb::SRGB;
 
 pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded, ImageError> {
-    mip_chain_with_gamut(width, height, bytes, ColorGamut::Srgb)
-}
-
-pub(super) fn mip_chain_with_gamut(
-    width: u32,
-    height: u32,
-    bytes: &[u8],
-    gamut: ColorGamut,
-) -> Result<Decoded, ImageError> {
-    let mut decoded = mip_chain_with_intrinsic(width, height, bytes, None)?;
-    decoded.gamut = gamut;
-    Ok(decoded)
+    mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
 
 /// Pixel count ceiling (`1024 × 1024`, 4 MiB mip 0) for lazy sub-mip generation. Larger images
@@ -35,8 +24,21 @@ pub(super) fn mip_chain_with_intrinsic(
     bytes: &[u8],
     intrinsic: Option<[f32; 2]>,
 ) -> Result<Decoded, ImageError> {
+    mip_chain_with_options(width, height, bytes, intrinsic, ColorGamut::Srgb, true)
+}
+
+pub(crate) fn mip_chain_with_options(
+    width: u32,
+    height: u32,
+    bytes: &[u8],
+    intrinsic: Option<[f32; 2]>,
+    gamut: ColorGamut,
+    with_mips: bool,
+) -> Result<Decoded, ImageError> {
     let (mip0, has_alpha) = build_mip0(width, height, bytes)?;
-    let mips = if width == 1 && height == 1 {
+    let mips = if !with_mips {
+        MipChain::from_mip0_only(mip0)
+    } else if width == 1 && height == 1 {
         MipChain::from_mip0(mip0)
     } else if u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS {
         let mip1 = build_mip1_straight(width, height, bytes);
@@ -51,7 +53,7 @@ pub(super) fn mip_chain_with_intrinsic(
     } else {
         MipChain::from_mip0(mip0)
     };
-    Ok(Decoded { mips, motion: None, intrinsic, gamut: ColorGamut::Srgb })
+    Ok(Decoded { mips, motion: None, intrinsic, gamut })
 }
 
 /// Eagerly builds every mip level down to `1 × 1` into a flat `Vec<Mip>` (used by bounded

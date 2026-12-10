@@ -21,7 +21,7 @@ impl WeakPixels {
 fn reclaim_rgba(replaced: FrameData) -> Vec<u8> {
     match replaced {
         FrameData::Rgba(arc, _) => Arc::into_inner(arc).unwrap_or_default(),
-        FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => Vec::new(),
+        FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => Vec::new(),
     }
 }
 
@@ -217,7 +217,7 @@ impl Pixels {
             let cow_snapshot = {
                 let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 let same_size = frame.width == width && frame.height == height;
-                if !same_size || matches!(frame.data, FrameData::Empty | FrameData::Mips(_)) {
+                if !same_size || matches!(frame.data, FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. }) {
                     drop(frame);
                     self.set(width, height, src.to_vec());
                     return;
@@ -245,7 +245,7 @@ impl Pixels {
             let (mut next_buf, gamut) = match &cow_snapshot.1 {
                 FrameData::Rgba(rgba, gamut) => ((**rgba).clone(), *gamut),
                 FrameData::SharedRgba(rgba, gamut) => (rgba.to_vec(), *gamut),
-                FrameData::Empty | FrameData::Mips(_) => continue,
+                FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => continue,
             };
             copy_subrects(&mut next_buf, src, width, &clipped);
             let next_data = FrameData::Rgba(Arc::new(next_buf), gamut);
@@ -305,5 +305,55 @@ impl Pixels {
         if let Some(motion) = &mips.motion {
             self.inner.derived.attach_to_motion(motion);
         }
+    }
+
+    /// Stores initial `with_gpu_only(true)` decoded pixels without notifying subscribers.
+    pub(crate) fn store_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
+        let (width, height) = (decoded.mips[0].width, decoded.mips[0].height);
+        let replaced = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            self.advance_ticket();
+            frame.width = width;
+            frame.height = height;
+            frame.bump_full(&self.inner.generation);
+            std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded: Some(decoded) })
+        };
+        drop(replaced);
+    }
+
+    /// Installs re-decoded `with_gpu_only(true)` CPU pixels without bumping `frame.generation`
+    /// when dimensions are unchanged so other atlases with valid GPU slots never re-upload.
+    pub(crate) fn restore_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
+        let (width, height) = (decoded.mips[0].width, decoded.mips[0].height);
+        let replaced = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            if !matches!(frame.data, FrameData::GpuOnly { .. }) {
+                return;
+            }
+            if frame.width != width || frame.height != height {
+                frame.width = width;
+                frame.height = height;
+                frame.bump_full(&self.inner.generation);
+            }
+            std::mem::replace(&mut frame.data, FrameData::GpuOnly { handle, decoded: Some(decoded) })
+        };
+        drop(replaced);
+    }
+
+    /// Clears the `Arc<Decoded>` inside `FrameData::GpuOnly` when it still matches `uploaded`,
+    /// preserving dimensions, gamut, and `frame.generation`.
+    pub(crate) fn release_gpu_only_decoded(&self, uploaded: &Arc<crate::Decoded>) {
+        let dropped = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut frame.data {
+                FrameData::GpuOnly { decoded, .. }
+                    if decoded.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, uploaded)) =>
+                {
+                    decoded.take()
+                }
+                _ => None,
+            }
+        };
+        drop(dropped);
     }
 }
