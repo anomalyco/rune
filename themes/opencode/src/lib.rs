@@ -75,7 +75,29 @@ pub fn ember(dark: bool, step: u8) -> Color {
 #[track_caller]
 pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     assert!((1..=12).contains(&step), "colour scale steps run 1 to 12, got {step}");
-    theme(dark).color(&format!("{name}-{}-{step}", if dark { "dark" } else { "light" }))
+    let mode = if dark { "dark" } else { "light" };
+    let needed = name.len() + 1 + mode.len() + 1 + if step >= 10 { 2 } else { 1 };
+    let mut stack = [0u8; 48];
+    if needed <= stack.len() {
+        let mut at = 0;
+        let mut push = |bytes: &[u8]| {
+            stack[at..at + bytes.len()].copy_from_slice(bytes);
+            at += bytes.len();
+        };
+        push(name.as_bytes());
+        push(b"-");
+        push(mode.as_bytes());
+        push(b"-");
+        if step >= 10 {
+            push(&[b'0' + step / 10, b'0' + step % 10]);
+        } else {
+            push(&[b'0' + step]);
+        }
+        if let Ok(token) = std::str::from_utf8(&stack[..at]) {
+            return theme(dark).color(token);
+        }
+    }
+    theme(dark).color(&format!("{name}-{mode}-{step}"))
 }
 
 /// Token `name` as the theme authors it, without sRGB re-solving: translucent tokens keep their

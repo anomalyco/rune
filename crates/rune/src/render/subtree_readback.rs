@@ -84,8 +84,8 @@ impl SubtreeReadbackQueue {
                 .buffer()
                 .slice(..)
                 .map_async(wgpu::MapMode::Read, move |res| {
-                    *crate::sync::lock_unpoisoned(&slot) =
-                        Some(res.map_err(|e| format!("GPU readback failed: {e}")));
+                    let outcome = res.map_err(|e| format!("GPU readback failed: {e}"));
+                    *crate::sync::lock_unpoisoned(&slot) = Some(outcome);
                     wake_map();
                 });
             let wake_done = wake.clone();

@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 use super::Painter;
 use super::segments::row_segments;
 use super::super::shade::Clip;
@@ -10,7 +12,7 @@ use crate::render::variant::LCD_MEAN_EPSILON;
 /// so the last `POW_TABLES` stay.
 #[derive(Default)]
 pub(super) struct Pow {
-    tables: Vec<(u32, [f32; 256])>,
+    tables: VecDeque<(u32, [f32; 256])>,
 }
 
 const POW_TABLES: usize = 16;
@@ -21,8 +23,13 @@ impl Pow {
         match self.tables.iter().position(|(k, _)| *k == bits) {
             Some(at) => at,
             None => {
-                if self.tables.len() == POW_TABLES { self.tables.remove(0); }
-                self.tables.push((bits, std::array::from_fn(|c| if e == 1.0 { c as f32 / 255.0 } else { (c as f32 / 255.0).powf(e) })));
+                if self.tables.len() == POW_TABLES {
+                    self.tables.pop_front();
+                }
+                self.tables.push_back((
+                    bits,
+                    std::array::from_fn(|c| if e == 1.0 { c as f32 / 255.0 } else { (c as f32 / 255.0).powf(e) }),
+                ));
                 self.tables.len() - 1
             }
         }

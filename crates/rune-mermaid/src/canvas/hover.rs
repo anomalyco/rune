@@ -7,6 +7,7 @@
 //! under the pointer always wins.
 
 use std::collections::HashMap;
+use std::fmt::Write;
 
 use rune::{Color, LineCap, Shape};
 
@@ -107,17 +108,29 @@ impl Canvas {
             rect(lo, hi)
         }).collect();
         let outline = |v: usize| Op::Stroke { points: self.regions[v].clone(), closed: true, width: 1.0, cap: LineCap::Round, color: lit };
-        let mut spots = Vec::new();
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut key = |part: Part| {
-            let base = format!("hover:{}", self.part_key(&part).0);
-            let n = seen.entry(base.clone()).or_insert(0);
-            *n += 1;
-            if *n == 1 { base } else { format!("{base}~{}", *n - 1) }
+        let mut spots = Vec::with_capacity(self.traces.len() * 2 + self.regions.len());
+        let mut seen: HashMap<String, usize> = HashMap::with_capacity(self.traces.len() + self.regions.len());
+        let mut key = |part: &Part| {
+            let (pk, _) = self.part_key(part);
+            let mut base = String::with_capacity(6 + pk.len());
+            base.push_str("hover:");
+            base.push_str(&pk);
+            let n = if let Some(n) = seen.get_mut(&base) {
+                *n += 1;
+                *n
+            } else {
+                seen.insert(base.clone(), 1);
+                1
+            };
+            if n > 1 {
+                write!(base, "~{}", n - 1).ok();
+            }
+            base
         };
         let mut budget = ALL_EDGE_HITS;
         for (k, t) in self.traces.iter().enumerate() {
-            let edge = key(t.part.clone().unwrap_or(Part::Index(Kind::Edge, k)));
+            let fallback = Part::Index(Kind::Edge, k);
+            let edge = key(t.part.as_ref().unwrap_or(&fallback));
             let shape = t.ops.iter().fold(Shape::new(), &paint);
             let labels: Vec<usize> = t.label.iter().map(|l| l.0).collect();
             let line: Vec<[f32; 2]> = t.line.iter().map(|&p| map(p)).collect();
@@ -128,7 +141,7 @@ impl Canvas {
                 spots.push(Spot { key: format!("{edge}.{j}"), rect: r, lit: shape.clone(), labels: labels.clone() });
             }
             if let Some((_, g)) = t.label {
-                spots.push(Spot { key: format!("{edge}.t"), rect: rect([g[0], g[1]], [g[2], g[3]]), lit: shape.clone(), labels: labels.clone() });
+                spots.push(Spot { key: format!("{edge}.t"), rect: rect([g[0], g[1]], [g[2], g[3]]), lit: shape, labels });
             }
         }
         let mut by_node: Vec<Vec<usize>> = vec![Vec::new(); self.regions.len()];
@@ -143,20 +156,29 @@ impl Canvas {
             }
         }
         for v in (0..self.regions.len()).filter(|&v| drawn(v)) {
-            if by_node[v].is_empty() {
+            let trace_indices = &by_node[v];
+            if trace_indices.is_empty() {
                 continue;
             }
-            let mine: Vec<&Trace> = by_node[v].iter().map(|&ti| &self.traces[ti]).collect();
-            let mut shape = mine.iter().flat_map(|t| &t.ops).fold(Shape::new(), &paint);
+            let mut shape = trace_indices.iter().flat_map(|&ti| &self.traces[ti].ops).fold(Shape::new(), &paint);
             if reach == Hover::Neighbours {
-                let mut near: Vec<usize> = mine.iter().flat_map(|t| [t.ends.0, t.ends.1]).filter(|&u| drawn(u)).collect();
+                let mut near: Vec<usize> = Vec::with_capacity(trace_indices.len() * 2);
+                for &ti in trace_indices {
+                    let (a, b) = self.traces[ti].ends;
+                    if drawn(a) {
+                        near.push(a);
+                    }
+                    if drawn(b) {
+                        near.push(b);
+                    }
+                }
                 near.sort_unstable();
                 near.dedup();
                 shape = near.into_iter().fold(shape, |s, u| paint(s, &outline(u)));
             }
             let (lo, hi) = bounds(&self.regions[v]);
-            let labels = mine.iter().filter_map(|t| t.label.map(|l| l.0)).collect();
-            spots.push(Spot { key: key(Part::Index(Kind::Node, v)), rect: rect(lo, hi), lit: shape, labels });
+            let labels = trace_indices.iter().filter_map(|&ti| self.traces[ti].label.map(|l| l.0)).collect();
+            spots.push(Spot { key: key(&Part::Index(Kind::Node, v)), rect: rect(lo, hi), lit: shape, labels });
         }
         spots
     }
@@ -173,6 +195,7 @@ pub(crate) fn line_hits(line: &[[f32; 2]], slop: f32) -> Vec<[f32; 4]> {
     let mut pts: Vec<[f32; 2]> = Vec::new();
     for w in line.windows(2) {
         let n = (dist(w[0], w[1]) / 4.0).ceil().clamp(1.0, 200.0) as usize;
+        pts.reserve(n);
         pts.extend((0..n).map(|i| lerp(w[0], w[1], i as f32 / n as f32)));
     }
     pts.extend(line.last());
@@ -181,8 +204,9 @@ pub(crate) fn line_hits(line: &[[f32; 2]], slop: f32) -> Vec<[f32; 4]> {
         return Vec::new();
     }
     let mut thin = slop;
+    let mut out = Vec::with_capacity(EDGE_HITS + 1);
     loop {
-        let mut out = Vec::new();
+        out.clear();
         let (mut lo, mut hi) = (pts[0], pts[0]);
         for w in pts.windows(2) {
             let p = w[1];
