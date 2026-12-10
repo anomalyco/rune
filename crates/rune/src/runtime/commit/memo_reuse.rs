@@ -216,7 +216,7 @@ impl CommitState {
         span_has_matched_or_loop: bool,
         span_has_reveal_text: bool,
     ) -> bool {
-        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() {
+        if new_n.id != old_n.id || new_n.local != old_n.local || new_n.hidden != old_n.hidden || old_n.group_fade() || new_n.vis_flags.ride_trailing() {
             return false;
         }
         let is_present = if assume_present {

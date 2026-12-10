@@ -485,15 +485,15 @@ impl Measurement<'_> {
             }
             false
         };
-        let budget = v.indexed && self.pass.spreads_rows() && !tx.commit.lands() && !rescaled;
         let shown = std::mem::take(&mut v.shown);
+        let budget = crate::el::virtual_list::SelectBudget::for_window(v.indexed, self.pass.spreads_rows(), rescaled, pinned, tx.commit.lands(), self.committing, force_all, shown.is_empty() || restored || v.replaced_view(), &shown);
         // A live-only check's commit keeps the rows mounted now while they still cover the
         // viewport, as skipping the commit would: re-picking the overscan for a viewport that
         // changed since would build rows the handler had nothing to do with.
         if self.hold_windows && !restored && same && !sole_changed && !overscan_changed && !sticky_changed && !grid_cols_changed && !heights_changed && !estimates_changed && self.pass.spreads_rows() && !force_all && !v.needs_window(offset, pinned) {
             v.hold(offset, pinned);
         } else {
-            v.select(offset, pinned, budget.then_some(&shown));
+            v.select_with(offset, pinned, budget, self.committing);
         }
         if force_all { v.range = 0..v.keys.len(); v.before = 0.0; v.after = 0.0; v.before_f64 = 0.0; v.after_f64 = 0.0; v.layout_origin = 0.0; v.tail_omitted = 0.0; v.pinned_header = None; }
         // Keys are unique, so a key is mounted when its row's index is in the window or pinned header.

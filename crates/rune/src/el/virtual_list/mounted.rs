@@ -1,7 +1,159 @@
-//! Applied-window membership, retaining allocations for rows that stay mounted.
+//! Applied-window membership, row-selection budgeting and parking cleanup.
 use super::*;
 
+/// Whether a bottom-pinned indexed list deferred offscreen overscan rows above the viewport on
+/// its initial settled frame and still needs a follow-up fill commit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PinnedFill {
+    #[default]
+    Settled,
+    Deferred,
+}
+
+/// Row-mounting budget policy for [`VirtualList::select_with`].
+#[derive(Clone, Copy)]
+pub(crate) enum SelectBudget<'a> {
+    /// Mount the full target window (overscan plus any pinned-row floor).
+    None,
+    /// Unpinned scroll budget: cap newly mounted overscan rows to `INDEXED_BUDGET` per side;
+    /// pinned lists stay unbudgeted so a follow-up remount fills the full pinned window at once.
+    Scroll(&'a HashSet<String>),
+    /// Freshly mounted, restored, or replaced bottom-pinned settle pass: mount 100% of visible
+    /// rows plus `PINNED_FIRST_GUARD` above and mark [`PinnedFill::Deferred`] if any rows remain.
+    PinnedFirst(&'a HashSet<String>),
+}
+
+impl<'a> SelectBudget<'a> {
+    /// Chooses the budgeting policy for a `window()` pass during layout measurement.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(crate) fn for_window(
+        indexed: bool,
+        spreads: bool,
+        rescaled: bool,
+        pinned: bool,
+        lands: bool,
+        committing: bool,
+        force_all: bool,
+        fresh_pinned: bool,
+        shown: &'a HashSet<String>,
+    ) -> Self {
+        if !(indexed && spreads && !rescaled) {
+            Self::None
+        } else if pinned && lands && committing && !force_all && fresh_pinned {
+            Self::PinnedFirst(shown)
+        } else if !lands {
+            Self::Scroll(shown)
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl VirtualList {
+    /// Picks the items to mount for `offset` using `budget`. Updates `pinned_fill` only when
+    /// `committing` is true so non-committing probes (`content_height`) cannot swallow a pending
+    /// pinned overscan fill.
+    pub(crate) fn select_with(&mut self, offset: f64, pinned: bool, budget: SelectBudget<'_>, committing: bool) {
+        let max = self.max_offset();
+        let offset = if pinned { max } else { offset.min(max) };
+        let cols = self.grid_cols.max(1);
+        let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
+        let (mut full_start, full_end) = self.overscan(offset);
+        if pinned {
+            let floor = self.pinned_rows();
+            if floor > 0 { full_start = full_start.min(full_end.saturating_sub(floor)); }
+        }
+        let (mut start, mut end) = match budget {
+            SelectBudget::Scroll(shown) if !pinned => {
+                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, INDEXED_BUDGET)
+            }
+            SelectBudget::PinnedFirst(shown) if pinned => {
+                let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
+                let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+                let any_visible = !shown.is_empty() && (first..last).any(|r| {
+                    let first_k = r * cols;
+                    first_k < self.keys.len() && shown.contains(&self.keys[first_k])
+                });
+                if any_visible {
+                    (full_start, full_end)
+                } else {
+                    self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, PINNED_FIRST_GUARD)
+                }
+            }
+            _ => (full_start, full_end),
+        };
+        // Rows drawn in the viewport stay while motion still shows them where layout has moved
+        // them out (rows below a fold gliding open), within an overscan of the window.
+        let (mut lo, mut hi) = (start, end);
+        let overscan_px = vp * f64::from(self.overscan_vp());
+        for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
+            if self.is_sticky_header(i) { continue; }
+            let r = self.row_of_item(i);
+            if r < start && self.prefix(start) - self.prefix(r) <= overscan_px { lo = lo.min(r); }
+            if r >= end && self.row_end(r + 1) - self.row_end(end) <= overscan_px { hi = hi.max(r + 1); }
+        }
+        (start, end) = (lo, hi);
+        // A row still at its estimate grows or shrinks once measured; anchoring to it would move
+        // the measured rows below, such as the reader's row under a page that just landed.
+        let disable = pinned || self.passed || self.no_anchor;
+        self.anchor_offset = (!disable).then_some(offset);
+        self.anchor = if disable { None } else { self.anchor_at(offset) };
+        end = end.max(start);
+        if committing {
+            self.pinned_fill = if pinned && start > full_start {
+                PinnedFill::Deferred
+            } else {
+                PinnedFill::Settled
+            };
+        }
+        self.place(start..end);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_budgeted(
+        &self,
+        offset: f64,
+        start: usize,
+        end: usize,
+        cols: usize,
+        pad: f64,
+        gap: f64,
+        vp: f64,
+        est: f64,
+        shown: &HashSet<String>,
+        budget_vp: f32,
+    ) -> (usize, usize) {
+        let row_mounted = |r: usize| {
+            let first_k = r * cols;
+            first_k < self.keys.len() && shown.contains(&self.keys[first_k])
+        };
+        // The viewport's own rows always mount; the overscan takes new rows up to a budget.
+        let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
+        let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+        let budget = vp * f64::from(budget_vp.min(self.overscan_vp()));
+        let mut spent = 0.0_f64;
+        let mut from = first;
+        while from > start {
+            let r = from - 1;
+            if !row_mounted(r) {
+                if spent >= budget { break; }
+                spent += self.extents.extent_of(r).unwrap_or(est) + gap;
+            }
+            from = r;
+        }
+        let mut spent = 0.0_f64;
+        let mut to = last.min(end);
+        while to < end {
+            if !row_mounted(to) {
+                if spent >= budget { break; }
+                spent += self.extents.extent_of(to).unwrap_or(est) + gap;
+            }
+            to += 1;
+        }
+        (from, to.max(from))
+    }
+
     /// Records the applied window, keeping the keys and table allocation for rows that stay.
     /// Compare by key, not by range: a reorder or replacement can keep the same indices.
     pub(crate) fn commit_mounted(&mut self) {
@@ -53,6 +205,7 @@ impl VirtualList {
         self.anchor_offset = None;
         self.reported_visible = None;
         self.mounted = None;
+        self.pinned_fill = PinnedFill::Settled;
         self.row_reads = Default::default();
         self.heights_cache.drop_reconcile_callbacks();
         self.heights_cache.commit_restored();
