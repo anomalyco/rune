@@ -265,6 +265,12 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     mark_first_paint();
                     match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
                         NeedsGpuEscalation::StayOnCpu => {}
+                        NeedsGpuEscalation::GpuUnavailable => {
+                            if !*needs_gpu_logged {
+                                *needs_gpu_logged = true;
+                                log_needs_gpu(rt, why, cause_idx, !first_frame_ready, false);
+                            }
+                        }
                         NeedsGpuEscalation::ProbeHardwareOnly => {
                             host.start_gpu_probe_hardware_only(first_frame_ready);
                         }
@@ -295,7 +301,7 @@ impl CpuFrameBackend for LinuxCpuFrame {
                     return RenderPrep::Abort;
                 }
                 match mode.needs_gpu_policy(policy, gpu_state, first_frame_ready, why).escalation {
-                    NeedsGpuEscalation::StayOnCpu => {}
+                    NeedsGpuEscalation::StayOnCpu | NeedsGpuEscalation::GpuUnavailable => {}
                     NeedsGpuEscalation::ProbeHardwareOnly => {
                         host.start_gpu_probe_hardware_only(first_frame_ready);
                     }

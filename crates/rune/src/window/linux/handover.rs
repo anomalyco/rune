@@ -592,8 +592,9 @@ impl Host {
             *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         }
         // If `tries >= TRIES` while `!w.first_frame.ready()`, the redraw requested below lets
-        // `draw_cpu` paint degraded frame 1 when the scene is degradable, or call
-        // `give_up_surface` if frame 1 has a non-degradable blocker.
+        // `draw_cpu` paint degraded frame 1 when allowed, or call `give_up_surface` if frame 1
+        // requires unavailable GPU-only content (such as `NativeSurface` or a non-degradable
+        // blocker).
         // Whatever the try made of a surface and device goes; the display kept the CPU's frame.
         // If `reattach` already ran `rebuild_renderer_core` before a lost-device `switch_back`,
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing

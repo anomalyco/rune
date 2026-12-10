@@ -113,6 +113,84 @@ fn needs_gpu_cosmetic_classification_and_hard_cause_never_mask_hard_blockers() {
 }
 
 #[test]
+fn missing_or_empty_bitmap_glyph_pages_classify_as_hard_blockers_never_cosmetic() {
+    use super::super::NeedsGpu;
+    use crate::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+    use crate::{Env, Runtime, el, text};
+
+    let size = (64u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let empty_atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let box_inst = rect([8.0, 8.0, 16.0, 16.0], [1.0, 0.0, 0.0, 1.0], NO_CLIP);
+    let layer_blur = Instance {
+        rect: [8.0, 8.0, 16.0, 16.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_LAYER, 6.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let layer_end = Instance {
+        params: [0.0, KIND_LAYER_END, 0.0, 0.0],
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+    let bitmap_glyph = |page: f32| Instance {
+        rect: [12.0, 12.0, 8.0, 12.0],
+        radii: [0.0; 4],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        params: [0.0, KIND_GLYPH, page, 1.0],
+        uv: [0.0, 0.0, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..rect([0.0; 4], [0.0; 4], NO_CLIP)
+    };
+
+    // Empty page 0, out-of-range page 3, negative page, and NaN page are all hard blockers
+    // (never silently omitted in raster::glyph or masked by an earlier cosmetic LayerBlur).
+    for page in [0.0, 3.0, -1.0, f32::NAN] {
+        let glyph = bitmap_glyph(page);
+        let standalone = [box_inst, glyph];
+        let scene = Scene::new(&standalone, &empty_atlas, &images, size, clear);
+        assert_eq!(scene.needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(1))), "page={page:?}");
+        assert_eq!(scene.hard_needs_gpu_cause(), Some((NeedsGpu::OutlineGlyph, Some(1))), "page={page:?}");
+
+        let mixed = [layer_blur, box_inst, layer_end, glyph];
+        let mixed_scene = Scene::new(&mixed, &empty_atlas, &images, size, clear);
+        assert_eq!(mixed_scene.needs_gpu(), Some(NeedsGpu::LayerBlur), "page={page:?}");
+        assert_eq!(
+            mixed_scene.hard_needs_gpu_cause(),
+            Some((NeedsGpu::OutlineGlyph, Some(3))),
+            "cosmetic LayerBlur must never mask missing/empty glyph page={page:?}",
+        );
+        let mut painter = CpuPainter::new(1);
+        let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+        assert_eq!(
+            painter.paint(&mixed_scene.degraded(true), &mut Target::new(&mut buf, size.0, size.1)).unwrap_err(),
+            NeedsGpu::OutlineGlyph,
+            "degraded paint must refuse missing/empty glyph page={page:?}",
+        );
+    }
+
+    // A populated CPU bitmap glyph page is NOT flagged as a hard blocker.
+    let mut rt = Runtime::new(
+        (),
+        |_, _| el().size(64.0, 64.0).child(text("Hi")),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    super::super::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+    let mut painter = CpuPainter::new(1);
+    painter.fill_masks(&mut rt.core_mut().text.atlas);
+    assert!(
+        rt.instances.iter().any(|i| i.params[1] == KIND_GLYPH && i.radii[3] <= 0.0),
+        "test must exercise a real bitmap KIND_GLYPH instance",
+    );
+    let populated = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color());
+    assert_eq!(populated.needs_gpu(), None);
+    assert_eq!(populated.hard_needs_gpu_cause(), None);
+}
+
+#[test]
 fn degraded_mode_paints_all_degradable_needs_gpu_scenes_and_refuses_non_degradable() {
     use super::super::NeedsGpu;
     use crate::render::{KIND_EFFECT, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, shader_consts};

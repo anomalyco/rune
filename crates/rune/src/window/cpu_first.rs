@@ -236,6 +236,11 @@ impl CpuFirst {
     ///   and explicit [`CpuFirst::Only`] windows paint cosmetic modifiers (`LayerBlur`,
     ///   `TurnedLayer`, `ScrollFadeBlur`, `LayerMotionBlur`, nested `BackdropBlur`) degraded on
     ///   both frame 1 and mid-session with zero GPU escalation.
+    /// - After permanent GPU failure (`CpuGpuState::Failed`), hard blockers never silently degrade
+    ///   as cosmetic OK: they return `NeedsGpuEscalation::GpuUnavailable` so hosts record/log the
+    ///   diagnostic, and `NativeSurface` refuses degraded painting (`Unavailable` on frame 1 so
+    ///   Linux gives up the surface instead of presenting blank, `KeepPreviousFrame` mid-session)
+    ///   rather than silently painting blank forever.
     /// - Windows whose hardware probe is still pending (`CpuFirst::Auto` + `Policy::Automatic`,
     ///   `Waiting` or `Building`) probe hardware only (`ProbeHardwareOnly`) on cosmetic modifiers:
     ///   a hardware GPU promotes cleanly once; a software-only host defers into
@@ -259,16 +264,24 @@ impl CpuFirst {
         let degradable = reason.is_degradable();
 
         match gpu_state {
-            CpuGpuState::Failed => NeedsGpuPolicy {
-                paint: if degradable {
+            CpuGpuState::Failed => {
+                let paint = if degradable
+                    && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface)
+                {
                     NeedsGpuPaint::PaintDegraded
                 } else if first_frame_ready {
                     NeedsGpuPaint::KeepPreviousFrame
                 } else {
-                    NeedsGpuPaint::WaitForGpu
-                },
-                escalation: NeedsGpuEscalation::StayOnCpu,
-            },
+                    NeedsGpuPaint::Unavailable
+                };
+                let escalation = if cosmetic {
+                    NeedsGpuEscalation::StayOnCpu
+                } else {
+                    NeedsGpuEscalation::GpuUnavailable
+                };
+                NeedsGpuPolicy { paint, escalation }
+            }
+            #[cfg(any(target_os = "windows", test))]
             CpuGpuState::HandingOver => NeedsGpuPolicy {
                 paint: if first_frame_ready {
                     NeedsGpuPaint::KeepPreviousFrame
@@ -418,6 +431,7 @@ pub(crate) enum CpuGpuState {
     Building,
     /// Windows `SurfaceMode::HandingOver`: the GPU is already built and drawing this frame into an
     /// uncommitted visual.
+    #[cfg(any(target_os = "windows", test))]
     HandingOver,
     /// Automatic idle probing confirmed only software adapters (WARP / lavapipe) exist; the window
     /// stays on `CpuPainter` for plain and cosmetic-only frames (`GpuJob::SoftwareDeferred`).
@@ -433,6 +447,9 @@ pub(crate) enum CpuGpuState {
 pub(crate) enum NeedsGpuPaint {
     /// First frame (`!first_frame_ready`): keep waiting / cloaked until the GPU draws frame 1.
     WaitForGpu,
+    /// First frame (`!first_frame_ready`) cannot be painted on CPU (e.g. `NativeSurface` or a
+    /// non-degradable blocker) and GPU startup permanently failed (`CpuGpuState::Failed`).
+    Unavailable,
     /// Paint live with `Scene::degraded(true)` (omitting the GPU-only modifier).
     PaintDegraded,
     /// Hold the previously presented CPU frame on screen.
@@ -444,8 +461,12 @@ pub(crate) enum NeedsGpuPaint {
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NeedsGpuEscalation {
-    /// Do not start or escalate GPU handover (stay on `CpuPainter`).
+    /// Do not start or escalate GPU handover (stay on `CpuPainter` cleanly for cosmetic frames).
     StayOnCpu,
+    /// Hard GPU-only content encountered after permanent GPU failure (`CpuGpuState::Failed`): do
+    /// not retry GPU startup, and surface the `cpu_first.needs_gpu` diagnostic instead of silently
+    /// swallowing the blocker as cosmetic OK.
+    GpuUnavailable,
     /// Probe for a hardware GPU only (`defer_software = true`): promotes if a hardware adapter
     /// exists, and defers into `GpuJob::SoftwareDeferred` without escalating if only software
     /// adapters exist. Leaves an in-flight hardware-only probe untouched.

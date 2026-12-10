@@ -130,7 +130,7 @@ fn simulate_handover(
         }
         frame_policy = Some(decision.policy);
         match decision.policy.escalation {
-            super::NeedsGpuEscalation::StayOnCpu => {}
+            super::NeedsGpuEscalation::StayOnCpu | super::NeedsGpuEscalation::GpuUnavailable => {}
             super::NeedsGpuEscalation::ProbeHardwareOnly => {
                 counters.d3d12_devices += 1;
                 if super::should_defer_prepared_adapter(true, picked_device_type) {
@@ -398,7 +398,7 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
         );
     }
 
-    // While still on the CPU (Waiting/Building/Failed), degradable features paint degraded live
+    // While still on the CPU (Waiting/Building), degradable features paint degraded live
     // mid-session so the window does not freeze while the GPU builds.
     for reason in degradable_reasons {
         assert_eq!(
@@ -407,6 +407,30 @@ fn handover_keeps_previous_cpu_frame_instead_of_painting_degraded_effect_slots()
             "Building {reason:?}"
         );
     }
+
+    // Once GPU startup permanently failed, NativeSurface must never paint blank degraded silently.
+    let ns_f1 = win32_needs_gpu_decision(
+        CpuFirst::Auto,
+        Policy::Automatic,
+        CpuGpuState::Failed,
+        false,
+        NeedsGpu::NativeSurface,
+        || Some(false),
+    );
+    assert!(!ns_f1.defer_software_now);
+    assert_eq!(ns_f1.policy.paint, NeedsGpuPaint::Unavailable);
+    assert_eq!(ns_f1.policy.escalation, super::NeedsGpuEscalation::GpuUnavailable);
+    let ns_mid = win32_needs_gpu_decision(
+        CpuFirst::Auto,
+        Policy::Automatic,
+        CpuGpuState::Failed,
+        true,
+        NeedsGpu::NativeSurface,
+        || Some(false),
+    );
+    assert!(!ns_mid.defer_software_now);
+    assert_eq!(ns_mid.policy.paint, NeedsGpuPaint::KeepPreviousFrame);
+    assert_eq!(ns_mid.policy.escalation, super::NeedsGpuEscalation::GpuUnavailable);
 
     // End-to-end CpuPainter check: frame 1 paints solid content, frame 2 swaps to a compositor
     // effect slot during handover. Holding the previous frame keeps frame 1's pixels intact

@@ -308,6 +308,25 @@ impl<'a> Scene<'a> {
         self.needs_gpu_cause().map(|(why, _)| why)
     }
 
+    /// Whether a `Kind::Glyph` instance cannot be rasterized on the CPU:
+    /// - an outline glyph (`radii[3] > 0`) using Slug coverage or with no outline store, or
+    /// - a bitmap glyph (`radii[3] <= 0`) whose atlas page is absent or empty (fewer than one
+    ///   `ATLAS_SIZE`-wide row, where `raster::glyph` would otherwise omit the glyph silently).
+    #[inline]
+    fn glyph_needs_gpu(&self, i: &Instance) -> bool {
+        if i.radii[3] > 0.0 {
+            return self.outlines.is_none()
+                || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32;
+        }
+        let page = i.params[2];
+        if !page.is_finite() || page < 0.0 {
+            return true;
+        }
+        self.glyph_pages
+            .get(page as usize)
+            .is_none_or(|mask| mask.len() < crate::text::ATLAS_SIZE as usize)
+    }
+
     /// The first thing in this frame only the GPU can draw, together with the offending index in
     /// `self.instances` when the cause is a specific instance (and `None` for scene-wide switches
     /// like [`NeedsGpu::LinearBlend`], [`NeedsGpu::NativeSurface`], and [`NeedsGpu::SlugText`]).
@@ -330,8 +349,8 @@ impl<'a> Scene<'a> {
                 Some(Kind::LayerEnd) => { depth = depth.saturating_sub(1); return None; }
                 Some(Kind::BackdropBlur) if depth > 0 => NeedsGpu::BackdropBlur,
                 Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
-                // Slug's rays (coverage 1) have no CPU form; Windfoil's box does (outline::coverage).
-                Some(Kind::Glyph) if i.radii[3] > 0.0 && (self.outlines.is_none() || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) => NeedsGpu::OutlineGlyph,
+                // Slug's rays (coverage 1), missing outline store, or absent/empty bitmap glyph pages.
+                Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
                 Some(
                     Kind::Rect | Kind::Shadow | Kind::Glyph | Kind::Inset | Kind::Gradient
                     | Kind::Segment | Kind::Triangle | Kind::Image | Kind::Dashed | Kind::Radial
@@ -354,8 +373,9 @@ impl<'a> Scene<'a> {
     /// together with its offending instance index when the cause is a specific instance.
     ///
     /// Called when [`Scene::needs_gpu_cause`] reports a cosmetic modifier first so a later hard
-    /// blocker in the same frame (`ElementShader`, `LayerMask`, `Effect`, `OutlineGlyph`, or
-    /// `UnknownKind`) is never misclassified as cosmetic-only.
+    /// blocker in the same frame (`ElementShader`, `LayerMask`, `Effect`, `OutlineGlyph`
+    /// including absent/empty bitmap glyph pages, or `UnknownKind`) is never misclassified as
+    /// cosmetic-only.
     #[cfg_attr(
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
         allow(dead_code)
@@ -369,13 +389,7 @@ impl<'a> Scene<'a> {
                 Some(Kind::Layer) if i.params[3] == super::LAYER_SHADER_PARAM => NeedsGpu::ElementShader,
                 Some(Kind::Layer) if i.params[3] == super::LAYER_MASK_PARAM => NeedsGpu::LayerMask,
                 Some(Kind::Effect) if self.compositor => NeedsGpu::Effect,
-                Some(Kind::Glyph)
-                    if i.radii[3] > 0.0
-                        && (self.outlines.is_none()
-                            || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) =>
-                {
-                    NeedsGpu::OutlineGlyph
-                }
+                Some(Kind::Glyph) if self.glyph_needs_gpu(i) => NeedsGpu::OutlineGlyph,
                 Some(_) => return None,
                 None => NeedsGpu::UnknownKind,
             };
@@ -393,11 +407,7 @@ impl<'a> Scene<'a> {
             return Some((NeedsGpu::SlugText, None));
         }
         self.instances.iter().enumerate().find_map(|(idx, i)| match i.kind() {
-            Some(Kind::Glyph)
-                if i.radii[3] > 0.0
-                    && (self.outlines.is_none()
-                        || i.border[3] == super::instance::shader_consts::OUTLINE_MODE_SLUG as f32) =>
-            {
+            Some(Kind::Glyph) if self.glyph_needs_gpu(i) => {
                 Some((NeedsGpu::OutlineGlyph, Some(idx)))
             }
             Some(_) => None,
@@ -432,7 +442,8 @@ pub enum NeedsGpu {
     BackdropBlur,
     /// An effect slot a compositor draws into.
     Effect,
-    /// A glyph drawn from its outline with Slug's coverage, or with no outline store at hand.
+    /// A glyph drawn from its outline with Slug's coverage, with no outline store at hand, or a
+    /// bitmap glyph whose CPU atlas page is absent or empty.
     OutlineGlyph,
     /// An instance kind this painter doesn't know.
     UnknownKind,

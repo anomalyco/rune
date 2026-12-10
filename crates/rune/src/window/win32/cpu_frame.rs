@@ -456,6 +456,9 @@ impl CpuFrameBackend for Win32CpuFrame {
                 crate::marks::mark("cpu_first.degraded_paint");
                 match d.policy.escalation {
                     NeedsGpuEscalation::StayOnCpu => {}
+                    NeedsGpuEscalation::GpuUnavailable => {
+                        log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false);
+                    }
                     NeedsGpuEscalation::ProbeHardwareOnly => {
                         host.start_gpu_probe_hardware_only(first_frame_ready);
                     }
@@ -473,7 +476,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                         |d| d.policy.escalation,
                     );
                     match escalation {
-                        NeedsGpuEscalation::StayOnCpu => {
+                        NeedsGpuEscalation::StayOnCpu | NeedsGpuEscalation::GpuUnavailable => {
                             log_needs_gpu_once(host, why, cause_idx, first_frame_ready, false);
                         }
                         NeedsGpuEscalation::ProbeHardwareOnly => {

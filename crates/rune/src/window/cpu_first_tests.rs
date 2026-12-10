@@ -159,20 +159,20 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
         }
     }
 
-    // Once GPU startup has permanently failed (e.g. Linux transparent fallback with no Vulkan),
-    // every degradable NeedsGpu paints degraded on frame 1 and mid-session with zero escalation,
-    // while non-degradable reasons never paint degraded.
+    // Once GPU startup has permanently failed (e.g. Linux transparent fallback with no Vulkan):
+    // - Cosmetic modifiers paint degraded cleanly with StayOnCpu.
+    // - Visibly-degradable hard blockers still paint degraded (preserving transparent fallback UI)
+    //   but surface GpuUnavailable so diagnostics are never silently swallowed.
+    // - NativeSurface never silently paints blank forever: frame 1 returns Unavailable (so Linux
+    //   gives up the surface) and mid-session holds KeepPreviousFrame, both with GpuUnavailable.
+    // - Non-degradable hard blockers return Unavailable on frame 1 and KeepPreviousFrame mid-session,
+    //   both with GpuUnavailable.
     for reason in [
         NeedsGpu::LayerBlur,
         NeedsGpu::LayerMotionBlur,
         NeedsGpu::ScrollFadeBlur,
-        NeedsGpu::ElementShader,
-        NeedsGpu::LayerMask,
         NeedsGpu::TurnedLayer,
         NeedsGpu::BackdropBlur,
-        NeedsGpu::Effect,
-        NeedsGpu::NativeSurface,
-        NeedsGpu::LinearBlend,
     ] {
         for first_frame_ready in [false, true] {
             let p = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, first_frame_ready, reason);
@@ -180,14 +180,67 @@ fn linux_transparent_gpu_fallback_decision_matrix() {
             assert_eq!(p.escalation, super::NeedsGpuEscalation::StayOnCpu, "{reason:?} ready={first_frame_ready}");
         }
     }
-    for reason in [NeedsGpu::SlugText, NeedsGpu::OutlineGlyph, NeedsGpu::UnknownKind, NeedsGpu::Target] {
+    for reason in [NeedsGpu::ElementShader, NeedsGpu::LayerMask, NeedsGpu::Effect, NeedsGpu::LinearBlend] {
+        for first_frame_ready in [false, true] {
+            let p = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, first_frame_ready, reason);
+            assert_eq!(p.paint, super::NeedsGpuPaint::PaintDegraded, "{reason:?} ready={first_frame_ready}");
+            assert_eq!(p.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?} ready={first_frame_ready}");
+        }
+    }
+    for reason in [
+        NeedsGpu::NativeSurface,
+        NeedsGpu::SlugText,
+        NeedsGpu::OutlineGlyph,
+        NeedsGpu::UnknownKind,
+        NeedsGpu::Target,
+    ] {
         let f1 = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, false, reason);
-        assert_eq!(f1.paint, super::NeedsGpuPaint::WaitForGpu, "{reason:?}");
-        assert_eq!(f1.escalation, super::NeedsGpuEscalation::StayOnCpu, "{reason:?}");
+        assert_eq!(f1.paint, super::NeedsGpuPaint::Unavailable, "{reason:?}");
+        assert_eq!(f1.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?}");
         let mid = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, super::CpuGpuState::Failed, true, reason);
         assert_eq!(mid.paint, super::NeedsGpuPaint::KeepPreviousFrame, "{reason:?}");
-        assert_eq!(mid.escalation, super::NeedsGpuEscalation::StayOnCpu, "{reason:?}");
+        assert_eq!(mid.escalation, super::NeedsGpuEscalation::GpuUnavailable, "{reason:?}");
     }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_surface_after_gpu_failure_refuses_silent_blank_degraded_paint() {
+    use super::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+    use crate::gpu::fallback::Policy;
+    use crate::render::cpu_boot::NeedsGpu;
+
+    for mode in [CpuFirst::Auto, CpuFirst::Only, CpuFirst::Off] {
+        for policy in [Policy::Automatic, Policy::Pinned] {
+            // Frame 1: must NOT paint a blank degraded frame or silently StayOnCpu.
+            assert_eq!(
+                mode.needs_gpu_policy(policy, CpuGpuState::Failed, false, NeedsGpu::NativeSurface),
+                NeedsGpuPolicy {
+                    paint: NeedsGpuPaint::Unavailable,
+                    escalation: NeedsGpuEscalation::GpuUnavailable,
+                },
+                "{mode:?} {policy:?} frame 1",
+            );
+            // Mid-session: must keep the previous frame and report GpuUnavailable, never blank forever.
+            assert_eq!(
+                mode.needs_gpu_policy(policy, CpuGpuState::Failed, true, NeedsGpu::NativeSurface),
+                NeedsGpuPolicy {
+                    paint: NeedsGpuPaint::KeepPreviousFrame,
+                    escalation: NeedsGpuEscalation::GpuUnavailable,
+                },
+                "{mode:?} {policy:?} mid-session",
+            );
+        }
+    }
+
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::NativeSurface, Some("player/video"), true, false),
+        "rune: the first frame needs the GPU (NativeSurface, element \"player/video\"); no GPU handover is available on this CPU-only window",
+    );
+    assert_eq!(
+        super::format_needs_gpu_log(NeedsGpu::NativeSurface, Some("player/video"), false, false),
+        "rune: a frame needs the GPU (NativeSurface, element \"player/video\"); holding the previous CPU frame (no GPU handover)",
+    );
 }
 
 #[cfg(not(target_arch = "wasm32"))]
