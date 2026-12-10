@@ -356,7 +356,7 @@ fn key_is_disabled(spec: &RenderSpec, key: PadKey) -> bool {
     if spec.disabled_fn.as_ref().is_some_and(|f| f(key)) {
         return true;
     }
-    spec.key_states.iter().rev().find(|(k, _)| *k == key).is_some_and(|(_, st)| *st == State::Disabled)
+    spec.key_states.iter().rfind(|(k, _)| *k == key).is_some_and(|(_, st)| *st == State::Disabled)
 }
 
 struct PadMetrics {

@@ -24,7 +24,7 @@ fn resolved_key_state(spec: &RenderSpec, key: PadKey, disabled: bool) -> State {
     if disabled {
         return State::Disabled;
     }
-    if let Some((_, st)) = spec.key_states.iter().rev().find(|(k, _)| *k == key) {
+    if let Some((_, st)) = spec.key_states.iter().rfind(|(k, _)| *k == key) {
         return *st;
     }
     spec.pad_state

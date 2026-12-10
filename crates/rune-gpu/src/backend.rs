@@ -440,6 +440,8 @@ fn emit_backend_degraded(code: rune_core::diagnostic::DiagnosticCode, message: &
 }
 
 #[cfg_attr(not(any(test, all(target_vendor = "apple", not(feature = "metal-backend")))), allow(dead_code))]
+#[cold]
+#[inline(never)]
 fn report_metal_feature_missing() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureMissing,
@@ -447,6 +449,8 @@ fn report_metal_feature_missing() {
     );
 }
 
+#[cold]
+#[inline(never)]
 fn report_metal_unavailable(reason: &str) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendUnavailable,
@@ -455,6 +459,8 @@ fn report_metal_unavailable(reason: &str) {
 }
 
 #[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cold]
+#[inline(never)]
 fn report_metal_os_unsupported() {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendOsUnsupported,
@@ -463,6 +469,8 @@ fn report_metal_os_unsupported() {
 }
 
 #[cfg_attr(not(any(test, all(target_vendor = "apple", feature = "metal-backend"))), allow(dead_code))]
+#[cold]
+#[inline(never)]
 fn report_metal_feature_fallback(missing: wgpu::Features) {
     emit_backend_degraded(
         rune_core::diagnostic::DiagnosticCode::GpuBackendFeatureFallback,

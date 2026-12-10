@@ -153,7 +153,7 @@ fn draw_down(t: &Timeline, paint: &DiagramStyle) -> Option<Scene> {
         }
         let h = period_hue(t, i);
         let chips: Vec<Measured> = p.events.iter().map(|e| measure_wrap(e, note, x1 - x0 - 2.0 * PAD[0])).collect();
-        let mut at = Vec::new();
+        let mut at = Vec::with_capacity(chips.len());
         let (mut cx, mut cy, mut row_h) = (x0, y, 0.0f32);
         for chip in &chips {
             let w = chip.size[0] + 2.0 * PAD[0];

@@ -101,7 +101,7 @@ impl PressRepeat {
     /// Follows a held press whose path shifted across a sibling change.
     pub(super) fn rebind(&mut self, old: &str, new: &str) {
         if let Repeat::Armed { path, .. } = &mut self.state && path == old {
-            *path = new.to_owned();
+            new.clone_into(path);
         }
     }
 }

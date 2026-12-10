@@ -487,6 +487,8 @@ impl tracks::MotionState {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     fn warn_duplicate_match(&mut self, commit: &mut commit::CommitState, key: &Rc<str>) {
         let message = || format!("duplicate matched id {key:?}: the last element in tree order is matched; give each element its own id");
         commit.push_key_warning(message);
