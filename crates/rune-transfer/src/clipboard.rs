@@ -12,8 +12,10 @@
 //! On Android and on Wayland compositors without data-control (such as GNOME), the host (`rune`)
 //! registers narrow JNI / `wl_data_device` callbacks so seat and bridge ownership remain host-side.
 use std::hash::{BuildHasher, RandomState};
+#[cfg(any(test, all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+use std::sync::atomic::AtomicBool;
 #[cfg(any(test, not(target_arch = "wasm32")))]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +26,7 @@ use std::sync::OnceLock;
 #[cfg(any(test, not(target_arch = "wasm32")))]
 use std::time::Duration;
 use rune_core::{machine::Seq, time::Instant};
-#[cfg(any(test, not(target_arch = "wasm32")))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), not(wayland_only))))]
 use zeroize::Zeroizing;
 
 mod backend;
@@ -105,7 +107,6 @@ use offer::LostNotice;
 use secret::{Alarm, Hold, HoldEffect, HoldEvent, Slot, step_hold};
 use backend::Backend;
 pub use request::{CopyReply, Forms, Notify, Purpose, Reply, Request, Route};
-#[cfg(not(target_arch = "wasm32"))]
 pub use process::revision;
 #[cfg(target_os = "windows")]
 pub use process::clear_secret_now;

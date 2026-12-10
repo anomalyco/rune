@@ -1,9 +1,9 @@
 //! Splice bookkeeping for [`super::composite_presented_instances`].
 
-/// Summary of one [`composite_presented_instances`] pass, recording cumulative instance insertions
+/// Summary of one [`super::composite_presented_instances`] pass, recording cumulative instance insertions
 /// per `z_slot` so deferred index-bearing draw records (`SurfaceDraw::before_instance`,
 /// `ElementShaderDraw::layer_instance`, `LayerMaskDraw::layer_instance`) remain exact.
-/// Single non-empty retained splice recorded during [`composite_presented_instances`].
+/// Single non-empty retained splice recorded during [`super::composite_presented_instances`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompositeShift {
     pub z_slot: usize,
