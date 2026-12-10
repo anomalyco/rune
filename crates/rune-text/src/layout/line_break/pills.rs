@@ -25,7 +25,7 @@ fn logical_prefix_before(
             }
         }
     }
-    before.sort_by_key(|c| c.0);
+    before.sort_unstable_by_key(|c| (c.0, c.1));
     let logical_x = if has_rtl || layout.is_rtl() {
         let mut x: f32 = before.iter().map(|c| c.2).sum();
         let target_ord = box_meta.get(&first_box.id).map(|&(_, ord)| ord);
@@ -91,7 +91,7 @@ fn orphan_line_fix(
             next_clusters.push((r.start, r.end, c.advance(), c.is_space_or_nbsp(), c.is_hard_line_break()));
         }
     }
-    next_clusters.sort_by_key(|c| c.0);
+    next_clusters.sort_unstable_by_key(|c| (c.0, c.1));
     let first = next_clusters.iter().find(|c| !c.4)?;
 
     let (mut word_w, mut word_end) = (0.0f32, first.0);

@@ -702,7 +702,7 @@ impl ImageAtlas {
                 .filter(|(_, s)| pinned[s.page].saturating_add(need_area) <= max_area)
                 .map(|(&k, s)| (k, s.live.strong_count() > 0, s.last_frame))
                 .collect();
-            evictable.sort_by_key(|&(_, alive, last)| (alive, last));
+            evictable.sort_unstable_by_key(|&(k, alive, last)| (alive, last, k));
             for (key, _, _) in evictable {
                 if let Some(s) = self.slots.remove(&mut self.pages, &key) {
                     self.pages[s.page].free_rect(s.x, s.y, s.w);
@@ -752,7 +752,7 @@ impl ImageAtlas {
             .filter(|(_, s)| !s.touched)
             .map(|(&k, s)| (k, s.last_frame))
             .collect();
-        evictable.sort_by_key(|&(_, last)| last);
+        evictable.sort_unstable_by_key(|&(k, last)| (last, k));
         let deferred = self.deferred_pages();
         for (key, _) in evictable {
             if !over(self.slots.len(), bytes, active) { break; }

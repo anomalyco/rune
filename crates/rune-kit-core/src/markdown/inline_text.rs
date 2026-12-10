@@ -196,6 +196,7 @@ pub struct InlineBoxItem {
     child: El,
     copy_replaced: bool,
     a11y_exclude_replaced: bool,
+    order: u32,
 }
 
 impl InlineBoxItem {
@@ -207,6 +208,7 @@ impl InlineBoxItem {
             child,
             copy_replaced: true,
             a11y_exclude_replaced: false,
+            order: 0,
         }
     }
 
@@ -223,6 +225,7 @@ impl InlineBoxItem {
             child,
             copy_replaced: true,
             a11y_exclude_replaced: false,
+            order: 0,
         }
     }
 
@@ -502,7 +505,8 @@ fn resolve_decorations(
 
     let mut replaces = Vec::new();
     let mut inserts = Vec::new();
-    for item in raw.boxes {
+    for (idx, mut item) in raw.boxes.into_iter().enumerate() {
+        item.order = idx as u32;
         match &item.placement {
             InlineBoxPlacement::Replace(r) => {
                 if valid_nonempty_range(text, r.start, r.end)
@@ -529,7 +533,7 @@ fn resolve_decorations(
         }
     }
 
-    replaces.sort_by_key(InlineBoxItem::anchor_offset);
+    replaces.sort_unstable_by_key(|item| (item.anchor_offset(), item.order));
     let mut accepted_replaces: Vec<InlineBoxItem> = Vec::with_capacity(replaces.len());
     let mut accepted_ranges: Vec<Range<usize>> = Vec::with_capacity(replaces.len());
     let mut last_end = 0usize;
@@ -551,7 +555,11 @@ fn resolve_decorations(
         }
         boxes.push(item);
     }
-    boxes.sort_by_key(InlineBoxItem::anchor_offset);
+    boxes.sort_unstable_by_key(|item| (
+        item.anchor_offset(),
+        matches!(item.placement, InlineBoxPlacement::At(_)),
+        item.order,
+    ));
 
     if spans.is_empty() && highlights.is_empty() && boxes.is_empty() {
         return None;

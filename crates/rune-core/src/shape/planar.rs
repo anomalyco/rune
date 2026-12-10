@@ -154,7 +154,7 @@ pub(super) fn scale_eps(contours: &[Vec<[f64; 2]>]) -> f64 {
 pub(super) fn has_intersections_or_touches(contours: &[Vec<[f64; 2]>], eps: f64) -> bool {
     let segs = build_segs(contours);
     let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x));
+    order.sort_unstable_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x).then_with(|| i.cmp(&j)));
 
     for idx_a in 0..order.len() {
         let i = order[idx_a];
@@ -306,7 +306,7 @@ pub(super) fn extract_boundary_loops(
 
     // Step 1: X-sweep AABB intersection and collinear-overlap splitting.
     let mut order: Vec<usize> = (0..segs.len()).collect();
-    order.sort_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x));
+    order.sort_unstable_by(|&i, &j| segs[i].min_x.total_cmp(&segs[j].min_x).then_with(|| i.cmp(&j)));
 
     for idx_a in 0..order.len() {
         let i = order[idx_a];
@@ -377,7 +377,7 @@ pub(super) fn extract_boundary_loops(
             continue;
         }
         let ts = &mut splits[i];
-        ts.sort_by(f64::total_cmp);
+        ts.sort_unstable_by(f64::total_cmp);
         let dt = (eps / len).min(0.49);
 
         let mut prev_t = 0.0;
@@ -526,7 +526,9 @@ fn trace_cycles(verts: &[[f64; 2]], dir_edges: &[(usize, usize)]) -> Vec<Vec<usi
         }
         // Sort in descending angle order so the filled wedge on the left of an incoming edge is
         // swept by advancing forward in the sorted ring to the next outgoing edge.
-        list.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        list.sort_unstable_by(|a, b| {
+            b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+        });
         let m = list.len();
         let mut taken_out: FxHashSet<usize> = FxHashSet::default();
         for idx in 0..m {
