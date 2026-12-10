@@ -1,0 +1,1 @@
+- Windows accessibility (`accesskit_windows`) now deactivates idle UI Automation trees after a 10 s grace period when no UIA client is listening and no external COM references remain, and shrinks `Context::platform_nodes` with 2x hysteresis on removals.
