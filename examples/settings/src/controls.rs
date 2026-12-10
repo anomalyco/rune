@@ -202,7 +202,12 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Settings>> {
         MenuItem::with_action(name, move |s: &mut Settings, tx| {
             apply_color_scheme(s, appearance, tx);
         })
-        .id(format!("appearance-{}", name.to_ascii_lowercase()))
+        .id({
+            // One exact-size buffer folded in place; the prefix is lowercase already.
+            let mut id = ["appearance-", name].concat();
+            id.make_ascii_lowercase();
+            id
+        })
     });
 
     let accent_items = tok::ACCENT_NAMES.iter().enumerate().map(|(index, &name)| {

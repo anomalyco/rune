@@ -100,19 +100,22 @@ fn list(s: &str) -> Vec<String> {
     if inner.trim().is_empty() {
         return Vec::new();
     }
-    let (mut out, mut cur, mut quoted) = (Vec::new(), String::new(), false);
-    for ch in inner.chars() {
-        match ch {
-            '"' => {
-                quoted = !quoted;
-                cur.push(ch);
+    // Each item is the slice between unquoted commas (quotes kept), so it is trimmed and owned
+    // once instead of copied char by char and then copied again. `"` and `,` are ASCII, so
+    // their byte offsets are char boundaries.
+    let (mut out, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (i, b) in inner.bytes().enumerate() {
+        match b {
+            b'"' => quoted = !quoted,
+            b',' if !quoted => {
+                out.push(inner[start..i].trim().to_owned());
+                start = i + 1;
             }
-            ',' if !quoted => out.push(std::mem::take(&mut cur)),
-            _ => cur.push(ch),
+            _ => {}
         }
     }
-    out.push(cur);
-    out.into_iter().map(|s| s.trim().to_owned()).collect()
+    out.push(inner[start..].trim().to_owned());
+    out
 }
 
 /// A round step near `raw`: 1, 2 or 5 times a power of ten.
@@ -261,10 +264,11 @@ pub(crate) fn draw(x: &XyChart, paint: &DiagramStyle) -> Option<Scene> {
     }
     for (i, s) in x.series.iter().enumerate().filter(|(_, s)| s.kind == Kind::Line) {
         let color = solid(paint, hue(i));
-        let pts: Vec<[f32; 2]> = s.values.iter().enumerate().map(|(b, &v)| point((b as f32 + 0.5) * band, v01(v))).collect();
-        c.stroke(pts.clone(), false, 2.0, color);
-        for p in pts {
-            c.shape(ellipse(p, 3.0, 3.0), color, paint.surface, 1.0);
+        let spot = |b: usize, v: f32| point((b as f32 + 0.5) * band, v01(v));
+        // The line takes its points by value; the dots recompute theirs instead of cloning it.
+        c.stroke(s.values.iter().enumerate().map(|(b, &v)| spot(b, v)).collect(), false, 2.0, color);
+        for (b, &v) in s.values.iter().enumerate() {
+            c.shape(ellipse(spot(b, v), 3.0, 3.0), color, paint.surface, 1.0);
         }
     }
     c.finish_fit(paint)

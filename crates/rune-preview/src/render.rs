@@ -23,6 +23,12 @@ pub use super::manifest::canonical_security_policy as build_security_policy;
 /// Escapes HTML text and attribute values strictly (including single quotes) and drops NUL bytes.
 pub fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
+    push_escaped_html(&mut out, raw);
+    out
+}
+
+/// Appends `raw` escaped exactly as [`escape_html`] does, without an intermediate `String`.
+fn push_escaped_html(out: &mut String, raw: &str) {
     for ch in raw.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -34,7 +40,6 @@ pub fn escape_html(raw: &str) -> String {
             other => out.push(other),
         }
     }
-    out
 }
 
 /// Formats byte counts compactly with binary units (`B`, `KiB`, `MiB`).
@@ -172,13 +177,12 @@ fn render_header(out: &mut String, manifest: &PreviewManifest) {
 }
 
 fn push_chip(out: &mut String, label: &str, value: &str) {
-    writeln!(
-        out,
-        "<span class=\"chip\"><strong>{}:</strong> {}</span>",
-        escape_html(label),
-        escape_html(value),
-    )
-    .ok();
+    // Escape straight into `out`: no two throwaway `escape_html` buffers per chip.
+    out.push_str("<span class=\"chip\"><strong>");
+    push_escaped_html(out, label);
+    out.push_str(":</strong> ");
+    push_escaped_html(out, value);
+    out.push_str("</span>\n");
 }
 
 fn short_rev(rev: &str) -> &str {
@@ -439,7 +443,13 @@ fn render_viewport_panel(
             push_chip(
                 out,
                 "nodes",
-                &format!("{} ({})", d.head_nodes, format_signed(d.node_delta)),
+                // `format_signed`'s sign inlined, so one buffer instead of two.
+                &format!(
+                    "{} ({}{})",
+                    d.head_nodes,
+                    if d.node_delta > 0 { "+" } else { "" },
+                    d.node_delta
+                ),
             );
             // Append the unit to `format_signed`'s own buffer instead of formatting a second one.
             let mut html = format_signed(d.html_byte_delta);

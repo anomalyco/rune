@@ -4,7 +4,7 @@
 //! and in tests on every host so logic runs deterministically without WinRT or registry mutation.
 
 use std::collections::VecDeque;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::marker::PhantomData;
 
 use super::{DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Permission};
@@ -164,21 +164,25 @@ pub(crate) struct XmlEscaped<'a>(pub(crate) &'a str);
 
 impl fmt::Display for XmlEscaped<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for c in self
-            .0
-            .chars()
-            .filter(|&c| is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')))
-        {
-            match c {
-                '&' => f.write_str("&amp;")?,
-                '<' => f.write_str("&lt;")?,
-                '>' => f.write_str("&gt;")?,
-                '"' => f.write_str("&quot;")?,
-                '\'' => f.write_str("&apos;")?,
-                c => f.write_char(c)?,
-            }
+        // Kept characters are written as whole runs; only an escape or a stripped character
+        // breaks a run, so plain text costs one `write_str` instead of one `write_char` each.
+        let s = self.0;
+        let mut start = 0;
+        for (i, c) in s.char_indices() {
+            let replacement = match c {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&apos;",
+                c if is_xml_1_0_char(c) && (!c.is_control() || matches!(c, '\t' | '\n' | '\r')) => continue,
+                _ => "",
+            };
+            f.write_str(&s[start..i])?;
+            f.write_str(replacement)?;
+            start = i + c.len_utf8();
         }
-        Ok(())
+        f.write_str(&s[start..])
     }
 }
 
@@ -187,6 +191,7 @@ impl fmt::Display for XmlEscaped<'_> {
 /// (`U+007F..=U+009F`), while preserving `\t`, `\n`, and `\r`.
 #[cfg(test)]
 pub(crate) fn escape_xml(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     write!(out, "{}", XmlEscaped(s)).ok();
     out
@@ -270,12 +275,9 @@ impl<T> PostedTracker<T> {
     pub(crate) fn set_limit(&mut self, limit: usize) -> (usize, Vec<TrackedToast<T>>) {
         let clamped = clamp_click_retention(limit);
         self.limit = clamped;
-        let mut evicted = Vec::new();
-        while self.entries.len() > self.limit {
-            if let Some(old) = self.entries.pop_front() {
-                evicted.push(old);
-            }
-        }
+        // The oldest entries past the cap, front first, collected into an exact-size `Vec`.
+        let excess = self.entries.len().saturating_sub(clamped);
+        let evicted = self.entries.drain(..excess).collect();
         (clamped, evicted)
     }
 

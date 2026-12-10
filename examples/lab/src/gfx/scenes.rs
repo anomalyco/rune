@@ -457,7 +457,9 @@ impl Live {
                 );
                 for (shot, k) in cv.s.shots.live(t, ElectricParams::ZAP_LIFE).filter(|(sh, _)| sh.data.kind == ShotKind::Zap) {
                     let to = cv.w(shot.data.at);
-                    let from = if (to[0] - a[0]).hypot(to[1] - a[1]) < (to[0] - b[0]).hypot(to[1] - b[1]) { a } else { b };
+                    // The nearer end by squared distance: same order as `hypot`, without the libm calls.
+                    let d2 = |e: [f32; 2]| (to[0] - e[0]) * (to[0] - e[0]) + (to[1] - e[1]) * (to[1] - e[1]);
+                    let from = if d2(a) < d2(b) { a } else { b };
                     push(
                         Fx::electric(ElectricParams {
                             style: ElectricStyle::Arc { a: from, b: to },

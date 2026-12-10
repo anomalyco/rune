@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 //! Attribute and value validators for [`super::sanitize_svg`].
 
+use std::borrow::Cow;
+
 use super::path::validate_path_data;
 use super::values::{
     Pres, bad_attr, fmt_num, fmt_num_list, limit_attr, parse_clock, parse_coord, parse_finite,
@@ -49,11 +51,17 @@ const FORBIDDEN_REFS: [&str; 15] = [
 ];
 
 fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> {
-    let lower = name.to_ascii_lowercase();
-    let local = lower.rsplit_once(':').map_or(lower.as_str(), |(_, l)| l);
+    // Attribute names are almost always lowercase already: borrow them and fold only when needed.
+    let lower: Cow<'_, str> = if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(name.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(name)
+    };
+    let lower = lower.as_ref();
+    let local = lower.rsplit_once(':').map_or(lower, |(_, l)| l);
     if lower.starts_with("on")
         || local.starts_with("on")
-        || FORBIDDEN_ATTRS.contains(&lower.as_str())
+        || FORBIDDEN_ATTRS.contains(&lower)
         || FORBIDDEN_ATTRS.contains(&local)
     {
         return Err(SvgDiagnostic::err_attr(
@@ -65,11 +73,13 @@ fn check_forbidden_attr(tag: &str, name: &str, val: &str) -> SanitizeResult<()> 
     }
     // Strip ASCII whitespace and control bytes before checking schemes/functions so obfuscations
     // such as `java\tscript:` or `u r l (` cannot bypass admission.
-    let compact: String = val
-        .bytes()
-        .filter(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
-        .map(|b| b.to_ascii_lowercase() as char)
-        .collect();
+    // Sized for the value it filters, so an ASCII value lands in one allocation.
+    let mut compact = String::with_capacity(val.len());
+    compact.extend(
+        val.bytes()
+            .filter(|&b| !b.is_ascii_whitespace() && !b.is_ascii_control())
+            .map(|b| b.to_ascii_lowercase() as char),
+    );
     for bad in FORBIDDEN_REFS {
         if compact.contains(bad) {
             return Err(SvgDiagnostic::err_attr(
