@@ -114,6 +114,96 @@ pub const fn capture_color_info(
     }
 }
 
+/// Output color-space and transfer encoding applied by Rune before delivering frames to a
+/// [`GpuFrameSink`].
+///
+/// The default [`CaptureEncode::Native`] writes directly into the sink's lent texture with no
+/// extra pass, preserving SDR and linear-sRGB output bit-for-bit.
+///
+/// [`CaptureEncode::Pq`] and [`CaptureEncode::Hlg`] render the scene in extended linear sRGB
+/// (`Rgba16Float`, where `1.0` equals SDR diffuse white, default `203 cd/m²` per ITU-R BT.2408)
+/// and run a final GPU encode pass converting primaries to ITU-R BT.2020 and applying the
+/// requested HDR transfer curve into the sink's `Rgb10a2Unorm` or `Rgba16Float` texture, tagging
+/// [`GpuFrameRequest::color`] and [`CapturedGpuFrame::color`] with matching BT.2020
+/// [`ColorInfo`](crate::native_surface::ColorInfo).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum CaptureEncode {
+    /// No extra encode pass; render directly into the sink texture in Rune's native sRGB /
+    /// linear-sRGB pipeline.
+    #[default]
+    Native,
+    /// ITU-R BT.2020 primaries with SMPTE ST 2084 (PQ / HDR10) inverse EOTF encoding.
+    ///
+    /// - `sdr_white_nits`: luminance in `cd/m²` corresponding to linear `1.0` (ITU-R BT.2408
+    ///   reference white is `203.0`, used by [`CaptureEncode::pq`]).
+    /// - `peak_nits`: maximum encoded display luminance in `cd/m²` (`<= 10_000.0`); channels
+    ///   above `peak_nits` clip cleanly to `peak_nits` before PQ encoding.
+    Pq {
+        /// Diffuse SDR white luminance (`cd/m²`) mapped from linear `1.0` (`203.0` per BT.2408).
+        sdr_white_nits: f32,
+        /// Peak encoded luminance (`cd/m²`) clipped to before ST 2084 PQ encoding (`<= 10_000.0`).
+        peak_nits: f32,
+    },
+    /// ITU-R BT.2020 primaries with ARIB STD-B67 / ITU-R BT.2100 Hybrid Log-Gamma (HLG) encoding
+    /// (inverse 1000 `cd/m²` nominal display OOTF `γ = 1.2` + HLG OETF, normalized so linear
+    /// `1.0` = `203 cd/m²` encodes to 75% HLG and `~999.25 cd/m²` encodes to 100%).
+    Hlg,
+}
+
+impl CaptureEncode {
+    /// BT.2020 PQ (SMPTE ST 2084) using ITU-R BT.2408 diffuse white (`203 cd/m²`) and
+    /// `peak_nits` peak clip luminance.
+    #[inline]
+    pub const fn pq(peak_nits: f32) -> Self {
+        Self::Pq {
+            sdr_white_nits: crate::native_surface::SDR_REFERENCE_WHITE_NITS,
+            peak_nits,
+        }
+    }
+
+    /// BT.2020 PQ (SMPTE ST 2084) with an explicit SDR diffuse white luminance (`cd/m²`) and
+    /// peak clip luminance (`cd/m²`).
+    #[inline]
+    pub const fn pq_with_sdr_white(sdr_white_nits: f32, peak_nits: f32) -> Self {
+        Self::Pq { sdr_white_nits, peak_nits }
+    }
+
+    /// BT.2020 HLG (ARIB STD-B67 / ITU-R BT.2100).
+    #[inline]
+    pub const fn hlg() -> Self {
+        Self::Hlg
+    }
+
+    /// Returns `true` when this encoding runs the BT.2020 PQ/HLG GPU encode pass.
+    #[inline]
+    pub const fn is_hdr(self) -> bool {
+        !matches!(self, Self::Native)
+    }
+
+    /// Returns the [`ColorInfo`](crate::native_surface::ColorInfo) describing pixels written to
+    /// `format` under this encoding and `srgb_blend` mode.
+    #[inline]
+    pub const fn color_info(
+        self,
+        format: wgpu::TextureFormat,
+        srgb_blend: bool,
+    ) -> crate::native_surface::ColorInfo {
+        match self {
+            Self::Native => capture_color_info(format, srgb_blend),
+            Self::Pq { .. } => crate::native_surface::ColorInfo {
+                matrix: crate::native_surface::Matrix::Bt2020,
+                transfer: crate::native_surface::Transfer::Pq,
+                gamut: crate::native_surface::ColorGamut::Bt2020,
+            },
+            Self::Hlg => crate::native_surface::ColorInfo {
+                matrix: crate::native_surface::Matrix::Bt2020,
+                transfer: crate::native_surface::Transfer::Hlg,
+                gamut: crate::native_surface::ColorGamut::Bt2020,
+            },
+        }
+    }
+}
+
 /// Metadata for a single frame requested from a [`GpuFrameSink`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpuFrameRequest {
@@ -236,6 +326,20 @@ pub trait GpuFrameSink: Send + 'static {
     /// blend in linear light (`Transfer::Linear`).
     fn format(&self) -> Option<wgpu::TextureFormat> {
         None
+    }
+
+    /// Declares an optional BT.2020 PQ or HLG GPU encode pass applied before delivering frames
+    /// to this sink (default: [`CaptureEncode::Native`]).
+    ///
+    /// When [`CaptureEncode::Pq`] or [`CaptureEncode::Hlg`] is returned:
+    /// - Rune renders into an internal `Rgba16Float` extended linear sRGB target and encodes
+    ///   BT.2020 PQ or HLG pixels into the lent texture in the same GPU submission.
+    /// - [`format`](Self::format) may be `None` (defaults to `Rgb10a2Unorm`),
+    ///   `Some(wgpu::TextureFormat::Rgb10a2Unorm)`, or `Some(wgpu::TextureFormat::Rgba16Float)`.
+    /// - [`GpuFrameRequest::color`] and [`CapturedGpuFrame::color`] carry matching BT.2020
+    ///   [`ColorInfo`](crate::native_surface::ColorInfo).
+    fn encode(&self) -> CaptureEncode {
+        CaptureEncode::Native
     }
 
     /// Lends a 2D [`wgpu::Texture`] matching `request` (`width`, `height`, `format`, and

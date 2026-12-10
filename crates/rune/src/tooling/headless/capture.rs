@@ -181,7 +181,12 @@ pub(super) fn rebind_capture_target(
     }
     let max_dim = state.gpu.device.limits().max_texture_dimension_2d;
     let (new_wp, new_hp) = clamped_dims_px(win.size, scale, max_dim);
-    let (new_format, new_srgb) = super::gpu_sink::resolve_capture_format(state.requested_gpu_format(), win.app.rt().srgb_blend());
+    let plan = super::gpu_sink::resolve_capture_plan(
+        state.requested_gpu_format(),
+        state.gpu_encode(),
+        win.app.rt().srgb_blend(),
+    );
+    let (new_format, new_srgb) = (plan.render_format, plan.srgb_blend);
     win.app.rt_mut().set_srgb_blend(new_srgb);
     state.size = win.size;
     state.wp = new_wp;

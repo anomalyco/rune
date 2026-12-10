@@ -802,7 +802,7 @@ pub use titlebar::Titlebar;
 pub use tok::Family;
 pub use tok::OpticalSize;
 pub use tok::TextStyle;
-pub use tooling::{AppSpec, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink};
+pub use tooling::{AppSpec, CaptureEncode, CapturedFrame, CapturedGpuFrame, Chrome, FnFrameSink, FrameSink, GpuFrameRequest, GpuFrameSink};
 pub use tooling::RELAUNCH_DROPS;
 pub use tooling::{capture_color_info, extra_args, frame_sink_fn};
 pub use tooling::is_headless;
