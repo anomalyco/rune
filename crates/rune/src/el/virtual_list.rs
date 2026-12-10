@@ -20,6 +20,7 @@ pub use anchor::ScrollAnchor;
 pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x, gap_x, gap_y, grid_gaps, height_bound, resolve_horizontal, width_bound};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
+pub(crate) use mounted::{PinnedFill, SelectBudget};
 pub(crate) use reconcile::{ExactNeed, SyncContext};
 use places::Places;
 
@@ -140,6 +141,8 @@ pub(crate) struct VirtualList {
     pub reported_visible: Option<Range<usize>>,
     /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
     pub mounted: Option<Mounted>,
+    /// Whether a freshly mounted/restored pinned list deferred offscreen overscan to the next frame.
+    pinned_fill: PinnedFill,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
     /// Debug-only: this list took the `virtual_rows_append_only` fast path since its last full
@@ -616,71 +619,11 @@ impl VirtualList {
     }
 
     /// Picks the items to mount for `offset`, clamped to the list's extent. With `budget` (the
-    /// keys shown last commit), at most [`INDEXED_BUDGET`] of rows not among them mount per
-    /// side beyond the viewport.
+    /// keys shown last commit), unpinned lists mount at most [`INDEXED_BUDGET`] of new rows per
+    /// side beyond the viewport while pinned lists mount their full end window; see
+    /// [`Self::select_with`] for freshly mounted/restored pinned overscan deferral.
     pub fn select(&mut self, offset: f64, pinned: bool, budget: Option<&HashSet<String>>) {
-        let max = self.max_offset();
-        let offset = if pinned { max } else { offset.min(max) };
-        let cols = self.grid_cols.max(1);
-        let (pad, gap, vp, est) = (self.pad_start_f64(), f64::from(self.gap), f64::from(self.viewport), f64::from(self.estimate));
-        let (mut start, end) = self.overscan(offset);
-        if pinned {
-            let floor = self.pinned_rows();
-            if floor > 0 { start = start.min(end.saturating_sub(floor)); }
-        }
-        let (mut start, mut end) = if let Some(shown) = budget {
-            let row_mounted = |r: usize| {
-                let first_k = r * cols;
-                first_k < self.keys.len() && shown.contains(&self.keys[first_k])
-            };
-            // The viewport's own rows always mount; the overscan takes new rows up to a budget.
-            // A freshly mounted/restored pinned list mounts visible rows plus a tight guard above
-            // and lets `virtual_fill` mount the remaining offscreen overscan on the next frame.
-            let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
-            let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-            let budget_vp = if pinned && (shown.is_empty() || !(first..last).any(&row_mounted)) { PINNED_FIRST_GUARD } else { INDEXED_BUDGET };
-            let budget = vp * f64::from(budget_vp.min(self.overscan_vp()));
-            let mut spent = 0.0_f64;
-            let mut from = first;
-            while from > start {
-                let r = from - 1;
-                if !row_mounted(r) {
-                    if spent >= budget { break; }
-                    spent += self.extents.extent_of(r).unwrap_or(est) + gap;
-                }
-                from = r;
-            }
-            let mut spent = 0.0_f64;
-            let mut to = last.min(end);
-            while to < end {
-                if !row_mounted(to) {
-                    if spent >= budget { break; }
-                    spent += self.extents.extent_of(to).unwrap_or(est) + gap;
-                }
-                to += 1;
-            }
-            (from, to.max(from))
-        } else {
-            (start, end)
-        };
-        // Rows drawn in the viewport stay while motion still shows them where layout has moved
-        // them out (rows below a fold gliding open), within an overscan of the window.
-        let (mut lo, mut hi) = (start, end);
-        let overscan_px = vp * f64::from(self.overscan_vp());
-        for i in self.drawn.iter().filter_map(|k| self.index_of(k)) {
-            if self.is_sticky_header(i) { continue; }
-            let r = self.row_of_item(i);
-            if r < start && self.prefix(start) - self.prefix(r) <= overscan_px { lo = lo.min(r); }
-            if r >= end && self.row_end(r + 1) - self.row_end(end) <= overscan_px { hi = hi.max(r + 1); }
-        }
-        (start, end) = (lo, hi);
-        // A row still at its estimate grows or shrinks once measured; anchoring to it would move
-        // the measured rows below, such as the reader's row under a page that just landed.
-        let disable = pinned || self.passed || self.no_anchor;
-        self.anchor_offset = (!disable).then_some(offset);
-        self.anchor = if disable { None } else { self.anchor_at(offset) };
-        end = end.max(start);
-        self.place(start..end);
+        self.select_with(offset, pinned, budget.map_or(SelectBudget::None, SelectBudget::Scroll), true);
     }
 
     /// Keeps the items mounted now (clamped to the list), sets the anchor for `offset` as
@@ -756,12 +699,12 @@ impl VirtualList {
         let rows = self.row_count();
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
+        if pinned {
+            return cur.end != rows || (self.pinned_fill == PinnedFill::Deferred && self.viewport > 0.0);
+        }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let edge = vp * f64::from(self.edge_vp());
         let top = pad + self.row_end(cur.start.min(rows));
-        if pinned {
-            return cur.end != rows || (cur.start > 0 && self.max_offset() < top + edge);
-        }
         (cur.start > 0 && offset < top + edge)
             || (cur.end < rows && offset + vp > pad + self.prefix(cur.end) - edge)
     }
@@ -803,26 +746,37 @@ impl VirtualList {
 
 #[cfg(test)]
 mod anchor_tests;
+
 #[cfg(test)]
 mod axis_tests;
+
 #[cfg(test)]
 mod extent_index_tests;
+
 #[cfg(test)]
 mod heights_tests;
+
 #[cfg(test)]
 mod lazy_resize_edge_tests;
+
 #[cfg(test)]
 mod lazy_resize_tests;
-#[cfg(test)]
-mod mounted_tests;
+
 #[cfg(test)]
 mod overscan_tests;
-#[cfg(test)]
-mod precision_tests;
+
 #[cfg(test)]
 mod rebase_tests;
+
 #[cfg(test)]
 mod rekey_tests;
+
+#[cfg(test)]
+mod mounted_tests;
+
+#[cfg(test)]
+mod precision_tests;
+
 #[cfg(test)]
 mod sticky_tests;
 

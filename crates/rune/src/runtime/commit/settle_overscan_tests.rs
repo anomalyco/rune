@@ -81,7 +81,7 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
 
         let stream_text = s.stream.clone();
         let stream = maybe_memo(s.use_memo, "stream", stream_text.len(), move || {
-            text(stream_text).key("reveal-line").reveal(0.25)
+            col().child(text(stream_text).key("reveal-line").reveal(0.25))
         });
 
         let body = col().key("body").grow(1.0).h_full().padding(8.0).gap(6.0)
@@ -118,7 +118,7 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
     // Start animations inside three memoized subtrees while `sidebar` stays resting:
     // 1) `banner` springs its fill color and static scale,
     // 2) `toast` mounts with an opacity entrance (`PresencePhase::Entering`),
-    // 3) `stream` appends new words with a word-reveal fade.
+    // 3) `stream` appends new words with a word-reveal fade on interior child `reveal-line`.
     for rt in [&mut memo_rt, &mut fresh_rt] {
         rt.update(|s, _| {
             s.banner_lit = true;
@@ -194,6 +194,78 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
 }
 
 #[test]
+fn settle_updates_ride_trailing_child_inside_memo_span_when_parent_widens() {
+    struct State {
+        use_memo: bool,
+        width: f32,
+        toggle_ride: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let badge = el()
+            .size(20.0, 20.0)
+            .absolute(10.0, 4.0)
+            .ride_trailing()
+            .fill(Color::p3(0.9, 0.4, 0.2));
+        let card = if s.use_memo {
+            memo("card", 0u32, move || badge)
+        } else {
+            badge.key("card")
+        };
+        let mut plain = el().key("plain").size(20.0, 20.0).absolute(12.0, 30.0).fill(Color::p3(0.2, 0.7, 0.5));
+        if s.toggle_ride {
+            plain = plain.ride_trailing();
+        }
+        el().key("host").size(s.width, 80.0).fill(Color::p3(0.15, 0.15, 0.2)).child(card).child(plain)
+    }
+
+    let mut memo_rt = Runtime::new(
+        State { use_memo: true, width: 200.0, toggle_ride: true },
+        view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    let mut fresh_rt = Runtime::new(
+        State { use_memo: false, width: 200.0, toggle_ride: true },
+        view,
+        (400.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    memo_rt.frame(0.0);
+    fresh_rt.frame(0.0);
+    assert_bit_exact(&memo_rt, &fresh_rt, "ride-initial");
+
+    // Widen parent by +100 px under `tx.settle()` while toggling `.ride_trailing()` off on `plain`.
+    // `Scene::set_frame` on `host` rebases trailing children by +100 px; skipping `card` would
+    // leave its scene X 100 px off its layout X (`10.0`).
+    for rt in [&mut memo_rt, &mut fresh_rt] {
+        rt.update(|s, tx| {
+            s.width = 300.0;
+            s.toggle_ride = false;
+            tx.settle();
+        });
+        rt.frame(1.0 / 60.0);
+    }
+
+    let card = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("card")).unwrap();
+    assert!((card.rect[0] - 10.0).abs() < 1e-3, "ride_trailing child scene X must match layout X (10.0), got {:?}", card.rect);
+    assert!((card.rect[0] - card.target[0]).abs() < 1e-3, "0 px offset between scene X and layout X");
+    let plain = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("plain")).unwrap();
+    assert!((plain.rect[0] - 12.0).abs() < 1e-3, "plain child X must match layout X (12.0), got {:?}", plain.rect);
+    assert_bit_exact(&memo_rt, &fresh_rt, "ride-after-settle");
+
+    // Widen parent again on a normal animated commit: `plain` must not ride the trailing edge
+    // now that `.ride_trailing()` was toggled off on the settled commit above.
+    for rt in [&mut memo_rt, &mut fresh_rt] {
+        rt.update(|s, _| s.width = 360.0);
+        rt.frame(1.0 / 60.0);
+    }
+    let plain2 = memo_rt.elements().into_iter().find(|e| e.key.as_deref() == Some("plain")).unwrap();
+    assert!((plain2.rect[0] - 12.0).abs() < 1e-3, "toggled-off ride_trailing must stay at 12.0, got {:?}", plain2.rect);
+    assert_bit_exact(&memo_rt, &fresh_rt, "ride-after-widen");
+}
+
+#[test]
 fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without_scroll_jump() {
     struct Tabs {
         tab: usize,
@@ -259,7 +331,7 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     let anim_f1 = rt.frame(1.0 / 120.0);
 
     let list_path = "scroll-1/rows-1";
-    let (offset1, pinned1, range1, uncovered1, needs1) = {
+    let (_, pinned1, range1, uncovered1, needs1) = {
         let v = &rt.core().commit.virtuals[list_path];
         let (off, pin) = rt.core().tree.virtual_window_offset(&rt.core().scroll.scrolls, v);
         (off, pin, v.range.clone(), v.viewport_uncovered(off, pin), v.needs_window(off, pin))
@@ -299,7 +371,6 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
     assert!(range2.len() > range1.len(), "Frame 2 expanded overscan: {range1:?} -> {range2:?}");
     assert!(!needs2 && unfilled2 == 0, "overscan filled after Frame 2: needs={needs2} unfilled={unfilled2}");
     assert!(!anim_f2, "runtime must settle idle after Frame 2 overscan fill");
-    assert!(offset1.is_finite());
 
     let vis_f2 = visible_rows(&rt, 1);
     assert_eq!(vis_f1.len(), vis_f2.len(), "visible row count unchanged on Frame 2");
@@ -337,6 +408,132 @@ fn pinned_virtual_rows_fresh_settle_defers_offscreen_overscan_to_frame_2_without
         assert_eq!(k1, k2);
         assert!((r1[1] - r2[1]).abs() < 1e-3, "restored Tab 0 0 px scroll jump on {k1}: {} vs {}", r1[1], r2[1]);
     }
+}
+
+#[test]
+fn pinned_virtual_rows_default_overscan_fills_full_32_row_floor_on_frame_2_and_builds_zero_on_frame_3() {
+    struct State {
+        tab: usize,
+        tick: u32,
+        built: Rc<RefCell<Vec<usize>>>,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let tab = s.tab;
+        let built = s.built.clone();
+        // Default overscan (no `.virtual_overscan(...)` override) keeps the 32-row pinned floor.
+        let list = col()
+            .key(format!("rows-{tab}"))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                30.0,
+                move |_: &State, i| Cow::Owned(format!("t{tab}-r{i}")),
+                move |_: &State, i| {
+                    let built = built.clone();
+                    memo(format!("t{tab}-r{i}"), 0u32, move || {
+                        built.borrow_mut().push(i);
+                        el().w_full().h(30.0).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .w_full()
+            .h_full()
+            .child(text(format!("tick {}", s.tick)).h(0.0))
+            .child(col().key(format!("scroll-{tab}")).size(300.0, 300.0).scroll(ScrollSpec { stick_bottom: true }).child(list))
+    }
+
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(State { tab: 0, tick: 0, built: built.clone() }, view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // Switch to Tab 1 with `tx.settle()`: Frame 1 mounts visible (10) + guard (1) = 11 rows (< 32).
+    built.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let anim_f1 = rt.frame(1.0 / 120.0);
+    let path1 = "#0/scroll-1/rows-1";
+    let range1 = rt.core().commit.virtuals[path1].range.clone();
+    assert!(range1.len() <= 12 && range1.len() < 32, "Frame 1 must defer 32-row floor offscreen rows: {range1:?}");
+    assert!(anim_f1, "Frame 1 must schedule Frame 2 fill for deferred 32-row floor");
+
+    // Frame 2 (`Remount`) mounts the entire 32-row floor (`68..100`) in one frame and goes idle.
+    built.borrow_mut().clear();
+    let remounts1 = rt.stats.remounts;
+    let anim_f2 = rt.frame(1.0 / 120.0);
+    let range2 = rt.core().commit.virtuals[path1].range.clone();
+    assert!(rt.stats.remounts > remounts1, "Frame 2 must run virtual Remount");
+    assert_eq!(range2, 68..100, "Frame 2 must reach full 32-row pinned floor + overscan");
+    assert!(!anim_f2, "Frame 2 must settle idle");
+
+    // Frame 3 (next unrelated commit) builds 0 new rows.
+    built.borrow_mut().clear();
+    rt.update(|s, _| s.tick += 1);
+    let anim_f3 = rt.frame(1.0 / 120.0);
+    assert!(built.borrow().is_empty(), "Frame 3 unrelated commit must build 0 rows, built {:?}", *built.borrow());
+    assert_eq!(rt.core().commit.virtuals[path1].range, 68..100);
+    assert!(!anim_f3);
+
+    // Switch to Tab 2 with `tx.settle()` and run a non-committing `content_height()` probe between
+    // Frame 1 and Frame 2: the probe must not swallow `PinnedFill::Deferred`.
+    rt.update(|s, tx| {
+        s.tab = 2;
+        tx.settle();
+    });
+    assert!(rt.frame(1.0 / 120.0));
+    let path2 = "#0/scroll-2/rows-2";
+    assert!(rt.core().commit.virtuals[path2].range.len() <= 12);
+    assert!(rt.content_height() > 0.0);
+    let remounts2 = rt.stats.remounts;
+    let anim_p2 = rt.frame(1.0 / 120.0);
+    assert!(rt.stats.remounts > remounts2, "non-committing content_height probe must not swallow Frame 2 Remount");
+    assert_eq!(rt.core().commit.virtuals[path2].range, 68..100);
+    assert!(!anim_p2);
+}
+
+#[test]
+fn pinned_virtual_rows_zero_edge_overscan_still_fills_on_frame_2() {
+    struct Tabs {
+        tab: usize,
+    }
+
+    fn view(s: &Tabs, _: &mut Cx<Tabs>) -> El {
+        let tab = s.tab;
+        let list = col()
+            .key(format!("rows-{tab}"))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_overscan(0.5, 0.0)
+            .virtual_rows(
+                100,
+                50.0,
+                move |_: &Tabs, i| Cow::Owned(format!("t{tab}-r{i}")),
+                move |_: &Tabs, _| el().w_full().h(50.0).fill(Color::WHITE),
+            );
+        col().key(format!("scroll-{tab}")).size(300.0, 500.0).scroll(ScrollSpec { stick_bottom: true }).child(list)
+    }
+
+    let mut rt = Runtime::new(Tabs { tab: 0 }, view, (300.0, 500.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let anim_f1 = rt.frame(1.0 / 120.0);
+    let path1 = "scroll-1/rows-1";
+    let range1 = rt.core().commit.virtuals[path1].range.clone();
+    assert_eq!(range1, 89..100, "Frame 1 mounts 10 visible + 1 guard row under virtual_overscan(0.5, 0.0)");
+    assert!(anim_f1, "edge == 0.0 must still schedule Frame 2 when overscan was deferred");
+
+    let anim_f2 = rt.frame(1.0 / 120.0);
+    let range2 = rt.core().commit.virtuals[path1].range.clone();
+    assert_eq!(range2, 85..100, "Frame 2 fills full 0.5 vp overscan even with edge == 0.0");
+    assert!(!anim_f2, "settles idle after Frame 2");
 }
 
 #[test]

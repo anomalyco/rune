@@ -163,10 +163,10 @@ impl RuntimeCore {
         let mut time_scales = apply_scratch::take_cleared(&mut scratch.time_scales);
         if time_scaled { self.motion.sync_time_scales(&mut self.scene, &nodes, &mut time_scales, false); }
 
-        // Settling commits (`tx.commit.lands()`) are no-ops on resting, `Present`, non-entering
-        // nodes with unchanged geometry and visuals; `clean_apply_spans_with_summary` and
-        // `unchanged_node_resting` exclude entering, animating, fading, flying and looping nodes
-        // so those still snap immediately.
+        // Settling commits (`Commit::Settle`, `SettleKeepScroll`, `SettleAnimated`) are no-ops on
+        // resting, `Present`, non-entering nodes with unchanged geometry and visuals;
+        // `clean_apply_spans_with_summary` and `unchanged_node_resting` exclude entering,
+        // animating, fading, flying, looping and `ride_trailing` nodes so those still land.
         let can_skip_apply = !first && !concealing && reduced_motion_unchanged && anchor_unchanged && !self.scene.tracing();
         if !scratch.entering_ids.is_empty() {
             scratch.entering_ids.retain(|&id| matches!(self.scene.phase(id), Some(p) if p != PresencePhase::Present));
