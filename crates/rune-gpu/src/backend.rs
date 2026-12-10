@@ -161,9 +161,18 @@ pub fn native_instance(instance: &wgpu::Instance) -> bool {
 /// Latches that Rune's native Metal backend could not initialize on this host (for example, a
 /// driver without `MTLSharedEvent`) so subsequent GPUs draw with wgpu directly. Logs once.
 pub fn mark_metal_unavailable(reason: impl Into<String>) {
-    let reason = reason.into();
-    if UNAVAILABLE.set(reason.clone()).is_ok() {
-        report_metal_unavailable(&reason);
+    latch_metal_unavailable(reason.into());
+}
+
+/// Non-generic cold body of [`mark_metal_unavailable`]. The reason moves into the latch and is
+/// read back from it, so the first reason is never cloned and a later one is dropped unreported.
+#[cold]
+#[inline(never)]
+fn latch_metal_unavailable(reason: String) {
+    if UNAVAILABLE.set(reason).is_ok()
+        && let Some(reason) = UNAVAILABLE.get()
+    {
+        report_metal_unavailable(reason);
     }
 }
 

@@ -385,7 +385,13 @@ impl Drop for DiagnosticGuard {
 /// locks, perform synchronous I/O, or call back into Rune GPU/window creation. Re-entrant
 /// diagnostic emissions on the same thread while `f` executes are dropped.
 pub fn on_diagnostic(f: impl Fn(&Diagnostic) + Send + Sync + 'static) {
-    let sink = Sink::new(Arc::new(f));
+    install_hook(Arc::new(f));
+}
+
+/// Non-generic body of [`on_diagnostic`], so each hook closure type only instantiates the thin
+/// shell above.
+fn install_hook(hook: HookFn) {
+    let sink = Sink::new(hook);
     let previous = {
         let mut reg = lock_unpoisoned(&REGISTRY);
         let prev = reg.hook.replace(sink);
@@ -419,7 +425,13 @@ pub fn clear_diagnostic_hook() {
 /// The same **non-blocking, non-reentrant** contract as [`on_diagnostic`] applies; panics inside
 /// `f` are caught with [`std::panic::catch_unwind`].
 pub fn tap_diagnostics(f: impl Fn(&Diagnostic) + Send + Sync + 'static) -> DiagnosticGuard {
-    let sink = Sink::new(Arc::new(f));
+    push_tap(Arc::new(f))
+}
+
+/// Non-generic body of [`tap_diagnostics`], so each tap closure type only instantiates the thin
+/// shell above.
+fn push_tap(hook: HookFn) -> DiagnosticGuard {
+    let sink = Sink::new(hook);
     let id = {
         let mut reg = lock_unpoisoned(&REGISTRY);
         let mut id = reg.next_id.wrapping_add(1);

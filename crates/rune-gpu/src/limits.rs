@@ -59,6 +59,17 @@ pub fn apply_with(
 ) -> wgpu::Limits {
     let mut requested = baseline.clone();
     modify(adapter, &mut requested);
+    resolve_requested(baseline, adapter, required_features, requested)
+}
+
+/// Non-generic body of [`apply_with`] (steps 2–4), so each `modify` closure type only
+/// instantiates the thin shell above.
+fn resolve_requested(
+    baseline: wgpu::Limits,
+    adapter: &wgpu::Limits,
+    required_features: wgpu::Features,
+    mut requested: wgpu::Limits,
+) -> wgpu::Limits {
     requested.min_uniform_buffer_offset_alignment =
         normalize_alignment(requested.min_uniform_buffer_offset_alignment);
     requested.min_storage_buffer_offset_alignment =

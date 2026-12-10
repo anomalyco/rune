@@ -58,6 +58,12 @@ pub fn parse_wide_multi_sz(units: &[u16]) -> Vec<String> {
 /// `LANGUAGE` comes first because it is the user's message-language preference list; the other
 /// three each name one locale and only one of them is normally set.
 pub fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
+    posix_languages_dyn(&var)
+}
+
+/// Non-generic body of [`posix_languages`], so each `var` lookup type only instantiates the thin
+/// shell above.
+fn posix_languages_dyn(var: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let names = var("LANGUAGE").unwrap_or_default();
     let singles = ["LC_ALL", "LC_MESSAGES", "LANG"].map(|name| var(name).unwrap_or_default());
@@ -67,15 +73,22 @@ pub fn posix_languages(var: impl Fn(&str) -> Option<String>) -> Vec<String> {
             continue;
         }
         if head.contains('_') {
-            let tag = head.replace('_', "-");
-            if !out.contains(&tag) {
-                out.push(tag);
+            // Compare with `_` read as `-` first, so a repeated locale allocates nothing.
+            if !out.iter().any(|existing| eq_underscore_as_dash(existing, head)) {
+                out.push(head.replace('_', "-"));
             }
         } else if !out.iter().any(|existing| existing == head) {
             out.push(head.to_owned());
         }
     }
     out
+}
+
+/// Whether `existing` equals `head` with every `_` in `head` read as `-`: the same answer as
+/// `existing == head.replace('_', "-")`, since both are one ASCII byte, without the allocation.
+fn eq_underscore_as_dash(existing: &str, head: &str) -> bool {
+    existing.len() == head.len()
+        && existing.bytes().zip(head.bytes()).all(|(e, h)| e == if h == b'_' { b'-' } else { h })
 }
 
 #[cfg(test)]

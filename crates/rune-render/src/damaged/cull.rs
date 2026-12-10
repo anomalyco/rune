@@ -436,22 +436,28 @@ pub fn gather_bounds(bounds: impl Iterator<Item = [i32; 4]>, size: (u32, u32)) -
     }
     let mut rects: Vec<[i32; 4]> = Vec::new();
     for b in bounds {
-        if rect_empty(&b) {
-            continue;
-        }
-        let padded = [
-            b[0].saturating_sub(2).max(0),
-            b[1].saturating_sub(2).max(0),
-            b[2].saturating_add(2).min(w),
-            b[3].saturating_add(2).min(h),
-        ];
-        if rect_empty(&padded) {
-            continue;
-        }
-        push_near_rect(&mut rects, padded);
+        push_padded_bound(&mut rects, b, w, h);
     }
     merge_min_waste(&mut rects, MAX_RECTS);
     rects
+}
+
+/// Non-generic per-bound body of [`gather_bounds`], so each `bounds` iterator type only
+/// instantiates the loop above: pads `b` by 2 px, clamps it to `w` × `h`, and merges it in.
+fn push_padded_bound(rects: &mut Vec<[i32; 4]>, b: [i32; 4], w: i32, h: i32) {
+    if rect_empty(&b) {
+        return;
+    }
+    let padded = [
+        b[0].saturating_sub(2).max(0),
+        b[1].saturating_sub(2).max(0),
+        b[2].saturating_add(2).min(w),
+        b[3].saturating_add(2).min(h),
+    ];
+    if rect_empty(&padded) {
+        return;
+    }
+    push_near_rect(rects, padded);
 }
 
 /// Populates `out` with the culling units of `instances` at target `size`, reusing `out`'s

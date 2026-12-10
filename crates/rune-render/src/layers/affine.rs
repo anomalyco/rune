@@ -217,7 +217,9 @@ impl AffinePipelines {
     }
 
     pub fn ensure_for_format(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
-        let mut modes: Vec<BlendMode> = vec![BlendMode::Normal];
+        // `Normal` plus at most one mode per entry, so the pushes below never reallocate.
+        let mut modes: Vec<BlendMode> = Vec::with_capacity(self.entries.len() + 1);
+        modes.push(BlendMode::Normal);
         for &(_, m, _) in &self.entries {
             if !modes.contains(&m) {
                 modes.push(m);
