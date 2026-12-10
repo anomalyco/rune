@@ -116,8 +116,8 @@ pub(crate) struct Shared {
     /// Default depth-stencil state (compare `Always`, writes off, stencil off), bound when
     /// resetting a render pass instead of passing `nil` to `setDepthStencilState:`.
     default_depth_stencil: OnceLock<Obj<dyn MTLDepthStencilState>>,
-    /// Rune's precompiled pipelines, loaded with the first pipeline that looks one up.
-    pub(super) builtin: OnceLock<Option<Obj<dyn MTLLibrary>>>,
+    /// Rune's precompiled pipelines, loaded lazily and released on shader-module trim.
+    pub(super) builtin: Mutex<crate::builtin_lib::BuiltinLibState<Obj<dyn MTLLibrary>>>,
     /// Whether the GPU stopped running this queue's work, and who hears it.
     pub(super) lost: Mutex<Lost>,
     /// Held while one thread runs the callbacks retired work owes, so they run in order: a
@@ -360,6 +360,12 @@ impl Shared {
     /// pipeline creation so subsequent pipelines compile from WGSL at `msl_lang()`.
     pub(super) fn disable_builtin(&self) {
         self.builtin_disabled.store(true, Ordering::Relaxed);
+        let _ = self.drop_builtin_shader_library();
+    }
+
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    pub(super) fn drop_builtin_shader_library(&self) -> bool {
+        super::builtin::drop_library(self)
     }
 
     /// Whether sampled textures on this device use `MTLStorageMode::Shared`.
@@ -602,7 +608,7 @@ pub(super) fn new(
         default_external_texture_params: OnceLock::new(),
         rt_zero_buffer: OnceLock::new(),
         default_depth_stencil: OnceLock::new(),
-        builtin: OnceLock::new(),
+        builtin: Mutex::new(crate::builtin_lib::BuiltinLibState::Cold),
         lost: Mutex::new(Lost::default()),
         dispatch: Mutex::new(()),
         scopes: Mutex::new(ErrorScopes::default()),
@@ -651,6 +657,13 @@ pub(super) fn msl_version(device: &ProtocolObject<dyn MTLDevice>) -> ((u8, u8), 
     let major = crate::msl_version::normalize_ios_major(major);
     let lang = crate::msl_version::select_msl_version(major, device.supportsFamily(MTLGPUFamily::Metal3));
     (lang, metal_language_version(lang))
+}
+
+impl MetalDevice {
+    /// Releases the cached precompiled `builtin_native.metallib` `MTLLibrary` (`Loaded -> Cold`).
+    pub(crate) fn drop_builtin_shader_library(&self) -> bool {
+        self.shared.drop_builtin_shader_library()
+    }
 }
 
 impl DeviceInterface for MetalDevice {

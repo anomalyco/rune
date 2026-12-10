@@ -595,6 +595,7 @@ impl Renderer {
             for slot in &mut self.layers.targets {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
             }
+            self.layers.scroll_fade_blur.release_targets();
             self.clear_images();
             self.uploads.give_back_rect();
             self.uploads.give_back_instances();
@@ -603,11 +604,7 @@ impl Renderer {
             self.uploads.shrink_idle();
             self.clear_damage_loop_units();
         }
-        if !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
-        } else {
-            self.layers.slabs.shrink_scratch();
-        }
+        self.trim_layer_slabs();
         self.drop_cached_hit_scratches();
         self.layers.forget_descriptors();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
@@ -656,6 +653,7 @@ impl Renderer {
     pub fn drop_shader_modules(&mut self) {
         self.shader = None;
         if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
+        self.layers.drop_effect_shader_modules();
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
         }
@@ -664,6 +662,10 @@ impl Renderer {
             hooks.with_live_device_for_trim(&mut |device| {
                 Self::clear_dx12_shader_cache(device);
             });
+        }
+        #[cfg(all(target_vendor = "apple", feature = "metal-backend"))]
+        if let Some(device) = self.live_device_for_trim() {
+            rune_gpu::metal::drop_builtin_shader_library(&device);
         }
     }
 
@@ -700,11 +702,7 @@ impl Renderer {
         }
         self.drop_cached_hit_scratches();
         self.layers.trim_spare(WARM_SPARE_BYTES);
-        if !self.layers.has_any_targets() {
-            self.layers.slabs.clear();
-        } else {
-            self.layers.slabs.shrink_scratch();
-        }
+        self.trim_layer_slabs();
         self.layers.forget_descriptors();
         self.prune_images(images);
         if !self.backdrop_used {

@@ -2,9 +2,12 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use objc2_metal::MTLSharedEvent;
 use parking_lot::{Condvar, Mutex};
+
+use crate::pace_state::{self, PaceThreadEvent};
 
 use super::super::{Obj, Shared};
 use super::value_retired;
@@ -15,6 +18,10 @@ pub(in super::super) const IN_FLIGHT: usize = 2;
 /// Slice length used by the off-thread pace waiter so device loss, command-buffer errors, or
 /// teardown wake promptly without polling busy loops.
 const PACE_WAIT_SLICE_MS: u64 = 50;
+
+/// Idle duration after which an empty `"rune-metal-pace"` waiter thread exits cleanly and
+/// transitions `PaceThreadState` back to `Stopped` for lazy respawn on the next contended frame.
+const PACE_IDLE_EXIT: Duration = Duration::from_secs(15);
 
 /// A presented frame tracked for per-surface in-flight pacing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +104,8 @@ struct PaceWaiterInner {
 }
 
 /// Lazily spawned off-thread completion waiter shared by surfaces on one device. Never holds an
-/// `Arc<Shared>` across waits and never nests its lock with `Shared::state`.
+/// `Arc<Shared>` across waits; whenever both locks are required, callers strictly acquire
+/// `Shared::state` before `PaceWaiter::inner` (never the reverse).
 pub(super) struct PaceWaiter {
     inner: Mutex<PaceWaiterInner>,
     ready: Condvar,
@@ -111,38 +119,39 @@ impl PaceWaiter {
         }
     }
 
-    fn arm(&self, surface_id: u64, value: u64, wake: Option<ArmedPaceWake>) {
-        let displaced = {
-            let mut inner = self.inner.lock();
-            if inner.closed {
-                wake
-            } else {
-                let old = if let Some(existing) = inner
-                    .waiters
-                    .iter_mut()
-                    .find(|w| w.surface_id == surface_id)
-                {
-                    if value < existing.value {
-                        existing.value = value;
-                    }
-                    if wake.is_some() {
-                        std::mem::replace(&mut existing.wake, wake)
-                    } else {
-                        None
-                    }
-                } else {
-                    inner.waiters.push(PaceWaitTarget {
-                        surface_id,
-                        value,
-                        wake,
-                    });
-                    None
-                };
-                self.ready.notify_one();
-                old
+    fn arm(
+        &self,
+        surface_id: u64,
+        value: u64,
+        wake: Option<ArmedPaceWake>,
+    ) -> Result<Option<ArmedPaceWake>, Option<ArmedPaceWake>> {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return Err(wake);
+        }
+        let displaced = if let Some(existing) = inner
+            .waiters
+            .iter_mut()
+            .find(|w| w.surface_id == surface_id)
+        {
+            if value < existing.value {
+                existing.value = value;
             }
+            if wake.is_some() {
+                std::mem::replace(&mut existing.wake, wake)
+            } else {
+                None
+            }
+        } else {
+            inner.waiters.push(PaceWaitTarget {
+                surface_id,
+                value,
+                wake,
+            });
+            None
         };
-        drop(displaced);
+        self.ready.notify_one();
+        Ok(displaced)
     }
 
     /// Moves every waiter whose target satisfies `cleared` into `ready`; returns `false` if closed.
@@ -196,16 +205,43 @@ impl PaceWaiter {
 fn pace_waiter_loop(weak: Weak<Shared>, event: Obj<dyn MTLSharedEvent>, waiter: Arc<PaceWaiter>) {
     let mut ready: Vec<ArmedPaceWake> = Vec::new();
     loop {
-        let target = {
-            let mut inner = waiter.inner.lock();
-            loop {
+        let target = loop {
+            let timed_out = {
+                let mut inner = waiter.inner.lock();
                 if inner.closed {
                     return;
                 }
                 if let Some(min_val) = inner.waiters.iter().map(|w| w.value).min() {
                     break min_val;
                 }
-                waiter.ready.wait(&mut inner);
+                waiter.ready.wait_for(&mut inner, PACE_IDLE_EXIT).timed_out()
+            };
+            if !timed_out {
+                continue;
+            }
+            let Some(shared) = weak.upgrade() else {
+                return;
+            };
+            // Acquire locks in strict `Shared::state -> PaceWaiter::inner` order to re-check
+            // emptiness atomically with transitioning `PaceThreadState` back to `Stopped`.
+            let should_exit = {
+                let mut st = shared.lock();
+                let mut inner = waiter.inner.lock();
+                if inner.closed {
+                    true
+                } else if inner.waiters.is_empty() {
+                    inner.closed = true;
+                    if st.pace_thread.is_running_with(|cur| Arc::ptr_eq(cur, &waiter)) {
+                        let _ = pace_state::step(&mut st.pace_thread, PaceThreadEvent::IdleTimeout);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            drop(shared);
+            if should_exit {
+                return;
             }
         };
         let signaled = event.signaledValue() >= target
@@ -325,34 +361,53 @@ impl Shared {
         self: &Arc<Self>,
         surface_id: u64,
         target: u64,
-        wake: Option<ArmedPaceWake>,
+        mut wake: Option<ArmedPaceWake>,
     ) {
-        let waiter = {
+        let (displaced_wake, displaced_waiter) = {
             let mut st = self.lock();
-            if let Some(existing) = &st.pace_waiter {
-                Arc::clone(existing)
-            } else {
-                let waiter = Arc::new(PaceWaiter::new());
-                let weak = Arc::downgrade(self);
-                let event = self.event.clone();
-                let thread_waiter = Arc::clone(&waiter);
-                if std::thread::Builder::new()
-                    .name("rune-metal-pace".into())
-                    .spawn(move || pace_waiter_loop(weak, event, thread_waiter))
-                    .is_err()
-                {
+            if let Some(existing) = st.pace_thread.running() {
+                match existing.arm(surface_id, target, wake) {
+                    Ok(old_wake) => {
+                        drop(st);
+                        drop(old_wake);
+                        return;
+                    }
+                    Err(returned) => wake = returned,
+                }
+            }
+            let waiter = Arc::new(PaceWaiter::new());
+            let old_wake = match waiter.arm(surface_id, target, wake) {
+                Ok(old_wake) => old_wake,
+                Err(returned) => {
+                    debug_assert!(false, "fresh PaceWaiter must not be closed");
+                    drop(st);
+                    drop(returned);
                     return;
                 }
-                st.pace_waiter = Some(Arc::clone(&waiter));
-                waiter
+            };
+            let weak = Arc::downgrade(self);
+            let event = self.event.clone();
+            let thread_waiter = Arc::clone(&waiter);
+            if std::thread::Builder::new()
+                .name("rune-metal-pace".into())
+                .spawn(move || pace_waiter_loop(weak, event, thread_waiter))
+                .is_err()
+            {
+                drop(st);
+                drop(old_wake);
+                return;
             }
+            (old_wake, pace_state::step(&mut st.pace_thread, PaceThreadEvent::Spawned(waiter)))
         };
-        waiter.arm(surface_id, target, wake);
+        drop(displaced_wake);
+        if let Some(old) = displaced_waiter {
+            old.close();
+        }
     }
 
     /// Drops any pending off-thread wake registration for `surface_id`.
     pub(in super::super) fn cancel_pace_wake(&self, surface_id: u64) {
-        let waiter = self.lock().pace_waiter.clone();
+        let waiter = self.lock().pace_thread.running().cloned();
         if let Some(waiter) = waiter {
             waiter.cancel(surface_id);
         }
@@ -375,14 +430,14 @@ mod pace_wake_tests {
         let waiter = PaceWaiter::new();
 
         // Arm A on ticket 1; completion A leaves the waiter before executing its callback.
-        waiter.arm(7, 10, Some(pace_wake.arm()));
+        assert!(waiter.arm(7, 10, Some(pace_wake.arm())).is_ok());
         let mut ready_a = Vec::new();
         assert!(waiter.take_ready(|v| v <= 10, &mut ready_a));
         assert_eq!(ready_a.len(), 1);
 
         // Before A's callback runs, a fallback acquire advances the ticket to 2 and arms B.
         current_ticket.store(2, Ordering::Release);
-        waiter.arm(7, 11, Some(pace_wake.arm()));
+        assert!(waiter.arm(7, 11, Some(pace_wake.arm())).is_ok());
 
         // A's delayed callback must only ever post ticket 1 (never B's ticket 2).
         for wake in ready_a.drain(..) {
@@ -397,5 +452,30 @@ mod pace_wake_tests {
             wake.run();
         }
         assert_eq!(*posted.lock(), vec![1, 2]);
+    }
+
+    #[test]
+    fn keep_clear_for_reuse_shrinks_bloated_capacity_only_above_threshold() {
+        use std::sync::atomic::AtomicUsize;
+
+        let mut small = super::super::Keep::with_capacity(64);
+        small.push(Arc::new(1u8));
+        small.clear_for_reuse();
+        assert_eq!(small.capacity(), 64, "steady capacity <= 512 must not reallocate");
+
+        let mut bloated = super::super::Keep::with_capacity(1024);
+        let tex_use = Arc::new(AtomicUsize::new(0));
+        for _ in 0..600 {
+            bloated.push(Arc::new(1u8));
+            bloated.use_texture(&tex_use);
+        }
+        assert_eq!(tex_use.load(Ordering::Acquire), 600);
+        bloated.clear_for_reuse();
+        assert_eq!(tex_use.load(Ordering::Acquire), 0);
+        assert!(
+            bloated.capacity() <= 256,
+            "bloated objects + texture_uses (> 512 each) must shrink to <= 128 each, got {}",
+            bloated.capacity(),
+        );
     }
 }

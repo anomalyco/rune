@@ -23,6 +23,10 @@ pub(super) use self::pace::{FrameEntry, IN_FLIGHT, PaceWake};
 
 /// Emptied keep lists kept for the next encoders, so a steady frame allocates none.
 const SPARE_KEEPS: usize = 8;
+/// Recycled keep-list vectors whose capacity exceeds this spike ceiling shrink to
+/// `KEEP_SHRINK_TARGET` so burst frames do not pin oversized Vec buffers in `State::spare`.
+const KEEP_SHRINK_THRESHOLD: usize = 512;
+const KEEP_SHRINK_TARGET: usize = 128;
 
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
@@ -74,6 +78,18 @@ impl Keep {
             uses.fetch_sub(1, Ordering::AcqRel);
         }
         self.objects.clear();
+    }
+
+    /// Empties the keep list and trims spike-bloated backing storage (`> 512` -> `128`) before
+    /// returning it to `State::spare`.
+    pub(super) fn clear_for_reuse(&mut self) {
+        self.clear();
+        if self.objects.capacity() > KEEP_SHRINK_THRESHOLD {
+            self.objects.shrink_to(KEEP_SHRINK_TARGET);
+        }
+        if self.texture_uses.capacity() > KEEP_SHRINK_THRESHOLD {
+            self.texture_uses.shrink_to(KEEP_SHRINK_TARGET);
+        }
     }
 
     pub(super) fn capacity(&self) -> usize {
@@ -148,7 +164,7 @@ pub(crate) struct State {
     running: usize,
     pub(super) frames: VecDeque<FrameEntry>,
     pub(super) spare: Vec<Keep>,
-    pace_waiter: Option<Arc<PaceWaiter>>,
+    pace_thread: crate::pace_state::PaceThreadState<Arc<PaceWaiter>>,
 }
 
 impl State {
@@ -244,9 +260,10 @@ impl Shared {
         self.lock().take_keep(32)
     }
 
-    /// Empties `keep`, releasing what it held, and saves it for a later encoder.
+    /// Empties `keep`, releasing what it held, trims spike-bloated capacities, and saves it for
+    /// a later encoder.
     pub(super) fn recycle(&self, mut keep: Keep) {
-        keep.clear();
+        keep.clear_for_reuse();
         if keep.capacity() == 0 {
             return;
         }
@@ -275,7 +292,7 @@ impl Drop for Shared {
         let waiter = {
             let mut st = self.lock();
             self.flush_pre_submit(&mut st);
-            st.pace_waiter.take()
+            crate::pace_state::step(&mut st.pace_thread, crate::pace_state::PaceThreadEvent::Close)
         };
         if let Some(waiter) = waiter {
             waiter.close();

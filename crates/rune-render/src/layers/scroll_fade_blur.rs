@@ -566,11 +566,11 @@ pub fn composite_source() -> String {
 pub struct ScrollFadeBlurPipelines {
     pub pass1_bind_layout: wgpu::BindGroupLayout,
     pass1_layout: wgpu::PipelineLayout,
-    pass1_shader: wgpu::ShaderModule,
+    pass1_shader: Option<wgpu::ShaderModule>,
     pass1_entries: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
     pub pass2_uniform_layout: wgpu::BindGroupLayout,
     pass2_layout: wgpu::PipelineLayout,
-    pass2_shader: wgpu::ShaderModule,
+    pass2_shader: Option<wgpu::ShaderModule>,
     pass2_entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
 }
 
@@ -612,11 +612,6 @@ impl ScrollFadeBlurPipelines {
             bind_group_layouts: &[Some(&pass1_bind_layout)],
             immediate_size: 0,
         });
-        let pass1_wgsl = pass1_source();
-        let pass1_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scroll fade blur pass1"),
-            source: wgpu::ShaderSource::Wgsl(pass1_wgsl.into()),
-        });
 
         let pass2_uniform_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scroll fade blur pass2"),
@@ -636,34 +631,47 @@ impl ScrollFadeBlurPipelines {
             bind_group_layouts: &[Some(bind_layout), Some(&pass2_uniform_layout)],
             immediate_size: 0,
         });
-        let pass2_wgsl = composite_source();
-        let pass2_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("scroll fade blur composite"),
-            source: wgpu::ShaderSource::Wgsl(pass2_wgsl.into()),
-        });
 
         Self {
             pass1_bind_layout,
             pass1_layout,
-            pass1_shader,
+            pass1_shader: None,
             pass1_entries: Vec::new(),
             pass2_uniform_layout,
             pass2_layout,
-            pass2_shader,
+            pass2_shader: None,
             pass2_entries: Vec::new(),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_shader_modules(&mut self) {
+        self.pass1_shader = None;
+        self.pass2_shader = None;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_shader_modules(&self) -> (bool, bool) {
+        (self.pass1_shader.is_some(), self.pass2_shader.is_some())
     }
 
     pub fn ensure_pass1(&mut self, device: &wgpu::Device, format: wgpu::TextureFormat) {
         if self.pass1_entries.iter().any(|(f, _)| *f == format) {
             return;
         }
+        let pass1_shader: &wgpu::ShaderModule = self.pass1_shader.get_or_insert_with(|| {
+            let pass1_wgsl = pass1_source();
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scroll fade blur pass1"),
+                source: wgpu::ShaderSource::Wgsl(pass1_wgsl.into()),
+            })
+        });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scroll fade blur pass1"),
             layout: Some(&self.pass1_layout),
             vertex: wgpu::VertexState {
-                module: &self.pass1_shader,
+                module: pass1_shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[],
@@ -672,7 +680,7 @@ impl ScrollFadeBlurPipelines {
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.pass1_shader,
+                module: pass1_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {
@@ -692,12 +700,19 @@ impl ScrollFadeBlurPipelines {
         if self.pass2_entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
+        let pass2_shader: &wgpu::ShaderModule = self.pass2_shader.get_or_insert_with(|| {
+            let pass2_wgsl = composite_source();
+            device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("scroll fade blur composite"),
+                source: wgpu::ShaderSource::Wgsl(pass2_wgsl.into()),
+            })
+        });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("scroll fade blur composite"),
             layout: Some(&self.pass2_layout),
             vertex: wgpu::VertexState {
-                module: &self.pass2_shader,
+                module: pass2_shader,
                 entry_point: Some("vs"),
                 compilation_options: Default::default(),
                 buffers: &[Some(super::super::metallib::uber_vertex_layout())],
@@ -706,7 +721,7 @@ impl ScrollFadeBlurPipelines {
             depth_stencil: None,
             multisample: Default::default(),
             fragment: Some(wgpu::FragmentState {
-                module: &self.pass2_shader,
+                module: pass2_shader,
                 entry_point: Some("fs"),
                 compilation_options: Default::default(),
                 targets: &[Some(wgpu::ColorTargetState {

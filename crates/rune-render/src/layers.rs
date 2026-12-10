@@ -106,6 +106,16 @@ impl Layers {
         self.has_targets() || !self.spare.is_empty()
     }
 
+    /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
+    /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn drop_effect_shader_modules(&mut self) {
+        if let Some(a) = &mut self.affine { a.drop_shader_module(); }
+        if let Some(m) = &mut self.mask { m.drop_shader_module(); }
+        if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
+        if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
+    }
+
     #[inline]
     pub fn plan_is_empty(&self) -> bool { self.plan.is_empty() }
 

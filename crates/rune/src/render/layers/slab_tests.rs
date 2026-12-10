@@ -444,3 +444,96 @@ fn slab_growth_inside_commit_tiled_layers_renders_monolithic_and_tiled_accuratel
     let tiled = at(560, 560);
     assert!(tiled[1] > 230 && tiled[0] < 15 && tiled[2] < 15, "post-growth tiled sheet must be green, got {tiled:?}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn slab_shrinks_with_4x_hysteresis_and_compacts_freelist() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let device = &gpu.device;
+    let staging = rune_staging::Staging::new(device, &gpu.queue);
+    let stride = align_projection_stride(device.limits().min_uniform_buffer_offset_alignment);
+
+    let mut slabs = LayerSlabs::default();
+    let mut slots: Vec<_> = (0..(INITIAL_CAPACITY * 4)).map(|_| slabs.alloc_slot(device)).collect();
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY * 4);
+    assert_eq!(slabs.generation(), 3);
+    for slot in &slots {
+        slabs.write_projection(slot.index(), [slot.index() as f32, 0.0, 16.0, 16.0]);
+        slabs.write_quad(slot.index(), &solid([slot.index() as f32, 0.0, 16.0, 16.0], [1.0; 4]));
+    }
+    slabs.flush(&staging);
+
+    // Without a live device, shrink_scratch only drops CPU upload scratch.
+    assert!(!slabs.shrink_scratch(None));
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY * 4);
+
+    // Keep 17 live slots (highest_live_slot + 1 == 17 > 64 / 4 = 16): hysteresis prevents shrink.
+    slots.truncate(17);
+    assert!(!slabs.shrink_scratch(Some(device)));
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY * 4);
+    assert_eq!(slabs.generation(), 3);
+
+    // Drop one more slot (highest_live_slot + 1 == 16 <= 64 / 4): shrinks 64 -> 16 and bumps gen.
+    slots.truncate(16);
+    assert!(slabs.shrink_scratch(Some(device)));
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY);
+    assert_eq!(slabs.generation(), 4);
+    assert_eq!(slabs.live_slots(), 16);
+    assert_eq!(
+        slabs.buffer_bytes(),
+        (u64::from(INITIAL_CAPACITY) * stride, u64::from(INITIAL_CAPACITY) * QUAD_STRIDE),
+    );
+
+    // At INITIAL_CAPACITY, shrinking further is a no-op even with few live slots.
+    slots.truncate(2);
+    assert!(!slabs.shrink_scratch(Some(device)));
+    assert_eq!(slabs.capacity(), INITIAL_CAPACITY);
+    assert_eq!(slabs.live_slots(), 2);
+
+    // Allocating reuses the lowest free slot cleanly, and clearing after dropping all slots passes.
+    let reused = slabs.alloc_slot(device);
+    assert_eq!(reused.index(), 2);
+    slots.push(reused);
+    slots.clear();
+    slabs.clear();
+    assert_eq!(slabs.capacity(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn renderer_give_back_shrinks_oversized_layer_slabs_and_rebinds_surviving_targets() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = crate::pixels::ImageAtlas::default();
+
+    // 20 isolated layers grow LayerSlabs from 16 -> 32.
+    let mut burst = Vec::with_capacity(20 * 3);
+    for i in 0..20 {
+        burst.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.2, 0.4, 0.8, 1.0]));
+    }
+    renderer.prepare(device, queue, &mut atlas, &burst, (400, 64));
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY * 2);
+
+    // Drop down to 2 live layers (slots 0..2); the remaining 18 become parked spares.
+    let mut small = Vec::with_capacity(2 * 3);
+    for i in 0..2 {
+        small.extend(isolated_group([(i as f32) * 16.0, 0.0, 12.0, 12.0], [0.8, 0.2, 0.2, 1.0]));
+    }
+    renderer.prepare(device, queue, &mut atlas, &small, (400, 64));
+    let gen_before = renderer.layers.slabs.generation();
+
+    // Visible idle rest drops the 18 spares, leaving 2 live targets (<= 32 / 4 = 8), shrinking
+    // LayerSlabs back to INITIAL_CAPACITY and rebinding every surviving target to the new slab.
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    assert_eq!(renderer.layers.slabs.capacity(), INITIAL_CAPACITY);
+    let gen_after = renderer.layers.slabs.generation();
+    assert!(gen_after > gen_before, "shrinking slabs must bump slab generation");
+    let surviving: Vec<_> = renderer.layers.targets.iter().flatten().collect();
+    assert_eq!(surviving.len(), 2);
+    for t in surviving {
+        assert_eq!(t.slab_gen, gen_after, "surviving target must rebind to shrunk slab");
+    }
+    assert!(renderer.residency().check_invariants());
+}
