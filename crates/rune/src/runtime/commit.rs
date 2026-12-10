@@ -55,6 +55,7 @@ pub(super) mod apply;
 pub(super) mod apply_scratch;
 mod device;
 mod fired;
+mod measurement;
 pub(super) mod flatten;
 pub(in crate::runtime) mod inline;
 #[cfg(debug_assertions)]
