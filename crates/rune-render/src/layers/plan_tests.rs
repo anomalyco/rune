@@ -538,7 +538,7 @@ fn a_closed_cache_is_still_kept_when_its_layers_come_back() {
 #[test]
 fn a_pool_view_moves_its_targets_as_a_vec_does() {
     fn walk(view: &View, model: &[Source], fresh: usize, depth: u32) {
-        assert_eq!(view.len, model.len());
+        assert_eq!(view.len as usize, model.len());
         for (place, &source) in model.iter().enumerate() { assert_eq!(view.source(place), source, "{model:?}"); }
         if depth == 0 { return; }
         let (mut parked, mut pushed) = (view.clone(), model.to_vec());
@@ -552,7 +552,7 @@ fn a_pool_view_moves_its_targets_as_a_vec_does() {
         }
     }
     for len in 0..4 {
-        let mut view = View::new(Source::Spare);
+        let mut view = View::new(ViewOrigin::Spare);
         view.reset(len);
         let model: Vec<Source> = (0..len).map(Source::Spare).collect();
         walk(&view, &model, 0, 6);
