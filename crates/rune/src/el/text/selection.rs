@@ -501,15 +501,19 @@ impl El {
     ///     .selectable(true)
     ///     .a11y_replace(4..10, "Hidden spoiler");
     /// ```
-    pub fn a11y_replace(
-        mut self,
-        range: std::ops::Range<usize>,
-        label: impl Into<String>,
-    ) -> Self {
-        if self.cold.get().is_some_and(|c| c.input.is_some()) || range.start >= range.end {
+    #[inline]
+    pub fn a11y_replace(self, range: std::ops::Range<usize>, label: impl Into<String>) -> Self {
+        if self.cold.get().is_some_and(|c| c.input.is_some())
+            || range.start >= range.end
+            || self.text.as_ref().is_none_or(|t| t.redacted)
+        {
             return self;
         }
-        if let Some(t) = &mut self.text && !t.redacted {
+        self.a11y_replace_inner(range, label.into())
+    }
+
+    fn a11y_replace_inner(mut self, range: std::ops::Range<usize>, label: String) -> Self {
+        if let Some(t) = &mut self.text {
             let content = t.content_str();
             let len = content.len();
             if range.start >= len {
@@ -518,7 +522,6 @@ impl El {
             let s = content.floor_char_boundary(range.start) as u32;
             let e = content.ceil_char_boundary(range.end.min(len)) as u32;
             if s < e {
-                let label = label.into();
                 let reps = &mut t.cold.a11y_replacements;
                 if let Some(prev) = reps.last_mut()
                     && prev.1 == s

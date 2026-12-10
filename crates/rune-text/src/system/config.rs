@@ -265,8 +265,15 @@ impl TextSystem {
     /// collection is private; on a [`Self::new`] instance backed by a shared default or cached
     /// custom font store, the registered faces are visible to sibling `TextSystem`s sharing that
     /// same collection.
+    #[inline]
     pub fn add_font_bytes(&mut self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
-        let Some(arc) = crate::fonts::woff2::decode_if_woff2(bytes.into(), crate::fonts::full_faces::MAX_FONT_BYTES) else {
+        self.add_font_bytes_inner(bytes.into())
+    }
+
+    fn add_font_bytes_inner(&mut self, bytes: Arc<[u8]>) -> Vec<String> {
+        let Some(arc) =
+            crate::fonts::woff2::decode_if_woff2(bytes, crate::fonts::full_faces::MAX_FONT_BYTES)
+        else {
             return Vec::new();
         };
         let blob = Blob::new(Arc::new(Arc::clone(&arc)));

@@ -53,8 +53,12 @@ impl TextEdit {
     /// e.undo();
     /// assert_eq!(e.text, "");
     /// ```
+    #[inline]
     pub fn amend_text(&mut self, text: impl Into<String>) {
-        let mut next = text.into();
+        self.amend_text_inner(text.into());
+    }
+
+    fn amend_text_inner(&mut self, mut next: String) {
         if next == self.text {
             if self.secure {
                 wipe(&mut next);
@@ -281,8 +285,12 @@ impl TextEdit {
     /// e.redo();
     /// assert_eq!(e.text, "previous command");
     /// ```
+    #[inline]
     pub fn replace_text_recorded(&mut self, text: impl Into<String>) {
-        let next = text.into();
+        self.replace_text_recorded_inner(text.into());
+    }
+
+    fn replace_text_recorded_inner(&mut self, next: String) {
         if self.secure {
             self.replace_text(next);
             return;
