@@ -254,12 +254,7 @@ impl Base {
                 .saturating_add(alloc.protos_shared)
                 .saturating_add(alloc.atoms)
                 .saturating_add(alloc.vm_tables);
-            let _ = BOOT_IMAGE_BYTES.compare_exchange(
-                0,
-                boot_bytes,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            );
+            BOOT_IMAGE_BYTES.fetch_max(boot_bytes, Ordering::Relaxed);
         }
 
         let id = session.vm_id();
