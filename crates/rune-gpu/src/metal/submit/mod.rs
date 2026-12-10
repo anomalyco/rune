@@ -5,6 +5,9 @@ mod encoders;
 mod pace;
 mod retire;
 
+#[cfg(test)]
+mod tests;
+
 use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -48,12 +51,25 @@ fn trim_reused_vec<T>(vec: &mut Vec<T>, used: usize, small_streak: &mut u8) {
     }
 }
 
+/// Width of the inline recent-pointer coalescing rings in [`Keep`] (must be a power of two).
+const KEEP_RECENT: usize = 8;
+
 /// What a command buffer uses, kept alive until it completes, plus in-flight shared texture
 /// usage guards decremented when the buffer retires or is dropped.
+///
+/// Two 8-way recent-pointer rings (`recent_obj`, `recent_tex`) coalesce repeated retentions of
+/// the same resource within one command buffer into a single `Arc` clone and a single
+/// `texture_uses` atomic increment/decrement pair. Retained items stay alive until [`Keep::clear`]
+/// (or transfer via [`Keep::append`]), so an address in the ring cannot be freed or reused while
+/// present.
 #[derive(Debug, Default)]
 pub(super) struct Keep {
     objects: Vec<Arc<dyn Any + Send + Sync>>,
     texture_uses: Vec<Arc<AtomicUsize>>,
+    recent_obj: [usize; KEEP_RECENT],
+    recent_tex: [usize; KEEP_RECENT],
+    recent_obj_next: u8,
+    recent_tex_next: u8,
     objects_small_streak: u8,
     texture_uses_small_streak: u8,
 }
@@ -63,22 +79,74 @@ impl Keep {
         Keep {
             objects: Vec::with_capacity(capacity),
             texture_uses: Vec::new(),
+            recent_obj: [0; KEEP_RECENT],
+            recent_tex: [0; KEEP_RECENT],
+            recent_obj_next: 0,
+            recent_tex_next: 0,
             objects_small_streak: 0,
             texture_uses_small_streak: 0,
         }
     }
 
+    #[inline]
+    fn record_obj(&mut self, addr: usize) {
+        const { assert!(KEEP_RECENT.is_power_of_two()) };
+        let idx = usize::from(self.recent_obj_next);
+        self.recent_obj[idx] = addr;
+        self.recent_obj_next = ((idx + 1) & (KEEP_RECENT - 1)) as u8;
+    }
+
+    #[inline]
+    fn record_tex(&mut self, addr: usize) {
+        const { assert!(KEEP_RECENT.is_power_of_two()) };
+        let idx = usize::from(self.recent_tex_next);
+        self.recent_tex[idx] = addr;
+        self.recent_tex_next = ((idx + 1) & (KEEP_RECENT - 1)) as u8;
+    }
+
+    #[inline]
+    fn clear_recent(&mut self) {
+        self.recent_obj = [0; KEEP_RECENT];
+        self.recent_tex = [0; KEEP_RECENT];
+        self.recent_obj_next = 0;
+        self.recent_tex_next = 0;
+    }
+
     pub(super) fn push(&mut self, item: Arc<dyn Any + Send + Sync>) {
+        let addr = Arc::as_ptr(&item).cast::<()>().addr();
+        if self.recent_obj.contains(&addr) {
+            return;
+        }
+        self.record_obj(addr);
         self.objects.push(item);
     }
 
+    /// Retains `item` without cloning its `Arc` when its pointer is already in the recent ring.
+    #[inline]
+    pub(super) fn retain<T: Any + Send + Sync>(&mut self, item: &Arc<T>) {
+        let addr = Arc::as_ptr(item).addr();
+        if self.recent_obj.contains(&addr) {
+            return;
+        }
+        self.record_obj(addr);
+        self.objects
+            .push(Arc::clone(item) as Arc<dyn Any + Send + Sync>);
+    }
+
     pub(super) fn extend(&mut self, items: impl IntoIterator<Item = Arc<dyn Any + Send + Sync>>) {
-        self.objects.extend(items);
+        for item in items {
+            self.push(item);
+        }
     }
 
     pub(super) fn use_texture(&mut self, uses: &Arc<AtomicUsize>) {
+        let addr = Arc::as_ptr(uses).addr();
+        if self.recent_tex.contains(&addr) {
+            return;
+        }
+        self.record_tex(addr);
         uses.fetch_add(1, Ordering::AcqRel);
-        self.texture_uses.push(uses.clone());
+        self.texture_uses.push(Arc::clone(uses));
     }
 
     pub(super) fn texture_use_count(&self, uses: &Arc<AtomicUsize>) -> usize {
@@ -95,9 +163,11 @@ impl Keep {
     pub(super) fn append(&mut self, other: &mut Self) {
         self.objects.append(&mut other.objects);
         self.texture_uses.append(&mut other.texture_uses);
+        other.clear_recent();
     }
 
     pub(super) fn clear(&mut self) {
+        self.clear_recent();
         for uses in self.texture_uses.drain(..) {
             uses.fetch_sub(1, Ordering::AcqRel);
         }
@@ -122,6 +192,16 @@ impl Keep {
     #[cfg(test)]
     pub(super) fn as_ptr(&self) -> *const Arc<dyn Any + Send + Sync> {
         self.objects.as_ptr()
+    }
+
+    #[cfg(test)]
+    pub(super) fn objects_len(&self) -> usize {
+        self.objects.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn texture_uses_len(&self) -> usize {
+        self.texture_uses.len()
     }
 }
 

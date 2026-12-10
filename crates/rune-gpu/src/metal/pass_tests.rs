@@ -1,8 +1,12 @@
 //! Baseline "must not change" and optimization tests for `MetalPass` and `MetalComputePass`.
 
-use super::{INLINE_U32, SmallU32, VERTEX_BIND_CALLS};
 use super::super::bench::{clear, gpu};
+use super::super::binding::{CACHED_BUFFERS, CACHED_SAMPLERS, CACHED_TEXTURES, StageSlots};
 use super::super::*;
+use super::{
+    INLINE_U32, RASTER_STATE_CALLS, RasterDiff, RasterState, SLOT_BIND_CALLS, SmallU32,
+    VERTEX_BIND_CALLS,
+};
 
 const VERTEX_SHADER: &str = r#"
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
@@ -40,6 +44,14 @@ fn read_buffer(device: &wgpu::Device, buffer: &wgpu::Buffer) -> Vec<u8> {
 
 fn vertex_binds() -> usize {
     VERTEX_BIND_CALLS.with(std::cell::Cell::get)
+}
+
+fn raster_sets() -> usize {
+    RASTER_STATE_CALLS.with(std::cell::Cell::get)
+}
+
+fn slot_binds() -> usize {
+    SLOT_BIND_CALLS.with(std::cell::Cell::get)
 }
 
 /// A triangle over the whole target, so a scissor of any half of it sees a draw.
@@ -549,4 +561,329 @@ fn windfoil_r8_render_target_uses_shared_storage_and_zero_blits() {
     queue.submit([reload_enc.finish()]);
     assert!(!mtl.raw.lazy_init.as_ref().is_some_and(|l| l.has_uninit()), "follow-up Load promoted to Clear(0) and cleared flag");
     assert_eq!(shared.blit_encoders(), blits_before, "StoreOp::Discard cycle must still create 0 blit encoders");
+}
+
+#[test]
+fn raster_state_transition_diffs_only_changed_fields_and_preserves_hw_across_reset() {
+    use objc2_metal::{MTLCullMode, MTLDepthClipMode, MTLTriangleFillMode, MTLWinding};
+
+    // Metal's per-encoder defaults: None cull, Clockwise winding, Fill mode, Clip depth clip.
+    let mut raster = RasterState::default();
+    let ccw_ui = RasterState {
+        cull: MTLCullMode::None,
+        winding: MTLWinding::CounterClockwise,
+        fill: MTLTriangleFillMode::Fill,
+        depth_clip: MTLDepthClipMode::Clip,
+    };
+    assert_eq!(
+        raster.transition(ccw_ui),
+        RasterDiff {
+            cull: None,
+            winding: Some(MTLWinding::CounterClockwise),
+            fill: None,
+            depth_clip: None,
+        },
+        "first UI pipeline must emit only the non-default winding setter"
+    );
+
+    // Switching to another pipeline with identical rasterizer state emits zero ObjC setters.
+    assert_eq!(
+        raster.transition(ccw_ui),
+        RasterDiff {
+            cull: None,
+            winding: None,
+            fill: None,
+            depth_clip: None,
+        }
+    );
+
+    // Changing all four fields emits all four setters.
+    let custom = RasterState {
+        cull: MTLCullMode::Back,
+        winding: MTLWinding::Clockwise,
+        fill: MTLTriangleFillMode::Lines,
+        depth_clip: MTLDepthClipMode::Clamp,
+    };
+    assert_eq!(
+        raster.transition(custom),
+        RasterDiff {
+            cull: Some(MTLCullMode::Back),
+            winding: Some(MTLWinding::Clockwise),
+            fill: Some(MTLTriangleFillMode::Lines),
+            depth_clip: Some(MTLDepthClipMode::Clamp),
+        }
+    );
+
+    // Simulating `reset_pipeline_hw` (bundle boundary / broken pipeline): only `depth_clip` is
+    // reset on the Metal encoder; cull/winding/fill remain programmed at `custom`'s values so the
+    // next `ccw_ui` pipeline must still emit cull, winding, and fill while skipping depth_clip.
+    raster.depth_clip = MTLDepthClipMode::Clip;
+    assert_eq!(
+        raster.transition(ccw_ui),
+        RasterDiff {
+            cull: Some(MTLCullMode::None),
+            winding: Some(MTLWinding::CounterClockwise),
+            fill: Some(MTLTriangleFillMode::Fill),
+            depth_clip: None,
+        }
+    );
+}
+
+#[test]
+fn stage_slots_dedups_buffers_textures_samplers_and_handles_invalidation_and_overflow() {
+    let mut slots = StageSlots::default();
+
+    // Buffer slot deduplication by (addr, offset) + invalidation.
+    assert!(slots.bind_buffer(0, 0x1000, 0));
+    assert!(!slots.bind_buffer(0, 0x1000, 0), "identical buffer+offset must dedup");
+    assert!(slots.bind_buffer(0, 0x1000, 256), "offset change must rebind");
+    assert!(!slots.bind_buffer(0, 0x1000, 256));
+    assert!(slots.bind_buffer(0, 0x2000, 256), "address change must rebind");
+    slots.invalidate_buffer(0);
+    assert!(slots.bind_buffer(0, 0x2000, 256), "invalidated slot must rebind");
+
+    // Texture and sampler slot deduplication.
+    assert!(slots.bind_texture(0, 0x3000));
+    assert!(!slots.bind_texture(0, 0x3000));
+    assert!(slots.bind_texture(0, 0x3100));
+
+    assert!(slots.bind_sampler(0, 0x4000));
+    assert!(!slots.bind_sampler(0, 0x4000));
+    assert!(slots.bind_sampler(0, 0x4100));
+
+    // Slots at or beyond the inline cache width are never falsely deduplicated.
+    assert!(slots.bind_buffer(CACHED_BUFFERS, 0x5000, 0));
+    assert!(slots.bind_buffer(CACHED_BUFFERS, 0x5000, 0));
+    assert!(slots.bind_texture(CACHED_TEXTURES, 0x6000));
+    assert!(slots.bind_texture(CACHED_TEXTURES, 0x6000));
+    assert!(slots.bind_sampler(CACHED_SAMPLERS, 0x7000));
+    assert!(slots.bind_sampler(CACHED_SAMPLERS, 0x7000));
+
+    // `reset()` clears every cached slot (e.g. on bundle boundaries).
+    slots.reset();
+    assert!(slots.bind_buffer(0, 0x2000, 256));
+    assert!(slots.bind_texture(0, 0x3100));
+    assert!(slots.bind_sampler(0, 0x4100));
+}
+
+/// Pipeline rasterizer diffing and per-stage slot deduplication skip redundant ObjC calls across
+/// pipeline switches, relayouts, and bind-group switches sharing buffers/samplers, while mid-pass
+/// `write_in_place` swaps still rebind only the swapped buffer and produce exact pixels.
+#[test]
+fn pipeline_raster_diff_and_slot_cache_skip_redundant_binds_with_exact_pixels() {
+    use wgpu::{BufferUsages as B, TextureUsages as T};
+    const W: u32 = 64;
+    const H: u32 = 8;
+    const SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> add_color: vec4<f32>;
+@group(0) @binding(1) var tex: texture_2d<f32>;
+@group(0) @binding(2) var samp: sampler;
+@vertex fn vs(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vi & 1u) * 4.0 - 1.0, f32(vi >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs() -> @location(0) vec4<f32> {
+    return textureSample(tex, samp, vec2<f32>(0.5, 0.5)) + add_color;
+}
+"#;
+
+    let (device, queue) = gpu();
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("slot_dedup_test"),
+        source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+    });
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: None,
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+    let pl_a = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let pl_b = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: None,
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let make_pipeline = |layout: &wgpu::PipelineLayout, primitive: wgpu::PrimitiveState| {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: None,
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::TextureFormat::Rgba8Unorm.into())],
+            }),
+            primitive,
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    };
+    let pipe_a = make_pipeline(&pl_a, wgpu::PrimitiveState::default());
+    let pipe_b = make_pipeline(&pl_b, wgpu::PrimitiveState::default());
+    let pipe_c = make_pipeline(
+        &pl_a,
+        wgpu::PrimitiveState {
+            cull_mode: Some(wgpu::Face::Back),
+            front_face: wgpu::FrontFace::Cw,
+            ..Default::default()
+        },
+    );
+
+    let shared_buf = make_buffer(&device, 16, B::UNIFORM | B::COPY_DST);
+    assert!(write_in_place(
+        &shared_buf,
+        0,
+        bytemuck::cast_slice(&[0.0f32, 0.0, 0.0, 0.0]),
+    ));
+    let shared_samp = device.create_sampler(&wgpu::SamplerDescriptor::default());
+    let make_tex = |rgba: [u8; 4]| {
+        let t = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: T::TEXTURE_BINDING | T::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            t.as_image_copy(),
+            &rgba,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: None },
+            t.size(),
+        );
+        t.create_view(&Default::default())
+    };
+    let view_r = make_tex([255, 0, 0, 255]);
+    let view_g = make_tex([0, 255, 0, 255]);
+    let make_bg = |view: &wgpu::TextureView| {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: shared_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shared_samp) },
+            ],
+        })
+    };
+    let bg_r = make_bg(&view_r);
+    let bg_g = make_bg(&view_g);
+
+    let target = device.create_texture(&wgpu::TextureDescriptor {
+        label: None,
+        size: wgpu::Extent3d { width: W, height: H, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: T::RENDER_ATTACHMENT | T::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = clear(&mut encoder, &target_view);
+        let r_base = raster_sets();
+        let s_base = slot_binds();
+
+        // Strip 0: pipe_a (only winding Ccw differs from Metal default -> 1 raster call),
+        // bg_r binds 3 slots (shared_buf + view_r + shared_samp).
+        pass.set_pipeline(&pipe_a);
+        assert_eq!(raster_sets() - r_base, 1, "only non-default winding should be set");
+        pass.set_bind_group(0, &bg_r, &[]);
+        pass.set_scissor_rect(0, 0, 16, H);
+        pass.draw(0..3, 0..1);
+        assert_eq!(slot_binds() - s_base, 3);
+
+        // Strip 1: switch to pipe_b (distinct PipelineLayout -> relayout, identical raster state ->
+        // 0 raster calls) + bg_g (only texture differs -> 1 slot bind, buffer+sampler deduped!).
+        pass.set_pipeline(&pipe_b);
+        assert_eq!(raster_sets() - r_base, 1, "matching raster state must emit 0 ObjC setters");
+        pass.set_bind_group(0, &bg_g, &[]);
+        pass.set_scissor_rect(16, 0, 16, H);
+        pass.draw(0..3, 0..1);
+        assert_eq!(slot_binds() - s_base, 4, "unchanged buffer and sampler must dedup");
+
+        // Strip 2: pipe_c changes cull+winding (+2 raster calls), then back to pipe_a (+2 raster
+        // calls); relayout back to bg_r emits only 1 slot bind (view_r).
+        pass.set_pipeline(&pipe_c);
+        assert_eq!(raster_sets() - r_base, 3);
+        pass.set_pipeline(&pipe_a);
+        assert_eq!(raster_sets() - r_base, 5);
+        pass.set_bind_group(0, &bg_r, &[]);
+        pass.set_scissor_rect(32, 0, 16, H);
+        pass.draw(0..3, 0..1);
+        assert_eq!(slot_binds() - s_base, 5, "only changed texture slot should rebind");
+
+        // Strip 3: mid-pass swap of shared_buf (+blue = 1.0) without re-calling set_bind_group;
+        // sync_swaps invalidates cached buffer and rebinds ONLY the swapped buffer (+1 slot bind).
+        assert!(write_in_place(
+            &shared_buf,
+            0,
+            bytemuck::cast_slice(&[0.0f32, 0.0, 1.0, 0.0]),
+        ));
+        pass.set_scissor_rect(48, 0, 16, H);
+        pass.draw(0..3, 0..1);
+        assert_eq!(slot_binds() - s_base, 6, "mid-pass swap must rebind only the swapped buffer");
+    }
+
+    const ROW_STRIDE: u32 = 256;
+    let out = make_buffer(&device, u64::from(ROW_STRIDE) * u64::from(H), B::COPY_DST | B::MAP_READ);
+    encoder.copy_texture_to_buffer(
+        target.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &out,
+            layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(ROW_STRIDE), rows_per_image: Some(H) },
+        },
+        target.size(),
+    );
+    queue.submit([encoder.finish()]);
+    let px = read_buffer(&device, &out);
+    let sample = |x: u32| -> [u8; 4] {
+        let i = (4 * ROW_STRIDE + x * 4) as usize;
+        [px[i], px[i + 1], px[i + 2], px[i + 3]]
+    };
+    assert_eq!(sample(8), [255, 0, 0, 255], "Strip 0 red");
+    assert_eq!(sample(24), [0, 255, 0, 255], "Strip 1 green after relayout + dedup");
+    assert_eq!(sample(40), [255, 0, 0, 255], "Strip 2 red after cull/winding roundtrip");
+    assert_eq!(sample(56), [255, 0, 255, 255], "Strip 3 magenta after mid-pass buffer swap");
 }
