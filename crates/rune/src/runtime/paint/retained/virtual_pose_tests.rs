@@ -635,7 +635,7 @@ fn fail_closed_rejects_multiple_nested_2d_eager_pinned_rebased_focused_and_mutat
                 |_: &(), i| el().size(60.0, 100.0).child(text(format!("{i}"))),
             );
             let spec = RetainedLayerSpec::new(RetainedLayerId(14))
-                .with_scroll(ScrollConfig::horizontal(PopulatedRange::default(), 0.0));
+                .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
             el().w_full().h_full().fill(WIN_BG).child(
                 row()
                     .key("sc-h")
