@@ -322,6 +322,7 @@ impl Host {
     ) -> Result<DragFrameOutcome, String> {
         let now = crate::time::now();
         self.open_trace_if_needed(now);
+        let trace_frames = self.has_trace_frames();
         let (Some(l), Some((gpu, renderer))) = (self.win.as_mut(), self.gpu.as_mut()) else {
             return Err("window or GPU missing during drag".into());
         };
@@ -414,7 +415,7 @@ impl Host {
             self.finish_host();
             return Ok(outcome);
         }
-        if outcome.animating || self.has_trace_frames() {
+        if outcome.animating || trace_frames {
             l.request_redraw();
         }
         Ok(outcome)

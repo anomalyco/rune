@@ -639,7 +639,7 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let erased = include_str!("../window/spec/erased.rs").replace("\r\n", "\n");
     assert!(
         erased.contains(
-            "#[cfg(not(any(feature = \"tooling\", debug_assertions)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
+            "#[cfg(not(any(feature = \"tooling\", feature = \"hot\", debug_assertions, test)))]\n    fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }"
         ),
         "Erased<S>::take_overlays must stub out without tooling so ErasedOverlay is never instantiated"
     );
@@ -651,8 +651,11 @@ fn non_tooling_release_builds_gate_overlay_vtable_and_live_tooling_hooks() {
     let erased_overlay_pos = erased.find("impl ErasedWindow for ErasedOverlay").expect("ErasedOverlay impl");
     let erased_overlay = &erased[erased_overlay_pos..];
     assert!(
-        erased_overlay.matches("crate::tooling::WITHOUT_TOOLING").count() >= 3,
-        "ErasedOverlay::headless, into_headless, and desktop must stub out without tooling"
+        erased_overlay
+            .matches("Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))")
+            .count()
+            >= 3,
+        "ErasedOverlay::headless, into_headless, and desktop must return Err(WITHOUT_TOOLING) without tooling"
     );
 
     let host = include_str!("../window/host.rs").replace("\r\n", "\n");

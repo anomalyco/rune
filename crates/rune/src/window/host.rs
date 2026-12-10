@@ -459,6 +459,7 @@ impl Host {
         { self.trace = None; }
     }
 
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
     pub(in crate::window) fn open_trace_if_needed(&mut self, now: Instant) {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         {
@@ -478,11 +479,10 @@ impl Host {
             self.trace_start = Some(now);
             rt.scene.store_mut().audit_retargets(true);
         }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        let _ = now;
     }
 
     /// Records one traced frame; returns `true` when `--frames` finished the run.
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
     pub(in crate::window) fn record_trace_frame(
         &mut self,
         now: Instant,
@@ -515,10 +515,7 @@ impl Host {
             false
         }
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        {
-            let _ = (now, submitted, target, drawable);
-            false
-        }
+        { false }
     }
 
     #[cfg(target_os = "windows")]
@@ -531,11 +528,10 @@ impl Host {
     }
 
     #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
     pub(in crate::window) fn start_window_script(&mut self, now: Instant) {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if let Some(script) = &mut self.window_script { script.start(now); }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        let _ = now;
     }
 
     #[inline]
@@ -547,19 +543,19 @@ impl Host {
     }
 
     #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
     pub(in crate::window) fn maybe_replay_window_script(&mut self, now: Instant) {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if self.window_script.is_some() { self.replay_window_script(now); }
-        #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        let _ = now;
     }
 
     #[inline]
+    #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(unused_variables))]
     pub(in crate::window) fn drops_window_script_event(&self, event: &winit::event::WindowEvent) -> bool {
         #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         { window_script::drops(self.window_script.is_some(), event) }
         #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
-        { let _ = event; false }
+        { false }
     }
 
     #[inline]

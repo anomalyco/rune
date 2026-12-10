@@ -253,9 +253,9 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { std::mem::take(&mut self.spec.app.windows) }
     // Kept empty without `tooling` so `Erased<S>`'s vtable never instantiates `ErasedOverlay` or
     // pulls headless/desktop overlay hosting into a release binary.
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn take_overlays(&mut self) -> Vec<AnyWindowSpec> {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -282,19 +282,23 @@ impl<S: 'static> ErasedWindow for Erased<S> {
     // A trait object's methods are all linked with it: without the `tooling` feature these
     // bodies (never called then: `run` refuses a headless run first) keep headless rendering
     // out of a release app.
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
-        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
+    }
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
+    }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
         crate::tooling::headless_window_spec_keyed(self.spec.key, self.spec.app, self.spec.options, self.handle, self.secondary, args, scale)
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -307,7 +311,7 @@ impl<S: 'static> ErasedWindow for Erased<S> {
         let Erased { spec, handle, secondary } = *self;
         crate::tooling::HostedWindow::from_spec(spec, handle, secondary, args, selected, apply_scene, scale, dark, wake)
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         let Erased { spec, handle, secondary } = *self;
         Ok(Box::new(crate::desktop::Window::try_new(spec, handle, args, selected, !secondary, scale)?))
@@ -374,22 +378,26 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
     }
     fn take_windows(&mut self) -> Vec<AnyWindowSpec> { Vec::new() }
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> { Ok(inherited) }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
-        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
-    fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> { unreachable!("{}", crate::tooling::WITHOUT_TOOLING) }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
+    }
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
+    }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn headless(self: Box<Self>, _args: crate::tooling::Args, _scale: f32) -> Result<(), crate::tooling::StartError> {
         Err(crate::tooling::StartError::Headless(format!(
             "shared window {:?} must run alongside its primary window",
             self.spec.key
         )))
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -402,7 +410,7 @@ impl<S: 'static> ErasedWindow for ErasedShared<S> {
         let ErasedShared { spec, shared_state, handle } = *self;
         Ok(crate::tooling::HostedWindow::from_shared_spec(spec, shared_state, handle, args, selected, scale, dark, wake))
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         let ErasedShared { spec, shared_state, handle } = *self;
         Ok(Box::new(crate::desktop::Window::new_shared(spec, shared_state, handle, args, selected, scale)))
@@ -463,23 +471,23 @@ impl ErasedWindow for ErasedOverlay {
     fn try_resolve_args(&mut self, inherited: crate::tooling::Args) -> Result<crate::tooling::Args, crate::tooling::StartError> {
         Ok(inherited)
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn headless(self: Box<Self>, _: crate::tooling::Args, _: f32) -> Result<(), crate::tooling::StartError> {
-        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn into_headless(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: bool, _: f32, _: bool, _: crate::tooling::HeadlessWake) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
-        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
     }
-    #[cfg(not(any(feature = "tooling", debug_assertions)))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn desktop(self: Box<Self>, _: &crate::tooling::Args, _: bool, _: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
-        unreachable!("{}", crate::tooling::WITHOUT_TOOLING)
+        Err(crate::tooling::StartError::Window(crate::tooling::WITHOUT_TOOLING.into()))
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn headless(self: Box<Self>, args: crate::tooling::Args, scale: f32) -> Result<(), crate::tooling::StartError> {
         crate::tooling::headless_overlay_standalone(self.0, args, scale)
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn into_headless(
         self: Box<Self>,
         args: &crate::tooling::Args,
@@ -491,7 +499,7 @@ impl ErasedWindow for ErasedOverlay {
     ) -> Result<crate::tooling::HostedWindow, crate::tooling::StartError> {
         crate::tooling::HostedWindow::from_overlay(self.0, args, selected, apply_scene, scale, dark, wake)
     }
-    #[cfg(any(feature = "tooling", debug_assertions))]
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn desktop(self: Box<Self>, args: &crate::tooling::Args, selected: bool, scale: f32) -> Result<Box<dyn crate::desktop::Member>, crate::tooling::StartError> {
         Ok(Box::new(crate::desktop::DesktopOverlay::try_new(self.0, args, selected, scale)?))
     }
