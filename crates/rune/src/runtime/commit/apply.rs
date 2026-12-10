@@ -314,7 +314,7 @@ impl RuntimeCore {
                     && nodes[i].transition.as_ref().is_none_or(|t| t.insertion == rune_motion::Effect::IDENTITY)
                     && !was_exiting
                     && !self.reduced_motion;
-                let enters_unseen = self.enters_unseen(&nodes, &unseen, i);
+                let enters_unseen = self.mounts_unseen(&nodes, &unseen, i);
                 let mount = if enters_at_once || nodes[i].instant_entrances() || nodes[i].virtual_mount() || quiet_row || enters_unseen { Mount::Initial } else { Mount::Animated };
                 if tracing && !first && (enters_unseen || instant_child_enter) { self.motion.landed.note(id, rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY); }
                 exits::sync_transition_motion(&mut self.scene, id, &nodes[i]);

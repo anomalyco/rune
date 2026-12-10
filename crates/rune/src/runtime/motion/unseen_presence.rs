@@ -35,6 +35,24 @@ impl UnseenScratch {
     }
 }
 
+/// Whether `nodes[i]` or an ancestor hides the subtree at rest via `El::group_opacity(rest, _)`
+/// with effective rest opacity below `1/512`.
+fn rest_group_hidden(nodes: &[Node], i: usize) -> bool {
+    let mut cur = Some(i);
+    let mut rest_alpha = 1.0f32;
+    while let Some(k) = cur {
+        let n = &nodes[k];
+        if let Some(g) = n.vis.group_opacity {
+            rest_alpha *= g[0].max(0.0);
+            if rest_alpha < 1.0 / 512.0 {
+                return true;
+            }
+        }
+        cur = n.parent().filter(|&p| p < k);
+    }
+    false
+}
+
 impl RuntimeCore {
     /// Per node of the last build: neither it nor anything under it drew. Empty before the first
     /// build and after a commit, until the next one draws.
@@ -78,6 +96,21 @@ impl RuntimeCore {
     /// its entrance, colours and blur land. A matched element still flies to its match.
     pub(in crate::runtime) fn enters_unseen(&self, nodes: &[Node], unseen: &[bool], i: usize) -> bool {
         unseen.get(i).copied().unwrap_or(false) && nodes[i].matched.is_none()
+    }
+
+    /// Node `i` of the commit mounts out of sight: either out of sight before and after
+    /// (`enters_unseen`), or hidden at rest under an `El::group_opacity` whose effective rest
+    /// opacity is invisible (`< 1/512`). While `unseen_before_and_after` counts `g[0].max(g[1])`
+    /// so existing hover-revealable elements keep riding a widening parent's layout spring, a
+    /// newly mounting subtree hidden at rest by `group_opacity` lands its presence entrance at
+    /// once (`Mount::Initial`) so a hidden `Transition::opacity()` fade does not fight
+    /// `group_motion` or `P_HOVER` when hover reveals it right after mount. A matched element
+    /// still flies to its match.
+    pub(in crate::runtime) fn mounts_unseen(&self, nodes: &[Node], unseen: &[bool], i: usize) -> bool {
+        if nodes[i].matched.is_some() {
+            return false;
+        }
+        unseen.get(i).copied().unwrap_or(false) || rest_group_hidden(nodes, i)
     }
 
     /// Ends the exits that drew nothing last frame. A flight paints outside its clips, so it stays.
