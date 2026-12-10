@@ -7,7 +7,7 @@ use super::*;
 use super::{EmitBoundary, RemountBoundaryBlocker, RemountBoundaryEnv, validate_interior_subtree};
 
 #[inline]
-fn box_layout_bit_exact(a: BoxLayout, b: BoxLayout) -> bool {
+pub(super) fn box_layout_bit_exact(a: BoxLayout, b: BoxLayout) -> bool {
     a.x.to_bits() == b.x.to_bits()
         && a.y.to_bits() == b.y.to_bits()
         && a.w.to_bits() == b.w.to_bits()
@@ -96,6 +96,17 @@ impl Measurement<'_> {
         if let Err(blocker) =
             validate_interior_subtree(taffy, nodes, new_scroll_idx, new_scroll_end, new_list_idx)
         {
+            return Err((blocker, Some(new_scroll_idx)));
+        }
+        if let Err(blocker) = super::overlay::validate_exterior_overlay_targets_post_emit(
+            taffy,
+            nodes,
+            reused,
+            self.path_ids,
+            new_scroll_idx,
+            new_scroll_end,
+            &emit_boundary.exterior_overlay_targets,
+        ) {
             return Err((blocker, Some(new_scroll_idx)));
         }
 
@@ -203,7 +214,14 @@ impl Measurement<'_> {
             }
         }
 
-        if text.text_epoch() != start_text_epoch {
+        if text.text_epoch() != start_text_epoch
+            || super::overlay::validate_exterior_overlay_targets_geometry(
+                taffy,
+                nodes,
+                &emit_boundary.exterior_overlay_targets,
+            )
+            .is_err()
+        {
             if self.committing {
                 self.stats.layout_solver_visits = self
                     .stats
