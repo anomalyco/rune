@@ -1,8 +1,9 @@
 //! Wayland event-queue state and `Dispatch` implementations for `platform/wayland/popup/wire`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
+use rustc_hash::FxHashMap;
 use wayland_client::globals::GlobalListContents;
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
@@ -36,15 +37,15 @@ use super::types::{
 use crate::platform::layer_shell_machine::frame_callback;
 
 pub(super) struct QueueState {
-    pub(super) seats: HashMap<u32, SeatEntry>,
+    pub(super) seats: FxHashMap<u32, SeatEntry>,
     pub(super) viewporter: Option<(u32, WpViewporter)>,
     pub(super) fractional_scale_manager: Option<(u32, WpFractionalScaleManagerV1)>,
-    pub(super) staged: HashMap<WirePopupKey, StagedConfigure>,
-    pub(super) frame_callbacks: HashMap<WirePopupKey, (u64, WlCallback)>,
-    pub(super) surface_to_popup: HashMap<u32, WirePopupKey>,
-    pub(super) events_by_host: HashMap<u64, VecDeque<WirePopupEvent>>,
-    pub(super) active_hosts: HashMap<u64, usize>,
-    pub(super) wakers_by_host: HashMap<u64, Rc<dyn Fn()>>,
+    pub(super) staged: FxHashMap<WirePopupKey, StagedConfigure>,
+    pub(super) frame_callbacks: FxHashMap<WirePopupKey, (u64, WlCallback)>,
+    pub(super) surface_to_popup: FxHashMap<u32, WirePopupKey>,
+    pub(super) events_by_host: FxHashMap<u64, VecDeque<WirePopupEvent>>,
+    pub(super) active_hosts: FxHashMap<u64, usize>,
+    pub(super) wakers_by_host: FxHashMap<u64, Rc<dyn Fn()>>,
     dirty_hosts: Vec<u64>,
     input_attached: bool,
     pub(super) needs_flush: bool,
@@ -52,7 +53,7 @@ pub(super) struct QueueState {
 }
 
 fn push_event_into(
-    events_by_host: &mut HashMap<u64, VecDeque<WirePopupEvent>>,
+    events_by_host: &mut FxHashMap<u64, VecDeque<WirePopupEvent>>,
     dirty_hosts: &mut Vec<u64>,
     host_id: u64,
     event: WirePopupEvent,
@@ -106,15 +107,15 @@ fn push_event_into(
 impl QueueState {
     pub(super) fn new() -> Self {
         Self {
-            seats: HashMap::new(),
+            seats: FxHashMap::default(),
             viewporter: None,
             fractional_scale_manager: None,
-            staged: HashMap::new(),
-            frame_callbacks: HashMap::new(),
-            surface_to_popup: HashMap::new(),
-            events_by_host: HashMap::new(),
-            active_hosts: HashMap::new(),
-            wakers_by_host: HashMap::new(),
+            staged: FxHashMap::default(),
+            frame_callbacks: FxHashMap::default(),
+            surface_to_popup: FxHashMap::default(),
+            events_by_host: FxHashMap::default(),
+            active_hosts: FxHashMap::default(),
+            wakers_by_host: FxHashMap::default(),
             dirty_hosts: Vec::new(),
             input_attached: false,
             needs_flush: false,

@@ -6,11 +6,11 @@
 //! run on bounded, cancellable worker threads so the event loop never blocks, and `wl_shm` is
 //! bound lazily only when an outgoing drag renders an icon surface.
 
-use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 
+use rustc_hash::FxHashMap;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
 use wayland_client::protocol::wl_data_device_manager::DndAction;
 use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
@@ -85,17 +85,17 @@ pub(super) struct DndState {
     drag_serial: DragSerial,
     drop_state: DropState,
     pending_offers: OfferSet,
-    offers: HashMap<OfferId, WlDataOffer>,
+    offers: FxHashMap<OfferId, WlDataOffer>,
     drop_seq: Seq,
-    readers: HashMap<Attempt, ActiveReader>,
+    readers: FxHashMap<Attempt, ActiveReader>,
     read_reply_tx: mpsc::Sender<ReadReply>,
     read_reply_rx: mpsc::Receiver<ReadReply>,
     source_state: src_machine::State,
     next_drag_id: DragId,
     next_fd_id: FdId,
-    pending_fds: HashMap<FdId, OwnedFd>,
-    pending_done: HashMap<DragId, Done>,
-    sources: HashMap<DragId, LiveSource>,
+    pending_fds: FxHashMap<FdId, OwnedFd>,
+    pending_done: FxHashMap<DragId, Done>,
+    sources: FxHashMap<DragId, LiveSource>,
     writer_done_tx: mpsc::Sender<DragId>,
     writer_done_rx: mpsc::Receiver<DragId>,
     reply_pending: Arc<AtomicBool>,
@@ -113,17 +113,17 @@ impl Default for DndState {
             drag_serial: DragSerial::default(),
             drop_state: DropState::Idle,
             pending_offers: OfferSet::default(),
-            offers: HashMap::new(),
+            offers: FxHashMap::default(),
             drop_seq: Seq::default(),
-            readers: HashMap::new(),
+            readers: FxHashMap::default(),
             read_reply_tx,
             read_reply_rx,
             source_state: src_machine::State::Idle,
             next_drag_id: 1,
             next_fd_id: 1,
-            pending_fds: HashMap::new(),
-            pending_done: HashMap::new(),
-            sources: HashMap::new(),
+            pending_fds: FxHashMap::default(),
+            pending_done: FxHashMap::default(),
+            sources: FxHashMap::default(),
             writer_done_tx,
             writer_done_rx,
             reply_pending: Arc::new(AtomicBool::new(false)),

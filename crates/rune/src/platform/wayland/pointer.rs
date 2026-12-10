@@ -7,8 +7,9 @@
 //! margins, falling back cleanly to the focused Rune window's output and then the primary output
 //! when no pointer has ever entered a Rune surface or a tracked output was unplugged.
 
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+
+use rustc_hash::FxHashMap;
 
 /// Last pointer location observed on a Wayland Rune surface (a winit window or a layer-shell
 /// overlay/catcher).
@@ -142,10 +143,10 @@ impl Tracker {
     }
 }
 
-static TRACKERS: OnceLock<Mutex<HashMap<usize, Tracker>>> = OnceLock::new();
+static TRACKERS: OnceLock<Mutex<FxHashMap<usize, Tracker>>> = OnceLock::new();
 
-fn store() -> &'static Mutex<HashMap<usize, Tracker>> {
-    TRACKERS.get_or_init(|| Mutex::new(HashMap::new()))
+fn store() -> &'static Mutex<FxHashMap<usize, Tracker>> {
+    TRACKERS.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
 fn with_tracker<R>(display: usize, f: impl FnOnce(&mut Tracker) -> R) -> R {

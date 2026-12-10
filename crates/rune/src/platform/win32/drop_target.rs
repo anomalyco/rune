@@ -31,9 +31,10 @@ pub(crate) use ole::{OleApartment, run_com_drop_guarded};
 #[cfg_attr(test, path = ".")]
 mod imp {
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 
+use rustc_hash::FxHashMap;
 use windows::Win32::Foundation::{HWND, POINT, POINTL};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IDataObject};
 use windows::Win32::System::Ole::{
@@ -83,7 +84,7 @@ impl Dest {
 
 thread_local! {
     /// By HWND: drop targets live on the UI thread that registered them, as OLE calls them there.
-    pub(super) static DESTS: RefCell<HashMap<isize, Dest>> = RefCell::new(HashMap::new());
+    pub(super) static DESTS: RefCell<FxHashMap<isize, Dest>> = RefCell::new(FxHashMap::default());
     static NEXT_TOKEN: Cell<u64> = const { Cell::new(1) };
     /// A drag out of this app runs that its windows don't take (`DragItem::within_app` off).
     static MUTED: Cell<bool> = const { Cell::new(false) };
@@ -128,14 +129,23 @@ fn claim(hwnd: isize) -> Option<u64> {
     });
     DESTS.with(|d| {
         let mut d = d.borrow_mut();
-        (!d.contains_key(&hwnd)).then(|| { d.insert(hwnd, Dest::new(token)); token })
+        match d.entry(hwnd) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                slot.insert(Dest::new(token));
+                Some(token)
+            }
+        }
     })
 }
 
 fn forget(hwnd: isize, token: u64) -> Option<Dest> {
     DESTS.try_with(|d| {
         let mut d = d.borrow_mut();
-        d.get(&hwnd).is_some_and(|dest| dest.token == token).then(|| d.remove(&hwnd)).flatten()
+        match d.entry(hwnd) {
+            Entry::Occupied(entry) if entry.get().token == token => Some(entry.remove()),
+            _ => None,
+        }
     }).ok().flatten()
 }
 

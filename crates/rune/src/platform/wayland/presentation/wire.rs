@@ -7,9 +7,9 @@
 //! strictly while feedback objects are in flight.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use rustc_hash::FxHashMap;
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_registry::{self, WlRegistry};
@@ -29,7 +29,7 @@ use crate::platform::wayland::drop::watch::destroy_globals;
 thread_local! {
     /// One shared Wayland presentation controller per `wl_display` pointer, always touched on the
     /// UI thread and torn down before winit closes the display.
-    static CONTROLLERS: RefCell<HashMap<usize, DisplayController>> = RefCell::new(HashMap::new());
+    static CONTROLLERS: RefCell<FxHashMap<usize, DisplayController>> = RefCell::new(FxHashMap::default());
 }
 
 #[allow(unsafe_code, clippy::unnecessary_cast)]
@@ -48,7 +48,7 @@ struct ControllerState {
     global_name: Option<u32>,
     clock_id: Option<u32>,
     next_surface_id: u64,
-    surfaces: HashMap<u64, SurfacePresentationState>,
+    surfaces: FxHashMap<u64, SurfacePresentationState>,
 }
 
 impl Dispatch<WlRegistry, GlobalListContents> for ControllerState {

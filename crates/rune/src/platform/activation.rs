@@ -10,8 +10,9 @@
 //!   `xdg_activation_v1.activate` once `done` arrives (waking winit through `wayland_wake` only
 //!   while the request is in flight, with a bounded timeout fallback to `request_user_attention`).
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
+use rustc_hash::FxHashMap;
 use wayland_backend::client::{ObjectId, WaylandError};
 use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_fixes::WlFixes;
@@ -62,9 +63,9 @@ struct QueueState {
     registry_sync_done: bool,
     activation_globals: Vec<u32>,
     activation_global_name: Option<u32>,
-    seat_globals: HashMap<u32, u32>,
+    seat_globals: FxHashMap<u32, u32>,
     wl_fixes: Option<WlFixes>,
-    seats: HashMap<u32, WlSeat>,
+    seats: FxHashMap<u32, WlSeat>,
     completed_window: Vec<(Attempt, String)>,
     completed_links: Vec<(Attempt, String)>,
     completed_flash_tokens: Vec<(Attempt, String)>,
@@ -378,9 +379,10 @@ impl Activator {
     }
 
     fn ensure_seat(&mut self, seat_name: u32) -> Option<WlSeat> {
-        if let Some(seat) = self.state.seats.get(&seat_name) {
-            return Some(seat.clone());
-        }
+        let slot = match self.state.seats.entry(seat_name) {
+            Entry::Occupied(entry) => return Some(entry.get().clone()),
+            Entry::Vacant(slot) => slot,
+        };
         let registry = self.registry.as_ref()?;
         let version = *self.state.seat_globals.get(&seat_name)?;
         let seat = registry.bind::<WlSeat, _, _>(
@@ -389,8 +391,7 @@ impl Activator {
             &self.queue.handle(),
             seat_name,
         );
-        self.state.seats.insert(seat_name, seat.clone());
-        Some(seat)
+        Some(slot.insert(seat).clone())
     }
 
     fn destroy_pending_token(&mut self, expected: Attempt) {
@@ -754,8 +755,7 @@ impl Drop for Activator {
             token.destroy();
         }
         self.drop_flash_proxies();
-        let seats: Vec<WlSeat> = self.state.seats.drain().map(|(_, s)| s).collect();
-        for seat in seats {
+        for (_, seat) in self.state.seats.drain() {
             release_seat(&self.conn, seat);
         }
         self.activation.destroy();

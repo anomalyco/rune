@@ -85,7 +85,8 @@ impl AccentCache {
     /// Returns the cached accent, initializing it once with `read` (falling back to
     /// [`SystemAccent::DEFAULT`] when `read` returns `None`). `read` runs without holding the lock.
     pub(super) fn get_or_init(&self, read: impl FnOnce() -> Option<SystemAccent>) -> SystemAccent {
-        if let Some(cached) = *self.current.lock().unwrap_or_else(|e| e.into_inner()) {
+        let cached = *self.current.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cached {
             return cached;
         }
         let accent = read().unwrap_or(SystemAccent::DEFAULT);

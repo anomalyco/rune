@@ -2,9 +2,12 @@
 //! `WindowMap` routing queue shared by [`super::machine`] and Wayland drop wire drivers.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::time::Duration;
+
+use rustc_hash::FxHashMap;
 
 use super::text::{TextEncoding, TextMime, record_text_mime};
 use crate::drag_out::{DragOperation, DragOperations};
@@ -260,7 +263,7 @@ impl OfferSet {
 #[derive(Default)]
 pub(crate) struct WindowMap {
     next_token: u64,
-    windows: HashMap<SurfaceId, WindowEntry>,
+    windows: FxHashMap<SurfaceId, WindowEntry>,
 }
 
 struct WindowEntry {
@@ -281,11 +284,12 @@ impl WindowMap {
     /// Removes `surface` only if its current token still matches `token`, so an older guard
     /// dropping late cannot remove a newer window reusing the same surface ID.
     pub(crate) fn unregister(&mut self, surface: SurfaceId, token: WindowToken) -> bool {
-        if self.windows.get(&surface).is_some_and(|w| w.token == token) {
-            self.windows.remove(&surface);
-            true
-        } else {
-            false
+        match self.windows.entry(surface) {
+            Entry::Occupied(entry) if entry.get().token == token => {
+                entry.remove();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -329,7 +333,7 @@ pub(super) enum SeatKeys {
 
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 impl SeatKeys {
-    pub(super) fn from_map<V>(map: &HashMap<u32, V>) -> Self {
+    pub(super) fn from_map<V>(map: &FxHashMap<u32, V>) -> Self {
         if map.len() <= 4 {
             let mut buf = [0u32; 4];
             for (slot, &k) in buf.iter_mut().zip(map.keys()) {

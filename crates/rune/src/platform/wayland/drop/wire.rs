@@ -7,7 +7,6 @@
 //! `window::wayland_wake` with zero background threads. Destroys every live proxy before exit.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::os::fd::AsFd;
 use std::sync::{Arc, mpsc};
 
@@ -204,7 +203,7 @@ struct SeatDevice {
 
 struct QueueState {
     manager: Option<WlDataDeviceManager>,
-    seats: HashMap<u32, SeatDevice>,
+    seats: FxHashMap<u32, SeatDevice>,
     offers: FxHashMap<OfferId, WlDataOffer>,
     offer_seat: FxHashMap<OfferId, u32>,
     windows: WindowMap,
@@ -231,7 +230,7 @@ fn release_or_destroy<P: Proxy>(backend: &Backend, proxy: &P, min_ver: u32, rele
 impl QueueState {
     fn new(reply_tx: mpsc::Sender<WorkerReply>, wakers: WakePool) -> Self {
         Self {
-            manager: None, seats: HashMap::new(), offers: FxHashMap::default(),
+            manager: None, seats: FxHashMap::default(), offers: FxHashMap::default(),
             offer_seat: FxHashMap::default(), windows: WindowMap::default(), seq: Seq::default(),
             readers: FxHashMap::default(), reply_tx, wakers, drag_source: DragSourceWire::new(),
             app_drag: AppDragWire::default(), mimes: FxHashMap::default(), selection: FxHashMap::default(),

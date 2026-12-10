@@ -1,8 +1,7 @@
 //! Shared Wayland popup wire state types, `PopupProxies` strict-teardown container, and
 //! `xdg_positioner` enum translation helpers.
 
-use std::collections::{HashMap, HashSet};
-
+use rustc_hash::{FxHashMap, FxHashSet};
 use wayland_backend::client::Backend;
 use wayland_client::globals::GlobalList;
 use wayland_client::protocol::wl_callback::WlCallback;
@@ -531,12 +530,12 @@ pub(super) fn collect_unwind_extras(
     key: WirePopupKey,
     creation_order: &[WirePopupKey],
     grab_stack: &[WirePopupKey],
-    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    staged: &FxHashMap<WirePopupKey, StagedConfigure>,
 ) -> Vec<WirePopupKey> {
     if creation_order.len() <= 1 {
         return Vec::new();
     }
-    let mut to_unwind = HashSet::new();
+    let mut to_unwind = FxHashSet::default();
     to_unwind.insert(key);
     if let Some(pos) = grab_stack.iter().position(|k| *k == key) {
         for &upper in &grab_stack[(pos + 1)..] {
@@ -566,7 +565,7 @@ pub(super) fn collect_unwind_extras(
 
 pub(super) fn resolve_seat_grab(
     grab_stack: &[WirePopupKey],
-    seats: &HashMap<u32, SeatEntry>,
+    seats: &FxHashMap<u32, SeatEntry>,
     key: WirePopupKey,
     parent_popup: Option<PopupId>,
     grab: Option<WireGrabRequest>,
@@ -609,7 +608,7 @@ pub(super) fn request_frame_callback(
     qh: &QueueHandle<QueueState>,
     backend: &Backend,
     frame_state: &mut frame_callback::State,
-    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+    frame_callbacks: &mut FxHashMap<WirePopupKey, (u64, WlCallback)>,
 ) -> Option<u64> {
     let mut requested = None;
     for effect in frame_callback::step(frame_state, frame_callback::Event::Request) {
@@ -630,7 +629,7 @@ pub(super) fn cancel_frame_callback(
     display_dead: bool,
     backend: &Backend,
     frame_state: &mut frame_callback::State,
-    frame_callbacks: &mut HashMap<WirePopupKey, (u64, WlCallback)>,
+    frame_callbacks: &mut FxHashMap<WirePopupKey, (u64, WlCallback)>,
 ) {
     let _ = frame_callback::step(frame_state, frame_callback::Event::Reset);
     if frame_callbacks
@@ -650,7 +649,7 @@ pub(super) fn cancel_frame_callback(
 /// against their parent popup's zero-origin configured geometry, never the root toplevel's CSD.
 pub(super) fn reposition_parent_geometry(
     key: WirePopupKey,
-    staged: &HashMap<WirePopupKey, StagedConfigure>,
+    staged: &FxHashMap<WirePopupKey, StagedConfigure>,
     root_window_geometry: Option<ParentGeometry>,
 ) -> Option<ParentGeometry> {
     match staged.get(&key).and_then(|s| s.parent_popup) {
