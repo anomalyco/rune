@@ -8,7 +8,9 @@
 
 use super::*;
 
+mod indices;
 mod reflow;
+pub(in crate::runtime) use indices::LiveSizeScratch;
 pub(in crate::runtime) use reflow::{LiveTextReflow, is_fixed_length};
 
 /// Upper clamp (logical points) for `El::live_width` and `El::live_height`, keeping `f32`
@@ -274,12 +276,8 @@ impl RuntimeCore {
             self.light_measurement(app, content_sizing, content_limits).anchor_virtuals();
         }
 
-        let mut prev = std::mem::take(&mut self.frame.live_size_prev);
-        prev.clear();
-        prev.reserve(present_len);
-        for n in &self.tree.nodes[..present_len] {
-            prev.push((n.local, n.inset));
-        }
+        let mut scratch = std::mem::take(&mut self.frame.live_size_scratch);
+        scratch.snapshot(&self.tree.nodes[..present_len], self.commit.commit_gen());
 
         let mut prev_above_fit = std::mem::take(&mut self.commit.reuse.above_fit_styles);
         // Restore authored unclamped styles on fitted anchored overlays *before* patching
@@ -355,25 +353,20 @@ impl RuntimeCore {
         let root_id = all_nodes[0].taffy;
         let orig_root_style = fits_w.then(|| taffy.style(root_id).clone());
 
-        for i in 0..present_len {
-            if let Some(fit) = all_nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                let parent_row = all_nodes[i].parent().is_some_and(|p| {
-                    matches!(taffy.style(all_nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
-                });
-                taffy.set_style_and_mark_ancestors(
-                    all_nodes[i].taffy,
-                    fit_room(&fit.1, parent_row),
-                    std::iter::successors(all_nodes[i].parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
-                );
-            }
-        }
         let mut text_epoch = self.text.text_epoch();
-        for n in all_nodes[..present_len].iter().filter(|n| {
-            n.text().is_some_and(|t| t.redacted || n.text_epoch() != text_epoch)
-        }) {
-            taffy.mark_dirty_and_ancestors(
-                n.taffy,
-                std::iter::successors(n.parent(), |&p| all_nodes[p].parent()).map(|p| all_nodes[p].taffy),
+        {
+            let present = &all_nodes[..present_len];
+            let use_indices = scratch.can_use_indices(present, self.commit.commit_gen());
+            indices::reset_aspect_fit_nodes(
+                &mut taffy,
+                present,
+                use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
+            );
+            indices::mark_stale_text_dirty(
+                &mut taffy,
+                present,
+                use_indices.then_some(scratch.text_nodes.as_slice()),
+                text_epoch,
             );
         }
 
@@ -387,7 +380,12 @@ impl RuntimeCore {
 
         for attempt in 0..2 {
             let nodes = &mut all_nodes[..present_len];
-            let mut trailing_sizes = inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale);
+            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
+            let mut trailing_sizes = if !use_indices || scratch.has_trailing {
+                inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale)
+            } else {
+                Vec::new()
+            };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
                 text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
@@ -397,13 +395,16 @@ impl RuntimeCore {
                         break;
                     }
                     text_epoch = now_epoch;
-                    for n in nodes.iter().filter(|n| n.text().is_some()) {
-                        taffy.mark_dirty_and_ancestors(
-                            n.taffy,
-                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                        );
-                    }
-                    trailing_sizes = inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale);
+                    indices::mark_all_text_dirty(
+                        &mut taffy,
+                        nodes,
+                        use_indices.then_some(scratch.text_nodes.as_slice()),
+                    );
+                    trailing_sizes = if !use_indices || scratch.has_trailing {
+                        inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale)
+                    } else {
+                        Vec::new()
+                    };
                     text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
                 }
                 if fits_w
@@ -418,19 +419,11 @@ impl RuntimeCore {
                     let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
                     text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped_room, nodes, &mut self.text, scale, &trailing_sizes);
                 }
-                let mut refit = false;
-                for n in nodes.iter() {
-                    if let Some(fit) = &n.aspect_fit {
-                        let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
-                        taffy.set_style_and_mark_ancestors(
-                            n.taffy,
-                            style,
-                            std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                        );
-                        refit = true;
-                    }
-                }
-                if refit {
+                if indices::fit_aspect_fit_nodes(
+                    &mut taffy,
+                    nodes,
+                    use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
+                ) {
                     text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
                 }
             }
@@ -457,12 +450,19 @@ impl RuntimeCore {
 
             let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
-            for i in 0..present_len {
-                if nodes[i].text().is_none() {
-                    continue;
-                }
-                let (old_local, old_inset) = prev[i];
-                reflow::relayout_text_node(&mut taffy, &mut self.text, nodes, i, old_local, old_inset, cur_epoch, scale);
+            let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
+            indices::relayout_text_nodes(
+                &mut taffy,
+                &mut self.text,
+                nodes,
+                &scratch.prev,
+                use_indices.then_some(scratch.text_nodes.as_slice()),
+                cur_epoch,
+                scale,
+            );
+            #[cfg(test)]
+            if attempt == 0 && std::mem::take(&mut scratch.bump_epoch_once_in_relayout) {
+                self.text.invalidate_measurements();
             }
 
             if self.text.text_epoch() == text_epoch || attempt == 1 {
@@ -481,24 +481,18 @@ impl RuntimeCore {
                     );
                 }
             }
-            for i in 0..present_len {
-                if let Some(fit) = nodes[i].cold.get().and_then(|c| c.aspect_fit.as_deref()) {
-                    let parent_row = nodes[i].parent().is_some_and(|p| {
-                        matches!(taffy.style(nodes[p].taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
-                    });
-                    taffy.set_style_and_mark_ancestors(
-                        nodes[i].taffy,
-                        fit_room(&fit.1, parent_row),
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
-                }
-                if nodes[i].text().is_some() {
-                    taffy.mark_dirty_and_ancestors(
-                        nodes[i].taffy,
-                        std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                    );
-                }
+            #[cfg(test)]
+            {
+                scratch.retry_merge_runs += 1;
             }
+            indices::reset_aspect_fit_and_mark_text_dirty(
+                &mut taffy,
+                nodes,
+                use_indices.then_some((
+                    scratch.aspect_fit_nodes.as_slice(),
+                    scratch.text_nodes.as_slice(),
+                )),
+            );
         }
 
         if has_virtual_lists || has_virtual_items {
@@ -593,7 +587,7 @@ impl RuntimeCore {
                     .map(|&(_, b)| b);
                 before_changed = prev_b.is_none_or(|old_b| old_b.to_bits() != tb.to_bits());
             }
-            if n.local != prev[i].0 || before_changed {
+            if n.local != scratch.prev[i].0 || before_changed {
                 any_rect_changed = true;
                 if animate_reflow {
                     let anim = reflow::reflow_frame_anim(
@@ -628,10 +622,10 @@ impl RuntimeCore {
                 if all_nodes[i].scroll.is_none() {
                     continue;
                 }
-                let moved = all_nodes[i].local != prev[i].0
+                let moved = all_nodes[i].local != scratch.prev[i].0
                     || (i + 1..present_len)
                         .take_while(|&j| all_nodes[j].parent().is_some_and(|p| p >= i))
-                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != prev[j].0);
+                        .any(|j| all_nodes[j].parent() == Some(i) && all_nodes[j].local != scratch.prev[j].0);
                 if moved
                     && let Some(st) = self.scroll.scrolls.get_mut(&all_nodes[i].id)
                 {
@@ -644,8 +638,8 @@ impl RuntimeCore {
         self.tree.nodes = all_nodes;
         self.commit.layout = taffy;
         self.commit.reuse.above_fit_styles = above_fit_styles;
-        prev.clear();
-        self.frame.live_size_prev = prev;
+        scratch.clear();
+        self.frame.live_size_scratch = scratch;
 
         if content_sizing.fits_any() {
             self.fit_window(root_size, &Tx::default(), false);
