@@ -213,9 +213,10 @@ impl DescriptionList {
         L: Into<String>,
         V: Into<String>,
     {
-        for (label, value) in iter {
-            self.entries.push(Entry { label: label.into(), value: ItemValue::Text(value.into()) });
-        }
+        self.entries.extend(iter.into_iter().map(|(label, value)| Entry {
+            label: label.into(),
+            value: ItemValue::Text(value.into()),
+        }));
         self
     }
 

@@ -212,10 +212,8 @@ impl CodeLayoutSnapshot {
         };
         let wrap_width = opts.wrap_width.filter(|&w| w.is_finite() && w > 0.0);
         let line_count = starts.len();
-        let mut line_ends = Vec::with_capacity(line_count);
-        for i in 0..line_count {
-            line_ends.push(line_content_end(source, &starts, i));
-        }
+        let line_ends: Box<[usize]> =
+            (0..line_count).map(|i| line_content_end(source, &starts, i)).collect();
 
         let concealed = folds.concealed_byte_ranges_with_starts(source, &starts);
         let vis_sources = folds.visible_source_lines();
@@ -351,7 +349,7 @@ impl CodeLayoutSnapshot {
             wrap_width,
             wrap_anywhere: opts.wrap_anywhere,
             line_starts: starts.into_boxed_slice(),
-            line_ends: line_ends.into_boxed_slice(),
+            line_ends,
             folds,
             concealed: concealed.into_boxed_slice(),
             visible_lines: visible_lines.into_boxed_slice(),
