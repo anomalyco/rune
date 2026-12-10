@@ -26,9 +26,9 @@ mod live;
 mod offscreen;
 
 use hosts::{
-    HostWindowSet, available_host_keys, check_batch_input_denied, find_host_by_key_mut,
-    find_host_index_by_key, host_mut_at, host_ref_at, request_inspect_redraws, resolve_host_index,
-    resolve_host_mut, send_window_not_found, summarize_windows,
+    HostWindowSet, check_batch_input_denied, find_host_by_key_mut, host_ref_at,
+    request_inspect_redraws, resolve_host_index, resolve_host_mut, send_window_not_found,
+    summarize_windows,
 };
 
 /// What payload a satisfied pending wait replies with once its frame/condition matches.

@@ -3,7 +3,6 @@
 //! (`Cx::titlebar_inset`, `Cx::chrome_insets`, the caption buttons drawn over the view).
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 
-#[cfg(not(target_os = "macos"))]
 use winit::dpi::{LogicalSize, PhysicalSize};
 use winit::window::Window;
 
@@ -416,7 +415,13 @@ fn is_wayland_window(window: &Window) -> bool {
 
 /// Sizes the window's content to `size` points. Returns the applied physical size when the
 /// platform resizes immediately without sending `WindowEvent::Resized` (Wayland).
-#[cfg(not(target_os = "macos"))]
+#[cfg_attr(
+    all(
+        target_os = "macos",
+        not(any(feature = "tooling", feature = "hot", debug_assertions, test)),
+    ),
+    allow(dead_code)
+)]
 pub(in crate::window) fn request_inner_size(window: &Window, size: (f32, f32)) -> Option<PhysicalSize<u32>> {
     #[cfg(target_os = "windows")]
     if crate::platform::win32::request_inner_size(window, size) { return None; }

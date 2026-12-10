@@ -424,7 +424,7 @@ fn recording_output_target_rejects_existing_outside_and_symlinked_parents() {
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
+            drop(std::fs::remove_dir_all(&self.0));
         }
     }
 
@@ -432,7 +432,7 @@ fn recording_output_target_rejects_existing_outside_and_symlinked_parents() {
         "rune-inspect-rec-sec-{}",
         std::process::id()
     ));
-    let _ = std::fs::remove_dir_all(&root);
+    drop(std::fs::remove_dir_all(&root));
     std::fs::create_dir_all(&root).expect("create test temp root");
     let _cleanup = Cleanup(root.clone());
 
@@ -490,8 +490,8 @@ fn recording_output_target_rejects_existing_outside_and_symlinked_parents() {
         let err3 = check_output_target(&dangling_leaf)
             .expect_err("dangling leaf symlink must be rejected");
         assert!(err3.contains("symlink"), "unexpected leaf symlink error: {err3}");
-        let _ = std::fs::remove_file(&dangling_leaf);
-        let _ = std::fs::remove_file(&sym_dir);
+        drop(std::fs::remove_file(&dangling_leaf));
+        drop(std::fs::remove_file(&sym_dir));
     }
     #[cfg(windows)]
     {
@@ -509,6 +509,6 @@ fn recording_output_target_rejects_existing_outside_and_symlinked_parents() {
         let err2 = check_output_target(&sym_dir.join("missing_child/clip.mp4"))
             .expect_err("ancestor symlink/junction above missing subdir must be rejected");
         assert!(err2.contains("symlink"), "unexpected ancestor symlink error: {err2}");
-        let _ = std::fs::remove_dir(&sym_dir);
+        drop(std::fs::remove_dir(&sym_dir));
     }
 }
