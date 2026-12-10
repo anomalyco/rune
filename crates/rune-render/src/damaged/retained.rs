@@ -3,7 +3,9 @@
 //! Requiring two consecutive matching eligible partial-damage frames before allocating `"last frame"`
 //! (`Cold -> Priming -> Primed -> Behind -> Current`) keeps sparse boot updates, single post-rest
 //! notifications, and whole-frame resize/scroll bursts from allocating or pinning a full-viewport
-//! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K).
+//! GPU texture (`23.6 MiB` at 3K / `54.8 MiB` at 5K). On Apple Silicon TBDR viewports above `8 MiB`
+//! (`<= 32 MiB`), `TbdrDamageGate` further requires `8` consecutive small-area (`<= 20%` viewport)
+//! frames before allocating and drops `Behind` after `30` consecutive whole or large-area frames.
 
 use super::BLIT_WGSL;
 use super::hazards::RetainedHazards;
@@ -263,13 +265,13 @@ const _: () = assert!(ACTIVE_TRIM_RELEASE_FRAMES >= 2);
 /// whole-frame, failed, resized, or `> 20%` dirty draw resets the gate to [`RetainedState::Cold`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TbdrDamageGate {
-    /// A small-area frame is currently armed for `spec` after `streak` prior consecutive matching
-    /// small-area frames (`streak < APPLE_TBDR_SMALL_AREA_FRAMES`); draws directly without
+    /// A small-area frame is currently armed for `spec` with `streak` prior consecutive matching
+    /// small-area frames completed (`0..APPLE_TBDR_SMALL_AREA_FRAMES`); draws directly without
     /// allocating `"last frame"`.
     Armed { spec: RetainedSpec, streak: u32 },
     /// `streak` consecutive matching small-area frames completed cleanly
-    /// (`1..=APPLE_TBDR_SMALL_AREA_FRAMES`); once `streak >= APPLE_TBDR_SMALL_AREA_FRAMES`, the
-    /// next matching small-area arm allocates `"last frame"`.
+    /// (`1..=APPLE_TBDR_SMALL_AREA_FRAMES`); at `APPLE_TBDR_SMALL_AREA_FRAMES`, the next matching
+    /// small-area arm returns [`RetainedEffect::Allocate`].
     Settled { spec: RetainedSpec, streak: u32 },
 }
 
@@ -701,7 +703,14 @@ fn step_apple_tbdr_gated_arm(
         RetainedState::Behind { retained: r, .. } | RetainedState::Current { retained: r, .. }
             if r.matches_geometry_and_format(spec) =>
         {
-            (RetainedState::Primed(spec), RetainedEffect::Allocate, Some(r))
+            (
+                RetainedState::TbdrGate(TbdrDamageGate::Settled {
+                    spec,
+                    streak: APPLE_TBDR_SMALL_AREA_FRAMES,
+                }),
+                RetainedEffect::Allocate,
+                Some(r),
+            )
         }
         RetainedState::Behind { retained: r, .. } | RetainedState::Current { retained: r, .. } => (
             RetainedState::TbdrGate(TbdrDamageGate::Armed { spec, streak: 0 }),

@@ -909,6 +909,28 @@ fn apple_tbdr_large_behind_releases_after_30_frames_while_non_tbdr_keeps_360() {
     let (_, retired) = tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
     assert!(retired.is_some() && matches!(tbdr, RetainedState::Cold));
 
+    // Small <= 8 MiB Apple TBDR overlays keep the standard 360-frame Behind release.
+    let small_tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("apple-tbdr-small-behind-360-test"),
+        size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let small_view = small_tex.create_view(&Default::default());
+    let mut small_tbdr = RetainedState::Cold;
+    small_tbdr.install(Retained { texture: small_tex, view: small_view, view_format: OFFSCREEN_FORMAT, blit_bind: None, hazards: RetainedHazards::default() });
+    small_tbdr.step_with_apple_tbdr(RetainedEvent::FinishDraw { partial: false }, true);
+    for expected in 1..BEHIND_RELEASE_FRAMES {
+        let (_, retired) = small_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
+        assert!(retired.is_none() && small_tbdr.behind_frames() == Some(expected));
+    }
+    let (_, retired) = small_tbdr.step_with_apple_tbdr(RetainedEvent::DrawFailedOrUnarmed, true);
+    assert!(retired.is_some() && matches!(small_tbdr, RetainedState::Cold));
+
     // Non-TBDR keeps the same > 8 MiB texture allocated across 30 frames and retires at 360.
     let mut non_tbdr = RetainedState::Cold;
     non_tbdr.install(make_large());
