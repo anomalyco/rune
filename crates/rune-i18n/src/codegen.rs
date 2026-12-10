@@ -60,7 +60,7 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
         .map(|locale| {
             let mut merged = BTreeMap::new();
             for layer in &layers {
-                let path = dir.join(layer).join(format!("{}.json", locale.id));
+                let path = dir.join(layer).join([locale.id.as_str(), ".json"].concat());
                 let value = match read_json(&path) {
                     Ok(value) => value,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
@@ -123,8 +123,8 @@ fn write(dir: &Path, out_dir: &Path, later: bool) -> io::Result<()> {
                 |anc, k| messages[anc].get(k).map(String::as_str),
             )
         });
-        fs::write(blobs.join(format!("{}.txt", locale.id)), text)?;
-        fs::write(blobs.join(format!("{}.spans", locale.id)), spans)?;
+        fs::write(blobs.join([locale.id.as_str(), ".txt"].concat()), text)?;
+        fs::write(blobs.join([locale.id.as_str(), ".spans"].concat()), spans)?;
     }
     fs::write(out_dir.join("i18n.rs"), source_file(&keys, &plurals, &locales, later))
 }

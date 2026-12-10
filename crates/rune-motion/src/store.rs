@@ -563,12 +563,21 @@ impl AnimationStore {
         TrackId { index: t as u32, generation: self.t_meta[t].generation }
     }
 
+    #[inline]
     fn check_lanes(&self, t: usize, n: usize) {
-        assert_eq!(
-            self.t_n[t] as usize, n,
+        if self.t_n[t] as usize != n {
+            self.lanes_mismatch(t, n);
+        }
+    }
+
+    /// Out-of-line panic for `check_lanes`, so the formatting stays off every typed access.
+    #[cold]
+    #[inline(never)]
+    fn lanes_mismatch(&self, t: usize, n: usize) -> ! {
+        panic!(
             "property {:?} of {:?} was created with {} lanes, used with {}",
             self.t_meta[t].prop, self.t_meta[t].node, self.t_n[t], n
-        );
+        )
     }
 
     pub(crate) fn lane_targets_4(&self, t: usize) -> [f32; 4] {

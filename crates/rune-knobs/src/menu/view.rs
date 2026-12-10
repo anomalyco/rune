@@ -49,7 +49,7 @@ pub(crate) fn group_picker<S: 'static>(
     let pill = row()
         .key("knobs-group")
         .role("button")
-        .label(format!("Group: {label_text}"))
+        .label(["Group: ", label_text].concat())
         .expanded(open)
         .preserve_focus_on_press(preserve_focus)
         .h(28.0)
@@ -104,8 +104,8 @@ pub(crate) fn group_picker<S: 'static>(
             .child(icon(glyph, 12.0).color(st.fg3))
     };
 
-    let prev_hint = format!("Previous group ({})", crate::keys::prev_group_keybind().label());
-    let next_hint = format!("Next group ({})", crate::keys::next_group_keybind().label());
+    let prev_hint = ["Previous group (", crate::keys::prev_group_keybind().label().as_str(), ")"].concat();
+    let next_hint = ["Next group (", crate::keys::next_group_keybind().label().as_str(), ")"].concat();
     row()
         .key("knobs-group-bar")
         .w_full()
