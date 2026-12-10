@@ -139,7 +139,17 @@ impl RuntimeCore {
         if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
             return outcome;
         }
-        self.route_key_after_keymap_with_commands(app, ev, repeat, commands, one, layer_scope, shown, app_first)
+        self.route_key_after_keymap_with_commands(
+            app,
+            ev,
+            repeat,
+            commands,
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            !composing && !app.playground_typing(),
+        )
     }
 
     /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
@@ -155,8 +165,35 @@ impl RuntimeCore {
         shown: bool,
         app_first: bool,
     ) -> input::KeyOutcome {
+        self.route_key_after_keymap_with_fallback(
+            app, ev, repeat, one, layer_scope, shown, app_first, false,
+        )
+    }
+
+    /// Like [`Self::route_key_after_keymap`], controlling whether opt-in
+    /// [`crate::ActionScope::WindowFallback`] bindings may run if focus-local handlers decline.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::runtime) fn route_key_after_keymap_with_fallback(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+        allow_window_fallback: bool,
+    ) -> input::KeyOutcome {
         self.route_key_after_keymap_with_commands(
-            app, ev, repeat, &crate::edit::KeyCommands::default(), one, layer_scope, shown, app_first,
+            app,
+            ev,
+            repeat,
+            &crate::edit::KeyCommands::default(),
+            one,
+            layer_scope,
+            shown,
+            app_first,
+            allow_window_fallback,
         )
     }
 
@@ -171,6 +208,7 @@ impl RuntimeCore {
         layer_scope: Option<usize>,
         shown: bool,
         app_first: bool,
+        allow_window_fallback: bool,
     ) -> input::KeyOutcome {
         use input::KeyOutcome::{Handled, Ignored, Local, Scrolled};
         let physical_key = one.physical_key;
@@ -291,6 +329,11 @@ impl RuntimeCore {
         one.physical_key = physical_key;
         if let Some(layer) = layer_scope && !layer_tried && self.run_key_layer(app, layer, ev, one) {
             return Handled;
+        }
+        if allow_window_fallback
+            && let Some(outcome) = self.route_keymap_window_fallback(app, ev, repeat, one, layer_scope)
+        {
+            return outcome;
         }
         if !app_first && !app.playground_typing() && app.has_on_key() && Tx::took(app.on_key(ev, one), one) {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }

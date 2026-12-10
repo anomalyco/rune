@@ -2,8 +2,8 @@ use std::time::Duration;
 
 use super::machine::{BufferedKey, ChordEffect, ChordEvent, ChordMachine, PendingScope};
 use super::{
-    Action, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyContext, KeyPredicate, KeySequence, Keymap,
-    StrokeRef,
+    Action, ActionScope, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyContext,
+    KeyPredicate, KeySequence, Keymap, StrokeRef,
 };
 use crate::{Chord, ChordKey, ChordMod, Key, KeyEvent, KeyModifierState, KeyPlatform, Mods};
 
@@ -440,4 +440,73 @@ fn keymap_matches_multi_scalar_non_ascii_via_physical_fallback_and_ignores_ime_a
     rt.frame(0.0);
     assert_eq!(rt.state.tool_hits, 1);
     assert_eq!(rt.state.edit.text, "\u{0915}\u{094d}\u{0937}");
+}
+
+#[test]
+fn action_scope_defaults_focus_local_and_filters_scoped_matching_and_rebind() {
+    let default_binding = KeyBinding::new(KeySequence::new("ctrl+p"), "app.local");
+    assert_eq!(default_binding.action_scope(), ActionScope::FocusLocal);
+    assert_eq!(
+        KeyBinding::unbind(KeySequence::new("ctrl+p")).action_scope(),
+        ActionScope::FocusLocal
+    );
+
+    let fallback_binding = KeyBinding::new(KeySequence::new("ctrl+comma"), "app.settings")
+        .when(KeyPredicate::new("Workspace"))
+        .scope(ActionScope::WindowFallback);
+    assert_eq!(fallback_binding.action_scope(), ActionScope::WindowFallback);
+
+    let mut km = Keymap::new().platform(KeyPlatform::Linux).bind("ctrl+p", "app.local");
+    assert!(!km.has_window_fallback());
+    km.push(fallback_binding);
+    assert!(km.has_window_fallback());
+
+    let ws = KeyContext::new().with_tag("Workspace");
+    let comma = ctrl(',');
+    let p = ctrl('p');
+
+    // FocusLocal matching excludes WindowFallback bindings.
+    assert!(
+        km.match_strokes_scoped(&[stroke(&comma)], &ws, &[&ws], ActionScope::FocusLocal, |_| false)
+            .exact
+            .is_empty()
+    );
+    assert_eq!(
+        km.match_strokes_scoped(&[stroke(&p)], &ws, &[&ws], ActionScope::FocusLocal, |_| false)
+            .exact,
+        vec![Some("app.local".into())]
+    );
+
+    // WindowFallback matching excludes FocusLocal action bindings.
+    assert!(
+        km.match_strokes_scoped(&[stroke(&p)], &ws, &[&ws], ActionScope::WindowFallback, |_| false)
+            .exact
+            .is_empty()
+    );
+    assert_eq!(
+        km.match_strokes_scoped(&[stroke(&comma)], &ws, &[&ws], ActionScope::WindowFallback, |_| false)
+            .exact,
+        vec![Some("app.settings".into())]
+    );
+
+    // Rebinding preserves ActionScope::WindowFallback metadata.
+    km.replace_action_bindings("app.settings", KeyBindings::new("ctrl+."));
+    assert!(km.has_window_fallback());
+    let rebound: Vec<_> = km.bindings_for_action("app.settings").collect();
+    assert_eq!(rebound.len(), 1);
+    assert_eq!(rebound[0].action_scope(), ActionScope::WindowFallback);
+    assert_eq!(rebound[0].predicate(), Some(&KeyPredicate::new("Workspace")));
+
+    // A later explicit unbind still suppresses a WindowFallback binding.
+    let unbound_km = km.unbind("ctrl+.");
+    let dot = ctrl('.');
+    let m = unbound_km.match_strokes_scoped(
+        &[stroke(&dot)],
+        &ws,
+        &[&ws],
+        ActionScope::WindowFallback,
+        |_| false,
+    );
+    assert_eq!(m.exact.first().and_then(|o| o.as_deref()), None);
+    assert!(!m.exact.is_empty());
 }
