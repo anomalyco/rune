@@ -81,9 +81,9 @@ pub fn evaluate_plan(
     }
     for (idx, v) in clock.iter().enumerate() {
         if !v.as_f64().is_some_and(|d| d.is_finite() && d >= 0.0) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "effects.clock_dt_s[{idx}] must be finite and non-negative"
-            ));
+            )));
         }
     }
 
@@ -276,4 +276,11 @@ pub fn run(opts: &ReplayArgs) -> Result<(), CliError> {
             }
         }
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

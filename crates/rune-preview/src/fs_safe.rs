@@ -141,17 +141,17 @@ pub fn check_no_symlink_within(root: &Path, rel_posix: &str) -> Result<PathBuf, 
         let is_leaf = segments.peek().is_none();
         let meta = fs::symlink_metadata(&cur).map_err(|e| io_err_cold("stat", &cur, &e))?;
         if is_symlink_or_reparse(&meta) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{} must not be a symlink or junction",
                 cur.display()
-            ));
+            )));
         }
         if is_leaf {
             if !meta.file_type().is_file() {
-                return Err(format!("{} must be a regular file", cur.display()));
+                return Err(invalid(format_args!("{} must be a regular file", cur.display())));
             }
         } else if !meta.file_type().is_dir() {
-            return Err(format!("{} must be a directory", cur.display()));
+            return Err(invalid(format_args!("{} must be a directory", cur.display())));
         }
     }
     Ok(cur)
@@ -181,10 +181,10 @@ pub fn ensure_dir_no_symlink(root: &Path, rel_dir_posix: &str) -> Result<PathBuf
         match fs::symlink_metadata(&cur) {
             Ok(meta) => {
                 if is_symlink_or_reparse(&meta) || !meta.file_type().is_dir() {
-                    return Err(format!(
+                    return Err(invalid(format_args!(
                         "refusing to traverse non-directory or symlink {}",
                         cur.display()
-                    ));
+                    )));
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => match fs::create_dir(&cur) {
@@ -264,11 +264,11 @@ fn read_open_file_with_meta(
     limit: u64,
 ) -> Result<Vec<u8>, String> {
     if meta.len() > limit {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{} size {} bytes exceeds limit {limit}",
             path.display(),
             meta.len()
-        ));
+        )));
     }
     let prealloc = usize::try_from(meta.len().min(1024 * 1024)).unwrap_or(0);
     let mut buf = Vec::with_capacity(prealloc);
@@ -277,10 +277,10 @@ fn read_open_file_with_meta(
         .map_err(|e| io_err_cold("read", path, &e))?;
     let actual = u64::try_from(buf.len()).unwrap_or(u64::MAX);
     if actual > limit {
-        return Err(format!(
+        return Err(invalid(format_args!(
             "{} exceeded read limit of {limit} bytes",
             path.display()
-        ));
+        )));
     }
     Ok(buf)
 }
@@ -481,4 +481,11 @@ fn open_existing_regular_for_write(path: &Path) -> Result<File, String> {
         .truncate(true)
         .open(path)
         .map_err(|e| open_write_err_cold(path, &e))
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

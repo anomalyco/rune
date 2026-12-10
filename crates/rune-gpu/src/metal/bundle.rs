@@ -134,11 +134,17 @@ pub(super) fn check_indirect_draw(
     shared: &Shared, call_name: &str, kind: IndirectDrawKind,
     buffer: Option<(wgpu::BufferUsages, usize, Option<wgpu::BufferAddress>)>, offset: wgpu::BufferAddress, count: u32,
 ) -> Result<Option<usize>, String> {
-    if !shared.supports_indirect { return Err(format!("{call_name}: Metal device does not support indirect draw execution")) }
+    if !shared.supports_indirect {
+        return Err(invalid(format_args!("{call_name}: Metal device does not support indirect draw execution")));
+    }
     let Some((usage, device_id, buffer_size)) = buffer else {
-        return Err(format!("{call_name}: indirect buffer does not belong to Rune's Metal backend"));
+        return Err(invalid(format_args!(
+            "{call_name}: indirect buffer does not belong to Rune's Metal backend"
+        )));
     };
-    if device_id != shared.device_id() { return Err(format!("{call_name}: indirect buffer belongs to a different device")) }
+    if device_id != shared.device_id() {
+        return Err(invalid(format_args!("{call_name}: indirect buffer belongs to a different device")));
+    }
     let Some(size) = buffer_size else { return Ok(None) };
     validate_draw(call_name, kind, usage, offset, count, size).map(Some)
 }
@@ -146,8 +152,12 @@ pub(super) fn check_indirect_draw(
 fn check_metal<'a, T: 'static>(
     item: Option<&'a T>, device_id: impl FnOnce(&T) -> usize, expected_device: usize, call: &str, kind: &str,
 ) -> Result<&'a T, String> {
-    let Some(v) = item else { return Err(format!("{call}: {kind} does not belong to Rune's Metal backend")) };
-    if device_id(v) != expected_device { return Err(format!("{call}: {kind} belongs to a different device")) }
+    let Some(v) = item else {
+        return Err(invalid(format_args!("{call}: {kind} does not belong to Rune's Metal backend")));
+    };
+    if device_id(v) != expected_device {
+        return Err(invalid(format_args!("{call}: {kind} belongs to a different device")));
+    }
     Ok(v)
 }
 
@@ -470,4 +480,11 @@ pub(super) fn execute_bundles(pass: &mut MetalPass, bundles: &mut dyn Iterator<I
         }
         pass.reset_bundle_state();
     }
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

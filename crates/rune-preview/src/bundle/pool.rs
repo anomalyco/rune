@@ -64,9 +64,9 @@ impl AssetPool {
     ) -> Result<String, String> {
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if len > MAX_SINGLE_ASSET_BYTES {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset '{slug}' size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
-            ));
+            )));
         }
         let digest = content_hash(&bytes);
         let clean_ext = sanitize_ext(ext);
@@ -98,18 +98,18 @@ impl AssetPool {
         bytes: Vec<u8>,
     ) -> Result<String, String> {
         if !is_safe_relative_asset_path(&path) {
-            return Err(format!("unsafe relative asset path {path:?}"));
+            return Err(invalid(format_args!("unsafe relative asset path {path:?}")));
         }
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         if len > MAX_SINGLE_ASSET_BYTES {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "asset {path:?} size {len} bytes exceeds limit {MAX_SINGLE_ASSET_BYTES}"
-            ));
+            )));
         }
         if self.entries.contains_key(&path) || self.contains_lower_path(&path) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "duplicate or case-colliding interactive asset path {path:?}"
-            ));
+            )));
         }
         let digest = content_hash(&bytes);
         self.record_asset(role, path.clone(), digest, len, media_type, bytes)?;
@@ -162,4 +162,11 @@ fn asset_count_err_cold() -> String {
 #[inline(never)]
 fn bundle_total_err_cold(next_total: u64) -> String {
     format!("bundle total size {next_total} bytes exceeds limit {MAX_TOTAL_BUNDLE_BYTES}")
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }

@@ -88,18 +88,18 @@ impl RunePin {
             .and_then(JsonValue::as_str)
             .ok_or_else(|| pin_field_err("is missing \"repo\""))?;
         if !git_rev::is_upstream_rune_url(repo) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{RUNE_PIN_FILE} \"repo\" is {repo}; expected {DEFAULT_REPO_URL}"
-            ));
+            )));
         }
         let rev = object
             .get("rev")
             .and_then(JsonValue::as_str)
             .ok_or_else(|| pin_field_err("is missing \"rev\""))?;
         if !is_full_git_sha(rev) {
-            return Err(format!(
+            return Err(invalid(format_args!(
                 "{RUNE_PIN_FILE} \"rev\" is not a full 40-character commit: {rev}"
-            ));
+            )));
         }
         let patches = object
             .get("required_patches")
@@ -509,4 +509,11 @@ pub(crate) fn combine_workspace_and_crate_if_needed(
         ws_doc.insert("dependencies", deps.clone());
     }
     Ok(ws_doc.to_string())
+}
+
+/// Builds an error message off the validation fast path.
+#[cold]
+#[inline(never)]
+fn invalid(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
 }
