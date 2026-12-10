@@ -16,9 +16,8 @@ fn map_entries(entries: &[PopupEntry], live: bool, open_sub: Option<&str>) -> Ve
             PopupEntry::Separator => MenuEntry::Separator,
             PopupEntry::Item(item) => {
                 let id = item.id().to_owned();
-                let title = item.title().to_owned();
-                let mut row_item = MenuItem::new(title.clone())
-                    .key(format!("fm-{id}"))
+                let mut row_item = MenuItem::new(item.title())
+                    .key(["fm-", id.as_str()].concat())
                     .disabled(!item.is_enabled());
                 if item.is_checked() {
                     row_item = row_item.checked(true);

@@ -161,10 +161,9 @@ impl Demo {
         if !g.live {
             return;
         }
-        // The first and last recent points, read without collecting: `last()` after `next()`
-        // is `Some` only when at least two points are recent.
+        // Taking opposite ends requires two distinct recent points.
         let mut recent = g.pts.iter().filter(|(t, _)| now - t < 0.1);
-        let v = match (recent.next(), recent.last()) {
+        let v = match (recent.next(), recent.next_back()) {
             (Some(a), Some(b)) => (b.1 - a.1) / ((b.0 - a.0) as f32).max(0.008),
             _ => 0.0,
         };

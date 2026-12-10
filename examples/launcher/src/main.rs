@@ -168,14 +168,12 @@ fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
     haystack.to_lowercase().contains(&needle.to_lowercase())
 }
 
-fn matches(query: &str) -> Vec<usize> {
-    (0..NOTES.len())
-        .filter(|&i| contains_ignore_case(NOTES[i].title, query))
-        .collect()
+fn matches(query: &str) -> impl Iterator<Item = usize> + '_ {
+    (0..NOTES.len()).filter(move |&i| contains_ignore_case(NOTES[i].title, query))
 }
 
 fn open_picked(s: &mut Launcher, tx: &mut Tx) {
-    let Some(&i) = matches(&s.query.text).get(s.picked) else { return };
+    let Some(i) = matches(&s.query.text).nth(s.picked) else { return };
     s.notes.update(move |n, ntx| n.select_note(i, ntx));
     s.notes.focus();
     s.query.clear();

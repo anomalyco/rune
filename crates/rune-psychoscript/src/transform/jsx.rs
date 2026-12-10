@@ -369,27 +369,26 @@ fn split_jsx_lines(raw: &str) -> Vec<&str> {
 /// Decodes standard JSX HTML character references (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`,
 /// `&nbsp;`, numeric `&#ddd;`, and hex `&#xhhh;`). Unknown references pass through unchanged.
 fn decode_jsx_entities(s: &str) -> Cow<'_, str> {
-    if !s.contains('&') {
-        return Cow::Borrowed(s);
-    }
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after = &rest[amp + 1..];
-        if let Some(semi) = after.find(';')
-            && semi <= 12
-            && let Some(ch) = decode_entity(&after[..semi])
-        {
+    let mut decoded = None;
+    let mut copied_until = 0;
+    for (amp, _) in s.match_indices('&') {
+        let after = &s[amp + 1..];
+        // Entity names are at most 12 bytes; the ASCII semicolon is a UTF-8 boundary.
+        let Some(semi) = after.bytes().take(13).position(|b| b == b';') else { continue };
+        if let Some(ch) = decode_entity(&after[..semi]) {
+            let out = decoded.get_or_insert_with(|| String::with_capacity(s.len()));
+            out.push_str(&s[copied_until..amp]);
             out.push(ch);
-            rest = &after[semi + 1..];
-            continue;
+            copied_until = amp + semi + 2;
         }
-        out.push('&');
-        rest = after;
     }
-    out.push_str(rest);
-    Cow::Owned(out)
+    match decoded {
+        Some(mut out) => {
+            out.push_str(&s[copied_until..]);
+            Cow::Owned(out)
+        }
+        None => Cow::Borrowed(s),
+    }
 }
 
 fn decode_entity(name: &str) -> Option<char> {

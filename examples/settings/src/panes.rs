@@ -171,12 +171,9 @@ fn font_picker(
             }
             let mut opt = rune_kit::ComboboxOption::new(fam.name(), fam.name());
             let n = fam.weights().len();
-            let weights = if n == 1 { "1 weight".to_owned() } else { format!("{n} weights") };
-            opt.detail = if !mono_only && fam.monospace() {
-                format!("Mono · {weights}")
-            } else {
-                weights
-            };
+            let prefix = if !mono_only && fam.monospace() { "Mono · " } else { "" };
+            let unit = if n == 1 { "weight" } else { "weights" };
+            opt.detail = format!("{prefix}{n} {unit}");
             opts.push(opt);
         }
         opts
