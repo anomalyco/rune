@@ -93,8 +93,8 @@ pub(in crate::runtime) struct ModalGeomCache {
 pub(in crate::runtime) struct ActiveModal {
     pub(in crate::runtime) index: usize,
     pub(in crate::runtime) host: Option<usize>,
-    pub(in crate::runtime) own: Vec<bool>,
-    pub(in crate::runtime) host_nodes: Option<Vec<bool>>,
+    pub(in crate::runtime) own: Box<[bool]>,
+    pub(in crate::runtime) host_nodes: Option<Box<[bool]>>,
     /// Ascending indices `j != index` in `own` qualifying as surface members (`above`,
     /// `takes_hit`, or `focus.enabled`). `index` itself is tested directly first.
     pub(in crate::runtime) surface_nodes: Vec<usize>,
@@ -108,7 +108,7 @@ pub(in crate::runtime) struct ActiveModal {
 /// Layers are ordered outermost-first; the last entry is the topmost active modal.
 pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
-    pub(in crate::runtime) members: Vec<bool>,
+    pub(in crate::runtime) members: Box<[bool]>,
     pub(in crate::runtime) has_window_modal: bool,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     pub(in crate::runtime) nodes_gen: u64,
@@ -580,24 +580,6 @@ impl ModalScope {
             paint_ranks.iter().find(|&&(k, _)| k == idx).map_or(idx, |&(_, pos)| pos)
         };
         let window_modal = pick_top_window_modal(nodes, &all, &paint_pos, &is_exiting, &is_unmounted);
-        let mut layers = Vec::new();
-        let (mut members, has_window_modal) = if let Some(w) = window_modal {
-            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
-            let surface_nodes = collect_surface_nodes(nodes, w, &own);
-            let members = own.clone();
-            layers.push(ActiveModal {
-                index: w,
-                host: None,
-                own,
-                host_nodes: None,
-                surface_nodes,
-                host_surface_nodes: Vec::new(),
-                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
-            });
-            (members, true)
-        } else {
-            (vec![true; nodes.len()], false)
-        };
         // Per host container, the last (topmost) mounted modal wins; process hosts outermost-first
         // (ascending DFS pre-order index) so enclosing whole-window or outer-host modals take
         // precedence over nested or occluded hosts.
@@ -612,7 +594,25 @@ impl ModalScope {
                 by_host.push((h, m));
             }
         }
-        by_host.sort_by_key(|&(h, _)| h);
+        by_host.sort_unstable_by_key(|&(h, _)| h);
+        let mut layers = Vec::with_capacity(usize::from(window_modal.is_some()) + by_host.len());
+        let (mut members, has_window_modal) = if let Some(w) = window_modal {
+            let own = build_own_mask(nodes, w, &is_exiting, &is_unmounted);
+            let surface_nodes = collect_surface_nodes(nodes, w, &own);
+            let members = own.clone();
+            layers.push(ActiveModal {
+                index: w,
+                host: None,
+                own: own.into_boxed_slice(),
+                host_nodes: None,
+                surface_nodes,
+                host_surface_nodes: Vec::new(),
+                geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
+            });
+            (members, true)
+        } else {
+            (vec![true; nodes.len()], false)
+        };
         for (h, m) in by_host {
             if !members[h] || !members[m] { continue; }
             let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
@@ -625,14 +625,14 @@ impl ModalScope {
             layers.push(ActiveModal {
                 index: m,
                 host: Some(h),
-                own,
-                host_nodes: Some(host_nodes),
+                own: own.into_boxed_slice(),
+                host_nodes: Some(host_nodes.into_boxed_slice()),
                 surface_nodes,
                 host_surface_nodes,
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        Some(Self { layers, members, has_window_modal, nodes_gen })
+        Some(Self { layers, members: members.into_boxed_slice(), has_window_modal, nodes_gen })
     }
 }
 
