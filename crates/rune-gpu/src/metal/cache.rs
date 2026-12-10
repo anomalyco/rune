@@ -26,6 +26,12 @@ use super::{Obj, send_sync};
 /// What a cache's data starts with, then the 32-byte key of the GPU and OS build it was made on.
 const MAGIC: &[u8; 8] = b"RUNEMPC1";
 
+#[derive(Debug, Default)]
+struct CachedData {
+    epoch: u64,
+    bytes: Option<Vec<u8>>,
+}
+
 #[derive(Debug)]
 pub(crate) struct PipelineCache {
     /// None only if Metal refused even an empty archive: pipelines are then made without one.
@@ -33,8 +39,11 @@ pub(crate) struct PipelineCache {
     /// The file the archive was loaded from, removed with the cache.
     file: Option<PathBuf>,
     key: [u8; 32],
-    /// What `get_data` returns until a pipeline adds to the archive; held while adding.
-    data: Mutex<Option<Vec<u8>>>,
+    /// Serializes `MTLBinaryArchive` mutation (`add`) against `serializeToURL_error` without
+    /// holding `data` across disk I/O or blocking post-serialize file reads and unlinks.
+    archive_lock: Mutex<()>,
+    /// Cached serialized payload and monotonic archive mutation epoch.
+    data: Mutex<CachedData>,
     /// Pipelines the archive lacked, for tests.
     #[cfg(test)]
     pub(super) misses: AtomicU64,
@@ -55,6 +64,21 @@ fn temp() -> PathBuf {
 
 fn url(path: &std::path::Path) -> Option<Retained<NSURL>> {
     Some(NSURL::fileURLWithPath(&NSString::from_str(path.to_str()?)))
+}
+
+/// Reads `path` directly behind `[MAGIC | key]` in a single pre-reserved buffer (including 1
+/// spare byte for `read_to_end`'s final EOF probe), avoiding a second allocation or `.concat()`.
+fn read_prefixed(path: &std::path::Path, key: &[u8; 32]) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    let header = MAGIC.len() + key.len();
+    let mut out = Vec::new();
+    out.try_reserve_exact(header.checked_add(len)?.checked_add(1)?).ok()?;
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(key);
+    file.read_to_end(&mut out).ok()?;
+    Some(out)
 }
 
 /// An archive over `bytes`, through the file it then reads from; None if Metal refuses them.
@@ -86,11 +110,33 @@ impl PipelineCache {
         let key = key(device);
         let archive = desc.data.and_then(|data| data.strip_prefix(MAGIC.as_slice())?.strip_prefix(key.as_slice()));
         if let Some((archive, file)) = archive.and_then(|bytes| load(device, bytes)) {
-            let data = desc.data.map(<[u8]>::to_vec);
-            return (PipelineCache { archive: Some(archive), file: Some(file), key, data: Mutex::new(data), #[cfg(test)] misses: AtomicU64::new(0) }, false);
+            let bytes = desc.data.map(<[u8]>::to_vec);
+            return (
+                PipelineCache {
+                    archive: Some(archive),
+                    file: Some(file),
+                    key,
+                    archive_lock: Mutex::new(()),
+                    data: Mutex::new(CachedData { epoch: 0, bytes }),
+                    #[cfg(test)]
+                    misses: AtomicU64::new(0),
+                },
+                false,
+            );
         }
         let archive = device.newBinaryArchiveWithDescriptor_error(&MTLBinaryArchiveDescriptor::new()).ok();
-        (PipelineCache { archive, file: None, key, data: Mutex::new(None), #[cfg(test)] misses: AtomicU64::new(0) }, desc.data.is_some())
+        (
+            PipelineCache {
+                archive,
+                file: None,
+                key,
+                archive_lock: Mutex::new(()),
+                data: Mutex::new(CachedData::default()),
+                #[cfg(test)]
+                misses: AtomicU64::new(0),
+            },
+            desc.data.is_some(),
+        )
     }
 
     /// Makes a pipeline through the archive: `archives` points the pipeline's descriptor at it,
@@ -108,8 +154,12 @@ impl PipelineCache {
             #[cfg(test)]
             self.misses.fetch_add(1, Ordering::Relaxed);
             let made = make(MTLPipelineOption::empty())?;
-            let mut data = self.data.lock();
-            if add(archive) { *data = None; }
+            let _archive_guard = self.archive_lock.lock();
+            if add(archive) {
+                let mut state = self.data.lock();
+                state.epoch += 1;
+                state.bytes = None;
+            }
             Ok(made)
         })
     }
@@ -117,15 +167,44 @@ impl PipelineCache {
 
 impl PipelineCacheInterface for PipelineCache {
     fn get_data(&self) -> Option<Vec<u8>> {
-        let archive = self.archive.as_ref()?;
-        let mut data = self.data.lock();
-        if data.is_none() {
-            let path = temp();
-            let bytes = url(&path).and_then(|url| archive.serializeToURL_error(&url).ok()).and_then(|()| std::fs::read(&path).ok());
-            std::fs::remove_file(&path).ok();
-            *data = bytes.map(|bytes| [MAGIC.as_slice(), &self.key, &bytes].concat());
+        enum Snap {
+            Cached(Vec<u8>),
+            Serialized(u64),
         }
-        data.clone()
+
+        let archive = self.archive.as_ref()?;
+        if let Some(cached) = self.data.lock().bytes.as_ref() {
+            return Some(cached.clone());
+        }
+        let path = temp();
+        let snap = objc2::rc::autoreleasepool(|_| -> Option<Snap> {
+            let u = url(&path)?;
+            let _archive_guard = self.archive_lock.lock();
+            let state = self.data.lock();
+            if let Some(cached) = state.bytes.as_ref() {
+                return Some(Snap::Cached(cached.clone()));
+            }
+            let epoch = state.epoch;
+            drop(state);
+            archive.serializeToURL_error(&u).ok()?;
+            Some(Snap::Serialized(epoch))
+        });
+        let snap_epoch = match snap {
+            Some(Snap::Cached(bytes)) => return Some(bytes),
+            Some(Snap::Serialized(epoch)) => epoch,
+            None => {
+                std::fs::remove_file(&path).ok();
+                return None;
+            }
+        };
+        let built = read_prefixed(&path, &self.key);
+        std::fs::remove_file(&path).ok();
+        let built = built?;
+        let mut state = self.data.lock();
+        if state.epoch == snap_epoch && state.bytes.is_none() {
+            state.bytes = Some(built.clone());
+        }
+        Some(built)
     }
 }
 

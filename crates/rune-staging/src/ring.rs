@@ -102,10 +102,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Option<Effect> {
 /// In `Burst` / `QuietCounting` states, evicts the smallest existing chunks so returning 1-2 MiB
 /// chunks displace stale 128 KiB chunks. In `SmallActive` state (`ACTIVE_SMALL_KEEP_BYTES`),
 /// prefers retaining smaller chunks so late large chunks never evict warm small chunks.
-pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State) {
+pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State, retired: &mut Vec<Chunk>) {
     let size = chunk.buffer.size();
     let keep_bytes = state.keep_bytes();
     if size > keep_bytes {
+        retired.push(chunk);
         return;
     }
     let mut kept: u64 = free.iter().map(|c| c.buffer.size()).sum();
@@ -127,16 +128,20 @@ pub(crate) fn insert_free(free: &mut Vec<Chunk>, chunk: Chunk, state: State) {
                 .min_by_key(|(_, c)| c.buffer.size())
                 .map_or(0, |(i, _)| i)
         };
-        kept -= free.remove(evict).buffer.size();
+        let dead = free.remove(evict);
+        kept -= dead.buffer.size();
+        retired.push(dead);
     }
     if free.len() < KEEP_CHUNKS && kept + size <= keep_bytes {
         free.push(chunk);
+    } else {
+        retired.push(chunk);
     }
 }
 
 /// Trims `free` to at most `max_chunks` chunks and `max_bytes` total bytes,
 /// retaining the smallest chunks first for typical next-frame uploads.
-pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64) {
+pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64, retired: &mut Vec<Chunk>) {
     if free.len() <= max_chunks
         && free.iter().map(|c| c.buffer.size()).sum::<u64>() <= max_bytes
     {
@@ -153,7 +158,7 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
         kept_bytes += size;
         keep_len += 1;
     }
-    free.truncate(keep_len);
+    retired.extend(free.drain(keep_len..));
 }
 
 /// Trims `free` and marks losing `active` normal chunks non-recyclable so the combined set of
@@ -161,7 +166,7 @@ pub(crate) fn trim_free(free: &mut Vec<Chunk>, max_chunks: usize, max_bytes: u64
 /// keeping the smallest chunks first (never evicting a warm smaller chunk in `free` to reserve
 /// budget for a strictly larger chunk in `active`; ties favor `active` so redundant stale `free`
 /// chunks drop immediately).
-pub(crate) fn trim_active_free(free: &mut Vec<Chunk>, active: &mut [Chunk], keep_bytes: u64) {
+pub(crate) fn trim_active_free(free: &mut Vec<Chunk>, active: &mut [Chunk], keep_bytes: u64, retired: &mut Vec<Chunk>) {
     free.sort_by_key(|c| c.buffer.size());
     let mut active_order: Vec<(u64, usize)> = active
         .iter()
@@ -198,7 +203,7 @@ pub(crate) fn trim_active_free(free: &mut Vec<Chunk>, active: &mut [Chunk], keep
             fi += 1;
         }
     }
-    free.truncate(fi);
+    retired.extend(free.drain(fi..));
     for &(_, idx) in &active_order[ai..] {
         active[idx].recyclable = false;
     }
