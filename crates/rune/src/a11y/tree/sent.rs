@@ -13,42 +13,54 @@ use accesskit::{
 };
 use rustc_hash::FxHasher;
 
+use super::super::key_index::NodeIx;
+
 /// Rare metadata stored out-of-line so leaf and static nodes keep a compact inline footprint.
 #[derive(Clone, Debug, PartialEq)]
 struct SentRare {
-    live_sig: Option<u64>,
     transform: Option<Affine>,
-    size_of_set: Option<usize>,
-    position_in_set: Option<usize>,
-    list_style: Option<ListStyle>,
-    row_count: Option<usize>,
-    row_index: Option<usize>,
     text_selection: Option<TextSelection>,
+    live_sig: u64,
+    size_of_set: Option<NodeIx>,
+    position_in_set: Option<NodeIx>,
+    row_count: Option<NodeIx>,
+    row_index: Option<NodeIx>,
+    list_style: Option<ListStyle>,
+    has_live_sig: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<SentRare>() <= 128);
 
 impl SentRare {
     const EMPTY: Self = Self {
-        live_sig: None,
         transform: None,
+        text_selection: None,
+        live_sig: 0,
         size_of_set: None,
         position_in_set: None,
-        list_style: None,
         row_count: None,
         row_index: None,
-        text_selection: None,
+        list_style: None,
+        has_live_sig: false,
     };
 
     #[inline]
     fn build(live_sig: Option<u64>, node: &AkNode) -> Self {
+        let (has_live_sig, live_sig) = match live_sig {
+            Some(s) => (true, s),
+            None => (false, 0),
+        };
         Self {
-            live_sig,
             transform: node.transform().copied(),
-            size_of_set: node.size_of_set(),
-            position_in_set: node.position_in_set(),
-            list_style: node.list_style(),
-            row_count: node.row_count(),
-            row_index: node.row_index(),
             text_selection: node.text_selection().copied(),
+            live_sig,
+            size_of_set: node.size_of_set().and_then(NodeIx::from_usize),
+            position_in_set: node.position_in_set().and_then(NodeIx::from_usize),
+            row_count: node.row_count().and_then(NodeIx::from_usize),
+            row_index: node.row_index().and_then(NodeIx::from_usize),
+            list_style: node.list_style(),
+            has_live_sig,
         }
     }
 
@@ -60,7 +72,7 @@ impl SentRare {
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.live_sig.is_none()
+        !self.has_live_sig
             && self.transform.is_none()
             && self.size_of_set.is_none()
             && self.position_in_set.is_none()
@@ -179,18 +191,23 @@ impl Sent {
 
     #[inline]
     pub(super) fn live_sig(&self) -> Option<u64> {
-        self.rare.as_deref().and_then(|r| r.live_sig)
+        self.rare
+            .as_deref()
+            .and_then(|r| r.has_live_sig.then_some(r.live_sig))
     }
 
     #[inline]
     pub(super) fn set_live_sig(&mut self, sig: Option<u64>) {
         match sig {
             Some(s) => {
-                self.rare.get_or_insert_with(|| Box::new(SentRare::EMPTY)).live_sig = Some(s);
+                let rare = self.rare.get_or_insert_with(|| Box::new(SentRare::EMPTY));
+                rare.live_sig = s;
+                rare.has_live_sig = true;
             }
             None => {
                 if let Some(rare) = self.rare.as_mut() {
-                    rare.live_sig = None;
+                    rare.live_sig = 0;
+                    rare.has_live_sig = false;
                     if rare.is_empty() {
                         self.rare = None;
                     }
@@ -208,12 +225,24 @@ impl Sent {
     #[inline]
     pub(super) fn apply_scroll_attrs(&self, built: &mut AkNode) {
         if let Some(r) = self.rare.as_deref() {
-            if let Some(size) = r.size_of_set { built.set_size_of_set(size); }
-            if let Some(pos) = r.position_in_set { built.set_position_in_set(pos); }
-            if let Some(ls) = r.list_style { built.set_list_style(ls); }
-            if let Some(rows) = r.row_count { built.set_row_count(rows); }
-            if let Some(row) = r.row_index { built.set_row_index(row); }
-            if built.text_selection().is_none() && let Some(sel) = r.text_selection {
+            if let Some(size) = r.size_of_set {
+                built.set_size_of_set(size.get());
+            }
+            if let Some(pos) = r.position_in_set {
+                built.set_position_in_set(pos.get());
+            }
+            if let Some(ls) = r.list_style {
+                built.set_list_style(ls);
+            }
+            if let Some(rows) = r.row_count {
+                built.set_row_count(rows.get());
+            }
+            if let Some(row) = r.row_index {
+                built.set_row_index(row.get());
+            }
+            if built.text_selection().is_none()
+                && let Some(sel) = r.text_selection
+            {
                 built.set_text_selection(sel);
             }
         }
@@ -232,7 +261,11 @@ impl Sent {
         self.children
             .len()
             .saturating_mul(std::mem::size_of::<AkId>())
-            .saturating_add(if self.rare.is_some() { std::mem::size_of::<SentRare>() } else { 0 })
+            .saturating_add(if self.rare.is_some() {
+                std::mem::size_of::<SentRare>()
+            } else {
+                0
+            })
     }
 
     #[cfg(test)]
@@ -244,7 +277,9 @@ impl Sent {
     #[cfg(test)]
     #[inline]
     pub(super) fn rare_ptr(&self) -> Option<*const ()> {
-        self.rare.as_deref().map(|r| std::ptr::from_ref(r).cast::<()>())
+        self.rare
+            .as_deref()
+            .map(|r| std::ptr::from_ref(r).cast::<()>())
     }
 
     #[cfg(test)]
@@ -288,7 +323,10 @@ struct DualHasher {
 impl DualHasher {
     #[inline]
     fn new() -> Self {
-        Self { a: FxHasher::default(), b: 0x9e37_79b9_7f4a_7c15 }
+        Self {
+            a: FxHasher::default(),
+            b: 0x9e37_79b9_7f4a_7c15,
+        }
     }
 
     #[inline]
@@ -422,7 +460,10 @@ impl DualHasher {
                 self.write_u8(1);
                 self.write_u8(d.style as u8);
                 self.write_u32(u32::from_le_bytes([
-                    d.color.red, d.color.green, d.color.blue, d.color.alpha,
+                    d.color.red,
+                    d.color.green,
+                    d.color.blue,
+                    d.color.alpha,
                 ]));
             }
             None => self.write_u8(0),
