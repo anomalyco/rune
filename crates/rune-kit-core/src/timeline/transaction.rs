@@ -359,7 +359,7 @@ fn validate_overlaps(
         if track.allow_overlap {
             return None;
         }
-        let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
+        let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::with_capacity(clips.len());
         for (idx, c) in clips.iter().enumerate() {
             let (tid, start, end) = if c.id == primary.clip_id {
                 (&primary.after_track_id, primary.after_start, primary.after_end())
@@ -385,7 +385,7 @@ fn validate_overlaps(
         touched_tracks.insert(&d.after_track_id);
     }
 
-    let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::new();
+    let mut intervals: Vec<(Frame, Frame, usize, &ClipId)> = Vec::with_capacity(clips.len());
     for track_id in touched_tracks {
         let Some(track) = tracks.iter().find(|t| &t.id == track_id) else {
             continue;

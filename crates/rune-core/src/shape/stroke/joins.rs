@@ -179,15 +179,20 @@ pub(super) fn collapse_collinear_vertices(clean: &mut Vec<[f64; 2]>, closed: boo
     clean.truncate(write);
 
     if closed {
-        while clean.len() >= 3 {
+        // Advance a head index instead of `remove(0)`, which shifts the whole tail per drop.
+        let mut head = 0usize;
+        while clean.len() - head >= 3 {
             let n = clean.len();
-            if is_collinear_forward_interior(clean[n - 2], clean[n - 1], clean[0]) {
+            if is_collinear_forward_interior(clean[n - 2], clean[n - 1], clean[head]) {
                 clean.pop();
-            } else if is_collinear_forward_interior(clean[n - 1], clean[0], clean[1]) {
-                clean.remove(0);
+            } else if is_collinear_forward_interior(clean[n - 1], clean[head], clean[head + 1]) {
+                head += 1;
             } else {
                 break;
             }
+        }
+        if head > 0 {
+            clean.drain(..head);
         }
     }
 }

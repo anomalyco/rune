@@ -247,7 +247,7 @@ impl Kit {
         override_fill: Option<Color>,
     ) -> El {
         let b = self.popup_backdrop();
-        let sigma = override_sigma.map(non_neg).unwrap_or(b.sigma);
+        let sigma = override_sigma.map_or(b.sigma, non_neg);
         let fill = override_fill.or(b.fill).unwrap_or_else(|| {
             if b.fill_alpha >= 1.0 {
                 base_fill

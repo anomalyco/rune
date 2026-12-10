@@ -116,17 +116,22 @@ impl PartialEq for PromisedFile {
 impl PromisedFile {
     /// Promises a file named `name` (sanitized to a safe leaf filename) whose contents are written
     /// to the destination path supplied to `write` when the user drops the drag.
+    #[inline]
     pub fn new(
         name: impl AsRef<str>,
         write: impl FnOnce(&Path) -> io::Result<()> + Send + 'static,
     ) -> Self {
+        Self::new_owned(name.as_ref(), Box::new(write))
+    }
+
+    fn new_owned(name: &str, write: WriteFn) -> Self {
         Self {
-            name: sanitize_promise_name(name.as_ref()),
+            name: sanitize_promise_name(name),
             mime: None,
             size_hint: None,
             inner: Arc::new(PromiseInner {
                 slot: Mutex::new(PromiseSlot::Ready {
-                    write: Box::new(write),
+                    write,
                     on_error: None,
                 }),
                 ready: Condvar::new(),

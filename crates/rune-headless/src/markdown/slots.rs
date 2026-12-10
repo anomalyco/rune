@@ -86,12 +86,17 @@ pub fn aria_markdown_heading(el: El, level: u8) -> El {
 /// Decorates `el` as a WAI-ARIA `checkbox` representing a GFM task (`Open` = unchecked, `Active` =
 /// mixed/indeterminate, `Done` = checked). Read-only tasks are marked `aria-disabled` and
 /// non-focusable; interactive tasks are focusable.
+#[inline]
 pub fn aria_markdown_task(
     el: El,
     state: MarkdownTaskState,
     label: impl Into<String>,
     interactive: bool,
 ) -> El {
+    aria_markdown_task_owned(el, state, label.into(), interactive)
+}
+
+fn aria_markdown_task_owned(el: El, state: MarkdownTaskState, label: String, interactive: bool) -> El {
     let mut e = el.role("checkbox").label(label).focusable(interactive);
     e = match state {
         MarkdownTaskState::Open => e.checked(false),
