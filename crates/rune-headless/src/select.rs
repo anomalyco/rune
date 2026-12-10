@@ -195,7 +195,7 @@ pub struct SelectOptionState<'a> {
 
 /// Standard option element key for a keyed [`Select`]: `{select_key}-option-{option_id}`.
 pub fn select_option_key(select_key: &str, option_id: &str) -> String {
-    format!("{select_key}-option-{option_id}")
+    [select_key, "-option-", option_id].concat()
 }
 
 /// Previous or next enabled option in `options` (`(id, disabled)` pairs) while a select is

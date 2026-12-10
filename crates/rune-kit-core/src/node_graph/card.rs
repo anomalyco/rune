@@ -20,12 +20,12 @@ const PORT_HIT_SIZE: f32 = 18.0;
 
 /// Element key assigned to a mounted node wrapper inside a [`NodeGraph`](super::NodeGraph).
 pub fn node_el_key(graph_key: &str, node_id: &GraphNodeId) -> String {
-    format!("{graph_key}:node:{node_id}")
+    [graph_key, ":node:", node_id.as_str()].concat()
 }
 
 /// Element key assigned to a mounted port handle inside a [`NodeGraph`](super::NodeGraph).
 pub fn port_el_key(graph_key: &str, node_id: &GraphNodeId, port_id: &GraphPortId) -> String {
-    format!("{graph_key}:port:{node_id}:{port_id}")
+    [graph_key, ":port:", node_id.as_str(), ":", port_id.as_str()].concat()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -226,7 +226,7 @@ fn build_port_el<S: 'static>(
         .key(port_el_key(&shared.graph_key, &node.id, &port.id))
         .role("button")
         .role_description("connection port")
-        .label(format!("{} {} port", port.label, dir_name))
+        .label([port.label.as_str(), " ", dir_name, " port"].concat())
         .description(description)
         .absolute(anchor[0] - PORT_HIT_SIZE * 0.5, anchor[1] - PORT_HIT_SIZE * 0.5)
         .size(PORT_HIT_SIZE, PORT_HIT_SIZE)
@@ -458,7 +458,7 @@ fn default_node_card(node: &GraphNode, selected: bool, dragging: bool, k: &Kit) 
             continue;
         }
         let caption = match &port.data_type {
-            Some(dt) if w >= 180.0 => format!("{} ({dt})", port.label),
+            Some(dt) if w >= 180.0 => [port.label.as_str(), " (", dt.as_str(), ")"].concat(),
             _ => port.label.clone(),
         };
         let label_el = port_caption_el(port.side, caption, [lx, ly], [w, h], label_max_w, k);

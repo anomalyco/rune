@@ -158,7 +158,7 @@ impl ScrollBar for El {
     }
 
     fn scroll_bar_hover(self, viewport_key: &str) -> El {
-        let area_seg = rune::path_segment(&format!("{viewport_key}-scroll-area"));
+        let area_seg = rune::path_segment(&[viewport_key, "-scroll-area"].concat());
         self.bind_path(move |scope, patch| {
             let bars = bar_map();
             let scope = scope.to_owned();
@@ -203,7 +203,7 @@ fn bars_for_hover(slot: &RefCell<BarMap>, scope: &str, area_seg: &str) -> [Optio
             }
         }
         if let Some((path, bar)) = mounted.or(any) {
-            let horiz = bars.get(&format!("{path}#x")).cloned();
+            let horiz = bars.get(&[path, "#x"].concat()).cloned();
             return [Some(bar.clone()), horiz];
         }
         cur = prefix.rsplit_once('/').map(|(parent, _)| parent);
@@ -370,7 +370,7 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
     let viewport = viewport.bind_path(move |viewport_path, patch| {
         let area_path = viewport_path.rsplit_once('/').map_or("", |(p, _)| p);
         let v_watch = kept(area_path);
-        let h_watch = kept(&format!("{area_path}#x"));
+        let h_watch = kept(&[area_path, "#x"].concat());
         patch.on_scroll_offset(move |at| {
             let mut drawn = at;
             drawn.viewport = at.drawn;
@@ -382,7 +382,7 @@ fn attach_xy(vertical: ScrollBarStyle, horizontal: ScrollBarStyle, key: &str, ou
     outer
         .bind_path(move |area_path, patch| {
             let v_bar = kept(area_path);
-            let h_bar = kept(&format!("{area_path}#x"));
+            let h_bar = kept(&[area_path, "#x"].concat());
             let (cv, ch) = resolve_corners(v_bar.pos.get(), &vertical, &horizontal);
             v_bar.restyle_with_corner(vertical, cv);
             h_bar.restyle_with_corner(horizontal, ch);

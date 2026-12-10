@@ -46,11 +46,11 @@ fn rubber_band(excess: f32, limit: f32) -> f32 {
 }
 
 /// Standard sheet panel sub-element key: `{key}-sheet`.
-pub fn sheet_key(key: &str) -> String { format!("{key}-sheet") }
+pub fn sheet_key(key: &str) -> String { [key, "-sheet"].concat() }
 /// Standard sheet layer container sub-element key: `{key}-layer`.
-pub fn sheet_layer_key(key: &str) -> String { format!("{key}-layer") }
+pub fn sheet_layer_key(key: &str) -> String { [key, "-layer"].concat() }
 /// Standard sheet grabber handle sub-element key: `{key}-grabber`.
-pub fn sheet_grabber_key(key: &str) -> String { format!("{key}-grabber") }
+pub fn sheet_grabber_key(key: &str) -> String { [key, "-grabber"].concat() }
 
 /// Resting height stop for a bottom sheet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]

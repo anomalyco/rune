@@ -101,7 +101,7 @@ pub(super) struct Place {
 
 /// The hover group a tab shares with the separator after it (`Place::separator` of the next).
 fn hover_key(list_key: &str, id: &str) -> String {
-    format!("{list_key}-hover-{id}")
+    [list_key, "-hover-", id].concat()
 }
 
 /// The tab, and while it's torn out of a layered strip, its copy floating over the window: a tab
@@ -220,7 +220,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     let shift = st.drag.tab_shift(at.index, at.unit, vertical);
     let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
-    let mut slot = el().key(format!("t-{id}"));
+    let mut slot = el().key(["t-", id.as_str()].concat());
     let detail = item.help_detail.as_deref().filter(|d| !d.is_empty());
     match item.help {
         Some(h) if !h.is_empty() => slot = slot.help(h),
@@ -279,11 +279,11 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let ghost = if torn && st.layered && !st.drag.handed_off() {
         let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or_else(|| k.text_size(224.0));
         if group_torn {
-            Some(el().key(format!("gm-{id}")).size(w, h).child(pill.clone()).a11y_hidden())
+            Some(el().key(["gm-", id.as_str()].concat()).size(w, h).child(pill.clone()).a11y_hidden())
         } else {
-            let float = el().key(format!("{}-ghost", st.list_key)).size(w, h).child(pill.clone()).a11y_hidden();
+            let float = el().key([st.list_key.as_str(), "-ghost"].concat()).size(w, h).child(pill.clone()).a11y_hidden();
             // Over the tab's own place, then wherever the pointer takes it.
-            let float = float.anchored(format!("{}-anchor", st.list_key), rune::Side::Bottom, rune::Align::Start, -h);
+            let float = float.anchored([st.list_key.as_str(), "-anchor"].concat(), rune::Side::Bottom, rune::Align::Start, -h);
             Some(lift(float.offset(shift[0], shift[1]).offset_motion(Anim::INSTANT)))
         }
     } else {
@@ -294,16 +294,16 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     if vertical {
         // The row as drawn, without the half gaps the slot reaches into: what a card beside the
         // tab lines up with, as a web hover card's `right-start` does with its trigger.
-        slot = slot.child(el().key(format!("t-{id}-pill")).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
+        slot = slot.child(el().key(["t-", id.as_str(), "-pill"].concat()).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
     }
     if tab_lifted && torn && bind.has_access() {
         // The pill's place, under a key no other strip uses: the floating copy's anchor, and,
         // mounted as the tab tears out, where it reports its width for the copy.
-        let place = el().key(format!("{}-anchor", st.list_key)).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden();
+        let place = el().key([st.list_key.as_str(), "-anchor"].concat()).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden();
         slot = slot.child(bind.bind_torn_anchor(place));
     }
     if let Some(prefix) = &st.matched {
-        slot = slot.matched(format!("{prefix}-{id}")).matched_crop();
+        slot = slot.matched([prefix.as_str(), "-", id.as_str()].concat()).matched_crop();
     }
     if lifted {
         // It follows the pointer exactly, over its neighbours.
