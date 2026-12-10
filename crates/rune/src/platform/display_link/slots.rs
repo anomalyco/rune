@@ -1,8 +1,12 @@
+//! Display-link slot updates, frame admission, and transitions between active and idle pacing.
+
 use std::sync::Arc;
 
 use winit::window::Window;
 
+use super::backend::{NativeBackend, resolve_tick};
 use super::{DisplayLink, Opportunity};
+use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_is_fresh_for_scroll};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -107,6 +111,201 @@ impl DisplayLink {
                 *slot = None;
             }
             false
+        }
+    }
+
+    /// Starts or resumes the link into `Active`; false if Core Video refused `CVDisplayLinkStart`
+    /// or this handle is already broken/detached.
+    pub(crate) fn start(&mut self) -> bool {
+        if !self.attachment.is_attached() {
+            return false;
+        }
+        self.sync_period();
+        for effect in self.core.start() {
+            match effect {
+                LinkEffect::StartLink => match self.backend.as_ref().map(NativeBackend::is_ca) {
+                    Some(true) => {
+                        self.callback.arm_active();
+                        // Refresh power/thermal (when due) and sync CAFrameRateRange BEFORE
+                        // unpausing so the very first tick fires at the right cadence.
+                        let now = crate::time::now();
+                        if power_poll_due(self.last_power_check, now) {
+                            self.refresh_power_state(now);
+                        } else {
+                            self.sync_promotion(now);
+                        }
+                        if let Some(backend) = &mut self.backend {
+                            backend.unpause_ca();
+                        }
+                        self.wake_signal.set_hw_running(true);
+                    }
+                    Some(false) => {
+                        self.callback.arm_active();
+                        let status = self
+                            .backend
+                            .as_ref()
+                            .and_then(NativeBackend::start_cv)
+                            .unwrap_or(-1);
+                        if status != 0 {
+                            self.record_attachment_failure("start", status);
+                            return false;
+                        }
+                        self.wake_signal.set_hw_running(true);
+                        self.refresh_power_state(crate::time::now());
+                    }
+                    None => {
+                        self.record_attachment_failure("start", -1);
+                        return false;
+                    }
+                },
+                LinkEffect::ResumeActive => {
+                    self.callback.arm_active();
+                    self.sync_promotion(crate::time::now());
+                }
+                LinkEffect::ArmCoast { .. } | LinkEffect::StopLink | LinkEffect::WakeToStop => {}
+            }
+        }
+        true
+    }
+
+    /// Arms one-shot urgent admission so the next frame may bypass `Opportunity::Wait` once.
+    /// Duplicate calls before the next frame coalesce into a single admission.
+    pub(crate) fn admit_once(&mut self) {
+        self.core.admit_once();
+    }
+
+    /// Consumes any pending one-shot urgent admission when a frame draws without `next_frame`.
+    pub(crate) fn consume_urgent(&mut self) {
+        let _ = self.core.take_urgent();
+    }
+
+    /// Whether a one-shot urgent admission is currently armed.
+    pub(crate) fn is_urgent(&self) -> bool {
+        self.core.is_urgent()
+    }
+
+    /// Claims one display opportunity: a tick and its target presentation time, or at once
+    /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
+    /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
+    fn next_frame_with_retry(
+        &mut self,
+        slot_retry: Option<(Option<Instant>, bool)>,
+    ) -> Opportunity {
+        self.last_claim = None;
+        let was_coasting = !self.core.paced();
+        if !self.start() {
+            let _ = self.core.take_urgent();
+            return Opportunity::Now;
+        }
+        let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
+        let now = crate::time::now();
+        if power_poll_due(self.last_power_check, now) {
+            self.refresh_power_state(now);
+        }
+        self.sync_period();
+        let precise_scroll = self.core.is_precise_scrolling(now);
+        let hw_period = self.core.hw_period();
+        let (tick, stale_tick) = resolve_tick(
+            self.backend.as_ref(),
+            now,
+            raw_target,
+            raw_fired,
+            self.callback.host_frequency,
+            |age, lead| {
+                tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll)
+            },
+        );
+        let rollback = self.core.rollback_snapshot();
+        let (opportunity, skip) = match slot_retry {
+            Some((retry_target, retry_urgent)) => {
+                self.core
+                    .claim_slot_retry(tick, stale_tick, now, retry_target, retry_urgent)
+            }
+            None => self.core.claim_with_skip(tick, stale_tick, now),
+        };
+        if opportunity.target().is_some() {
+            self.last_claim = Some((rollback, consumed));
+        }
+        #[cfg(feature = "frame-profile")]
+        if let Some(reason) = skip {
+            crate::frame::live_log::pacing_skip(reason);
+        }
+        #[cfg(not(feature = "frame-profile"))]
+        let _ = skip;
+        self.sync_promotion(now);
+        opportunity
+    }
+
+    /// Rolls back the tentative claim from `next_frame_slot` when a quiet `DisplayTick` produced
+    /// no visual change and skipped acquiring/presenting a drawable.
+    pub(crate) fn unclaim(&mut self) {
+        if let Some((rollback, consumed)) = self.last_claim.take() {
+            self.core.unclaim(rollback);
+            if let Some((seq, prev)) = consumed {
+                self.callback.unconsume(seq, prev);
+            }
+        }
+    }
+
+    /// On macOS 14+ (`CADisplayLink` on `NSRunLoop.mainRunLoop`), pauses immediately so settling
+    /// idle produces zero main-thread coasting wakeups and drops any ProMotion vote at once
+    /// (`setPaused:` is an in-process run-loop toggle without `CVDisplayLink` thread-start latency).
+    ///
+    /// On macOS 12–13 (`CVDisplayLink`), keeps the background thread coasting briefly (~150 ms)
+    /// with zero draws and zero presents while dropping any ProMotion vote immediately. A stopped
+    /// link stays stopped.
+    pub(crate) fn coast(&mut self) {
+        self.last_claim = None;
+        self.sync_period();
+        if self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
+            // Step `LinkEvent::CoastImmediate` without clearing pacing history (`last_tick`,
+            // `precise_scroll_until`, `drain`, `urgent`) or any unclaimed fresh tick snapshot so
+            // resuming on the next input, scroll, or animation paces cleanly on frame 0.
+            for effect in self.core.coast_immediate() {
+                if effect == LinkEffect::StopLink {
+                    self.stop_backend();
+                    self.wake_signal.set_hw_running(false);
+                    self.callback.pause_stopped();
+                }
+            }
+            return;
+        }
+        for effect in self.core.coast() {
+            if let LinkEffect::ArmCoast { ticks_left } = effect {
+                self.callback.arm_coast(ticks_left);
+            }
+        }
+        self.sync_promotion(crate::time::now());
+    }
+
+    /// Stops a coasting link once its keep-alive tick budget hits zero (zero redraws).
+    pub(crate) fn stop_expired(&mut self) -> bool {
+        let expired = self.callback.coast_expired();
+        let mut stopped = false;
+        for effect in self.core.stop_if_expired(expired) {
+            if effect == LinkEffect::StopLink {
+                self.stop_backend();
+                self.wake_signal.set_hw_running(false);
+                self.callback.reset();
+                stopped = true;
+            }
+        }
+        stopped
+    }
+
+    /// Hard-stops the link immediately (occlusion, hide, minimize, backoff, zero resize,
+    /// prewarm, device loss, or drop).
+    pub(crate) fn stop(&mut self) {
+        self.last_claim = None;
+        for effect in self.core.stop() {
+            if effect == LinkEffect::StopLink {
+                self.stop_backend();
+            }
+        }
+        self.wake_signal.set_hw_running(false);
+        self.callback.reset();
+        if let Some(backend) = &mut self.backend {
+            backend.clear_cv_promotion();
         }
     }
 }
