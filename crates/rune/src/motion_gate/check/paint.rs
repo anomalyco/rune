@@ -2,8 +2,20 @@
 //! blurs, shadow, effect payload, image and place in the paint order, and how far apart two
 //! frames of it look.
 
+use std::sync::Arc;
+
 use crate::color::{Color, over};
 use crate::el::motion::MotionIntent;
+
+/// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on one
+/// node, for `pixel-jitter`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphProbe {
+    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]`.
+    pub bounds: [f32; 4],
+    /// Per-glyph `[x, y]` device-pixel origins in emission order.
+    pub origins: Arc<[[f32; 2]]>,
+}
 
 /// Colours an element paints, in linear RGBA (`C_*` index them).
 pub const COLORS: usize = 6;
@@ -57,9 +69,9 @@ pub struct Paint {
     pub exact_px: Option<[f32; 4]>,
     /// Snapped painted box edges `[x0, y0, x1, y1]` in device px, for `pixel-jitter`.
     pub box_px: Option<[f32; 4]>,
-    /// Device-pixel bounding box `[min_x0, min_y0, max_x1, max_y1]`, count, and per-glyph
-    /// position hash of emitted non-apron `KIND_GLYPH` instances on this node, for `pixel-jitter`.
-    pub glyph_px: Option<([f32; 4], u32, u64)>,
+    /// Device-pixel bounds and per-glyph origins of emitted non-apron `KIND_GLYPH` instances on
+    /// this node, for `pixel-jitter`.
+    pub glyph_px: Option<GlyphProbe>,
 }
 
 impl Default for Paint {
