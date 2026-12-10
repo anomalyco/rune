@@ -107,6 +107,20 @@ impl<S: 'static> DiffView<S> {
         self
     }
 
+    /// Called when the virtual list's visible row range changes while scrolling or resizing
+    /// (after [`DiffState::visible_rows`] updates). Return `true` only when view state changed.
+    pub fn on_visible_rows(mut self, f: impl Fn(&mut S, Range<usize>) -> bool + 'static) -> Self {
+        self.handlers.on_visible_rows = Some(Rc::new(f));
+        self
+    }
+
+    /// Observe the diff viewport's scroll position on every scroll and resize frame before paint
+    /// to drive [`rune::Live`] values with zero view rebuilds.
+    pub fn on_scroll_offset(mut self, f: impl Fn(ScrollPos) + 'static) -> Self {
+        self.scroll_offset = Some(Rc::new(f));
+        self
+    }
+
     /// Draws kit scroll bars on the diff's viewport using [`ScrollBarStyle::from_kit`] when `on`
     /// is true, following [`rune::system_scroll_bars`]. When lines are unwrapped (unified or
     /// split), both vertical and horizontal bars are attached; when lines wrap, only a vertical
