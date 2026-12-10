@@ -380,8 +380,8 @@ impl RuntimeCore {
 
         let reuse_text = scratch.reuse_text_layouts();
         let mut any_kept = false;
+        scratch.released_text.clear();
         for attempt in 0..2 {
-            scratch.released_text.clear();
             let nodes = &mut all_nodes[..present_len];
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {

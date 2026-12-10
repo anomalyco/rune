@@ -69,8 +69,8 @@ struct LineMetricsSnap {
     advance: u32,
     offset: u32,
     baseline: u32,
-    min_coord: u32,
-    max_coord: u32,
+    block_min_coord: u32,
+    block_max_coord: u32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -107,8 +107,8 @@ fn snapshot_text_parity(n: &super::Node) -> TextNodeParity {
                         advance: m.advance.to_bits(),
                         offset: m.offset.to_bits(),
                         baseline: m.baseline.to_bits(),
-                        min_coord: m.min_coord.to_bits(),
-                        max_coord: m.max_coord.to_bits(),
+                        block_min_coord: m.block_min_coord.to_bits(),
+                        block_max_coord: m.block_max_coord.to_bits(),
                     });
                 }
             }

@@ -158,10 +158,25 @@ pub(super) fn take_layout_cx_resets() -> usize {
 }
 
 #[inline]
-fn retain_shapes<S>(shapes: &mut std::collections::HashMap<u64, u64, S>, layouts: &Cache<Rc<Layout<Ink>>>) {
+fn retain_shapes<S: std::hash::BuildHasher>(shapes: &mut std::collections::HashMap<u64, u64, S>, layouts: &Cache<Rc<Layout<Ink>>>) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
+    let before = shapes.len();
     shapes.retain(|_, key| layouts.contains_key(key));
+    // Repoint any evicted `shapes[shape]` to a surviving layout (preferring definite over repeat probe).
+    if shapes.len() < before && layouts.len() > 0 {
+        for (&key, entry) in layouts.iter() {
+            if entry.shape == 0 { continue; }
+            match shapes.entry(entry.shape) {
+                std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(key); }
+                std::collections::hash_map::Entry::Occupied(mut slot) => {
+                    if !entry.is_repeat_probe() && layouts.get(slot.get()).is_some_and(Entry::is_repeat_probe) {
+                        slot.insert(key);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Where a layout [`TextSystem::layout_keyed`] makes is kept.
@@ -736,3 +751,34 @@ impl TextSystem {
 #[cfg(test)]
 #[path = "cache_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod shape_fallback_tests {
+    use std::rc::Rc;
+    use crate::{TextStyle, TextSystem};
+
+    #[test]
+    fn evicting_definite_layout_repoints_shapes_to_surviving_repeat_probe() {
+        let mut text = TextSystem::default();
+        let style = TextStyle::new(14.0, 400.0);
+        let sample = "Definite layout evicted while repeat MaxContent probe survives must still re-break without shaping from scratch.";
+        drop(text.layout_rich(sample, &[], style, 1.0, Some(240.0)));
+        text.end_commit();
+        let probe = text.layout_rich(sample, &[], style, 1.0, None);
+        assert_eq!((probe.len(), text.shaped, text.cached_layout_count()), (1, 1, 2));
+        drop(probe);
+        text.end_commit();
+        text.rest();
+        assert_eq!((text.cached_layout_count(), text.shapes.len()), (1, 1));
+        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+        let rebroken_before = text.rebroken;
+        let def_b = text.layout_rich(sample, &[], style, 1.0, Some(180.0));
+        let ptr_b = Rc::as_ptr(&def_b);
+        assert!(def_b.len() > 1);
+        assert_eq!((text.shaped, text.rebroken), (1, rebroken_before + 1));
+        drop(def_b);
+        text.end_commit();
+        let def_c = text.layout_rich(sample, &[], style, 1.0, Some(140.0));
+        assert_eq!((Rc::as_ptr(&def_c), text.shaped), (ptr_b, 1));
+    }
+}
