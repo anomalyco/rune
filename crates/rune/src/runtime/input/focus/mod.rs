@@ -244,7 +244,8 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 
 /// Node `j` is node `i` or inside it.
 pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
-    let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
+    let (Some(nj), Some(ni)) = (nodes.get(j), nodes.get(i)) else { return false };
+    let (p, root) = (nj.path.as_str(), ni.path.as_str());
     p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
 }
 

@@ -29,7 +29,8 @@ impl RuntimeCore {
     /// Whether the focused element (including a scrolled-out virtual input) is `layer` or inside it.
     pub(in crate::runtime) fn focus_inside_layer(&self, layer: usize) -> bool {
         let Some(p) = self.kbd.focus.path() else { return false };
-        let root = self.tree.nodes[layer].path.as_str();
+        let Some(node) = self.tree.nodes.get(layer) else { return false };
+        let root = node.path.as_str();
         p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
     }
 

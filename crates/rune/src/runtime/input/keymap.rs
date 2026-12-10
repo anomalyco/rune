@@ -364,10 +364,12 @@ impl RuntimeCore {
     /// Active focus chain ordered **innermost-to-root**, bounded by modal/inert reachability and
     /// `layer_scope`.
     fn keymap_focus_chain(&self, layer_scope: Option<usize>) -> Vec<usize> {
-        if self.tree.nodes.is_empty() {
+        let len = self.tree.nodes.len();
+        if len == 0 {
             return Vec::new();
         }
-        let start = if let Some(i) = self.focused_index() {
+        let layer_scope = layer_scope.filter(|&l| l < len);
+        let start = if let Some(i) = self.focused_index().filter(|&i| i < len) {
             (self.allowed(i) && !self.subtree_exiting(i)).then_some(i)
         } else if self.focused_input().is_some() {
             self.kbd.focus.path().and_then(|path| {
@@ -376,33 +378,42 @@ impl RuntimeCore {
                     |p| p.rsplit_once('/').map(|(head, _)| head),
                 )
                 .find_map(|p| self.node_index(p))
-                .filter(|&anc| self.allowed(anc) && !self.subtree_exiting(anc))
+                .filter(|&anc| anc < len && self.allowed(anc) && !self.subtree_exiting(anc))
             })
         } else {
             self.active_modal()
+                .filter(|&i| i < len)
                 .or_else(|| {
                     let root = self.app_root();
-                    (root < self.tree.nodes.len()).then_some(root)
+                    (root < len).then_some(root)
                 })
                 .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
         };
         let Some(start) = start else { return Vec::new() };
-        std::iter::successors(Some(start), |&j| self.tree.nodes[j].parent())
-            .take_while(|&j| {
-                self.allowed(j)
-                    && !self.subtree_exiting(j)
-                    && layer_scope.is_none_or(|l| self.node_inside_layer(j, l))
-            })
-            .collect()
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        while let Some(j) = cur {
+            if j >= len
+                || !self.allowed(j)
+                || self.subtree_exiting(j)
+                || !layer_scope.is_none_or(|l| self.node_inside_layer(j, l))
+                || chain.contains(&j)
+            {
+                break;
+            }
+            chain.push(j);
+            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+        }
+        chain
     }
 
     /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
     fn resolve_chain_contexts(&self, chain: &[usize]) -> (KeyContext, Vec<KeyContext>) {
         let mut inner_to_root: Vec<&KeyContext> = Vec::new();
         for &j in chain {
-            if let Some(ctx) = self.tree.nodes[j]
-                .handlers
-                .get()
+            if let Some(ctx) = self.tree.nodes
+                .get(j)
+                .and_then(|n| n.handlers.get())
                 .and_then(|h| h.keymap.as_deref())
                 .map(|k| &k.context)
                 .filter(|c| !c.is_empty())
@@ -421,7 +432,7 @@ impl RuntimeCore {
         PendingScope {
             focus_gen: self.kbd.focus_gen,
             focus_path: self.kbd.focus.owned(),
-            layer_path: layer_scope.map(|l| self.tree.nodes[l].path.to_string()),
+            layer_path: layer_scope.and_then(|l| self.tree.nodes.get(l)).map(|n| n.path.to_string()),
             modal_top: self.kbd.modal_focus.top().map(str::to_owned),
             context,
         }
@@ -441,9 +452,9 @@ impl RuntimeCore {
         let chain = self.keymap_focus_chain(self.active_layer_scope());
         chain.into_iter().any(|j| {
             !self.node_disabled(j)
-                && self.tree.nodes[j]
-                    .handlers
-                    .get()
+                && self.tree.nodes
+                    .get(j)
+                    .and_then(|n| n.handlers.get())
                     .and_then(|h| h.keymap.as_deref())
                     .is_some_and(|k| k.handler_for(id).is_some())
         })
@@ -460,7 +471,7 @@ impl RuntimeCore {
             if self.node_disabled(j) {
                 continue;
             }
-            if let Some(spec) = self.tree.nodes[j].handlers.get().and_then(|h| h.keymap.as_deref()) {
+            if let Some(spec) = self.tree.nodes.get(j).and_then(|n| n.handlers.get()).and_then(|h| h.keymap.as_deref()) {
                 for entry in &spec.actions {
                     available_actions.push(entry.id.clone());
                 }
@@ -500,3 +511,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "keymap_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "keymap/focus_chain_tests.rs"]
+mod focus_chain_tests;

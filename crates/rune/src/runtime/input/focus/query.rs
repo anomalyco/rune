@@ -53,19 +53,20 @@ impl focus_machine::KeyboardState {
     /// Input may reach node `i`: it's outside any `El::inert` subtree and not behind a modal.
     #[inline]
     pub(in crate::runtime) fn allowed(&self, nodes: &[Node], i: usize) -> bool {
-        !nodes.get(i).is_some_and(|n| n.inert) && self.modal_member(i)
+        nodes.get(i).is_some_and(|n| !n.inert) && self.modal_member(i)
     }
 }
 
 impl RuntimeCore {
     #[inline]
     pub(crate) fn active_modal(&self) -> Option<usize> {
-        self.kbd.active_modal()
+        self.kbd.active_modal().filter(|&i| i < self.tree.nodes.len())
     }
 
     pub(crate) fn active_modals(&self) -> Vec<usize> {
+        let len = self.tree.nodes.len();
         self.kbd.modal_scope.as_ref()
-            .map(|m| m.layers.iter().map(|l| l.index).collect())
+            .map(|m| m.layers.iter().map(|l| l.index).filter(|&i| i < len).collect())
             .unwrap_or_default()
     }
 
@@ -76,7 +77,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn window_modal(&self) -> Option<usize> {
-        self.kbd.window_modal()
+        self.kbd.window_modal().filter(|&i| i < self.tree.nodes.len())
     }
 
     #[inline]
@@ -96,7 +97,7 @@ impl RuntimeCore {
 
     #[inline]
     pub(crate) fn modal_containing(&self, i: usize) -> Option<usize> {
-        self.kbd.modal_containing(i)
+        self.kbd.modal_containing(i).filter(|&m| m < self.tree.nodes.len())
     }
 
     #[inline]
@@ -127,13 +128,16 @@ impl RuntimeCore {
         if self.focused_index().is_some() {
             self.focused_modal_layer().or_else(|| self.window_modal())
         } else {
+            let len = self.tree.nodes.len();
             self.kbd.modal_scope.as_ref().and_then(|scope| {
-                scope.layers.iter().enumerate().max_by_key(|&(pos, layer)| {
-                    let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, layer.index)
-                        .unwrap_or(crate::EscapeBand::DEFAULT)
-                        .rank();
-                    (rank, pos)
-                }).map(|(_, layer)| layer.index)
+                scope.layers.iter().enumerate()
+                    .filter(|&(_, layer)| layer.index < len)
+                    .max_by_key(|&(pos, layer)| {
+                        let rank = crate::runtime::commit::portal::effective_escape_band(&self.tree, layer.index)
+                            .unwrap_or(crate::EscapeBand::DEFAULT)
+                            .rank();
+                        (rank, pos)
+                    }).map(|(_, layer)| layer.index)
             })
         }
     }

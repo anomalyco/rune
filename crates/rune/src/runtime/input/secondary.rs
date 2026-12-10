@@ -75,8 +75,12 @@ impl RuntimeCore {
     /// Whether node `i` or any of its ancestors is marked disabled (`El::disabled` or
     /// `El::aria_disabled`).
     pub(crate) fn node_disabled(&self, i: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
-            .any(|k| self.tree.nodes[k].a11y.disabled)
+        let len = self.tree.nodes.len();
+        std::iter::successors(Some(i).filter(|&k| k < len), |&p| {
+            self.tree.nodes.get(p)?.parent().filter(|&q| q < len)
+        })
+        .take(len)
+        .any(|k| self.tree.nodes[k].a11y.disabled)
     }
 
     /// Whether node `i` is an enabled editable text field eligible for its own field menu.
@@ -145,8 +149,8 @@ impl RuntimeCore {
     /// Whether active modal `i` is a menu modal (`role == "menu"` on itself or a direct child),
     /// excluding dialogs (`"dialog"`) and select listboxes (`"listbox"`).
     pub(in crate::runtime) fn is_menu_modal(&self, i: usize) -> bool {
-        let menu = |j: usize| self.tree.nodes[j].role() == "menu";
-        menu(i) || (i + 1..self.tree.nodes.len())
+        let menu = |j: usize| self.tree.nodes.get(j).is_some_and(|n| n.role() == "menu");
+        menu(i) || (i.saturating_add(1)..self.tree.nodes.len())
             .take_while(|&j| self.tree.nodes[j].parent().is_some_and(|p| p >= i))
             .any(|j| self.tree.nodes[j].parent() == Some(i) && menu(j))
     }
