@@ -199,7 +199,7 @@ impl Presents {
     }
 }
 
-/// Percentiles of a sample, nearest rank.
+/// Percentiles of a sample, nearest rank, selected in O(n) without a full sort.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Spread {
     pub p50: f64,
@@ -209,10 +209,12 @@ pub(crate) struct Spread {
 
 impl Spread {
     fn of(mut values: Vec<f64>) -> Option<Spread> {
-        if values.is_empty() { return None; }
-        values.sort_by(f64::total_cmp);
-        let rank = |p: f64| values[((p * values.len() as f64).ceil() as usize).clamp(1, values.len()) - 1];
-        Some(Spread { p50: rank(0.5), p95: rank(0.95), max: values[values.len() - 1] })
+        let n = values.len();
+        if n == 0 { return None; }
+        let rank = |p: f64| ((p * n as f64).ceil() as usize).clamp(1, n) - 1;
+        let (k50, (low, &mut p95, high)) = (rank(0.5), values.select_nth_unstable_by(rank(0.95), f64::total_cmp));
+        let p50 = if k50 < low.len() { *low.select_nth_unstable_by(k50, f64::total_cmp).1 } else { p95 };
+        Some(Spread { p50, p95, max: high.iter().copied().max_by(f64::total_cmp).unwrap_or(p95) })
     }
 }
 
