@@ -263,10 +263,11 @@ fn effect_warm_is_disabled_by_default_and_one_shot_offscreen_never_warms() {
     let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     renderer.wait_pinned();
     renderer.warm_effects(&gpu.device);
-    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
     assert!(renderer.effect_warm.is_consumed(), "default-off renderer must settle to Consumed without starting background warming");
     assert!(!renderer.has_active_effect_warm_worker());
-    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules once settled");
+    assert!(renderer.shader.is_none(), "default-off renderer must drop startup shader modules immediately when warm_effects settles");
+    let _ = render_offscreen(&gpu, &mut renderer, &target, &mut atlas, &plain);
+    assert!(renderer.shader.is_none(), "subsequent cached-format frame must keep shader dropped");
 
     // One-shot render_runtime_to_offscreen must not trigger background warming even when opted in.
     renderer.set_prewarm_effects(true);

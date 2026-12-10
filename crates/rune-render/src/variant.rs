@@ -658,9 +658,8 @@ impl Renderer {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         #[cfg(target_os = "windows")]
-        if let Some((shaders, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
+        if let Some((_shaders, pipeline)) = dxbc::uber_dual(device, |shader| lcd_pipeline(device, &layout, format, entry, shader)) {
             if let Some(c) = &device_cache {
-                c.put_lcd_shader(true, shaders);
                 c.put_lcd_pipeline(lcd_key, pipeline.clone());
             }
             return Ok(Lcd::Built(pipeline));

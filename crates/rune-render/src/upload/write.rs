@@ -435,7 +435,7 @@ impl Renderer {
                     0,
                 )
             }
-            (Baseline::Hashes { digests, gpu_len }, true) => {
+            (Baseline::Hashes { digests, gpu_len, wake }, true) => {
                 let prev_len = *gpu_len;
                 let maybe_compact = has_prev_compact
                     || !compact_synced
@@ -464,7 +464,15 @@ impl Renderer {
                         prev_len,
                     )
                 };
-                self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
+                // Stay in compact `Baseline::Hashes` for a single identical no-op wake redraw
+                // (e.g. one-off OS expose/WM_PAINT), and restore `Baseline::Shadow` on any
+                // mutation, length change, or second consecutive UI frame so ongoing draws regain
+                // partial `Damage`.
+                let restore_shadow =
+                    wake.on_ui_frame(res.uploaded_instances > 0 || prev_len != instances.len());
+                if restore_shadow {
+                    self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
+                }
                 (res, 0)
             }
             (baseline, false) => {
@@ -475,7 +483,7 @@ impl Renderer {
                 let res = if maybe_compact {
                     baseline.demote_to_hashes();
                     let (mut digests, prev_len) = match std::mem::take(baseline) {
-                        Baseline::Hashes { digests, gpu_len } => (digests, gpu_len),
+                        Baseline::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
                         Baseline::Empty => (Vec::new(), 0),
                         Baseline::Shadow { .. } => unreachable!(),
                     };
@@ -492,6 +500,7 @@ impl Renderer {
                     *baseline = Baseline::Hashes {
                         digests,
                         gpu_len: instances.len(),
+                        wake: state::HashesWake::Fresh,
                     };
                     needs_compact_sync = !dirty_spans.is_empty()
                         || prev_len != instances.len()

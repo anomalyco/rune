@@ -11,6 +11,7 @@ use bytemuck::Zeroable;
 use rune_staging::Staging;
 
 use super::image_fast::{self, SpanImageScan};
+pub use super::state::HashesWake;
 use super::{INSTANCE_WORDS, Instance, Kind, RunKind, occlude};
 
 /// Outcome of diffing `instances` against a live `Baseline::Shadow` or `write_patched_slots`.
@@ -94,10 +95,7 @@ pub enum Baseline {
         last_used: rune_core::time::Instant,
     },
     /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
-    Hashes {
-        digests: Vec<BlockDigest>,
-        gpu_len: usize,
-    },
+    Hashes { digests: Vec<BlockDigest>, gpu_len: usize, wake: HashesWake },
 }
 
 impl Baseline {
@@ -124,7 +122,7 @@ impl Baseline {
         if let Self::Shadow { instances, .. } = self {
             let gpu_len = instances.len();
             let digests = digest_all(instances);
-            *self = Self::Hashes { digests, gpu_len };
+            *self = Self::Hashes { digests, gpu_len, wake: HashesWake::Fresh };
             return true;
         }
         false
@@ -140,32 +138,32 @@ impl Baseline {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_digests(&mut self) -> bool {
-        if let Self::Hashes { digests, .. } = self {
-            let blocks_target = digests.len().max(16);
-            if digests.capacity() > blocks_target.saturating_mul(2) {
-                digests.shrink_to(blocks_target);
-                return true;
-            }
+        let Self::Hashes { digests, .. } = self else { return false };
+        if digests.is_empty() {
+            if digests.capacity() == 0 { return false; }
+            *digests = Vec::new();
+            return true;
         }
-        false
+        let target = digests.len().max(16);
+        if digests.capacity() <= target.saturating_add(target / 2) { return false; }
+        digests.shrink_to(target);
+        true
     }
 
-    /// Shrinks an active `Baseline::Shadow` (or `Baseline::Hashes`) during sustained drawing when
-    /// retained capacity exceeds 2x its live floor (`len.max(1024)` instances or `len.max(16)`
-    /// digests), preventing one-off peak frames from pinning oversized heap buffers indefinitely.
+    /// Shrinks active `Shadow`/`Hashes` during sustained drawing: frees empty vecs and trims
+    /// shadow slack past `max(50%, 256)` over `len.max(256)` down to 25% warm headroom.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_if_oversized(&mut self) -> bool {
         match self {
-            Self::Shadow { instances, .. } => {
-                let target = instances.len().max(1024);
-                if instances.capacity() > target.saturating_mul(2) {
-                    instances.shrink_to(target);
-                    return true;
-                }
-                false
+            Self::Shadow { instances, .. } if instances.is_empty() && instances.capacity() > 0 => { *instances = Vec::new(); true }
+            Self::Shadow { instances, .. } if !instances.is_empty() => {
+                let target = instances.len().max(256);
+                if instances.capacity() <= target.saturating_add((target / 2).max(256)) { return false; }
+                instances.shrink_to(target.saturating_add(target / 4));
+                true
             }
             Self::Hashes { .. } => self.shrink_digests(),
-            Self::Empty => false,
+            _ => false,
         }
     }
 
@@ -190,13 +188,13 @@ impl Baseline {
     ) -> DiffOutcome {
         self.demote_to_hashes();
         let (mut digests, prev_len) = match std::mem::take(self) {
-            Self::Hashes { digests, gpu_len } => (digests, gpu_len),
+            Self::Hashes { digests, gpu_len, .. } => (digests, gpu_len),
             Self::Empty => (Vec::new(), 0),
             Self::Shadow { .. } => unreachable!(),
         };
         let mut res = diff_with_hashes(buffer, &mut digests, promoted, staging, instances, prev_len);
         if !batched { res.rebatch = true; }
-        *self = Self::Hashes { digests, gpu_len: instances.len() };
+        *self = Self::Hashes { digests, gpu_len: instances.len(), wake: HashesWake::Fresh };
         res
     }
 }

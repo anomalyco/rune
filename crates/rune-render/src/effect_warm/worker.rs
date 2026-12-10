@@ -1,5 +1,20 @@
 use super::*;
 
+/// Whether `maybe_drop_startup_shader_modules` may fall back to the caller-supplied `device` to
+/// drain Windows DX12's `shader_cache` after `drop_shader_modules()` ran.
+///
+/// Only standalone renderers (`!has_host_hooks`) whose `uploads.device` has not yet been
+/// populated may use this fallback. When a host is attached, `drop_shader_modules()` already
+/// queried its weak device lease via `live_device_for_trim()`; a refused lease must never bypass
+/// the host guard and touch a potentially removed DX12 device.
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "windows", test)))]
+pub(super) const fn should_fallback_clear_dx12_shader_cache(
+    has_host_hooks: bool,
+    has_cached_upload_device: bool,
+) -> bool {
+    !has_host_hooks && !has_cached_upload_device
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn checked_build<T>(device: &wgpu::Device, build: impl FnOnce() -> T) -> Result<T, String> {
     let (value, errors) = rune_gpu::health::with_error_scopes(device, build);
@@ -251,11 +266,14 @@ fn run_worker(job: WarmJob) {
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else if effect == PrewarmEffects::LAYER_BLUR {
+            // Release cloned uber ShaderModule refcount before compiling standalone blur passes.
+            shader = None;
             part.layer_blur = Some(build_layer_blur(
                 &device, layer_format,
                 #[cfg(any(test, feature = "test-hooks"))] refuse,
             ));
         } else {
+            shader = None;
             part.backdrop_blur = build_backdrop_blur(&device, &bind_layout, uber_key, format, layer_format, &cancelled);
         }
         // Handed over at once: a frame that waits for this effect waits no longer than its build.
@@ -291,6 +309,8 @@ impl Renderer {
         let plan = wanted.without(self.built_effects());
         let effects = step(&mut self.effect_warm.state, Event::FirstFrameFinished { has_work: !plan.is_empty() });
         if !self.effect_warm.apply_effects(effects) {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -300,7 +320,7 @@ impl Renderer {
             device: device.clone(),
             layout: self.layout.clone(),
             bind_layout: self.bind_layout.clone(),
-            shader: self.shader.clone(),
+            shader: plan.needs_uber_shader().then(|| self.shader.clone()).flatten(),
             uber_key: self.uber_key,
             format: self.format,
             layer_format: self.layer_format(),
@@ -334,6 +354,9 @@ impl Renderer {
         self.effect_warm.apply_effects(effects);
         if matches!(self.effect_warm.state, State::Warming { .. }) {
             self.effect_warm.link = Some(link);
+        } else {
+            self.take_pinned();
+            self.maybe_drop_startup_shader_modules(device);
         }
     }
 
@@ -389,7 +412,10 @@ impl Renderer {
         {
             self.drop_shader_modules();
             #[cfg(target_os = "windows")]
-            if self.host_hooks.is_none() && !self.is_host_lost_or_terminal_failed() {
+            if should_fallback_clear_dx12_shader_cache(
+                self.host_hooks.is_some(),
+                self.uploads.device.is_some(),
+            ) {
                 Self::clear_dx12_shader_cache(device);
             }
             #[cfg(not(target_os = "windows"))]

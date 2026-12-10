@@ -1,0 +1,194 @@
+//! Unit tests for active/idle `Baseline::Shadow` and `Baseline::Hashes` slack trimming.
+
+#![forbid(unsafe_code)]
+
+use bytemuck::Zeroable;
+
+use super::super::block_hash::{BLOCK, Baseline, BlockDigest, SHADOW_QUIET_AFTER};
+use super::super::image_fast::SpanImageScan;
+use super::{HashesWake, Uploads};
+use crate::{Instance, KIND_RECT, NO_CLIP};
+
+fn rect_inst(x: f32, y: f32) -> Instance {
+    Instance {
+        rect: [x, y, 8.0, 8.0],
+        fill: [1.0, 0.0, 0.0, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 0.0],
+        clip: NO_CLIP,
+        ..Zeroable::zeroed()
+    }
+}
+
+#[test]
+fn active_shadow_trim_reclaims_burst_slack_above_50_percent_without_thrash() {
+    let mut vec = Vec::with_capacity(16_384);
+    for i in 0..9_000 {
+        vec.push(rect_inst((i % 64) as f32, (i / 64) as f32));
+    }
+    let mut baseline = Baseline::shadow(vec, Some(7));
+    assert!(
+        baseline.shrink_if_oversized(),
+        "16,384 cap for 9,000 live exceeds 50% slack threshold"
+    );
+    let cap = match &baseline {
+        Baseline::Shadow {
+            instances,
+            held_paint,
+            ..
+        } => {
+            assert_eq!(*held_paint, Some(7));
+            assert_eq!(instances.len(), 9_000);
+            instances.capacity()
+        }
+        _ => panic!("active trim must preserve Baseline::Shadow"),
+    };
+    assert!(
+        (9_000..=12_000).contains(&cap),
+        "shrunk cap should land near 25% headroom (11,250), got {cap}"
+    );
+    assert!(
+        !baseline.shrink_if_oversized(),
+        "repeat trim at 25% headroom must not thrash"
+    );
+
+    // Small active scene (200 live after 1,024 peak) trims to the 256-slot floor + 25% headroom.
+    let mut small = Vec::with_capacity(1_024);
+    for i in 0..200 {
+        small.push(rect_inst(i as f32, 0.0));
+    }
+    let mut small_base = Baseline::shadow(small, None);
+    assert!(small_base.shrink_if_oversized());
+    let small_cap = match &small_base {
+        Baseline::Shadow { instances, .. } => {
+            assert_eq!(instances.len(), 200);
+            instances.capacity()
+        }
+        _ => panic!("small active shadow must stay Shadow"),
+    };
+    assert!(
+        (200..=512).contains(&small_cap),
+        "small shadow cap must shrink below old 1024 floor, got {small_cap}"
+    );
+    assert!(
+        !small_base.shrink_if_oversized(),
+        "repeat trim on small shadow must not thrash"
+    );
+}
+
+#[test]
+fn empty_shadow_and_empty_digests_free_capacity_to_zero() {
+    let mut shadow = Baseline::shadow(Vec::with_capacity(2_048), Some(1));
+    assert!(shadow.heap_bytes() > 0);
+    assert!(shadow.shrink_if_oversized());
+    assert_eq!(shadow.heap_bytes(), 0);
+    assert!(
+        !shadow.shrink_if_oversized(),
+        "repeat trim on 0-cap shadow is a no-op"
+    );
+
+    let mut hashes = Baseline::Hashes {
+        digests: Vec::with_capacity(128),
+        gpu_len: 0,
+        wake: HashesWake::Fresh,
+    };
+    assert!(hashes.heap_bytes() > 0);
+    assert!(hashes.shrink_digests());
+    assert_eq!(hashes.heap_bytes(), 0);
+    assert!(
+        !hashes.shrink_digests(),
+        "repeat trim on 0-cap hashes is a no-op"
+    );
+}
+
+#[test]
+fn shrink_digests_reclaims_slack_above_1_5x_floor() {
+    let mut digests = Vec::with_capacity(64);
+    digests.resize(32, BlockDigest::ZERO);
+    let mut hashes = Baseline::Hashes {
+        digests,
+        gpu_len: 32 * BLOCK,
+        wake: HashesWake::Fresh,
+    };
+    assert!(
+        hashes.shrink_digests(),
+        "64 cap > 32 * 1.5 (48) must shrink"
+    );
+    let cap = match &hashes {
+        Baseline::Hashes {
+            digests, gpu_len, ..
+        } => {
+            assert_eq!(*gpu_len, 32 * BLOCK);
+            assert_eq!(digests.len(), 32);
+            digests.capacity()
+        }
+        _ => panic!("must stay Baseline::Hashes"),
+    };
+    assert!(
+        (32..=48).contains(&cap),
+        "shrunk digest cap must be <= 48, got {cap}"
+    );
+    assert!(
+        !hashes.shrink_digests(),
+        "repeat digest shrink must not thrash"
+    );
+}
+
+#[test]
+fn trim_unused_shadow_shrinks_active_clears_scratch_and_demotes_when_quiet() {
+    let mut uploads = Uploads::default();
+    let mut vec = Vec::with_capacity(4_096);
+    for i in 0..1_000 {
+        vec.push(rect_inst((i % 32) as f32, (i / 32) as f32));
+    }
+    let before_install = rune_core::time::now();
+    uploads.baseline = Baseline::shadow(vec, Some(3));
+    let after_install = rune_core::time::now();
+    uploads.promoted = Vec::with_capacity(512);
+    uploads.dirty_spans = Vec::with_capacity(64);
+    uploads.dirty_spans.push((0..16, SpanImageScan::Unknown));
+
+    assert!(
+        !uploads.trim_unused_shadow(before_install),
+        "recent shadow must trim slack without demoting before SHADOW_QUIET_AFTER",
+    );
+    assert_eq!(uploads.shadow_len(), 1_000);
+    assert!(
+        uploads.shadow_capacity() <= 1_536,
+        "oversized active shadow must trim slack, got cap {}",
+        uploads.shadow_capacity(),
+    );
+    assert_eq!(uploads.promoted_capacity(), 0);
+    assert_eq!(uploads.dirty_spans.capacity(), 0);
+
+    assert!(
+        uploads.trim_unused_shadow(after_install + SHADOW_QUIET_AFTER),
+        "quiet shadow past SHADOW_QUIET_AFTER must demote to Baseline::Hashes",
+    );
+    assert_eq!(uploads.shadow_capacity(), 0);
+    assert!(uploads.shadow_stamp.is_none());
+    assert_eq!(uploads.hash_block_count(), 1_000usize.div_ceil(BLOCK));
+    assert!(
+        !uploads.trim_unused_shadow(after_install + SHADOW_QUIET_AFTER * 2),
+        "already-demoted Hashes must not demote twice",
+    );
+}
+
+#[test]
+fn hashes_wake_skips_one_noop_expose_and_restores_shadow_on_second_or_mutation() {
+    let mut wake = HashesWake::Fresh;
+    assert!(
+        !wake.on_ui_frame(false),
+        "first identical no-op UI wake redraw stays in Baseline::Hashes",
+    );
+    assert_eq!(wake, HashesWake::SeenNoop);
+    assert!(
+        wake.on_ui_frame(false),
+        "second consecutive UI redraw restores Baseline::Shadow for partial Damage",
+    );
+
+    let mut fresh_mutated = HashesWake::Fresh;
+    assert!(
+        fresh_mutated.on_ui_frame(true),
+        "any mutated or resized UI frame restores Baseline::Shadow immediately",
+    );
+}
