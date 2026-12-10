@@ -595,6 +595,19 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
         if let Some(w) = live_w { el.style_mut(&mut s).set_width(w); }
         if let Some(h) = live_h { el.style_mut(&mut s).set_height(h); }
     }
+    let retained_siblings_built = (parent_sx.is_none()
+        && child_sx.is_none()
+        && on_path.is_none()
+        && t.memo_ctx.retained.is_some())
+    .then(|| {
+        el.as_el()
+            .cold
+            .get()
+            .and_then(|c| c.expanded_memo.as_ref())
+            .filter(|b| b.retained_siblings.is_some())
+            .cloned()
+    })
+    .flatten();
     let (key, mut handlers, mut text, vis, cold, style, children) = el.finish(s);
     if selection_off { crate::el::apply_selection_off(&mut text, &mut handlers); }
     let extra_children = if let Some(bind) = on_path {
@@ -679,7 +692,7 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     let attach_taffy = t.nodes[me].text().is_none_or(|t| t.cold.inline_boxes.is_empty() && t.cold.trailing_last_line.is_none() && t.cold.line_widgets.is_empty());
     let child_mark = t.taffy.begin_children();
     let env = ChildEnv { me, motion, in_row: child_in_row, row, sx: child_sx, attach_taffy };
-    let mut children_dirty = E::flatten_children(children, env, t);
+    let mut children_dirty = E::flatten_children(children, env, t, retained_siblings_built);
     for (k, extra) in extra_children.into_iter().enumerate() {
         let (kid, kid_dirty) = flatten_owned(extra, env.place(child_count + k), t);
         if attach_taffy { t.taffy.push_child(kid); }
@@ -697,12 +710,12 @@ fn flatten_node<E: FlattenEl>(mut el: E, at: Place, t: &mut FlattenTarget<'_, '_
     if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
         if let Some((built_id, _, inherited, hover_within)) = record_built {
             t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                built_id, is_list: false, start: me, len: t.nodes.len() - me, inherited, hover_within,
+                target: memo_reuse::FlatTarget::Memo(built_id), start: me, len: t.nodes.len() - me, inherited, hover_within,
             });
         }
         if let Some((list_id, inherited, hover_within)) = record_list {
             t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                built_id: list_id, is_list: true, start: me, len: t.nodes.len() - me, inherited, hover_within,
+                target: memo_reuse::FlatTarget::List(list_id), start: me, len: t.nodes.len() - me, inherited, hover_within,
             });
         }
     }

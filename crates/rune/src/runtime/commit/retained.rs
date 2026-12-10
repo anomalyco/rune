@@ -57,7 +57,7 @@ impl Measurement<'_> {
         if !crate::memo::take_retained_seen() {
             return;
         }
-        self.expand_retained_node(root, "", 0, cx_out, 0);
+        self.expand_retained_node(root, "", 0, cx_out, 0, true);
         // Any nested `RetainedRegion` constructed during expansion was already expanded
         // recursively above; clear the flag so the post-`window_tree` pass stays an O(1) no-op
         // unless `window_tree` itself built a retained region inside a virtual row.
@@ -83,7 +83,7 @@ impl Measurement<'_> {
         index: usize,
         cx_out: &mut cx::CxCore,
     ) {
-        self.expand_retained_node(el, parent, index, cx_out, 0);
+        self.expand_retained_node(el, parent, index, cx_out, 0, false);
         let _ = crate::memo::take_retained_seen();
     }
 
@@ -94,6 +94,7 @@ impl Measurement<'_> {
         index: usize,
         cx_out: &mut cx::CxCore,
         depth: u8,
+        allow_sibling_reuse: bool,
     ) -> bool {
         if depth >= MAX_NESTED_DEPTH {
             return el.flags.has(ElFlags::HAS_VIRTUAL);
@@ -105,6 +106,7 @@ impl Measurement<'_> {
         {
             return el.flags.has(ElFlags::HAS_VIRTUAL);
         }
+        let retained_plan_built = memo_reuse::take_retained_sibling_candidate(el, allow_sibling_reuse && !own_retained);
         if el.memo.as_ref().is_some_and(|b| b.has_retained) {
             el.expand_memo();
         }
@@ -170,9 +172,13 @@ impl Measurement<'_> {
             });
         }
 
+        let child_allow = allow_sibling_reuse && !own_retained;
         for (i, child) in el.children.iter_mut().enumerate() {
             child_has_virtual |=
-                self.expand_retained_node(child, &path, i, cx_out, depth.saturating_add(1));
+                self.expand_retained_node(child, &path, i, cx_out, depth.saturating_add(1), child_allow);
+        }
+        if let Some(built) = retained_plan_built {
+            memo_reuse::attach_retained_sibling_plan(el, &path, built, self.focused, self.retained);
         }
         if child_has_virtual {
             el.flags.set(ElFlags::HAS_VIRTUAL, true);
@@ -553,6 +559,8 @@ impl Measurement<'_> {
                     committing: self.committing,
                     committed: &empty_committed,
                     committed_lists: &empty_committed,
+                    committed_siblings: None,
+                    retained: None,
                     pending,
                     reused,
                     path_ids: &mut *self.path_ids,

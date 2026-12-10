@@ -186,6 +186,171 @@ fn el_has_retained(el: &El) -> bool {
         || el.children.iter().any(el_has_retained)
 }
 
+/// Maximum disjoint contiguous sibling ranges tracked per memo around one retained child.
+pub(crate) const MAX_RETAINED_SIBLING_RANGES: usize = 4;
+
+/// A contiguous range `start..end` of eligible direct child indices inside a memo's `Shared::children`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SiblingRange {
+    pub(crate) start: u32,
+    pub(crate) end: u32,
+}
+
+/// Bounded per-memo plan for reusing eligible flattened sibling ranges around a single keyed,
+/// fixed-footprint, non-input direct [`RetainedRegion`](super::retained::RetainedRegion) child.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RetainedSiblingPlan {
+    pub(crate) retained_idx: u32,
+    pub(crate) retained_id: u64,
+    pub(crate) range_len: u8,
+    pub(crate) ranges: [SiblingRange; MAX_RETAINED_SIBLING_RANGES],
+}
+
+impl RetainedSiblingPlan {
+    #[inline]
+    pub(crate) fn ranges(&self) -> &[SiblingRange] {
+        &self.ranges[..usize::from(self.range_len)]
+    }
+}
+
+fn is_fixed_dimension(d: taffy::Dimension) -> bool {
+    let raw = d.into_raw();
+    matches!(
+        raw.tag(),
+        taffy::style::CompactLength::LENGTH_TAG | taffy::style::CompactLength::PERCENT_TAG
+    ) && raw.value().is_finite()
+}
+
+fn has_fixed_footprint(style: &rune_taffy::CompactStyle) -> bool {
+    let sz = style.size();
+    is_fixed_dimension(sz.width) && is_fixed_dimension(sz.height)
+}
+
+fn has_input_or_ime(e: &El) -> bool {
+    e.flags.has(ElFlags::IME_CURSOR)
+        || e.cold.get().is_some_and(|c| {
+            c.input.is_some()
+                || c.portal
+                    .as_deref()
+                    .is_some_and(|p| p.portals.iter().any(|entry| has_input_or_ime(&entry.content)))
+        })
+        || e.memo_children()
+            .is_some_and(|m| m.focused_input || m.children.iter().any(has_input_or_ime))
+        || e.children.iter().any(has_input_or_ime)
+}
+
+fn el_sibling_flatten_reusable(e: &El) -> bool {
+    !e.flags.has(ElFlags::HAS_VIRTUAL)
+        && !el_has_retained(e)
+        && !has_input_or_ime(e)
+        && el_flatten_reusable(e)
+}
+
+fn is_fixed_retained_child(e: &El) -> Option<u64> {
+    let c = e.cold.get()?;
+    let spec = c.retained.as_deref()?;
+    if e.key.as_deref().is_none()
+        || !e.children.is_empty()
+        || e.memo.is_some()
+        || e.text.is_some()
+        || e.flags.has(ElFlags::IME_CURSOR)
+        || e.flags.has(ElFlags::HAS_VIRTUAL)
+        || e.handlers.get().is_some_and(|h| h.modal.is_some())
+        || c.on_path.is_some()
+        || c.input.is_some()
+        || !c.live.is_empty()
+        || c.a11y.secure
+        || c.portal.is_some()
+        || c.scroll.is_some()
+        || c.growth.is_some()
+        || c.virtual_estimate.is_some()
+        || c.virtual_items.is_some()
+        || c.above.is_some()
+        || c.aspect_fit > 0.0
+        || c.matched.is_some()
+        || c.sticky.is_some()
+        || !has_fixed_footprint(&e.style)
+    {
+        return None;
+    }
+    Some(spec.id)
+}
+
+fn root_allows_retained_sibling_reuse(root: &El, shared: &Shared) -> bool {
+    if shared.duplicate_keys || own_has_retained(root) {
+        return false;
+    }
+    let c = &*root.cold;
+    c.virtual_estimate.is_none()
+        && c.virtual_items.is_none()
+        && c.growth.is_none()
+        && c.aspect_fit <= 0.0
+        && c.above.is_none()
+        && c.portal.is_none()
+        && c.on_path.is_none()
+        && c.input.is_none()
+        && !c.a11y.secure
+        && !(c.scroll.is_some() && c.scroll_axes.x())
+        && !root.flags.has(ElFlags::IME_CURSOR)
+        && root.handlers.get().is_none_or(|h| h.modal.is_none())
+        && root.text.as_ref().is_none_or(|t| {
+            !t.redacted
+                && t.cold.inline_boxes.is_empty()
+                && t.cold.trailing_last_line.is_none()
+                && t.cold.line_widgets.is_empty()
+        })
+}
+
+fn build_retained_sibling_plan(root: &El, shared: &Shared) -> Option<Box<RetainedSiblingPlan>> {
+    if !shared.has_retained || !root_allows_retained_sibling_reuse(root, shared) {
+        return None;
+    }
+    let children = &shared.children;
+    if children.len() > u32::MAX as usize {
+        return None;
+    }
+    let mut retained_idx: Option<usize> = None;
+    for (i, child) in children.iter().enumerate() {
+        if el_has_retained(child) {
+            if retained_idx.is_some() {
+                return None;
+            }
+            retained_idx = Some(i);
+        }
+    }
+    let retained_idx = retained_idx?;
+    let retained_id = is_fixed_retained_child(&children[retained_idx])?;
+    let mut ranges = [SiblingRange { start: 0, end: 0 }; MAX_RETAINED_SIBLING_RANGES];
+    let mut range_len = 0usize;
+    let mut run_start: Option<usize> = None;
+    for (i, child) in children.iter().enumerate() {
+        let eligible = i != retained_idx && el_sibling_flatten_reusable(child);
+        if eligible {
+            run_start.get_or_insert(i);
+        } else if let Some(start) = run_start.take()
+            && range_len < MAX_RETAINED_SIBLING_RANGES
+        {
+            ranges[range_len] = SiblingRange { start: start as u32, end: i as u32 };
+            range_len += 1;
+        }
+    }
+    if let Some(start) = run_start
+        && range_len < MAX_RETAINED_SIBLING_RANGES
+    {
+        ranges[range_len] = SiblingRange { start: start as u32, end: children.len() as u32 };
+        range_len += 1;
+    }
+    if range_len == 0 {
+        return None;
+    }
+    Some(Box::new(RetainedSiblingPlan {
+        retained_idx: retained_idx as u32,
+        retained_id,
+        range_len: range_len as u8,
+        ranges,
+    }))
+}
+
 /// Estimated heap allocation per boxed/`Rc` UI closure (`RcBox` header + typical captures).
 pub(super) const CLOSURE_BOX_BYTES: usize = 64;
 
@@ -503,6 +668,8 @@ pub(crate) struct Built {
     pub(crate) has_overlay_target: bool,
     /// Whether the root or any descendant mounts a [`RetainedRegion`](super::retained::RetainedRegion).
     pub(crate) has_retained: bool,
+    /// Bounded plan for reusing eligible flattened sibling ranges around one fixed retained child.
+    pub(crate) retained_siblings: Option<Box<RetainedSiblingPlan>>,
     /// Built by a [`region`](super::region): what it shows is what it read, so its virtual lists'
     /// rows can be kept with it while their reads hold.
     pub(crate) region: bool,
@@ -572,10 +739,12 @@ impl Built {
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_surface(&e.content))));
         let has_retained = shared.has_retained || own_has_retained(&el)
             || el.cold.get().is_some_and(|c| c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|e| el_has_retained(&e.content))));
+        let retained_siblings = build_retained_sibling_plan(&el, &shared);
         let (root_bytes, root_max_sub) = own_el_heap_and_max_subtree(&el, wrapped_built.as_deref().map(|b| &b.root));
         let own_bytes = std::mem::size_of::<Built>()
             .saturating_add(root_bytes)
-            .saturating_add(shared_bytes);
+            .saturating_add(shared_bytes)
+            .saturating_add(opt_box_bytes(&retained_siblings));
         let max_subtree_bytes = own_bytes.max(root_max_sub).max(child_max_sub);
         let (root_has_portal, root_has_target) = el
             .cold
@@ -588,7 +757,7 @@ impl Built {
         (
             Rc::new(Built {
                 id, identity, reusable, has_path_bind, has_pixels, has_surface, has_portal,
-                has_overlay_target, has_retained, region, own_bytes, max_subtree_bytes, root: el, children: shared,
+                has_overlay_target, has_retained, retained_siblings, region, own_bytes, max_subtree_bytes, root: el, children: shared,
             }),
             key,
         )

@@ -136,12 +136,13 @@ impl MemoCache {
     /// Drops `flattened` spans whose `Built::id` is no longer present in `self.entries`, reusing
     /// `self.live_ids_scratch` instead of allocating a fresh `HashSet`.
     pub(super) fn prune_flattened(&mut self) {
-        if self.flattened.is_empty() {
+        if self.flattened.is_empty() && self.flattened_siblings.is_empty() {
             return;
         }
         self.live_ids_scratch.clear();
         self.live_ids_scratch.extend(self.entries.values().map(|e| e.built.id));
         self.flattened.retain(|id, _| self.live_ids_scratch.contains(id));
+        self.flattened_siblings.retain(|key, _| self.live_ids_scratch.contains(&key.built_id));
         self.live_ids_scratch.clear();
     }
 
@@ -355,6 +356,7 @@ impl MemoCache {
         shrink_map(&mut self.entries, 64);
         shrink_map(&mut self.flattened, 64);
         shrink_map(&mut self.flattened_lists, 32);
+        shrink_map(&mut self.flattened_siblings, 32);
         self.pending_scratch.clear();
         self.reused_scratch.clear();
         self.skip_scratch.clear();
