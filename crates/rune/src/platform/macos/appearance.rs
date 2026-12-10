@@ -39,6 +39,10 @@ unsafe extern "C" {
     static NSKeyValueChangeOldKey: *mut AnyObject;
     static NSKeyValueChangeNewKey: *mut AnyObject;
 }
+#[link(name = "AppKit", kind = "framework")]
+unsafe extern "C" {
+    static NSApp: *mut AnyObject;
+}
 
 const RETAIN_NONATOMIC: usize = 1;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
@@ -101,6 +105,22 @@ unsafe extern "C" fn observe(this: *mut AnyObject, cmd: Sel, key_path: *mut AnyO
     }
 }
 
+/// Returns the existing `NSApplication` singleton on the main thread, or `None` if AppKit's
+/// global `NSApp` has not been initialized yet.
+///
+/// Checking `NSApp` before calling `NSApplication::sharedApplication` ensures queries before
+/// winit initializes its `WinitApplication` subclass never prematurely create a plain
+/// `NSApplication` (which would cause winit 0.30 to panic).
+fn existing_shared_app(mtm: MainThreadMarker) -> Option<Retained<NSApplication>> {
+    // SAFETY: main thread (`mtm`); `NSApp` is AppKit's global `NSApplication *`, NULL until
+    // `+[NSApplication sharedApplication]` (or winit's `WinitApplication`) initializes it.
+    let raw: *mut AnyObject = unsafe { (&raw const NSApp).read() };
+    if raw.is_null() {
+        return None;
+    }
+    Some(NSApplication::sharedApplication(mtm))
+}
+
 /// Applies `scheme` to `NSApplication.sharedApplication.appearance` on the main thread:
 /// `nil` for `System`, `NSAppearanceNameAqua` for `Light`, and `NSAppearanceNameDarkAqua`
 /// for `Dark`. Native menus, open/save panels, traffic lights, system materials, and
@@ -109,7 +129,9 @@ pub(crate) fn set_app_appearance(scheme: crate::ColorScheme) {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
-    let app = NSApplication::sharedApplication(mtm);
+    let Some(app) = existing_shared_app(mtm) else {
+        return;
+    };
     // Snapshot the live OS appearance before an app-wide override masks `NSApp.effectiveAppearance`,
     // so under Appearance -> Auto `Cx::system_dark()` preserves the true OS state instead of
     // falling back to a stale `AppleInterfaceStyle` entry.
@@ -195,7 +217,7 @@ fn live_app_effective_dark(app: &NSApplication) -> Option<bool> {
 
 fn live_app_effective_dark_on_main() -> Option<bool> {
     let mtm = MainThreadMarker::new()?;
-    let app = NSApplication::sharedApplication(mtm);
+    let app = existing_shared_app(mtm)?;
     live_app_effective_dark(&app)
 }
 
@@ -236,6 +258,7 @@ fn sample_system_dark() -> bool {
 
 /// Returns the cached macOS OS dark-mode preference, sampling live `NSApp.effectiveAppearance`
 /// (with `NSUserDefaults` fallback) on first read.
+/// Under Appearance -> Auto with an app-wide `ColorScheme` override, holds the last cached OS dark state until the override is removed.
 pub(crate) fn system_dark() -> bool {
     SYSTEM_DARK.get_or_init(sample_system_dark)
 }
@@ -333,14 +356,23 @@ fn app_appearance_observer() -> Option<*mut AnyObject> {
     (made != 0).then_some(made as *mut AnyObject)
 }
 
+static EFFECTIVE_APPEARANCE_KVO_CTX: u8 = 0;
+
+fn effective_appearance_kvo_context() -> *mut c_void {
+    (&raw const EFFECTIVE_APPEARANCE_KVO_CTX).cast_mut().cast()
+}
+
 extern "C" fn on_app_effective_appearance_changed(
     _: &AnyObject,
     _: Sel,
     _key: *mut AnyObject,
     _object: *mut AnyObject,
     _change: *mut AnyObject,
-    _context: *mut c_void,
+    context: *mut c_void,
 ) {
+    if context != effective_appearance_kvo_context() {
+        return;
+    }
     if std::panic::catch_unwind(|| {
         if MainThreadMarker::new().is_some() {
             refresh_system_dark_and_redraw();
@@ -355,22 +387,34 @@ extern "C" fn on_app_effective_appearance_changed(
 }
 
 fn watch_app_effective_appearance(mtm: MainThreadMarker) {
-    let app = NSApplication::sharedApplication(mtm);
+    thread_local! {
+        static WATCHING_APP_APPEARANCE: Cell<bool> = const { Cell::new(false) };
+    }
+    if WATCHING_APP_APPEARANCE.get() {
+        return;
+    }
+    let Some(app) = existing_shared_app(mtm) else {
+        return;
+    };
     if !app.respondsToSelector(sel!(effectiveAppearance)) {
+        WATCHING_APP_APPEARANCE.set(true);
         return;
     }
     let Some(observer) = app_appearance_observer() else {
         return;
     };
-    // SAFETY: main thread; `NSApplication` is KVO-compliant for `effectiveAppearance`, and
-    // `observer` is a process-lifetime singleton (`OnceLock`) so it is never removed or freed.
+    WATCHING_APP_APPEARANCE.set(true);
+    let context = effective_appearance_kvo_context();
+    // SAFETY: main thread; `NSApplication` is KVO-compliant for `effectiveAppearance`, `context`
+    // is a unique process-lifetime static address, and `observer` is a process-lifetime singleton
+    // (`OnceLock`) so it is never removed or freed.
     unsafe {
         let _: () = msg_send![
             &*app,
             addObserver: observer,
             forKeyPath: ns_string!("effectiveAppearance"),
             options: 0usize,
-            context: std::ptr::null_mut::<c_void>()
+            context: context
         ];
     }
 }
@@ -385,10 +429,10 @@ fn watch_system_dark() {
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
+    watch_app_effective_appearance(mtm);
     if WATCHING.replace(true) {
         return;
     }
-    watch_app_effective_appearance(mtm);
     let distributed_center: Option<Retained<AnyObject>> =
         AnyClass::get(c"NSDistributedNotificationCenter").and_then(|cls| {
             // SAFETY: main thread checked above; `defaultCenter` is a Foundation singleton.
