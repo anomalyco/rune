@@ -99,6 +99,7 @@ const fn bit(m: Modifier) -> u16 {
         Modifier::MetaRight => 11,
         Modifier::Fn => 12,
         Modifier::AltGraph => 13,
+        _ => 0,
     };
     1 << idx
 }
