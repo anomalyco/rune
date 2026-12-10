@@ -184,15 +184,23 @@ impl RuntimeCore {
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
         let observes_within = self.payload_observes_within(&chain, payload);
         let within = if observes_within { self.chain_drop_cbs(&chain, |d| d.on_hover_within.clone()) } else { Vec::new() };
-        let within_paths: Vec<String> = within.iter().map(|(p, _)| p.clone()).collect();
-        let prev_target = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim.clone());
+        // Compare the previous aim by borrow: no `Aim` clone just to test for a change.
+        let target_changed = self.pointer.file_drag.hovered.as_ref().map(|(aim, _)| aim) != target.as_ref();
         let last_moved = self.pointer.file_drag.over.as_ref().and_then(|o| o.last_moved);
         let (prev_at, prev_meta) = (last_moved.and_then(|(at, _)| at), last_moved.map(|(_, meta)| meta));
-        let (moved, meta_changed, target_changed) = (force_move || prev_at != at, prev_meta != Some(meta), prev_target != target);
+        let (moved, meta_changed) = (force_move || prev_at != at, prev_meta != Some(meta));
 
         if let Some(over) = &mut self.pointer.file_drag.over {
             over.aimed = Some(target.clone());
-            over.within_aimed.clone_from(&within_paths);
+            // `Vec::clone_from` element-wise, straight from `within`: reuses the old path buffers
+            // without first copying every path into a temporary `Vec<String>`.
+            let aimed = &mut over.within_aimed;
+            aimed.truncate(within.len());
+            for (dst, (src, _)) in aimed.iter_mut().zip(&within) {
+                dst.clone_from(src);
+            }
+            let kept = aimed.len();
+            aimed.extend(within[kept..].iter().map(|(p, _)| p.clone()));
             if target_changed {
                 over.tx_op_override = None;
                 over.tx_desc_override = None;
@@ -256,7 +264,10 @@ impl RuntimeCore {
             return (false, None, None);
         }
         let old = self.pointer.file_drag.hovered.take();
-        let new = target.map(|aim| (aim.clone(), self.drop_hover_fn(&aim)));
+        let new = target.map(|aim| {
+            let f = self.drop_hover_fn(&aim);
+            (aim, f)
+        });
         self.pointer.file_drag.hovered.clone_from(&new);
         let (mut ran, mut op_set, mut desc_set) = (false, None, None);
         for (hover, over) in [(old, false), (new, true)] {

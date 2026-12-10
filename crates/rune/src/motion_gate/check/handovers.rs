@@ -50,62 +50,37 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) -> Paired {
         }
         let from_i = rec.index.get(&h.from).copied();
         let to_i = rec.index.get(&h.to).copied();
-        let from_name = short(&h.from);
-        let to_name = short(&h.to);
 
         let Some(fi) = from_i else {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: source was not mounted on frame {}", k - 1),
-            });
+            bad_handover(out, h, format_args!("source was not mounted on frame {}", k - 1));
             continue;
         };
         let Some(src) = rec.tracks[fi].at(k - 1).copied() else {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: source was not mounted on frame {}", k - 1),
-            });
+            bad_handover(out, h, format_args!("source was not mounted on frame {}", k - 1));
             continue;
         };
         if rec.tracks[fi].at(k).is_some() {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: source did not unmount on frame {k}"),
-            });
+            bad_handover(out, h, format_args!("source did not unmount on frame {k}"));
             continue;
         }
 
         let Some(ti) = to_i else {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: target never mounted"),
-            });
+            bad_handover(out, h, format_args!("target never mounted"));
             continue;
         };
         if rec.tracks[ti].at(k - 1).is_some() {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: target was already mounted before frame {k}"),
-            });
+            bad_handover(out, h, format_args!("target was already mounted before frame {k}"));
             continue;
         }
         let Some(dst) = rec.tracks[ti].at(k).copied() else {
-            let late = rec.tracks[ti].frames.iter().find(|f| f.0 > k).map(|f| f.0);
-            let detail = match late {
-                Some(born) => format!("matched handover to {to_name}: target arrived {} frame(s) late (frame {born} instead of {k})", born - k),
-                None => format!("matched handover to {to_name}: target did not mount on frame {k}"),
-            };
-            out.push(Finding { kind: "bad-handover", element: from_name, frame: k, detail });
+            match rec.tracks[ti].frames.iter().find(|f| f.0 > k).map(|f| f.0) {
+                Some(born) => bad_handover(
+                    out,
+                    h,
+                    format_args!("target arrived {} frame(s) late (frame {born} instead of {k})", born - k),
+                ),
+                None => bad_handover(out, h, format_args!("target did not mount on frame {k}")),
+            }
             continue;
         };
 
@@ -133,26 +108,20 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) -> Paired {
             }
         }
         if worst > 0.0 {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!(
-                    "matched handover to {to_name}: target jumped {worst:.1} pt from ({:.0},{:.0} {:.0}×{:.0}) to ({:.0},{:.0} {:.0}×{:.0})",
+            bad_handover(
+                out,
+                h,
+                format_args!(
+                    "target jumped {worst:.1} pt from ({:.0},{:.0} {:.0}×{:.0}) to ({:.0},{:.0} {:.0}×{:.0})",
                     expected[0], expected[1], expected[2], expected[3],
                     dst.rect[0], dst.rect[1], dst.rect[2], dst.rect[3],
                 ),
-            });
+            );
             continue;
         }
 
         if (dst.op - src.op).abs() > OPACITY_TOL {
-            out.push(Finding {
-                kind: "bad-handover",
-                element: from_name,
-                frame: k,
-                detail: format!("matched handover to {to_name}: opacity jumped {:.2} → {:.2}", src.op, dst.op),
-            });
+            bad_handover(out, h, format_args!("opacity jumped {:.2} → {:.2}", src.op, dst.op));
             continue;
         }
 
@@ -160,4 +129,17 @@ pub(super) fn check(rec: &Recording, out: &mut Vec<Finding>) -> Paired {
         paired.births.insert((k, ti));
     }
     paired
+}
+
+/// Records one `bad-handover` finding on `h.frame`. Cold and outlined, so a clean handover never
+/// builds the two `short` names, and the shared `matched handover to …` prefix is formatted once.
+#[cold]
+#[inline(never)]
+fn bad_handover(out: &mut Vec<Finding>, h: &Handover, detail: std::fmt::Arguments<'_>) {
+    out.push(Finding {
+        kind: "bad-handover",
+        element: short(&h.from),
+        frame: h.frame,
+        detail: format!("matched handover to {}: {detail}", short(&h.to)),
+    });
 }

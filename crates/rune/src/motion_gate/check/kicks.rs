@@ -78,7 +78,17 @@ pub(super) fn kicks(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         up
     };
     let mut kept: Vec<(usize, usize)> = Vec::new();
-    hits.sort_by_key(|(i, f)| (family(*i).len(), f.frame));
+    // Sort by nesting depth (`family(i).len()`) counted in place: no `Vec` per comparison.
+    let depth = |i: usize| {
+        let mut n = 1usize;
+        let mut p = tr[i].parent;
+        while let Some(j) = p {
+            n += 1;
+            p = tr[j].parent;
+        }
+        n
+    };
+    hits.sort_by_key(|(i, f)| (depth(*i), f.frame));
     for (i, f) in hits {
         let up = family(i);
         let near = |&(j, k): &(usize, usize)| k.abs_diff(f.frame) <= window && (up.contains(&j) || tr[j].parent.is_some_and(|p| up.contains(&p)));

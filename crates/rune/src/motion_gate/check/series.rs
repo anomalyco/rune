@@ -20,7 +20,8 @@ pub fn dist(a: &V, b: &V) -> f32 {
 
 /// How far `p` is from the straight path `a` → `b`.
 pub fn off_path(p: &V, a: &V, b: &V) -> f32 {
-    let ab: Vec<f32> = (0..6).map(|i| b[i] - a[i]).collect();
+    // Fixed-size: `off_path` runs per frame, so no heap `Vec` for the six-component direction.
+    let ab: V = std::array::from_fn(|i| b[i] - a[i]);
     let len2: f32 = ab.iter().map(|x| x * x).sum();
     if len2 < 1e-12 { return dist(p, a); }
     let t = ((0..6).map(|i| (p[i] - a[i]) * ab[i]).sum::<f32>() / len2).clamp(0.0, 1.0);
