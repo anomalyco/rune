@@ -9,7 +9,9 @@ use rune::{
 use crate::host::EmbedState;
 use crate::props::NodeProps;
 use crate::store::{RetainedNode, TreeStore, TxCmd};
-use crate::types::{ClipMode, EmbedEvent, ItemsAlign, Justify, NodeId, NodeKind, ScrollMode};
+use crate::types::{
+    ClipMode, ColorSpec, EmbedEvent, ItemsAlign, Justify, NodeId, NodeKind, ScrollMode,
+};
 
 const DEFAULT_FONT_SIZE: f32 = 14.0;
 const DEFAULT_FONT_WEIGHT: f32 = 400.0;
@@ -107,103 +109,78 @@ fn build_node_inner(store: &TreeStore, id: NodeId, node: &RetainedNode, depth: u
     out
 }
 
+/// Calls `$out.$method()` for each set flag, or `$out.$method(v)` for each `Some(v)` field.
+macro_rules! apply {
+    ($out:ident, $props:ident; flags $($field:ident => $method:ident),+ $(,)?) => {
+        $(if $props.$field { $out = $out.$method(); })+
+    };
+    ($out:ident, $props:ident; $($field:ident => $method:ident),+ $(,)?) => {
+        $(if let Some(v) = $props.$field { $out = $out.$method(v); })+
+    };
+}
+
+fn color(spec: &Option<ColorSpec>) -> Option<Color> {
+    spec.as_ref().and_then(|c| c.to_color().ok())
+}
+
 fn build_text_style(props: &NodeProps) -> TextStyle {
-    let size = props
-        .font_size
-        .filter(|&s| s > 0.0)
-        .unwrap_or(DEFAULT_FONT_SIZE);
-    let weight = props
-        .font_weight
-        .filter(|&w| w > 0.0)
-        .unwrap_or(DEFAULT_FONT_WEIGHT);
-    let mut style = TextStyle::new(size, weight);
+    let size = props.font_size.filter(|&s| s > 0.0);
+    let weight = props.font_weight.filter(|&w| w > 0.0);
+    let mut style = TextStyle::new(
+        size.unwrap_or(DEFAULT_FONT_SIZE),
+        weight.unwrap_or(DEFAULT_FONT_WEIGHT),
+    );
     if props.mono {
         style = style.mono();
     }
     if props.italic {
         style = style.italic();
     }
-    if let Some(lh) = props.line_height
-        && lh > 0.0
-    {
+    if let Some(lh) = props.line_height.filter(|&lh| lh > 0.0) {
         style = style.lh(lh);
     }
-    if let Some(tracking) = props.tracking {
-        style = style.tracking(tracking);
-    }
+    apply!(style, props; tracking => tracking);
     style
 }
 
-fn apply_text_props(mut out: El, props: &NodeProps) -> El {
-    if let Some(spec) = &props.color
-        && let Ok(c) = spec.to_color()
-    {
+fn apply_text_color_and_align(mut out: El, props: &NodeProps) -> El {
+    if let Some(c) = color(&props.color) {
         out = out.color(c);
     }
     if let Some(align) = props.text_align {
         out = out.align(align.to_rune());
     }
-    if props.wrap_text {
-        out = out.wrap();
-    }
-    if props.truncate {
-        out = out.truncate();
-    }
-    if let Some(lines) = props.max_lines {
-        out = out.max_lines(lines);
-    }
+    out
+}
+
+fn apply_text_props(out: El, props: &NodeProps) -> El {
+    let mut out = apply_text_color_and_align(out, props);
+    apply!(out, props; flags wrap_text => wrap, truncate => truncate);
+    apply!(out, props; max_lines => max_lines);
     if props.selectable {
         out = out.selectable(true);
     }
     out
 }
 
-fn apply_input_props(mut out: El, id: NodeId, props: &NodeProps) -> El {
-    if let Some(spec) = &props.color
-        && let Ok(c) = spec.to_color()
-    {
-        out = out.color(c);
-    }
-    if let Some(align) = props.text_align {
-        out = out.align(align.to_rune());
-    }
+fn apply_input_props(out: El, id: NodeId, props: &NodeProps) -> El {
+    let mut out = apply_text_color_and_align(out, props);
     if let Some(placeholder) = &props.placeholder {
-        let color = props
-            .placeholder_color
-            .as_ref()
-            .and_then(|c| c.to_color().ok())
-            .unwrap_or_else(|| {
-                props
-                    .color
-                    .as_ref()
-                    .and_then(|c| c.to_color().ok())
-                    .unwrap_or(Color::WHITE)
-                    .alpha(0.4)
-            });
-        out = out.placeholder(placeholder.as_str(), color);
+        let fallback = || color(&props.color).unwrap_or(Color::WHITE).alpha(0.4);
+        let c = color(&props.placeholder_color).unwrap_or_else(fallback);
+        out = out.placeholder(placeholder.as_str(), c);
     }
-    if let Some(spec) = &props.caret_color
-        && let Ok(c) = spec.to_color()
-    {
+    if let Some(c) = color(&props.caret_color) {
         out = out.caret_color(c);
     }
-    if let Some(spec) = &props.selection_color
-        && let Ok(c) = spec.to_color()
-    {
+    if let Some(c) = color(&props.selection_color) {
         out = out.selection_color(c);
     }
-    if props.single_line {
-        out = out.single_line();
-    }
-    if props.secure {
-        out = out.secure();
-    }
+    apply!(out, props; flags single_line => single_line, secure => secure);
     if props.read_only {
         out = out.read_only(true);
     }
-    if let Some(max_len) = props.max_len {
-        out = out.max_len(max_len);
-    }
+    apply!(out, props; max_len => max_len);
     if let Some(mode) = props.input_mode {
         out = out.input_mode(mode.to_rune());
     }
@@ -246,66 +223,13 @@ fn apply_layout_props(mut out: El, props: &NodeProps) -> El {
         out = out.h(h);
     }
 
-    if let Some(v) = props.min_w {
-        out = out.min_w(v);
-    }
-    if let Some(v) = props.max_w {
-        out = out.max_w(v);
-    }
-    if let Some(v) = props.min_h {
-        out = out.min_h(v);
-    }
-    if let Some(v) = props.max_h {
-        out = out.max_h(v);
-    }
-    if let Some(v) = props.grow {
-        out = out.grow(v);
-    }
-    if let Some(v) = props.shrink {
-        out = out.shrink_by(v);
-    }
-    if let Some(v) = props.aspect_ratio {
-        out = out.aspect_ratio(v);
-    }
-    if let Some(v) = props.pad {
-        out = out.padding(v);
-    }
-    if let Some(v) = props.px {
-        out = out.px(v);
-    }
-    if let Some(v) = props.py {
-        out = out.py(v);
-    }
-    if let Some(v) = props.pt {
-        out = out.pt(v);
-    }
-    if let Some(v) = props.pr {
-        out = out.pr(v);
-    }
-    if let Some(v) = props.pb {
-        out = out.pb(v);
-    }
-    if let Some(v) = props.pl {
-        out = out.pl(v);
-    }
-    if let Some(v) = props.mt {
-        out = out.mt(v);
-    }
-    if let Some(v) = props.mr {
-        out = out.mr(v);
-    }
-    if let Some(v) = props.mb {
-        out = out.mb(v);
-    }
-    if let Some(v) = props.ml {
-        out = out.ml(v);
-    }
-    if let Some(v) = props.gap {
-        out = out.gap(v);
-    }
-    if props.flex_wrap {
-        out = out.flex_wrap();
-    }
+    apply!(out, props;
+        min_w => min_w, max_w => max_w, min_h => min_h, max_h => max_h, grow => grow,
+        shrink => shrink_by, aspect_ratio => aspect_ratio, pad => padding,
+        px => px, py => py, pt => pt, pr => pr, pb => pb, pl => pl,
+        mt => mt, mr => mr, mb => mb, ml => ml, gap => gap,
+    );
+    apply!(out, props; flags flex_wrap => flex_wrap);
     if let Some(align) = props.align_items {
         out = match align {
             ItemsAlign::Start => out.items_start(),
@@ -342,9 +266,7 @@ fn apply_layout_props(mut out: El, props: &NodeProps) -> El {
 }
 
 fn apply_visual_props(mut out: El, props: &NodeProps) -> El {
-    if let Some(spec) = &props.fill
-        && let Ok(c) = spec.to_color()
-    {
+    if let Some(c) = color(&props.fill) {
         out = out.fill(c);
     }
     if let Some(corners) = props.corners {
@@ -352,15 +274,12 @@ fn apply_visual_props(mut out: El, props: &NodeProps) -> El {
     } else if let Some(r) = props.radius {
         out = out.radius(r);
     }
-    if let (Some(width), Some(spec)) = (props.border_width, &props.border_color)
-        && width > 0.0
-        && let Ok(c) = spec.to_color()
+    if let Some(width) = props.border_width.filter(|&w| w > 0.0)
+        && let Some(c) = color(&props.border_color)
     {
         out = out.border(width, c);
     }
-    if let Some(opacity) = props.opacity {
-        out = out.opacity(opacity);
-    }
+    apply!(out, props; opacity => opacity);
     if let Some(clip) = props.clip {
         out = match clip {
             ClipMode::Rounded { radius } => out.clip_rounded(radius),
