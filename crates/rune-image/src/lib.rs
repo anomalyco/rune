@@ -138,8 +138,11 @@ impl std::error::Error for ImageError {}
 pub(crate) struct Mip {
     pub width: u32,
     pub height: u32,
-    pub pixels: Vec<u8>,
+    pub pixels: Box<[u8]>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Mip>() == 24);
 pub(crate) struct Decoded {
     /// The image, or an animation's first frame.
     pub mips: Vec<Mip>,

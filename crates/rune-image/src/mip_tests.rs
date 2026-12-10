@@ -58,7 +58,7 @@ fn reference(width: u32, height: u32, bytes: &[u8]) -> Vec<Mip> {
     let (mut w, mut h) = (width, height);
     let mut mips = Vec::new();
     loop {
-        let pixels = linear.iter().flat_map(|p| {
+        let pixels: Box<[u8]> = linear.iter().flat_map(|p| {
             let a = byte(p[3]);
             let rgb = [p[0], p[1], p[2]].map(|v| byte(srgb_encode(v.min(a as f32 / 255.0))));
             [rgb[0], rgb[1], rgb[2], a]
@@ -106,7 +106,7 @@ fn the_byte_mip_chain_matches_the_float_one_within_one_per_channel() {
         assert_eq!(got.len(), want.len(), "{w}x{h}: mip count");
         for (level, (g, r)) in got.iter().zip(&want).enumerate() {
             assert_eq!((g.width, g.height), (r.width, r.height), "{w}x{h} mip {level}: size");
-            let worst = g.pixels.iter().zip(&r.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(worst <= 1, "{w}x{h} mip {level}: off by {worst}");
             for (i, p) in g.pixels.as_chunks::<4>().0.iter().enumerate() {
                 assert!(p[..3].iter().all(|&c| c == 0) || p[3] > 0, "{w}x{h} mip {level} pixel {i}: light from a clear pixel");
@@ -283,14 +283,14 @@ fn reference_f32_per_level(width: u32, height: u32, bytes: &[u8]) -> Vec<Mip> {
             a,
         )
     }).collect();
-    let mut mips = vec![Mip { width, height, pixels: top }];
+    let mut mips = vec![Mip { width, height, pixels: top.into_boxed_slice() }];
     loop {
         let last = mips.last().unwrap();
         let (w, h) = (last.width, last.height);
         if w == 1 && h == 1 { break; }
         let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
         let is_mip1 = mips.len() == 1;
-        let src = if is_mip1 { bytes } else { &last.pixels }.as_chunks::<4>().0;
+        let src = if is_mip1 { bytes } else { last.pixels.as_ref() }.as_chunks::<4>().0;
         let linear = |p: &[u8; 4]| -> [f32; 4] {
             let a = p[3] as f32 / 255.0;
             if is_mip1 {
@@ -315,7 +315,7 @@ fn reference_f32_per_level(width: u32, height: u32, bytes: &[u8]) -> Vec<Mip> {
             let area = (x1 - x0) * (y1 - y0);
             pixels.extend_from_slice(&encode_premul(sum[0] / area, sum[1] / area, sum[2] / area, sum[3] / area));
         }}
-        mips.push(Mip { width: nw, height: nh, pixels });
+        mips.push(Mip { width: nw, height: nh, pixels: pixels.into_boxed_slice() });
     }
     mips
 }
@@ -329,7 +329,7 @@ fn u16_even_2x2_mip_chain_matches_f32_reference_for_power_of_two_and_mixed_chain
         assert_eq!(got.len(), want.len(), "{w}x{h}: mip count");
         for (level, (g, r)) in got.iter().zip(&want).enumerate() {
             assert_eq!((g.width, g.height), (r.width, r.height), "{w}x{h} mip {level}: size");
-            let worst = g.pixels.iter().zip(&r.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
             assert!(worst <= 1, "{w}x{h} mip {level}: off by {worst} vs f32 per-level reference");
             for (i, p) in g.pixels.as_chunks::<4>().0.iter().enumerate() {
                 assert!(
@@ -362,7 +362,7 @@ fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
         255, 255, 255, 255, 0, 0, 0, 255,
     ];
     let mips = mip_chain(2, 2, &checker).unwrap().mips;
-    assert_eq!(mips[1].pixels, [188, 188, 188, 255]);
+    assert_eq!(mips[1].pixels.as_ref(), [188, 188, 188, 255]);
 
     // Straight-alpha mip 1 premultiplies once: transparent green pixels cannot bleed green.
     let edge = [
@@ -381,7 +381,7 @@ fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
         0, 0, 0, 0, 0, 0, 0, 0,
     ];
     let sub_mips = mip_chain(2, 2, &sub_alpha).unwrap().mips;
-    assert_eq!(sub_mips[1].pixels, [0, 0, 0, 0]);
+    assert_eq!(sub_mips[1].pixels.as_ref(), [0, 0, 0, 0]);
 
     // Multi-level 4×4 -> 2×2 -> 1×1 exercises both straight (mip 1) and premul (mip 2) u16 paths.
     let mut quad = Vec::with_capacity(4 * 4 * 4);
@@ -400,7 +400,7 @@ fn u16_2x2_premultiplied_and_straight_alpha_edge_cases() {
     let want = reference(4, 4, &quad);
     assert_eq!(got.len(), 3);
     for (level, (g, r)) in got.iter().zip(&want).enumerate() {
-        let worst = g.pixels.iter().zip(&r.pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        let worst = g.pixels.iter().zip(r.pixels.iter()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
         assert!(worst <= 1, "4x4 quad mip {level}: off by {worst}");
     }
 }

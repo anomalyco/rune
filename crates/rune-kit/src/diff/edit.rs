@@ -140,8 +140,8 @@ impl Editing {
             self.options,
         );
         d.similarity = self.similarity;
-        d.old_mode = self.old_mode.clone();
-        d.new_mode = self.new_mode.clone();
+        d.old_mode.clone_from(&self.old_mode);
+        d.new_mode.clone_from(&self.new_mode);
         d
     }
 
@@ -168,13 +168,17 @@ impl Editing {
         if !self.matches(f) {
             return None;
         }
+        let old = f.text(Side::Old)?;
+        let initial_new = f.text(Side::New)?;
         self.file = file;
-        self.old_path = f.old_path.clone();
+        self.old_path.clone_from(&f.old_path);
         self.similarity = f.similarity;
-        self.old_mode = f.old_mode.clone();
-        self.new_mode = f.new_mode.clone();
-        self.old = f.text(Side::Old)?.to_owned();
-        self.initial_new = f.text(Side::New)?.to_owned();
+        self.old_mode.clone_from(&f.old_mode);
+        self.new_mode.clone_from(&f.new_mode);
+        self.old.clear();
+        self.old.push_str(old);
+        self.initial_new.clear();
+        self.initial_new.push_str(initial_new);
         Some(self)
     }
 

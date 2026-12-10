@@ -291,7 +291,7 @@ impl<S: 'static> SortableList<S> {
         state: &SortableState,
         access: impl for<'a> Fn(&'a mut S) -> &'a mut SortableState + 'static,
     ) -> Self {
-        self.snapshot = state.clone();
+        self.snapshot.clone_from(state);
         self.access = Some(Rc::new(access));
         self
     }

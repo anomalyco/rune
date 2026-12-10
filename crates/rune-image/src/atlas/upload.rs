@@ -475,7 +475,7 @@ impl ImageAtlas {
         fn check_mip(mips: &[crate::Mip], level: usize, w: u32, h: u32, need: usize) -> Option<&[u8]> {
             let mip = mips.get(level)?;
             (mip.width == w && mip.height == h && mip.pixels.len() == need)
-                .then_some(mip.pixels.as_slice())
+                .then_some(mip.pixels.as_ref())
         }
         match &data {
             FrameData::Empty => None,
