@@ -141,7 +141,7 @@ pub(crate) struct VirtualList {
     pub reported_visible: Option<Range<usize>>,
     /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
     pub mounted: Option<Mounted>,
-    /// Whether a freshly mounted/restored pinned list deferred offscreen overscan to the next frame.
+    /// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
     pinned_fill: PinnedFill,
     /// What the last pass that built the rows read building them.
     pub row_reads: crate::memo::Reads,
@@ -206,6 +206,14 @@ const INDEXED_BUDGET: f32 = 0.5;
 const PINNED_FIRST_GUARD: f32 = 0.05;
 /// The fewest rows a list pinned to its end keeps mounted above the end when `El::virtual_overscan` is unset.
 const PINNED_ROWS: usize = 32;
+/// Minimum mounted content extent ceiling (points) for the default [`PINNED_ROWS`] floor.
+/// Compact rows (up to 37.5 pt stride including gap) retain the full 32-row floor
+/// (`32 * 37.5 = 1200 pt`), while taller rows stop once the mounted span reaches
+/// `(viewport * (1.0 + overscan_vp())).max(1200.0)`.
+const PINNED_FLOOR_MIN_PX: f64 = 1200.0;
+/// Minimum per-frame point budget for [`SelectBudget::PinnedFill`] so tiny viewports still fill
+/// their pixel-capped floor within `FILL_FRAMES` (12) without pausing for a resume timer.
+const PINNED_FILL_MIN_BUDGET_PX: f64 = PINNED_FLOOR_MIN_PX / 8.0;
 
 /// Clamps `(overscan, edge)` for `El::virtual_overscan`: returns `None` when either argument is
 /// non-finite, clamps `overscan` to `0.0..=MAX_OVERSCAN`, and keeps `edge` strictly below
@@ -700,7 +708,7 @@ impl VirtualList {
         if rows == 0 { return false; }
         let cur = self.mounted_row_range();
         if pinned {
-            return cur.end != rows || (self.pinned_fill == PinnedFill::Deferred && self.viewport > 0.0);
+            return cur.end != rows || (self.viewport > 0.0 && self.has_deferred_pinned_fill());
         }
         let (pad, vp) = (f64::from(self.pad_start()), f64::from(self.viewport));
         let edge = vp * f64::from(self.edge_vp());
@@ -727,15 +735,15 @@ impl VirtualList {
     /// is filled. The fill measures this at its bound to tell a list that is still making
     /// progress from one whose heights keep changing under it. Only the overscan's own rows
     /// count: after a jump the mounted window may lie wholly above or below it, and the rows
-    /// between the two are wanted by neither. A pinned list wants the overscan at its end, and
-    /// at least [`Self::pinned_rows`] rows, as [`select`](Self::select) mounts them.
+    /// between the two are wanted by neither. A pinned list wants the overscan at its end,
+    /// extended by [`Self::pinned_window_start`] up to [`Self::pinned_rows`] rows within its
+    /// pixel ceiling, as [`select`](Self::select) mounts them.
     pub(crate) fn unfilled(&self, offset: f64, pinned: bool) -> usize {
         if self.keys.is_empty() { return 0; }
         let cur = self.mounted_row_range();
         let (start, end) = if pinned {
             let (start, end) = self.overscan(self.max_offset());
-            let floor = self.pinned_rows();
-            (if floor > 0 { start.min(end.saturating_sub(floor)) } else { start }, end)
+            (self.pinned_window_start(start, end), end)
         } else {
             self.overscan(offset.min(self.max_offset()))
         };

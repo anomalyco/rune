@@ -7,8 +7,9 @@
 use crate::machine::{Attempt, Effects, Seq};
 
 /// The most frames in a row an index-built list keeps the host drawing to fill its overscan.
-/// Filling takes four at most (half a viewport per side each); this bounds a list whose
-/// heights keep changing.
+/// Filling typically finishes in four to eight frames (half a viewport per side each, or the
+/// pinned-fill minimum point budget on tiny viewports); this bounds a list whose heights keep
+/// changing.
 pub(super) const FILL_FRAMES: u16 = 12;
 
 /// How long the first resume waits, on the runtime clock: a few frames at 60 Hz. Each resume
