@@ -103,6 +103,14 @@ impl Instance {
         let context_options = js_sys::Object::new();
         js_sys::Reflect::set(&context_options, &"antialias".into(), &JsValue::FALSE)
             .expect("Cannot create context options");
+        js_sys::Reflect::set(&context_options, &"alpha".into(), &JsValue::TRUE)
+            .expect("Cannot create context options");
+        js_sys::Reflect::set(
+            &context_options,
+            &"premultipliedAlpha".into(),
+            &JsValue::TRUE,
+        )
+        .expect("Cannot create context options");
         context_options
     }
 }
@@ -271,6 +279,9 @@ impl Surface {
             "need to configure surface before presenting",
         ))?;
 
+        unsafe { gl.disable(glow::SCISSOR_TEST) };
+        unsafe { gl.color_mask(true, true, true, true) };
+
         if swapchain.format.is_srgb() {
             // Important to set the viewport since we don't know in what state the user left it.
             unsafe {
@@ -288,7 +299,6 @@ impl Surface {
             unsafe { gl.use_program(*self.srgb_present_program.lock()) };
             unsafe { gl.disable(glow::DEPTH_TEST) };
             unsafe { gl.disable(glow::STENCIL_TEST) };
-            unsafe { gl.disable(glow::SCISSOR_TEST) };
             unsafe { gl.disable(glow::BLEND) };
             unsafe { gl.disable(glow::CULL_FACE) };
             unsafe { gl.draw_buffers(&[glow::BACK]) };

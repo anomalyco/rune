@@ -540,6 +540,18 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Allow the window, Android `RuneView` surface, or web canvas to composite translucent pixels
+    /// over what sits behind it (desktop windows on native, translucent Android windows/overlays,
+    /// or host HTML/CSS/WebGL content on web). Defaults to `false` (opaque).
+    ///
+    /// Shorthand for setting [`WindowOptions::transparent`](crate::WindowOptions::transparent);
+    /// calling [`Self::window_options`] afterward replaces `WindowOptions` unless that value also
+    /// enables `transparent`.
+    pub fn transparent(mut self, transparent: bool) -> Self {
+        self.window_options.transparent = transparent;
+        self
+    }
+
     /// A handle for other threads; requests made before `run` apply once it starts.
     pub fn handle(&self) -> AppHandle<S> {
         AppHandle {
