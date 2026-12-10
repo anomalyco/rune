@@ -4,6 +4,16 @@ use std::sync::atomic::Ordering;
 
 use crate::{Chunk, IDLE_KEEP_BYTES, IDLE_KEEP_CHUNKS, KeepGen, ReturnedQueue, Staging, StagingAtomics, oversized, ring};
 
+/// Takes `chunks`, just drained from the returned queue, off its residency counters.
+fn release(atomics: &StagingAtomics, chunks: &[Chunk]) {
+    if chunks.is_empty() {
+        return;
+    }
+    let bytes: u64 = chunks.iter().map(|c| c.buffer.size()).sum();
+    atomics.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    atomics.counters.returned_chunks.fetch_sub(chunks.len(), Ordering::Relaxed);
+}
+
 impl ReturnedQueue {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Vec<Chunk>>> {
         self.chunks.lock().unwrap_or_else(|e| e.into_inner())
@@ -51,9 +61,7 @@ impl ReturnedQueue {
             return Vec::new();
         }
         let drained = std::mem::take(chunks);
-        let bytes: u64 = drained.iter().map(|c| c.buffer.size()).sum();
-        atomics.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
-        atomics.counters.returned_chunks.fetch_sub(drained.len(), Ordering::Relaxed);
+        release(atomics, &drained);
         drained
     }
 
@@ -63,11 +71,7 @@ impl ReturnedQueue {
         let Some(chunks) = q.take() else {
             return Vec::new();
         };
-        if !chunks.is_empty() {
-            let bytes: u64 = chunks.iter().map(|c| c.buffer.size()).sum();
-            atomics.counters.returned_bytes.fetch_sub(bytes, Ordering::Relaxed);
-            atomics.counters.returned_chunks.fetch_sub(chunks.len(), Ordering::Relaxed);
-        }
+        release(atomics, &chunks);
         chunks
     }
 

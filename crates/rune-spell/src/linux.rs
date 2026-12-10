@@ -133,7 +133,7 @@ impl LinuxBackend {
         };
 
         let catalog = self.catalog();
-        let mut next: Vec<LoadedDict> = Vec::new();
+        let mut next: Vec<LoadedDict> = Vec::with_capacity(active.len().min(MAX_LOADED_DICTS));
         let mut newly_created: Vec<Arc<RwLock<spellbook::Dictionary>>> = Vec::new();
         let mut total_bytes: usize = 0;
 
@@ -174,16 +174,18 @@ impl LinuxBackend {
 
         let (result, extra_learned) = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let extra = if state.learned.len() > learned.len() { state.learned[learned.len()..].to_vec() } else { Vec::new() };
+            // Words learned while this thread parsed: copied only on the paths that apply them.
+            let extra = |state: &LoadedState| state.learned.get(learned.len()..).map_or_else(Vec::new, <[String]>::to_vec);
             if state.generation == generation {
                 (state.dicts.iter().map(|d| Arc::clone(&d.dict)).collect(), Vec::new())
             } else if current_generation() == generation {
                 let handles: Vec<Arc<RwLock<spellbook::Dictionary>>> = next.iter().map(|d| Arc::clone(&d.dict)).collect();
+                let extra = extra(&state);
                 state.generation = generation;
                 state.dicts = next;
                 (handles, extra)
             } else {
-                (next.into_iter().map(|d| d.dict).collect(), extra)
+                (next.into_iter().map(|d| d.dict).collect(), extra(&state))
             }
         };
 
@@ -430,11 +432,21 @@ pub(crate) fn discover_in(dirs: &[PathBuf]) -> Vec<DictEntry> {
                     path
                 }
             };
-            let slot = pairs.entry(stem.to_owned()).or_insert((None, None));
-            if is_aff {
-                slot.0 = Some(path);
-            } else {
-                slot.1 = Some(path);
+            let fill = |slot: &mut (Option<PathBuf>, Option<PathBuf>)| {
+                if is_aff {
+                    slot.0 = Some(path);
+                } else {
+                    slot.1 = Some(path);
+                }
+            };
+            // Probe by borrow first: a pair's second file finds its stem without a new `String`.
+            match pairs.get_mut(stem) {
+                Some(slot) => fill(slot),
+                None => {
+                    let mut slot = (None, None);
+                    fill(&mut slot);
+                    pairs.insert(stem.to_owned(), slot);
+                }
             }
         }
         for (stem, (aff, dic)) in pairs {

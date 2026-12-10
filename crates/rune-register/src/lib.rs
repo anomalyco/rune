@@ -75,7 +75,9 @@ pub fn merge<T: Copy>(
     let mut out = Vec::with_capacity(own.len() + more.len() + usize::from(last.is_some()));
     out.extend_from_slice(own);
     for m in more {
-        match out.iter_mut().find(|o| name(o) == name(m)) {
+        // `m`'s name once, not once per item it is compared against.
+        let key = name(m);
+        match out.iter_mut().find(|o| name(o) == key) {
             Some(o) => join(o, m),
             None => out.push(*m),
         }

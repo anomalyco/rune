@@ -242,7 +242,8 @@ fn scrub_constructor_literals(expr: &mut syn::Expr) {
 
 fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>) {
     let ts = tokens.to_token_stream();
-    let _ = (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
+    // A parse that stops early keeps the idents found so far: its error is not needed.
+    (|input: syn::parse::ParseStream<'_>| -> syn::Result<()> {
         fn walk(input: syn::parse::ParseStream<'_>, out: &mut HashSet<String>) -> syn::Result<()> {
             while !input.is_empty() {
                 if input.peek(syn::token::Paren) {
@@ -254,14 +255,15 @@ fn collect_token_stream_idents(tokens: impl ToTokens, out: &mut HashSet<String>)
                 } else if let Ok(ident) = input.parse::<syn::Ident>() {
                     out.insert(ident.to_string());
                 } else {
-                    let _ = input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof")));
+                    input.step(|cur| cur.token_tree().map(|(_, rest)| ((), rest)).ok_or_else(|| cur.error("eof"))).ok();
                 }
             }
             Ok(())
         }
         walk(input, out)
     })
-    .parse2(ts);
+    .parse2(ts)
+    .ok();
 }
 
 fn collect_non_doc_attr_idents(attrs: &[syn::Attribute], out: &mut HashSet<String>) {

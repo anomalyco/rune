@@ -40,10 +40,19 @@ pub(crate) fn misspelled(dicts: &[&spellbook::Dictionary], text: &str) -> Vec<(u
 /// A word worth checking: letters (an apostrophe inside), at least two, no digits, and no
 /// capital after its first letter (an acronym or an identifier).
 pub(crate) fn checked(word: &str) -> bool {
-    let letters = word.chars().filter(|c| c.is_alphabetic()).count();
+    // One pass over the word, not three: every word of every checked text comes through here.
+    let mut letters = 0usize;
+    for (i, c) in word.chars().enumerate() {
+        if c.is_alphabetic() {
+            letters += 1;
+        } else if c != '\'' && c != '\u{2019}' {
+            return false;
+        }
+        if i > 0 && c.is_uppercase() {
+            return false;
+        }
+    }
     letters >= 2
-        && word.chars().all(|c| c.is_alphabetic() || c == '\'' || c == '\u{2019}')
-        && !word.chars().skip(1).any(char::is_uppercase)
 }
 
 /// Suggestions for `word` across `dicts`, deduplicated in dictionary order.

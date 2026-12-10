@@ -123,7 +123,7 @@ fn parse_status_line(mut line: &[u8], out: &mut Usage) {
 }
 
 fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
-    let trimmed = trim_ascii_whitespace(rest);
+    let trimmed = rest.trim_ascii();
     let digit_end = trimmed.iter().take_while(|b| b.is_ascii_digit()).count();
     if digit_end == 0 {
         return None;
@@ -133,7 +133,7 @@ fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
     if !rest_after_digits.first().is_some_and(u8::is_ascii_whitespace) {
         return None;
     }
-    if trim_ascii_whitespace(rest_after_digits) != b"kB" {
+    if rest_after_digits.trim_ascii() != b"kB" {
         return None;
     }
     let mut kib = 0u64;
@@ -141,22 +141,4 @@ fn parse_kb_bytes(rest: &[u8]) -> Option<u64> {
         kib = kib.checked_mul(10)?.checked_add(u64::from(d - b'0'))?;
     }
     kib.checked_mul(1024)
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
 }
