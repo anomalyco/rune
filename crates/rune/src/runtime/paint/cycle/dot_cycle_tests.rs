@@ -476,3 +476,360 @@ fn dot_cycle_raised_modal_fallback_keeps_paint_keep_sound() {
     assert_eq!(rt.core().paint.host_dot_cycles().len(), 1);
     assert!(gpu_dot_instances(&rt).is_empty());
 }
+
+#[test]
+fn clear_of_soft_fade_matches_shader_edge_order_and_fails_closed() {
+    use super::dot_cycle::clear_of_soft_fade;
+    use crate::render::{NO_CLIP, STOP_FADE_BIAS, pack_fade};
+
+    // Clip rect in device pixels: [left, top, right, bottom].
+    let clip = [10.0, 20.0, 210.0, 120.0];
+
+    // Zero fade is always clear (even flush on clip edges), and preserves `-0.0` sign bits.
+    assert_eq!(
+        clear_of_soft_fade([10.0, 20.0, 26.0, 36.0], clip, [0.0; 4], NO_CLIP),
+        Some([0; 4])
+    );
+    assert_eq!(
+        clear_of_soft_fade([10.0, 20.0, 26.0, 36.0], clip, [-0.0, 0.0, 0.0, 0.0], NO_CLIP),
+        Some(pack_fade([-0.0, 0.0, 0.0, 0.0], NO_CLIP, clip))
+    );
+
+    // Exact edge order [left, top, right, bottom] matching `pack_fade` and `clip.wgsl`
+    // (`hard = vec4(p - c.xy, c.zw - p)`), with 1 px AA apron padding.
+    // Left edge (index 0): fade band is [10, 26]; needs bounds[0] - 1 >= 26 -> bounds[0] >= 27.
+    assert!(clear_of_soft_fade([27.0, 20.0, 43.0, 36.0], clip, [16.0, 0.0, 0.0, 0.0], clip).is_some());
+    assert!(clear_of_soft_fade([26.0, 20.0, 42.0, 36.0], clip, [16.0, 0.0, 0.0, 0.0], clip).is_none());
+    assert!(clear_of_soft_fade([20.0, 20.0, 36.0, 36.0], clip, [16.0, 0.0, 0.0, 0.0], clip).is_none());
+
+    // Top edge (index 1): fade band is [20, 36]; needs bounds[1] - 1 >= 36 -> bounds[1] >= 37.
+    assert!(clear_of_soft_fade([10.0, 37.0, 26.0, 53.0], clip, [0.0, 16.0, 0.0, 0.0], clip).is_some());
+    assert!(clear_of_soft_fade([10.0, 36.0, 26.0, 52.0], clip, [0.0, 16.0, 0.0, 0.0], clip).is_none());
+
+    // Right edge (index 2): fade band is [194, 210]; needs bounds[2] + 1 <= 194 -> bounds[2] <= 193.
+    assert!(clear_of_soft_fade([177.0, 20.0, 193.0, 36.0], clip, [0.0, 0.0, 16.0, 0.0], clip).is_some());
+    assert!(clear_of_soft_fade([178.0, 20.0, 194.0, 36.0], clip, [0.0, 0.0, 16.0, 0.0], clip).is_none());
+
+    // Bottom edge (index 3): fade band is [104, 120]; needs bounds[3] + 1 <= 104 -> bounds[3] <= 103.
+    assert!(clear_of_soft_fade([10.0, 87.0, 26.0, 103.0], clip, [0.0, 0.0, 0.0, 16.0], clip).is_some());
+    assert!(clear_of_soft_fade([10.0, 88.0, 26.0, 104.0], clip, [0.0, 0.0, 0.0, 16.0], clip).is_none());
+
+    // Saturated (`off_u == 127`) and f16-underflowed (`w_shader == 0.0`) active faded edges still
+    // enforce full 1 px hard-AA clearance against `clip[edge]`.
+    let saturated_origin = [-20.0, clip[1], clip[2], clip[3]];
+    assert!(clear_of_soft_fade([11.0, 20.0, 27.0, 36.0], clip, [16.0, 0.0, 0.0, 0.0], saturated_origin).is_some());
+    assert!(clear_of_soft_fade([10.0, 20.0, 26.0, 36.0], clip, [16.0, 0.0, 0.0, 0.0], saturated_origin).is_none());
+    assert!(clear_of_soft_fade([11.0, 20.0, 27.0, 36.0], clip, [1e-10, 0.0, 0.0, 0.0], clip).is_some());
+    assert!(clear_of_soft_fade([10.0, 20.0, 26.0, 36.0], clip, [1e-10, 0.0, 0.0, 0.0], clip).is_none());
+
+    // Negative linear widths (used by horizontal TabStrip `ScrollFade::linear`) and explicit-stop
+    // widths (`> STOP_FADE_BIAS`, used by `ScrollFade::stops`).
+    let tagged_fade = [-16.0, 0.0, STOP_FADE_BIAS + 16.0, 0.0];
+    assert_eq!(
+        clear_of_soft_fade([27.0, 20.0, 193.0, 36.0], clip, tagged_fade, clip),
+        Some(pack_fade(tagged_fade, clip, clip))
+    );
+    assert!(clear_of_soft_fade([26.0, 20.0, 42.0, 36.0], clip, tagged_fade, clip).is_none());
+    assert!(clear_of_soft_fade([178.0, 20.0, 194.0, 36.0], clip, tagged_fade, clip).is_none());
+
+    // Partial scroll fade (`ScrollFade::strength` at 0.25): `raw_w = -64` starts 48 px outside the
+    // left clip edge (`origin[0] = 10 - 48 = -38`), so the active ramp only reaches ~16 px inward
+    // rather than 64 px.
+    let partial_origin = [-38.0, clip[1], clip[2], clip[3]];
+    assert!(clear_of_soft_fade([28.0, 40.0, 44.0, 56.0], clip, [-64.0, 0.0, 0.0, 0.0], partial_origin).is_some());
+    assert!(clear_of_soft_fade([26.0, 40.0, 42.0, 56.0], clip, [-64.0, 0.0, 0.0, 0.0], partial_origin).is_none());
+
+    // Axis-only clip (`NO_CLIP` on unfaded vertical axis, real clip on faded horizontal axis).
+    let axis_clip = [10.0, NO_CLIP[1], 210.0, NO_CLIP[3]];
+    assert!(clear_of_soft_fade([30.0, 5.0, 46.0, 21.0], axis_clip, [-16.0, 0.0, -16.0, 0.0], axis_clip).is_some());
+
+    // Fail closed on non-finite fade/clip/origin, empty clip, or unbounded `NO_CLIP` active edge.
+    let interior = [60.0, 50.0, 76.0, 66.0];
+    assert!(clear_of_soft_fade(interior, clip, [f32::NAN, 0.0, 0.0, 0.0], clip).is_none());
+    assert!(clear_of_soft_fade(interior, clip, [f32::INFINITY, 0.0, 0.0, 0.0], clip).is_none());
+    assert!(clear_of_soft_fade(interior, clip, [f32::NEG_INFINITY, 0.0, 0.0, 0.0], clip).is_none());
+    assert!(clear_of_soft_fade(interior, [50.0, 20.0, 50.0, 120.0], [16.0, 0.0, 0.0, 0.0], clip).is_none());
+    assert!(clear_of_soft_fade(interior, NO_CLIP, [16.0, 0.0, 0.0, 0.0], NO_CLIP).is_none());
+    assert!(clear_of_soft_fade(interior, clip, [16.0, 0.0, 0.0, 0.0], NO_CLIP).is_none());
+}
+
+#[test]
+fn dot_cycle_ca_rejects_truncate_fade_text_and_out_of_rect_dots() {
+    fn trunc_view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root").size(120.0, 40.0).child(
+            text("Long overflowing label text")
+                .key("trunc-spin")
+                .size(32.0, 16.0)
+                .pixel_snap(false)
+                .truncate_fade()
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: test_dots() }),
+        )
+    }
+
+    let mut rt = Runtime::new((), trunc_view, (120.0, 40.0), Env::new(true, 1.0));
+    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.frame(0.0);
+    assert!(rt.core().paint.host_dot_cycles().is_empty(), "truncate_fade text node must not offload to CA");
+    assert_eq!(gpu_dot_instances(&rt).len(), 25);
+    assert!(rt.wake_deadline().is_some());
+
+    // Dots extending outside `[0, view]` would be cropped by macOS's `p.r`-clipped CA layer.
+    static OVERHANG_RIGHT: &[DotCycleDot] = &[DotCycleDot {
+        x: 15.0,
+        y: 6.0,
+        size: 2.0,
+        radius: 0.48,
+        still: 0.5,
+        cycle: Some(Cycle { period: 1.8, phase: 0.0, stops: TEST_STOPS, still: 0.5, fps: 30.0 }),
+    }];
+    static OVERHANG_LEFT: &[DotCycleDot] = &[DotCycleDot {
+        x: -0.5,
+        y: 6.0,
+        size: 2.0,
+        radius: 0.48,
+        still: 0.5,
+        cycle: Some(Cycle { period: 1.8, phase: 0.0, stops: TEST_STOPS, still: 0.5, fps: 30.0 }),
+    }];
+    fn overhang_view(dots: &&'static [DotCycleDot], _: &mut Cx<&'static [DotCycleDot]>) -> El {
+        el().key("root").size(80.0, 40.0).child(
+            el().key("spin")
+                .absolute(20.0, 10.0)
+                .size(16.0, 16.0)
+                .pixel_snap(false)
+                .dot_cycle(DotCycle { view: 16.0, color: Color::WHITE, fps: 30.0, dots: *dots }),
+        )
+    }
+    for dots in [OVERHANG_RIGHT, OVERHANG_LEFT] {
+        let mut rt_ov = Runtime::new(dots, overhang_view, (80.0, 40.0), Env::new(true, 1.0));
+        rt_ov.core_mut().paint.set_native_dot_cycles(true);
+        rt_ov.frame(0.0);
+        assert!(rt_ov.core().paint.host_dot_cycles().is_empty(), "out-of-rect dots must not offload to CA");
+        assert_eq!(gpu_dot_instances(&rt_ov).len(), 1);
+    }
+}
+
+#[test]
+fn dot_cycle_ca_eligible_inside_clip_fade_interior_and_falls_back_on_each_edge() {
+    #[derive(Clone, Copy)]
+    struct Pos {
+        x: f32,
+        y: f32,
+    }
+
+    fn view(s: &Pos, _: &mut Cx<Pos>) -> El {
+        el().key("root").size(160.0, 140.0).child(
+            el().key("host")
+                .absolute(0.0, 0.0)
+                .size(120.0, 100.0)
+                .clip_fade(16.0, 16.0, 16.0, 16.0)
+                .child(spinner_el(Color::WHITE, 30.0).key("spin").absolute(s.x, s.y)),
+        )
+    }
+
+    // Non-faded interior of 120×100 with 16 pt fade on all four edges is [16..104] × [16..84].
+    // With a 1 px AA margin on a 16×16 spinner, clear positions satisfy x ∈ [17, 87], y ∈ [17, 67]
+    // at 1× (and are strictly clear at 2× as well).
+    let cases = [
+        ("interior", 40.0, 40.0, true),
+        ("clear-left", 17.0, 40.0, true),
+        ("touch-left-aa", 16.0, 40.0, false),
+        ("inside-left", 8.0, 40.0, false),
+        ("clear-top", 40.0, 17.0, true),
+        ("touch-top-aa", 40.0, 16.0, false),
+        ("clear-right", 87.0, 40.0, true),
+        ("touch-right-aa", 88.0, 40.0, false),
+        ("clear-bottom", 40.0, 67.0, true),
+        ("touch-bottom-aa", 40.0, 68.0, false),
+    ];
+
+    for scale in [1.0f32, 2.0] {
+        for (name, x, y, expect_ca) in cases {
+            let mut rt = Runtime::new(Pos { x, y }, view, (160.0, 140.0), Env::new(true, scale));
+            rt.core_mut().paint.set_native_dot_cycles(true);
+            rt.frame(0.0);
+            if expect_ca {
+                assert_eq!(
+                    rt.core().paint.host_dot_cycles().len(),
+                    1,
+                    "scale={scale} {name}: expected CA offload outside 16 pt fade band"
+                );
+                assert!(gpu_dot_instances(&rt).is_empty(), "scale={scale} {name}: expected 0 GPU dots");
+                assert_eq!(rt.wake_deadline(), None, "scale={scale} {name}: CA spinner must arm 0 wakes");
+            } else {
+                assert!(
+                    rt.core().paint.host_dot_cycles().is_empty(),
+                    "scale={scale} {name}: expected GPU fallback overlapping fade band"
+                );
+                assert_eq!(
+                    gpu_dot_instances(&rt).len(),
+                    25,
+                    "scale={scale} {name}: expected 25 GPU dots"
+                );
+                assert!(rt.wake_deadline().is_some(), "scale={scale} {name}: GPU fallback must arm wake");
+            }
+        }
+    }
+}
+
+#[test]
+fn dot_cycle_scroll_fade_tab_strip_offloads_interior_and_falls_back_in_fade_ramp() {
+    // 1. Horizontal TabStrip-style linear `scroll_fade`: overflowing strip with a spinner at
+    //    content x = 80..96 pt inside a 240×32 viewport (16 pt linear edge fades).
+    fn horiz_view(_: &(), _: &mut Cx<()>) -> El {
+        el().key("root").size(260.0, 48.0).child(
+            row()
+                .key("strip")
+                .size(240.0, 32.0)
+                .scroll_x()
+                .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(0.1))
+                .child(
+                    el().key("content")
+                        .size(480.0, 32.0)
+                        .child(spinner_el(Color::WHITE, 30.0).key("spin").absolute(80.0, 8.0)),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new((), horiz_view, (260.0, 48.0), Env::new(true, 2.0));
+    rt.core_mut().paint.set_native_dot_cycles(true);
+    rt.core_mut().set_paint_keep_force_copy(true);
+
+    // At scroll_x = 0: right linear fade is active; spinner at x = 80..96 sits cleanly outside it.
+    rt.frame(0.0);
+    assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=0: interior tab spinner offloads to CA");
+    assert!(gpu_dot_instances(&rt).is_empty());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // At scroll_x = 20: both left and right 16 pt linear fades are active; spinner at x = 60..76
+    // remains cleanly inside [16, 224] and stays offloaded to CA.
+    rt.update(|_, tx| tx.scroll_to_instant("strip", 20.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20: interior tab spinner stays on CA");
+    assert!(gpu_dot_instances(&rt).is_empty());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // At scroll_x = 70: spinner moves to x = 10..26, overlapping the 16 pt left linear fade ramp;
+    // must seamlessly fall back to GPU dots with exact edge fade.
+    rt.update(|_, tx| tx.scroll_to_instant("strip", 70.0, 0.0));
+    rt.frame(2.0 / 60.0);
+    assert!(rt.core().paint.host_dot_cycles().is_empty(), "x=70: spinner in left fade ramp must use GPU");
+    assert_eq!(gpu_dot_instances(&rt).len(), 25);
+    assert!(rt.wake_deadline().is_some());
+
+    // Scrolling back to scroll_x = 20 returns the spinner to the interior and resumes CA offload.
+    rt.update(|_, tx| tx.scroll_to_instant("strip", 20.0, 0.0));
+    rt.frame(3.0 / 60.0);
+    assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "x=20 again: spinner returns to CA");
+    assert!(gpu_dot_instances(&rt).is_empty());
+    assert_eq!(rt.wake_deadline(), None);
+
+    // 2. Vertical TabStrip-style feather & explicit-stops `scroll_fade`.
+    fn vert_view(use_stops: &bool, _: &mut Cx<bool>) -> El {
+        let fade = if *use_stops {
+            crate::ScrollFade::feather(16.0).stops(&[(0.25, 0.16), (0.5, 0.5), (0.75, 0.84)])
+        } else {
+            crate::ScrollFade::feather(16.0)
+        };
+        el().key("root").size(140.0, 140.0).child(
+            col()
+                .key("vstrip")
+                .size(120.0, 120.0)
+                .scroll(crate::ScrollSpec::default())
+                .scroll_fade(fade)
+                .child(
+                    el().key("vcontent")
+                        .size(120.0, 300.0)
+                        .child(spinner_el(Color::WHITE, 30.0).key("vspin").absolute(20.0, 50.0)),
+                ),
+        )
+    }
+    for use_stops in [false, true] {
+        let mut vrt = Runtime::new(use_stops, vert_view, (140.0, 140.0), Env::new(true, 2.0));
+        vrt.core_mut().paint.set_native_dot_cycles(true);
+        vrt.frame(0.0);
+
+        // Scroll to y = 20: both top and bottom 16 pt fades active; spinner at y = 30..46 is clear.
+        vrt.update(|_, tx| tx.scroll_to_instant("vstrip", 0.0, 20.0));
+        vrt.frame(1.0 / 60.0);
+        assert_eq!(
+            vrt.core().paint.host_dot_cycles().len(),
+            1,
+            "use_stops={use_stops} y=20: interior vertical spinner offloads to CA"
+        );
+        assert!(gpu_dot_instances(&vrt).is_empty());
+        assert_eq!(vrt.wake_deadline(), None);
+
+        // Scroll to y = 40: spinner at y = 10..26 enters top 16 pt fade ramp -> GPU fallback.
+        vrt.update(|_, tx| tx.scroll_to_instant("vstrip", 0.0, 40.0));
+        vrt.frame(2.0 / 60.0);
+        assert!(
+            vrt.core().paint.host_dot_cycles().is_empty(),
+            "use_stops={use_stops} y=40: spinner in top fade ramp must use GPU"
+        );
+        assert_eq!(gpu_dot_instances(&vrt).len(), 25);
+        assert!(vrt.wake_deadline().is_some());
+    }
+
+    // 3. Overlap fallback inside a partial-ramp `scroll_fade` (`0 < scroll_x < full_at`, so
+    //    `fade_origin != content_clip` and `packed_fade[2] & 0x7f > 0`) preserves exact
+    //    `packed_fade` metadata, matching a fresh GPU paint bit-for-bit.
+    fn overlapped_partial_scroll_fade_view(cover: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = el().key("root").size(260.0, 48.0).child(
+            row()
+                .key("strip")
+                .size(240.0, 32.0)
+                .scroll_x()
+                .scroll_fade(crate::ScrollFade::strength(16.0).linear().full_at(20.0))
+                .child(
+                    el().key("content")
+                        .size(480.0, 32.0)
+                        .child(spinner_el(Color::WHITE, 30.0).key("spin").absolute(80.0, 8.0)),
+                ),
+        );
+        if *cover {
+            root = root.child(
+                el().key("cover")
+                    .absolute(70.0, 4.0)
+                    .size(24.0, 24.0)
+                    .fill(Color { r: 0.0, g: 0.0, b: 0.0, a: 0.5 }),
+            );
+        }
+        root
+    }
+
+    // Uncovered at scroll_x = 5.0 (strength = 0.25 -> off_u > 0): interior spinner offloads to CA.
+    let mut ca_partial = Runtime::new(false, overlapped_partial_scroll_fade_view, (260.0, 48.0), Env::new(true, 2.0));
+    ca_partial.core_mut().paint.set_native_dot_cycles(true);
+    ca_partial.frame(0.0);
+    ca_partial.update(|_, tx| tx.scroll_to_instant("strip", 5.0, 0.0));
+    ca_partial.frame(1.0 / 60.0);
+    assert_eq!(ca_partial.core().paint.host_dot_cycles().len(), 1, "partial-ramp interior spinner offloads to CA");
+    assert!(gpu_dot_instances(&ca_partial).is_empty());
+
+    // Covered at scroll_x = 5.0: late overlap fallback splices bit-identical `packed_fade` (with `off_u > 0`).
+    let mut ca_fb = Runtime::new(true, overlapped_partial_scroll_fade_view, (260.0, 48.0), Env::new(true, 2.0));
+    ca_fb.core_mut().paint.set_native_dot_cycles(true);
+    ca_fb.frame(0.0);
+    ca_fb.update(|_, tx| tx.scroll_to_instant("strip", 5.0, 0.0));
+    ca_fb.frame(1.0 / 60.0);
+
+    let mut gpu_fresh = Runtime::new(true, overlapped_partial_scroll_fade_view, (260.0, 48.0), Env::new(true, 2.0));
+    gpu_fresh.frame(0.0);
+    gpu_fresh.update(|_, tx| tx.scroll_to_instant("strip", 5.0, 0.0));
+    gpu_fresh.core_mut().paint.keep.off_once = true;
+    gpu_fresh.frame(1.0 / 60.0);
+
+    assert!(ca_fb.core().paint.host_dot_cycles().is_empty());
+    let fb_dots = gpu_dot_instances(&ca_fb);
+    assert_eq!(fb_dots.len(), 25);
+    assert!(
+        (fb_dots[0].fade[2] & 0x7f) > 0,
+        "partial scroll_fade at scroll_x=5 / full_at=20 must carry non-zero left off_u in fade[2], got {:#x}",
+        fb_dots[0].fade[2]
+    );
+    assert_eq!(
+        bytemuck::cast_slice::<crate::render::Instance, u8>(&ca_fb.instances),
+        bytemuck::cast_slice::<crate::render::Instance, u8>(&gpu_fresh.instances),
+        "overlap fallback under partial scroll_fade must match fresh GPU paint bit-for-bit"
+    );
+}
