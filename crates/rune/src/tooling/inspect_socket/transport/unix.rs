@@ -6,13 +6,16 @@ use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::native::{IncomingRequest, serve_client as serve_stream, write_json_line};
+use super::native::{
+    IncomingRequest, LoopDoneGuard, LoopDoneSignal, SHUTDOWN_JOIN_TIMEOUT,
+    serve_client as serve_stream, write_json_line,
+};
 use crate::tooling::inspect_socket::MAX_CLIENTS;
 use crate::tooling::inspect_socket::protocol::{ERR_OVERLOADED, error_response};
 use crate::tooling::inspect_socket::unix::{
@@ -20,7 +23,6 @@ use crate::tooling::inspect_socket::unix::{
 };
 
 const OWNER_ONLY_MODE: u32 = 0o600;
-const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_millis(500);
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -30,7 +32,7 @@ pub(super) struct UnixGuard {
     ino: u64,
     stopped: Arc<AtomicBool>,
     wake_tx: Option<UnixStream>,
-    done: Arc<(Mutex<bool>, Condvar)>,
+    done: LoopDoneSignal,
     listener_thread: Option<JoinHandle<()>>,
 }
 
@@ -42,16 +44,7 @@ impl UnixGuard {
             drop(tx);
         }
         if let Some(handle) = self.listener_thread.take() {
-            let (lock, cvar) = &*self.done;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cvar
-                .wait_timeout_while(guard, SHUTDOWN_JOIN_TIMEOUT, |done| !*done)
-                .unwrap_or_else(|e| e.into_inner());
-            let finished = *guard;
-            drop(guard);
-            if finished {
-                handle.join().ok();
-            }
+            self.done.join_bounded(handle, SHUTDOWN_JOIN_TIMEOUT);
         }
         remove_owned_socket(&self.path, self.dev, self.ino);
     }
@@ -60,19 +53,6 @@ impl UnixGuard {
 impl Drop for UnixGuard {
     fn drop(&mut self) {
         self.shutdown();
-    }
-}
-
-struct LoopDoneGuard {
-    done: Arc<(Mutex<bool>, Condvar)>,
-}
-
-impl Drop for LoopDoneGuard {
-    fn drop(&mut self) {
-        let (lock, cvar) = &*self.done;
-        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = true;
-        cvar.notify_all();
     }
 }
 
@@ -213,9 +193,8 @@ pub(super) fn start(
 
     let stopped = Arc::new(AtomicBool::new(false));
     let active_clients = Arc::new(AtomicUsize::new(0));
-    let done = Arc::new((Mutex::new(false), Condvar::new()));
+    let (done, done_guard) = LoopDoneSignal::new();
     let stopped_bg = Arc::clone(&stopped);
-    let done_bg = Arc::clone(&done);
     let cleanup_path = abs_path.clone();
     let listener_thread = std::thread::Builder::new()
         .name("rune-inspect-accept".into())
@@ -224,7 +203,7 @@ pub(super) fn start(
                 listener,
                 wake_rx,
                 stopped_bg,
-                done_bg,
+                done_guard,
                 active_clients,
                 idle_disconnect,
                 req_tx,
@@ -266,14 +245,13 @@ fn accept_loop(
     listener: UnixListener,
     wake_rx: UnixStream,
     stopped: Arc<AtomicBool>,
-    done: Arc<(Mutex<bool>, Condvar)>,
+    _done_guard: LoopDoneGuard,
     active_clients: Arc<AtomicUsize>,
     idle_disconnect: Arc<AtomicBool>,
     req_tx: mpsc::SyncSender<IncomingRequest>,
     wake: crate::runtime::Waker,
     global_inflight: Arc<AtomicUsize>,
 ) {
-    let _done_guard = LoopDoneGuard { done };
     let listener_fd = listener.as_raw_fd();
     let wake_fd = wake_rx.as_raw_fd();
 

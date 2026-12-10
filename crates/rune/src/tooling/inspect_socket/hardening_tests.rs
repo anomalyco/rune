@@ -548,3 +548,159 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
     #[cfg(unix)]
     std::fs::remove_file(&sock_path).ok();
 }
+
+#[cfg(unix)]
+#[test]
+fn allowed_root_symlink_alias_permits_children_but_refuses_symlinks_inside_root() {
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    use super::recording::check_output_target_with_roots_for_test;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            if std::fs::symlink_metadata(&self.0)
+                .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+            {
+                std::fs::remove_file(&self.0).ok();
+            } else {
+                std::fs::remove_dir_all(&self.0).ok();
+            }
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!("rune-root-alias-{}", std::process::id()));
+    std::fs::remove_dir_all(&base).ok();
+    let real_root = base.join("private_root");
+    let alias_root = base.join("alias_root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&real_root).expect("create real root");
+    std::fs::create_dir_all(&outside).expect("create outside");
+    symlink(&real_root, &alias_root).expect("create root alias symlink");
+    let _cleanup = Cleanup(base);
+
+    let canon_real = std::fs::canonicalize(&real_root).expect("canon real root");
+    let roots = vec![
+        (canon_real.clone(), canon_real.clone()),
+        (alias_root.clone(), canon_real.clone()),
+    ];
+
+    // 1. Fresh nested file under the symlinked allowed-root alias (like macOS /var -> /private/var
+    // or /tmp -> /private/tmp) succeeds and resolves under the canonical root.
+    let ok_path = alias_root.join("nested/shot.png");
+    let resolved = check_output_target_with_roots_for_test(&ok_path, "snap", &roots)
+        .expect("path under allowed-root alias must succeed");
+    assert_eq!(resolved, canon_real.join("nested/shot.png"));
+
+    // 2. A symlink component strictly BELOW the allowed-root alias MUST still be refused.
+    let inner_link_dir = real_root.join("escape_dir");
+    symlink(&outside, &inner_link_dir).expect("create inner symlink dir");
+    let err_dir = check_output_target_with_roots_for_test(
+        &alias_root.join("escape_dir/shot.png"),
+        "snap",
+        &roots,
+    )
+    .expect_err("symlink directory inside allowed root must be refused");
+    assert!(
+        err_dir.contains("symlink"),
+        "expected symlink error, got: {err_dir}"
+    );
+
+    // 3. A symlink leaf file strictly BELOW the allowed-root alias MUST still be refused.
+    let inner_link_file = real_root.join("escape.png");
+    symlink(outside.join("target.png"), &inner_link_file).expect("create inner symlink file");
+    let err_file = check_output_target_with_roots_for_test(
+        &alias_root.join("escape.png"),
+        "snap",
+        &roots,
+    )
+    .expect_err("symlink leaf inside allowed root must be refused");
+    assert!(
+        err_file.contains("symlink"),
+        "expected symlink error, got: {err_file}"
+    );
+
+    // 4. On macOS, `/tmp` (symlink -> `/private/tmp`) is accepted as an OS temp root while
+    // symlinks inside `/tmp` remain strictly refused.
+    #[cfg(target_os = "macos")]
+    {
+        use super::recording::check_output_target_for;
+
+        let mac_ok = PathBuf::from(format!("/tmp/rune-mac-alias-ok-{}.png", std::process::id()));
+        std::fs::remove_file(&mac_ok).ok();
+        check_output_target_for(&mac_ok, "snap")
+            .expect("macOS /tmp alias must be accepted for fresh files");
+
+        let mac_link = PathBuf::from(format!("/tmp/rune-mac-alias-link-{}", std::process::id()));
+        std::fs::remove_file(&mac_link).ok();
+        symlink(&outside, &mac_link).expect("create /tmp inner symlink");
+        let _clean_link = Cleanup(mac_link.clone());
+        let mac_err = check_output_target_for(&mac_link.join("out.png"), "snap")
+            .expect_err("symlink inside macOS /tmp must still be refused");
+        assert!(
+            mac_err.contains("symlink"),
+            "expected symlink error under /tmp, got: {mac_err}"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn record_reservation_and_private_staging_dir_prevent_toctou_and_cleanup() {
+    use std::io::Write;
+    use std::path::PathBuf;
+
+    use super::recording::{PrivateStagingDir, open_new_guarded_file};
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("rune-rec-stage-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    std::fs::create_dir_all(&root).expect("create temp root");
+    let _cleanup = Cleanup(root.clone());
+
+    // 1. `open_new_guarded_file` atomically reserves a fresh path and refuses a second open.
+    let target = root.join("clip.mp4");
+    let (resolved, mut file) =
+        open_new_guarded_file(&target, "record.start").expect("reserve destination");
+    let err = open_new_guarded_file(&target, "record.start")
+        .expect_err("second reservation on same path must be refused");
+    assert!(
+        err.contains("overwrite"),
+        "expected overwrite refusal, got: {err}"
+    );
+    file.write_all(b"staged-mp4-bytes").expect("write reserved file");
+    drop(file);
+    assert_eq!(std::fs::read(&resolved).unwrap(), b"staged-mp4-bytes");
+
+    // 2. `PrivateStagingDir` creates a unique owner-only (0o700 on Unix) directory and deletes
+    // it recursively on drop.
+    let staged_dir_path;
+    {
+        let stage_a = PrivateStagingDir::create("rune-rec-test").expect("stage A");
+        let stage_b = PrivateStagingDir::create("rune-rec-test").expect("stage B");
+        assert_ne!(stage_a.path(), stage_b.path(), "staging dirs must be unique");
+        staged_dir_path = stage_a.path().to_path_buf();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&staged_dir_path)
+                .expect("stat staging dir")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "staging dir must be 0700, got {mode:o}");
+        }
+        std::fs::write(stage_a.path().join("out.mp4"), b"dummy").expect("write staged file");
+    }
+    assert!(
+        !staged_dir_path.exists(),
+        "staging dir must be removed on drop"
+    );
+}

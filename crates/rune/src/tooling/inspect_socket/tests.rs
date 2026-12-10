@@ -966,6 +966,7 @@ mod unix_roundtrip {
         let png_path = PathBuf::from(format!("/tmp/rune-insp-shot-{}.png", std::process::id()));
         let _clean_sock = CleanPath(path.clone());
         let _clean_png = CleanPath(png_path.clone());
+        std::fs::remove_file(&png_path).ok();
 
         let server = InspectServer::bind(&path, true, Arc::new(|| {})).unwrap();
         let writer = server.snap_writer().expect("snap writer active");

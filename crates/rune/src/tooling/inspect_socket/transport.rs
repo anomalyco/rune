@@ -8,10 +8,12 @@
 //! single-ACE owner-only DACL and `PIPE_REJECT_REMOTE_CLIENTS`.
 //! On other targets, [`InspectServer::bind`] returns a clear unsupported error.
 
+#[cfg(test)]
 use std::io::{self, BufRead};
 
 /// Outcome of reading a single newline-delimited frame bounded by `max_bytes`.
 #[derive(Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(unix, windows, test)), allow(dead_code))]
 pub(crate) enum LineRead {
     /// Clean EOF with no trailing bytes.
     Eof,
@@ -24,6 +26,7 @@ pub(crate) enum LineRead {
 }
 
 /// Reads up to `max_bytes` from `reader` until `\n` or EOF without allocating unbounded memory.
+#[cfg(test)]
 pub(crate) fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<LineRead> {
     let mut buf = Vec::new();
     loop {
@@ -162,7 +165,7 @@ mod native {
     }
 
     impl ReplyHandle {
-        #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+        #[cfg(test)]
         pub(crate) fn new(id: Option<Value>, tx: mpsc::SyncSender<Value>) -> Self {
             let tx = id.is_some().then_some(tx);
             Self {
@@ -241,6 +244,63 @@ mod native {
     pub(crate) struct IncomingRequest {
         pub(crate) request: ParsedRequest,
         pub(crate) reply: ReplyHandle,
+    }
+
+    /// Bounded join timeout shared by the Unix and Windows accept threads on shutdown.
+    #[cfg(any(unix, windows))]
+    pub(in super::super) const SHUTDOWN_JOIN_TIMEOUT: std::time::Duration =
+        std::time::Duration::from_secs(2);
+
+    /// Completion latch + RAII signal shared by Unix and Windows accept loops for bounded joins.
+    #[cfg(any(unix, windows))]
+    pub(in super::super) struct LoopDoneSignal {
+        state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(in super::super) struct LoopDoneGuard {
+        state: std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    #[cfg(any(unix, windows))]
+    impl LoopDoneSignal {
+        pub(in super::super) fn new() -> (Self, LoopDoneGuard) {
+            let state = std::sync::Arc::new((
+                std::sync::Mutex::new(false),
+                std::sync::Condvar::new(),
+            ));
+            (
+                Self { state: std::sync::Arc::clone(&state) },
+                LoopDoneGuard { state },
+            )
+        }
+
+        pub(in super::super) fn join_bounded(
+            &self,
+            handle: std::thread::JoinHandle<()>,
+            timeout: std::time::Duration,
+        ) {
+            let (lock, cvar) = &*self.state;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, timeout, |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            let finished = *guard;
+            drop(guard);
+            if finished {
+                handle.join().ok();
+            }
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    impl Drop for LoopDoneGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.state;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = true;
+            cvar.notify_all();
+        }
     }
 
     #[cfg(any(unix, windows))]
@@ -639,4 +699,4 @@ pub(crate) use super::writer::{CaptureWriteJob, SnapWriteJob, SnapWriter};
 #[cfg(any(unix, windows))]
 pub(super) use native::serve_client;
 #[cfg(windows)]
-pub(super) use native::write_json_line;
+pub(super) use native::{LoopDoneGuard, LoopDoneSignal, SHUTDOWN_JOIN_TIMEOUT, write_json_line};

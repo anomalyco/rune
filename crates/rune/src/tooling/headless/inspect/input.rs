@@ -236,7 +236,10 @@ fn dispatch_headless_input_inner(
                 continue;
             }
             Kind::QuitRequest(reason) => {
-                pool.handle_quit_request(reason.unwrap_or(crate::QuitReason::User), now_t);
+                let reason = reason.unwrap_or(crate::QuitReason::User);
+                if pool.handle_quit_request(reason, now_t) && !pool.quitting() {
+                    pool.begin_quit(reason, now_t);
+                }
                 dispatched += 1;
                 if pool.exited() {
                     break;

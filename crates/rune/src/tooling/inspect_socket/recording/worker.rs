@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use super::path_guard::prepare_guarded_output_path;
+use super::path_guard::{PrivateStagingDir, open_new_guarded_file};
 use super::{
     MAX_RECORD_FRAME_PIXELS, RECORD_QUEUE_DEPTH, RecordCapReason, RecordConfig,
     RecordStopSummary, ffmpeg_args_for_recording, fit_rgba_frame,
@@ -318,15 +318,44 @@ fn run_worker(
         stopped: Arc::clone(&stopped),
         disarmed: false,
     };
-    let resolved_path = match prepare_guarded_output_path(&config.path, "record.start") {
-        Ok(p) => p,
+    struct ReservedOutput {
+        path: std::path::PathBuf,
+        file: Option<std::fs::File>,
+        committed: bool,
+    }
+    impl Drop for ReservedOutput {
+        fn drop(&mut self) {
+            drop(self.file.take());
+            if !self.committed {
+                std::fs::remove_file(&self.path).ok();
+            }
+        }
+    }
+
+    let (dest_path, dest_file) = match open_new_guarded_file(&config.path, "record.start") {
+        Ok(pair) => pair,
         Err(err) => {
             start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
             return;
         }
     };
+    let mut reserved = ReservedOutput {
+        path: dest_path,
+        file: Some(dest_file),
+        committed: false,
+    };
+    let staging_dir = match PrivateStagingDir::create("rune-record-stage") {
+        Ok(dir) => dir,
+        Err(err) => {
+            start_reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
+            return;
+        }
+    };
+    let staging_path = staging_dir
+        .path()
+        .join(format!("out.{}", config.format.as_str()));
     let args = match ffmpeg_args_for_recording(
-        &resolved_path,
+        &staging_path,
         config.format,
         size,
         config.fps,
@@ -447,7 +476,7 @@ fn run_worker(
                 stopped.store(true, Ordering::Release);
             } else if frames > 0
                 && frames.is_multiple_of(15)
-                && std::fs::metadata(&resolved_path)
+                && std::fs::metadata(&staging_path)
                     .map(|m| m.len())
                     .unwrap_or(0)
                     >= config.max_bytes
@@ -461,7 +490,47 @@ fn run_worker(
     stopped.store(true, Ordering::Release);
     drop(stdin);
     let status_res = guard.0.wait();
-    let final_bytes = std::fs::metadata(&resolved_path).map(|m| m.len()).unwrap_or(0);
+    let mut final_bytes = 0u64;
+    let mut finalize_err: Option<String> = None;
+    if pipe_err.is_none()
+        && let Ok(status) = &status_res
+        && (status.success() || frames == 0)
+    {
+        match open_staged_for_read(&staging_path) {
+            Ok(Some(mut staged)) => {
+                if let Some(mut dest) = reserved.file.take() {
+                    match std::io::copy(&mut staged, &mut dest) {
+                        Ok(copied) => {
+                            dest.sync_data().ok();
+                            drop(dest);
+                            reserved.committed = true;
+                            final_bytes = copied;
+                        }
+                        Err(err) => {
+                            drop(dest);
+                            finalize_err = Some(format!(
+                                "failed to write recording to {}: {err}",
+                                config.path.display()
+                            ));
+                        }
+                    }
+                }
+            }
+            Ok(None) => {
+                // Zero-frame recording produced no staged output; let `reserved` clean up the
+                // empty placeholder file.
+            }
+            Err(err) => {
+                finalize_err = Some(format!(
+                    "failed to read staged recording {}: {err}",
+                    staging_path.display()
+                ));
+            }
+        }
+    }
+    drop(reserved);
+    drop(staging_dir);
+
     if final_bytes > config.max_bytes && cap_reason.is_none() {
         cap_reason = Some(RecordCapReason::MaxBytes);
     }
@@ -474,25 +543,28 @@ fn run_worker(
     done_guard.disarmed = true;
 
     if let Some(reply) = stop_reply {
-        match (pipe_err, status_res) {
-            (Some(err), _) => {
+        match (pipe_err, status_res, finalize_err) {
+            (Some(err), _, _) => {
                 reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
             }
-            (None, Err(err)) => {
+            (None, Err(err), _) => {
                 reply.send_err(
                     ERR_RECORDING,
                     format!("failed waiting on ffmpeg: {err}"),
                     Some(json!({ "window": window })),
                 );
             }
-            (None, Ok(status)) if !status.success() && frames > 0 => {
+            (None, Ok(status), _) if !status.success() && frames > 0 => {
                 reply.send_err(
                     ERR_RECORDING,
                     format!("ffmpeg exited with {status}"),
                     Some(json!({ "window": window, "frames": frames })),
                 );
             }
-            (None, Ok(_)) => {
+            (None, Ok(_), Some(err)) => {
+                reply.send_err(ERR_RECORDING, err, Some(json!({ "window": window })));
+            }
+            (None, Ok(_), None) => {
                 let summary = RecordStopSummary {
                     window,
                     path: config.path,
@@ -510,5 +582,20 @@ fn run_worker(
                 reply.send_ok(summary.to_json());
             }
         }
+    }
+}
+
+fn open_staged_for_read(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    match opts.open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }

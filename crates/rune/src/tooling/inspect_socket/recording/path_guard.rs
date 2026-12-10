@@ -233,9 +233,54 @@ fn is_symlink_or_reparse(meta: &std::fs::Metadata) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
-fn check_output_target_inner(
+fn allowed_output_roots() -> (Option<PathBuf>, Vec<(PathBuf, PathBuf)>) {
+    let mut roots = Vec::with_capacity(6);
+    let raw_cwd = std::env::current_dir().ok();
+    let canon_cwd = raw_cwd.as_ref().and_then(|d| std::fs::canonicalize(d).ok());
+    if let Some(canon) = canon_cwd.as_ref() {
+        roots.push((canon.clone(), canon.clone()));
+        if let Some(raw) = raw_cwd.as_ref()
+            && raw != canon
+        {
+            roots.push((raw.clone(), canon.clone()));
+        }
+    }
+    let raw_temp = std::env::temp_dir();
+    if let Ok(canon_temp) = std::fs::canonicalize(&raw_temp) {
+        roots.push((canon_temp.clone(), canon_temp.clone()));
+        if raw_temp != canon_temp {
+            roots.push((raw_temp, canon_temp));
+        }
+    }
+    // On macOS, `/tmp` is an OS-managed SIP symlink to `/private/tmp` even when `TMPDIR` points
+    // `std::env::temp_dir()` at `/var/folders/.../T/`. Match `/tmp` as an allowed temp root while
+    // still strictly enforcing zero symlinks on every component below `/private/tmp`.
+    #[cfg(target_os = "macos")]
+    {
+        let mac_tmp = Path::new("/tmp");
+        let mac_private_tmp = Path::new("/private/tmp");
+        if let Ok(canon_tmp) = std::fs::canonicalize(mac_tmp)
+            && canon_tmp == mac_private_tmp
+        {
+            if !roots.iter().any(|(raw, _)| raw.as_path() == canon_tmp.as_path()) {
+                roots.push((canon_tmp.clone(), canon_tmp.clone()));
+            }
+            if !roots.iter().any(|(raw, _)| raw.as_path() == mac_tmp) {
+                roots.push((mac_tmp.to_path_buf(), canon_tmp));
+            }
+        }
+    }
+    (canon_cwd, roots)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn check_output_target_with_roots(
     path: &Path,
     method: &str,
+    canon_cwd: Option<&Path>,
+    roots: &[(PathBuf, PathBuf)],
 ) -> Result<(PathBuf, Vec<std::ffi::OsString>, std::ffi::OsString), String> {
     for comp in path.components() {
         match comp {
@@ -256,39 +301,29 @@ fn check_output_target_inner(
             _ => {}
         }
     }
-    let raw_cwd = std::env::current_dir().ok();
-    let canon_cwd = raw_cwd.as_ref().and_then(|d| std::fs::canonicalize(d).ok());
-    let raw_temp = std::env::temp_dir();
-    let canon_temp = std::fs::canonicalize(&raw_temp).ok();
-    if canon_cwd.is_none() && canon_temp.is_none() {
+    if roots.is_empty() {
         return Err(format!(
             "{method} could not determine allowed output directories"
         ));
     }
 
-    // Start component walks after OS-managed allowed root prefixes (e.g. macOS `/var` ->
-    // `/private/var` inside `temp_dir()`) while checking every component inside those roots
-    // and every component of paths outside them with `symlink_metadata`.
+    // Match OS-managed allowed root prefixes first (e.g. macOS `/var` -> `/private/var` inside
+    // `temp_dir()` and `/tmp` -> `/private/tmp`), then check every component strictly below the
+    // matched root with `symlink_metadata`.
     let (base, tail): (PathBuf, PathBuf) = if path.is_relative() && !path.has_root() {
-        let Some(base) = canon_cwd.clone() else {
+        let Some(base) = canon_cwd else {
             return Err(format!(
                 "{method} could not resolve current working directory"
             ));
         };
-        (base, path.to_path_buf())
+        (base.to_path_buf(), path.to_path_buf())
     } else {
         let mut matched: Option<(usize, PathBuf, PathBuf)> = None;
-        let candidates = [
-            canon_cwd.as_deref().map(|c| (c, c)),
-            canon_temp.as_deref().map(|c| (c, c)),
-            raw_cwd.as_deref().zip(canon_cwd.as_deref()),
-            canon_temp.as_deref().map(|c| (raw_temp.as_path(), c)),
-        ];
-        for (prefix, canon_base) in candidates.into_iter().flatten() {
+        for (prefix, canon_base) in roots {
             if let Ok(rest) = path.strip_prefix(prefix) {
                 let depth = prefix.components().count();
                 if matched.as_ref().is_none_or(|(best, _, _)| depth > *best) {
-                    matched = Some((depth, canon_base.to_path_buf(), rest.to_path_buf()));
+                    matched = Some((depth, canon_base.clone(), rest.to_path_buf()));
                 }
             }
         }
@@ -368,13 +403,8 @@ fn check_output_target_inner(
             existing_dir.display()
         )
     })?;
-    let inside_cwd = canon_cwd
-        .as_deref()
-        .is_some_and(|root| canon_parent.starts_with(root));
-    let inside_temp = canon_temp
-        .as_deref()
-        .is_some_and(|root| canon_parent.starts_with(root));
-    if !inside_cwd && !inside_temp {
+    let inside_allowed = roots.iter().any(|(_, canon)| canon_parent.starts_with(canon));
+    if !inside_allowed {
         return Err(format!(
             "{method} output path {} must be inside the current working directory or temp directory",
             path.display()
@@ -400,6 +430,30 @@ fn check_output_target_inner(
         }
     }
     Ok((canon_parent, missing_dirs, leaf.to_os_string()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+fn check_output_target_inner(
+    path: &Path,
+    method: &str,
+) -> Result<(PathBuf, Vec<std::ffi::OsString>, std::ffi::OsString), String> {
+    let (canon_cwd, roots) = allowed_output_roots();
+    check_output_target_with_roots(path, method, canon_cwd.as_deref(), &roots)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn check_output_target_with_roots_for_test(
+    path: &Path,
+    method: &str,
+    roots: &[(PathBuf, PathBuf)],
+) -> Result<PathBuf, String> {
+    let (mut dir, missing, leaf) = check_output_target_with_roots(path, method, None, roots)?;
+    for seg in missing {
+        dir.push(seg);
+    }
+    Ok(dir.join(leaf))
 }
 
 /// Validates that `path` has no symlink components anywhere along its existing ancestor chain,
@@ -465,13 +519,16 @@ pub(crate) fn prepare_guarded_output_path(path: &Path, method: &str) -> Result<P
     Ok(final_parent.join(final_leaf))
 }
 
-/// Writes `bytes` to `path` after enforcing the full output path guard and opening the target
-/// atomically with `create_new(true)` (plus `O_NOFOLLOW` on Unix) so the check cannot race the
-/// write, existing files are never overwritten, and symlinks are never followed.
+/// Atomically reserves a brand-new output file at `path` after enforcing the full output path
+/// guard, opening it with `create_new(true)` (plus `O_NOFOLLOW` on Unix) so no symlink swap or
+/// overwrite race can occur between validation and open.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 #[cfg_attr(target_os = "android", allow(dead_code))]
-pub(crate) fn write_guarded_file(path: &Path, bytes: &[u8], method: &str) -> Result<(), String> {
+pub(crate) fn open_new_guarded_file(
+    path: &Path,
+    method: &str,
+) -> Result<(PathBuf, std::fs::File), String> {
     let target = prepare_guarded_output_path(path, method)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -480,17 +537,91 @@ pub(crate) fn write_guarded_file(path: &Path, bytes: &[u8], method: &str) -> Res
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = opts.open(&target).map_err(|err| {
+    let file = opts.open(&target).map_err(|err| {
         if err.kind() == std::io::ErrorKind::AlreadyExists {
             format!("{method} refuses to overwrite existing file {}", path.display())
         } else {
             format!("{method} failed to create {}: {err}", path.display())
         }
     })?;
+    Ok((target, file))
+}
+
+/// Writes `bytes` to `path` after enforcing the full output path guard and opening the target
+/// atomically with `create_new(true)` (plus `O_NOFOLLOW` on Unix) so the check cannot race the
+/// write, existing files are never overwritten, and symlinks are never followed.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) fn write_guarded_file(path: &Path, bytes: &[u8], method: &str) -> Result<(), String> {
+    let (target, mut file) = open_new_guarded_file(path, method)?;
     if let Err(err) = std::io::Write::write_all(&mut file, bytes) {
         drop(file);
         std::fs::remove_file(&target).ok();
         return Err(format!("{method} failed to write {}: {err}", path.display()));
     }
     Ok(())
+}
+
+/// Fresh owner-only (`0o700` on Unix) temporary staging directory removed automatically on drop.
+///
+/// Used by `record.start` so `ffmpeg` encodes seekable containers (`.mp4 -movflags +faststart`,
+/// `.mov`, `.webm`, `.gif`) inside a private directory unreachable by other local users before
+/// bytes are copied into the already-open guarded destination file handle.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+pub(crate) struct PrivateStagingDir {
+    dir: PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(target_os = "android", allow(dead_code))]
+impl PrivateStagingDir {
+    pub(crate) fn create(prefix: &str) -> Result<Self, String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+
+        let raw_temp = std::env::temp_dir();
+        let base = std::fs::canonicalize(&raw_temp).unwrap_or(raw_temp);
+        let pid = std::process::id();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        for _ in 0..64 {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos() as u64);
+            let candidate = base.join(format!("{prefix}-{pid}-{seq}-{nanos:x}"));
+            match builder.create(&candidate) {
+                Ok(()) => return Ok(Self { dir: candidate }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(format!(
+                        "failed to create private staging directory {}: {err}",
+                        candidate.display()
+                    ));
+                }
+            }
+        }
+        Err("failed to allocate unique private staging directory".to_owned())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PrivateStagingDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
 }

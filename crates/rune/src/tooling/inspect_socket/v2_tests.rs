@@ -247,7 +247,10 @@ fn semantic_diff_and_stale_revision_action_rejection() {
         keys: vec!["secret-dynamic-key".into()],
     };
     tracker.observe(rt.core(), &allow_policy);
-    rt.update(|s, _| s.show_extra = false);
+    rt.update(|s, tx| {
+        s.show_extra = false;
+        tx.settle();
+    });
     rt.frame(1.0 / 60.0);
     tracker.observe(rt.core(), &allow_policy);
     rt.update(|s, _| s.show_extra = true);
