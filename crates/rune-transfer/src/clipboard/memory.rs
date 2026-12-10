@@ -238,7 +238,7 @@ impl std::fmt::Debug for MemoryClipboard {
 impl Backend for Board {
     fn write(&mut self, copy: &ClipboardWrite) -> Result<(), String> {
         if let Some(error) = &self.fail { return Err(error.clone()); }
-        self.offer = copy.offer.clone();
+        self.offer.clone_from(&copy.offer);
         self.content = Some(copy.content.clone());
         self.revision += 1;
         Ok(())

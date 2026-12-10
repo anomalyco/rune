@@ -190,7 +190,11 @@ pub(crate) fn render_frame_section<S: 'static>(
             .shrink_by(0.0)
             .clip_soft(0.0)
             .child(ltr(
-                format!("{} ms", format_bin_short(l.p995, budget)),
+                {
+                    let mut p995 = format_bin_short(l.p995, budget);
+                    p995.push_str(" ms");
+                    p995
+                },
                 typo::KPI_HERO,
                 theme.text_chrome,
             ))
@@ -215,11 +219,9 @@ pub(crate) fn render_frame_section<S: 'static>(
             kpi = pair(kpi, "ks3", "p99", pct(l.p99));
         }
         if show_input && let Some(in_ms) = w.latest_input_ms.filter(|v| v.is_finite()) {
-            let input = ltr(
-                format!("{} ms", format_1(Some(in_ms))),
-                typo::META,
-                theme.text_muted,
-            );
+            let mut input_ms = format_1(Some(in_ms));
+            input_ms.push_str(" ms");
+            let input = ltr(input_ms, typo::META, theme.text_muted);
             kpi = pair(kpi, "ks4", "Input", input);
         }
         kpi
@@ -267,9 +269,9 @@ pub(crate) fn render_frame_section<S: 'static>(
     let charts_ver = (hist_ver, alloc_ver, alloc_mean_ver, f32_canon_bits(axis_w));
     let hist_and_alloc = rune::memo(format!("{key_prefix}-fplots"), charts_ver, || {
         let hist_row = rune::memo(format!("{key_prefix}-hist-row"), hist_ver, || {
-            let top_label = format!("{}", ceil.round() as i64);
+            let top_label = (ceil.round() as i64).to_string();
             let budget_label = if !budget_has_frac {
-                format!("{budget_int}")
+                budget_int.to_string()
             } else {
                 format!("{budget_f:.1}")
             };

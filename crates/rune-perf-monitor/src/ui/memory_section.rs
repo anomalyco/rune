@@ -8,8 +8,8 @@ use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::format::{
-    format_bytes_gauge, format_bytes_mb, format_bytes_mb_key, format_rest_drop_mb,
-    format_signed_rate, write_bytes_mb, write_rest_drop_mb, write_signed_rate,
+    format_bytes_gauge, format_bytes_mb, format_bytes_mb_key, write_bytes_mb, write_rest_drop_mb,
+    write_signed_rate,
 };
 use crate::ui::snapshot::{
     MemoryBreakdown, PrimaryMemory, PrimaryMemoryKind, ProcessStatus, is_heap_exceeding_primary,
@@ -24,6 +24,15 @@ pub(crate) struct MemoryMetricRow {
     pub label: &'static str,
     pub value: String,
     pub help: Option<Cow<'static, str>>,
+}
+
+/// `prefix` followed by whatever `write` appends, built in one `String` instead of a
+/// `format!` over a separately formatted value.
+fn prefixed(prefix: &str, write: impl FnOnce(&mut String)) -> String {
+    let mut out = String::with_capacity(prefix.len() + 16);
+    out.push_str(prefix);
+    write(&mut out);
+    out
 }
 
 fn metric(label: &'static str, value: String, help: Option<Cow<'static, str>>) -> MemoryMetricRow {
@@ -70,11 +79,14 @@ pub(crate) fn build_memory_rows(
     let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
     let heap_trimmed = is_heap_exceeding_primary(pm);
     let is_private_ws = pm.kind == PrimaryMemoryKind::PrivateWs;
-    let heap_val = match bd {
-        Some(b) => format!("{} ({}%)", format_bytes_mb(heap_u64, false), b.heap_pct),
-        None if heap_trimmed => format!("{}*", format_bytes_mb(heap_u64, false)),
-        None => format_bytes_mb(heap_u64, false),
-    };
+    let mut heap_val = format_bytes_mb(heap_u64, false);
+    match bd {
+        Some(b) => {
+            write!(heap_val, " ({}%)", b.heap_pct).ok();
+        }
+        None if heap_trimmed => heap_val.push('*'),
+        None => {}
+    }
     let heap_help: Cow<'static, str> = match bd {
         Some(b) => Cow::Owned(format!(
             "Counted allocator live heap bytes ({}% of {}; {} / {}% {})",
@@ -97,19 +109,19 @@ pub(crate) fn build_memory_rows(
     let mut rows = Vec::with_capacity(4);
     if is_private_ws {
         let base_rss_help: Cow<'static, str> = match pm.shared_bytes {
-            Some(shared) => Cow::Owned(format!(
-                "Total working set (Private WS + ≈ {} shareable WS: DLLs, mapped files, and shared memory)",
-                format_bytes_mb(Some(shared), false)
-            )),
+            Some(shared) => Cow::Owned(prefixed("Total working set (Private WS + ≈ ", |s| {
+                write_bytes_mb(s, Some(shared), false);
+                s.push_str(" shareable WS: DLLs, mapped files, and shared memory)");
+            })),
             None => Cow::Borrowed(
                 "Total working set (includes shareable DLLs, mapped files, and shared memory)",
             ),
         };
         let rss_help = if !show_hero_peak && let Some(pk) = pm.peak_bytes {
-            Cow::Owned(format!(
-                "{base_rss_help} · RSS peak {}",
-                format_bytes_mb(Some(pk), false)
-            ))
+            let mut help = base_rss_help.into_owned();
+            help.push_str(" · RSS peak ");
+            write_bytes_mb(&mut help, Some(pk), false);
+            Cow::Owned(help)
         } else {
             base_rss_help
         };
@@ -123,7 +135,7 @@ pub(crate) fn build_memory_rows(
         {
             rows.push(metric(
                 "Shared WS",
-                format!("≈ {}", format_bytes_mb(Some(shared), false)),
+                prefixed("≈ ", |s| write_bytes_mb(s, Some(shared), false)),
                 Some(Cow::Borrowed(
                     "Approximate shareable working set (RSS − Private WS): shared DLLs, mapped files, and shared memory",
                 )),
@@ -151,12 +163,9 @@ pub(crate) fn build_memory_rows(
             && tier >= 3
             && let Some(b) = bd
         {
-            let value = format_bytes_mb(Some(b.non_heap_bytes), false);
-            rows.push(metric(
-                "Overhead",
-                format!("{value} ({}%)", b.overhead_pct),
-                None,
-            ));
+            let mut value = format_bytes_mb(Some(b.non_heap_bytes), false);
+            write!(value, " ({}%)", b.overhead_pct).ok();
+            rows.push(metric("Overhead", value, None));
         }
     }
     rows
@@ -277,7 +286,7 @@ pub(crate) fn render_memory_section<S: 'static>(
         let prefix = if non_rss { "RSS rest " } else { "Rest " };
         hdr_right = hdr_right
             .child(ltr(
-                format!("{prefix}{}", format_rest_drop_mb(drop_mb)),
+                prefixed(prefix, |s| write_rest_drop_mb(s, drop_mb)),
                 typo::MICRO,
                 theme.text_muted,
             ))
@@ -287,11 +296,9 @@ pub(crate) fn render_memory_section<S: 'static>(
         let slope_str = slope_mb.map_or_else(
             || "—".to_owned(),
             |v| {
-                format!(
-                    "{}{}",
-                    if non_rss { "RSS " } else { "" },
-                    format_signed_rate(Some(v), false)
-                )
+                prefixed(if non_rss { "RSS " } else { "" }, |s| {
+                    write_signed_rate(s, Some(v), false);
+                })
             },
         );
         let (font, color) = if climbing {
@@ -455,7 +462,10 @@ pub(crate) fn render_memory_section<S: 'static>(
                     ))
                     .child(ltr(pm.label, typo::MICRO, theme.text_faint));
                 if show_hero_peak && let Some(pk) = pm.peak_bytes {
-                    let peak = format!("{} {}", pm.peak_label, format_bytes_mb(Some(pk), false));
+                    let peak = prefixed(pm.peak_label, |s| {
+                        s.push(' ');
+                        write_bytes_mb(s, Some(pk), false);
+                    });
                     hero = hero
                         .child(sep_dot(&format!("{key_prefix}-mpk"), theme))
                         .child(ltr(peak, typo::MICRO, theme.text_faint));

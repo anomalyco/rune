@@ -99,7 +99,9 @@ impl FillParams {
     pub(crate) fn tables(&self, i: &mut InstRaw, rect: Rect, t: f32, seed: u32, data: &mut Vec<[f32; 4]>) {
         let stops = |data: &mut Vec<[f32; 4]>, s: &Stops, pts: Option<&[[f32; 2]]>| -> [f32; 2] {
             let first = data.len() as f32;
-            for (k, c) in s.as_slice().iter().enumerate() {
+            let colors = s.as_slice();
+            data.reserve(2 * colors.len());
+            for (k, c) in colors.iter().enumerate() {
                 let p = pts.map_or([0.0, 0.0], |v| v[k]);
                 let l = oklab(*c);
                 data.push([c.0[0], c.0[1], c.0[2], p[0]]);

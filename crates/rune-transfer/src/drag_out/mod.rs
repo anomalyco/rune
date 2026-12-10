@@ -638,7 +638,8 @@ impl DragImage {
             p[3] = 255;
         }
         let png = encode_png(rgba.width(), rgba.height(), rgba.as_raw())?;
-        Some(Self { png, ..self.clone() })
+        // Every other field is `Copy`, so the old PNG bytes are never cloned.
+        Some(Self { png, size: self.size, placement: self.placement })
     }
 }
 
