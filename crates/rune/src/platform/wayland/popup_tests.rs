@@ -558,6 +558,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
@@ -586,6 +587,7 @@ mod wire_tests {
                         placement: &placement,
                         scale_factor: 1.0,
                         grab: None,
+                        passive: false,
                     },
                 )
             }
@@ -606,6 +608,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
@@ -653,6 +656,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 555, required: true }),
+                    passive: false,
                 },
             )
         }
@@ -696,6 +700,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: None,
+                    passive: false,
                 },
             )
         };
@@ -715,6 +720,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 556, required: true }),
+                    passive: false,
                 },
             )
         };
@@ -783,6 +789,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 2.0,
                     grab: Some(WireGrabRequest { seat: 3, serial: 557, required: true }),
+                    passive: false,
                 },
             )
         }
@@ -864,6 +871,7 @@ mod wire_tests {
                     placement: &placement,
                     scale_factor: 1.0,
                     grab: None,
+                    passive: false,
                 },
             )
         }

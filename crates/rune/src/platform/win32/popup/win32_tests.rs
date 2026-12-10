@@ -6,10 +6,10 @@
 
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, IsWindow,
-    IsWindowVisible, MA_NOACTIVATE, SendMessageW, WM_MOUSEACTIVATE, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetForegroundWindow, GetWindow, GetWindowLongPtrW, HTCLIENT,
+    HTTRANSPARENT, IsWindow, IsWindowVisible, MA_NOACTIVATE, SendMessageW, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::popup::PopupId;
@@ -42,7 +42,7 @@ fn style_constants_match_windows_sys_definitions() {
 #[test]
 fn native_popup_hwnd_creates_non_activating_and_tears_down_cleanly() {
     let inbox = Win32EventInbox::new();
-    let data = PopupWindowData::new(PopupId::from_raw(42), 1.0, inbox.clone());
+    let data = PopupWindowData::new(PopupId::from_raw(42), false, 1.0, inbox.clone());
     let chrome = resolve_popup_window_chrome(Some(22621), true, false, false);
     let rect = PhysicalRect::new(64, 64, 180, 120);
 
@@ -115,8 +115,8 @@ fn native_popup_hwnd_creates_non_activating_and_tears_down_cleanly() {
 #[test]
 fn owned_popup_hwnd_records_parent_owner_relationship() {
     let inbox = Win32EventInbox::new();
-    let parent_data = PopupWindowData::new(PopupId::from_raw(1), 1.0, inbox.clone());
-    let child_data = PopupWindowData::new(PopupId::from_raw(2), 1.0, inbox);
+    let parent_data = PopupWindowData::new(PopupId::from_raw(1), false, 1.0, inbox.clone());
+    let child_data = PopupWindowData::new(PopupId::from_raw(2), false, 1.0, inbox);
     let chrome = resolve_popup_window_chrome(Some(22621), false, false, false);
 
     let owner = create_popup_hwnd(
@@ -154,7 +154,7 @@ fn owned_popup_hwnd_records_parent_owner_relationship() {
 fn parent_subclass_guard_uses_unique_ids_and_handles_destroy_before_drop() {
     let inbox_a = Win32EventInbox::new();
     let inbox_b = Win32EventInbox::new();
-    let data = PopupWindowData::new(PopupId::from_raw(99), 1.0, inbox_a.clone());
+    let data = PopupWindowData::new(PopupId::from_raw(99), false, 1.0, inbox_a.clone());
     let chrome = resolve_popup_window_chrome(Some(22621), false, false, false);
     let hwnd = create_popup_hwnd(
         std::ptr::null_mut(),
@@ -183,4 +183,67 @@ fn parent_subclass_guard_uses_unique_ids_and_handles_destroy_before_drop() {
     assert!(!guard_b.is_installed());
     drop(guard_a);
     drop(guard_b);
+}
+
+#[test]
+fn passive_popup_hwnd_returns_httransparent_and_interactive_returns_htclient() {
+    let inbox = Win32EventInbox::new();
+    let rect = PhysicalRect::new(64, 64, 180, 120);
+    let inside_lparam =
+        ((((rect.y + 16) as u32 & 0xFFFF) << 16) | ((rect.x + 16) as u32 & 0xFFFF)) as isize;
+
+    let passive_data = PopupWindowData::new(PopupId::from_raw(70), true, 1.0, inbox.clone());
+    let passive_chrome = resolve_popup_window_chrome(Some(22621), true, false, true);
+    let passive_hwnd = create_popup_hwnd(
+        std::ptr::null_mut(),
+        rect,
+        passive_chrome,
+        passive_data.clone(),
+    )
+    .expect("passive popup HWND");
+
+    let interactive_data = PopupWindowData::new(PopupId::from_raw(71), false, 1.0, inbox);
+    let interactive_chrome = resolve_popup_window_chrome(Some(22621), true, false, false);
+    let interactive_hwnd = create_popup_hwnd(
+        std::ptr::null_mut(),
+        rect,
+        interactive_chrome,
+        interactive_data.clone(),
+    )
+    .expect("interactive popup HWND");
+
+    // SAFETY: read-only style queries, synchronous WM_NCHITTEST dispatch, and cleanup on HWNDs
+    // created on this test thread.
+    unsafe {
+        let passive_ex = GetWindowLongPtrW(passive_hwnd, GWL_EXSTYLE) as u32;
+        assert_ne!(
+            passive_ex & WS_EX_TRANSPARENT,
+            0,
+            "passive popup HWND must carry WS_EX_TRANSPARENT"
+        );
+        assert_eq!(
+            SendMessageW(passive_hwnd, WM_NCHITTEST, 0, inside_lparam),
+            HTTRANSPARENT as isize,
+            "passive popup WM_NCHITTEST must return HTTRANSPARENT (-1) for click-through"
+        );
+
+        let interactive_ex = GetWindowLongPtrW(interactive_hwnd, GWL_EXSTYLE) as u32;
+        assert_eq!(
+            interactive_ex & WS_EX_TRANSPARENT,
+            0,
+            "interactive popup HWND must not carry WS_EX_TRANSPARENT"
+        );
+        assert_eq!(
+            SendMessageW(interactive_hwnd, WM_NCHITTEST, 0, inside_lparam),
+            HTCLIENT as isize,
+            "interactive popup WM_NCHITTEST inside rect must return HTCLIENT"
+        );
+
+        passive_data.mark_closing();
+        destroy_popup_hwnd(passive_hwnd);
+        interactive_data.mark_closing();
+        destroy_popup_hwnd(interactive_hwnd);
+        assert_eq!(IsWindow(passive_hwnd), 0);
+        assert_eq!(IsWindow(interactive_hwnd), 0);
+    }
 }

@@ -503,6 +503,8 @@ pub(crate) struct PopupWindowChrome {
 ///   appears on taskbar or Alt-Tab).
 /// - Adds `WS_EX_NOREDIRECTIONBITMAP` only when `use_dcomp` is `true` (`DxgiFromVisual`).
 /// - Preserves `WS_EX_TOPMOST` only when the parent window itself is topmost.
+/// - Adds `WS_EX_TRANSPARENT` when `passive` is `true` (paired with `WM_NCHITTEST =>
+///   HTTRANSPARENT` in `popup_wnd_proc` for click-through without `WS_EX_LAYERED`).
 pub(crate) const fn resolve_popup_window_chrome(
     windows_build: Option<u32>,
     use_dcomp: bool,

@@ -22,6 +22,7 @@ enum MockOp {
         parent_popup: Option<PopupId>,
         scale: f32,
         grab: Option<(u32, u32)>,
+        passive: bool,
     },
     CommitConfigured {
         id: PopupId,
@@ -148,6 +149,7 @@ impl PopupBackend for MockBackend {
             parent_popup: req.parent_popup,
             scale: req.scale_factor,
             grab: req.grab,
+            passive: req.passive,
         });
         if let Some(err) = s.force_open_error {
             return Err(err);

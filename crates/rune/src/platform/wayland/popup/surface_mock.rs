@@ -125,6 +125,13 @@ pub(super) enum WireOp {
     },
     DestroyFractionalScale(u32),
     DestroyFractionalManager(u32),
+    CreateRegion(u32),
+    RegionAdd(u32),
+    DestroyRegion(u32),
+    SetInputRegion {
+        surface: u32,
+        region: u32,
+    },
     SurfaceFrame {
         surface: u32,
         callback: u32,
@@ -387,6 +394,7 @@ pub(super) fn spawn_compositor(
         let mut viewporters = HashSet::<u32>::new();
         let mut frac_managers = HashSet::<u32>::new();
         let mut live_surfaces = HashSet::<u32>::new();
+        let mut live_regions = HashSet::<u32>::new();
         let mut positioners = HashSet::<u32>::new();
         let mut xdg_to_wl = HashMap::<u32, u32>::new();
         let mut popup_to_xdg = HashMap::<u32, u32>::new();
@@ -520,8 +528,29 @@ pub(super) fn spawn_compositor(
                         _ => {}
                     }
                 }
-            } else if compositors.contains(&sender) && opcode == 0 && payload.len() >= 4 {
-                live_surfaces.insert(u32_at(&payload, 0));
+            } else if compositors.contains(&sender) {
+                match opcode {
+                    0 if payload.len() >= 4 => {
+                        live_surfaces.insert(u32_at(&payload, 0));
+                    }
+                    1 if payload.len() >= 4 => {
+                        let region = u32_at(&payload, 0);
+                        live_regions.insert(region);
+                        emit(WireOp::CreateRegion(region));
+                    }
+                    _ => {}
+                }
+            } else if live_regions.contains(&sender) {
+                match opcode {
+                    0 => {
+                        live_regions.remove(&sender);
+                        emit(WireOp::DestroyRegion(sender));
+                    }
+                    1 if payload.len() >= 16 => {
+                        emit(WireOp::RegionAdd(sender));
+                    }
+                    _ => {}
+                }
             } else if viewporters.contains(&sender) {
                 match opcode {
                     0 => {
@@ -685,6 +714,18 @@ pub(super) fn spawn_compositor(
                         emit(WireOp::SurfaceFrame {
                             surface: sender,
                             callback: u32_at(&payload, 0),
+                        });
+                    }
+                    5 if payload.len() >= 4 => {
+                        let region = u32_at(&payload, 0);
+                        if region != 0 && !live_regions.contains(&region) {
+                            viol_thread.lock().unwrap().push(format!(
+                                "set_input_region on surface {sender} with unknown/destroyed wl_region {region}"
+                            ));
+                        }
+                        emit(WireOp::SetInputRegion {
+                            surface: sender,
+                            region,
                         });
                     }
                     6 => {

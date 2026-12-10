@@ -546,8 +546,12 @@ impl PopupSpec {
         self
     }
 
-    /// Marks this popup as a passive tooltip whose native surface ignores pointer events
-    /// (click-through) instead of capturing clicks or hover (default `false`).
+    /// Marks this popup as a passive tooltip or hover card whose native surface ignores pointer
+    /// events (click-through) instead of capturing clicks or hover (default `false`).
+    ///
+    /// Supported across all three native desktop backends: Wayland (empty `wl_region` input
+    /// region), macOS (`NSPanel::setIgnoresMouseEvents(true)`), and Windows (`WS_EX_TRANSPARENT`
+    /// + `WM_NCHITTEST => HTTRANSPARENT`).
     pub const fn passive(mut self, passive: bool) -> Self {
         self.passive = passive;
         self

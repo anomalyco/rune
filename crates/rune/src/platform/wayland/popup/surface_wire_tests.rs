@@ -49,6 +49,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 placement: &placement,
                 scale_factor: 1.0,
                 grab: None,
+                passive: false,
             },
             spy_factory(
                 Arc::clone(&comp.timeline),
@@ -121,6 +122,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                     serial: 20,
                     required: true,
                 }),
+                passive: false,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -206,6 +208,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                     serial: 21,
                     required: true,
                 }),
+                passive: false,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -264,6 +267,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 placement: &placement,
                 scale_factor: 1.0,
                 grab: None,
+                passive: false,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -319,6 +323,7 @@ fn popup_done_present_failure_direct_cascade_and_mark_display_dead_ordering() ->
                 placement: &placement,
                 scale_factor: 1.0,
                 grab: None,
+                passive: false,
             },
             spy_factory(Arc::clone(&comp.timeline), None),
         )
@@ -390,6 +395,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                     serial: 1,
                     required: true,
                 }),
+                passive: false,
             },
             spy_factory(Arc::clone(&comp1.timeline), None),
         )
@@ -408,6 +414,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                 placement: &placement,
                 scale_factor: 1.0,
                 grab: None,
+                passive: false,
             },
             spy_factory(Arc::clone(&comp1.timeline), None),
         )
@@ -446,6 +453,7 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
                 placement: &placement,
                 scale_factor: 1.5,
                 grab: None,
+                passive: false,
             },
             spy_factory(Arc::clone(&comp2.timeline), None),
         )
@@ -627,5 +635,130 @@ fn fractional_scale_rejected_without_viewporter_and_exact_with_viewporter() -> s
 
     drop(h2);
     comp2.finish();
+    Ok(())
+}
+
+#[test]
+#[allow(unsafe_code)]
+fn passive_popup_attaches_and_destroys_empty_input_region_before_commit() -> std::io::Result<()> {
+    shutdown();
+    let (client, server) = UnixStream::pair()?;
+    let comp = spawn_compositor(server, false, false);
+    let host = TestHost::new(client);
+    let parent_ptr = host.parent_ptr;
+    let placement = PopupPlacement::at_point(16.0, 24.0, (180.0, 90.0));
+
+    // 1. Passive popup creates an empty wl_region, attaches it via set_input_region, and destroys
+    //    the region strictly before the initial wl_surface.commit() with zero wl_region.add calls.
+    let passive_key = WirePopupKey {
+        host_id: 5,
+        popup_id: PopupId::from_raw(1),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            host.display_handle(),
+            RawOpenParams {
+                key: passive_key,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+                passive: true,
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open passive popup");
+
+    let passive_ops = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    let passive_wl = passive_ops
+        .iter()
+        .find_map(|op| match *op {
+            WireOp::SurfaceCommit(s) => Some(s),
+            _ => None,
+        })
+        .expect("passive commit");
+    let region_id = passive_ops
+        .iter()
+        .find_map(|op| match *op {
+            WireOp::CreateRegion(id) => Some(id),
+            _ => None,
+        })
+        .expect("passive popup must create empty wl_region");
+    let create_idx = passive_ops
+        .iter()
+        .position(|op| *op == WireOp::CreateRegion(region_id))
+        .expect("create_region");
+    let set_idx = passive_ops
+        .iter()
+        .position(|op| {
+            *op == WireOp::SetInputRegion {
+                surface: passive_wl,
+                region: region_id,
+            }
+        })
+        .expect("set_input_region");
+    let destroy_idx = passive_ops
+        .iter()
+        .position(|op| *op == WireOp::DestroyRegion(region_id))
+        .expect("destroy_region");
+    let commit_idx = passive_ops
+        .iter()
+        .position(|op| *op == WireOp::SurfaceCommit(passive_wl))
+        .expect("commit");
+    assert!(
+        create_idx < set_idx && set_idx < destroy_idx && destroy_idx < commit_idx,
+        "expected create_region < set_input_region < destroy_region < commit; ops={passive_ops:?}"
+    );
+    assert!(
+        !passive_ops.contains(&WireOp::RegionAdd(region_id)),
+        "passive input region must remain empty (zero wl_region.add requests)"
+    );
+
+    // 2. Non-passive interactive popup emits neither create_region nor set_input_region, keeping
+    //    Wayland's default infinite input region.
+    let active_key = WirePopupKey {
+        host_id: 5,
+        popup_id: PopupId::from_raw(2),
+    };
+    // SAFETY: socket-pair Wayland Connection and parent xdg_surface are live on this owning thread; shutdown() runs before drop.
+    let _ = unsafe {
+        open_raw_with_surface(
+            host.display_handle(),
+            RawOpenParams {
+                key: active_key,
+                parent_xdg_surface: Some(parent_ptr),
+                parent_geometry: None,
+                parent_popup: None,
+                placement: &placement,
+                scale_factor: 1.0,
+                grab: None,
+                passive: false,
+            },
+            spy_factory(Arc::clone(&comp.timeline), None),
+        )
+    }
+    .expect("open interactive popup");
+
+    let active_ops = wait_for(&comp.op_rx, |op| matches!(op, WireOp::SurfaceCommit(_)));
+    assert!(
+        !active_ops
+            .iter()
+            .any(|op| matches!(op, WireOp::CreateRegion(_) | WireOp::SetInputRegion { .. })),
+        "interactive popup must keep default Wayland input region; ops={active_ops:?}"
+    );
+
+    shutdown();
+    let _ = wait_for(&comp.op_rx, |op| matches!(op, WireOp::DestroyWmBase(_)));
+    assert!(
+        comp.violations.lock().unwrap().is_empty(),
+        "violations: {:?}",
+        *comp.violations.lock().unwrap()
+    );
+    drop(host);
+    comp.finish();
     Ok(())
 }
