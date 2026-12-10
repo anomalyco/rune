@@ -330,3 +330,100 @@ fn pinned_fill_advances_at_least_one_row_per_frame_even_when_rows_exceed_budget(
     assert!(!v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 0);
 }
+
+#[test]
+fn pinned_fill_prospective_budget_stops_before_giant_row_and_tiny_viewport_uses_min_budget() {
+    // 1) Prospective budget check: viewport 600 pt -> budget 300 pt.
+    //    Rows 95..100 are 280 pt, row 94 is 1500 pt. Frame 1 mounts visible (97..100) + guard (96).
+    //    Frame 2 mounts row 95 (280 pt) and must stop before row 94 (280 + 1500 > 300) instead
+    //    of mounting both in one frame; Frame 3 mounts row 94 (>= 1 row/frame guarantee).
+    let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    v.set_estimate(280.0);
+    v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+    v.set_height("r94", 1500.0);
+
+    let empty = HashSet::default();
+    v.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
+    assert_eq!(v.range, 96..100);
+    assert!(v.has_deferred_pinned_fill());
+    v.commit_mounted();
+
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 95..100, "280 pt row followed by 1500 pt row must stop before the 1500 pt row");
+    assert!(v.has_deferred_pinned_fill());
+    v.commit_mounted();
+
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 94..100, "giant row still mounts solo on the next frame");
+    v.commit_mounted();
+    assert!(!v.has_deferred_pinned_fill());
+    assert_eq!(v.unfilled(0.0, true), 0);
+
+    // 2) Tiny viewport (40 pt) with 20 pt rows keeps the 32-row floor (68..100 = 640 pt) and
+    //    uses PINNED_FILL_MIN_BUDGET_PX (150 pt -> 7 rows/frame) so all 29 deferred rows finish
+    //    in 5 frames (well within FILL_FRAMES = 12).
+    let mut tiny = VirtualList { viewport: 40.0, indexed: true, ..Default::default() };
+    tiny.set_estimate(20.0);
+    tiny.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+    tiny.select_with(0.0, true, SelectBudget::PinnedFirst(&empty), true);
+    assert_eq!(tiny.range, 97..100);
+    tiny.commit_mounted();
+
+    let mut frames = 0usize;
+    while tiny.has_deferred_pinned_fill() {
+        let shown = std::mem::take(&mut tiny.shown);
+        tiny.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+        tiny.shown = shown;
+        tiny.commit_mounted();
+        frames += 1;
+        assert!(frames <= 8, "tiny viewport must finish within 8 frames, stuck at {:?}", tiny.range);
+    }
+    assert_eq!(tiny.range, 68..100);
+    assert_eq!(frames, 5, "29 deferred 20 pt rows fill at 7/frame (7+7+7+7+1) across 5 frames");
+}
+
+#[test]
+fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
+    // Viewport 300 pt, estimate 110 pt, default overscan (max_px = 1200 pt):
+    // pre-layout target window is 90..100 (10 * 110 = 1100 pt; 11 * 110 = 1210 > 1200).
+    let mut v = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    v.set_estimate(110.0);
+    v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+
+    // Pretend earlier frames already mounted 91..100; this final batch mounts row 90.
+    v.range = 91..100;
+    v.commit_mounted();
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 90..100);
+    assert!(!v.has_deferred_pinned_fill(), "before layout, 90..100 fills the estimated window");
+
+    // Layout measures row 90 shorter (80 pt instead of 110 pt): 90..100 is now 1070 pt, so row 89
+    // (1070 + 110 = 1180 <= 1200 pt) now fits under pinned_window_start.
+    v.set_height("r90", 80.0);
+    assert_eq!(v.unfilled(0.0, true), 1);
+    assert!(v.has_deferred_pinned_fill(), "Verifying state detects newly unfilled row immediately");
+    assert!(v.needs_window(0.0, true));
+
+    // commit_mounted() re-arms PinnedFill::Deferred so the next frame mounts row 89.
+    v.commit_mounted();
+    assert_eq!(v.pinned_fill(), PinnedFill::Deferred);
+    assert!(v.has_deferred_pinned_fill());
+    assert!(v.needs_window(0.0, true));
+
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(0.0, true, SelectBudget::PinnedFill(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 89..100);
+    v.set_height("r89", 110.0);
+    v.commit_mounted();
+    assert_eq!(v.pinned_fill(), PinnedFill::Settled);
+    assert!(!v.has_deferred_pinned_fill());
+    assert!(!v.needs_window(0.0, true));
+    assert_eq!(v.unfilled(0.0, true), 0);
+}

@@ -1,6 +1,6 @@
 //! Tests for skipping resting memoized spans during settling commits (`Tx::settle`) and for
 //! spreading offscreen overscan on freshly mounted, restored, or replaced bottom-pinned
-//! `El::virtual_rows` lists across Frame 1 (visible + tight guard) and Frame 2 (`virtual_fill`).
+//! `El::virtual_rows` lists across Frame 1 (visible + tight guard) and subsequent frames (`virtual_fill`).
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -787,4 +787,151 @@ fn pinned_virtual_rows_tall_rows_cap_floor_and_fill_incrementally_with_zero_scro
     let anim_done = rt.frame(1.0 / 120.0);
     assert_eq!(rt.core().commit.virtuals[path2].range, 55..60);
     assert!(!anim_done, "settles idle once remaining row mounts");
+}
+
+#[test]
+fn pinned_virtual_rows_final_batch_shrink_rearms_fill_and_live_append_stays_flush() {
+    // Part 1: Final fill batch row measures shorter than estimate (80 pt vs 110 pt), opening room
+    // for row 89 under the 1200 pt floor ceiling. Verifying -> Deferred must mount row 89 on the
+    // next Remount instead of stopping 1 row early at 90..100.
+    struct ShrinkState {
+        tab: usize,
+    }
+
+    fn shrink_view(s: &ShrinkState, _: &mut Cx<ShrinkState>) -> El {
+        let tab = s.tab;
+        let list = col()
+            .key(format!("rows-{tab}"))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                100,
+                110.0,
+                move |_: &ShrinkState, i| Cow::Owned(format!("t{tab}-r{i}")),
+                move |_: &ShrinkState, i| {
+                    let h = if i == 90 { 80.0 } else { 110.0 };
+                    el().w_full().h(h).fill(Color::WHITE)
+                },
+            );
+        col()
+            .key(format!("scroll-{tab}"))
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(list)
+    }
+
+    let mut rt_shrink = Runtime::new(ShrinkState { tab: 0 }, shrink_view, (300.0, 300.0), Env::new(true, 1.0));
+    rt_shrink.frame(0.0);
+    while rt_shrink.frame(1.0 / 120.0) {}
+
+    rt_shrink.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    assert!(rt_shrink.frame(1.0 / 120.0));
+    let shrink_path = "scroll-1/rows-1";
+    assert_eq!(rt_shrink.core().commit.virtuals[shrink_path].range, 96..100);
+    let rebuilds0 = rt_shrink.stats.rebuilds;
+    let mut saw_90 = false;
+    let mut frames = 0usize;
+    loop {
+        let anim = rt_shrink.frame(1.0 / 120.0);
+        frames += 1;
+        let range = rt_shrink.core().commit.virtuals[shrink_path].range.clone();
+        assert_eq!(rt_shrink.stats.rebuilds, rebuilds0, "shrink fill frame {frames} stays on Remount");
+        if range == (90..100) {
+            saw_90 = true;
+            assert!(anim, "shrinking row 90 (80 pt vs 110 pt est) must re-arm fill for row 89");
+        }
+        if !anim {
+            assert_eq!(range, 89..100, "re-armed fill must reach 89..100, not stop early at 90..100");
+            break;
+        }
+        assert!(frames < 12, "shrink fill must settle within FILL_FRAMES");
+    }
+    assert!(saw_90, "fill visited pre-shrink boundary 90..100 before re-arming for 89..100");
+    assert_eq!(rt_shrink.core().commit.virtuals[shrink_path].unfilled(0.0, true), 0);
+
+    // Part 2: Live streaming append both mid-fill (keeps incremental upward budgeting while
+    // mounting the newly appended tail row flush at the viewport foot) and after settle (mounts
+    // only the appended row and stays idle).
+    struct StreamState {
+        tab: usize,
+        count: usize,
+        built: Rc<RefCell<Vec<(usize, usize)>>>,
+    }
+
+    fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
+        let tab = s.tab;
+        let built = s.built.clone();
+        let list = col()
+            .key(format!("rows-{tab}"))
+            .w_full()
+            .growth(GrowthSpec::default())
+            .virtual_rows(
+                s.count,
+                30.0,
+                move |_: &StreamState, i| Cow::Owned(format!("t{tab}-r{i}")),
+                move |_: &StreamState, i| {
+                    let built = built.clone();
+                    memo(format!("t{tab}-r{i}"), 0u32, move || {
+                        built.borrow_mut().push((tab, i));
+                        el().w_full().h(30.0).fill(Color::WHITE)
+                    })
+                },
+            );
+        col()
+            .key(format!("scroll-{tab}"))
+            .size(300.0, 300.0)
+            .scroll(ScrollSpec { stick_bottom: true })
+            .child(list)
+    }
+
+    let built = Rc::new(RefCell::new(Vec::new()));
+    let mut rt = Runtime::new(
+        StreamState { tab: 0, count: 100, built: built.clone() },
+        stream_view,
+        (300.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    while rt.frame(1.0 / 120.0) {}
+
+    // Switch to Tab 1 via tx.settle(): Frame 1 mounts 89..100 and defers remaining floor rows.
+    built.borrow_mut().clear();
+    rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    assert!(rt.frame(1.0 / 120.0));
+    let stream_path = "scroll-1/rows-1";
+    assert_eq!(rt.core().commit.virtuals[stream_path].range, 89..100);
+
+    // Mid-fill append: mounts row 100 flush at bottom + budgets upward fill to 5 rows (84..101).
+    built.borrow_mut().clear();
+    rt.update(|s, _| s.count = 101);
+    let anim_mid = rt.frame(1.0 / 120.0);
+    let built_mid: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 1).map(|&(_, i)| i).collect();
+    assert_eq!(rt.core().commit.virtuals[stream_path].range, 84..101, "mid-fill append budgets upward fill");
+    assert_eq!(built_mid, [84, 85, 86, 87, 88, 100], "mid-fill append builds 5 upward rows + appended tail row");
+    assert!(anim_mid, "remaining deferred rows still scheduled");
+    let tail_mid = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1-r100")).expect("appended row");
+    assert!((tail_mid.rect[1] + tail_mid.rect[3] - 300.0).abs() < 0.5, "mid-fill appended tail sits flush at viewport foot: {:?}", tail_mid.rect);
+
+    // Settle remaining deferred fill frames -> 69..101 (32 rows).
+    for _ in 0..8 {
+        if !rt.frame(1.0 / 120.0) { break; }
+    }
+    assert_eq!(rt.core().commit.virtuals[stream_path].range, 69..101);
+
+    // Settled append: mounts only row 101 flush at bottom and stays idle.
+    built.borrow_mut().clear();
+    rt.update(|s, _| s.count = 102);
+    let anim_settled = rt.frame(1.0 / 120.0);
+    let built_settled: Vec<usize> = built.borrow().iter().filter(|&&(t, _)| t == 1).map(|&(_, i)| i).collect();
+    assert_eq!(rt.core().commit.virtuals[stream_path].range, 70..102);
+    assert_eq!(built_settled, [101], "settled append builds only the new tail row");
+    assert!(!anim_settled, "settled append stays idle");
+    let tail_settled = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("t1-r101")).expect("settled appended row");
+    assert!((tail_settled.rect[1] + tail_settled.rect[3] - 300.0).abs() < 0.5, "settled appended tail sits flush at viewport foot: {:?}", tail_settled.rect);
 }

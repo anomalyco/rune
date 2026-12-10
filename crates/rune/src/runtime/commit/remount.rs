@@ -124,7 +124,11 @@ impl Measurement<'_> {
             }
             let shown = std::mem::take(&mut v.shown);
             let budget = if pinned {
-                crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
+                if v.has_deferred_pinned_fill() {
+                    crate::el::virtual_list::SelectBudget::PinnedFill(&shown)
+                } else {
+                    crate::el::virtual_list::SelectBudget::None
+                }
             } else {
                 crate::el::virtual_list::SelectBudget::Scroll(&shown)
             };

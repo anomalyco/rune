@@ -1,13 +1,17 @@
 //! Applied-window membership, row-selection budgeting and parking cleanup.
 use super::*;
 
-/// Whether a bottom-pinned indexed list deferred offscreen overscan rows above the viewport on
-/// its initial settled frame and still needs a follow-up fill commit.
+/// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PinnedFill {
     #[default]
     Settled,
+    /// Offscreen overscan rows above `range.start` still need incremental fill commits.
     Deferred,
+    /// The latest fill batch reached the pre-layout `full_start`; if layout measures any row
+    /// shorter than estimated so another row now fits in the target window, re-arm
+    /// [`Self::Deferred`] in [`VirtualList::commit_mounted`].
+    Verifying,
 }
 
 /// Row-mounting budget policy for [`VirtualList::select_with`].
@@ -47,7 +51,7 @@ impl<'a> SelectBudget<'a> {
             Self::None
         } else if pinned && lands && committing && !force_all && fresh_pinned {
             Self::PinnedFirst(shown)
-        } else if pinned && !lands && committing && !force_all && deferred_pinned_fill {
+        } else if pinned && committing && !force_all && deferred_pinned_fill {
             Self::PinnedFill(shown)
         } else if !lands {
             Self::Scroll(shown)
@@ -58,18 +62,33 @@ impl<'a> SelectBudget<'a> {
 }
 
 impl VirtualList {
-    /// Whether this list still has deferred offscreen overscan rows above the pinned viewport.
+    /// Whether this list still has deferred offscreen overscan rows above the pinned viewport
+    /// (including a final fill batch whose measured rows shrank below their pre-layout estimates).
     #[inline]
     pub(crate) fn has_deferred_pinned_fill(&self) -> bool {
-        self.pinned_fill == PinnedFill::Deferred
+        match self.pinned_fill {
+            PinnedFill::Deferred => true,
+            PinnedFill::Verifying => self.viewport > 0.0 && self.unfilled(self.max_offset(), true) > 0,
+            PinnedFill::Settled => false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pinned_fill(&self) -> PinnedFill {
+        self.pinned_fill
+    }
+
+    #[inline]
+    pub(crate) fn set_pinned_fill(&mut self, fill: PinnedFill) {
+        self.pinned_fill = fill;
     }
 
     /// Extends a bottom-pinned list's `full_start` upward toward `full_end.saturating_sub(floor)`
     /// only while the mounted span `start..full_end` stays within
     /// `(viewport * (1.0 + overscan_vp())).max(PINNED_FLOOR_MIN_PX)`.
     ///
-    /// Compact rows (up to 37.5 pt) retain the full 32-row floor, whereas tall rows stop once the
-    /// pixel ceiling is reached instead of forcing 32 off-screen rows mounted.
+    /// Compact rows (up to 37.5 pt stride including gap) retain the full 32-row floor, whereas
+    /// tall rows stop once the pixel ceiling is reached instead of forcing 32 off-screen rows mounted.
     pub(super) fn pinned_window_start(&self, full_start: usize, full_end: usize) -> usize {
         let floor = self.pinned_rows();
         if floor == 0 || full_start == 0 {
@@ -116,7 +135,8 @@ impl VirtualList {
         }
         let (mut start, mut end) = match budget {
             SelectBudget::Scroll(shown) if !pinned => {
-                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, INDEXED_BUDGET)
+                let budget_px = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
+                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
                 let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
@@ -128,11 +148,17 @@ impl VirtualList {
                 if any_visible {
                     (full_start, full_end)
                 } else {
-                    self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, PINNED_FIRST_GUARD)
+                    let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
+                    self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
                 }
             }
             SelectBudget::PinnedFill(shown) if pinned => {
-                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, INDEXED_BUDGET)
+                let budget_px = if vp > 0.0 && self.overscan_vp() > 0.0 {
+                    (vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()))).max(PINNED_FILL_MIN_BUDGET_PX)
+                } else {
+                    0.0
+                };
+                self.select_budgeted(offset, full_start, full_end, cols, pad, gap, vp, est, shown, budget_px)
             }
             _ => (full_start, full_end),
         };
@@ -156,6 +182,11 @@ impl VirtualList {
         if committing {
             self.pinned_fill = if pinned && start > full_start {
                 PinnedFill::Deferred
+            } else if pinned
+                && start > 0
+                && matches!(budget, SelectBudget::PinnedFirst(_) | SelectBudget::PinnedFill(_))
+            {
+                PinnedFill::Verifying
             } else {
                 PinnedFill::Settled
             };
@@ -175,35 +206,45 @@ impl VirtualList {
         vp: f64,
         est: f64,
         shown: &HashSet<String>,
-        budget_vp: f32,
+        budget: f64,
     ) -> (usize, usize) {
         let row_mounted = |r: usize| {
             let first_k = r * cols;
             first_k < self.keys.len() && shown.contains(&self.keys[first_k])
         };
-        // The viewport's own rows always mount; the overscan takes new rows up to a budget.
+        // The viewport's own rows always mount; the overscan takes new rows up to `budget`.
         let first = self.extents.first_ending_after_with_pad(pad, offset).max(start);
         let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-        let budget = vp * f64::from(budget_vp.min(self.overscan_vp()));
-        // Checking `spent >= budget` before adding `extent_of(r) + gap` guarantees strict forward
-        // progress of at least one unmounted row per frame whenever `budget > 0.0`, even when a
-        // single tall row exceeds the per-frame budget.
+        // Checking `spent >= budget` before adding `step` (and `spent + step > budget` once one
+        // unmounted row has been mounted) guarantees >= 1 unmounted row of forward progress per
+        // frame whenever `budget > 0.0`, while stopping before a trailing tall row blows past
+        // the frame budget after an earlier row already spent most of it.
         let mut spent = 0.0_f64;
+        let mut mounted_new = false;
         let mut from = first;
         while from > start {
             let r = from - 1;
             if !row_mounted(r) {
-                if spent >= budget { break; }
-                spent += self.extents.extent_of(r).unwrap_or(est) + gap;
+                let step = self.extents.extent_of(r).unwrap_or(est) + gap;
+                if budget <= 0.0 || spent >= budget || (mounted_new && spent + step > budget) {
+                    break;
+                }
+                spent += step;
+                mounted_new = true;
             }
             from = r;
         }
         let mut spent = 0.0_f64;
+        let mut mounted_new = false;
         let mut to = last.min(end);
         while to < end {
             if !row_mounted(to) {
-                if spent >= budget { break; }
-                spent += self.extents.extent_of(to).unwrap_or(est) + gap;
+                let step = self.extents.extent_of(to).unwrap_or(est) + gap;
+                if budget <= 0.0 || spent >= budget || (mounted_new && spent + step > budget) {
+                    break;
+                }
+                spent += step;
+                mounted_new = true;
             }
             to += 1;
         }
@@ -223,6 +264,13 @@ impl VirtualList {
         }
         self.shown = shown;
         self.mounted = self.indexed.then(|| Mounted::of(self));
+        if self.pinned_fill == PinnedFill::Verifying {
+            self.pinned_fill = if self.viewport > 0.0 && self.unfilled(self.max_offset(), true) > 0 {
+                PinnedFill::Deferred
+            } else {
+                PinnedFill::Settled
+            };
+        }
         self.heights_cache.commit_restored();
     }
 
