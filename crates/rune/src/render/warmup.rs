@@ -161,6 +161,7 @@ impl Renderer {
             image_batches,
             instances,
             count,
+            ground: None,
             layers,
             srgb_blend,
             effects,
@@ -201,6 +202,7 @@ impl Renderer {
         self.uploads.trim();
         self.image_batches.clear();
         self.count = 0;
+        self.ground = None;
         self.effects.clear();
         self.disarm_pose();
         self.release_damage_retained();
@@ -251,6 +253,7 @@ impl Renderer {
             image_batches,
             instances,
             count,
+            ground: _,
             layers,
             srgb_blend,
             effects,

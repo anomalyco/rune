@@ -542,6 +542,8 @@ pub struct Renderer {
     image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
     instances: rune_staging::GrowBuffer,
     count: u32,
+    /// Prepared opaque full-target root fill (`instances[0]`) eligible to skip on a matching clear.
+    ground: Option<draw::ground::GroundFill>,
     layers: layers::Layers,
     srgb_blend: bool,
     fade_stops: [f32; 2],
