@@ -35,7 +35,7 @@ impl RuntimeCore {
         self.paint.clear_native_views();
         self.paint.clear_dot_cycles();
         self.hit.clear_frame_hits();
-        self.clear_help_hits();
+        self.hit.clear_help_hits();
         self.clear_drop_hits();
         self.motion.reset_loops_active();
         self.paint.scale_frame = None;
@@ -110,6 +110,7 @@ impl RuntimeCore {
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;
         self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
+        self.paint.pixel_snap.set_settled(self.settled);
         PaintFrameInit {
             video_clock,
             video_signature,

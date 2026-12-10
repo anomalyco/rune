@@ -119,3 +119,23 @@ fn zero_size_and_tiny_layers_compute_near_and_motion_from_scale() {
     let l_zero_vp = g.layer(NodeId(43), ([0.0; 4], [0.0; 4], 0.5), [0.0; 2], 0, false);
     assert_eq!(g.now[(l_zero_vp - 1) as usize].near, 0.0);
 }
+
+#[test]
+fn settled_frame_snaps_moving_scaled_layer_without_easing() {
+    let (id, frame, size) = (NodeId(50), 1.0 / 60.0, [800.0, 600.0]);
+    let mut g = Glides::default();
+    let a = [10.3, 10.3, 274.3, 42.3];
+    let b = [10.3, 10.3, 327.1, 48.7];
+    g.begin_frame(0.0, size);
+    let _l0 = g.layer(id, (a, a, 1.02), [0.0; 2], 0, false);
+
+    // Settled jump to scale 1.2 lands immediately at Rest with `to == 1.0` and `!easing()`.
+    g.begin_frame(frame, size);
+    g.set_settled(true);
+    let l1 = g.layer(id, (b, a, 1.2), [0.0; 2], 0, false);
+    assert_eq!(g.layers[&id].phase, LayerPhase::Rest { since: f64::NEG_INFINITY });
+    assert_eq!(g.now[(l1 - 1) as usize].to, 1.0);
+    assert_eq!(g.layers[&id].outs[0].1, 0.0);
+    let _snapped = g.snapped(id, None, (b, a), RigidSnap::default(), (l1, 1.2), None);
+    assert!(!g.easing(), "settled frame must not leave pixel_snap easing active");
+}

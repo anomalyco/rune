@@ -415,20 +415,20 @@ impl Damage {
         let (now, why) = match (
             in_place && !whole_frames,
             crate::render::supports_clear(clear),
+            prev,
             prev_shape.is_some_and(|s| s.size == size && s.clear == clear && s.swap == swap),
             prev_shape.is_some_and(|s| s.fade_stops == fade_bits),
             prev_shape.is_some_and(|s| s.atlas_resets == atlas.resets),
             !glyph_refill,
-            prev,
         ) {
             (false, _, _, _, _, _, _) => (InlineArea::All, if whole_frames { "whole frames" } else { "not in place" }),
             (_, false, _, _, _, _, _) => (InlineArea::All, "translucent clear"),
-            (_, _, false, _, _, _, _) => (InlineArea::All, "new size, colour or swap chain"),
-            (_, _, _, false, _, _, _) => (InlineArea::All, "fade stops"),
-            (_, _, _, _, false, _, _) => (InlineArea::All, "glyph atlas reset"),
-            (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas fill"),
-            (_, _, _, _, _, _, None) => (InlineArea::All, "no previous frame"),
-            (_, _, _, _, _, _, Some(last)) => {
+            (_, _, None, _, _, _, _) => (InlineArea::All, "no previous frame"),
+            (_, _, _, false, _, _, _) => (InlineArea::All, "new size, colour or swap chain"),
+            (_, _, _, _, false, _, _) => (InlineArea::All, "fade stops"),
+            (_, _, _, _, _, false, _) => (InlineArea::All, "glyph atlas reset"),
+            (_, _, _, _, _, _, false) => (InlineArea::All, "glyph atlas fill"),
+            (_, _, Some(last), _, _, _, _) => {
                 let (now, why, mut seen) = classify_changed_from_inline(last, instances, size, atlas, prev_rasterized, &mut self.scratch, skip_prefix);
                 let (now, why) = match now {
                     InlineArea::Rects(existing) if !dirty_images.is_empty() => {

@@ -398,7 +398,17 @@ impl RuntimeCore {
         let atlas_stamp = self.keep_atlas_stamp();
         let k = &mut self.paint.keep;
         (k.recording, k.has_lifted, k.in_lifted, k.atlas_stamp) = (!flying && !is_snap, has_lifted, false, atlas_stamp);
-        k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && !k.prev.is_empty();
+        let prev_hits_ok = k.prev.first().is_some_and(|r| {
+            r.capture_slot != super::retained::keep::BASE_CAPTURE_SLOT || {
+                let ex = &k.prev_rec_extras;
+                r.hits(ex)[1] as usize <= k.hits.len()
+                    && r.wheel(ex)[1] as usize <= k.wheel.len()
+                    && r.overlay(ex)[1] as usize <= k.overlay.len()
+                    && r.help(ex)[1] as usize <= k.help.len()
+                    && r.drop_hits(ex)[1] as usize <= k.drop.len()
+            }
+        });
+        k.on = key.is_some() && key == k.key && !second && !std::mem::take(&mut k.off_once) && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
         let n = self.tree.nodes.len();
         #[cfg(debug_assertions)] {

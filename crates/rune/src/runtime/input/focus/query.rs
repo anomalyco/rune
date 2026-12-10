@@ -199,6 +199,9 @@ impl RuntimeCore {
         if scope.members.get(i).copied().unwrap_or(false) {
             return false;
         }
+        if scope.outer_non_menu_blocked.as_deref().is_some_and(|b| b.get(i).copied().unwrap_or(false)) {
+            return false;
+        }
         let mut any_blocker = false;
         for layer in &scope.layers {
             let blocks = match &layer.host_nodes {

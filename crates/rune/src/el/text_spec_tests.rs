@@ -386,9 +386,12 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     );
 
     // Interactive focus + typing + focus sync after external mutation.
+    // Let the key edit `s.edit` before bumping `s.ver`; marking the tree dirty before the key
+    // runs triggers the pre-key routed commit and caches `ver = 2` with the pre-key text.
     rt.update(|_, tx| tx.focus("f", false));
     rt.frame(1.0 / 60.0);
     rt.key(KeyEvent::from(Key::Text("!".into())));
+    rt.frame(1.0 / 60.0);
     rt.update(|s, _| s.ver += 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.edit.text, "initial\nsecond updated!");

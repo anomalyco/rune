@@ -109,6 +109,9 @@ pub(in crate::runtime) struct ActiveModal {
 pub(in crate::runtime) struct ModalScope {
     pub(in crate::runtime) layers: Vec<ActiveModal>,
     pub(in crate::runtime) members: Box<[bool]>,
+    /// Nodes blocked by an active non-menu modal shadowed out of `layers` (e.g. a dialog under
+    /// an open menu modal), so `blocked_only_by_menu_modal` keeps what is behind the dialog out.
+    pub(in crate::runtime) outer_non_menu_blocked: Option<Box<[bool]>>,
     pub(in crate::runtime) has_window_modal: bool,
     /// `TreeState::nodes_gen` when this scope was built; mismatch falls back to full scan.
     pub(in crate::runtime) nodes_gen: u64,
@@ -634,7 +637,42 @@ impl ModalScope {
                 geom_cache: std::cell::RefCell::new(ModalGeomCache::default()),
             });
         }
-        Some(Self { layers, members: members.into_boxed_slice(), has_window_modal, nodes_gen })
+        let mut outer_non_menu_blocked: Option<Vec<bool>> = None;
+        if all.len() >= 2 {
+            let is_menu = |idx: usize| {
+                let menu = |j: usize| nodes.get(j).is_some_and(|n| n.role() == "menu");
+                menu(idx) || (idx.saturating_add(1)..nodes.len())
+                    .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= idx))
+                    .any(|j| nodes[j].parent() == Some(idx) && menu(j))
+            };
+            for &(m, host) in &all {
+                if layers.iter().any(|l| l.index == m) || is_menu(m) {
+                    continue;
+                }
+                let own = build_own_mask(nodes, m, &is_exiting, &is_unmounted);
+                let mask = outer_non_menu_blocked.get_or_insert_with(|| vec![false; nodes.len()]);
+                match host {
+                    None => {
+                        for (slot, &in_own) in mask.iter_mut().zip(own.iter()) {
+                            if !in_own { *slot = true; }
+                        }
+                    }
+                    Some(h) => {
+                        let host_nodes = build_host_mask(nodes, h, &own, &is_exiting, &is_unmounted);
+                        for (slot, &blocked) in mask.iter_mut().zip(host_nodes.iter()) {
+                            if blocked { *slot = true; }
+                        }
+                    }
+                }
+            }
+        }
+        Some(Self {
+            layers,
+            members: members.into_boxed_slice(),
+            outer_non_menu_blocked: outer_non_menu_blocked.map(Vec::into_boxed_slice),
+            has_window_modal,
+            nodes_gen,
+        })
     }
 }
 
