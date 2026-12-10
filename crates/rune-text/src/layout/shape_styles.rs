@@ -8,9 +8,13 @@ use std::rc::Rc;
 use parley::{FontFamilyName, FontFeature};
 use rune_core::tok::{Family, TextStyle};
 
+use crate::fonts::fallback::Route;
 use crate::layout::span::merge_parley_features;
 use crate::layout::span_map::SpanMap;
-use crate::{Span, SpanFamily, SpanStyle, TextSystem, family_list, named_list, named_list_uses_system_mono};
+use crate::{
+    PillChip, PillMetrics, Span, SpanBoxRun, SpanFamily, SpanStyle, TextSystem,
+    family_list, named_list, named_list_uses_system_mono,
+};
 
 mod letter_spacing;
 mod line_height;
@@ -50,9 +54,142 @@ impl FamilyStack {
     }
 }
 
+/// Maximum element capacity retained per scratch buffer between shaping calls so a one-off huge
+/// paste never pins megabytes of scratch capacity ahead of `trim_unused()` / `rest()`.
+const SCRATCH_CAP_LIMIT: usize = 256;
+
+#[inline]
+fn clear_vec<T>(v: &mut Vec<T>) {
+    v.clear();
+    if v.capacity() > SCRATCH_CAP_LIMIT {
+        v.shrink_to(SCRATCH_CAP_LIMIT);
+    }
+}
+
+/// Pre-measured pill range and horizontal padding/baseline metrics in device px.
+pub(super) struct ShapedPill {
+    pub(super) idx: usize,
+    pub(super) range: Range<usize>,
+    pub(super) lead: f32,
+    pub(super) trail: f32,
+    pub(super) stands: Option<(f32, f32)>,
+    pub(super) bare_icon: bool,
+}
+
+/// Reusable scratch buffers for [`TextSystem::layout_input_mode`], kept behind `Option<Box<_>>`
+/// on [`FamilyStackCache`] so `TextSystem` stays compact and `trim_unused()` / `rest()` drop all
+/// idle scratch capacity back to 0 B.
+#[derive(Default)]
+pub(super) struct ShapeScratch {
+    pub(super) pills: Vec<ShapedPill>,
+    pub(super) padded_boxes: Vec<(usize, Range<usize>, u32, u32)>,
+    pub(super) no_wrap: Vec<(usize, usize)>,
+    pub(super) zero_spacing: Vec<Range<usize>>,
+    pub(super) routes: Vec<(Range<usize>, Route)>,
+    pub(super) named_excluded: Vec<Range<usize>>,
+    pub(super) span_spacing: Vec<Option<(f32, f32)>>,
+    pub(super) placed_boxes: Vec<(usize, usize, f32, f32, parley::VerticalAlign, Option<f32>)>,
+    pub(super) span_axes: Vec<Option<Rc<[parley::FontVariation]>>>,
+    pub(super) resolved_styles: ResolvedSpanStyles,
+    pub(super) stacks: [Vec<FontFamilyName<'static>>; 6],
+    pub(super) routed: Vec<(Range<usize>, usize)>,
+    pub(super) mono_ranges: Vec<Range<usize>>,
+    pub(super) cuts: Vec<usize>,
+}
+
+impl ShapeScratch {
+    pub(super) fn clear_for_reuse(&mut self) {
+        clear_vec(&mut self.pills);
+        clear_vec(&mut self.padded_boxes);
+        clear_vec(&mut self.no_wrap);
+        clear_vec(&mut self.zero_spacing);
+        clear_vec(&mut self.routes);
+        clear_vec(&mut self.named_excluded);
+        clear_vec(&mut self.span_spacing);
+        clear_vec(&mut self.placed_boxes);
+        clear_vec(&mut self.span_axes);
+        self.resolved_styles.clear();
+        for stack in &mut self.stacks { clear_vec(stack); }
+        clear_vec(&mut self.routed);
+        clear_vec(&mut self.mono_ranges);
+        clear_vec(&mut self.cuts);
+    }
+
+    pub(super) fn populate_inline_extras(
+        &mut self,
+        text: &str,
+        pills: &[PillChip],
+        span_boxes: &[SpanBoxRun],
+        no_wrap_ranges: &[(u32, u32)],
+        style_size: f32,
+        scale: f32,
+    ) {
+        self.pills.clear();
+        if !pills.is_empty() {
+            let pm = PillMetrics::new(style_size);
+            for (idx, p) in pills.iter().enumerate() {
+                let range = (p.start as usize).min(text.len())..(p.end as usize).min(text.len());
+                if range.is_empty() || !text.is_char_boundary(range.start) || !text.is_char_boundary(range.end) || text.as_bytes()[range.clone()].contains(&b'\n') {
+                    continue;
+                }
+                let replace = p.bare.as_ref().and_then(|b| b.replace);
+                let bare_icon = p.bare.is_some() && replace.is_none();
+                let (lead, trail, stands) = match (&p.bare, replace) {
+                    (_, Some(r)) => {
+                        let w = if r.width.is_finite() { (r.width * scale).clamp(0.0, 1e7) } else { 0.0 };
+                        let asc = if r.ascent.is_finite() { r.ascent.max(0.0) } else { 0.0 };
+                        let desc = if r.descent.is_finite() { r.descent.max(0.0) } else { 0.0 };
+                        let rise = if r.rise.is_finite() { r.rise } else { 0.0 };
+                        (w, 0.0, Some((((asc + desc) * scale).clamp(0.0, 1e7), ((asc + rise) * scale).clamp(-1e7, 1e7))))
+                    }
+                    (Some(b), None) => (((b.size + b.gap) * scale).round().max(0.0), 0.0, None),
+                    (None, None) => {
+                        let m = pm.for_chip(p);
+                        ((m.lead(p.has_lead_visual()) * scale).round().max(0.0), (m.trail() * scale).round().max(0.0), None)
+                    }
+                };
+                self.pills.push(ShapedPill { idx, range, lead, trail, stands, bare_icon });
+            }
+        }
+        self.padded_boxes.clear();
+        for (i, sb) in span_boxes.iter().enumerate() {
+            let (lead, trail) = ((sb.style.pad_left() * scale).round() as u32, (sb.style.pad_right() * scale).round() as u32);
+            if lead == 0 && trail == 0 { continue; }
+            let r = (sb.start as usize).min(text.len())..(sb.end as usize).min(text.len());
+            if !r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end) {
+                self.padded_boxes.push((i, r, lead, trail));
+            }
+        }
+        self.no_wrap.clear();
+        for &(s, e) in no_wrap_ranges {
+            let (start, end) = ((s as usize).min(text.len()), (e as usize).min(text.len()));
+            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
+                self.no_wrap.push((start, end));
+            }
+        }
+        if self.no_wrap.len() > 1 {
+            self.no_wrap.sort_unstable();
+            // Merge overlapping ranges, keeping touching adjacent ranges separate so a soft break
+            // right at their shared boundary remains allowed.
+            self.no_wrap.dedup_by(|next, prev| if next.0 < prev.1 { prev.1 = prev.1.max(next.1); true } else { false });
+        }
+    }
+
+    #[cfg(test)]
+    fn total_capacity(&self) -> usize {
+        self.pills.capacity() + self.padded_boxes.capacity() + self.no_wrap.capacity()
+            + self.zero_spacing.capacity() + self.routes.capacity() + self.named_excluded.capacity()
+            + self.span_spacing.capacity() + self.placed_boxes.capacity() + self.span_axes.capacity()
+            + self.resolved_styles.total_capacity()
+            + self.stacks.iter().map(Vec::capacity).sum::<usize>()
+            + self.routed.capacity() + self.mono_ranges.capacity() + self.cuts.capacity()
+    }
+}
+
 /// Cached resolved `with_symbols` family stacks for `Family::Sans`, `Family::Mono`, and
-/// `Family::SystemMono`, keyed by exact input equality plus monotonic alias/epoch counters.
-/// Cleared in `TextSystem::trim_caches` so idle rest holds zero extra bytes.
+/// `Family::SystemMono`, keyed by exact input equality plus monotonic alias/epoch counters,
+/// alongside the reusable per-shape scratch box.
+/// Cleared in `TextSystem::trim_caches` and `release_hidden` so idle rest holds zero extra bytes.
 #[derive(Default)]
 pub(crate) struct FamilyStackCache {
     valid: bool,
@@ -67,8 +204,11 @@ pub(crate) struct FamilyStackCache {
     sans: Option<Rc<[FontFamilyName<'static>]>>,
     mono: Option<Rc<[FontFamilyName<'static>]>>,
     system_mono: Option<Rc<[FontFamilyName<'static>]>>,
+    shape_scratch: Option<Box<ShapeScratch>>,
     #[cfg(test)]
     pub(crate) builds: usize,
+    #[cfg(test)]
+    pub(crate) scratch_reuses: usize,
 }
 
 impl FamilyStackCache {
@@ -83,6 +223,40 @@ impl FamilyStackCache {
         self.sans = None;
         self.mono = None;
         self.system_mono = None;
+        self.shape_scratch = None;
+    }
+
+    pub(super) fn take_scratch(&mut self) -> Box<ShapeScratch> {
+        match self.shape_scratch.take() {
+            Some(scratch) => {
+                #[cfg(test)]
+                {
+                    self.scratch_reuses += 1;
+                }
+                scratch
+            }
+            None => Box::default(),
+        }
+    }
+
+    pub(super) fn put_scratch(&mut self, mut scratch: Box<ShapeScratch>) {
+        scratch.clear_for_reuse();
+        self.shape_scratch = Some(scratch);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_shape_scratch(&self) -> bool {
+        self.shape_scratch.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_scratch_ptr(&self) -> Option<usize> {
+        self.shape_scratch.as_deref().map(|s| std::ptr::from_ref(s).addr())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shape_scratch_total_capacity(&self) -> usize {
+        self.shape_scratch.as_deref().map_or(0, ShapeScratch::total_capacity)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -183,6 +357,27 @@ pub(crate) struct ResolvedSpanStyles {
     /// App-registered `Zmth` (math) fallback families, tried ahead of system `MATH_FAMILIES`
     /// on `Route::Math` ranges.
     pub(crate) math_script: Vec<FontFamilyName<'static>>,
+}
+
+impl ResolvedSpanStyles {
+    pub(crate) fn clear(&mut self) {
+        clear_vec(&mut self.families);
+        clear_vec(&mut self.features);
+        clear_vec(&mut self.baselines);
+        clear_vec(&mut self.letter_spacings);
+        clear_vec(&mut self.scripts);
+        clear_vec(&mut self.math_script);
+    }
+
+    #[cfg(test)]
+    fn total_capacity(&self) -> usize {
+        self.families.capacity()
+            + self.features.capacity()
+            + self.baselines.capacity()
+            + self.letter_spacings.capacity()
+            + self.scripts.capacity()
+            + self.math_script.capacity()
+    }
 }
 
 impl TextSystem {
@@ -429,9 +624,10 @@ impl TextSystem {
         own
     }
 
-    /// Resolves per-span families, layered OpenType features, and per-script fallback stacks.
+    /// Resolves per-span families, layered OpenType features, and per-script fallback stacks into
+    /// reusable scratch storage.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn resolve_span_and_script_styles(
+    pub(crate) fn resolve_span_and_script_styles_into(
         &mut self,
         text: &str,
         spans: &[Span],
@@ -443,8 +639,11 @@ impl TextSystem {
         ligated_base: Option<&[FontFeature]>,
         mono_style: bool,
         mono_spans: &SpanMap<()>,
-    ) -> ResolvedSpanStyles {
-        let mut resolved = ResolvedSpanStyles::default();
+        resolved: &mut ResolvedSpanStyles,
+        mono_ranges: &mut Vec<Range<usize>>,
+        cuts: &mut Vec<usize>,
+    ) {
+        resolved.clear();
         let len = text.len();
 
         // 1. Per-span family & feature overrides.
@@ -492,12 +691,12 @@ impl TextSystem {
         // 2. App-registered Zmth (math) fallback families for Route::Math.
         if let Some(names) = self.script_fallbacks.get(b"Zmth").cloned() {
             let parsed: Vec<FontFamilyName<'_>> = names.iter().map(|n| FontFamilyName::named(n.as_str())).collect();
-            resolved.math_script = self
-                .family_aliases
-                .resolve_family_names(&mut self.font_cx.collection, parsed)
-                .into_iter()
-                .map(into_owned_family)
-                .collect();
+            resolved.math_script.extend(
+                self.family_aliases
+                    .resolve_family_names(&mut self.font_cx.collection, parsed)
+                    .into_iter()
+                    .map(into_owned_family),
+            );
         }
 
         // 3. Per-script fallback stacks: split each script run at any overlapping mono-span or
@@ -505,17 +704,21 @@ impl TextSystem {
         //    registered script fallbacks, then mono-script/symbol/math/platform fallbacks.
         if !script_runs.is_empty() {
             // Collect mono span ranges (even on ASCII if `Latn` was registered).
-            let mut mono_ranges: Vec<Range<usize>> = spans
-                .iter()
-                .filter(|s| s.mono && s.start < s.end)
-                .map(|s| (s.start as usize).min(len)..(s.end as usize).min(len))
-                .filter(|r| !r.is_empty())
-                .collect();
+            mono_ranges.clear();
+            mono_ranges.extend(
+                spans
+                    .iter()
+                    .filter(|s| s.mono && s.start < s.end)
+                    .map(|s| (s.start as usize).min(len)..(s.end as usize).min(len))
+                    .filter(|r| !r.is_empty()),
+            );
             mono_ranges.sort_unstable_by_key(|r| r.start);
 
             for (script_range, tag) in script_runs {
-                let mut cuts: Vec<usize> = vec![script_range.start, script_range.end];
-                for r in &mono_ranges {
+                cuts.clear();
+                cuts.push(script_range.start);
+                cuts.push(script_range.end);
+                for r in mono_ranges.iter() {
                     if r.start < script_range.end && r.end > script_range.start {
                         cuts.push(r.start.max(script_range.start));
                         cuts.push(r.end.min(script_range.end));
@@ -557,8 +760,6 @@ impl TextSystem {
                 }
             }
         }
-
-        resolved
     }
 }
 

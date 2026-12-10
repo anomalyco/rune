@@ -11,11 +11,12 @@ use crate::fonts::fallback::{self, Route};
 use crate::fonts::{language, system_weight};
 use crate::raster::synthetic_bold;
 use crate::{
-    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, LineHeightMode, PILL_BARE, PILL_BOX, PillChip, PillMetrics, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
+    Entry, HIDDEN_SIZE, INLINE_BOX, InlineAlign, InlineBoxRun, Ink, Keep, LineHeightMode, PILL_BARE, PILL_BOX, PillChip, SPAN_BOX, Span, SpanBoxRun, TextInput, TextSystem, Trak,
     font_trak, mono_tab_stops, shape_key,
 };
 use rune_core::tok::{Family, OpticalSize, TextStyle};
 
+use super::shape_styles::{ShapeScratch, resolve_variations as variations};
 use super::span_map::SpanMap;
 use super::{hash, inline_fit, justify, line_break};
 
@@ -24,8 +25,6 @@ use super::{hash, inline_fit, justify, line_break};
 /// `line-break: auto`, which lets them start one. Native Japanese readers decide which reads
 /// better; this is the one place to change.
 const LINE_BREAK: parley::LineBreak = parley::LineBreak::Strict;
-
-use super::shape_styles::resolve_variations as variations;
 
 /// Invisible zero-width Unicode formatting controls (all 12 bidi controls plus sibling
 /// standalone `Cf` default-ignorable controls that form their own grapheme cluster).
@@ -47,11 +46,11 @@ pub(super) fn is_zero_width_format_control(c: char) -> bool {
 }
 
 /// Coalesced UTF-8 byte ranges of invisible zero-width formatting controls in `text`.
-fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
+fn zero_spacing_ranges_into(text: &str, ranges: &mut Vec<std::ops::Range<usize>>) {
+    ranges.clear();
     if text.is_ascii() {
-        return Vec::new();
+        return;
     }
-    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
     for (i, c) in text.char_indices() {
         if is_zero_width_format_control(c) {
             let end = i + c.len_utf8();
@@ -61,7 +60,6 @@ fn zero_spacing_ranges(text: &str) -> Vec<std::ops::Range<usize>> {
             }
         }
     }
-    ranges
 }
 
 impl TextSystem {
@@ -117,112 +115,117 @@ impl TextSystem {
             self.shapes.entry(shape_key).or_insert(key);
             return l.clone();
         }
-        // Each pill's label range, and the room before and after it in device px; boxes keep
-        // the pill's index in their id, so ranges that fail the checks keep no chip.
-        let pm = PillMetrics::new(style.size);
-        // A replaced label's box also stands on the baseline: its height and baseline in px.
-        struct ShapedPill {
-            idx: usize,
-            range: std::ops::Range<usize>,
-            lead: f32,
-            trail: f32,
-            stands: Option<(f32, f32)>,
-            bare_icon: bool,
-        }
-        let pills: Vec<ShapedPill> = pills
-            .iter()
-            .enumerate()
-            .map(|(idx, p)| {
-                let range = (p.start as usize).min(text.len())..(p.end as usize).min(text.len());
-                let replace = p.bare.as_ref().and_then(|b| b.replace);
-                let bare_icon = p.bare.is_some() && replace.is_none();
-                let (lead, trail, stands) = match (&p.bare, replace) {
-                    (_, Some(r)) => {
-                        let w = if r.width.is_finite() { (r.width * scale).clamp(0.0, 1e7) } else { 0.0 };
-                        let asc = if r.ascent.is_finite() { r.ascent.max(0.0) } else { 0.0 };
-                        let desc = if r.descent.is_finite() { r.descent.max(0.0) } else { 0.0 };
-                        let rise = if r.rise.is_finite() { r.rise } else { 0.0 };
-                        let h = ((asc + desc) * scale).clamp(0.0, 1e7);
-                        let base = ((asc + rise) * scale).clamp(-1e7, 1e7);
-                        (w, 0.0, Some((h, base)))
-                    }
-                    (Some(b), None) => (((b.size + b.gap) * scale).round().max(0.0), 0.0, None),
-                    (None, None) => {
-                        let m = pm.for_chip(p);
-                        ((m.lead(p.has_lead_visual()) * scale).round().max(0.0), (m.trail() * scale).round().max(0.0), None)
-                    }
-                };
-                ShapedPill { idx, range, lead, trail, stands, bare_icon }
-            })
-            .filter(|p| {
-                !p.range.is_empty()
-                    && text.is_char_boundary(p.range.start)
-                    && text.is_char_boundary(p.range.end)
-                    && !text.as_bytes()[p.range.clone()].contains(&b'\n')
-            })
-            .collect();
-        let padded_boxes: Vec<(usize, std::ops::Range<usize>, u32, u32)> = span_boxes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, sb)| {
-                let lead = (sb.style.pad_left() * scale).round() as u32;
-                let trail = (sb.style.pad_right() * scale).round() as u32;
-                if lead == 0 && trail == 0 {
-                    return None;
-                }
-                let r = (sb.start as usize).min(text.len())..(sb.end as usize).min(text.len());
-                (!r.is_empty() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
-                    .then_some((i, r, lead, trail))
-            })
-            .collect();
-        let mut no_wrap: Vec<(usize, usize)> = Vec::with_capacity(no_wrap_ranges.len());
-        for &(s, e) in no_wrap_ranges {
-            let start = (s as usize).min(text.len());
-            let end = (e as usize).min(text.len());
-            if start < end && text.is_char_boundary(start) && text.is_char_boundary(end) {
-                no_wrap.push((start, end));
+        // Check the cached re-break fast path before allocating or borrowing scratch when the
+        // input carries no pills, padded span boxes, or no-wrap ranges.
+        let no_inline_extras = pills.is_empty() && span_boxes.is_empty() && no_wrap_ranges.is_empty();
+        if cache && no_inline_extras {
+            let plain_single = align == Alignment::Start && !fit && !pretty && !has_indented_blocks && inline_boxes.is_empty()
+                && spec.line_layouts.is_empty() && hanging_indent == crate::HangingIndent::None && text_indent == 0.0;
+            if let Some(l) = self.try_rebreak_cached(spec, scale, max_width, align, fit, pretty, has_indented_blocks, plain_single, &[], shape_key, key, g) {
+                return l;
             }
         }
-        if no_wrap.len() > 1 {
-            no_wrap.sort_unstable();
-            // Merge overlapping ranges, keeping touching adjacent ranges separate so a soft break
-            // right at their shared boundary remains allowed.
-            no_wrap.dedup_by(|next, prev| {
-                if next.0 < prev.1 {
-                    prev.1 = prev.1.max(next.1);
-                    true
-                } else {
-                    false
-                }
-            });
+        // Take the reusable scratch box out of `self` for the shaping call; unwinds drop the owned
+        // box cleanly without leaking or leaving partial state, and `Keep::Secret` uses a throwaway.
+        let mut scratch = if keep == Keep::Secret { Box::default() } else { self.family_stacks.take_scratch() };
+        let l = self.layout_with_scratch(
+            spec,
+            scale,
+            max_width,
+            align,
+            keep,
+            no_wrap_analysis,
+            stamp_id,
+            allow_keyboard_route,
+            byte_order,
+            has_indented_blocks,
+            fit,
+            pretty,
+            cache,
+            no_inline_extras,
+            shape_key,
+            key,
+            g,
+            &mut scratch,
+        );
+        if keep != Keep::Secret {
+            self.family_stacks.put_scratch(scratch);
         }
-        let indented = has_indented_blocks || !pills.is_empty() || !padded_boxes.is_empty();
+        if let Some(shared) = shared { *self.layout_cx = shared; super::shaper_gauge::sync_shaper_gauge(); }
+        l
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_rebreak_cached(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        fit: bool,
+        pretty: bool,
+        indented: bool,
+        plain_single: bool,
+        no_wrap: &[(usize, usize)],
+        shape_key: u64,
+        key: u64,
+        g: u32,
+    ) -> Option<Rc<Layout<Ink>>> {
+        let prev = self.shapes.get(&shape_key).copied()?;
+        let entry = self.layouts.get_mut(&prev)?;
+        if plain_single && entry.fits_single_line(max_width) {
+            entry.used = g;
+            if max_width.is_some() { entry.clear_unconstrained(); }
+            return Some(entry.value.clone());
+        }
+        self.rebroken += 1;
+        let _break_time = crate::profile::TextScope::enter();
+        // One this commit hasn't used (or an unheld unconstrained probe moving to a definite
+        // width) moves to the new width and re-breaks in place; otherwise shaped runs copy.
+        let (moves, old_prepared, mut l) = (entry.can_rebreak_in_place(g, max_width), entry.prepared_pass(), entry.value.clone());
+        if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
+        let layout = Rc::make_mut(&mut l);
+        line_break::break_new(layout, spec.content, spec.blocks, spec.code_block, spec.text_indent, spec.hanging_indent, spec.line_layouts, indented, spec.style.size, scale, max_width, spec.wrap_anywhere, pretty, no_wrap, fit.then_some(-justify::BASE_EM * spec.style.size * scale));
+        layout.align(align, justify::alignment(fit));
+        // Re-broken, in place or as a copy: whatever it draws now is its own.
+        self.layout_ids.build(&l);
+        let adv = super::cache::single_line_advance(&l, spec.content, plain_single);
+        self.layouts.insert(key, Entry::rebroken(l.clone(), g, spec.content.len(), shape_key, adv, max_width, if moves { old_prepared } else { 0 }));
+        if moves || max_width.is_some() { self.shapes.insert(shape_key, key); }
+        Some(l)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layout_with_scratch(
+        &mut self,
+        spec: &TextInput<'_>,
+        scale: f32,
+        max_width: Option<f32>,
+        align: Alignment,
+        keep: Keep,
+        no_wrap_analysis: bool,
+        stamp_id: bool,
+        allow_keyboard_route: bool,
+        byte_order: bool,
+        has_indented_blocks: bool,
+        fit: bool,
+        pretty: bool,
+        cache: bool,
+        no_inline_extras: bool,
+        shape_key: u64,
+        key: u64,
+        g: u32,
+        scratch: &mut ShapeScratch,
+    ) -> Rc<Layout<Ink>> {
+        let (text, spans, blocks, text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, base) =
+            (spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.base());
+        scratch.populate_inline_extras(text, pills, span_boxes, no_wrap_ranges, style.size, scale);
+        let indented = has_indented_blocks || !scratch.pills.is_empty() || !scratch.padded_boxes.is_empty();
         let plain_single = align == Alignment::Start && !fit && !pretty && !indented && inline_boxes.is_empty()
-            && spec.line_layouts.is_empty() && no_wrap.is_empty() && hanging_indent == crate::HangingIndent::None && text_indent == 0.0;
-        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
-        if cache
-            && let Some(prev) = self.shapes.get(&shape_key).copied()
-            && let Some(entry) = self.layouts.get_mut(&prev)
+            && spec.line_layouts.is_empty() && scratch.no_wrap.is_empty() && hanging_indent == crate::HangingIndent::None && text_indent == 0.0;
+        if cache && !no_inline_extras
+            && let Some(l) = self.try_rebreak_cached(spec, scale, max_width, align, fit, pretty, indented, plain_single, &scratch.no_wrap, shape_key, key, g)
         {
-            if plain_single && entry.fits_single_line(max_width) {
-                entry.used = g;
-                if max_width.is_some() { entry.clear_unconstrained(); }
-                return entry.value.clone();
-            }
-            self.rebroken += 1;
-            let _break_time = crate::profile::TextScope::enter();
-            // One this commit hasn't used (or an unheld unconstrained probe moving to a definite
-            // width) moves to the new width and re-breaks in place; otherwise shaped runs copy.
-            let (moves, old_prepared, mut l) = (entry.can_rebreak_in_place(g, max_width), entry.prepared_pass(), entry.value.clone());
-            if moves { self.layouts.remove(&prev); self.glyph_cache.forget(&l); }
-            let layout = Rc::make_mut(&mut l);
-            break_lines(layout);
-            layout.align(align, justify::alignment(fit));
-            // Re-broken, in place or as a copy: whatever it draws now is its own.
-            self.layout_ids.build(&l);
-            let adv = super::cache::single_line_advance(&l, text, plain_single);
-            self.layouts.insert(key, Entry::rebroken(l.clone(), g, text.len(), shape_key, adv, max_width, if moves { old_prepared } else { 0 }));
-            if moves || max_width.is_some() { self.shapes.insert(shape_key, key); }
             return l;
         }
         self.shaped += 1;
@@ -238,13 +241,14 @@ impl TextSystem {
         // as a space, one byte like the tab, so every byte range still holds. Monospace tabs
         // then widen to the next `mono_tab_columns`-column stop through word spacing.
         let spaced;
+        let orig_text = text;
         let text = if let Some(first) = first_tab {
             spaced = zeroize::Zeroizing::new(super::rich::replace_tabs_with_spaces(text, first));
             spaced.as_str()
         } else {
             text
         };
-        let zero_spacing = zero_spacing_ranges(text);
+        zero_spacing_ranges_into(text, &mut scratch.zero_spacing);
         let flat_styles = super::span::flatten_span_styles(span_styles);
         let script_runs = crate::fonts::script_fonts::script_runs(text, &self.script_fallbacks);
         let has_mono_span = spans.iter().any(|s| s.mono);
@@ -255,12 +259,13 @@ impl TextSystem {
             self.load_installed(list);
         }
         self.load_span_and_script_families(&flat_styles, &script_runs);
-        let mut routes = fallback::routes(text);
+        fallback::routes_into(text, &mut scratch.routes);
         if !allow_keyboard_route || matches!(style.family, Family::Mono | Family::SystemMono | Family::Named(_)) {
-            routes.retain(|(_, r)| *r != Route::Keyboard);
-        } else if !flat_styles.is_empty() && routes.iter().any(|(_, r)| *r == Route::Keyboard) {
-            let named: Vec<_> = flat_styles.iter().filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_)))).map(crate::SpanStyle::range).collect();
-            fallback::strip_keyboard_routes(&mut routes, &named);
+            scratch.routes.retain(|(_, r)| *r != Route::Keyboard);
+        } else if !flat_styles.is_empty() && scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard) {
+            scratch.named_excluded.clear();
+            scratch.named_excluded.extend(flat_styles.iter().filter(|s| matches!(s.span_family(), Some(crate::SpanFamily::Named(_)))).map(crate::SpanStyle::range));
+            fallback::strip_keyboard_routes(&mut scratch.routes, &scratch.named_excluded);
         }
         let language = language::of_text(text, self.language);
         let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty()) {
@@ -268,7 +273,7 @@ impl TextSystem {
         } else {
             SpanMap::empty()
         };
-        self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &routes, language);
+        self.load_fallbacks(text, style, spans, &mono_spans, &flat_styles, &scratch.routes, language);
         // `trak` tracking at the point size (see `trak.rs`), on top of `style.tracking`. An
         // explicit optical size `o` picks the entry instead, as Core Text tracks `o`-point text
         // scaled to the set size; spans scale the lookup with their size. Each style range gets
@@ -293,8 +298,9 @@ impl TextSystem {
         let base_trak = trak_spacing(self.primary_trak(style.family, style.weight, style.italic), style.size);
         let base_spacing = if style.size <= 0.0 { 0.0 } else { style.tracking + base_trak };
         let has_font_span = spans.iter().any(|s| s.mono || s.italic || s.weight.is_some() || s.size.is_some());
-        let span_spacing: Vec<Option<(f32, f32)>> = if has_font_span {
-            spans.iter().map(|s| {
+        scratch.span_spacing.clear();
+        if has_font_span {
+            scratch.span_spacing.extend(spans.iter().map(|s| {
                 if !(s.start < s.end && (s.mono || s.italic || s.weight.is_some() || s.size.is_some())) { return None; }
                 let sz = s.size.unwrap_or(style.size);
                 if sz <= 0.0 {
@@ -304,8 +310,8 @@ impl TextSystem {
                 let trak = trak_spacing(self.primary_trak(family, s.weight.unwrap_or(style.weight), s.italic || style.italic), sz);
                 let sp = style.tracking + trak;
                 (sp != base_spacing || trak != base_trak).then_some((sp, trak))
-            }).collect()
-        } else { Vec::new() };
+            }));
+        }
         // Each style range's predicted first font at its weight, drawn at its named instance.
         let base_axes = self.primary_axes(style.family, style.weight, style.italic);
         // The strut inline code keeps inside (`inline_fit`).
@@ -322,65 +328,41 @@ impl TextSystem {
             let p = v * scale;
             if p.is_finite() { p.clamp(0.0, 1e7) } else { 1e7 }
         };
-        let placed_boxes: Vec<(usize, usize, f32, f32, parley::VerticalAlign, Option<f32>)> = inline_boxes
-            .iter()
-            .enumerate()
-            .filter_map(|(i, ib)| {
-                let at = ib.at as usize;
-                if at > text.len() || !text.is_char_boundary(at) {
-                    return None;
+        scratch.placed_boxes.clear();
+        for (i, ib) in inline_boxes.iter().enumerate() {
+            let at = ib.at as usize;
+            if at > text.len() || !text.is_char_boundary(at) {
+                continue;
+            }
+            let w_px = scale_dim(ib.slot.width());
+            let h_px = scale_dim(ib.slot.height());
+            let (vertical_align, baseline) = match ib.slot.alignment() {
+                InlineAlign::Baseline => (parley::VerticalAlign::BASELINE, ib.slot.baseline_offset().map(scale_dim)),
+                InlineAlign::TextCenter => {
+                    let (asc, desc) = center_extents;
+                    let font_px = style.size * scale;
+                    (parley::VerticalAlign::BASELINE, Some(((h_px + (asc - desc) * font_px) * 0.5).round()))
                 }
-                let w_px = scale_dim(ib.slot.width());
-                let h_px = scale_dim(ib.slot.height());
-                let (vertical_align, baseline) = match ib.slot.alignment() {
-                    InlineAlign::Baseline => (
-                        parley::VerticalAlign::BASELINE,
-                        ib.slot.baseline_offset().map(scale_dim),
-                    ),
-                    InlineAlign::TextCenter => {
-                        let (asc, desc) = center_extents;
-                        let font_px = style.size * scale;
-                        (
-                            parley::VerticalAlign::BASELINE,
-                            Some(((h_px + (asc - desc) * font_px) * 0.5).round()),
-                        )
-                    }
-                    InlineAlign::Middle => (parley::VerticalAlign::MIDDLE, None),
-                    InlineAlign::TextTop => (parley::VerticalAlign::TEXT_TOP, None),
-                    InlineAlign::TextBottom => (parley::VerticalAlign::TEXT_BOTTOM, None),
-                };
-                Some((i, at, w_px, h_px, vertical_align, baseline))
-            })
-            .collect();
-        let span_axes: Vec<Option<Rc<[parley::FontVariation]>>> = if spans.iter().any(|s| s.mono || s.italic || s.weight.is_some()) {
-            spans.iter().map(|s| {
+                InlineAlign::Middle => (parley::VerticalAlign::MIDDLE, None),
+                InlineAlign::TextTop => (parley::VerticalAlign::TEXT_TOP, None),
+                InlineAlign::TextBottom => (parley::VerticalAlign::TEXT_BOTTOM, None),
+            };
+            scratch.placed_boxes.push((i, at, w_px, h_px, vertical_align, baseline));
+        }
+        scratch.span_axes.clear();
+        if spans.iter().any(|s| s.mono || s.italic || s.weight.is_some()) {
+            scratch.span_axes.extend(spans.iter().map(|s| {
                 (s.start < s.end && (s.mono || s.italic || s.weight.is_some())).then(|| {
                     let family = if s.mono { Family::Mono } else { style.family };
                     self.primary_axes(family, s.weight.unwrap_or(style.weight), s.italic || style.italic)
                 })
-            }).collect()
-        } else { Vec::new() };
-        let has_emoji_route = routes.iter().any(|(_, r)| *r == Route::Emoji);
-        let preferred_emoji = if has_emoji_route {
-            self.preferred_emoji_family_names()
-        } else {
-            Vec::new()
-        };
-        let selected_emoji_sans = if has_emoji_route {
-            self.selected_color_family_names(style.family, false)
-        } else {
-            Vec::new()
-        };
-        let selected_emoji_mono = if has_emoji_route && has_mono_span {
-            self.selected_color_family_names(style.family, true)
-        } else {
-            Vec::new()
-        };
-        let keyboard_families = if routes.iter().any(|(_, r)| *r == Route::Keyboard) {
-            self.keyboard_family_names()
-        } else {
-            Vec::new()
-        };
+            }));
+        }
+        let has_emoji_route = scratch.routes.iter().any(|(_, r)| *r == Route::Emoji);
+        let preferred_emoji = if has_emoji_route { self.preferred_emoji_family_names() } else { Vec::new() };
+        let selected_emoji_sans = if has_emoji_route { self.selected_color_family_names(style.family, false) } else { Vec::new() };
+        let selected_emoji_mono = if has_emoji_route && has_mono_span { self.selected_color_family_names(style.family, true) } else { Vec::new() };
+        let keyboard_families = if scratch.routes.iter().any(|(_, r)| *r == Route::Keyboard) { self.keyboard_family_names() } else { Vec::new() };
         // Code never takes ligatures (`->` stays two characters); later features override earlier.
         // Monospace spans inside prose (`!mono_style`) isolate from prose OpenType features while
         // whole-element monospace styles (`mono_style`) keep their own features.
@@ -390,9 +372,13 @@ impl TextSystem {
         } else {
             std::borrow::Cow::Borrowed(&super::span::LIGATURES_OFF[..])
         };
-        let resolved_styles = if has_resolved {
-            self.resolve_span_and_script_styles(text, spans, &flat_styles, &script_runs, style, features, &unligated, None, mono_style, &mono_spans)
-        } else { Default::default() };
+        scratch.resolved_styles.clear();
+        if has_resolved {
+            self.resolve_span_and_script_styles_into(
+                text, spans, &flat_styles, &script_runs, style, features, &unligated, None, mono_style, &mono_spans,
+                &mut scratch.resolved_styles, &mut scratch.mono_ranges, &mut scratch.cuts,
+            );
+        }
         let (sans_stack, mono_stack) = self.resolve_base_family_stacks(style.family, has_mono_span);
         let sans = sans_stack.as_slice();
         let mono = mono_stack.as_ref().map_or(&[][..], super::shape_styles::FamilyStack::as_slice);
@@ -402,27 +388,28 @@ impl TextSystem {
         // included). For `Route::Emoji`, any colour emoji family explicitly selected by the app
         // precedes the system emoji fallback so monochrome text fonts still cannot steal emoji.
         // Each of the six {math, emoji, keyboard} × {sans, mono} stacks is built at most once.
-        let mut stacks: [Option<Vec<FontFamilyName<'_>>>; 6] = Default::default();
-        let mut routed = Vec::new();
-        for (range, route) in routes {
+        for s in &mut scratch.stacks { s.clear(); }
+        scratch.routed.clear();
+        for (range, route) in &scratch.routes {
             let mono_span = mono_spans.overlaps(range.clone());
-            match route {
+            match *route {
                 Route::Math => {
-                    if math.is_empty() && resolved_styles.math_script.is_empty() {
+                    if math.is_empty() && scratch.resolved_styles.math_script.is_empty() {
                         continue;
                     }
                     let stack = mono_span as usize;
-                    stacks[stack].get_or_insert_with(|| {
+                    if scratch.stacks[stack].is_empty() {
                         let base = if mono_span { mono } else { sans };
-                        resolved_styles
-                            .math_script
-                            .iter()
-                            .cloned()
-                            .chain(math.iter().map(|name| FontFamilyName::named(name)))
-                            .chain(base.iter().cloned())
-                            .collect()
-                    });
-                    routed.push((range, stack));
+                        scratch.stacks[stack].extend(
+                            scratch.resolved_styles
+                                .math_script
+                                .iter()
+                                .cloned()
+                                .chain(math.iter().map(|&name| FontFamilyName::Named(std::borrow::Cow::Borrowed(name))))
+                                .chain(base.iter().cloned()),
+                        );
+                    }
+                    scratch.routed.push((range.clone(), stack));
                 }
                 Route::Emoji => {
                     let selected = if mono_span { &selected_emoji_mono } else { &selected_emoji_sans };
@@ -430,36 +417,42 @@ impl TextSystem {
                         continue;
                     }
                     let stack = 2 + mono_span as usize;
-                    stacks[stack].get_or_insert_with(|| {
+                    if scratch.stacks[stack].is_empty() {
                         let base = if mono_span { mono } else { sans };
-                        preferred_emoji
-                            .iter()
-                            .map(|name| FontFamilyName::named(name.as_str()))
-                            .chain(
-                                selected
-                                    .iter()
-                                    .filter(|name| !preferred_emoji.iter().any(|p| p == *name))
-                                    .map(|name| FontFamilyName::named(name.as_str())),
-                            )
-                            .chain(
-                                emoji
-                                    .iter()
-                                    .filter(|name| !preferred_emoji.iter().any(|p| p == **name))
-                                    .map(|name| FontFamilyName::named(name)),
-                            )
-                            .chain(base.iter().cloned())
-                            .collect()
-                    });
-                    routed.push((range, stack));
+                        scratch.stacks[stack].extend(
+                            preferred_emoji
+                                .iter()
+                                .map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone())))
+                                .chain(
+                                    selected
+                                        .iter()
+                                        .filter(|name| !preferred_emoji.iter().any(|p| p == *name))
+                                        .map(|name| FontFamilyName::Named(std::borrow::Cow::Owned(name.clone()))),
+                                )
+                                .chain(
+                                    emoji
+                                        .iter()
+                                        .filter(|name| !preferred_emoji.iter().any(|p| p == **name))
+                                        .map(|&name| FontFamilyName::Named(std::borrow::Cow::Borrowed(name))),
+                                )
+                                .chain(base.iter().cloned()),
+                        );
+                    }
+                    scratch.routed.push((range.clone(), stack));
                 }
                 Route::Keyboard => {
                     if keyboard_families.is_empty() { continue; }
                     let stack = 4 + mono_span as usize;
-                    stacks[stack].get_or_insert_with(|| {
+                    if scratch.stacks[stack].is_empty() {
                         let base = if mono_span { mono } else { sans };
-                        keyboard_families.iter().map(|n| FontFamilyName::named(n.as_str())).chain(base.iter().cloned()).collect()
-                    });
-                    routed.push((range, stack));
+                        scratch.stacks[stack].extend(
+                            keyboard_families
+                                .iter()
+                                .map(|n| FontFamilyName::Named(std::borrow::Cow::Owned(n.clone())))
+                                .chain(base.iter().cloned()),
+                        );
+                    }
+                    scratch.routed.push((range.clone(), stack));
                 }
             }
         }
@@ -471,15 +464,16 @@ impl TextSystem {
             mono,
             has_mono_span,
             &mono_spans,
-            &resolved_styles.families,
+            &scratch.resolved_styles.families,
         );
         let line_height_mode = spec.line_height_mode;
         let line_px = style.line_px();
         let rel_ratio = if style.size > 0.0 { line_px / style.size } else { 1.25 };
         let span_range = |s: &Span| (s.start as usize).min(text.len())..(s.end as usize).min(text.len());
         let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
-        let given_map = SpanMap::new(spans.iter().zip(&span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
-        let span_ls = super::shape_styles::SpanLetterSpacings::new(&resolved_styles.letter_spacings, |at| given_map.get(at).map_or(base_trak, |v| v.1));
+        let given_map = SpanMap::new(spans.iter().zip(&scratch.span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
+        let span_ls = super::shape_styles::SpanLetterSpacings::new(&scratch.resolved_styles.letter_spacings, |at| given_map.get(at).map_or(base_trak, |v| v.1));
+        let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, orig_text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &scratch.no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
         let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, bold: &[(std::ops::Range<usize>, u32)]| {
@@ -500,7 +494,7 @@ impl TextSystem {
             }
             // Parley turns optional ligatures off under letter spacing; Core Text's tracking
             // keeps them, so spacing that only corrects `trak` turns them back on.
-            let corrected = base_spacing != 0.0 || span_spacing.iter().flatten().any(|&(v, _)| v != 0.0) || exact.iter().any(|&(_, v)| v != 0.0);
+            let corrected = base_spacing != 0.0 || scratch.span_spacing.iter().flatten().any(|&(v, _)| v != 0.0) || exact.iter().any(|&(_, v)| v != 0.0);
             if mono_style {
                 b.push_default(StyleProperty::FontFeatures(unligated.as_ref().into()));
             } else if style.tracking == 0.0 && corrected {
@@ -526,7 +520,7 @@ impl TextSystem {
             // opportunities before the next atom: marking `start..last_grapheme_start` as
             // `NoWrap` suppresses every soft break strictly inside `start..end` while preserving
             // breaks before `start` and after `end` (and still honoring explicit `\n` breaks).
-            for &(start, end) in &no_wrap {
+            for &(start, end) in &scratch.no_wrap {
                 if let Some((last_rel, _)) = unicode_segmentation::UnicodeSegmentation::grapheme_indices(&text[start..end], true).next_back()
                     && last_rel > 0
                 {
@@ -570,21 +564,21 @@ impl TextSystem {
                     }
                 }
                 let resized = s.size.is_some() && style.optical_size == OpticalSize::Auto;
-                let axes = span_axes.get(i).and_then(Option::as_ref).unwrap_or(&base_axes);
+                let axes = scratch.span_axes.get(i).and_then(Option::as_ref).unwrap_or(&base_axes);
                 if resized || *axes != base_axes {
                     match variations(style, s.size.unwrap_or(style.size), axes) {
                         (Some(one), _) => b.push(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one])), r.clone()),
                         (None, settings) => b.push(parley::FontVariations::List(std::borrow::Cow::Owned(settings)), r.clone()),
                     }
                 }
-                if let Some((v, _)) = span_spacing.get(i).copied().flatten() && v != base_spacing {
+                if let Some((v, _)) = scratch.span_spacing.get(i).copied().flatten() && v != base_spacing {
                     b.push(StyleProperty::LetterSpacing(v), r.clone());
                 }
             }
-            for (range, stack) in &resolved_styles.families {
+            for (range, stack) in &scratch.resolved_styles.families {
                 b.push(FontFamily::from(stack.as_slice()), range.clone());
             }
-            for (range, feats) in &resolved_styles.features {
+            for (range, feats) in &scratch.resolved_styles.features {
                 if !mono_style && style.tracking == 0.0 && corrected {
                     let mut with_lig = Vec::with_capacity(feats.len() + 2);
                     for tag in [b"liga", b"clig"] {
@@ -600,7 +594,7 @@ impl TextSystem {
                 }
             }
             super::shape_styles::push_span_line_height_modes(&mut b, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio);
-            for (range, stack) in &resolved_styles.scripts {
+            for (range, stack) in &scratch.resolved_styles.scripts {
                 b.push(FontFamily::from(stack.as_slice()), range.clone());
             }
             for (range, w) in weights {
@@ -609,7 +603,7 @@ impl TextSystem {
             for (range, lh) in fits {
                 b.push(LineHeight::Absolute(*lh), range.clone());
             }
-            for (range, offset, expand) in &resolved_styles.baselines {
+            for (range, offset, expand) in &scratch.resolved_styles.baselines {
                 b.push(StyleProperty::VerticalAlign(parley::VerticalAlign::length(*offset)), range.clone());
                 if !expand {
                     b.push(LineHeight::Absolute(0.0), range.clone());
@@ -618,8 +612,8 @@ impl TextSystem {
             for (range, ink) in bold {
                 b.push(StyleProperty::Brush(Ink(*ink)), range.clone());
             }
-            for (range, stack) in &routed {
-                b.push(FontFamily::from(stacks[*stack].as_deref().unwrap_or_default()), range.clone());
+            for (range, stack) in &scratch.routed {
+                b.push(FontFamily::from(scratch.stacks[*stack].as_slice()), range.clone());
             }
             for (range, stack) in &pua_routed {
                 b.push(FontFamily::from(pua_stacks[*stack].as_slice()), range.clone());
@@ -635,17 +629,17 @@ impl TextSystem {
                 b.push(StyleProperty::LetterSpacing(v + synthetic_bold::ADVANCE), range.clone());
             }
             // CSS Text 3 § 7.2 / 4 § 8.2: letter-spacing skips invisible zero-width format controls.
-            if !zero_spacing.is_empty()
-                && (base_spacing != 0.0 || span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing)) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
+            if !scratch.zero_spacing.is_empty()
+                && (base_spacing != 0.0 || scratch.span_spacing.iter().any(|v| v.is_some_and(|(s, _)| s != base_spacing)) || !span_ls.is_empty() || exact.iter().any(|&(_, v)| v != 0.0) || !bold.is_empty())
             {
-                for range in &zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
+                for range in &scratch.zero_spacing { b.push(StyleProperty::LetterSpacing(0.0), range.clone()); }
             }
             // Boxes before and after a pill's label make room for its chip. The label may break
             // like any text; `break_lines_with_blocks` moves a split pill whole to the next line
             // and lets it wrap only when it is wider than a line, as a browser wraps a span.
             // A replaced label shapes so small it takes no room and draws nothing (`glyph_emit`
             // skips it), and its box before it stands as tall as its image.
-            for p in &pills {
+            for p in &scratch.pills {
                 if p.stands.is_some() {
                     b.push(StyleProperty::FontSize(HIDDEN_SIZE / scale), p.range.clone());
                     b.push(LineHeight::Absolute(0.0), p.range.clone());
@@ -668,7 +662,7 @@ impl TextSystem {
             }
             // Horizontal spacers for padded `SpanBox` ranges reserve room in the line
             // without changing UTF-8 byte offsets.
-            for (i, r, lead, trail) in &padded_boxes {
+            for (i, r, lead, trail) in &scratch.padded_boxes {
                 for (side, index, width) in [(0, r.start, *lead), (1, r.end, *trail)] {
                     if width == 0 {
                         continue;
@@ -685,7 +679,7 @@ impl TextSystem {
                 }
             }
             // In-flow atomic inline boxes reserve fixed room for child elements (CSS `inline-block`).
-            for &(i, index, width, height, vertical_align, baseline) in &placed_boxes {
+            for &(i, index, width, height, vertical_align, baseline) in &scratch.placed_boxes {
                 b.push_inline_box(parley::InlineBox {
                     id: INLINE_BOX | (i as u64),
                     kind: parley::InlineBoxKind::InFlow,
@@ -696,7 +690,7 @@ impl TextSystem {
                     vertical_align,
                 });
             }
-            crate::fonts::web_fallback::build_layout_into(b, layout, text, byte_order, no_wrap_analysis, sans, mono, mono_style, spans, &resolved_styles.families);
+            crate::fonts::web_fallback::build_layout_into(b, layout, text, byte_order, no_wrap_analysis, sans, mono, mono_style, spans, &scratch.resolved_styles.families);
             break_lines(layout);
         };
         // Reuse one `Layout<Ink>` across the initial pass and up-to-3 retry passes so Parley's
@@ -743,7 +737,7 @@ impl TextSystem {
         // The spacing each run got, against the spacing its own font needs.
         let exact = span_ls.exact_spacings(
             &layout,
-            &zero_spacing,
+            &scratch.zero_spacing,
             style.tracking,
             scale,
             |at| given_map.get(at).map_or(base_spacing, |v| v.0),
@@ -768,7 +762,6 @@ impl TextSystem {
             self.layouts.insert(key, Entry::new(l.clone(), g, text.len(), shape_key).with_single_line_adv(adv).with_unconstrained(max_width.is_none()));
             self.shapes.insert(shape_key, key);
         }
-        if let Some(shared) = shared { *self.layout_cx = shared; super::shaper_gauge::sync_shaper_gauge(); }
         l
     }
 }
