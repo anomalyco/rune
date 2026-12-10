@@ -323,88 +323,27 @@ pub(crate) const fn max_color_attachment_bytes_per_sample(
 
 /// Whether `format` has a direct `MTLPixelFormat` mapping in `metal::format::try_pixel_format`.
 ///
-/// Matched exhaustively without a wildcard so new upstream `wgpu::TextureFormat` variants fail to
-/// compile until audited. `R16Unorm`/`Rg16Unorm`/`Rgba16Unorm` remain mapped for CoreVideo
-/// `texture_from_raw` planes, while [`is_supported_texture_format`] gates them out unless
-/// `TEXTURE_FORMAT_16BIT_NORM` is offered in [`METAL_FEATURES`].
+/// Backed by the exhaustive [`crate::mipmap::classify_texture_format`] table so new upstream
+/// `wgpu::TextureFormat` variants fail to compile until audited. `R16Unorm`/`Rg16Unorm`/
+/// `Rgba16Unorm` remain mapped for CoreVideo `texture_from_raw` planes, while
+/// [`is_supported_texture_format`] gates them out unless `TEXTURE_FORMAT_16BIT_NORM` is offered in
+/// [`METAL_FEATURES`].
 pub(crate) const fn is_mapped_texture_format(format: wgpu::TextureFormat) -> bool {
-    use wgpu::TextureFormat as Tf;
-    match format {
-        // Core non-feature uncompressed formats (42).
-        Tf::R8Unorm
-        | Tf::R8Snorm
-        | Tf::R8Uint
-        | Tf::R8Sint
-        | Tf::R16Uint
-        | Tf::R16Sint
-        | Tf::R16Float
-        | Tf::Rg8Unorm
-        | Tf::Rg8Snorm
-        | Tf::Rg8Uint
-        | Tf::Rg8Sint
-        | Tf::R32Uint
-        | Tf::R32Sint
-        | Tf::R32Float
-        | Tf::Rg16Uint
-        | Tf::Rg16Sint
-        | Tf::Rg16Float
-        | Tf::Rgba8Unorm
-        | Tf::Rgba8UnormSrgb
-        | Tf::Rgba8Snorm
-        | Tf::Rgba8Uint
-        | Tf::Rgba8Sint
-        | Tf::Bgra8Unorm
-        | Tf::Bgra8UnormSrgb
-        | Tf::Rgb9e5Ufloat
-        | Tf::Rgb10a2Uint
-        | Tf::Rgb10a2Unorm
-        | Tf::Rg11b10Ufloat
-        | Tf::Rg32Uint
-        | Tf::Rg32Sint
-        | Tf::Rg32Float
-        | Tf::Rgba16Uint
-        | Tf::Rgba16Sint
-        | Tf::Rgba16Float
-        | Tf::Rgba32Uint
-        | Tf::Rgba32Sint
-        | Tf::Rgba32Float
-        | Tf::Stencil8
-        | Tf::Depth16Unorm
-        | Tf::Depth24Plus
-        | Tf::Depth24PlusStencil8
-        | Tf::Depth32Float
-        // Feature-gated formats mapped to Metal pixel formats.
-        | Tf::Depth32FloatStencil8
-        | Tf::R16Unorm
-        | Tf::Rg16Unorm
-        | Tf::Rgba16Unorm
-        | Tf::Bc1RgbaUnorm
-        | Tf::Bc1RgbaUnormSrgb
-        | Tf::Bc2RgbaUnorm
-        | Tf::Bc2RgbaUnormSrgb
-        | Tf::Bc3RgbaUnorm
-        | Tf::Bc3RgbaUnormSrgb
-        | Tf::Bc4RUnorm
-        | Tf::Bc4RSnorm
-        | Tf::Bc5RgUnorm
-        | Tf::Bc5RgSnorm
-        | Tf::Bc6hRgbUfloat
-        | Tf::Bc6hRgbFloat
-        | Tf::Bc7RgbaUnorm
-        | Tf::Bc7RgbaUnormSrgb
-        | Tf::Etc2Rgb8Unorm
-        | Tf::Etc2Rgb8UnormSrgb
-        | Tf::Etc2Rgb8A1Unorm
-        | Tf::Etc2Rgb8A1UnormSrgb
-        | Tf::Etc2Rgba8Unorm
-        | Tf::Etc2Rgba8UnormSrgb
-        | Tf::EacR11Unorm
-        | Tf::EacR11Snorm
-        | Tf::EacRg11Unorm
-        | Tf::EacRg11Snorm
-        | Tf::Astc { .. } => true,
-        // Unmapped optional/feature-gated formats.
-        Tf::R16Snorm | Tf::Rg16Snorm | Tf::Rgba16Snorm | Tf::R64Uint | Tf::NV12 | Tf::P010 => false,
+    use crate::mipmap::TextureFormatClass as C;
+    match crate::mipmap::classify_texture_format(format) {
+        C::ColorLinearFull
+        | C::Rgb10a2Unorm
+        | C::ColorSrgb
+        | C::Rg11b10Ufloat
+        | C::Float32Single
+        | C::Float32Multi
+        | C::Int32Single
+        | C::IntColor
+        | C::Rgb10a2Uint
+        | C::DepthStencil
+        | C::SampleCopyFilter
+        | C::Norm16Unorm => true,
+        C::Norm16Snorm | C::UnmappedOther => false,
     }
 }
 
@@ -486,7 +425,8 @@ pub(crate) fn texture_format_features(
     adapter_features: wgpu::Features,
     samples: SampleCounts,
 ) -> wgpu::TextureFormatFeatures {
-    use wgpu::{TextureFormat as Tf, TextureFormatFeatureFlags as F, TextureUsages as U};
+    use crate::mipmap::TextureFormatClass as C;
+    use wgpu::{TextureFormatFeatureFlags as F, TextureUsages as U};
     let empty = wgpu::TextureFormatFeatures {
         allowed_usages: U::empty(),
         flags: F::empty(),
@@ -514,49 +454,15 @@ pub(crate) fn texture_format_features(
     } else {
         F::empty()
     };
-    let (allowed_usages, flags) = match format {
+    let (allowed_usages, flags) = match crate::mipmap::classify_texture_format(format) {
         // Compressed formats and Rgb9e5Ufloat: strictly sample, filter, and copy only.
-        Tf::Rgb9e5Ufloat
-        | Tf::Bc1RgbaUnorm
-        | Tf::Bc1RgbaUnormSrgb
-        | Tf::Bc2RgbaUnorm
-        | Tf::Bc2RgbaUnormSrgb
-        | Tf::Bc3RgbaUnorm
-        | Tf::Bc3RgbaUnormSrgb
-        | Tf::Bc4RUnorm
-        | Tf::Bc4RSnorm
-        | Tf::Bc5RgUnorm
-        | Tf::Bc5RgSnorm
-        | Tf::Bc6hRgbUfloat
-        | Tf::Bc6hRgbFloat
-        | Tf::Bc7RgbaUnorm
-        | Tf::Bc7RgbaUnormSrgb
-        | Tf::Etc2Rgb8Unorm
-        | Tf::Etc2Rgb8UnormSrgb
-        | Tf::Etc2Rgb8A1Unorm
-        | Tf::Etc2Rgb8A1UnormSrgb
-        | Tf::Etc2Rgba8Unorm
-        | Tf::Etc2Rgba8UnormSrgb
-        | Tf::EacR11Unorm
-        | Tf::EacR11Snorm
-        | Tf::EacRg11Unorm
-        | Tf::EacRg11Snorm
-        | Tf::Astc { .. } => (SAMPLE_AND_COPY_USAGES, F::FILTERABLE),
-        // Depth and stencil formats: attachment + sample/copy + MSAA, never storage or blendable.
-        Tf::Stencil8
-        | Tf::Depth16Unorm
-        | Tf::Depth24Plus
-        | Tf::Depth24PlusStencil8
-        | Tf::Depth32Float
-        | Tf::Depth32FloatStencil8 => (attachment, msaa),
+        C::SampleCopyFilter => (SAMPLE_AND_COPY_USAGES, F::FILTERABLE),
+        // Depth/stencil and Rgb10a2Uint: attachment + sample/copy + MSAA, never storage or blend.
+        C::DepthStencil | C::Rgb10a2Uint => (attachment, msaa),
         // sRGB and Rgb10a2Unorm: renderable, filterable, blendable, MSAA-resolvable, no storage.
-        Tf::Rgba8UnormSrgb | Tf::Bgra8UnormSrgb | Tf::Rgb10a2Unorm => {
-            (attachment, filter_blend_resolve | msaa)
-        }
-        // Rgb10a2Uint: renderable integer format with MSAA, no storage (unwritable on Apple1/2).
-        Tf::Rgb10a2Uint => (attachment, msaa),
+        C::ColorSrgb | C::Rgb10a2Unorm => (attachment, filter_blend_resolve | msaa),
         // Rg11b10Ufloat: always filterable; render/blend/MSAA/storage gated on feature.
-        Tf::Rg11b10Ufloat => {
+        C::Rg11b10Ufloat => {
             if adapter_features.contains(wgpu::Features::RG11B10UFLOAT_RENDERABLE) {
                 (attachment_storage, filter_blend_resolve | s_ro_wo | msaa)
             } else {
@@ -564,48 +470,16 @@ pub(crate) fn texture_format_features(
             }
         }
         // 32-bit float formats: filtering gated on FLOAT32_FILTERABLE; R32Float supports read-write.
-        Tf::R32Float => (attachment_storage, f32_filter | s_all | msaa),
-        Tf::Rg32Float | Tf::Rgba32Float => (attachment_storage, f32_filter | s_ro_wo | msaa),
+        C::Float32Single => (attachment_storage, f32_filter | s_all | msaa),
+        C::Float32Multi => (attachment_storage, f32_filter | s_ro_wo | msaa),
         // 32-bit single-channel integers: guaranteed read-write storage on WebGPU core / Metal Tier 1.
-        Tf::R32Uint | Tf::R32Sint => (attachment_storage, s_all | msaa),
+        C::Int32Single => (attachment_storage, s_all | msaa),
         // Remaining integer color formats: non-filterable, non-blendable, storage + MSAA.
-        Tf::R8Uint
-        | Tf::R8Sint
-        | Tf::Rg8Uint
-        | Tf::Rg8Sint
-        | Tf::Rgba8Uint
-        | Tf::Rgba8Sint
-        | Tf::R16Uint
-        | Tf::R16Sint
-        | Tf::Rg16Uint
-        | Tf::Rg16Sint
-        | Tf::Rgba16Uint
-        | Tf::Rgba16Sint
-        | Tf::Rg32Uint
-        | Tf::Rg32Sint
-        | Tf::Rgba32Uint
-        | Tf::Rgba32Sint => (attachment_storage, s_ro_wo | msaa),
+        C::IntColor => (attachment_storage, s_ro_wo | msaa),
         // Normalized 8-bit and 16-bit float color formats: full Metal capabilities.
-        Tf::R8Unorm
-        | Tf::R8Snorm
-        | Tf::Rg8Unorm
-        | Tf::Rg8Snorm
-        | Tf::Rgba8Unorm
-        | Tf::Rgba8Snorm
-        | Tf::Bgra8Unorm
-        | Tf::R16Float
-        | Tf::Rg16Float
-        | Tf::Rgba16Float => (attachment_storage, filter_blend_resolve | s_ro_wo | msaa),
+        C::ColorLinearFull => (attachment_storage, filter_blend_resolve | s_ro_wo | msaa),
         // Excluded above by `is_supported_texture_format`.
-        Tf::R16Unorm
-        | Tf::R16Snorm
-        | Tf::Rg16Unorm
-        | Tf::Rg16Snorm
-        | Tf::Rgba16Unorm
-        | Tf::Rgba16Snorm
-        | Tf::R64Uint
-        | Tf::NV12
-        | Tf::P010 => return empty,
+        C::Norm16Unorm | C::Norm16Snorm | C::UnmappedOther => return empty,
     };
     wgpu::TextureFormatFeatures {
         allowed_usages,

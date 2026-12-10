@@ -119,18 +119,32 @@ pub(crate) enum Strategy {
     RenderPass,
 }
 
-/// Whether `format` is supported by Metal's hardware blit `generateMipmapsForTexture:` when
-/// `features` are enabled on the device.
-///
-/// Matched exhaustively without a wildcard so new upstream `wgpu::TextureFormat` variants fail to
-/// compile until audited. Excludes sRGB formats (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) due to Metal
-/// GPU-family sRGB mipgen restrictions; [`MipmapGenerator`] handles 2D/array/cube sRGB textures
-/// via hardware-linear-decoded render-pass downsampling instead.
-pub fn supports_metal_blit_format(format: TextureFormat, features: Features) -> bool {
+/// Capability classification shared across mipmap strategy selection and native Metal format
+/// tables (`crate::features`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TextureFormatClass {
+    ColorLinearFull,
+    Rgb10a2Unorm,
+    ColorSrgb,
+    Rg11b10Ufloat,
+    Float32Single,
+    Float32Multi,
+    Int32Single,
+    IntColor,
+    Rgb10a2Uint,
+    DepthStencil,
+    SampleCopyFilter,
+    Norm16Unorm,
+    Norm16Snorm,
+    UnmappedOther,
+}
+
+/// Classifies `format` exhaustively without a wildcard so new upstream `wgpu::TextureFormat`
+/// variants fail to compile until audited.
+pub(crate) const fn classify_texture_format(format: TextureFormat) -> TextureFormatClass {
     use TextureFormat as Tf;
+    use TextureFormatClass as C;
     match format {
-        // Linear normalized and 16-bit float color formats: filterable and color-renderable on
-        // every Apple and Mac 2 Metal GPU.
         Tf::R8Unorm
         | Tf::R8Snorm
         | Tf::Rg8Unorm
@@ -138,28 +152,15 @@ pub fn supports_metal_blit_format(format: TextureFormat, features: Features) -> 
         | Tf::Rgba8Unorm
         | Tf::Rgba8Snorm
         | Tf::Bgra8Unorm
-        | Tf::Rgb10a2Unorm
         | Tf::R16Float
         | Tf::Rg16Float
-        | Tf::Rgba16Float => true,
-        // Packed float format: filterable always, renderable when RG11B10UFLOAT_RENDERABLE is on.
-        Tf::Rg11b10Ufloat => features.contains(Features::RG11B10UFLOAT_RENDERABLE),
-        // 32-bit float formats: renderable always, filterable when FLOAT32_FILTERABLE is on.
-        Tf::R32Float | Tf::Rg32Float | Tf::Rgba32Float => {
-            features.contains(Features::FLOAT32_FILTERABLE)
-        }
-        // sRGB formats: routed to the linear-space render-pass path instead of Metal blit.
-        Tf::Rgba8UnormSrgb | Tf::Bgra8UnormSrgb => false,
-        // Non-renderable packed float format (WebGPU / Mac2).
-        Tf::Rgb9e5Ufloat => false,
-        // Optional 16-bit norm formats (not advertised in Rune's METAL_FEATURES).
-        Tf::R16Unorm
-        | Tf::R16Snorm
-        | Tf::Rg16Unorm
-        | Tf::Rg16Snorm
-        | Tf::Rgba16Unorm
-        | Tf::Rgba16Snorm => false,
-        // Integer color formats: unfilterable.
+        | Tf::Rgba16Float => C::ColorLinearFull,
+        Tf::Rgb10a2Unorm => C::Rgb10a2Unorm,
+        Tf::Rgba8UnormSrgb | Tf::Bgra8UnormSrgb => C::ColorSrgb,
+        Tf::Rg11b10Ufloat => C::Rg11b10Ufloat,
+        Tf::R32Float => C::Float32Single,
+        Tf::Rg32Float | Tf::Rgba32Float => C::Float32Multi,
+        Tf::R32Uint | Tf::R32Sint => C::Int32Single,
         Tf::R8Uint
         | Tf::R8Sint
         | Tf::Rg8Uint
@@ -172,25 +173,19 @@ pub fn supports_metal_blit_format(format: TextureFormat, features: Features) -> 
         | Tf::Rg16Sint
         | Tf::Rgba16Uint
         | Tf::Rgba16Sint
-        | Tf::R32Uint
-        | Tf::R32Sint
         | Tf::Rg32Uint
         | Tf::Rg32Sint
         | Tf::Rgba32Uint
-        | Tf::Rgba32Sint
-        | Tf::Rgb10a2Uint
-        | Tf::R64Uint => false,
-        // Depth, stencil, and combined depth-stencil formats: not color-renderable.
+        | Tf::Rgba32Sint => C::IntColor,
+        Tf::Rgb10a2Uint => C::Rgb10a2Uint,
         Tf::Stencil8
         | Tf::Depth16Unorm
         | Tf::Depth24Plus
         | Tf::Depth24PlusStencil8
         | Tf::Depth32Float
-        | Tf::Depth32FloatStencil8 => false,
-        // Multi-planar video formats.
-        Tf::NV12 | Tf::P010 => false,
-        // Block-compressed formats: not color-renderable.
-        Tf::Bc1RgbaUnorm
+        | Tf::Depth32FloatStencil8 => C::DepthStencil,
+        Tf::Rgb9e5Ufloat
+        | Tf::Bc1RgbaUnorm
         | Tf::Bc1RgbaUnormSrgb
         | Tf::Bc2RgbaUnorm
         | Tf::Bc2RgbaUnormSrgb
@@ -214,7 +209,36 @@ pub fn supports_metal_blit_format(format: TextureFormat, features: Features) -> 
         | Tf::EacR11Snorm
         | Tf::EacRg11Unorm
         | Tf::EacRg11Snorm
-        | Tf::Astc { .. } => false,
+        | Tf::Astc { .. } => C::SampleCopyFilter,
+        Tf::R16Unorm | Tf::Rg16Unorm | Tf::Rgba16Unorm => C::Norm16Unorm,
+        Tf::R16Snorm | Tf::Rg16Snorm | Tf::Rgba16Snorm => C::Norm16Snorm,
+        Tf::R64Uint | Tf::NV12 | Tf::P010 => C::UnmappedOther,
+    }
+}
+
+/// Whether `format` is supported by Metal's hardware blit `generateMipmapsForTexture:` when
+/// `features` are enabled on the device.
+///
+/// Backed by the exhaustive [`classify_texture_format`] table so new upstream
+/// `wgpu::TextureFormat` variants fail to compile until audited. Excludes sRGB formats
+/// (`Rgba8UnormSrgb`, `Bgra8UnormSrgb`) due to Metal GPU-family sRGB mipgen restrictions;
+/// [`MipmapGenerator`] handles 2D/array/cube sRGB textures via hardware-linear-decoded
+/// render-pass downsampling instead.
+pub fn supports_metal_blit_format(format: TextureFormat, features: Features) -> bool {
+    use TextureFormatClass as C;
+    match classify_texture_format(format) {
+        C::ColorLinearFull | C::Rgb10a2Unorm => true,
+        C::Rg11b10Ufloat => features.contains(Features::RG11B10UFLOAT_RENDERABLE),
+        C::Float32Single | C::Float32Multi => features.contains(Features::FLOAT32_FILTERABLE),
+        C::ColorSrgb
+        | C::Int32Single
+        | C::IntColor
+        | C::Rgb10a2Uint
+        | C::DepthStencil
+        | C::SampleCopyFilter
+        | C::Norm16Unorm
+        | C::Norm16Snorm
+        | C::UnmappedOther => false,
     }
 }
 
@@ -224,14 +248,11 @@ pub fn supports_render_downsample_format(format: TextureFormat, features: Featur
     if supports_metal_blit_format(format, features) {
         return true;
     }
-    match format {
-        TextureFormat::Rgba8UnormSrgb | TextureFormat::Bgra8UnormSrgb => true,
-        TextureFormat::R16Unorm
-        | TextureFormat::R16Snorm
-        | TextureFormat::Rg16Unorm
-        | TextureFormat::Rg16Snorm
-        | TextureFormat::Rgba16Unorm
-        | TextureFormat::Rgba16Snorm => features.contains(Features::TEXTURE_FORMAT_16BIT_NORM),
+    match classify_texture_format(format) {
+        TextureFormatClass::ColorSrgb => true,
+        TextureFormatClass::Norm16Unorm | TextureFormatClass::Norm16Snorm => {
+            features.contains(Features::TEXTURE_FORMAT_16BIT_NORM)
+        }
         _ => false,
     }
 }
