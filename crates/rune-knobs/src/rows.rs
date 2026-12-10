@@ -348,7 +348,7 @@ fn choice_row<S: 'static>(cx: Ctx<'_, S>, id: Id, d: Knob, keyed: bool) -> El {
             let trigger = row()
                 .key(anchor)
                 .role("button")
-                .label(format!("{}: {current_label}", d.title()))
+                .label([d.title(), ": ", current_label].concat())
                 .expanded(open)
                 .h(26.0)
                 .max_w(max_trigger_w)

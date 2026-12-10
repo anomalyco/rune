@@ -238,7 +238,8 @@ fn piecewise_is_monotonic_unit(stops: &[[f32; 2]]) -> bool {
         [] => true,
         [_] => false,
         _ => {
-            if stops.iter().any(|&[x, y]| !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&y)) {
+            // `contains` is already false for a NaN or infinite `y`, so it needs no separate finite check.
+            if stops.iter().any(|&[x, y]| !x.is_finite() || !(0.0..=1.0).contains(&y)) {
                 return false;
             }
             let first = stops[0];

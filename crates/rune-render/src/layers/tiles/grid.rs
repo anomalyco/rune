@@ -140,7 +140,7 @@ impl TileGrid {
         let ty1 = ty0.saturating_add(self.tile_size).min(self.layer_size[1]);
         let tw = tx1.saturating_sub(tx0);
         let th = ty1.saturating_sub(ty0);
-        let bucket = [tw.div_ceil(TILE_BUCKET) * TILE_BUCKET, th.div_ceil(TILE_BUCKET) * TILE_BUCKET];
+        let bucket = [tw.next_multiple_of(TILE_BUCKET), th.next_multiple_of(TILE_BUCKET)];
         TilePlacement {
             col,
             row,

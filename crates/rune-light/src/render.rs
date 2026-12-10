@@ -35,7 +35,7 @@ impl LightRenderer {
         }
         let zmax = scene.prims.iter().filter(|p| p.flags() & FLAG_OCCLUDER != 0).fold(0.0f32, |m, p| m.max(p.z[1]));
         let shafts = scene.lights.iter().any(|l| l.extra[0] > 0.0);
-        let gi = s.gi.filter(|_| any_emit || s.gi.is_some_and(|g| g.bounce > 0.0 && nl > 0));
+        let gi = s.gi.filter(|g| any_emit || (g.bounce > 0.0 && nl > 0));
         let packed = resolve::pack_frame_resolve(self.output_format, self.output_resolve);
         let extra = gi.is_some() && scene.emission.is_some();
         let flags = gi.is_some() as u32
