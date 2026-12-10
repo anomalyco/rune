@@ -657,7 +657,9 @@ module.exports = {
     render() {
         return ui.col({ key: "list", w: 200, h: 400 }, ui.each(items, "id", "ver", (item) => {
             builds += 1;
-            return ui.box({ key: "inner-" + item.id, w: 200, h: 12 }, [ui.text(item.label)]);
+            return ui.box({ w: 200, h: 12 }, [
+                ui.box({ key: "probe-" + item.id, w: 200, h: 12 }, [ui.text(item.label)]),
+            ]);
         }));
     },
     bumpOne(idx) {
@@ -679,8 +681,20 @@ module.exports = {
     );
     rt.frame(0.0);
     assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(32));
-    assert!(rt.find("inner-k0").is_some());
-    assert!(rt.find("inner-k31").is_some());
+    let check_order = |rt: &Runtime<Script>| {
+        let mut prev_y = f32::NEG_INFINITY;
+        for i in 0..32 {
+            let (_, y) = rt
+                .find(&format!("probe-k{i}"))
+                .unwrap_or_else(|| panic!("missing probe-k{i}"));
+            assert!(
+                y > prev_y,
+                "ui.each items must lay out in vertical order: probe-k{i} y={y} <= {prev_y}"
+            );
+            prev_y = y;
+        }
+    };
+    check_order(&rt);
 
     // Bumping one item's version rebuilds only that item while reusing the other 31 memos.
     rt.state
@@ -689,5 +703,5 @@ module.exports = {
     rt.invalidate();
     rt.frame(0.016);
     assert_eq!(eval_state(&rt.state, "builds").as_i64(), Some(33));
-    assert!(rt.find("inner-k7").is_some());
+    check_order(&rt);
 }

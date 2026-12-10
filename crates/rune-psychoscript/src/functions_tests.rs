@@ -616,6 +616,12 @@ module.exports = {
     cancel(name) {
         clearTimeout(ids[name]);
     },
+    cancelDefer() {
+        const h = task.defer(() => {
+            fired.push("cancelled-defer");
+        });
+        h.cancel();
+    },
     fired() {
         return fired.join(",");
     },
@@ -710,6 +716,41 @@ module.exports = {
     assert_eq!(
         rt.state.query("fired", []).expect("fired").as_str(),
         Some("fast,last")
+    );
+
+    // Cancelled task.defer via eval_fn must not report a live pending deadline.
+    let cancel_defer_fn = export(&rt.state, "cancelDefer");
+    rt.state.eval_fn(&cancel_defer_fn, &[]).expect("cancelDefer");
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "cancelled defer must not report a pending next_deadline"
+    );
+
+    // Scheduling and cancelling a timer through Script::with_ctx syncs next_deadline immediately.
+    let sched_fn = export(&rt.state, "schedule");
+    rt.state
+        .with_ctx(|ctx| {
+            let name = ctx.new_str("ctx");
+            ctx.call_fn_val(sched_fn.val(ctx), crate::Val::UNDEFINED, &[name, crate::Val::num(500.0)])
+                .expect("with_ctx schedule");
+        })
+        .expect("with_ctx");
+    assert!(
+        rt.state.next_deadline().is_some(),
+        "with_ctx setTimeout must sync next_deadline"
+    );
+    rt.state
+        .with_ctx(|ctx| {
+            let name = ctx.new_str("ctx");
+            ctx.call_fn_val(cancel_fn.val(ctx), crate::Val::UNDEFINED, &[name])
+                .expect("with_ctx cancel");
+        })
+        .expect("with_ctx");
+    assert_eq!(
+        rt.state.next_deadline(),
+        None,
+        "with_ctx clearTimeout must clear next_deadline"
     );
 }
 
