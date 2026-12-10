@@ -895,14 +895,14 @@ fn readonly_selectable_multiline_clips_offscreen_text_runs_and_preserves_selecte
     rt.frame(0.0);
     let _ = rt.a11y_update().expect("initial tree");
 
-    let runs_of = |tree: &TreeUpdate| -> (&Node, Vec<&Node>) {
+    fn runs_of(tree: &TreeUpdate) -> (&Node, Vec<&Node>) {
         let (_, node) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("code")).expect("code");
         let runs = node.children().iter()
             .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
             .filter(|n| n.role() == Role::TextRun)
             .collect();
         (node, runs)
-    };
+    }
     let tree = rt.accessibility_tree();
     let (code_node, runs) = runs_of(&tree);
     assert_eq!(code_node.value(), Some(expected_full.as_str()));

@@ -772,9 +772,14 @@ impl Adapter {
     /// Invoke the returned closure **after** releasing any lock or `RefCell` borrow guarding
     /// `self`, because `UiaDisconnectProvider` may re-enter window messages.
     pub fn try_deactivate_idle(&mut self, min_idle: Duration) -> Option<impl FnOnce() + use<>> {
-        self.try_deactivate_idle_with(Instant::now(), min_idle, || {
+        let nodes = self.take_idle_nodes(Instant::now(), min_idle, || {
             // SAFETY: queries UI Automation's process-wide client-listener flag; takes no arguments.
             unsafe { UiaClientsAreListening() }.as_bool()
+        })?;
+        Some(move || {
+            for node in nodes {
+                disconnect_platform_node(node);
+            }
         })
     }
 
@@ -786,15 +791,20 @@ impl Adapter {
         min_idle: Duration,
         clients_listening: bool,
     ) -> Option<impl FnOnce() + use<>> {
-        self.try_deactivate_idle_with(now, min_idle, || clients_listening)
+        let nodes = self.take_idle_nodes(now, min_idle, || clients_listening)?;
+        Some(move || {
+            for node in nodes {
+                disconnect_platform_node(node);
+            }
+        })
     }
 
-    fn try_deactivate_idle_with(
+    fn take_idle_nodes(
         &mut self,
         now: Instant,
         min_idle: Duration,
         clients_listening: impl FnOnce() -> bool,
-    ) -> Option<impl FnOnce() + use<>> {
+    ) -> Option<Vec<ComObject<PlatformNode>>> {
         let (State::Placeholder {
             context,
             activated_at,
@@ -821,11 +831,7 @@ impl Adapter {
             is_window_focused,
             action_handler,
         };
-        Some(move || {
-            for node in nodes {
-                disconnect_platform_node(node);
-            }
-        })
+        Some(nodes)
     }
 }
 
