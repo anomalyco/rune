@@ -204,7 +204,9 @@ impl Bases {
         }
     }
 
-    fn resolve(var: &impl Fn(&str) -> Option<OsString>) -> Option<Bases> {
+    // Takes `&dyn Fn` so every caller's lookup closure shares one body of `resolve` and
+    // `platform` instead of instantiating both per closure type.
+    fn resolve(var: &dyn Fn(&str) -> Option<OsString>) -> Option<Bases> {
         let set = |k: &str| var(k).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = home_from(var);
         if let Some(root) = set(ROOT_ENV) {
@@ -214,10 +216,10 @@ impl Bases {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    fn platform(_set: &impl Fn(&str) -> Option<PathBuf>, _home: Option<PathBuf>) -> Option<Bases> { None }
+    fn platform(_set: &dyn Fn(&str) -> Option<PathBuf>, _home: Option<PathBuf>) -> Option<Bases> { None }
 
     #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), any(target_os = "macos", target_os = "ios")))]
-    fn platform(_set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
+    fn platform(_set: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let library = home.as_ref()?.join("Library");
         let support = library.join("Application Support");
         Some(Bases {
@@ -233,7 +235,7 @@ impl Bases {
     }
 
     #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), target_os = "windows"))]
-    fn platform(set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
+    fn platform(set: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let app_data = |k: &str, leaf: &str| set(k).or_else(|| home.as_ref().map(|h| h.join("AppData").join(leaf)));
         let roaming = app_data("APPDATA", "Roaming")?;
         let local = app_data("LOCALAPPDATA", "Local")?;
@@ -250,7 +252,7 @@ impl Bases {
     }
 
     #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), not(any(target_os = "macos", target_os = "ios", target_os = "windows"))))]
-    fn platform(set: &impl Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
+    fn platform(set: &dyn Fn(&str) -> Option<PathBuf>, home: Option<PathBuf>) -> Option<Bases> {
         let xdg = |k: &str, fallback: &[&str]| {
             set(k).filter(|p| p.is_absolute()).or_else(|| home.as_ref().map(|h| fallback.iter().fold(h.clone(), |p, part| p.join(part))))
         };

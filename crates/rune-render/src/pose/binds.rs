@@ -61,7 +61,14 @@ impl Renderer {
         device: &wgpu::Device,
         retained_range: Range<u32>,
     ) {
-        let proj_buf = self.ensure_pose_state(device).projection_buf.clone();
+        // Refill last range's per-page vectors in place: their capacity carries over, and the
+        // stale bind groups they held are dropped by `clear` instead of by reassignment below.
+        let pose = self.ensure_pose_state(device);
+        let proj_buf = pose.projection_buf.clone();
+        let mut image_binds = std::mem::take(&mut pose.image_binds);
+        let mut glyph_binds = std::mem::take(&mut pose.glyph_binds);
+        image_binds.clear();
+        glyph_binds.clear();
         let outlines = self.uber.outlines();
         let base_bind = Self::bind_group(
             device,
@@ -73,8 +80,6 @@ impl Renderer {
             &self.image_sampler,
             Some(&proj_buf),
         );
-        let mut image_binds: Vec<Option<wgpu::BindGroup>> = Vec::new();
-        let mut glyph_binds: Vec<Option<wgpu::BindGroup>> = Vec::new();
         let start = self
             .image_batches
             .partition_point(|(batch, _)| batch.end <= retained_range.start);
