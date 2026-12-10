@@ -59,25 +59,17 @@ impl PlaybackCadence {
 
     /// Interval in seconds before the next frame advance.
     pub fn step_secs(self, observed_dt_ms: Option<f32>) -> f64 {
+        let observed = |lo: f32| {
+            let ms = observed_dt_ms.filter(|v| v.is_finite() && *v > 0.0);
+            f64::from(ms.unwrap_or(16.67).clamp(lo, 250.0))
+        };
         match self {
             Self::Hz240 => 1.0 / 240.0,
             Self::Hz120 => 1.0 / 120.0,
             Self::Hz60 => 1.0 / 60.0,
             Self::Hz30 => 1.0 / 30.0,
-            Self::Captured => {
-                let ms = observed_dt_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(16.67)
-                    .clamp(1.0, 250.0);
-                f64::from(ms) / 1000.0
-            }
-            Self::SlowMo4x => {
-                let ms = observed_dt_ms
-                    .filter(|v| v.is_finite() && *v > 0.0)
-                    .unwrap_or(16.67)
-                    .clamp(4.0, 250.0);
-                f64::from(ms) * 4.0 / 1000.0
-            }
+            Self::Captured => observed(1.0) / 1000.0,
+            Self::SlowMo4x => observed(4.0) * 4.0 / 1000.0,
         }
     }
 }
@@ -141,16 +133,33 @@ pub struct LoadedViewer {
     cache: FrameCache,
 }
 
+/// First element of a [`SuspiciousKind::GeometryJump`], the element a suspicious jump selects.
+fn jump_element(kind: &SuspiciousKind) -> Option<u32> {
+    match kind {
+        SuspiciousKind::GeometryJump { element_ids, .. } => element_ids.first().copied(),
+        _ => None,
+    }
+}
+
+/// [`jump_element`] of the capture's initial suspicious focus target.
+fn initial_jump_element(analysis: &CaptureAnalysis) -> Option<u32> {
+    let target = analysis.initial_focus().target.as_ref();
+    target.and_then(|susp| jump_element(&susp.kind))
+}
+
+/// [`ViewerEffect::Redraw`] when `changed`, otherwise no effects.
+fn redraw_if(changed: bool) -> Effects<ViewerEffect> {
+    if changed {
+        Effects::one(ViewerEffect::Redraw)
+    } else {
+        Effects::none()
+    }
+}
+
 impl LoadedViewer {
     fn from_analysis(analysis: CaptureAnalysis, source_label: Option<String>) -> Self {
         let landing_frame = analysis.initial_focus().landing_frame.unwrap_or(0);
-        let initial_element = match analysis.initial_focus().target.as_ref() {
-            Some(susp) => match &susp.kind {
-                SuspiciousKind::GeometryJump { element_ids, .. } => element_ids.first().copied(),
-                _ => None,
-            },
-            None => None,
-        };
+        let initial_element = initial_jump_element(&analysis);
         let initial_tab = if analysis.is_rewind_disabled() {
             InspectorTab::Semantics
         } else {
@@ -191,6 +200,10 @@ impl LoadedViewer {
             self.frame = next;
             self.refresh_cache();
         }
+        self.clear_overlap();
+    }
+
+    fn clear_overlap(&mut self) {
         self.overlap_candidates.clear();
         self.overlap_index = 0;
     }
@@ -295,20 +308,13 @@ pub fn step(seq: &mut Seq, state: &mut ViewerState, event: ViewerEvent) -> Effec
         } => {
             // Invalidate any in-flight playback attempt from a previously loaded capture.
             let _ = seq.next();
-            match CaptureAnalysis::from_bytes(&bytes) {
-                Ok(analysis) => {
-                    *state = ViewerState::Loaded(Box::new(LoadedViewer::from_analysis(
-                        analysis,
-                        source_label,
-                    )));
-                }
-                Err(err) => {
-                    *state = ViewerState::Error {
-                        source_label,
-                        message: err.to_string(),
-                    };
-                }
-            }
+            *state = match CaptureAnalysis::from_bytes(&bytes) {
+                Ok(analysis) => loaded_state(analysis, source_label),
+                Err(err) => ViewerState::Error {
+                    source_label,
+                    message: err.to_string(),
+                },
+            };
             Effects::one(ViewerEffect::Redraw)
         }
         ViewerEvent::LoadRunecap {
@@ -316,11 +322,7 @@ pub fn step(seq: &mut Seq, state: &mut ViewerState, event: ViewerEvent) -> Effec
             runecap,
         } => {
             let _ = seq.next();
-            let analysis = CaptureAnalysis::from_runecap(*runecap);
-            *state = ViewerState::Loaded(Box::new(LoadedViewer::from_analysis(
-                analysis,
-                source_label,
-            )));
+            *state = loaded_state(CaptureAnalysis::from_runecap(*runecap), source_label);
             Effects::one(ViewerEffect::Redraw)
         }
         ViewerEvent::LoadError {
@@ -334,13 +336,15 @@ pub fn step(seq: &mut Seq, state: &mut ViewerState, event: ViewerEvent) -> Effec
             };
             Effects::one(ViewerEffect::Redraw)
         }
-        other => {
-            let ViewerState::Loaded(loaded) = state else {
-                return Effects::none();
-            };
-            step_loaded(seq, loaded, other)
-        }
+        other => match state {
+            ViewerState::Loaded(loaded) => step_loaded(seq, loaded, other),
+            _ => Effects::none(),
+        },
     }
+}
+
+fn loaded_state(analysis: CaptureAnalysis, label: Option<String>) -> ViewerState {
+    ViewerState::Loaded(Box::new(LoadedViewer::from_analysis(analysis, label)))
 }
 
 fn step_loaded(
@@ -357,12 +361,11 @@ fn step_loaded(
             let clamped = target.min(frame_count - 1);
             let was_playing = loaded.playback.is_playing();
             loaded.playback = PlaybackState::Paused;
-            if loaded.frame != clamped || was_playing {
+            let changed = loaded.frame != clamped || was_playing;
+            if changed {
                 loaded.set_frame(clamped);
-                Effects::one(ViewerEffect::Redraw)
-            } else {
-                Effects::none()
             }
+            redraw_if(changed)
         }
         ViewerEvent::StepFrame(delta) => {
             if frame_count == 0 {
@@ -374,14 +377,11 @@ fn step_loaded(
                 .frame
                 .saturating_add_signed(delta)
                 .min(frame_count - 1);
-            if next != loaded.frame {
+            let moved = next != loaded.frame;
+            if moved {
                 loaded.set_frame(next);
-                Effects::one(ViewerEffect::Redraw)
-            } else if was_playing {
-                Effects::one(ViewerEffect::Redraw)
-            } else {
-                Effects::none()
             }
+            redraw_if(moved || was_playing)
         }
         ViewerEvent::JumpFirstSuspicious => {
             loaded.playback = PlaybackState::Paused;
@@ -390,22 +390,10 @@ fn step_loaded(
                 .initial_focus()
                 .landing_frame
                 .map(|f| f.min(frame_count.saturating_sub(1)));
-            let jump_el = loaded
-                .analysis
-                .initial_focus()
-                .target
-                .as_ref()
-                .and_then(|susp| match &susp.kind {
-                    SuspiciousKind::GeometryJump { element_ids, .. } => {
-                        element_ids.first().copied()
-                    }
-                    _ => None,
-                });
-            if let Some(target_frame) = landing {
-                loaded.set_frame(target_frame);
-            } else {
-                loaded.overlap_candidates.clear();
-                loaded.overlap_index = 0;
+            let jump_el = initial_jump_element(&loaded.analysis);
+            match landing {
+                Some(target_frame) => loaded.set_frame(target_frame),
+                None => loaded.clear_overlap(),
             }
             if let Some(first_id) = jump_el {
                 loaded.selected_element = Some(first_id);
@@ -427,12 +415,7 @@ fn step_loaded(
                 .suspicious_frames()
                 .iter()
                 .filter(|s| s.retained_frame == Some(next_frame))
-                .find_map(|s| match &s.kind {
-                    SuspiciousKind::GeometryJump { element_ids, .. } => {
-                        element_ids.first().copied()
-                    }
-                    _ => None,
-                })
+                .find_map(|s| jump_element(&s.kind))
             {
                 loaded.selected_element = Some(jump_id);
             }
@@ -443,37 +426,24 @@ fn step_loaded(
                 loaded.playback = PlaybackState::Paused;
                 return Effects::none();
             }
-            match loaded.playback {
-                PlaybackState::Playing { .. } => {
-                    loaded.playback = PlaybackState::Paused;
-                    Effects::one(ViewerEffect::Redraw)
-                }
-                PlaybackState::Paused => start_playing(seq, loaded, now),
+            if !loaded.playback.is_playing() {
+                return start_playing(seq, loaded, now);
             }
+            loaded.playback = PlaybackState::Paused;
+            Effects::one(ViewerEffect::Redraw)
         }
         ViewerEvent::Pause => {
-            if loaded.playback.is_playing() {
-                loaded.playback = PlaybackState::Paused;
-                Effects::one(ViewerEffect::Redraw)
-            } else {
-                Effects::none()
-            }
+            let was_playing = loaded.playback.is_playing();
+            loaded.playback = PlaybackState::Paused;
+            redraw_if(was_playing)
         }
         ViewerEvent::SetCadence { cadence, now } => {
             loaded.cadence = cadence;
-            if loaded.playback.is_playing() && frame_count > 1 {
-                start_playing(seq, loaded, now)
-            } else {
-                Effects::one(ViewerEffect::Redraw)
-            }
+            restart_playing(seq, loaded, now)
         }
         ViewerEvent::CycleCadence { now } => {
             loaded.cadence = loaded.cadence.next();
-            if loaded.playback.is_playing() && frame_count > 1 {
-                start_playing(seq, loaded, now)
-            } else {
-                Effects::one(ViewerEffect::Redraw)
-            }
+            restart_playing(seq, loaded, now)
         }
         ViewerEvent::TimerDue { attempt, now } => {
             let PlaybackState::Playing {
@@ -502,16 +472,9 @@ fn step_loaded(
                 return Effects::none();
             }
             loaded.selected_element = id;
-            if let Some(sel) = id {
-                if let Some(pos) = loaded.overlap_candidates.iter().position(|&c| c == sel) {
-                    loaded.overlap_index = pos;
-                } else {
-                    loaded.overlap_candidates.clear();
-                    loaded.overlap_index = 0;
-                }
-            } else {
-                loaded.overlap_candidates.clear();
-                loaded.overlap_index = 0;
+            match id.and_then(|sel| loaded.overlap_candidates.iter().position(|&c| c == sel)) {
+                Some(pos) => loaded.overlap_index = pos,
+                None => loaded.clear_overlap(),
             }
             Effects::one(ViewerEffect::Redraw)
         }
@@ -529,8 +492,7 @@ fn step_loaded(
             let hits = CaptureAnalysis::hit_test_boxes(loaded.cached_elements(), x, y, transform);
             if hits.is_empty() {
                 loaded.selected_element = None;
-                loaded.overlap_candidates.clear();
-                loaded.overlap_index = 0;
+                loaded.clear_overlap();
             } else if hits == loaded.overlap_candidates && !hits.is_empty() {
                 loaded.overlap_index = (loaded.overlap_index + 1) % hits.len();
                 loaded.selected_element = Some(hits[loaded.overlap_index]);
@@ -549,26 +511,14 @@ fn step_loaded(
             loaded.selected_element = Some(loaded.overlap_candidates[loaded.overlap_index]);
             Effects::one(ViewerEffect::Redraw)
         }
-        ViewerEvent::SetTab(tab) => {
-            if loaded.tab == tab {
-                Effects::none()
-            } else {
-                loaded.tab = tab;
-                Effects::one(ViewerEffect::Redraw)
-            }
-        }
+        ViewerEvent::SetTab(tab) => redraw_if(std::mem::replace(&mut loaded.tab, tab) != tab),
         ViewerEvent::SelectSemanticDelta(idx) => {
             let count = loaded.analysis.runecap().semantic_deltas.len();
             if count == 0 {
                 return Effects::none();
             }
             let clamped = idx.min(count - 1);
-            if loaded.selected_semantic_delta == clamped {
-                Effects::none()
-            } else {
-                loaded.selected_semantic_delta = clamped;
-                Effects::one(ViewerEffect::Redraw)
-            }
+            redraw_if(std::mem::replace(&mut loaded.selected_semantic_delta, clamped) != clamped)
         }
         ViewerEvent::ToggleTrails => {
             loaded.show_trails = !loaded.show_trails;
@@ -582,17 +532,21 @@ fn step_loaded(
             let changed =
                 loaded.selected_element.is_some() || !loaded.overlap_candidates.is_empty();
             loaded.selected_element = None;
-            loaded.overlap_candidates.clear();
-            loaded.overlap_index = 0;
-            if changed {
-                Effects::one(ViewerEffect::Redraw)
-            } else {
-                Effects::none()
-            }
+            loaded.clear_overlap();
+            redraw_if(changed)
         }
         ViewerEvent::LoadBytes { .. }
         | ViewerEvent::LoadRunecap { .. }
         | ViewerEvent::LoadError { .. } => Effects::none(),
+    }
+}
+
+/// Restarts playback at the new cadence when playing; otherwise only redraws.
+fn restart_playing(seq: &mut Seq, loaded: &mut LoadedViewer, now: f64) -> Effects<ViewerEffect> {
+    if loaded.playback.is_playing() && loaded.analysis.retained_frame_count() > 1 {
+        start_playing(seq, loaded, now)
+    } else {
+        Effects::one(ViewerEffect::Redraw)
     }
 }
 

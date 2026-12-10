@@ -74,10 +74,9 @@ impl ObservationSlot {
             return;
         }
         let outer = SINK.with_borrow_mut(|cur| {
-            let matches = cur.as_ref().is_some_and(|s| {
+            cur.take_if(|s| {
                 s.instance_id == self.instance_id && s.seq.is_none() && s.obs_hook.is_some()
-            });
-            if matches { cur.take() } else { None }
+            })
         });
         if let Some(sink) = outer {
             ACTIVE.set(false);
@@ -161,30 +160,24 @@ impl HostObservability {
         window: Option<&str>,
         on_stages_active: impl FnOnce(),
     ) -> Self {
-        if obs.on_frame_stage.is_none()
-            && obs.on_frame_observation.is_none()
-            && obs.on_window_key.is_none()
-            && obs.on_window_focus.is_none()
-        {
+        let stages_active = obs.on_frame_stage.is_some() || obs.on_frame_observation.is_some();
+        if !stages_active && obs.on_window_key.is_none() && obs.on_window_focus.is_none() {
             return Self(None);
         }
         let instance_id = NEXT_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
-        let win: Option<Rc<str>> = window.map(Rc::from);
-        if obs.on_frame_stage.is_some() || obs.on_frame_observation.is_some() {
+        if stages_active {
             on_stages_active();
         }
-        let stages = obs.on_frame_stage.map(|reg| StageSlot {
-            gate: reg.gate,
-            hook: Rc::new(RefCell::new(Some(reg.hook))),
-        });
-        let obs_slot = obs
-            .on_frame_observation
-            .map(|reg| ObservationSlot::with_instance(instance_id, reg));
         Self(Some(Box::new(HostObservabilityInner {
             instance_id,
-            window: win,
-            stages,
-            obs: obs_slot,
+            window: window.map(Rc::from),
+            stages: obs.on_frame_stage.map(|reg| StageSlot {
+                gate: reg.gate,
+                hook: Rc::new(RefCell::new(Some(reg.hook))),
+            }),
+            obs: obs
+                .on_frame_observation
+                .map(|reg| ObservationSlot::with_instance(instance_id, reg)),
             on_key: obs.on_window_key,
             on_focus: obs.on_window_focus,
         })))
@@ -207,13 +200,8 @@ impl HostObservability {
         &self,
         reports: &mut crate::timing::encoded::FrameReports,
     ) -> FrameStageScope {
-        let (want_stage, obs_state) = match self.0.as_deref() {
-            Some(inner) => (
-                inner.stages.as_ref().is_some_and(StageSlot::is_enabled),
-                inner.obs.as_ref().map(|slot| slot.gate.state()),
-            ),
-            None => (false, None),
-        };
+        let want_stage = self.want_stage();
+        let obs_state = self.obs_slot().map(|slot| slot.gate.state());
         let want_obs = obs_state.is_some_and(|(enabled, _)| enabled);
         let saved_attempt = reports.begin_attempt(obs_state);
         let scope = self.scope_stages_with(reports.next_seq(), want_stage, want_obs);
@@ -229,14 +217,20 @@ impl HostObservability {
     /// Masks any active outer sink when disabled so inner windows never leak events.
     #[inline]
     pub fn scope_stages(&self, seq: Option<u64>) -> StageScopeGuard {
-        let (want_stage, want_obs) = match self.0.as_deref() {
-            Some(inner) => (
-                inner.stages.as_ref().is_some_and(StageSlot::is_enabled),
-                inner.obs.as_ref().is_some_and(|slot| slot.gate.enabled()),
-            ),
-            None => (false, false),
-        };
+        let want_stage = self.want_stage();
+        let want_obs = self.obs_slot().is_some_and(|slot| slot.gate.enabled());
         self.scope_stages_with(seq, want_stage, want_obs)
+    }
+
+    #[inline]
+    fn want_stage(&self) -> bool {
+        let stages = self.0.as_deref().and_then(|inner| inner.stages.as_ref());
+        stages.is_some_and(StageSlot::is_enabled)
+    }
+
+    #[inline]
+    fn obs_slot(&self) -> Option<&ObservationSlot> {
+        self.0.as_deref().and_then(|inner| inner.obs.as_ref())
     }
 
     #[inline]
@@ -263,14 +257,9 @@ impl HostObservability {
         let prev = SINK.with_borrow_mut(Option::take);
         ACTIVE.set(false);
         let instance_id = self.0.as_deref().map_or(0, |inner| inner.instance_id);
-        let stage_slot_ref = self
-            .0
-            .as_deref()
-            .and_then(|inner| inner.stages.as_ref().map(|s| &s.hook));
-        let obs_slot_ref = self
-            .0
-            .as_deref()
-            .and_then(|inner| inner.obs.as_ref().map(|s| &s.hook));
+        let stage_slot_ref = self.0.as_deref().and_then(|inner| inner.stages.as_ref());
+        let stage_slot_ref = stage_slot_ref.map(|s| &s.hook);
+        let obs_slot_ref = self.obs_slot().map(|s| &s.hook);
         match prev {
             Some(mut outer) if outer.instance_id == instance_id => {
                 if outer.seq.is_none() && seq.is_some() {
@@ -287,39 +276,16 @@ impl HostObservability {
                         prev: Some(outer),
                     })));
                 }
-                if outer.seq.is_some() && !outer.interrupted {
-                    outer = notify_interrupted(outer);
-                }
-                StageScopeGuard(Some(Box::new(StageScopeInner::suspend(outer))))
+                StageScopeGuard::lend(None, None, Some(notify_interrupted(outer)))
             }
-            Some(mut outer) => {
-                if outer.seq.is_some() && !outer.interrupted {
-                    outer = notify_interrupted(outer);
-                }
+            prev => {
+                let prev = prev.map(notify_interrupted);
                 let (stage_hook, stage_slot) = take_slot(want_stage, stage_slot_ref);
                 let (obs_hook, obs_slot) = take_slot(want_obs, obs_slot_ref);
-                self.install_if_any(stage_hook, obs_hook, seq);
-                StageScopeGuard(Some(Box::new(StageScopeInner {
-                    stage_slot,
-                    obs_slot,
-                    return_stage_to_prev: false,
-                    return_obs_to_prev: false,
-                    prev: Some(outer),
-                })))
-            }
-            None => {
-                let (stage_hook, stage_slot) = take_slot(want_stage, stage_slot_ref);
-                let (obs_hook, obs_slot) = take_slot(want_obs, obs_slot_ref);
-                if !self.install_if_any(stage_hook, obs_hook, seq) {
+                if !self.install_if_any(stage_hook, obs_hook, seq) && prev.is_none() {
                     return StageScopeGuard(None);
                 }
-                StageScopeGuard(Some(Box::new(StageScopeInner {
-                    stage_slot,
-                    obs_slot,
-                    return_stage_to_prev: false,
-                    return_obs_to_prev: false,
-                    prev: None,
-                })))
+                StageScopeGuard::lend(stage_slot, obs_slot, prev)
             }
         }
     }
@@ -330,10 +296,8 @@ impl HostObservability {
         obs_hook: Option<OnFrameObservation>,
         seq: Option<u64>,
     ) -> bool {
-        if stage_hook.is_none() && obs_hook.is_none() {
-            return false;
-        }
-        let Some(inner) = self.0.as_deref() else {
+        let any = stage_hook.is_some() || obs_hook.is_some();
+        let Some(inner) = self.0.as_deref().filter(|_| any) else {
             return false;
         };
         SINK.with_borrow_mut(|cur| {
@@ -344,7 +308,7 @@ impl HostObservability {
                 window: inner.window.clone(),
                 seq,
                 interrupted: false,
-            });
+            })
         });
         ACTIVE.set(true);
         true
@@ -358,37 +322,33 @@ impl HostObservability {
         has_focus: bool,
         input_time: Option<Instant>,
     ) {
-        let Some(inner) = self.0.as_deref_mut() else {
-            return;
-        };
-        let Some(hook) = inner.on_key.as_mut() else {
-            return;
-        };
-        let event = WindowKeyEvent {
-            at: rune_core::time::now(),
-            input_time,
-            window: inner.window.clone(),
-            pressed,
-            repeat,
-            has_focus,
-        };
-        hook(&event);
+        if let Some(inner) = self.0.as_deref_mut()
+            && let Some(hook) = inner.on_key.as_mut()
+        {
+            let event = WindowKeyEvent {
+                at: rune_core::time::now(),
+                input_time,
+                window: inner.window.clone(),
+                pressed,
+                repeat,
+                has_focus,
+            };
+            hook(&event);
+        }
     }
 
     #[inline]
     pub fn report_focus(&mut self, focused: bool) {
-        let Some(inner) = self.0.as_deref_mut() else {
-            return;
-        };
-        let Some(hook) = inner.on_focus.as_mut() else {
-            return;
-        };
-        let event = WindowFocusEvent {
-            at: rune_core::time::now(),
-            window: inner.window.clone(),
-            focused,
-        };
-        hook(&event);
+        if let Some(inner) = self.0.as_deref_mut()
+            && let Some(hook) = inner.on_focus.as_mut()
+        {
+            let (at, window) = (rune_core::time::now(), inner.window.clone());
+            hook(&WindowFocusEvent {
+                at,
+                window,
+                focused,
+            });
+        }
     }
 }
 
@@ -406,24 +366,18 @@ pub fn mask_outer_scope() -> StageScopeGuard {
 #[cold]
 #[inline(never)]
 fn mask_outer_scope_slow() -> StageScopeGuard {
-    let Some(mut outer) = SINK.with_borrow_mut(Option::take) else {
-        ACTIVE.set(false);
-        return StageScopeGuard(None);
-    };
+    let outer = SINK.with_borrow_mut(Option::take);
     ACTIVE.set(false);
-    if outer.seq.is_some() && !outer.interrupted {
-        outer = notify_interrupted(outer);
+    match outer {
+        Some(outer) => StageScopeGuard::lend(None, None, Some(notify_interrupted(outer))),
+        None => StageScopeGuard(None),
     }
-    StageScopeGuard(Some(Box::new(StageScopeInner::suspend(outer))))
 }
 
 type HookSlot<T> = Rc<RefCell<Option<T>>>;
 
 fn take_slot<T>(want: bool, slot: Option<&HookSlot<T>>) -> (Option<T>, Option<HookSlot<T>>) {
-    if !want {
-        return (None, None);
-    }
-    let Some(slot) = slot else {
+    let Some(slot) = slot.filter(|_| want) else {
         return (None, None);
     };
     let hook = slot.borrow_mut().take();
@@ -436,19 +390,17 @@ fn borrow_or_lend<T>(
     outer: &mut Option<T>,
     slot: Option<&HookSlot<T>>,
 ) -> (Option<T>, Option<HookSlot<T>>, bool) {
-    if !want {
-        return (None, None, false);
-    }
-    if let Some(h) = outer.take() {
+    if want && let Some(h) = outer.take() {
         return (Some(h), None, true);
     }
-    let (h, ret) = take_slot(true, slot);
+    let (h, ret) = take_slot(want, slot);
     (h, ret, false)
 }
 
+/// Delivers `FrameObservation::Interrupted` once to an outer redraw (`seq` set) being masked.
 fn notify_interrupted(mut outer: ActiveSink) -> ActiveSink {
-    outer.interrupted = true;
-    if outer.obs_hook.is_none() {
+    let first = outer.seq.is_some() && !std::mem::replace(&mut outer.interrupted, true);
+    if !first || outer.obs_hook.is_none() {
         return outer;
     }
     let mut guard = RestoreSink(Some(outer));
@@ -471,21 +423,26 @@ struct StageScopeInner {
     prev: Option<ActiveSink>,
 }
 
-impl StageScopeInner {
-    fn suspend(outer: ActiveSink) -> Self {
-        Self {
-            stage_slot: None,
-            obs_slot: None,
-            return_stage_to_prev: false,
-            return_obs_to_prev: false,
-            prev: Some(outer),
-        }
-    }
-}
-
 /// RAII guard restoring the thread-local stage hook and returning borrowed hooks even on panic.
 #[must_use]
 pub struct StageScopeGuard(Option<Box<StageScopeInner>>);
+
+impl StageScopeGuard {
+    /// Guard returning lent `stage_slot`/`obs_slot` hooks to their owners and restoring `prev`.
+    fn lend(
+        stage_slot: Option<HookSlot<OnFrameStage>>,
+        obs_slot: Option<HookSlot<OnFrameObservation>>,
+        prev: Option<ActiveSink>,
+    ) -> Self {
+        Self(Some(Box::new(StageScopeInner {
+            stage_slot,
+            obs_slot,
+            return_stage_to_prev: false,
+            return_obs_to_prev: false,
+            prev,
+        })))
+    }
+}
 
 impl Drop for StageScopeGuard {
     fn drop(&mut self) {
@@ -549,10 +506,9 @@ pub fn active() -> bool {
 
 #[inline(always)]
 pub fn emit(stage: FrameStage, boundary: StageBoundary) {
-    if !ACTIVE.get() {
-        return;
+    if ACTIVE.get() {
+        emit_slow(stage, boundary);
     }
-    emit_slow(stage, boundary);
 }
 
 #[cold]
@@ -587,11 +543,10 @@ pub struct StageGuard(Option<FrameStage>);
 impl StageGuard {
     #[inline(always)]
     pub fn enter(stage: FrameStage) -> Self {
-        if !ACTIVE.get() {
-            return Self(None);
-        }
-        emit_slow(stage, StageBoundary::Begin);
-        Self(Some(stage))
+        Self(ACTIVE.get().then(|| {
+            emit_slow(stage, StageBoundary::Begin);
+            stage
+        }))
     }
 
     #[inline(always)]
@@ -605,8 +560,6 @@ impl StageGuard {
 impl Drop for StageGuard {
     #[inline(always)]
     fn drop(&mut self) {
-        if let Some(stage) = self.0.take() {
-            emit_slow(stage, StageBoundary::End);
-        }
+        self.end();
     }
 }
