@@ -320,7 +320,7 @@ impl SurfaceRenderer {
             let mut seen: Vec<usize> = Vec::new();
             for p in &self.draws {
                 if p.wait_encoded.load(std::sync::atomic::Ordering::Relaxed) { continue; }
-                let ptr = Arc::as_ptr(&p.imported.frame) as usize;
+                let ptr = Arc::as_ptr(&p.imported.frame).addr();
                 if seen.contains(&ptr) {
                     p.wait_encoded.store(true, std::sync::atomic::Ordering::Relaxed);
                     continue;

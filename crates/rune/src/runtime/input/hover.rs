@@ -22,8 +22,8 @@ impl capture::PointerState {
         self.pos.is_some() && !self.press.is_held() && !self.long_press.has_active_drag() && !self.hover_hold.released()
     }
 
-    /// The pointer moved or pressed, or a hand scrolled: hover follows the pointer through the
-    /// layout moving now, until it settles.
+    /// The pointer moved or pressed, or keys / a hand glide scrolled: hover follows the pointer
+    /// through the layout moving now, until it settles.
     #[inline]
     pub(super) fn release_hover_hold(&mut self, layout_moving: impl FnOnce() -> bool) {
         let before = self.hover_hold.hold;
@@ -167,7 +167,7 @@ impl RuntimeCore {
     }
 
     fn apply_hover_hit(&mut self, mut top: Option<usize>, held: bool) {
-        if held { top = self.pointer.hover_hit.as_deref().and_then(|p| self.hover_live(p)); }
+        if held { top = self.pointer.hover_hit.as_deref().and_then(|p| self.held_stays(p, top)); }
         if top.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hover_hit.as_deref() { return; }
         self.pointer.hover_hit = top.map(|i| self.tree.nodes[i].path.to_string());
     }
@@ -199,8 +199,8 @@ impl RuntimeCore {
     }
 
     fn apply_hovered(&mut self, mut hovered: Option<usize>, held: bool) {
-        // What's hovered stays; one that left the tree or turned inert lets go now.
-        if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.hover_live(p)); }
+        // What's hovered stays; what left the tree, turned inert, or scrolled off by hand lets go now.
+        if held { hovered = self.pointer.hovered.as_deref().and_then(|p| self.held_stays(p, hovered)); }
         if hovered.map(|i| self.tree.nodes[i].path.as_str()) == self.pointer.hovered.as_deref() { return; }
         self.pointer.hovered = hovered.map(|i| self.tree.nodes[i].path.to_string());
         self.pointer.hover_dirty = true;
@@ -283,8 +283,8 @@ impl RuntimeCore {
             self.settle_hover_delays();
             return;
         }
-        // Held, the pointer stays inside what it was until that leaves the tree or turns inert.
-        let inside: Vec<String> = if held { self.pointer.hover_within.iter().filter(|p| self.hover_live(p).is_some()).cloned().collect() }
+        // Held, the pointer stays inside what it was until it leaves the tree, turns inert, or scrolls off by hand.
+        let inside: Vec<String> = if held { self.pointer.hover_within.iter().filter(|p| self.within_stays(p, inside)).cloned().collect() }
             else { inside.iter().map(|&i| self.tree.nodes[i].path.to_string()).collect() };
         // An element on its way out keeps its delays: only a shown hover hears its leave.
         let delayed = |this: &Self, path: &str| this.tree.find_path(path, |_| true).map(|i| this.tree.nodes[i].handlers.hover_delay).filter(|d| *d != [0.0; 2]);
@@ -430,7 +430,7 @@ impl RuntimeCore {
         } else if held {
             self.pointer.link_hover.as_deref().and_then(|cur| {
                 let i = self.hover_live(&cur.path)?;
-                if self.node_disabled(i) { return None; }
+                if self.node_disabled(i) || !self.link_held_stays(i, cur) { return None; }
                 let n = &self.tree.nodes[i];
                 if n.id != cur.node_id { return None; }
                 let cold = n.text_spec()?.cold.get()?;
@@ -499,8 +499,8 @@ impl RuntimeCore {
         }
     }
 
-    /// The pointer moved or pressed, or a hand scrolled: hover follows the pointer through the
-    /// layout moving now, until it settles.
+    /// The pointer moved or pressed, or keys / a hand glide scrolled: hover follows the pointer
+    /// through the layout moving now, until it settles.
     pub(in crate::runtime) fn release_hover_hold(&mut self) {
         let moving = !self.pointer.hover_hold.released() && self.layout_moving();
         self.pointer.release_hover_hold(|| moving);
@@ -740,7 +740,7 @@ impl RuntimeCore {
                 self.scene.animate(f.id, P_HOVER, f.on as u8 as f32, f.anim);
                 continue;
             }
-            if held && !f.now { continue; }
+            if held && !f.now && (f.on || !self.hand_carries(f.i)) { continue; }
             if f.on { track_active_id(&mut active_tracks, f.id); }
             let (prop, rest) = (f.kind.prop(), f.kind.rest());
             if paint_tracks::ready_from_rest(&mut self.scene, f.id, prop, rest, f.target) {
@@ -758,7 +758,7 @@ impl RuntimeCore {
         }));
         self.pointer.hover_hold.active_alone = if held {
             self.pointer.hover_hold.active_alone.filter(|&id| {
-                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i))
+                self.tree.node_index.get(&id).copied().is_some_and(|i| self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.hover_alone) && !self.subtree_exiting(i) && self.allowed(i) && (next_alone == Some(id) || !self.hand_carries(i)))
             })
         } else if self.pointer.is_touch_input() { None } else { next_alone };
         self.pointer.hover_hold.active_tracks = active_tracks;

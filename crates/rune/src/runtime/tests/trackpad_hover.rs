@@ -60,16 +60,16 @@ fn phased_trackpad_and_momentum_scroll_hold_hover_and_index_group_members() {
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.state, [(5, true)]);
 
-    // 3. Active phased trackpad scroll (`Began` + `Moved`): hover stays held on row 5, zero
-    //    intermediate rows fire `on_hover_change` while sliding under the stationary pointer.
+    // 3. Active phased trackpad scroll (`Began` + `Moved`): row 5 leaves as it scrolls off the
+    //    pointer while zero intermediate rows fire `on_hover_change(..., true)` mid-scroll.
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 110.0).phase(GesturePhase::Began).precise(true));
     rt.frame(1.0 / 60.0);
     for _ in 0..8 {
         rt.wheel_event(WheelEvent::new(0.0, -20.0).at(100.0, 110.0).phase(GesturePhase::Moved).precise(true));
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.pointer.hover_hold().held(), "active phased trackpad scroll must hold hover");
-    assert_eq!(rt.state, [(5, true)], "no intermediate row hover churn during phased scroll");
+    assert!(rt.pointer.hover_hold().held(), "active phased trackpad scroll must hold hover entries");
+    assert_eq!(rt.state, [(5, true), (5, false)], "no intermediate row hover churn during phased scroll");
 
     // 4. Finger lift (`Ended`) -> OS momentum (`Began` + `Moved`): stays held seamlessly across lift.
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 110.0).phase(GesturePhase::Ended).precise(true));
@@ -82,19 +82,20 @@ fn phased_trackpad_and_momentum_scroll_hold_hover_and_index_group_members() {
         rt.frame(1.0 / 60.0);
     }
     assert!(rt.pointer.hover_hold().held(), "OS momentum phase must keep hover held");
-    assert_eq!(rt.state, [(5, true)], "still zero intermediate row hover churn during OS momentum");
+    assert_eq!(rt.state, [(5, true), (5, false)], "still zero intermediate row hover churn during OS momentum");
 
-    // 5. OS momentum ends (`Ended`): hover resolves ONCE to the row now under the pointer.
+    // 5. OS momentum ends (`Ended`) and settle window elapses: hover resolves ONCE to the final row.
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 110.0).phase(GesturePhase::Ended).precise(true));
+    let due = rt.wake_deadline().expect("settle wake armed at end of momentum");
+    rt.frame((due - rt.clock).max(0.0));
     rt.frame(1.0 / 60.0);
-    rt.frame(1.0 / 60.0);
-    assert!(!rt.pointer.hover_hold().held(), "momentum end must release hover hold immediately");
+    assert!(!rt.pointer.hover_hold().held(), "settle wake after momentum end must release hover hold");
     let offset = rt.scroll.scrolls.values().next().unwrap().offset as f32;
     let under = ((offset + 110.0) / 20.0) as usize;
     assert_eq!(
         rt.state,
         [(5, true), (5, false), (under, true)],
-        "hover must resolve once directly to row {under} after momentum ends"
+        "hover must resolve once directly to row {under} after momentum settles"
     );
 }
 
@@ -119,18 +120,20 @@ fn moving_pointer_during_phased_trackpad_scroll_resyncs_hover_immediately() {
     assert!(!rt.pointer.hover_hold().held());
     assert!(rt.state.contains(&(10, true)), "moved pointer must hover row 10: {:?}", rt.state);
 
-    // Settle the released gesture, then advance to t = 2.0 s (where `(2.0_f64 + 0.05) - 2.0 < 0.05`
-    // by 1 ULP in IEEE-754 `f64`) and lift fingers without OS momentum: waking at the exact
-    // `wheel_phased_hover_hold_due` deadline must clear the deadline to `None` immediately (no
-    // 0-delay wake spin) and re-sync hover cleanly to row 13 under the stationary pointer.
+    // End the released gesture, start a new phased scroll at t = 1.88 s, hold fingers still past
+    // `HAND_HOLD` (0.10 s) to t = 2.0 s (where `(2.0_f64 + 0.05) - 2.0 < 0.05` by 1 ULP in IEEE-754
+    // `f64`), and lift fingers without OS momentum: `wheel_phased_hover_hold_due` bridges the
+    // >100 ms finger pause and clears cleanly to `None` at exact `due` without a 0-delay wake spin.
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 112.0).phase(GesturePhase::Ended).precise(true));
-    rt.frame(0.06);
-    rt.frame(2.0 - rt.clock);
+    rt.frame(0.12);
+    rt.frame(1.88 - rt.clock);
     assert!(!rt.pointer.hover_hold().held() && !rt.pointer.hover_hold().released());
 
     rt.wheel_event(WheelEvent::new(0.0, -60.0).at(100.0, 112.0).phase(GesturePhase::Began).precise(true));
     rt.frame(0.0);
-    assert!(rt.pointer.hover_hold().held(), "stationary pointer holds hover on row 10 during new phased scroll");
+    rt.frame(2.0 - rt.clock);
+    assert_eq!(rt.clock, 2.0);
+    assert!(rt.pointer.hover_hold().held(), "phased gesture hold bridges >100 ms slow-finger pause");
     assert!(!rt.state.contains(&(13, true)));
 
     rt.wheel_event(WheelEvent::new(0.0, 0.0).at(100.0, 112.0).phase(GesturePhase::Ended).precise(true));

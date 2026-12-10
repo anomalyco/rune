@@ -619,6 +619,7 @@ impl RuntimeCore {
             if !self.scene.contains(n.id) {
                 self.hover_pruned(&n);
                 self.motion.remove_reveal(n.id);
+                self.motion.retreating_shadows.remove(&n.id);
                 continue;
             }
             n.set_parent(n.parent().and_then(|p| remap[p]));

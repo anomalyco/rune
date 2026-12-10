@@ -306,7 +306,7 @@ thread_local! {
 }
 
 fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect> {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) {
@@ -348,7 +348,7 @@ fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
 /// and installs the modal size-move loop subclass.
 pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
     let Some(hwnd) = super::hwnd(window) else { return };
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| {
         let mut list = list.borrow_mut();
         if !list.iter().any(|e| e.hwnd == key) {
@@ -375,7 +375,7 @@ pub(crate) fn set_modal_tick_demand(hwnd: HWND, demand: ModalDemand) {
 /// opaque app window).
 pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn() + 'static) {
     let Some(hwnd) = super::hwnd(window) else { return };
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     let wake: Rc<dyn Fn()> = Rc::new(wake);
     SYNC.with(|list| {
         let mut list = list.borrow_mut();
@@ -393,7 +393,7 @@ pub(crate) fn register_resize_sync(window: &winit::window::Window, wake: impl Fn
 
 /// Toggles `WVR_VALIDRECTS` and `WM_ERASEBKGND` suppression for `hwnd` during an active drag.
 pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| {
         if let Some(entry) = list.borrow_mut().iter_mut().find(|e| e.hwnd == key) {
             entry.flags.active = active;
@@ -403,7 +403,7 @@ pub(crate) fn set_resize_sync_active(hwnd: HWND, active: bool) {
 
 /// Drains pending `WM_ENTERSIZEMOVE` / `WM_EXITSIZEMOVE` / `WM_NCDESTROY` flags for `hwnd`.
 pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| {
         let mut list = list.borrow_mut();
         let Some(entry) = list.iter_mut().find(|e| e.hwnd == key) else {
@@ -416,7 +416,7 @@ pub(crate) fn take_resize_sync_signal(hwnd: HWND) -> ResizeSyncSignal {
 /// Whether `hwnd` is actively in synchronized drag resize and wants `WVR_VALIDRECTS` + erase
 /// suppression. Always `false` when `RUNE_RESIZE_SYNC` is off.
 pub(super) fn wants_valid_rects(hwnd: HWND) -> bool {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     SYNC.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.flags.active))
 }
 
@@ -438,16 +438,21 @@ pub(crate) fn run_in_paint(hwnd: HWND, mut f: impl FnMut()) -> bool {
     struct ResetGuard;
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            PAINT_ACTION.with(|slot| { *slot.borrow_mut() = None; });
+            PAINT_ACTION.with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = None;
+                }
+            });
         }
     }
-    let dyn_ref: &mut dyn FnMut() = &mut f;
-    // SAFETY: erased lifetime is strictly bounded by `_guard` before `f` returns.
-    let raw: *mut dyn FnMut() = unsafe { std::mem::transmute::<*mut dyn FnMut(), *mut dyn FnMut()>(dyn_ref) };
-    PAINT_ACTION.with(|slot| {
-        *slot.borrow_mut() = Some(ScopedPaint { hwnd: hwnd as usize, run: raw, ran: false });
-    });
+    let raw_local: *mut (dyn FnMut() + '_) = std::ptr::from_mut::<dyn FnMut()>(&mut f);
+    // SAFETY: `_guard` is armed before installing `raw` in `PAINT_ACTION`, clearing the slot on
+    // return or unwind before `f` leaves scope.
+    let raw: *mut (dyn FnMut() + 'static) = unsafe { std::mem::transmute(raw_local) };
     let _guard = ResetGuard;
+    PAINT_ACTION.with(|slot| {
+        *slot.borrow_mut() = Some(ScopedPaint { hwnd: hwnd.addr(), run: raw, ran: false });
+    });
     // SAFETY: `hwnd` is a live window owned by this thread; `InvalidateRect` + `UpdateWindow`
     // dispatches `WM_PAINT` synchronously on this stack before `_guard` drops.
     unsafe {
@@ -464,12 +469,12 @@ pub(crate) fn in_size_move(window: &winit::window::Window) -> bool {
 }
 
 fn moving(hwnd: HWND) -> bool {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     MODAL.with(|list| list.borrow().iter().any(|e| e.hwnd == key && e.state.in_size_move()))
 }
 
 unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM, _: usize, _: usize) -> LRESULT {
-    let key = hwnd as usize;
+    let key = hwnd.addr();
     match message {
         // Distinguish border/corner or system-menu resize loops (`SC_SIZE`) from title-bar moves
         // (`SC_MOVE`) so `WM_ENTERSIZEMOVE` can pre-prime the copy-model swap chain at press time
@@ -537,9 +542,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
         // Standard-frame windows (`!frame::installed`): return `WVR_VALIDRECTS` while drag-sync
         // is active. Custom-frame windows apply the same helper inside `frame::subclass`.
         WM_NCCALCSIZE if wparam != 0 && wants_valid_rects(hwnd) && !super::frame::installed(hwnd) => {
-            // SAFETY: `lparam` points to `NCCALCSIZE_PARAMS` when `wparam != 0`.
+            // SAFETY: `lparam` carries the OS-provided `NCCALCSIZE_PARAMS *` when `wparam != 0`.
             unsafe {
-                let params = &mut *(lparam as *mut NCCALCSIZE_PARAMS);
+                let params = &mut *std::ptr::with_exposed_provenance_mut::<NCCALCSIZE_PARAMS>(lparam as usize);
                 let old_client = params.rgrc[2];
                 DefSubclassProc(hwnd, message, wparam, lparam);
                 apply_valid_rects(params, old_client);
@@ -578,9 +583,9 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 return 0;
             }
         }
-        // SAFETY: WM_DPICHANGED's lparam points to the suggested RECT.
+        // SAFETY: `WM_DPICHANGED`'s `lparam` carries the OS-provided suggested `RECT *`.
         WM_DPICHANGED if moving(hwnd) && !super::frame::installed(hwnd) => unsafe {
-            let suggested = *(lparam as *const RECT);
+            let suggested = *std::ptr::with_exposed_provenance::<RECT>(lparam as usize);
             let result = DefSubclassProc(hwnd, message, wparam, lparam);
             if IsWindow(hwnd) != 0 {
                 let RECT { left, top, right, bottom } = suggested;

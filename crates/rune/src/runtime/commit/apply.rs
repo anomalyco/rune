@@ -649,9 +649,9 @@ impl RuntimeCore {
             if vis.press().a > 0.0 || prev_press.is_some_and(|p| p.a > 0.0) || (instant && was_present && self.scene.store().has(id, P_PRESS_C)) {
                 paint_tracks::commit_paint(&mut self.scene, id, P_PRESS_C, prev_press, vis.press(), spring_c, instant);
             }
-            if !vis.cold.is_empty() || prev_cold {
-                paint_tracks::commit_cold_paint(&mut self.scene, &self.tree.nodes, id, vis, old, live_colors, spring_c, spring_l, instant);
-            }
+            if (!vis.cold.is_empty() || prev_cold || self.motion.has_retreating_shadows(id))
+                && paint_tracks::commit_cold_paint(&mut self.scene, &mut self.motion.retreating_shadows, &self.tree.nodes, id, vis, old, live_colors, spring_c, spring_l, instant, self.reduced_motion)
+            { self.paint.record_moved([id]); }
 
             // Streaming word reveal.
             if let Some(spec) = &nodes[i].text()
@@ -709,7 +709,7 @@ impl RuntimeCore {
                 &mut self.text, self.env.scale, self.reduced_motion, self.tree.has_sticky || next_summary.flags.has_sticky() || self.scroll.holding(),
                 &mut nodes, &mut old_nodes, old_present_len, present_len, tx, instant, &drew_nothing, &exit_parents, &mut scratch, &mut pruned,
             );
-            for old in &pruned { self.hover_pruned(old); }
+            for old in &pruned { self.hover_pruned(old); self.motion.retreating_shadows.remove(&old.id); }
             pruned.clear();
             scratch.pruned = pruned;
         }

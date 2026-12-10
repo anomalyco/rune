@@ -223,21 +223,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn color(&self, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
-        if self.scene.store().is_animating(id, prop) {
-            self.scene.get(id, prop).unwrap_or(rest)
-        } else {
-            rest
-        }
-    }
-
-    #[inline]
-    fn shadow_loop_pose(&self, id: NodeId, k: usize) -> Option<(rune_motion::ShadowBeat, f32)> {
-        if k != 0 {
-            return None;
-        }
-        self.motion
-            .loop_track(id)?
-            .shadow_pose(self.scene.store().node_time(id), self.reduced_motion)
+        scene_color(&self.scene, id, prop, rest)
     }
 
     /// Shadow `k` of node `id` with its geometry where its spring and any `ShadowSequence` loop have it.
@@ -247,41 +233,116 @@ impl RuntimeCore {
         k: usize,
         sh: &crate::el::Shadow,
     ) -> crate::el::Shadow {
-        let base = match P_SHADOW_GEO.get(k) {
-            Some(&prop)
-                if self.scene.store().active_len() > 0
-                    && self.scene.store().is_animating(id, prop) =>
-            {
-                match self.scene.get(id, prop) {
-                    Some(g) => crate::el::Shadow {
-                        x: g.x,
-                        y: g.y,
-                        blur: g.w.max(0.0),
-                        spread: g.h,
-                        ..*sh
-                    },
-                    None => *sh,
-                }
-            }
-            _ => *sh,
-        };
-        if let Some((beat, w)) = self.shadow_loop_pose(id, k) {
-            let lerp = |a: f32, b: f32| a + (b - a) * w;
-            return crate::el::Shadow {
-                x: lerp(base.x, beat.x),
-                y: lerp(base.y, beat.y),
-                blur: lerp(base.blur, beat.blur).max(0.0),
-                spread: lerp(base.spread, beat.spread),
-                ..base
-            };
-        }
-        base
+        shadow_at_in(&self.scene, &self.motion, self.reduced_motion, id, k, sh)
     }
 
     /// Alpha multiplier applied to shadow `k` of node `id` by a `ShadowSequence` loop (`1.0` otherwise).
     pub(in crate::runtime) fn shadow_loop_alpha(&self, id: NodeId, k: usize) -> f32 {
-        self.shadow_loop_pose(id, k).map_or(1.0, |(beat, w)| {
-            (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
-        })
+        shadow_loop_alpha_in(&self.scene, &self.motion, self.reduced_motion, id, k)
     }
+
+    /// Maximum outward shadow bleed in pixels for node `id`, covering both authored and retreating shadows.
+    #[inline]
+    pub(in crate::runtime) fn shadow_bleed_px(
+        &self,
+        id: NodeId,
+        shadows: &[crate::el::Shadow],
+        blur_mul: f32,
+        include_inset: bool,
+        scale: f32,
+    ) -> f32 {
+        let retreating = self.motion.retreating_shadows_of(id);
+        if shadows.is_empty() && retreating.is_empty() {
+            return 0.0;
+        }
+        let mut acc = 0.0f32;
+        for (k, sh) in shadows.iter().enumerate() {
+            if include_inset || !sh.inset {
+                let at = self.shadow_at(id, k, sh);
+                acc = acc.max((at.x.abs() + at.y.abs() + at.spread.max(0.0) + at.blur * blur_mul) * scale);
+            }
+        }
+        for &(_, sh) in retreating {
+            if include_inset || !sh.inset {
+                acc = acc.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * blur_mul) * scale);
+            }
+        }
+        acc
+    }
+}
+
+#[inline]
+pub(in crate::runtime) fn scene_color(scene: &Scene, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
+    if scene.store().is_animating(id, prop) {
+        scene.get(id, prop).unwrap_or(rest)
+    } else {
+        rest
+    }
+}
+
+#[inline]
+fn shadow_loop_pose_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+) -> Option<(rune_motion::ShadowBeat, f32)> {
+    if k != 0 {
+        return None;
+    }
+    motion
+        .loop_track(id)?
+        .shadow_pose(scene.store().node_time(id), reduced_motion)
+}
+
+pub(in crate::runtime) fn shadow_at_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+    sh: &crate::el::Shadow,
+) -> crate::el::Shadow {
+    let base = match P_SHADOW_GEO.get(k) {
+        Some(&prop)
+            if scene.store().active_len() > 0
+                && scene.store().is_animating(id, prop) =>
+        {
+            match scene.get(id, prop) {
+                Some(g) => crate::el::Shadow {
+                    x: g.x,
+                    y: g.y,
+                    blur: g.w.max(0.0),
+                    spread: g.h,
+                    ..*sh
+                },
+                None => *sh,
+            }
+        }
+        _ => *sh,
+    };
+    if let Some((beat, w)) = shadow_loop_pose_in(scene, motion, reduced_motion, id, k) {
+        let lerp = |a: f32, b: f32| a + (b - a) * w;
+        return crate::el::Shadow {
+            x: lerp(base.x, beat.x),
+            y: lerp(base.y, beat.y),
+            blur: lerp(base.blur, beat.blur).max(0.0),
+            spread: lerp(base.spread, beat.spread),
+            ..base
+        };
+    }
+    base
+}
+
+pub(in crate::runtime) fn shadow_loop_alpha_in(
+    scene: &Scene,
+    motion: &MotionState,
+    reduced_motion: bool,
+    id: NodeId,
+    k: usize,
+) -> f32 {
+    shadow_loop_pose_in(scene, motion, reduced_motion, id, k).map_or(1.0, |(beat, w)| {
+        (1.0 + (beat.alpha - 1.0) * w).clamp(0.0, 1.0)
+    })
 }

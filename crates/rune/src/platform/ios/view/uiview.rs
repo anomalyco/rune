@@ -111,7 +111,7 @@ pub(super) fn rune_view_class() -> &'static AnyClass {
 }
 
 extern "C" fn layer_class(_cls: *const AnyClass, _cmd: Sel) -> *const AnyClass {
-    AnyClass::get(c"CAMetalLayer").map_or(ptr::null(), |c| c as *const AnyClass)
+    AnyClass::get(c"CAMetalLayer").map_or(ptr::null(), ptr::from_ref)
 }
 
 unsafe fn read_trait_display_scale(traits: *mut AnyObject) -> Option<f32> {
@@ -393,7 +393,7 @@ extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
                 },
             );
             if !text_responder_is_first(&*view) {
-                presses::ensure_first_responder(Retained::as_ptr(&view) as *mut AnyObject);
+                presses::ensure_first_responder(Retained::as_ptr(&view).cast_mut());
             }
         }
     }
@@ -481,7 +481,7 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
         return;
     };
     let count: usize = unsafe { msg_send![&*all, count] };
-    let view_ptr = Retained::as_ptr(&view) as *mut AnyObject;
+    let view_ptr = Retained::as_ptr(&view).cast_mut();
     for idx in 0..count {
         let touch_obj: *mut AnyObject = unsafe { msg_send![&*all, objectAtIndex: idx] };
         if touch_obj.is_null() {
@@ -515,7 +515,7 @@ unsafe fn forward_touches(this: *mut AnyObject, touches: *mut AnyObject) {
             roll_rad,
             major_radius,
         };
-        let id = touch::touch_id_from_ptr(touch_obj as usize);
+        let id = touch::touch_id_from_ptr(touch_obj.addr());
         let x = point.x as f32;
         let y = point.y as f32;
         let consumed = unsafe { selection::route_touch(&view, id, raw_phase, x, y, timestamp) };
@@ -607,7 +607,7 @@ extern "C" fn dealloc_view(this: *mut AnyObject, _cmd: Sel) {
             // never resurrect `this` via `Retained::retain` or re-enter through `WakeSlot`.
             (*cell).slot.mark_deallocating();
             step::step_view_dealloc(&*this, &*cell);
-            set_cell_ptr(&mut *this, ptr::null_mut());
+            set_cell_ptr(&*this, ptr::null_mut());
             let _ = Box::from_raw(cell);
         }
         if let Some(superclass) = AnyClass::get(c"UIView") {

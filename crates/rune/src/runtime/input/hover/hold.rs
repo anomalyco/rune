@@ -118,10 +118,20 @@ pub(super) struct Within {
     pub(super) entering: Vec<usize>,
 }
 
-/// Viewport `s` moves content under a still pointer on its own at `now`: a glide, an app's
+/// Viewport `s` moves content under a still pointer from a hand scroll at `now`: a wheel or
+/// trackpad delta's settle hold, a wheel notch's ease, or a fling/trackpad coast.
+pub(super) fn scroll_hand_carries(s: &ScrollState, now: f64) -> bool {
+    s.hand_at(now)
+        || s.mode.wheel().is_some()
+        || matches!(s.x.motion, XMotion::Wheel(_))
+        || s.coast().abs() > 1.0
+        || s.x.coast().abs() > 1.0
+}
+
+/// Viewport `s` moves content under a still pointer at `now`: a glide, a hand scroll, an app's
 /// instant scrolls frame after frame (a glide it steps itself), or slack letting rows down.
 pub(super) fn scroll_carries(s: &ScrollState, now: f64) -> bool {
-    s.glide().is_some() || s.mode.wheel().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving()
+    s.glide().is_some() || s.x.carried() || s.hold_at(now) || s.slack.moving() || scroll_hand_carries(s, now)
 }
 
 impl RuntimeCore {
@@ -217,6 +227,53 @@ fn hover_scale_anim(curves: Option<(Anim, Anim)>, active: bool) -> Anim {
 }
 
 impl RuntimeCore {
+    /// Whether a hand scroll should arm its hover-hold timer: a non-touch pointer is inside the
+    /// window and not holding a press or drag.
+    #[inline]
+    pub(in crate::runtime) fn tracks_hand_scroll_hover(&self) -> bool {
+        self.pointer.pos.is_some()
+            && !self.pointer.left()
+            && !self.pointer.is_touch_input()
+            && !self.pointer.press.is_held()
+            && !self.pointer.long_press.has_active_drag()
+            && !self.edit.selectable.phase.dragging()
+    }
+
+    /// Element `i` sits inside a viewport carried by a hand scroll at `self.clock`.
+    pub(super) fn hand_carries(&self, i: usize) -> bool {
+        !self.scroll.scrolls.is_empty()
+            && std::iter::successors(self.tree.nodes[i].parent(), |&k| self.tree.nodes[k].parent())
+                .any(|k| {
+                    let id = self.tree.nodes[k].id;
+                    self.scroll.scrolls.get(&id).is_some_and(|s| {
+                        scroll_hand_carries(s, self.clock) || self.scroll.wheel_phased_carries(id, self.clock)
+                    })
+                })
+    }
+
+    /// Whether a previously hovered element at `prev` stays while hover is held: under a hand
+    /// scroll, what the scroll carried off the pointer lets go now (only keeping `prev` if it is
+    /// still `next`); under layout motion or an app glide, `prev` stays until it leaves the tree
+    /// or turns inert.
+    pub(super) fn held_stays(&self, prev: &str, next: Option<usize>) -> Option<usize> {
+        let i = self.hover_live(prev)?;
+        (next == Some(i) || !self.hand_carries(i)).then_some(i)
+    }
+
+    /// Whether `prev` stays in `hover_within` while hover is held.
+    pub(super) fn within_stays(&self, prev: &str, inside: &[usize]) -> bool {
+        let Some(i) = self.hover_live(prev) else { return false };
+        inside.iter().any(|&j| self.tree.nodes[j].path == prev) || !self.hand_carries(i)
+    }
+
+    /// Whether a hovered link stays under `held`: under a hand scroll, it leaves as soon as the
+    /// link moves out from under the pointer.
+    pub(super) fn link_held_stays(&self, i: usize, cur: &capture::HoveredLink) -> bool {
+        if !self.hand_carries(i) { return true; }
+        let Some((x, y)) = self.pointer.pos else { return false };
+        self.pointer.hovered.as_deref() == Some(cur.path.as_str()) && self.link_at(i, x, y) == Some(cur.link_index)
+    }
+
     /// The innermost `hover_alone` element under the pointer.
     pub(super) fn hovered_alone_in(&self, top: Option<usize>, candidates: &[u32]) -> Option<usize> {
         if !self.tree.has_hover_alone { return None; }

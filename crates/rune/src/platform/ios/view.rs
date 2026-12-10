@@ -92,15 +92,17 @@ unsafe fn cell_ptr(view: &AnyObject) -> *mut ViewCell {
     let Some(ivar) = view.class().instance_variable(STATE_IVAR) else {
         return ptr::null_mut();
     };
-    // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`.
-    let raw: *mut c_void = unsafe { *ivar.load::<*mut c_void>(view) };
+    // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`; `load_ptr` reads the
+    // `UnsafeCell`-backed ivar directly without creating an intermediate reference.
+    let raw: *mut c_void = unsafe { ivar.load_ptr::<*mut c_void>(view).read() };
     raw.cast::<ViewCell>()
 }
 
-unsafe fn set_cell_ptr(view: &mut AnyObject, ptr: *mut ViewCell) {
+unsafe fn set_cell_ptr(view: &AnyObject, ptr: *mut ViewCell) {
     if let Some(ivar) = view.class().instance_variable(STATE_IVAR) {
-        // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`.
-        unsafe { *ivar.load_mut::<*mut c_void>(view) = ptr.cast::<c_void>() };
+        // SAFETY: `_runeState` was registered as `*mut c_void` on `RuneView`; `load_ptr` writes
+        // directly to the ivar slot without forming an exclusive `&mut AnyObject` reference.
+        unsafe { ivar.load_ptr::<*mut c_void>(view).write(ptr.cast::<c_void>()) };
     }
 }
 
@@ -285,7 +287,6 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         Retained::from_raw(raw)
             .unwrap_or_else(|| panic!("rune: [RuneView initWithFrame:] returned nil"))
     };
-    let view_ptr = Retained::as_ptr(&view) as *mut AnyObject;
     let slot = WakeSlot::new(&view);
     let wake_slot = Arc::clone(&slot);
     let waker: Waker = Arc::new(move || {
@@ -350,9 +351,11 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         text_host: RefCell::new(TextInputHost::default()),
         selection_host: RefCell::new(selection::SelectionUiHost::default()),
     }));
-    // SAFETY: `view_ptr` is the exclusively-owned, freshly initialized `RuneView`.
+    // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
+    // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers
+    // already alias `view`.
     unsafe {
-        set_cell_ptr(&mut *view_ptr, cell);
+        set_cell_ptr(&view, cell);
         let _: () = msg_send![&*view, setMultipleTouchEnabled: true];
         let _: () = msg_send![&*view, setOpaque: true];
     }
@@ -399,8 +402,10 @@ pub(super) unsafe fn dispatch_wake(view: *mut c_void) {
     if cell.is_null() {
         return;
     }
-    // SAFETY: `cell` stays live for the duration of this call; `slot` is an immutable `Arc`.
-    let slot = Arc::clone(unsafe { &(*cell).slot });
+    // SAFETY: `cell` stays live for the duration of this call, and `slot` is an immutable `Arc`.
+    // Raw place projection avoids materializing `&ViewCell` across threads while the UIKit main
+    // thread may hold mutable `RefCell` borrows on sibling fields.
+    let slot = unsafe { Arc::clone(&*(&raw const (*cell).slot)) };
     if !slot.is_alive() {
         return;
     }

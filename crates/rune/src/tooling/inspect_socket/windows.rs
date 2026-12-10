@@ -138,8 +138,10 @@ impl OwnerOnlySecurity {
         }
 
         // SAFETY: `GetTokenInformation(TokenUser)` populated at least `size_of::<TOKEN_USER>()`
-        // bytes at offset 0 of `token_buf`.
-        let user_sid: PSID = unsafe { (*(token_buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        // bytes at offset 0 of `token_buf`; raw place projection reads `User.Sid` without forming
+        // `&TOKEN_USER` over the variable-length buffer.
+        let user_sid: PSID =
+            unsafe { (&raw const (*token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read() };
         if user_sid.is_null() {
             return Err("process token returned null user SID".into());
         }
@@ -148,9 +150,9 @@ impl OwnerOnlySecurity {
         if sid_len == 0 {
             return Err("process token user SID has zero length".into());
         }
-        let buf_start = token_buf.as_ptr() as usize;
+        let buf_start = token_buf.as_ptr().addr();
         let buf_end = buf_start.saturating_add(byte_len);
-        let sid_addr = user_sid as usize;
+        let sid_addr = user_sid.addr();
         if sid_addr < buf_start || sid_addr.checked_add(sid_len).is_none_or(|e| e > buf_end) {
             return Err("process token user SID points outside token buffer".into());
         }
@@ -189,7 +191,7 @@ impl OwnerOnlySecurity {
 
     fn user_sid(&self) -> PSID {
         // SAFETY: `token_buf` holds an immutable `TOKEN_USER` populated by `GetTokenInformation`.
-        unsafe { (*(self.token_buf.as_ptr() as *const TOKEN_USER)).User.Sid }
+        unsafe { (&raw const (*self.token_buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read() }
     }
 
     fn with_security_attributes<R>(
@@ -514,7 +516,7 @@ pub(super) fn verify_owner_only_dacl(
     };
 
     let sec = OwnerOnlySecurity::current_user().map_err(|_| ERROR_ACCESS_DENIED)?;
-    let handle = raw_handle as HANDLE;
+    let handle: HANDLE = raw_handle.cast();
     let mut needed = 0u32;
     // SAFETY: queries required buffer size for the kernel object's DACL.
     unsafe {

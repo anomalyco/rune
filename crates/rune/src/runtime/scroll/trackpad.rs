@@ -488,7 +488,7 @@ impl RuntimeCore {
         if delta == 0.0 {
             return;
         }
-        self.scroll_input_begins();
+        self.wheel_input_begins();
         let now = self.now_clock();
         let live_id = |rt: &Self, id: NodeId, h: bool| {
             rt.tree.node_index.get(&id).is_some_and(|&i| rt.is_scroll_viewport(i, h))

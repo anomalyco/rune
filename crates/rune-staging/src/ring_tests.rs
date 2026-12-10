@@ -237,17 +237,21 @@ fn small_active_preserves_warm_small_chunks_over_larger_active_and_late_returns(
 
     // 1. `trim_active_free`: `free = [128 KiB]`, `active = [1 MiB]` -> keeps warm 128 KiB in
     //    `free` and marks the larger 1 MiB active chunk non-recyclable.
+    let mut retired = Vec::new();
     let mut free = vec![Chunk::dummy(&device, CHUNK)];
     let mut active = vec![Chunk::dummy(&device, 1 << 20)];
-    trim_active_free(&mut free, &mut active, ACTIVE_SMALL_KEEP_BYTES);
+    trim_active_free(&mut free, &mut active, ACTIVE_SMALL_KEEP_BYTES, &mut retired);
+    assert!(retired.is_empty());
     assert_eq!(free.len(), 1);
     assert_eq!(free[0].buffer.size(), CHUNK, "warm 128 KiB chunk in free must survive");
     assert!(!active[0].recyclable, "larger 1 MiB active chunk must yield to warm 128 KiB chunk");
 
     // 2. `insert_free` in `SmallActive`: full `free = [128 KiB x 8]` (1 MiB) rejects a larger
-    //    512 KiB return without evicting any warm 128 KiB chunk.
+    //    512 KiB return without evicting any warm 128 KiB chunk, pushing the rejected chunk to `retired`.
     let mut full: Vec<Chunk> = (0..KEEP_CHUNKS).map(|_| Chunk::dummy(&device, CHUNK)).collect();
-    insert_free(&mut full, Chunk::dummy(&device, 512 << 10), State::SmallActive);
+    insert_free(&mut full, Chunk::dummy(&device, 512 << 10), State::SmallActive, &mut retired);
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].buffer.size(), 512 << 10);
     assert_eq!(full.len(), KEEP_CHUNKS, "rejected return must not evict a warm 128 KiB chunk");
     assert!(full.iter().all(|c| c.buffer.size() == CHUNK));
 }

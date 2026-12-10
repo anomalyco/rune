@@ -116,3 +116,46 @@ fn every_prefix_draws_or_falls_back_without_panicking() {
         false,
     );
 }
+
+#[test]
+fn add_note_reserves_budget_atomically_without_orphan_note_nodes() {
+    let new_parser = |max_items: usize| Parser {
+        d: StateDiagram {
+            title: None,
+            dir: Dir::Down,
+            states: Vec::new(),
+            edges: Vec::new(),
+            composites: Vec::new(),
+        },
+        ids: HashMap::new(),
+        composite_ids: HashMap::new(),
+        stack: Vec::new(),
+        mode: Mode::Reading,
+        pseudo_seq: 0,
+        styles: StyleSheet::default(),
+        max_items,
+        limit: None,
+    };
+
+    // Existing state A (1 item) + note (StateNode + Edge = 2 items) needs max_items >= 3.
+    // With max_items = 2 (1 slot free), add_note must fail up front without pushing __note_1.
+    let mut p = new_parser(2);
+    assert_eq!(p.ensure_state("A"), Some(0));
+    assert_eq!(p.add_note("A", Side::Right, "atomic"), None);
+    assert_eq!(p.d.states.len(), 1, "failed add_note must not leave an orphan __note_N state");
+    assert!(p.d.edges.is_empty());
+    assert!(matches!(p.limit, Some(ParseFail::ItemLimit { limit: 2, .. })));
+
+    // Unseen target B + note (target + __note_N + Edge = 3 items) with max_items = 2 must leave 0 items.
+    let mut p_new = new_parser(2);
+    assert_eq!(p_new.add_note("B", Side::Left, "atomic"), None);
+    assert!(p_new.d.states.is_empty(), "failed add_note must not partially insert unseen target");
+    assert!(p_new.ids.is_empty());
+    assert!(p_new.d.edges.is_empty());
+
+    // Exact-fit max_items = 3 succeeds atomically for unseen target + note + dotted edge.
+    let mut p_fit = new_parser(3);
+    assert_eq!(p_fit.add_note("B", Side::Left, "ok"), Some(()));
+    assert_eq!(p_fit.d.states.len(), 2);
+    assert_eq!(p_fit.d.edges.len(), 1);
+}

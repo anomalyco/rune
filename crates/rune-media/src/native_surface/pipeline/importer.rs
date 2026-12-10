@@ -727,7 +727,7 @@ impl SurfaceImporter {
         let (mut out, mut seen, mut seen_len) = (ImportResidency::default(), [0usize; 64], 0usize);
         if let Ok(pending) = self.pending_submit.try_lock() {
             for imp in pending.iter() {
-                let ptr = Arc::as_ptr(imp) as usize;
+                let ptr = Arc::as_ptr(imp).addr();
                 if seen[..seen_len].contains(&ptr) { continue; }
                 if seen_len < seen.len() { seen[seen_len] = ptr; seen_len += 1; }
                 let (bytes, planes) = imp.logical_plane_bytes();
@@ -739,7 +739,7 @@ impl SurfaceImporter {
         }
         let frame_gen = self.frame_gen.load(Ordering::Acquire);
         for entry in self.cache.values() {
-            let ptr = Arc::as_ptr(&entry.imported) as usize;
+            let ptr = Arc::as_ptr(&entry.imported).addr();
             if !seen[..seen_len].contains(&ptr) {
                 let (bytes, planes) = entry.imported.logical_plane_bytes();
                 out.allocated_bytes = out.allocated_bytes.saturating_add(bytes);

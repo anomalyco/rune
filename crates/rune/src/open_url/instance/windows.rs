@@ -126,10 +126,10 @@ impl Listener {
             unsafe { CloseHandle(pipe) };
             return None;
         };
-        let pipe_raw = pipe as usize;
+        let pipe_raw = pipe.addr();
         let stop_thread = Arc::clone(&stop);
         let spawned = std::thread::Builder::new().name("rune-instance".into()).spawn(move || {
-            serve(pipe_raw as HANDLE, timeout, &stop_thread, &on_launch, #[cfg(test)] on_reading.as_ref());
+            serve(std::ptr::without_provenance_mut(pipe_raw), timeout, &stop_thread, &on_launch, #[cfg(test)] on_reading.as_ref());
         });
         match spawned {
             Ok(thread) => Some(Self { stop, thread: Some(thread) }),
@@ -356,8 +356,9 @@ fn user_sid() -> String {
         let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), std::mem::size_of_val(&buf) as u32, &mut len) != 0;
         CloseHandle(token);
         if !ok { return String::new(); }
-        let sid = (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid;
-        let bytes = std::slice::from_raw_parts(sid as *const u8, GetLengthSid(sid) as usize);
+        let sid = (&raw const (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read();
+        if sid.is_null() { return String::new(); }
+        let bytes = std::slice::from_raw_parts(sid.cast_const().cast::<u8>(), GetLengthSid(sid) as usize);
         bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 }
@@ -708,7 +709,7 @@ pub(crate) fn raise_front() {
             let tool = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW != 0;
             let owned = !GetWindow(hwnd, GW_OWNER).is_null();
             if pid == GetCurrentProcessId() && IsWindowVisible(hwnd) != 0 && !tool && !owned {
-                *(found as *mut HWND) = hwnd;
+                *std::ptr::with_exposed_provenance_mut::<HWND>(found as usize) = hwnd;
                 return 0;
             }
             1
@@ -717,7 +718,7 @@ pub(crate) fn raise_front() {
     let mut found: HWND = std::ptr::null_mut();
     // SAFETY: the callback only writes `found`, which outlives the walk, front to back.
     unsafe {
-        EnumWindows(Some(each), &mut found as *mut HWND as LPARAM);
+        EnumWindows(Some(each), (&raw mut found).expose_provenance() as LPARAM);
         if found.is_null() {
             return;
         }
