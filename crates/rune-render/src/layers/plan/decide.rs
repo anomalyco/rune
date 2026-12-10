@@ -213,13 +213,21 @@ impl Planner {
                 // No texture that size can be made: drawn unisolated beats failing the frame.
                 static LOGGED: std::sync::atomic::AtomicBool =
                     std::sync::atomic::AtomicBool::new(false);
-                static EMITTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
+                thread_local! {
+                    static LAST_LISTENER_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+                }
                 let first_log = !LOGGED.load(std::sync::atomic::Ordering::Relaxed)
                     && !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed);
-                let first_emit = !EMITTED.load(std::sync::atomic::Ordering::Relaxed)
-                    && rune_core::diagnostic::has_listeners()
-                    && !EMITTED.swap(true, std::sync::atomic::Ordering::Relaxed);
+                let epoch = rune_core::diagnostic::listener_epoch();
+                let first_emit = epoch != 0
+                    && LAST_LISTENER_EPOCH.with(|last| {
+                        if last.get() == epoch {
+                            false
+                        } else {
+                            last.set(epoch);
+                            true
+                        }
+                    });
                 if first_log || first_emit {
                     let msg = format!(
                         "layer target {}x{} exceeds device max_texture_dimension_2d ({max_target}); drawing inline without layer isolation",
@@ -384,5 +392,103 @@ impl Planner {
             self.kept.swap_remove(oldest);
             self.moves.push(Move::Drop(Kept::Retained(oldest)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::NO_CLIP;
+
+    enum TestTarget {}
+
+    impl Describe for TestTarget {
+        fn held(&self) -> super::super::Held {
+            match *self {}
+        }
+    }
+
+    fn oversized_layer() -> Layer {
+        let rect = [0.0, 0.0, 256.0, 256.0];
+        Layer {
+            begin: 0,
+            end: 2,
+            parent: None,
+            edges: rect,
+            vis: rect,
+            clip: NO_CLIP,
+            limit: NO_CLIP,
+            fade: [0; 4],
+            opacity: 0.5,
+            blend: Blend::SourceOver,
+            blend_mode: rune_core::BlendMode::Normal,
+            blur: 0.0,
+            shader: None,
+            mask: None,
+            motion_blur: None,
+            motion_blur_reach: [0.0; 2],
+            scroll_fade_blur: None,
+            support: 0.0,
+            cache: None,
+            cached_hit: false,
+            planned: Planned::Inline,
+            turn: None,
+            free: false,
+            hw_bilinear: false,
+            frame: rect,
+            hole: [0.0; 4],
+        }
+    }
+
+    #[test]
+    fn inline_fallback_diagnostic_reemits_for_newly_installed_tap() {
+        let plan = [oversized_layer()];
+        let pools: Pools<'_, TestTarget> = Pools {
+            slots: &[],
+            retained: &[],
+            spare: &[],
+            bpp: 4,
+        };
+        let mut planner = Planner::default();
+        let tid = std::thread::current().id();
+
+        let first_seen = Arc::new(Mutex::new(Vec::new()));
+        let first_sink = Arc::clone(&first_seen);
+        let first_guard = rune_core::diagnostic::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid
+                && diag.code() == rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback
+            {
+                rune_core::sync::lock_unpoisoned(&first_sink).push(diag.message().to_owned());
+            }
+        });
+        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
+        assert_eq!(planner.dispositions[0], Disposition::Inline);
+        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
+        drop(first_guard);
+        assert_eq!(
+            rune_core::sync::lock_unpoisoned(&first_seen).len(),
+            1,
+            "first tap must receive ShaderLayerInlineFallback once",
+        );
+
+        let second_seen = Arc::new(Mutex::new(Vec::new()));
+        let second_sink = Arc::clone(&second_seen);
+        let second_guard = rune_core::diagnostic::tap_diagnostics(move |diag| {
+            if std::thread::current().id() == tid
+                && diag.code() == rune_core::diagnostic::DiagnosticCode::ShaderLayerInlineFallback
+            {
+                rune_core::sync::lock_unpoisoned(&second_sink).push(diag.message().to_owned());
+            }
+        });
+        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
+        planner.decide(&plan, &pools, 64 * 1024, true, 128, 128);
+        drop(second_guard);
+        assert_eq!(
+            rune_core::sync::lock_unpoisoned(&second_seen).len(),
+            1,
+            "newly installed tap must still receive ShaderLayerInlineFallback once",
+        );
     }
 }

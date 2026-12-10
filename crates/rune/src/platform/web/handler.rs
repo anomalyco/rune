@@ -194,7 +194,13 @@ impl ApplicationHandler<Wake> for Browser {
             }
             _ => {}
         }
-        if self.shared.quitting.load(Ordering::Acquire) { self.retire_primary_or_end(event_loop); return; }
+        if self.shared.quitting.load(Ordering::Acquire) {
+            self.retire_primary_or_end(event_loop);
+            if !event_loop.exiting() {
+                self.islands.drain_lost_devices(&mut self.shared_webgpu);
+            }
+            return;
+        }
         if self.lost_device(event_loop) || self.failed_shader(event_loop) { return; }
         if self.terminal.failed() {
             if matches!(event, Wake::App) {
@@ -315,6 +321,7 @@ impl ApplicationHandler<Wake> for Browser {
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         if self.islands.has_window(window_id) {
+            self.islands.drain_lost_devices(&mut self.shared_webgpu);
             self.islands.window_event(window_id, event, &self.proxy);
             if self.islands.should_exit_loop() { event_loop.exit(); }
             return;

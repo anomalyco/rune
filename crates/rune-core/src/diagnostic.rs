@@ -22,7 +22,7 @@
 
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::sync::lock_unpoisoned;
@@ -474,6 +474,10 @@ impl Registry {
         }
     }
 
+    fn bump_epoch(&self) {
+        LISTENER_EPOCH.fetch_add(1, Ordering::Release);
+    }
+
     fn sync_count(&self) {
         let count = usize::from(self.hook.is_some()) + self.taps.len();
         ACTIVE_LISTENERS.store(count, Ordering::Release);
@@ -481,6 +485,7 @@ impl Registry {
 }
 
 static ACTIVE_LISTENERS: AtomicUsize = AtomicUsize::new(0);
+static LISTENER_EPOCH: AtomicU64 = AtomicU64::new(0);
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
 
 thread_local! {
@@ -542,6 +547,7 @@ fn install_hook(hook: HookFn) {
     let previous = {
         let mut reg = lock_unpoisoned(&REGISTRY);
         let prev = reg.hook.replace(sink);
+        reg.bump_epoch();
         reg.sync_count();
         prev
     };
@@ -587,6 +593,7 @@ fn push_tap(hook: HookFn) -> DiagnosticGuard {
         }
         reg.next_id = id;
         reg.taps.push((id, sink));
+        reg.bump_epoch();
         reg.sync_count();
         id
     };
@@ -633,6 +640,17 @@ pub fn has_listeners() -> bool {
     ACTIVE_LISTENERS.load(Ordering::Acquire) != 0
 }
 
+/// Returns a non-zero generation counter while at least one diagnostic listener is active, or `0`
+/// when none are installed. Increments when a hook or tap installs or deduplication resets so hot
+/// paths can skip formatting once emitted for the current listener set.
+#[doc(hidden)]
+pub fn listener_epoch() -> u64 {
+    if ACTIVE_LISTENERS.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    LISTENER_EPOCH.load(Ordering::Acquire)
+}
+
 fn normalize_window(window: Option<&str>) -> Option<String> {
     window
         .map(str::trim)
@@ -655,6 +673,7 @@ pub fn reset_code(code: DiagnosticCode) {
     for (_, sink) in &mut reg.taps {
         sink.dedup.clear_code(code);
     }
+    reg.bump_epoch();
 }
 
 /// Clears per-sink deduplication entries matching `window` for `code` (and un-mutes the code if
@@ -674,6 +693,7 @@ pub fn reset_code_for_window(code: DiagnosticCode, window: Option<&str>) {
     for (_, sink) in &mut reg.taps {
         sink.dedup.clear_window_code(code, normalized.as_deref());
     }
+    reg.bump_epoch();
 }
 
 /// Emits a structured runtime diagnostic to the installed [`on_diagnostic`] hook and any active

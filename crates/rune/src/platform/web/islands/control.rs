@@ -8,12 +8,28 @@ use super::IslandManager;
 impl IslandManager {
     /// Drains pending device/context losses on mounted islands and emits `GpuDeviceLost` with each
     /// island's window key (ignoring terminal uncaptured errors already reported as `GpuUncapturedError`).
+    /// Only clears `shared_webgpu` when the lost device matches the shared WebGPU device, leaving it
+    /// intact when an independent island loses its own dedicated device.
     pub(in crate::platform::web) fn drain_lost_devices(&mut self, shared_webgpu: &mut Option<crate::render::Gpu>) {
         for slot in &self.slots {
             let Some(loss) = slot.lost.borrow_mut().take() else { continue };
-            if loss.is_device_loss() && !loss.is_webgl() { *shared_webgpu = None; }
-            let key = slot.running.borrow().as_ref().map(|r| r.window_key.clone())
-                .or_else(|| slot.pending.as_ref().map(|p| p.window_key.clone()));
+            let (key, matches_shared) = {
+                let running = slot.running.borrow();
+                let key = running
+                    .as_ref()
+                    .map(|r| r.window_key.clone())
+                    .or_else(|| slot.pending.as_ref().map(|p| p.window_key.clone()));
+                let matches_shared = shared_webgpu.as_ref().is_some_and(|shared| {
+                    running
+                        .as_ref()
+                        .and_then(|r| r.draw.gpu())
+                        .is_some_and(|side| side.gpu.device == shared.device)
+                });
+                (key, matches_shared)
+            };
+            if loss.is_device_loss() && !loss.is_webgl() && matches_shared {
+                *shared_webgpu = None;
+            }
             loss.emit_diagnostic(key.as_deref());
         }
     }

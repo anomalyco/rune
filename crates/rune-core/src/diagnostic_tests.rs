@@ -566,3 +566,27 @@ fn reset_code_for_window_unmutes_recovered_window_without_clearing_sibling_dedup
     assert_eq!(last.window(), Some("main"));
     assert_eq!(last.message(), "resize-1");
 }
+
+#[test]
+fn listener_epoch_advances_on_new_taps_hooks_and_resets() {
+    let _lock = lock_unpoisoned(&GLOBAL_HOOK_LOCK);
+    let (_seen1, guard1) = collect_current_thread();
+    let e1 = listener_epoch();
+    assert_ne!(e1, 0, "active tap must yield non-zero listener epoch");
+
+    let (_seen2, guard2) = collect_current_thread();
+    let e2 = listener_epoch();
+    assert!(e2 > e1, "installing a second tap must advance listener epoch ({e2} > {e1})");
+
+    on_diagnostic(|_| {});
+    let e3 = listener_epoch();
+    assert!(e3 > e2, "installing a process hook must advance listener epoch ({e3} > {e2})");
+    clear_diagnostic_hook();
+
+    reset_code(DiagnosticCode::ShaderLayerInlineFallback);
+    let e4 = listener_epoch();
+    assert!(e4 > e3, "reset_code must advance listener epoch ({e4} > {e3})");
+
+    drop(guard2);
+    drop(guard1);
+}
