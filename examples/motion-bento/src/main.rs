@@ -80,7 +80,8 @@ impl PresentTelemetry {
             return None;
         }
         let mut sorted: Vec<f64> = self.recent_ms.iter().copied().collect();
-        sorted.sort_by(f64::total_cmp);
+        // `total_cmp` ties only bit-identical values, so an unstable sort orders them the same.
+        sorted.sort_unstable_by(f64::total_cmp);
         let at = |p: f64| sorted[((sorted.len() - 1) as f64 * p).round() as usize];
         Some((at(0.5), at(0.95)))
     }

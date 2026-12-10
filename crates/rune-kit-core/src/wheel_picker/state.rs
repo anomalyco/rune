@@ -689,5 +689,11 @@ fn starts_with_lowercase(label: &str, needle: &str) -> bool {
     {
         return prefix.eq_ignore_ascii_case(needle.as_bytes());
     }
-    label.to_lowercase().starts_with(needle)
+    // Fold char by char instead of lowering a copy of every label; only `Σ` lowers by context
+    // (a final `ς`), so a label holding it keeps the allocating `str::to_lowercase`.
+    if label.contains('Σ') {
+        return label.to_lowercase().starts_with(needle);
+    }
+    let mut folded = label.chars().flat_map(char::to_lowercase);
+    needle.chars().all(|n| folded.next() == Some(n))
 }

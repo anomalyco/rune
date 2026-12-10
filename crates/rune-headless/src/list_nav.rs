@@ -210,9 +210,20 @@ pub fn type_select<'a>(
         if l.is_ascii() && needle.is_ascii() {
             l.len() >= needle.len() && l.as_bytes()[..needle.len()].eq_ignore_ascii_case(needle.as_bytes())
         } else {
-            l.to_lowercase().starts_with(needle)
+            lowercase_starts_with(l, needle)
         }
     })
+}
+
+/// `label.to_lowercase().starts_with(needle)` without lowering a copy of `label`: chars fold
+/// one at a time and the scan stops at the first mismatch. Only `Σ` lowers by context (a final
+/// `ς`), so a label holding it takes the allocating [`str::to_lowercase`] path.
+pub(crate) fn lowercase_starts_with(label: &str, needle: &str) -> bool {
+    if label.contains('Σ') {
+        return label.to_lowercase().starts_with(needle);
+    }
+    let mut folded = label.chars().flat_map(char::to_lowercase);
+    needle.chars().all(|n| folded.next() == Some(n))
 }
 
 #[cfg(test)]

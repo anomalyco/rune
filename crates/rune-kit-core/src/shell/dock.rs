@@ -171,21 +171,36 @@ impl<Id: PartialEq> DockRuntime<Id> {
     }
 }
 
-#[derive(Default)]
-struct DockMap(HashMap<(String, TypeId), Rc<dyn Any>>);
+/// One map per dock id type: the runtime slot is keyed by `DockMap<Id>`'s type, so a lookup
+/// borrows `key` as `&str` with no owned `(String, TypeId)` key and no `dyn Any` downcast.
+struct DockMap<Id>(HashMap<String, Rc<DockRuntime<Id>>>);
+
+impl<Id> Default for DockMap<Id> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
 
 fn kept_runtime<Id: PartialEq + 'static>(key: &str) -> Rc<DockRuntime<Id>> {
-    if rune::current_runtime_id() == 0 { return Rc::new(DockRuntime::new()); }
-    let map_key = (key.to_owned(), TypeId::of::<Id>());
-    let slot = rune::runtime_slot(DockMap::default, None);
+    if rune::current_runtime_id() == 0 {
+        return Rc::new(DockRuntime::new());
+    }
+    let slot = rune::runtime_slot(DockMap::<Id>::default, None);
     let mut guard = slot.borrow_mut();
     let map = &mut guard.0;
-    if map.len() >= KEPT_DOCKS && !map.contains_key(&map_key) {
-        map.retain(|_, v| Rc::strong_count(v) > 1);
-        if map.len() >= KEPT_DOCKS { map.clear(); }
+    // Every build looks its dock up: a hit borrows `key` and never allocates one.
+    if let Some(hit) = map.get(key) {
+        return Rc::clone(hit);
     }
-    let entry = map.entry(map_key).or_insert_with(|| Rc::new(DockRuntime::<Id>::new()) as Rc<dyn Any>);
-    Rc::clone(entry).downcast::<DockRuntime<Id>>().unwrap_or_else(|_| Rc::new(DockRuntime::new()))
+    if map.len() >= KEPT_DOCKS {
+        map.retain(|_, v| Rc::strong_count(v) > 1);
+        if map.len() >= KEPT_DOCKS {
+            map.clear();
+        }
+    }
+    let created = Rc::new(DockRuntime::new());
+    map.insert(key.to_owned(), Rc::clone(&created));
+    created
 }
 
 fn resolve_pointer_target<Id: Clone + PartialEq>(

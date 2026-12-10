@@ -12,6 +12,7 @@ mod scenes;
 mod tests;
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 use rune::compose::{Compositor, Frame, is_glyph};
 use rune::render::{Instance, KIND_LAYER, KIND_LAYER_END, KIND_RECT};
@@ -28,6 +29,9 @@ use scenes::{Live, PrimCx, prim};
 
  const SRC_MASK: u32 = 0;
 const SRC_NODE: u32 = 1;
+
+/// Fast unkeyed hashing for the per-frame anchor maps: internal scene and node ids, never input.
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
 #[derive(Clone, Copy)]
 enum Anchor {
@@ -348,9 +352,10 @@ impl Compositor<Lab> for LabGfx {
         let mut lit_runs: Vec<LitRun> = Vec::new();
         let mut prims: Vec<Prim> = Vec::new();
         let mut first_lit: Option<usize> = None;
-        let mut first: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut last: HashMap<(usize, u8), usize> = HashMap::new();
-        let mut top: HashMap<usize, usize> = HashMap::new();
+        // Hashed once or twice per instance per frame on small internal keys no input picks.
+        let mut first: FxMap<(usize, u8), usize> = FxMap::default();
+        let mut last: FxMap<(usize, u8), usize> = FxMap::default();
+        let mut top: FxMap<usize, usize> = FxMap::default();
         let mut stage_fill = [0.0, 0.0, 0.0, 1.0];
         let needs_mask = lays.iter().any(|l| l.layer.source.is_some_and(|s| s.slot == SRC_MASK));
         // This demo owns a different effect graph: it splits glyphs from their backgrounds
@@ -447,7 +452,13 @@ impl Compositor<Lab> for LabGfx {
             ops.push((pos, Op::Fx(layers.len())));
             layers.push(l.layer.reduced(s.reduced));
         }
-        ops.sort_by_key(|o| o.0);
+        // `Blit` is pushed before every `Fx(i)`, and those in rising `i`: ranking them in that
+        // push order makes the unstable sort match the stable one exactly.
+        let rank = |op: &Op| match *op {
+            Op::Fx(i) => i + 1,
+            Op::Blit | Op::Ui => 0,
+        };
+        ops.sort_unstable_by_key(|o| (o.0, rank(&o.1)));
         ops.push((main.len(), Op::Ui));
 
         // ---- upload and draw

@@ -8,6 +8,7 @@
 mod tests;
 
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -21,6 +22,9 @@ use crate::gags::{Anchor, FLUSH_SECONDS, Gags, In, SRC_NODE, Targets};
 use crate::ui::{mark_material, mark_node, mat, node};
 
 const HDR: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+
+/// Fast unkeyed hashing for the per-frame anchor maps: internal node ids, never input.
+type FxMap<K, V> = HashMap<K, V, BuildHasherDefault<rune_motion::Fx>>;
 
 // ---------------------------------------------------------------- GPU resources
 
@@ -443,8 +447,9 @@ impl Compositor<Cursed> for Gfx {
         let mut main: Vec<Instance> = Vec::with_capacity(inst.len());
         let (mut base, mut text, mut nodel, mut top) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut prims: Vec<Prim> = Vec::new();
-        let mut first: HashMap<u16, usize> = HashMap::new();
-        let mut last: HashMap<u16, usize> = HashMap::new();
+        // Hashed once or twice per instance per frame on small internal keys no input picks.
+        let mut first: FxMap<u16, usize> = FxMap::default();
+        let mut last: FxMap<u16, usize> = FxMap::default();
         // This demo owns a different effect graph: it splits glyphs from their backgrounds
         // and inserts effects between individual nodes. Preserve its existing flattened
         // opacity semantics until that graph can composite an entire scope after lighting.
@@ -523,7 +528,13 @@ impl Compositor<Cursed> for Gfx {
             ops.push((pos, Op::Fx(layers.len())));
             layers.push(l.layer);
         }
-        ops.sort_by_key(|o| o.0);
+        // `Blit` is pushed before every `Fx(i)`, and those in rising `i`: ranking them in that
+        // push order makes the unstable sort match the stable one exactly.
+        let rank = |op: &Op| match *op {
+            Op::Fx(i) => i + 1,
+            Op::Blit => 0,
+        };
+        ops.sort_unstable_by_key(|o| (o.0, rank(&o.1)));
         self.max_layers = self.max_layers.max(layers.len());
 
         // ---- upload and draw
