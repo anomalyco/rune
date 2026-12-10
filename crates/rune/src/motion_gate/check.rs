@@ -11,9 +11,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
-use std::sync::Arc;
-
-use crate::ElementInfo;
 
 mod commits;
 mod evidence;
@@ -27,7 +24,9 @@ pub(super) mod overlap;
 pub mod paint;
 mod painted;
 pub mod raster;
+mod recording;
 mod regions;
+mod rules;
 mod scroll;
 pub(super) mod series;
 
@@ -35,53 +34,10 @@ pub use evidence::dump;
 #[cfg(any(not(target_arch = "wasm32"), feature = "png"))]
 pub use evidence::sheet;
 pub use handovers::Handover;
+pub use recording::{Recording, Snap, Track};
+pub use rules::{RULES, Rule, rule};
 pub use scroll::ScrollSample;
 use paint::Paint;
-
-/// One finding kind, its threshold and what it means. The checker reads its numbers from here.
-pub struct Rule {
-    pub kind: &'static str,
-    pub threshold: f32,
-    pub means: &'static str,
-}
-
-pub const RULES: &[Rule] = &[
-    Rule { kind: "pop-in", threshold: 0.5, means: "mounts at or above this opacity, at full size, with no fade, growth or scale (and no ancestor transitioning)" },
-    Rule { kind: "pop-out", threshold: 0.5, means: "unmounts at or above this opacity: it vanished instead of leaving" },
-    Rule { kind: "cut-exit", threshold: 0.05, means: "unmounts above this opacity, below pop-out's: a fade cut short" },
-    Rule { kind: "bad-handover", threshold: 2.0, means: "a recorded matched handover whose target was not born on the same frame, within this many pt of the source's last drawn rect, or at its opacity" },
-    Rule { kind: "jump", threshold: 2.0, means: "an edge moves at least this many pt in one frame between still frames, where it shows (its visible part, or what it holds that shows, moves with it, or it brings what it holds into view with no input)" },
-    Rule { kind: "step-snap", threshold: 3.0, means: "a visible edge steps at least this many pt in one frame from rest with no user input, even when followed by settle frames" },
-    Rule { kind: "excursion", threshold: 2.0, means: "a visible element's screen-space vertical center travels out and back by at least this many pt within 2 s with no user input (total variation minus net displacement)" },
-    Rule { kind: "ink-overlap", threshold: 0.15, means: "two non-ancestor visible ink leaves not sharing a MotionIntent::COMPOSITE ancestor overlap by more than this share of the smaller leaf" },
-    Rule { kind: "scroll-fight", threshold: 2.0, means: "a pinned scroll's offset moves against its content extent or reverses by at least this many pt within 0.5 s with no user scroll" },
-    Rule { kind: "transient-dwell", threshold: 0.12, means: "a visible element or its words appear and vanish or change again in under this many seconds with no user input" },
-    Rule { kind: "invariant", threshold: 0.0, means: "a declarative motion invariant supplied by the app failed on one or more frames" },
-    Rule { kind: "offset-jump", threshold: 2.0, means: "a jump of a scroll's content: every row in it moved by the same delta in one frame" },
-    Rule { kind: "appear-then-jump", threshold: 2.0, means: "mounts, then moves at least this many pt on its next frame" },
-    Rule { kind: "jerk", threshold: 10.0, means: "a moving edge's per-frame step changes by more than this many pt from one frame to the next" },
-    Rule { kind: "stop-start", threshold: 3.0, means: "a travelling edge rests (under 0.5 s) and sets off again the same way this many times in 2 s, with no input but data arriving: it moves in kicks, not one glide" },
-    Rule { kind: "reversal", threshold: 1.0, means: "a travelling edge heads this many pt the wrong way and turns back, with no input mid-flight (one monotonic path)" },
-    Rule { kind: "overshoot", threshold: 1.0, means: "passes where it comes to rest by this many pt (bounce 0)" },
-    Rule { kind: "jiggle", threshold: 1.0, means: "an edge reverses twice or more within one motion, over at least this many pt" },
-    Rule { kind: "pixel-jitter", threshold: 0.25, means: "a stationary element's painted box or glyph quads shifted while its unsnapped exact rect held still (ignoring <= 1 px glyph snaps on stationary text labels), or its exact rect jittered out and back by at least this many device px" },
-    Rule { kind: "text-swap", threshold: 0.5, means: "a text element's words change in one frame at or above this opacity, with no roll or crossfade (streaming text excepted)" },
-    Rule { kind: "fade-snap", threshold: 0.5, means: "a mounted element's opacity steps by at least this in one frame: it blinks on or off instead of fading" },
-    Rule { kind: "flicker", threshold: 0.3, means: "opacity dips by at least this much and comes back within 0.3 s, or an element vanishes and comes back at its place" },
-    Rule { kind: "faint", threshold: 0.25, means: "geometry checks skip frames fainter than this opacity: a row fading out can't be seen to lurch" },
-    Rule { kind: "load-motion", threshold: 1.0, means: "a row that loaded with the view moves or fades by more than this after its first frame (no animation on load)" },
-    Rule { kind: "never-settles", threshold: 0.05, means: "still changing by more than this in the last half second of the run, long after the last input (loops excepted)" },
-    Rule { kind: "loop-jump", threshold: 0.03, means: "a loop's phase steps this many periods off its usual step in one frame: it restarted or skipped (a remount, or a new loop where one was running)" },
-    Rule { kind: "wakes-after-end", threshold: 1.0, means: "still asking for frames this many seconds after the cell's motion ended (a run that finished)" },
-    Rule { kind: "lands-unseen", threshold: 40.0, means: "travels at least this many pt in plain view, then its clip cuts it from view in one frame where it rests: it flew somewhere you can't see" },
-    Rule { kind: "remount", threshold: 2.0, means: "words start leaving while the same words mount elsewhere within this many frames: one thing fades out at its old place as its copy fades in (its row lost its key)" },
-    Rule { kind: "unpinned", threshold: 2.0, means: "a scroll pinned to its end has its content's bottom this many pt below the viewport with no input since: it stopped following" },
-    Rule { kind: "scroll-commit", threshold: 0.25, means: "the app ran its view (its `poll`, a handler or a layout read) on 6 or more of a scroll's frames and at least this share of them: a scroll needs no commit, so each one is a frame's whole view rebuilt mid-gesture" },
-    Rule { kind: "snap", threshold: 1.0, means: "a painted property steps by at least this in one frame between frames that hold still, with no input, `Tx::instant` commit or mark asking for it: a colour by OKLab ΔE 0.08 (weighted by the area that shows and its opacity), a corner by 3 pt, a blur by 2 pt, a border by 1 pt, a new image, or two surfaces trading places (z-order). `(pixels)`: a region of the composited window, where no element changed" },
-    Rule { kind: "flash", threshold: 0.5, means: "a painted property (or a region of the window) steps out by at least this and comes at least halfway back within 0.4 s, or drifts out and snaps back: a surface that drops out for a frame, or blinks before what replaces it fades in" },
-    Rule { kind: "changes-twice", threshold: 0.25, means: "a painted property (or region) changes, rests from 2 frames to this many seconds, then carries on the same way with no input between: one change landed as two" },
-    Rule { kind: "twice", threshold: 0.0, means: "two siblings share one key (Rune's `#dup`), so one thing shows twice, as an optimistic copy beside the server's" },
-];
 
 /// Isolate controls draw no words: appending inside an isolate still grows the same text.
 fn starts_with_words(text: &str, prefix: &str) -> bool {
@@ -106,10 +62,6 @@ fn ticks(old: &str, new: &str) -> bool {
     shape(old) == shape(new)
 }
 
-pub fn rule(kind: &str) -> f32 {
-    RULES.iter().find(|r| r.kind == kind).map_or(f32::INFINITY, |r| r.threshold)
-}
-
 const EXITING: u8 = 1;
 const SCROLLING: u8 = 2;
 const GROWING: u8 = 4;
@@ -120,217 +72,6 @@ pub(super) const BUTTON: u8 = 64;
 /// It or something inside it paints (a fill, words, or a leaf such as an icon) at an opacity
 /// that shows. Without it an opacity change draws nothing.
 pub(super) const INK: u8 = 128;
-
-#[derive(Clone, Copy, Debug)]
-pub struct Snap {
-    pub rect: [f32; 4],
-    pub vis: [f32; 4],
-    /// Tight laid-out ink bounds for text leaves, clipped to `vis`, when present.
-    pub text_rect: Option<[f32; 4]>,
-    pub op: f32,
-    pub scale: f32,
-    pub flags: u8,
-    /// A loop's phase (0 to 1); NaN without one.
-    pub phase: f32,
-    /// How far scrolling carries it, x and y ([`ElementInfo::scrolled`]).
-    pub scrolled: [f32; 2],
-}
-
-pub struct Track {
-    pub path: String,
-    pub parent: Option<usize>,
-    pub role: &'static str,
-    /// Frame index → presented state, for the frames it was mounted (sorted).
-    pub frames: Vec<(usize, Snap)>,
-    pub text: Option<String>,
-    /// Its words each time they changed, from the frame they showed.
-    pub words: Vec<(usize, String)>,
-    /// A field's own words each time they changed (typed, pasted, set or cleared), which
-    /// `words` leaves out.
-    pub edits: Vec<(usize, String)>,
-    /// What it painted on each of `frames` (empty when the recording has no paint).
-    pub paint: Vec<Option<Paint>>,
-}
-
-impl Track {
-    pub(super) fn at(&self, k: usize) -> Option<&Snap> {
-        self.frames.binary_search_by_key(&k, |f| f.0).ok().map(|i| &self.frames[i].1)
-    }
-
-    /// What it painted on frame `k`.
-    pub fn paint_at(&self, k: usize) -> Option<&Paint> {
-        let i = self.frames.binary_search_by_key(&k, |f| f.0).ok()?;
-        self.paint.get(i)?.as_ref()
-    }
-}
-
-#[derive(Default)]
-pub struct Recording {
-    pub size: (f32, f32),
-    pub hz: f64,
-    pub tracks: Vec<Track>,
-    index: HashMap<String, usize>,
-    /// Frames an input or a scripted event landed on, with what it was. One named `event…` is
-    /// data arriving, not a hand on the app: it doesn't let a pinned scroll go (see `unpinned`).
-    pub inputs: Vec<(usize, String)>,
-    /// Frames sampled so far.
-    pub frames: usize,
-    /// Frames before this are the settled start: what's mounted there loaded with the view.
-    pub start: usize,
-    /// Frames at which the view loaded content that must arrive still (see `load-motion`).
-    pub loads: Vec<usize>,
-    /// Per frame: whether the runtime wanted another.
-    pub awake: Vec<bool>,
-    /// The frame the cell's motion ended on (see `wakes-after-end`).
-    pub quiet_from: Option<usize>,
-    /// The app rolls its live numbers, so a count or a clock ticking in place ("9s" → "10s") is
-    /// a `text-swap` too. By default a tick passes.
-    pub counts_roll: bool,
-    /// Per frame [`super::Run`] stepped: whether a viewport scrolled, and the app's reasons
-    /// for the view to run again (`CommitWhy` bits: its `poll`, a handler, a layout read).
-    scrolled: Vec<(bool, u16)>,
-    /// Per frame: a commit landed at once (`Tx::instant`), so what it changed steps by design.
-    pub instant: Vec<bool>,
-    /// Per frame: the composited window in cells ([`raster`]), shared while it's unchanged.
-    pub grids: Vec<Option<Arc<raster::Grid>>>,
-    /// Per frame: the box (x y w h, points) of the tooltip Rune drew for `El::help`, which
-    /// shows and hides at once after a rest, as AppKit's does.
-    pub tips: Vec<Option<[f32; 4]>>,
-    /// `El::matched` handovers recorded during the run.
-    pub handovers: Vec<Handover>,
-    /// Per frame: vertical scroll viewport snapshots.
-    pub scroll_tracks: Vec<Vec<ScrollSample>>,
-    /// Per frame: wall/CPU frame time in milliseconds (for `CellMetrics::hitch_ms_per_s`).
-    pub frame_cpu_ms: Vec<f32>,
-    /// App-supplied invariant failures `(first_frame, element, detail, extra_frames)`.
-    invariants: Vec<(usize, String, String, usize)>,
-}
-
-impl Recording {
-    pub fn new(size: (f32, f32), hz: f64) -> Self {
-        Recording { size, hz, ..Default::default() }
-    }
-
-    /// The frame just run: `scrolling` while a viewport moved, `why` its commits' reasons.
-    pub(crate) fn commits(&mut self, scrolling: bool, why: u16) {
-        use crate::runtime::CommitWhy as W;
-        self.scrolled.push((scrolling, why & (W::POLL | W::INPUT | W::LAYOUT | W::READ)));
-        self.instant.push(why & W::INSTANT != 0);
-    }
-
-    /// The frame just sampled's composited window.
-    pub fn grid(&mut self, grid: Option<Arc<raster::Grid>>) {
-        self.grids.resize(self.frames.saturating_sub(1), None);
-        self.grids.push(grid);
-    }
-
-    /// Records the scroll viewport snapshots for the frame just sampled.
-    pub fn scroll_samples(&mut self, samples: Vec<ScrollSample>) {
-        self.scroll_tracks.resize_with(self.frames.saturating_sub(1), Vec::new);
-        self.scroll_tracks.push(samples);
-    }
-
-    fn track(&mut self, path: &str, parent: Option<usize>) -> usize {
-        if let Some(&i) = self.index.get(path) {
-            return i;
-        }
-        let i = self.tracks.len();
-        self.tracks.push(Track { path: path.to_owned(), parent, role: "group", frames: Vec::new(), text: None, words: Vec::new(), edits: Vec::new(), paint: Vec::new() });
-        self.index.insert(path.to_owned(), i);
-        i
-    }
-
-    pub fn input(&mut self, what: impl Into<String>) {
-        self.inputs.push((self.frames, what.into()));
-    }
-
-    /// Checks a declarative invariant on the most recently sampled frame, recording an
-    /// `"invariant"` finding when `!ok` (coalescing repeated failures of the same `(element, detail)`).
-    pub fn assert_invariant(&mut self, element: impl Into<String>, ok: bool, detail: impl Into<String>) {
-        if ok {
-            return;
-        }
-        let frame = self.frames.saturating_sub(1);
-        let (element, detail) = (element.into(), detail.into());
-        if let Some(prev) = self.invariants.iter_mut().find(|x| x.1 == element && x.2 == detail) {
-            prev.3 += 1;
-        } else {
-            self.invariants.push((frame, element, detail, 0));
-        }
-    }
-
-    /// Takes one frame of the element tree.
-    pub fn sample(&mut self, els: &[ElementInfo]) {
-        self.sample_with(els, None);
-    }
-
-    /// Takes one frame of the element tree and what each element painted, by path and whether
-    /// it's leaving (`Runtime::paints`).
-    pub(crate) fn sample_with(&mut self, els: &[ElementInfo], paints: Option<&crate::runtime::HashMap<(String, bool), Paint>>) {
-        let k = self.frames;
-        self.frames += 1;
-        // An element exiting beside a live one at the same path (a key re-added mid-exit) is
-        // its own track.
-        let live: HashSet<&str> = els.iter().filter(|e| !e.exiting).map(|e| e.path.as_str()).collect();
-        let mut ids = vec![usize::MAX; els.len()];
-        // Children follow their parent, so one pass from the end carries ink up the tree.
-        let mut ink = vec![false; els.len()];
-        let mut parent_of = vec![false; els.len()];
-        for e in els {
-            if let Some(p) = e.parent.filter(|&p| p < els.len()) { parent_of[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate().rev() {
-            let paints = e.fill.a > 0.01 || e.text.as_deref().is_some_and(|t| !t.is_empty()) || !parent_of[i];
-            ink[i] |= paints && e.opacity > 0.02;
-            if ink[i] && let Some(p) = e.parent.filter(|&p| p < els.len()) { ink[p] = true; }
-        }
-        for (i, e) in els.iter().enumerate() {
-            let path = if e.exiting && live.contains(e.path.as_str()) { format!("{} (leaving)", e.path) } else { e.path.clone() };
-            let parent = e.parent.and_then(|p| ids.get(p).copied()).filter(|&p| p != usize::MAX);
-            let t = self.track(&path, parent);
-            ids[i] = t;
-            let mut flags = 0;
-            if e.exiting { flags |= EXITING }
-            if e.scrolling { flags |= SCROLLING }
-            if e.in_growing_row || e.revealing { flags |= GROWING }
-            if e.live_intent != 0 { flags |= LIVE }
-            if e.virtual_extent { flags |= VIRTUAL }
-            if e.role == "text" { flags |= TEXT }
-            if e.role == "button" { flags |= BUTTON }
-            if ink[i] { flags |= INK }
-            let track = &mut self.tracks[t];
-            if track.frames.last().is_some_and(|f| f.0 == k) {
-                continue; // a duplicate path this frame: keep the first
-            }
-            track.parent = parent.or(track.parent);
-            track.role = e.role;
-            if track.text.is_none() { track.text = e.text.clone().filter(|t| !t.is_empty()); }
-            // A field's words change as they're typed (a link's words are its own).
-            if let Some(words) = e.text.as_deref().filter(|t| !t.is_empty() && (!e.focusable || e.role == "link"))
-                && track.words.last().is_none_or(|w| w.1 != words)
-            {
-                track.words.push((k, words.to_owned()));
-            }
-            if e.focusable && e.role != "link" {
-                let words = e.text.as_deref().unwrap_or("");
-                if track.edits.last().map_or(!words.is_empty(), |w| w.1 != words) { track.edits.push((k, words.to_owned())); }
-            }
-            let text_rect = e.text_size.and_then(|[tw, th]| {
-                if tw <= 0.0 || th <= 0.0 { return None; }
-                let iw = (e.rect[2] - e.inset[0] - e.inset[2]).max(0.0);
-                let ih = (e.rect[3] - e.inset[1] - e.inset[3]).max(0.0);
-                let raw = [e.rect[0] + e.inset[0], e.rect[1] + e.inset[1], tw.min(iw), th.min(ih)];
-                let clipped = painted::meet(&raw, &e.visible);
-                (area(&clipped) > 0.0).then_some(clipped)
-            });
-            track.frames.push((k, Snap { rect: e.rect, vis: e.visible, text_rect, op: e.opacity, scale: e.scale, flags, phase: e.loop_phase.map_or(f32::NAN, |p| p as f32), scrolled: e.scrolled }));
-            if let Some(paints) = paints {
-                track.paint.resize(track.frames.len() - 1, None);
-                track.paint.push(paints.get(&(e.path.clone(), e.exiting)).cloned());
-            }
-        }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Finding {
