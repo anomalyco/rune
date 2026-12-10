@@ -26,14 +26,14 @@ impl TextEdit {
     /// secure field inserts nothing.
     #[inline]
     pub fn replace_with_pill(&mut self, range: Range<usize>, id: impl Into<String>, label: &str) {
+        if self.secure || label.is_empty() {
+            return;
+        }
         self.replace_with_pill_inner(range, id.into(), label);
     }
 
     fn replace_with_pill_inner(&mut self, range: Range<usize>, id: String, label: &str) {
         let label: String = label.chars().map(|c| if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') { ' ' } else { c }).collect();
-        if self.secure || label.is_empty() {
-            return;
-        }
         self.sync_invariants();
         // The pill replaces one range: extra carets would be left pointing into it.
         self.clear_extra_carets();
