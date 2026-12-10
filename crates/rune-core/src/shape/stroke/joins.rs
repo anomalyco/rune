@@ -141,8 +141,8 @@ pub(super) fn arc_steps(r: f64, sweep: f64) -> usize {
 }
 
 /// Returns the `f32` unit-in-the-last-place (ULP) spacing at `max_abs`, used to pad dash
-/// clustering and force snapped-world re-triangulation whenever `f32` quantization can visibly
-/// shift world-space boundary edges.
+/// clustering so pieces separated by less than `2 * coord_ulp` union together before snapped-world
+/// triangulation.
 #[inline]
 pub(super) fn f32_ulp_at(max_abs: f64) -> f64 {
     if !max_abs.is_finite() || max_abs <= 0.0 {

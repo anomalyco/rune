@@ -46,9 +46,6 @@ pub const MAX_STROKE_COORD: f32 = 16_777_216.0;
 const GEOM_EPS: f64 = 1e-9;
 /// Distance epsilon for walking dash intervals along `f64` polyline edges.
 const DASH_EPS: f64 = 1e-12;
-/// World-space `f32` ULP threshold above which fallback contours always re-triangulate on
-/// snapped world `f32` vertices so quantization cannot push neighboring dashes into overlap.
-const SNAPPED_RETRIANGULATE_ULP: f64 = 1e-4;
 
 /// Triangle buffer returned by [`expand_stroke`]: vertices and `(indices, aa_edge_mask)` pairs.
 type ExpandedTriangles = (Vec<[f32; 2]>, Vec<([usize; 3], u32)>);
@@ -367,12 +364,11 @@ fn expand_stroke_into_impl(
                     append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
                     return true;
                 }
-                let contours = convert_piece_contours(
+                let raw = expand_piece_contours(
                     &scratch.local, closed, [1.0, 0.0], hw, style.cap, style.join, miter_limit,
                 );
-                if !contours.is_empty() {
-                    let (local_verts, tris) = triangulate_compound(&contours, FillRule::NonZero);
-                    append_verified_world_mesh(&local_verts, &tris, anchor, coord_ulp, out_verts, out_tris);
+                if !raw.is_empty() {
+                    let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
                 }
                 false
             }
@@ -386,12 +382,11 @@ fn expand_stroke_into_impl(
                         append_direct_world_mesh(&scratch.ribbon.verts, &scratch.ribbon.tris, out_verts, out_tris);
                         return true;
                     }
-                    let contours = convert_piece_contours(
+                    let raw = expand_piece_contours(
                         pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
                     );
-                    if !contours.is_empty() {
-                        let (local_verts, tris) = triangulate_compound(&contours, FillRule::NonZero);
-                        append_verified_world_mesh(&local_verts, &tris, anchor, coord_ulp, out_verts, out_tris);
+                    if !raw.is_empty() {
+                        let _ = triangulate_snapped_contours(&raw, anchor, out_verts, out_tris);
                     }
                     return false;
                 }
@@ -430,22 +425,19 @@ fn expand_stroke_into_impl(
                         }
                     }
                     all_direct = false;
-                    let mut contours = Vec::new();
+                    let mut raw = Vec::new();
                     for m_off in g_start as usize..(g_start + g_len) as usize {
                         let idx = scratch.dash.group_members[m_off];
                         let p = scratch.dash.pieces[idx];
                         let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                        contours.extend(convert_piece_contours(
+                        raw.extend(expand_piece_contours(
                             pts, p.closed, p.dot_dir, hw, style.cap, style.join, miter_limit,
                         ));
                     }
-                    if contours.is_empty() {
+                    if raw.is_empty() {
                         continue;
                     }
-                    let (local_verts, tris) = triangulate_compound(&contours, FillRule::NonZero);
-                    if !append_verified_world_mesh(
-                        &local_verts, &tris, anchor, coord_ulp, out_verts, out_tris,
-                    ) {
+                    if !triangulate_snapped_contours(&raw, anchor, out_verts, out_tris) {
                         return false;
                     }
                 }
@@ -481,66 +473,98 @@ fn tri_area2_f64(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f64 {
         - (f64::from(b[1]) - f64::from(a[1])) * (f64::from(c[0]) - f64::from(a[0]))
 }
 
-/// Shifts anchor-relative fallback triangles into final world `f32` coordinates and verifies
-/// that post-anchor rounding did not flip, collapse, or overlap any triangle. Whenever coarse
-/// `f32` quantization (`coord_ulp > 1e-4`) can shift boundary edges or any triangle flips/collapses,
-/// re-triangulates the quantized world-space boundary loops under `FillRule::NonZero` so no
-/// flipped or overlapping triangle is ever emitted.
-/// Returns `false` (clearing both output buffers) if any shifted coordinate overflows to non-finite.
-fn append_verified_world_mesh(
-    local_verts: &[[f32; 2]],
-    local_tris: &[([usize; 3], u32)],
+/// Snaps anchor-relative `f64` fallback contours directly to exact world `f32` coordinates
+/// recentered around a lossless integer `snap_anchor`, deduplicates consecutive identical snapped
+/// vertices, and triangulates under `FillRule::NonZero`.
+///
+/// Snapping before `triangulate_compound` ensures dashes or edges that touch or overlap after
+/// final `f32` rounding at any coordinate scale are already overlapping in the arrangement input
+/// and resolve cleanly in one pass. If any Steiner intersection vertex shifts when converted back
+/// to world `f32` or any triangle flips/collapses, runs up to two snapped-boundary re-triangulation
+/// passes and filters to strictly positive-area triangles.
+///
+/// Returns `false` (clearing both output buffers) if any coordinate overflows to non-finite.
+fn triangulate_snapped_contours(
+    raw_contours: &[Vec<[f64; 2]>],
     anchor: [f64; 2],
-    coord_ulp: f64,
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) -> bool {
-    if local_tris.is_empty() {
-        return true;
-    }
-    let base = out_verts.len();
-    out_verts.reserve(local_verts.len());
-    for &[vx, vy] in local_verts {
-        let (wx, wy) = ((f64::from(vx) + anchor[0]) as f32, (f64::from(vy) + anchor[1]) as f32);
-        if !wx.is_finite() || !wy.is_finite() {
-            out_verts.clear();
-            out_tris.clear();
-            return false;
-        }
-        out_verts.push([wx, wy]);
-    }
-    let world_slice = &out_verts[base..];
-    let all_positive = local_tris.iter().all(|&([a, b, c], _)| {
-        let a2 = tri_area2_f64(world_slice[a], world_slice[b], world_slice[c]);
-        a2.is_finite() && a2 > 0.0
-    });
-    if coord_ulp <= SNAPPED_RETRIANGULATE_ULP && all_positive {
-        out_tris.reserve(local_tris.len());
-        if base == 0 {
-            out_tris.extend_from_slice(local_tris);
-        } else {
-            out_tris.extend(local_tris.iter().map(|&([a, b, c], aa)| ([a + base, b + base, c + base], aa)));
-        }
+    if raw_contours.is_empty() {
         return true;
     }
 
-    // Choose per-axis integer anchor only where subtraction reduces magnitude (Sterbenz-exact in
-    // `f32`) so recentering quantized world vertices loses zero mantissa bits.
+    let mut world_loops: Vec<Vec<[f32; 2]>> = Vec::with_capacity(raw_contours.len());
     let (rx, ry) = (anchor[0].round(), anchor[1].round());
-    let snap_x = if world_slice.iter().all(|p| (f64::from(p[0]) - rx).abs() <= f64::from(p[0]).abs()) {
-        rx
-    } else {
-        0.0
-    };
-    let snap_y = if world_slice.iter().all(|p| (f64::from(p[1]) - ry).abs() <= f64::from(p[1]).abs()) {
-        ry
-    } else {
-        0.0
-    };
-    let snap_anchor = [snap_x, snap_y];
+    let (mut can_snap_x, mut can_snap_y) = (rx.is_finite() && rx != 0.0, ry.is_finite() && ry != 0.0);
 
-    let mut cur_loops = extract_snapped_boundary_loops(world_slice, local_tris, snap_anchor);
-    out_verts.truncate(base);
+    for loop_pts in raw_contours {
+        if loop_pts.len() < 3 {
+            continue;
+        }
+        let mut world_loop = Vec::with_capacity(loop_pts.len());
+        for &[lx, ly] in loop_pts {
+            if !lx.is_finite() || !ly.is_finite() {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            let (wx, wy) = ((lx + anchor[0]) as f32, (ly + anchor[1]) as f32);
+            if !wx.is_finite() || !wy.is_finite() {
+                out_verts.clear();
+                out_tris.clear();
+                return false;
+            }
+            if world_loop.last() == Some(&[wx, wy]) {
+                continue;
+            }
+            if can_snap_x {
+                let vx = (f64::from(wx) - rx) as f32;
+                if !vx.is_finite()
+                    || (f64::from(wx) - rx).abs() > f64::from(wx).abs()
+                    || f64::from(vx) + rx != f64::from(wx)
+                {
+                    can_snap_x = false;
+                }
+            }
+            if can_snap_y {
+                let vy = (f64::from(wy) - ry) as f32;
+                if !vy.is_finite()
+                    || (f64::from(wy) - ry).abs() > f64::from(wy).abs()
+                    || f64::from(vy) + ry != f64::from(wy)
+                {
+                    can_snap_y = false;
+                }
+            }
+            world_loop.push([wx, wy]);
+        }
+        while world_loop.len() > 1 && world_loop.first() == world_loop.last() {
+            world_loop.pop();
+        }
+        if world_loop.len() >= 3 {
+            world_loops.push(world_loop);
+        }
+    }
+
+    if world_loops.is_empty() {
+        return true;
+    }
+
+    let snap_anchor = [if can_snap_x { rx } else { 0.0 }, if can_snap_y { ry } else { 0.0 }];
+    let mut cur_loops: Vec<Vec<[f32; 2]>> = world_loops
+        .into_iter()
+        .map(|loop_pts| {
+            loop_pts
+                .into_iter()
+                .map(|[wx, wy]| [
+                    (f64::from(wx) - snap_anchor[0]) as f32,
+                    (f64::from(wy) - snap_anchor[1]) as f32,
+                ])
+                .collect()
+        })
+        .collect();
+
+    let base = out_verts.len();
     for pass in 0..3 {
         if cur_loops.is_empty() {
             return true;
@@ -574,6 +598,7 @@ fn append_verified_world_mesh(
             a2.is_finite() && a2 > 0.0
         });
         if (!any_shifted && re_all_positive) || pass == 2 {
+            let tris_before = out_tris.len();
             out_tris.reserve(re_tris.len());
             for &([a, b, c], aa) in &re_tris {
                 let a2 = tri_area2_f64(re_world[a], re_world[b], re_world[c]);
@@ -581,43 +606,15 @@ fn append_verified_world_mesh(
                     out_tris.push(([a + base, b + base, c + base], aa));
                 }
             }
+            if out_tris.len() == tris_before {
+                out_verts.truncate(base);
+            }
             return true;
         }
         cur_loops = extract_snapped_boundary_loops(re_world, &re_tris, snap_anchor);
         out_verts.truncate(base);
     }
     true
-}
-
-/// Converts one piece's `f64` ribbon contours into finite `f32` loops for `triangulate_compound`.
-fn convert_piece_contours(
-    points: &[[f64; 2]],
-    closed: bool,
-    dot_dir: [f64; 2],
-    hw: f64,
-    cap: LineCap,
-    join: LineJoin,
-    miter_limit: f64,
-) -> Vec<Vec<[f32; 2]>> {
-    let raw = expand_piece_contours(points, closed, dot_dir, hw, cap, join, miter_limit);
-    let mut converted = Vec::with_capacity(raw.len());
-    for loop_pts in raw {
-        if loop_pts.len() < 3 {
-            continue;
-        }
-        let mut out_loop = Vec::with_capacity(loop_pts.len());
-        for [lx, ly] in loop_pts {
-            let (fx, fy) = (lx as f32, ly as f32);
-            if !lx.is_finite() || !ly.is_finite() || !fx.is_finite() || !fy.is_finite() {
-                return Vec::new();
-            }
-            out_loop.push([fx, fy]);
-        }
-        if out_loop.len() >= 3 {
-            converted.push(out_loop);
-        }
-    }
-    converted
 }
 
 /// Expands one dash piece into positive-winding CCW/CW homological ribbon contours.
@@ -755,3 +752,7 @@ fn dist2_sq(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[cfg(test)]
 #[path = "stroke_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stroke_fast_tests.rs"]
+mod fast_tests;
