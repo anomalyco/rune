@@ -14,20 +14,15 @@ mod content;
 mod effects;
 mod input;
 mod runtime;
-#[cfg(not(any(test, target_os = "macos")))]
+#[cfg(not(any(test, target_os = "macos", target_os = "windows")))]
 use backend::BackendOpenRequest;
 use backend::HostBackend;
 #[cfg(target_os = "macos")]
 use backend::MacBackend;
 pub(crate) use backend::PresentOutcome;
 #[cfg(not(any(
-    target_os = "macos",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    )
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 use backend::UnsupportedBackend;
 #[cfg(all(
@@ -37,7 +32,9 @@ use backend::UnsupportedBackend;
     not(target_os = "android")
 ))]
 use backend::WaylandBackend;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(target_os = "windows")]
+use backend::Win32Backend;
+#[cfg(any(test, target_os = "macos", target_os = "windows"))]
 pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
 use content::PopupContent;
 use input::HostPointerFocus;
@@ -188,14 +185,11 @@ impl PopupHost {
             not(target_os = "android")
         ))]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
+        #[cfg(target_os = "windows")]
+        let backend = HostBackend::Win32(Win32Backend::new());
         #[cfg(not(any(
-            target_os = "macos",
-            all(
-                unix,
-                not(target_os = "macos"),
-                not(target_os = "ios"),
-                not(target_os = "android")
-            )
+            target_os = "windows",
+            all(unix, not(target_os = "ios"), not(target_os = "android"))
         )))]
         let backend = HostBackend::Unsupported(UnsupportedBackend);
         Self::from_backend(backend)

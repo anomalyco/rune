@@ -10,8 +10,7 @@ use super::{PopupAnchorRect, PopupId, PopupParent, PopupSerial};
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PopupFallbackReason {
-    /// This OS target does not yet have a native `PopupHost` backend (Windows, iOS, Android,
-    /// or web).
+    /// This OS target does not yet have a native `PopupHost` backend (iOS, Android, or web).
     UnsupportedPlatform,
     /// The current windowing backend on this OS does not implement `PopupHost` (for example X11).
     UnsupportedBackend,

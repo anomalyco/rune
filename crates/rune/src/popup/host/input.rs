@@ -313,6 +313,56 @@ impl PopupHost {
                 BackendEvent::OutsidePointerPress => {
                     self.handle_outside_click();
                 }
+                BackendEvent::ParentMoved => {
+                    self.dismiss_all(PopupDismissReason::ParentMoved);
+                }
+                BackendEvent::ParentMinimized => {
+                    let focused_ids: Vec<PopupId> = self
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.entries
+                                .get(id)
+                                .is_some_and(|e| e.state.holds_keyboard_focus())
+                        })
+                        .collect();
+                    for id in focused_ids {
+                        self.route_keyboard_focus(id, false);
+                    }
+                    self.serials.invalidate_all();
+                    self.pending_parent_focus_restore = false;
+                    self.dismiss_all(PopupDismissReason::ParentClosed);
+                }
+                BackendEvent::ParentDeactivated => {
+                    let focused_ids: Vec<PopupId> = self
+                        .order
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.entries
+                                .get(id)
+                                .is_some_and(|e| e.state.holds_keyboard_focus())
+                        })
+                        .collect();
+                    for id in focused_ids {
+                        self.route_keyboard_focus(id, false);
+                    }
+                    self.serials.invalidate_all();
+                    let ids: Vec<PopupId> = self.order.iter().copied().rev().collect();
+                    for id in ids {
+                        if self
+                            .entries
+                            .get(&id)
+                            .is_some_and(|e| e.state.is_open() && e.dismiss_on_parent_deactivate)
+                        {
+                            self.dismiss(id, PopupDismissReason::ParentDeactivated);
+                        }
+                    }
+                }
+                BackendEvent::ParentClosed => {
+                    self.handle_parent_closed();
+                }
                 BackendEvent::KeyboardFocus { id, focused } => {
                     self.route_keyboard_focus(id, focused);
                 }

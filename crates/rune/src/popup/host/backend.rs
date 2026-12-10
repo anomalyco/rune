@@ -20,13 +20,8 @@ use super::super::types::{PopupAnchorRect, PopupFallbackReason, PopupId, PopupIn
 #[cfg_attr(
     not(any(
         test,
-        target_os = "macos",
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )),
     allow(dead_code)
 )]
@@ -42,7 +37,7 @@ pub(crate) enum PresentOutcome {
     /// Presentation was deferred because a `wl_surface.frame` callback is already in flight.
     /// Wakes automatically when `wl_callback.done` emits [`BackendEvent::FrameReady`]; no timer
     /// retry is needed while waiting.
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     DeferredForFrameCallback,
 }
 
@@ -116,6 +111,14 @@ pub(crate) enum BackendEvent {
         wheel: WheelInput,
     },
     OutsidePointerPress,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    ParentMoved,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    ParentMinimized,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    ParentDeactivated,
+    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+    ParentClosed,
     KeyboardFocus {
         id: PopupId,
         focused: bool,
@@ -149,13 +152,8 @@ pub(crate) enum BackendEvent {
 #[cfg_attr(
     not(any(
         test,
-        target_os = "macos",
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )),
     allow(dead_code)
 )]
@@ -165,11 +163,11 @@ pub(crate) struct BackendOpenRequest<'a> {
     pub placement: &'a PopupPlacement,
     pub scale_factor: f32,
     pub grab: Option<(u32, u32)>,
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[cfg_attr(any(target_os = "macos", target_os = "windows"), allow(dead_code))]
     pub grab_required: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub passive: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
     pub dismiss_on_escape: bool,
 }
 
@@ -607,25 +605,18 @@ impl PopupBackend for WaylandBackend {
 #[cfg(target_os = "macos")]
 pub(super) type MacBackend = crate::platform::macos::popup::MacPopupBackend;
 
+#[cfg(target_os = "windows")]
+pub(super) type Win32Backend = crate::platform::win32::popup::Win32PopupBackend;
+
 #[cfg(not(any(
-    target_os = "macos",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    )
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 pub(super) struct UnsupportedBackend;
 
 #[cfg(not(any(
-    target_os = "macos",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    )
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 )))]
 impl PopupBackend for UnsupportedBackend {
     fn is_supported(&self, _: Option<&WindowHandle>, _: f32) -> bool {
@@ -702,14 +693,11 @@ pub(super) enum HostBackend {
         not(target_os = "android")
     ))]
     Wayland(WaylandBackend),
+    #[cfg(target_os = "windows")]
+    Win32(Win32Backend),
     #[cfg(not(any(
-        target_os = "macos",
-        all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
-        )
+        target_os = "windows",
+        all(unix, not(target_os = "ios"), not(target_os = "android"))
     )))]
     Unsupported(UnsupportedBackend),
     #[cfg(test)]
@@ -728,14 +716,11 @@ impl HostBackend {
                 not(target_os = "android")
             ))]
             Self::Wayland(b) => b,
+            #[cfg(target_os = "windows")]
+            Self::Win32(b) => b,
             #[cfg(not(any(
-                target_os = "macos",
-                all(
-                    unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
-                    not(target_os = "android")
-                )
+                target_os = "windows",
+                all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
             #[cfg(test)]
@@ -754,14 +739,11 @@ impl HostBackend {
                 not(target_os = "android")
             ))]
             Self::Wayland(b) => b,
+            #[cfg(target_os = "windows")]
+            Self::Win32(b) => b,
             #[cfg(not(any(
-                target_os = "macos",
-                all(
-                    unix,
-                    not(target_os = "macos"),
-                    not(target_os = "ios"),
-                    not(target_os = "android")
-                )
+                target_os = "windows",
+                all(unix, not(target_os = "ios"), not(target_os = "android"))
             )))]
             Self::Unsupported(b) => b,
             #[cfg(test)]

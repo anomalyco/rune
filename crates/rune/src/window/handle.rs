@@ -263,11 +263,11 @@ impl WindowHandle {
         window.ok_or_else(|| "window is closed".into())
     }
     #[cfg(not(target_arch = "wasm32"))]
-    #[cfg_attr(not(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn native_window(&self) -> Option<Arc<Window>> {
         self.window().ok()
     }
-    #[cfg(any(target_os = "macos", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+    #[cfg(any(target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     pub(crate) fn wake_app(&self) {
         self.send(WakeEvent::App);
     }

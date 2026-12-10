@@ -26,9 +26,15 @@
 //!   flips/clamps into the active screen's `visibleFrame`, shares the parent's live Metal `Gpu`
 //!   device/queue, and strictly drops the `wgpu::Surface` before `removeChildWindow` /
 //!   `orderOut` / `close`.
+//! - **Rune-owned Win32 GPU surface & teardown order:** On Windows, `PopupHost` creates an owned,
+//!   non-activating borderless `WS_POPUP` window (`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`, plus
+//!   `WS_EX_NOREDIRECTIONBITMAP` under DirectComposition) clamped and flipped against the anchor
+//!   monitor's usable work area at per-monitor DPI (`GetDpiForWindow`), shares the parent window's
+//!   live `Gpu`, reveals via `SW_SHOWNOACTIVATE` only after the first frame presents, and drops
+//!   the DXGI swap chain and DirectComposition `Handover` strictly before `DestroyWindow`.
 //! - **Honest fallback contract:** Unsupported fractional scales (without `wp_viewporter`),
 //!   missing/lost GPU devices, surface-creation failures, and platforms without a native backend
-//!   (Windows, X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
+//!   (X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
 //!   [`PopupFallbackReason`] so Rune never leaves an invisible unbuffered popup mapped or holding
 //!   a seat grab.
 //! - **Standalone builder API:** Configuration uses dedicated builder types ([`PopupSpec`],
@@ -45,16 +51,11 @@ mod types;
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
 pub use host::PopupHost;
 #[cfg(any(
-    target_os = "macos",
-    all(
-        unix,
-        not(target_os = "macos"),
-        not(target_os = "ios"),
-        not(target_os = "android")
-    )
+    target_os = "windows",
+    all(unix, not(target_os = "ios"), not(target_os = "android"))
 ))]
 pub(crate) use host::PresentOutcome;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) use host::{BackendEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,

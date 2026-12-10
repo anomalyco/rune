@@ -1,7 +1,8 @@
-//! Opt-in demo for `rune::popup::PopupHost` (out-of-window anchored popups, #1369 Phase 1c).
+//! Opt-in demo for `rune::popup::PopupHost` (out-of-window anchored popups on Wayland, macOS, and Windows).
 //!
 //! Demonstrates binding `PopupHost` to a `WindowHandle`, registering a UI-thread wake callback,
-//! opening interactive native Wayland `xdg_popup` surfaces (`open_stateful` / `open_interactive`)
+//! opening interactive native popup surfaces (Wayland `xdg_popup`, macOS `NSPanel`, and Win32 `WS_POPUP` GPU
+//! surfaces via `open_stateful` / `open_interactive`)
 //! with clickable, hoverable, scrollable, and keyboard-navigable rows (`ArrowUp`/`ArrowDown`/
 //! `Enter`/`Space`/`Escape`), draining `PopupHost::drain_actions()` + `poll_events()`, scheduling
 //! bounded acquire-miss retries via `PopupHost::schedule_retry_wake(tx)`, forwarding parent focus
