@@ -1,6 +1,7 @@
 //! Text field placeholders, selections, composition underlines, spellcheck markers, read-only
 //! selectable marks/selections, and carets for [`Runtime::frame_snapshot`].
 
+use super::custom::emit_custom_runs;
 use super::emit_layout_runs;
 use super::super::*;
 use super::super::super::*;
@@ -49,8 +50,28 @@ impl RuntimeCore {
         };
         let pl_alpha = self.motion.launches().placeholder_alpha(node_id, self.t, self.reduced_motion);
         let is_custom = self.tree.nodes[i].text_layout().is_some_and(|l| l.custom().is_some());
-        if !is_custom && empty_for_pl && !departing && pl_alpha > 0.001 {
-            let (pl_text, pl_style, pl_color, pl_wrap, pl_options, pl_indent, pl_vgap, own, spec_align, spec_exact, spec_lhm, node_flow, single_line) = {
+        if empty_for_pl && !departing && pl_alpha > 0.001 {
+            enum PlaceholderLayout {
+                Custom(std::rc::Rc<crate::text::CustomTextLayout>),
+                Parley(std::rc::Rc<parley::Layout<Ink>>),
+            }
+            let (
+                pl_text,
+                pl_style,
+                pl_color,
+                pl_wraps,
+                pl_wrap,
+                pl_options,
+                pl_indent,
+                pl_vgap,
+                own,
+                spec_align,
+                spec_exact,
+                spec_lhm,
+                spec_max_lines,
+                node_flow,
+                single_line,
+            ) = {
                 let n = &self.tree.nodes[i];
                 let (Some(spec), Some(inp)) = (&n.text(), &n.input) else { return };
                 let pl_indent = crate::runtime::commit::text_layout::placeholder_indent(spec, s) * tk;
@@ -63,6 +84,7 @@ impl RuntimeCore {
                     Arc::<str>::from(inp.placeholder.as_str()),
                     inp.placeholder_style.unwrap_or(spec.style),
                     inp.placeholder_color,
+                    wraps,
                     wrap,
                     options,
                     pl_indent,
@@ -71,13 +93,57 @@ impl RuntimeCore {
                     spec.align,
                     spec.exact_lines,
                     spec.cold.line_height_mode,
+                    spec.max_lines as usize,
                     n.flow,
                     inp.single_line,
                 )
             };
-            let pl = self.text.layout_rich_with(&pl_text, &[], pl_style, s, pl_wrap, pl_options);
-            let pl_flow = crate::el::Flow::of_layout(&pl);
-            let pl_w = pl.full_width() * tk;
+            let custom_pl = if is_custom {
+                self.tree.nodes[i].text().and_then(|spec| {
+                    let mut pl_input = spec.as_text_input_for(&pl_text, s, false);
+                    pl_input.style = pl_style;
+                    pl_input.shape_key = None;
+                    pl_input.redacted = false;
+                    let tw = if pl_wraps {
+                        let w_pt = ((x1 - x0 - pl_indent).max(0.0) / tk.max(1e-4)) * inv_s;
+                        crate::text::TextWidth::AtMost(w_pt)
+                    } else {
+                        crate::text::TextWidth::MaxContent
+                    };
+                    let pw = if pl_wraps {
+                        crate::runtime::commit::text_layout::plain_wrap(spec)
+                    } else {
+                        crate::text::PlainWrap::NoWrap
+                    };
+                    let align = if pl_wraps { line_alignment(spec) } else { parley::Alignment::Start };
+                    match self.text.try_layout_custom(&pl_input, tw, pw, align, spec_exact, s) {
+                        Some(TextLayout::Custom(c)) => Some(c),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
+            let pl_layout = match custom_pl {
+                Some(c) => PlaceholderLayout::Custom(c),
+                None => PlaceholderLayout::Parley(
+                    self.text.layout_rich_with(&pl_text, &[], pl_style, s, pl_wrap, pl_options),
+                ),
+            };
+            let (pl_flow, pl_w, pl_h, resolved_pl_family) = match &pl_layout {
+                PlaceholderLayout::Custom(c) => (
+                    crate::el::Flow::Ltr,
+                    c.full_width * tk,
+                    c.clamped_height(spec_max_lines, pl_style, s, spec_exact, spec_lhm) * tk,
+                    None,
+                ),
+                PlaceholderLayout::Parley(pl) => (
+                    crate::el::Flow::of_layout(pl),
+                    pl.full_width() * tk,
+                    crate::text::spec_height_with_mode(pl, pl_style, s, spec_exact, spec_lhm) * tk,
+                    crate::text::resolved_family_of(&TextLayout::Single(pl.clone())),
+                ),
+            };
             let pad_shift = if own && pl_flow != node_flow { ins[2] - ins[0] } else { 0.0 };
             let (px0, px1) = (x0 - off[0] + pad_shift, x1 - off[0] + pad_shift);
             let pl_x = match (pl_flow, pl_wrap) {
@@ -101,11 +167,10 @@ impl RuntimeCore {
             } else {
                 clip
             };
-            let pl_h = crate::text::spec_height_with_mode(&pl, pl_style, s, spec_exact, spec_lhm) * tk;
             let spec_ref = self.tree.nodes[i].text().unwrap();
             let pl_origin = [pl_x + glide[0], text_y(spec_ref, y0 - off[1], y1 - off[1], pl_h) + pl_vgap + glide[1]];
             let pl_family: Arc<str> = Arc::from(
-                crate::text::resolved_family_of(&TextLayout::Single(pl.clone()))
+                resolved_pl_family
                     .or_else(|| self.text.resolved_family(pl_style.family))
                     .as_deref()
                     .unwrap_or(self.text.families().0),
@@ -119,27 +184,47 @@ impl RuntimeCore {
                     }));
                 }
                 let identity = |_: usize, c: Option<Color>| c;
-                emit_layout_runs(
-                    rec,
-                    &pl,
-                    0..pl.len(),
-                    pl_origin,
-                    tk,
-                    inv_s,
-                    pl_clip,
-                    key,
-                    &pl_text,
-                    None,
-                    pl_style,
-                    &pl_family,
-                    &pl_family,
-                    &[],
-                    pl_color,
-                    o * pl_alpha,
-                    false,
-                    true,
-                    &identity,
-                );
+                match &pl_layout {
+                    PlaceholderLayout::Custom(c) => emit_custom_runs(
+                        rec,
+                        c,
+                        spec_max_lines,
+                        pl_origin,
+                        tk,
+                        inv_s,
+                        pl_clip,
+                        key,
+                        &pl_text,
+                        pl_style,
+                        &pl_family,
+                        pl_color,
+                        o * pl_alpha,
+                        false,
+                        true,
+                        &identity,
+                    ),
+                    PlaceholderLayout::Parley(pl) => emit_layout_runs(
+                        rec,
+                        pl,
+                        0..pl.len(),
+                        pl_origin,
+                        tk,
+                        inv_s,
+                        pl_clip,
+                        key,
+                        &pl_text,
+                        None,
+                        pl_style,
+                        &pl_family,
+                        &pl_family,
+                        &[],
+                        pl_color,
+                        o * pl_alpha,
+                        false,
+                        true,
+                        &identity,
+                    ),
+                }
                 if extra_clip {
                     rec.pop_one();
                 }
