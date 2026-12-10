@@ -250,13 +250,13 @@ impl RuntimeCore {
             self.edit.next_clipboard_read += 1;
             let id = self.edit.next_clipboard_read;
             self.edit.copy_image_callbacks.push((id, superseded));
-            self.copy_image_result(id, Err(crate::CopyImageError::Superseded));
+            let _ = self.copy_image_result(id, Err(crate::CopyImageError::Superseded));
         }
         if let Some(mut copy) = tx.take_cold(|cold| &mut cold.copy) {
             if let Some(prev) = self.copy_request.as_mut() {
                 prev.fire_lost();
                 if let Some(prev_id) = prev.take_copy_image_id() {
-                    self.copy_image_result(prev_id, Err(crate::CopyImageError::Superseded));
+                    let _ = self.copy_image_result(prev_id, Err(crate::CopyImageError::Superseded));
                 }
             }
             if let Some(cb) = tx.take_cold(|cold| &mut cold.copy_image_callback).and_then(|cb| cb.take()) {

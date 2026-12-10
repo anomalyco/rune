@@ -285,7 +285,7 @@ impl RuntimeCore {
             Action::FileDialog(id, result) => self.run_file_dialog(app, id, result, one),
             Action::UserPresence(id, result) => self.run_user_presence(app, id, result, one),
             Action::SubtreeCapture(id, result) => self.run_subtree_capture(app, id, result, one),
-            Action::CopyImageDone(id, result) => edit_cb!(take_copy_image_callback, id, result),
+            Action::CopyImageDone(f, result) => { f(app.states(), result, one); true }
             Action::Shared(f, result) => { f(app.states(), result, one); true }
             Action::UrlOpened(f, result) => { f(app.states(), result, one); true }
             Action::FrameCaptured(id, result) => self.run_frame_capture(app, id, result, one),
