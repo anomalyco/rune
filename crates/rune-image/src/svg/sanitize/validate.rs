@@ -4,8 +4,9 @@
 use super::path::validate_path_data;
 use super::values::{
     Pres, fmt_num, fmt_num_list, parse_clock, parse_coord, parse_finite, parse_length,
-    parse_nonneg, parse_numbers, parse_root_dim, set_attr, validate_dasharray, validate_points,
-    validate_presentation, validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
+    parse_nonneg, parse_numbers, parse_root_dim, push_fmt_num, push_fmt_num_list, set_attr,
+    validate_dasharray, validate_dasharray_into, validate_points, validate_presentation,
+    validate_preserve_aspect_ratio, validate_safe_style, validate_transform,
 };
 use super::{AnimKind, SanitizeResult, ShapeKind, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
@@ -528,7 +529,9 @@ pub(super) fn validate_anim(
                         ));
                     }
                     has_dur = true;
-                    out.push(("dur", format!("{}s", fmt_num(secs))));
+                    let mut dur = fmt_num(secs);
+                    dur.push('s');
+                    out.push(("dur", dur));
                 }
             }
             "begin" => {
@@ -540,7 +543,9 @@ pub(super) fn validate_anim(
                         format!("begin {val:?} out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("begin", format!("{}s", fmt_num(secs))));
+                let mut begin = fmt_num(secs);
+                begin.push('s');
+                out.push(("begin", begin));
             }
             "repeatCount" => {
                 let t = val.trim();
@@ -589,7 +594,8 @@ pub(super) fn validate_anim(
                 out.push(("additive", val.clone()));
             }
             "values" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
                         return Err(limit_attr(
@@ -602,15 +608,18 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
+                    if count >= limits.max_keyframes {
                         return Err(limit_attr(
                             tag,
                             "values",
                             format!("values count out of bounds on <{tag}>"),
                         ));
                     }
+                    if count > 0 {
+                        clean.push(';');
+                    }
                     if is_dasharray {
-                        clean.push(validate_dasharray(tag, p, limits)?);
+                        validate_dasharray_into(tag, p, limits, &mut clean)?;
                     } else {
                         let nums = parse_numbers(tag, "values", p, 3)?;
                         if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
@@ -620,14 +629,15 @@ pub(super) fn validate_anim(
                                 format!("invalid keyframe value {p:?} on <{tag}>"),
                             ));
                         }
-                        clean.push(fmt_num_list(&nums));
+                        push_fmt_num_list(&mut clean, &nums);
                     }
+                    count += 1;
                 }
-                if clean.is_empty() {
+                if count == 0 {
                     return Err(bad_attr(tag, "values", format!("empty values on <{tag}>")));
                 }
                 has_values_or_to = true;
-                out.push(("values", clean.join(";")));
+                out.push(("values", clean));
             }
             "from" | "to" | "by" => {
                 let key = match *name {
@@ -664,7 +674,8 @@ pub(super) fn validate_anim(
                 }
             }
             "keyTimes" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
                         return Err(limit_attr(
@@ -677,7 +688,7 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
+                    if count >= limits.max_keyframes {
                         return Err(limit_attr(
                             tag,
                             "keyTimes",
@@ -692,19 +703,24 @@ pub(super) fn validate_anim(
                             format!("keyTimes value {p:?} out of [0, 1] on <{tag}>"),
                         ));
                     }
-                    clean.push(fmt_num(n));
+                    if count > 0 {
+                        clean.push(';');
+                    }
+                    push_fmt_num(&mut clean, n);
+                    count += 1;
                 }
-                if clean.is_empty() {
+                if count == 0 {
                     return Err(bad_attr(
                         tag,
                         "keyTimes",
                         format!("keyTimes count out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("keyTimes", clean.join(";")));
+                out.push(("keyTimes", clean));
             }
             "keySplines" => {
-                let mut clean = Vec::new();
+                let mut clean = String::with_capacity(val.len());
+                let mut count = 0usize;
                 for (raw_count, p) in val.split(';').enumerate() {
                     if raw_count > limits.max_keyframes {
                         return Err(limit_attr(
@@ -717,7 +733,7 @@ pub(super) fn validate_anim(
                     if p.is_empty() {
                         continue;
                     }
-                    if clean.len() >= limits.max_keyframes {
+                    if count >= limits.max_keyframes {
                         return Err(limit_attr(
                             tag,
                             "keySplines",
@@ -737,16 +753,20 @@ pub(super) fn validate_anim(
                             format!("invalid keySplines segment {p:?} on <{tag}>"),
                         ));
                     }
-                    clean.push(fmt_num_list(&nums));
+                    if count > 0 {
+                        clean.push(';');
+                    }
+                    push_fmt_num_list(&mut clean, &nums);
+                    count += 1;
                 }
-                if clean.is_empty() {
+                if count == 0 {
                     return Err(bad_attr(
                         tag,
                         "keySplines",
                         format!("keySplines count out of bounds on <{tag}>"),
                     ));
                 }
-                out.push(("keySplines", clean.join(";")));
+                out.push(("keySplines", clean));
             }
             "id" | "attributeType" => {}
             other => {

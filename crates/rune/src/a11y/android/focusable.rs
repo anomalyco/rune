@@ -490,12 +490,12 @@ impl AndroidTreeIndex {
     }
 
     fn actionable_descendant_words(&self, children: &[NodeId]) -> String {
-        let mut words = Vec::new();
-        self.collect_actionable_words(children, &mut words);
-        words.join(" ")
+        let mut out = String::new();
+        self.collect_actionable_words(children, &mut out);
+        out
     }
 
-    fn collect_actionable_words(&self, children: &[NodeId], out: &mut Vec<String>) {
+    fn collect_actionable_words(&self, children: &[NodeId], out: &mut String) {
         for &cid in children {
             let Some(child) = self.nodes.get(&cid.0) else {
                 continue;
@@ -505,13 +505,17 @@ impl AndroidTreeIndex {
                 continue;
             }
             if self.is_node_actionable(cid, child) {
-                if let Some(w) = self
+                if let Some(text) = self
                     .android_content_description(child)
                     .or_else(|| self.android_text(child))
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
                 {
-                    out.push(w);
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        if !out.is_empty() {
+                            out.push(' ');
+                        }
+                        out.push_str(trimmed);
+                    }
                 }
                 continue;
             }

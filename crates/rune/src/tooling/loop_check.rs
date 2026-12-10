@@ -48,9 +48,14 @@ impl Tally {
     pub(super) fn report(&mut self) -> Result<(), String> {
         if !self.opened { return Ok(()); }
         if let Some(log) = self.log.as_mut() { log.flush().ok(); }
-        let why: Vec<String> = self.why.iter().map(|((input, w), n)| format!("{}{w}: {n}", if *input { "after an event, " } else { "" })).collect();
-        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {}",
-            self.checked, self.differ, self.most, self.worst, why.join(", "));
+        let mut why = String::new();
+        for (idx, ((input, w), n)) in self.why.iter().enumerate() {
+            if idx > 0 { why.push_str(", "); }
+            if *input { why.push_str("after an event, "); }
+            std::fmt::Write::write_fmt(&mut why, format_args!("{w}: {n}")).ok();
+        }
+        eprintln!("rune: loop check: {} steps checked against ordinary frames, {} differ (at most {} instances, largest difference {}); asked: {why}",
+            self.checked, self.differ, self.most, self.worst);
         let fail = if self.checked == 0 { Some("no step was checked (every frame was refused: see why above)".to_owned()) }
             else if self.differ > 0 { Some(format!("{} steps differ from the ordinary frame", self.differ)) } else { None };
         match fail {

@@ -343,17 +343,29 @@ pub(super) fn validate_dasharray(
     raw: &str,
     limits: &SvgLimits,
 ) -> SanitizeResult<String> {
+    let mut out = String::with_capacity(raw.len());
+    validate_dasharray_into(tag, raw, limits, &mut out)?;
+    Ok(out)
+}
+
+pub(super) fn validate_dasharray_into(
+    tag: &str,
+    raw: &str,
+    limits: &SvgLimits,
+    out: &mut String,
+) -> SanitizeResult<()> {
     let t = raw.trim();
     if t == "none" {
-        return Ok("none".to_owned());
+        out.push_str("none");
+        return Ok(());
     }
-    let mut vals = Vec::new();
+    let mut count = 0usize;
     let mut sum = 0.0f32;
     for part in t
         .split(|c: char| c == ',' || c.is_ascii_whitespace())
         .filter(|s| !s.is_empty())
     {
-        if vals.len() >= limits.max_dash_entries {
+        if count >= limits.max_dash_entries {
             return Err(limit_attr(
                 tag,
                 "stroke-dasharray",
@@ -365,16 +377,20 @@ pub(super) fn validate_dasharray(
         }
         let v = parse_length(tag, "stroke-dasharray", part, 0.0, 1024.0)?;
         sum += v;
-        vals.push(fmt_num(v));
+        if count > 0 {
+            out.push(' ');
+        }
+        push_fmt_num(out, v);
+        count += 1;
     }
-    if vals.is_empty() || sum < limits.min_dash_sum {
+    if count == 0 || sum < limits.min_dash_sum {
         return Err(bad_attr(
             tag,
             "stroke-dasharray",
             format!("stroke-dasharray {raw:?} invalid or too fine on <{tag}>"),
         ));
     }
-    Ok(vals.join(" "))
+    Ok(())
 }
 
 fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
@@ -382,38 +398,55 @@ fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
     if t == "normal" {
         return Ok("normal".to_owned());
     }
-    let mut kept: Vec<&str> = Vec::new();
+    let mut kept = [""; 3];
+    let mut len = 0usize;
     for tok in t.split_ascii_whitespace() {
-        if !matches!(tok, "fill" | "stroke" | "markers") || kept.contains(&tok) {
+        if !matches!(tok, "fill" | "stroke" | "markers") || kept[..len].contains(&tok) {
             return Err(bad_attr(
                 tag,
                 "paint-order",
                 format!("invalid paint-order {raw:?} on <{tag}>"),
             ));
         }
-        kept.push(tok);
+        kept[len] = tok;
+        len += 1;
     }
-    if kept.is_empty() {
+    if len == 0 {
         return Err(bad_attr(
             tag,
             "paint-order",
             format!("empty paint-order on <{tag}>"),
         ));
     }
-    Ok(kept.join(" "))
+    let mut out = String::with_capacity(t.len());
+    for (i, tok) in kept[..len].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    Ok(out)
 }
 
 pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
-    let parts: Vec<&str> = raw.split_ascii_whitespace().collect();
-    if parts.is_empty() || parts.len() > 2 {
+    let mut parts = raw.split_ascii_whitespace();
+    let Some(first) = parts.next() else {
+        return Err(bad_attr(
+            "svg",
+            "preserveAspectRatio",
+            format!("invalid preserveAspectRatio {raw:?} on <svg>"),
+        ));
+    };
+    let second = parts.next();
+    if parts.next().is_some() {
         return Err(bad_attr(
             "svg",
             "preserveAspectRatio",
             format!("invalid preserveAspectRatio {raw:?} on <svg>"),
         ));
     }
-    if parts[0] == "none" {
-        return if parts.len() == 1 {
+    if first == "none" {
+        return if second.is_none() {
             Ok(())
         } else {
             Err(bad_attr(
@@ -424,7 +457,7 @@ pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
         };
     }
     let align_ok = matches!(
-        parts[0],
+        first,
         "xMinYMin"
             | "xMidYMin"
             | "xMaxYMin"
@@ -435,7 +468,7 @@ pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
             | "xMidYMax"
             | "xMaxYMax"
     );
-    let meet_ok = parts.get(1).is_none_or(|&m| matches!(m, "meet" | "slice"));
+    let meet_ok = second.is_none_or(|m| matches!(m, "meet" | "slice"));
     if align_ok && meet_ok {
         Ok(())
     } else {
@@ -503,10 +536,11 @@ pub(super) fn validate_transform(
     limits: &SvgLimits,
 ) -> SanitizeResult<(String, [f64; 6])> {
     let mut ctm = parent_ctm;
-    let mut ops = Vec::new();
+    let mut out = String::with_capacity(raw.len());
+    let mut op_count = 0usize;
     let mut rest = raw.trim();
     while !rest.is_empty() {
-        if ops.len() >= limits.max_transform_ops {
+        if op_count >= limits.max_transform_ops {
             return Err(limit_attr(
                 tag,
                 "transform",
@@ -578,10 +612,17 @@ pub(super) fn validate_transform(
         }
         ctm = mul_affine(ctm, op_affine(op, &nums));
         check_ctm(tag, ctm, limits)?;
-        ops.push(format!("{op}({})", fmt_num_list(&nums)));
+        if op_count > 0 {
+            out.push(' ');
+        }
+        out.push_str(op);
+        out.push('(');
+        push_fmt_num_list(&mut out, &nums);
+        out.push(')');
+        op_count += 1;
         rest = tail.trim().trim_start_matches(',').trim();
     }
-    Ok((ops.join(" "), ctm))
+    Ok((out, ctm))
 }
 
 pub(super) fn parse_numbers(
@@ -722,19 +763,34 @@ pub(super) fn parse_clock(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32>
     }
 }
 
-pub(super) fn fmt_num(v: f32) -> String {
+pub(super) fn push_fmt_num(out: &mut String, v: f32) {
+    use std::fmt::Write as _;
     if v == 0.0 {
-        "0".to_owned()
+        out.push('0');
     } else if v.abs() < 1e-4 {
-        format!("{v:e}")
+        write!(out, "{v:e}").ok();
     } else {
-        format!("{v}")
+        write!(out, "{v}").ok();
+    }
+}
+
+pub(super) fn fmt_num(v: f32) -> String {
+    let mut out = String::new();
+    push_fmt_num(&mut out, v);
+    out
+}
+
+pub(super) fn push_fmt_num_list(out: &mut String, nums: &[f32]) {
+    for (i, &n) in nums.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        push_fmt_num(out, n);
     }
 }
 
 pub(super) fn fmt_num_list(nums: &[f32]) -> String {
-    nums.iter()
-        .map(|&n| fmt_num(n))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(nums.len().saturating_mul(6));
+    push_fmt_num_list(&mut out, nums);
+    out
 }

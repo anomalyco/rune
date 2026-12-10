@@ -308,11 +308,26 @@ mod native {
         writer: &mut W,
         value: &Value,
     ) -> std::io::Result<()> {
-        let mut bytes = serde_json::to_vec(value)
+        let mut buf = Vec::new();
+        write_json_line_into(writer, value, &mut buf)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn write_json_line_into(
+        writer: &mut dyn std::io::Write,
+        value: &Value,
+        buf: &mut Vec<u8>,
+    ) -> std::io::Result<()> {
+        buf.clear();
+        serde_json::to_writer(&mut *buf, value)
             .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        bytes.push(b'\n');
-        writer.write_all(&bytes)?;
-        writer.flush()
+        buf.push(b'\n');
+        writer.write_all(buf)?;
+        let res = writer.flush();
+        if buf.capacity() > 64 * 1024 && buf.len() < 8 * 1024 {
+            buf.shrink_to(16 * 1024);
+        }
+        res
     }
 
     /// Idle disconnect timeout for connected clients with no active request in flight.
@@ -323,8 +338,8 @@ mod native {
     const PARTIAL_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
     #[cfg(any(unix, windows))]
-    fn read_client_line<R: std::io::BufRead>(
-        reader: &mut R,
+    fn read_client_line(
+        reader: &mut dyn std::io::BufRead,
         max_bytes: usize,
         stopped: &std::sync::atomic::AtomicBool,
     ) -> std::io::Result<super::LineRead> {
@@ -408,8 +423,20 @@ mod native {
 
     #[cfg(any(unix, windows))]
     pub(in super::super) fn serve_client<R: std::io::Read, W: std::io::Write>(
-        reader: R,
+        mut reader: R,
         mut writer: W,
+        stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        req_tx: mpsc::SyncSender<IncomingRequest>,
+        wake: crate::runtime::Waker,
+        global_inflight: std::sync::Arc<AtomicUsize>,
+    ) {
+        serve_client_dyn(&mut reader, &mut writer, stopped, req_tx, wake, global_inflight);
+    }
+
+    #[cfg(any(unix, windows))]
+    fn serve_client_dyn(
+        reader: &mut dyn std::io::Read,
+        writer: &mut dyn std::io::Write,
         stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
         req_tx: mpsc::SyncSender<IncomingRequest>,
         wake: crate::runtime::Waker,
@@ -425,6 +452,7 @@ mod native {
 
         let budget = ClientBudget::new(global_inflight);
         let mut reader = BufReader::new(reader);
+        let mut write_buf = Vec::with_capacity(512);
         while !stopped.load(Ordering::Acquire) {
             let line = match read_client_line(&mut reader, MAX_REQUEST_BYTES, &stopped) {
                 Ok(LineRead::Eof) => return,
@@ -435,7 +463,7 @@ mod native {
                         format!("request exceeds {MAX_REQUEST_BYTES}-byte limit"),
                         None,
                     );
-                    write_json_line(&mut writer, &resp).ok();
+                    write_json_line_into(writer, &resp, &mut write_buf).ok();
                     return;
                 }
                 Ok(LineRead::InvalidUtf8) => {
@@ -445,7 +473,7 @@ mod native {
                         "request line is not valid UTF-8",
                         None,
                     );
-                    if write_json_line(&mut writer, &resp).is_err() {
+                    if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                         return;
                     }
                     continue;
@@ -457,7 +485,7 @@ mod native {
             match parse_line(&line) {
                 ParseOutcome::Empty => continue,
                 ParseOutcome::Error(Some(resp)) => {
-                    if write_json_line(&mut writer, &resp).is_err() {
+                    if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                         return;
                     }
                 }
@@ -476,7 +504,7 @@ mod native {
                                 "too many in-flight inspector requests",
                                 None,
                             );
-                            if write_json_line(&mut writer, &resp).is_err() {
+                            if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                 return;
                             }
                         }
@@ -499,7 +527,7 @@ mod native {
                                         None,
                                     )
                                 });
-                                if write_json_line(&mut writer, &resp).is_err() {
+                                if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                     return;
                                 }
                             }
@@ -513,7 +541,7 @@ mod native {
                                     "inspector request queue is full",
                                     None,
                                 );
-                                if write_json_line(&mut writer, &resp).is_err() {
+                                if write_json_line_into(writer, &resp, &mut write_buf).is_err() {
                                     return;
                                 }
                             }
@@ -527,7 +555,7 @@ mod native {
                                     "inspector socket shutting down",
                                     None,
                                 );
-                                write_json_line(&mut writer, &resp).ok();
+                                write_json_line_into(writer, &resp, &mut write_buf).ok();
                             }
                             return;
                         }
