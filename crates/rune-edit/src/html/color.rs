@@ -153,8 +153,9 @@ fn parse_rgb_channel(tok: &str) -> Option<u8> {
 }
 
 fn parse_rgb_fn(inner: &str) -> Option<String> {
-    let [r, g, b] = split_color_args(inner)?.map(parse_rgb_channel);
-    Some(format_hex_rgb(r?, g?, b?))
+    // Parse in order so a bad channel skips the remaining float parses, as `parse_hsl_fn` does.
+    let [r, g, b] = split_color_args(inner)?;
+    Some(format_hex_rgb(parse_rgb_channel(r)?, parse_rgb_channel(g)?, parse_rgb_channel(b)?))
 }
 
 fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
@@ -191,10 +192,10 @@ fn parse_hsl_fn(inner: &str) -> Option<String> {
     let h = parse_hue_deg(hs)?;
     let s = parse_percent_unit(ss)?;
     let l = parse_percent_unit(ls)?;
-    // CSS Color Module Level 4 hslToRgb.
+    // CSS Color Module Level 4 hslToRgb. `h / 30` and `a` do not depend on `n`: compute them once.
+    let (h30, a) = (h / 30.0, s * l.min(1.0 - l));
     let f = |n: f32| -> u8 {
-        let k = (n + h / 30.0) % 12.0;
-        let a = s * l.min(1.0 - l);
+        let k = (n + h30) % 12.0;
         let c = l - a * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0);
         (c * 255.0).clamp(0.0, 255.0).round() as u8
     };

@@ -534,11 +534,13 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     }
                 }
             } else {
+                // `decoded` does not change below: scan it for non-whitespace once, not up to four times.
+                let all_ws = decoded.chars().all(char::is_whitespace);
                 // Outside `<pre>`: ignore pure inter-block whitespace if we're between closed blocks and a `<` follows
-                if !line_open && decoded.chars().all(char::is_whitespace) && (!line_has_block || line_has_content) {
+                if !line_open && all_ws && (!line_has_block || line_has_content) {
                     continue;
                 }
-                if line_open && !line_has_content && decoded.chars().all(char::is_whitespace) && i < bytes.len() && html[i..].starts_with('<') {
+                if line_open && !line_has_content && all_ws && i < bytes.len() && html[i..].starts_with('<') {
                     // Check if the next tag is a block child like `<p>` or `<li>` inside `<blockquote>` or `<ul>`
                     let rest_tag = html[i + 1..].trim_start();
                     let next_is_block = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "hr"]
@@ -561,7 +563,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                         }
                         line_has_block = true;
                         line_open = true;
-                    } else if !decoded.chars().all(char::is_whitespace) {
+                    } else if !all_ws {
                         // Loose text after a closed block (`<p>A</p>B`) starts its own line.
                         start_new_paragraph(
                             &mut text,
@@ -577,7 +579,7 @@ pub(crate) fn parse_html(html: &str) -> TextEdit {
                     }
                 }
                 // Collapse ASCII whitespace runs (newlines/tabs/spaces) to single spaces in HTML flow
-                if decoded.chars().all(char::is_whitespace) {
+                if all_ws {
                     if deferred_br == Some((text.len(), blocks.len())) {
                         continue;
                     }

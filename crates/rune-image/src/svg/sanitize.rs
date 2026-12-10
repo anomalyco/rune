@@ -407,7 +407,9 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
                     }
                     TagKind::Skip => {}
                     TagKind::Group | TagKind::Shape(_) | TagKind::Anim(_) => {
-                        write!(body, "</{name}>").ok();
+                        body.push_str("</");
+                        body.push_str(name);
+                        body.push('>');
                     }
                 }
             }
@@ -576,7 +578,8 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
                         }
                         let parent_ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
                         let (kept, ctm) = validate_shape(sk, &attrs, parent_ctm, limits)?;
-                        write!(body, "<{name}").ok();
+                        body.push('<');
+                        body.push_str(name);
                         emit_attrs(&mut body, &kept);
                         if self_closing {
                             body.push_str("/>");
@@ -606,7 +609,8 @@ fn sanitize_svg_inner(raw: &str, limits: &SvgLimits) -> SanitizeResult<Sanitized
                         }
                         let kept = validate_anim(ak, &attrs, limits)?;
                         let ctm = stack.last().map_or(IDENTITY_CTM, |e| e.2);
-                        write!(body, "<{name}").ok();
+                        body.push('<');
+                        body.push_str(name);
                         emit_attrs(&mut body, &kept);
                         if self_closing {
                             body.push_str("/>");

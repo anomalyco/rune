@@ -302,7 +302,7 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     waiting.dedup_by(|a, b| a.0 == b.0);
     COLLECTING.with_borrow_mut(|stack| {
         if let Some(outer) = stack.last_mut() {
-            outer.extend(waiting.iter().cloned());
+            outer.extend_from_slice(&waiting);
         }
     });
     rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);

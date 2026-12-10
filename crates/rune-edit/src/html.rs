@@ -195,14 +195,16 @@ fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
         let val = val.trim();
         if prop.eq_ignore_ascii_case("font-weight") {
             let v = val.split_whitespace().next().unwrap_or("");
+            // Parse a numeric weight once: `400` (common in pasted Docs/Word HTML) reached both arms.
+            let weight = v.parse::<f32>().ok();
             if v.eq_ignore_ascii_case("bold")
                 || v.eq_ignore_ascii_case("bolder")
-                || v.parse::<f32>().is_ok_and(|w| w >= 600.0)
+                || weight.is_some_and(|w| w >= 600.0)
             {
                 add.push(Mark::Bold);
             } else if v.eq_ignore_ascii_case("normal")
                 || v.eq_ignore_ascii_case("lighter")
-                || v.parse::<f32>().is_ok_and(|w| w < 600.0)
+                || weight.is_some_and(|w| w < 600.0)
             {
                 remove.push(Mark::Bold);
             }
