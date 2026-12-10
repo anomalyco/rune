@@ -49,7 +49,7 @@ fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], radiu
     }).map(|k| from + k);
     let Some(at) = found else {
         // First on its line, inside a chip's background: start the highlight at the chip's edge.
-        let chip = out[from..].iter().rev().find(|i| {
+        let chip = out[from..].iter().rfind(|i| {
             let overlap = (i.rect[1] + i.rect[3]).min(rect[1] + rect[3]) - i.rect[1].max(rect[1]);
             i.params[1] == crate::render::KIND_RECT && i.fill != fill && i.fill[3] > 0.0 && i.rect[0] >= rect[0] - reach && i.rect[0] < rect[0]
                 && i.rect[0] + i.rect[2] > rect[0] && i.rect[3] <= 1.8 * rect[3] && overlap > 0.6 * rect[3]

@@ -2,6 +2,13 @@
 
 use super::*;
 
+/// Formats a rejected variant out of line: only a bad `--variant` pays for it.
+#[cold]
+#[inline(never)]
+fn variant_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 impl LiveCore {
     /// The open story's variants' names, in key order.
     pub(super) fn variants(&self) -> &[&'static str] {
@@ -20,8 +27,8 @@ impl LiveCore {
         let by_name = || names.iter().position(|n| *n == variant).or_else(|| names.iter().position(|n| n.eq_ignore_ascii_case(variant)));
         match by_number.or_else(by_name) {
             Some(n) => Ok(n),
-            None if names.is_empty() => Err(format!("{:?} has no variants", self.path(i))),
-            None => Err(format!("no variant {variant:?} of {:?}; it has: {}", self.path(i), names.join(", "))),
+            None if names.is_empty() => Err(variant_err(format_args!("{:?} has no variants", self.path(i)))),
+            None => Err(variant_err(format_args!("no variant {variant:?} of {:?}; it has: {}", self.path(i), names.join(", ")))),
         }
     }
 

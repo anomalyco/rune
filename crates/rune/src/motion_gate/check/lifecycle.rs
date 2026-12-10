@@ -68,7 +68,7 @@ pub(super) fn check(rec: &Recording, loops: &HashSet<usize>, out: &mut Vec<Findi
         false
     };
     fn words_at(t: &Track, k: usize) -> Option<&str> {
-        t.words.iter().rev().find(|w| w.0 <= k).map(|w| w.1.as_str()).or(t.text.as_deref())
+        t.words.iter().rfind(|w| w.0 <= k).map(|w| w.1.as_str()).or(t.text.as_deref())
     }
     // The same element under another key: its path differs in one segment. (An item moving to
     // another list, or turning into another element, is a different element on purpose.)
