@@ -323,8 +323,8 @@ opt-level = 2
 opt-level = 2
 
 # Rapid targeted test loop: inherits test (dependencies stay at opt-level 2 so layout/text/png
-# remain fast and share sccache entries with [profile.test]), while compiling `rune` itself at
-# opt-level 0 with no debug info to avoid multi-minute -O2 codegen when filtering a few tests.
+# remain fast), while compiling `rune` itself at opt-level 0 with debug = 0 to avoid multi-minute
+# -O2 codegen when filtering a few tests.
 [profile.test-quick]
 inherits = "test"
 debug = 0
