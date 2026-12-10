@@ -704,3 +704,53 @@ fn record_reservation_and_private_staging_dir_prevent_toctou_and_cleanup() {
         "staging dir must be removed on drop"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn snap_writer_encodes_png_off_ui_thread() {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::transport::{InspectServer, ReplyHandle, SnapWriteJob};
+    use crate::frame::capture::FramePixels;
+
+    struct CleanPath(PathBuf);
+    impl Drop for CleanPath {
+        fn drop(&mut self) {
+            std::fs::remove_file(&self.0).ok();
+        }
+    }
+
+    let pid = std::process::id();
+    let path = PathBuf::from(format!("/tmp/rune-insp-snap-{pid}.sock"));
+    let png_path = PathBuf::from(format!("/tmp/rune-insp-shot-{pid}.png"));
+    let _clean_sock = CleanPath(path.clone());
+    let _clean_png = CleanPath(png_path.clone());
+    std::fs::remove_file(&png_path).ok();
+
+    let server = InspectServer::bind(&path, true, Arc::new(|| {})).unwrap();
+    let writer = server.snap_writer().expect("snap writer active");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reply = ReplyHandle::new(Some(json!(5)), tx);
+    let pixels = FramePixels {
+        width: 2,
+        height: 2,
+        scale: 2.0,
+        rgba: Arc::from([255u8; 16]),
+    };
+    writer.submit(SnapWriteJob {
+        window: "main".into(),
+        frame: 11,
+        path: png_path.clone(),
+        pixels,
+        reply,
+    });
+    let resp = rx.recv_timeout(Duration::from_secs(3)).expect("snap reply");
+    assert_eq!(resp["id"], 5);
+    assert_eq!(resp["result"]["frame"], 11);
+    assert_eq!(resp["result"]["width"], 2);
+    assert_eq!(resp["result"]["height"], 2);
+    let bytes = std::fs::read(&png_path).expect("png written");
+    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+}

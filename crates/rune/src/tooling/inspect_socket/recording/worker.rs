@@ -492,15 +492,26 @@ fn run_worker(
     let status_res = guard.0.wait();
     let mut final_bytes = 0u64;
     let mut finalize_err: Option<String> = None;
-    if pipe_err.is_none()
+    if frames > 0
+        && pipe_err.is_none()
         && let Ok(status) = &status_res
-        && (status.success() || frames == 0)
+        && status.success()
     {
         match open_staged_for_read(&staging_path) {
             Ok(Some(mut staged)) => {
                 if let Some(mut dest) = reserved.file.take() {
-                    match std::io::copy(&mut staged, &mut dest) {
+                    let copy_res = {
+                        let mut limited = std::io::Read::take(&mut staged, config.max_bytes);
+                        std::io::copy(&mut limited, &mut dest)
+                    };
+                    match copy_res {
                         Ok(copied) => {
+                            if copied == config.max_bytes && cap_reason.is_none() {
+                                let mut probe = [0u8; 1];
+                                if matches!(std::io::Read::read(&mut staged, &mut probe), Ok(1..)) {
+                                    cap_reason = Some(RecordCapReason::MaxBytes);
+                                }
+                            }
                             dest.sync_data().ok();
                             drop(dest);
                             reserved.committed = true;
@@ -517,8 +528,8 @@ fn run_worker(
                 }
             }
             Ok(None) => {
-                // Zero-frame recording produced no staged output; let `reserved` clean up the
-                // empty placeholder file.
+                // Encoder produced no staged output; let `reserved` clean up the empty
+                // placeholder file.
             }
             Err(err) => {
                 finalize_err = Some(format!(
@@ -530,10 +541,6 @@ fn run_worker(
     }
     drop(reserved);
     drop(staging_dir);
-
-    if final_bytes > config.max_bytes && cap_reason.is_none() {
-        cap_reason = Some(RecordCapReason::MaxBytes);
-    }
 
     let stop_reply = {
         let mut q = lock_queue(&shared.queue);

@@ -837,8 +837,7 @@ mod unix_roundtrip {
 
     use super::super::MAX_REQUEST_BYTES;
     use super::super::protocol::{ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, Method};
-    use super::super::transport::{InspectServer, SnapWriteJob};
-    use crate::frame::capture::FramePixels;
+    use super::super::transport::InspectServer;
 
     static SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -958,39 +957,5 @@ mod unix_roundtrip {
             .expect("should replace stale socket");
         drop(server);
         assert!(!stale.exists());
-    }
-
-    #[test]
-    fn snap_writer_encodes_png_off_ui_thread() {
-        let path = temp_sock_path("snap");
-        let png_path = PathBuf::from(format!("/tmp/rune-insp-shot-{}.png", std::process::id()));
-        let _clean_sock = CleanPath(path.clone());
-        let _clean_png = CleanPath(png_path.clone());
-        std::fs::remove_file(&png_path).ok();
-
-        let server = InspectServer::bind(&path, true, Arc::new(|| {})).unwrap();
-        let writer = server.snap_writer().expect("snap writer active");
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        let reply = super::super::transport::ReplyHandle::new(Some(json!(5)), tx);
-        let pixels = FramePixels {
-            width: 2,
-            height: 2,
-            scale: 2.0,
-            rgba: Arc::from([255u8; 16]),
-        };
-        writer.submit(SnapWriteJob {
-            window: "main".into(),
-            frame: 11,
-            path: png_path.clone(),
-            pixels,
-            reply,
-        });
-        let resp = rx.recv_timeout(Duration::from_secs(3)).expect("snap reply");
-        assert_eq!(resp["id"], 5);
-        assert_eq!(resp["result"]["frame"], 11);
-        assert_eq!(resp["result"]["width"], 2);
-        assert_eq!(resp["result"]["height"], 2);
-        let bytes = std::fs::read(&png_path).expect("png written");
-        assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
     }
 }
