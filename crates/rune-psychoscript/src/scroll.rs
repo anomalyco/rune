@@ -60,26 +60,81 @@ impl ScrollState {
     }
 
     pub(crate) fn trim(&mut self) {
-        let last_cap = self.last.len().saturating_mul(2).max(16);
-        if self.last.capacity() > last_cap {
-            self.last.shrink_to(last_cap);
+        fn shrink_map<K: Eq + std::hash::Hash, V>(map: &mut FxHashMap<K, V>, min_cap: usize) {
+            if map.is_empty() {
+                if map.capacity() > 0 {
+                    map.shrink_to_fit();
+                }
+            } else {
+                let cap = map.len().saturating_mul(2).max(min_cap);
+                if map.capacity() > cap {
+                    map.shrink_to(cap);
+                }
+            }
         }
-        let pend_cap = self.pending.len().saturating_mul(2).max(8);
-        if self.pending.capacity() > pend_cap {
-            self.pending.shrink_to(pend_cap);
+        fn shrink_vec<T>(vec: &mut Vec<T>, min_cap: usize) {
+            if vec.is_empty() {
+                if vec.capacity() > 0 {
+                    vec.shrink_to_fit();
+                }
+            } else {
+                let cap = vec.len().saturating_mul(2).max(min_cap);
+                if vec.capacity() > cap {
+                    vec.shrink_to(cap);
+                }
+            }
         }
-        let ord_cap = self.order.len().saturating_mul(2).max(8);
-        if self.order.capacity() > ord_cap {
-            self.order.shrink_to(ord_cap);
+        shrink_map(&mut self.last, 16);
+        shrink_map(&mut self.pending, 8);
+        shrink_vec(&mut self.order, 8);
+        shrink_map(&mut self.last_scroll_to, 8);
+        shrink_vec(&mut self.pending_scroll_to, 4);
+    }
+
+    /// Approximate Rust-heap bytes owned by scroll deduplication and pending scroll-to tables.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let mut bytes = self
+            .last
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Box<str>, (ScrollSnapshot, u64))>() + 1)
+            .saturating_add(
+                self.pending
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(Box<str>, PendingScroll)>() + 1),
+            )
+            .saturating_add(
+                self.order
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<Box<str>>()),
+            )
+            .saturating_add(
+                self.last_scroll_to
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<(String, usize)>() + 1),
+            )
+            .saturating_add(
+                self.pending_scroll_to
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PendingScrollTo>()),
+            );
+        for k in self.last.keys() {
+            bytes = bytes.saturating_add(k.len());
         }
-        let to_cap = self.last_scroll_to.len().saturating_mul(2).max(8);
-        if self.last_scroll_to.capacity() > to_cap {
-            self.last_scroll_to.shrink_to(to_cap);
+        for k in self.pending.keys() {
+            bytes = bytes.saturating_add(k.len());
         }
-        let pto_cap = self.pending_scroll_to.len().saturating_mul(2).max(4);
-        if self.pending_scroll_to.capacity() > pto_cap {
-            self.pending_scroll_to.shrink_to(pto_cap);
+        for p in &self.order {
+            bytes = bytes.saturating_add(p.len());
         }
+        for k in self.last_scroll_to.keys() {
+            bytes = bytes.saturating_add(k.capacity());
+        }
+        for p in &self.pending_scroll_to {
+            bytes = bytes
+                .saturating_add(p.list_key.capacity())
+                .saturating_add(p.row_key.capacity());
+        }
+        bytes
     }
 
     pub(crate) fn queue(

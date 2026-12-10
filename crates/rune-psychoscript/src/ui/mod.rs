@@ -14,6 +14,7 @@ pub(crate) mod host;
 pub(crate) mod motion;
 pub(crate) mod nodes;
 pub(crate) mod props;
+mod retained;
 pub(crate) mod rich;
 pub(crate) mod rows;
 pub(crate) mod values;
@@ -117,7 +118,7 @@ pub(crate) struct Env {
 /// alongside parsed frozen style entries for custom [`host::HostNode`]s.
 #[derive(Default)]
 pub(crate) struct Templates {
-    nodes: FxHashMap<(u64, u8), Template>,
+    pub(super) nodes: FxHashMap<(u64, u8), Template>,
     pub(crate) host: host::HostTemplates,
 }
 
@@ -126,12 +127,12 @@ pub(crate) const TEMPLATES_CAP: usize = 1024;
 pub(crate) struct Template {
     el: El,
     under: El,
-    props: props::Props,
+    pub(super) props: props::Props,
     dark: bool,
     reduced_motion: bool,
-    colors: Vec<(Box<str>, Color)>,
+    pub(super) colors: Box<[(Box<str>, Color)]>,
     checked: Cell<u64>,
-    _pinned: Rc<PinGuard>,
+    pub(super) _pinned: Rc<PinGuard>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -152,13 +153,19 @@ impl Templates {
     }
 
     /// Prunes cached templates built for another theme/motion mode and shrinks sparse tables with
-    /// 2× hysteresis while keeping every active frozen template warm.
+    /// 2× hysteresis (and to 0 when empty) while keeping every active frozen template warm.
     pub(crate) fn trim(&mut self, dark: bool, reduced_motion: bool) {
         self.nodes
             .retain(|_, t| t.dark == dark && t.reduced_motion == reduced_motion);
-        let cap = self.nodes.len().saturating_mul(2).max(16);
-        if self.nodes.capacity() > cap {
-            self.nodes.shrink_to(cap);
+        if self.nodes.is_empty() {
+            if self.nodes.capacity() > 0 {
+                self.nodes.shrink_to_fit();
+            }
+        } else {
+            let cap = self.nodes.len().saturating_mul(2).max(16);
+            if self.nodes.capacity() > cap {
+                self.nodes.shrink_to(cap);
+            }
         }
         self.host.trim();
     }
@@ -208,7 +215,7 @@ impl Templates {
                 props,
                 dark: env.dark,
                 reduced_motion: env.reduced_motion,
-                colors,
+                colors: colors.into_boxed_slice(),
                 checked: Cell::new(env.render),
                 _pinned: pinned,
             },

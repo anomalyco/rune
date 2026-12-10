@@ -91,6 +91,8 @@ pub use bridge::Val;
 #[cfg(feature = "runtime")]
 pub use bridge::ValHandle;
 #[cfg(feature = "runtime")]
+pub use bridge::key_pool_retained_bytes;
+#[cfg(feature = "runtime")]
 pub use data::Data;
 pub use error::ErrorKind;
 #[cfg(feature = "runtime")]

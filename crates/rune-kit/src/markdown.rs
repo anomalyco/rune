@@ -118,7 +118,7 @@ pub use crate::syntax::Syntax;
 use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
 pub use cache::{
     AppendableSource, MarkdownSource, StreamSourceKey, parse_cached, parse_cached_with,
-    parse_cached_with_transform,
+    parse_cached_with_transform, trim_unused,
 };
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};

@@ -167,6 +167,20 @@ impl Cache {
         self.verified.rest();
         let docs = &self.docs;
         self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+        if self.recent.is_empty() && self.recent.capacity() > 0 {
+            self.recent.shrink_to_fit();
+        }
+        self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
+    }
+
+    fn trim_unused(&mut self) {
+        self.docs.trim_unused();
+        self.verified.trim_unused();
+        let docs = &self.docs;
+        self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+        if self.recent.is_empty() && self.recent.capacity() > 0 {
+            self.recent.shrink_to_fit();
+        }
         self.max_len = self.docs.keys().map(|k| k.src.len()).max().unwrap_or(0);
     }
 }
@@ -174,6 +188,14 @@ impl Cache {
 fn rest_caches() {
     CACHE.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
     STREAMS.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
+}
+
+/// Soft-trims Markdown parse, streaming, and text-link caches on this thread: sweeps stale entries
+/// and shrinks sparse hash-table capacity with hysteresis while keeping warm entries intact.
+pub fn trim_unused() {
+    CACHE.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); } }).ok();
+    STREAMS.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.trim_unused(); } }).ok();
+    super::text_links::trim_unused();
 }
 
 thread_local! {
@@ -526,5 +548,35 @@ mod tests {
             "budget must evict cold entries rather than growing unboundedly: {}",
             evict_test.docs.bytes(),
         );
+    }
+
+    #[test]
+    fn markdown_trim_unused_sweeps_stale_docs_and_keeps_live_window_entries() {
+        let mut rt_a = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut rt_b = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        // Seed Window B on its own live commit, plus a stale document from an earlier commit on Window A.
+        rt_a.invalidate();
+        rt_a.frame(0.01);
+        let stale_doc = "stale markdown trim_unused probe **old**";
+        doc_cached(stale_doc);
+        rt_b.invalidate();
+        rt_b.frame(0.01);
+        let live_b_doc = "window b markdown trim_unused probe **live**";
+        doc_cached(live_b_doc);
+
+        // Advance Window A past STALE_COMMITS while Window B remains on its live commit.
+        for _ in 0..=1025 {
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+        }
+        let fresh_doc = "fresh markdown trim_unused probe **new**";
+        doc_cached(fresh_doc);
+
+        trim_unused();
+        CACHE.with_borrow(|c| {
+            assert!(c.peek(stale_doc, Dialect::default()).is_none(), "stale doc must be evicted by trim_unused");
+            assert!(c.peek(live_b_doc, Dialect::default()).is_some(), "live Window B doc must stay warm on trim_unused");
+            assert!(c.peek(fresh_doc, Dialect::default()).is_some(), "fresh doc must stay warm on trim_unused");
+        });
     }
 }

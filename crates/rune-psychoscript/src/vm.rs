@@ -453,6 +453,46 @@ impl Base {
     pub(crate) fn abort_dispose(&mut self, reason: &str) -> Vec<ScriptError> {
         abort_dispose_session(&mut self.session, self.dispose_abort, reason)
     }
+
+    /// Lower-bound Rust-heap bytes retained by this prewarmed spare VM (session slabs and
+    /// shared `Arc`s deduplicated via `seen_shared`, plus host module and signal lookup tables).
+    pub(crate) fn retained_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        let alloc = self.session.allocated_bytes_dedup(seen_shared);
+        let mut bytes = alloc
+            .total()
+            .saturating_add(self.session.host_retained_bytes(seen_shared));
+        if seen_shared.insert(Rc::as_ptr(&self.modules) as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, ValHandle>>>(),
+            );
+            if let Ok(m) = self.modules.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        m.capacity()
+                            .saturating_mul(std::mem::size_of::<(String, ValHandle)>() + 1),
+                    )
+                    .saturating_add(m.keys().map(String::capacity).sum::<usize>());
+            }
+        }
+        if seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>(),
+            );
+            if let Ok(s) = self.signals.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        s.capacity()
+                            .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                    )
+                    .saturating_add(s.keys().map(String::capacity).sum::<usize>());
+            }
+        }
+        bytes
+    }
 }
 
 fn abort_dispose_session(
@@ -603,7 +643,7 @@ impl Vm {
         *self.module.borrow()
     }
 
-    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis.
+    /// Shrinks host-side per-VM caches and lookup tables with 2× hysteresis (and to 0 when empty).
     pub(crate) fn trim_host_tables(&self, dark: bool, reduced_motion: bool) {
         if let Ok(mut templates) = self.templates.try_borrow_mut() {
             templates.trim(dark, reduced_motion);
@@ -612,11 +652,39 @@ impl Vm {
             colors.trim();
         }
         if let Ok(mut signals) = self.signals.try_borrow_mut() {
-            let cap = signals.len().saturating_mul(2).max(8);
-            if signals.capacity() > cap {
-                signals.shrink_to(cap);
+            if signals.is_empty() {
+                if signals.capacity() > 0 {
+                    signals.shrink_to_fit();
+                }
+            } else {
+                let cap = signals.len().saturating_mul(2).max(8);
+                if signals.capacity() > cap {
+                    signals.shrink_to(cap);
+                }
             }
         }
+    }
+
+    /// Approximate Rust-heap bytes retained by this VM's host signal lookup table.
+    pub(crate) fn signals_retained_bytes(
+        &self,
+        seen_shared: &mut std::collections::HashSet<usize>,
+    ) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        if !seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
+            return 0;
+        }
+        let mut bytes = RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>();
+        if let Ok(signals) = self.signals.try_borrow() {
+            bytes = bytes
+                .saturating_add(
+                    signals
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                )
+                .saturating_add(signals.keys().map(String::capacity).sum::<usize>());
+        }
+        bytes
     }
 
     pub(crate) fn module_obj(&self) -> Option<JsObj> {

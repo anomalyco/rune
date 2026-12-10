@@ -49,14 +49,31 @@ impl ColorCache {
         self.entries.insert(Box::from(name), (render, color));
     }
 
-    /// Drops one-off entries unused on the most recent render and shrinks with 2× hysteresis.
+    /// Drops one-off entries unused on the most recent render and shrinks with 2× hysteresis
+    /// (and to 0 when empty).
     pub(crate) fn trim(&mut self) {
         let keep = self.last_render;
         self.entries.retain(|_, (r, _)| *r == keep);
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+            return;
+        }
         let cap = self.entries.len().saturating_mul(2).max(16);
         if self.entries.capacity() > cap {
             self.entries.shrink_to(cap);
         }
+    }
+
+    /// Approximate Rust-heap bytes retained by cached colour entries and their hash table.
+    pub(crate) fn retained_bytes(&self) -> usize {
+        let table = self
+            .entries
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(Box<str>, (u64, Color))>() + 1);
+        let keys: usize = self.entries.keys().map(|k| k.len()).sum();
+        table.saturating_add(keys)
     }
 
     #[cfg(test)]

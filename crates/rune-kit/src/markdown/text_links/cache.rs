@@ -116,6 +116,22 @@ impl TextLinksCache {
         self.blocks.rest();
         self.rows.rest();
         self.docs.clear();
+        if self.docs.capacity() > 0 {
+            self.docs.shrink_to_fit();
+        }
+    }
+
+    fn trim_unused(&mut self) {
+        self.blocks.trim_unused();
+        self.rows.trim_unused();
+        self.docs.retain(|d| {
+            d.orig_blocks.strong_count() > 0
+                && d.orig_maps.strong_count() > 0
+                && d.orig_meta.strong_count() > 0
+        });
+        if self.docs.is_empty() && self.docs.capacity() > 0 {
+            self.docs.shrink_to_fit();
+        }
     }
 }
 
@@ -124,6 +140,16 @@ fn rest_cache() {
         .try_with(|c| {
             if let Ok(mut c) = c.try_borrow_mut() {
                 c.rest();
+            }
+        })
+        .ok();
+}
+
+pub(in crate::markdown) fn trim_unused() {
+    CACHE
+        .try_with(|c| {
+            if let Ok(mut c) = c.try_borrow_mut() {
+                c.trim_unused();
             }
         })
         .ok();

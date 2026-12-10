@@ -1,15 +1,23 @@
 //! VM swap, hot-reload state transfer, spare-VM prewarm/disposal, and idle host-buffer trimming
 //! for [`crate::script::Inner`].
 
+use std::cell::RefCell;
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustc_hash::FxHashSet;
+
 use crate::bridge::Val;
-use crate::options::{LogLevel, Reload};
+use crate::options::{LogLevel, LogLine, Reload};
 use crate::script::Inner;
 use crate::sources::Compiled;
 use crate::task;
+use crate::ui::host::HostNode;
+use crate::ui::{ColorCache, Templates};
 use crate::vm::{Base, Setup, Vm, export_fn_in_ctx};
+use crate::workers::Shared;
 use crate::{Data, ErrorKind, ScriptError};
 
 impl Inner {
@@ -191,23 +199,164 @@ impl Inner {
             a.trim();
         }
         if let Ok(mut t) = self.event_tags.try_borrow_mut() {
-            let cap = t.len().saturating_mul(2).max(4);
-            if t.capacity() > cap {
-                t.shrink_to(cap);
+            if t.is_empty() {
+                if t.capacity() > 0 {
+                    t.shrink_to_fit();
+                }
+            } else {
+                let cap = t.len().saturating_mul(2).max(4);
+                if t.capacity() > cap {
+                    t.shrink_to(cap);
+                }
             }
         }
         if let Ok(mut l) = self.log.try_borrow_mut() {
-            let cap = l.len().saturating_mul(2).max(16);
-            if l.capacity() > cap {
-                l.shrink_to(cap);
+            if l.is_empty() {
+                if l.capacity() > 0 {
+                    l.shrink_to_fit();
+                }
+            } else {
+                let cap = l.len().saturating_mul(2).max(16);
+                if l.capacity() > cap {
+                    l.shrink_to(cap);
+                }
             }
         }
         if let Ok(mut w) = self.warned.try_borrow_mut() {
-            let cap = w.len().saturating_mul(2).max(16);
-            if w.capacity() > cap {
-                w.shrink_to(cap);
+            if w.is_empty() {
+                if w.capacity() > 0 {
+                    w.shrink_to_fit();
+                }
+            } else {
+                let cap = w.len().saturating_mul(2).max(16);
+                if w.capacity() > cap {
+                    w.shrink_to(cap);
+                }
             }
         }
         self.shared.trim();
+    }
+
+    /// Lower-bound Rust-heap bytes owned by this script's Rune host wrappers outside the live JS
+    /// VM, deduplicating shared `Arc` / `Rc` allocations via `seen_shared`.
+    ///
+    /// Returns `0` immediately when `self` has already been visited in `seen_shared`.
+    pub(crate) fn host_retained_bytes_dedup(&self, seen_shared: &mut HashSet<usize>) -> usize {
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        if !seen_shared.insert(std::ptr::from_ref(self) as usize) {
+            return 0;
+        }
+        let mut bytes = RC_HEADER + std::mem::size_of::<Inner>();
+        if !self.name.is_empty()
+            && seen_shared.insert(Rc::as_ptr(&self.name) as *const u8 as usize)
+        {
+            bytes = bytes.saturating_add(RC_HEADER + self.name.len());
+        }
+        if !self.prefix.is_empty()
+            && seen_shared.insert(Rc::as_ptr(&self.prefix) as *const u8 as usize)
+        {
+            bytes = bytes.saturating_add(RC_HEADER + self.prefix.len());
+        }
+        if let Ok(tags) = self.event_tags.try_borrow() {
+            bytes = bytes.saturating_add(
+                tags.capacity()
+                    .saturating_mul(std::mem::size_of::<u64>()),
+            );
+        }
+        if let Ok(failed) = self.failed.try_borrow()
+            && let Some(err) = failed.as_ref()
+        {
+            bytes = bytes.saturating_add(err.message.capacity());
+        }
+        if let Ok(log) = self.log.try_borrow() {
+            bytes = bytes
+                .saturating_add(
+                    log.capacity()
+                        .saturating_mul(std::mem::size_of::<LogLine>()),
+                )
+                .saturating_add(log.iter().map(|line| line.message.capacity()).sum::<usize>());
+        }
+        if seen_shared.insert(Rc::as_ptr(&self.warned) as usize) {
+            bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<RefCell<FxHashSet<String>>>());
+            if let Ok(warned) = self.warned.try_borrow() {
+                bytes = bytes
+                    .saturating_add(
+                        warned
+                            .capacity()
+                            .saturating_mul(std::mem::size_of::<String>() + 1),
+                    )
+                    .saturating_add(warned.iter().map(String::capacity).sum::<usize>());
+            }
+        }
+        if seen_shared.insert(Rc::as_ptr(&self.nodes) as *const HostNode as usize) {
+            bytes = bytes.saturating_add(
+                RC_HEADER.saturating_add(
+                    self.nodes
+                        .len()
+                        .saturating_mul(std::mem::size_of::<HostNode>()),
+                ),
+            );
+            for node in self.nodes.iter() {
+                if !node.name.is_empty()
+                    && seen_shared.insert(Rc::as_ptr(&node.name) as *const u8 as usize)
+                {
+                    bytes = bytes.saturating_add(RC_HEADER + node.name.len());
+                }
+            }
+        }
+        if seen_shared.insert(Arc::as_ptr(&self.shared) as usize) {
+            bytes = bytes
+                .saturating_add(RC_HEADER + std::mem::size_of::<Shared>())
+                .saturating_add(self.shared.usage().bytes);
+        }
+        if let Ok(absent) = self.absent_renders.try_borrow() {
+            bytes = bytes.saturating_add(absent.retained_bytes());
+        }
+        if let Ok(scroll) = self.scroll.try_borrow() {
+            bytes = bytes.saturating_add(scroll.retained_bytes());
+        }
+        if let Ok(sources) = self.sources.try_borrow() {
+            bytes = bytes.saturating_add(sources.retained_bytes_dedup(seen_shared));
+        }
+        if let Ok(compiled) = self.compiled.try_borrow()
+            && let Some(compiled) = compiled.as_ref()
+        {
+            bytes = bytes.saturating_add(compiled.retained_bytes_dedup(seen_shared));
+        }
+        if let Ok(spare) = self.spare.try_borrow()
+            && let Some(base) = spare.as_ref()
+        {
+            bytes = bytes.saturating_add(base.retained_bytes(seen_shared));
+        }
+        if let Ok(vm_slot) = self.vm.try_borrow()
+            && let Some(vm) = vm_slot.as_ref()
+            && seen_shared.insert(Rc::as_ptr(vm) as usize)
+        {
+            bytes = bytes
+                .saturating_add(RC_HEADER + std::mem::size_of::<Vm>())
+                .saturating_add(vm.signals_retained_bytes(seen_shared));
+            if seen_shared.insert(Rc::as_ptr(&vm.templates) as usize) {
+                bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<RefCell<Templates>>());
+                if let Ok(templates) = vm.templates.try_borrow() {
+                    bytes = bytes.saturating_add(templates.retained_bytes(seen_shared));
+                }
+            }
+            if seen_shared.insert(Rc::as_ptr(&vm.colors) as usize) {
+                bytes = bytes.saturating_add(RC_HEADER + std::mem::size_of::<RefCell<ColorCache>>());
+                if let Ok(colors) = vm.colors.try_borrow() {
+                    bytes = bytes.saturating_add(colors.retained_bytes());
+                }
+            }
+            if let Ok(session) = vm.session.try_borrow() {
+                bytes = bytes.saturating_add(session.host_retained_bytes(seen_shared));
+                if let Some(loader) = session
+                    .try_with_user_data::<crate::require::LoaderRef, _>(|r| r.0.upgrade())
+                    .flatten()
+                {
+                    bytes = bytes.saturating_add(loader.retained_bytes(seen_shared));
+                }
+            }
+        }
+        bytes
     }
 }

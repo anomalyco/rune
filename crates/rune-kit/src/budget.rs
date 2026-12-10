@@ -148,6 +148,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     {
         let Some(slot) = self.map.remove(key) else { return false };
         self.bytes -= slot.bytes;
+        self.shrink_sparse();
         self.sync_gauge();
         true
     }
@@ -170,6 +171,11 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     #[cfg(test)]
     pub(crate) fn gauge_bytes(&self) -> usize {
         self.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
     }
 
     /// Iterates over currently cached keys without counting them as used.
@@ -196,12 +202,29 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.finish_rest();
     }
 
+    /// Sweeps stale entries older than [`STALE_COMMITS`] and shrinks sparse capacity with
+    /// hysteresis while keeping warm entries cached.
+    pub(crate) fn trim_unused(&mut self) {
+        let now = self.current_commit();
+        if now > 0 {
+            self.sweep_stale(now);
+        }
+        self.shrink_sparse();
+        self.sync_gauge();
+    }
+
     fn finish_rest(&mut self) {
         self.evict_exhausted_commit = 0;
         self.bytes = self.map.values().map(|s| s.bytes).sum();
-        let cap = (self.map.len().saturating_mul(2)).max(8);
-        if self.map.capacity() > cap {
-            self.map.shrink_to(cap);
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+        } else {
+            let cap = (self.map.len().saturating_mul(2)).max(8);
+            if self.map.capacity() > cap {
+                self.map.shrink_to(cap);
+            }
         }
         self.sync_gauge();
     }
@@ -233,9 +256,13 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             return false;
         }
         let before = self.map.len();
+        let per_runtime = self.per_runtime;
         let bytes = &mut self.bytes;
         self.map.retain(|_, s| {
-            if s.commit == 0 || now.saturating_sub(s.commit) <= STALE_COMMITS {
+            if s.commit == 0
+                || now.saturating_sub(s.commit) <= STALE_COMMITS
+                || (!per_runtime && rune::is_live_commit(s.commit))
+            {
                 true
             } else {
                 *bytes -= s.bytes;
@@ -250,6 +277,12 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     }
 
     fn shrink_sparse(&mut self) {
+        if self.map.is_empty() {
+            if self.map.capacity() > 16 {
+                self.map.shrink_to_fit();
+            }
+            return;
+        }
         let cap = (self.map.len().saturating_mul(2)).max(8);
         if self.map.capacity() > cap.saturating_mul(2) {
             self.map.shrink_to(cap);
@@ -417,5 +450,70 @@ mod tests {
         assert!(b.insert(999, (), 100));
         assert_eq!(b.evict_scans, 2, "eviction resumes on a later commit");
         assert!(b.bytes() <= 1024, "stale entries evicted under budget: {}", b.bytes());
+    }
+
+    #[test]
+    fn budget_shrinks_sparse_capacity_with_hysteresis_on_evict_remove_trim_and_rest() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+
+        // 1. Budget eviction shrinks map capacity after dropping cold entries.
+        let mut b = Budget::new(32 * 1024);
+        for i in 0..256u32 {
+            b.insert(i, (), 100);
+        }
+        let peak_cap = b.capacity();
+        assert!(peak_cap >= 256);
+        commit();
+        commit();
+        assert!(b.insert(999, (), 28 * 1024));
+        assert_eq!(b.map.len(), 1);
+        assert!(b.capacity() < peak_cap, "evict must shrink sparse map (peak={peak_cap}, now={})", b.capacity());
+
+        // 2. remove() respects 4x hysteresis and releases empty map capacity to 0.
+        let mut b2 = Budget::new(64 * 1024);
+        for i in 0..128u32 {
+            b2.insert(i, (), 16);
+        }
+        let cap_before = b2.capacity();
+        for i in 0..10u32 {
+            assert!(b2.remove(&i));
+        }
+        assert_eq!(b2.capacity(), cap_before, "small removals stay inside hysteresis band");
+        for i in 10..128u32 {
+            assert!(b2.remove(&i));
+        }
+        assert!(
+            b2.capacity() <= 16,
+            "emptying a large map shrinks to <= 16 floor (got {})",
+            b2.capacity()
+        );
+        b2.rest();
+        assert_eq!(b2.capacity(), 0, "rest() releases empty map capacity to 0");
+
+        // 3. trim_unused() sweeps entries older than STALE_COMMITS even below half budget and shrinks slack.
+        let mut b3 = Budget::new(64 * 1024);
+        for i in 0..128u32 {
+            b3.insert(i, (), 64);
+        }
+        let cap_b3 = b3.capacity();
+        for _ in 0..=STALE_COMMITS {
+            commit();
+        }
+        b3.insert(999, (), 64);
+        b3.trim_unused();
+        assert_eq!(b3.map.len(), 1, "stale entries evicted on trim_unused");
+        assert!(b3.peek(&999).is_some(), "fresh entry kept warm on trim_unused");
+        assert!(b3.capacity() < cap_b3, "trim_unused shrinks sparse map (before={cap_b3}, after={})", b3.capacity());
+
+        // 4. rest() releases empty map capacity to 0.
+        commit();
+        b3.rest();
+        assert!(b3.map.is_empty());
+        assert_eq!(b3.capacity(), 0, "rest() must shrink empty budget map to 0");
     }
 }

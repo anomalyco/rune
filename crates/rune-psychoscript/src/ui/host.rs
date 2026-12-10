@@ -59,16 +59,16 @@ struct HostEntry {
     raw: Val,
 }
 
-struct CachedEntry {
-    name: Box<str>,
-    atom: Option<Atom>,
-    prop: Option<Prop>,
+pub(super) struct CachedEntry {
+    pub(super) name: Box<str>,
+    pub(super) atom: Option<Atom>,
+    pub(super) prop: Option<Prop>,
 }
 
-struct HostTemplate {
-    entries: Rc<[CachedEntry]>,
+pub(super) struct HostTemplate {
+    pub(super) entries: Rc<[CachedEntry]>,
     budget_used: usize,
-    _pinned: Rc<PinGuard>,
+    pub(super) _pinned: Rc<PinGuard>,
 }
 
 /// Per-VM cache of decoded `Object.freeze(...)` props objects for custom [`HostNode`]s.
@@ -80,7 +80,7 @@ struct HostTemplate {
 /// enter this cache; palette tokens remain unresolved strings and resolve per render against `env`.
 #[derive(Default)]
 pub(crate) struct HostTemplates {
-    entries: FxHashMap<u64, HostTemplate>,
+    pub(super) entries: FxHashMap<u64, HostTemplate>,
     salt: u64,
     #[cfg(test)]
     stats: (u64, u64), // (hits, misses)
@@ -98,7 +98,6 @@ impl HostTemplates {
         self.entries.clear();
         self.trim();
     }
-    pub(crate) fn trim(&mut self) { let cap = self.entries.len().saturating_mul(2).max(16); if self.entries.capacity() > cap { self.entries.shrink_to(cap); } }
 
     fn get(&mut self, id: u64, salt: u64, budget: usize) -> Option<(Rc<[CachedEntry]>, usize)> {
         self.sync_salt(salt);
