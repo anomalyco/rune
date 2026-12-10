@@ -595,7 +595,7 @@ fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without
                             120,
                             30.0,
                             |_: &(), i| Cow::Owned(format!("r{i}")),
-                            |_: &(), i| {
+                            move |_: &(), i| {
                                 let h = if i.is_multiple_of(2) { 44.0 } else { 52.0 };
                                 el().w_full().h(h).child(text(format!("{name} {i}")))
                             },
@@ -694,7 +694,7 @@ fn unrelated_viewport_wheel_keeps_approaching_and_touch_cancels_settling_without
 fn gross_under_and_over_estimation_converge_to_exact_measured_row() {
     use std::borrow::Cow;
     use crate::el::{col, el, text};
-    use crate::{Cx, El, Env, Runtime, ScrollSpec};
+    use crate::{Cx, Env, Runtime, ScrollSpec};
 
     const DT: f64 = 1.0 / 60.0;
 
