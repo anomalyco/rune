@@ -620,7 +620,6 @@ mod win32 {
         assert_eq!(rt.state.escapes, 1, "Escape must not fire twice when the GPU frame eventually draws");
     }
 
-
     /// Verifies that a genuine `WAIT_SIGNALLED` `WakeEvent::FrameSlot` preserves an already-quiet
     /// `Gate::QuietTimer` frame (skipping swapchain acquire/present on unchanged turns and leaving
     /// the slot `Free` with zero re-wait), while any interrupting key/IME/live update, resize,
@@ -669,7 +668,6 @@ mod win32 {
         }
         impl Harness {
             fn gate(&mut self, handle: HANDLE, wake: impl Fn() + Send + 'static) -> GateStep {
-                self.timer.drawn();
                 if self.slot.take(Some(handle), wake) == Take::Later { return GateStep::Skip; }
                 self.timer.drawn();
                 let quiet = self.timer.take_quiet()
@@ -694,6 +692,18 @@ mod win32 {
                 let now = crate::time::now();
                 let captures = self.rt.core_mut().take_frame_captures();
                 let after = self.rt.core_mut().take_after_presented();
+                // Simulate the GPU renderer consuming pending glyph/image atlas uploads on present.
+                {
+                    let core = self.rt.core_mut();
+                    core.text.atlas.dirty = None;
+                    for p in &mut core.text.atlas.pages {
+                        p.dirty = None;
+                    }
+                    let _ = core.text.atlas.take_fills();
+                    for p in &mut core.images.pages {
+                        p.dirty = None;
+                    }
+                }
                 let idle = Presented::settle(&mut self.presented, &self.rt, &self.config, animating, None, true, false);
                 assert!(idle || animating);
                 for cap in captures {
