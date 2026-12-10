@@ -546,8 +546,8 @@ fn export_frame_from_sample(
     };
     let pacing_us = if let Some(st) = sample.stages {
         flags |= EXPORT_FLAG_STAGE_VALID;
-        for (i, d) in st.known_slice().iter().enumerate() {
-            stages_us[i] = nanos_to_us_round(d.as_nanos());
+        for (i, &ns) in st.known_ns().iter().enumerate() {
+            stages_us[i] = nanos_to_us_round(u128::from(ns));
         }
         stages_us[KNOWN_STAGES] = nanos_to_us_round(st.other().as_nanos());
         nanos_to_us_round(st.pacing_calls().as_nanos())

@@ -221,8 +221,8 @@ impl StatsWindow {
         }
         let Some(times) = slot.stages else { return };
         self.eligible_count += 1;
-        for (i, d) in times.known_slice().iter().enumerate() {
-            let ns = d.as_nanos();
+        for (i, &ns_u32) in times.known_ns().iter().enumerate() {
+            let ns = u128::from(ns_u32);
             self.sum_known_ns[i] = self.sum_known_ns[i].saturating_add(ns);
             if slot.breached {
                 self.breach_known_ns[i] = self.breach_known_ns[i].saturating_add(ns);
@@ -248,8 +248,8 @@ impl StatsWindow {
         }
         let Some(times) = slot.stages else { return };
         self.eligible_count = self.eligible_count.saturating_sub(1);
-        for (i, d) in times.known_slice().iter().enumerate() {
-            let ns = d.as_nanos();
+        for (i, &ns_u32) in times.known_ns().iter().enumerate() {
+            let ns = u128::from(ns_u32);
             self.sum_known_ns[i] = self.sum_known_ns[i].saturating_sub(ns);
             if slot.breached {
                 self.breach_known_ns[i] = self.breach_known_ns[i].saturating_sub(ns);

@@ -117,8 +117,9 @@ impl ExportRing {
         if capacity == 0 {
             return None;
         }
+        let initial = capacity.min(64);
         let mut items = Vec::new();
-        items.try_reserve_exact(capacity).ok()?;
+        items.try_reserve_exact(initial).ok()?;
         Some(Self {
             items,
             capacity,
@@ -170,8 +171,8 @@ impl ExportRing {
         let mut stages_us = [0u32; EXPORT_STAGE_COUNT];
         let pacing_us = if let Some(st) = rec.stages {
             flags |= EXPORT_FLAG_STAGE_VALID;
-            for (i, d) in st.known_slice().iter().enumerate() {
-                stages_us[i] = nanos_to_us_round(d.as_nanos());
+            for (i, &ns) in st.known_ns().iter().enumerate() {
+                stages_us[i] = nanos_to_us_round(u128::from(ns));
             }
             stages_us[KNOWN_STAGES] = nanos_to_us_round(st.other().as_nanos());
             nanos_to_us_round(st.pacing_calls().as_nanos())
@@ -228,6 +229,18 @@ impl ExportRing {
 
     fn push(&mut self, frame: ExportFrame) {
         if self.items.len() < self.capacity {
+            if self.items.len() == self.items.capacity() {
+                let target = self.items.capacity().saturating_mul(2).clamp(64.min(self.capacity), self.capacity);
+                if self.items.try_reserve_exact(target.saturating_sub(self.items.len())).is_err() {
+                    if !self.items.is_empty() {
+                        let cap = self.items.len();
+                        self.items[self.head] = frame;
+                        self.head = (self.head + 1) % cap;
+                        self.len = cap;
+                    }
+                    return;
+                }
+            }
             self.items.push(frame);
             self.len = self.items.len();
         } else {
@@ -264,6 +277,8 @@ impl ExportRing {
     pub(crate) fn len(&self) -> usize { self.len }
     #[inline]
     pub(crate) fn capacity(&self) -> usize { self.capacity }
+    #[inline]
+    pub(crate) fn allocated_capacity(&self) -> usize { self.items.capacity() }
     #[inline]
     pub(crate) fn outcome_counts(&self) -> [u64; 3] { self.outcome_counts }
     #[inline]

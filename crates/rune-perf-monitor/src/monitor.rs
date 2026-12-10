@@ -172,7 +172,7 @@ impl WindowMonitor {
         use std::mem::size_of;
         let export_bytes = self.export_ring.readable().map_or(0, |r| {
             size_of::<ExportRing>()
-                .saturating_add(r.capacity().saturating_mul(size_of::<ExportFrame>()))
+                .saturating_add(r.allocated_capacity().saturating_mul(size_of::<ExportFrame>()))
         });
         let frozen_bytes = self.frozen_gauges().map_or(0, |g| {
             g.len().saturating_mul(size_of::<(&'static str, u64)>())
