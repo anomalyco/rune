@@ -243,7 +243,7 @@ impl ImageZoom {
         let was_dragging = self.dragging();
         let b = self.bounds.get();
         let v = math::clamp_view(self.view(), &b);
-        let pinch = e.mods.ctrl || e.mods.cmd;
+        let pinch = (e.mods.ctrl || e.mods.cmd) && !e.mods.alt;
         let to = if pinch {
             // Off macOS a pinch is a Ctrl + wheel; a browser's wheel runs the other way.
             math::zoom_at(v, v.scale * math::wheel_zoom_factor(-e.dy), self.centred([e.x, e.y]), &b)

@@ -2838,6 +2838,16 @@ test('armed external link forwards wheel scroll and Ctrl+wheel pinch to canvas a
         });
         assert.equal(prevented, true, 'Rune-handled Ctrl+wheel prevents browser zoom');
 
+        wheels.length = 0;
+        prevented = false;
+        bridge.syncWheel(h, false);
+        h.a11y.dispatchEvent({
+            type: 'wheel', target: a, deltaX: 0, deltaY: -12, deltaZ: 0, deltaMode: 0,
+            clientX: 80, clientY: 32, ctrlKey: true, altKey: true,
+            preventDefault() { prevented = true; },
+        });
+        assert.equal(prevented, true, 'Ctrl+Alt/Option+wheel scrolls Rune instead of leaving to browser zoom');
+
         // DOM_DELTA_PAGE (deltaMode === 2) also forwards wheel_page through canvas.
         events.length = 0;
         prevented = false;

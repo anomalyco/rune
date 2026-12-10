@@ -1345,7 +1345,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             forwardPageWheel(event);
             const used = h.wheelUsed;
             h.wheelUsed = false;
-            if (event.ctrlKey && !used) return;
+            if (event.ctrlKey && !event.altKey && !used) return;
             event.preventDefault();
         }, { passive: false });
         // Safari/WebKit trackpad and touchscreen pinch-zoom: leave browser zoom alone in document

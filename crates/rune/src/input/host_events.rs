@@ -54,7 +54,7 @@ pub(crate) struct WheelInput {
     pub cancelled: bool,
     pub precise: bool,
     pub notch: bool,
-    /// Whether Ctrl+wheel tries `pinch_wheel` before scrolling.
+    /// Whether Ctrl+wheel (without Alt/Option) tries `pinch_wheel` before scrolling.
     pub pinch: bool,
 }
 
