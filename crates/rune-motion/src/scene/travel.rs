@@ -86,11 +86,12 @@ impl Scene {
             self.apply(b, acts);
             return;
         }
-        let radius = self.current::<Corners>(a, prop::RADIUS).unwrap_or(self.nodes[a].radius);
+        let (from_base_radius, from_base_fill) = self.node_visual(a);
+        let radius = self.current::<Corners>(a, prop::RADIUS).unwrap_or(from_base_radius);
         let radius = if (radius_scale - 1.0).abs() > 1e-5 { Corners(radius.0.map(|r| r * radius_scale)) } else { radius };
-        let fill = self.current::<Color>(a, prop::FILL).unwrap_or(self.nodes[a].fill);
+        let fill = self.current::<Color>(a, prop::FILL).unwrap_or(from_base_fill);
         let from_rot = self.shown_rotation(a);
-        let (to_radius, to_fill) = (self.nodes[b].radius, self.nodes[b].fill);
+        let (to_radius, to_fill) = self.node_visual(b);
         // `to` is the one surface from now on: fully present, no presence effect.
         let acts = self.phase_step(b, PhaseEvent::Appear);
         self.apply(b, acts);
@@ -230,7 +231,7 @@ impl Scene {
 
     #[inline]
     pub(super) fn node_path(&self, i: usize) -> Option<Path> {
-        if self.nodes[i].has_path {
+        if self.nodes[i].has_path() {
             self.paths.get(&(i as u32)).copied()
         } else {
             None
@@ -239,7 +240,7 @@ impl Scene {
 
     #[inline]
     pub(super) fn node_path_mut(&mut self, i: usize) -> Option<&mut Path> {
-        if self.nodes[i].has_path {
+        if self.nodes[i].has_path() {
             self.paths.get_mut(&(i as u32))
         } else {
             None
@@ -248,14 +249,14 @@ impl Scene {
 
     #[inline]
     pub(super) fn set_node_path(&mut self, i: usize, path: Path) {
-        self.nodes[i].has_path = true;
+        self.nodes[i].set_has_path(true);
         self.paths.insert(i as u32, path);
     }
 
     #[inline]
     pub(super) fn clear_node_path(&mut self, i: usize) {
-        if self.nodes[i].has_path {
-            self.nodes[i].has_path = false;
+        if self.nodes[i].has_path() {
+            self.nodes[i].set_has_path(false);
             self.paths.remove(&(i as u32));
         }
     }

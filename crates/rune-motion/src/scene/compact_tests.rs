@@ -89,10 +89,17 @@ fn node_and_track_id_packing_size_locks() {
     assert_eq!(std::mem::size_of::<[Option<crate::TrackId>; HOT_TRACK_COUNT]>(), 32);
     assert_eq!(std::mem::size_of::<PresenceSlot>(), 8);
     assert_eq!(std::mem::size_of::<LastPose>(), 28);
+    assert_eq!(std::mem::size_of::<crate::scene::intern::TransitionId>(), 2);
+    assert_eq!(std::mem::size_of::<crate::scene::intern::VisualId>(), 2);
     #[cfg(target_pointer_width = "64")]
+    assert_eq!(
+        std::mem::size_of::<crate::scene::Node>(),
+        128,
+        "packed scene::Node must stay 128 B (2 cache lines)"
+    );
     assert!(
-        std::mem::size_of::<crate::scene::Node>() <= 240,
-        "packed scene::Node exceeded 240 B ceiling: {}",
+        std::mem::size_of::<crate::scene::Node>() <= 128,
+        "packed scene::Node exceeded 128 B ceiling: {}",
         std::mem::size_of::<crate::scene::Node>()
     );
 }

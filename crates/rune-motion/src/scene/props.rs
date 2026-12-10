@@ -37,7 +37,7 @@ impl Scene {
     pub fn land_frame(&mut self, id: NodeId, frame: Rect) {
         let Some(i) = self.slot(id) else { return };
         let old = self.nodes[i].frame;
-        if old == frame && !self.nodes[i].has_path && !self.store.is_animating(id, prop::FRAME) { return; }
+        if old == frame && !self.nodes[i].has_path() && !self.store.is_animating(id, prop::FRAME) { return; }
         if frame.w != old.w { self.rebase_trailing(i, frame.w - old.w); }
         if frame.h != old.h { self.rebase_vertical(i, frame.h - old.h); }
         self.end_path(i);
@@ -80,7 +80,7 @@ impl Scene {
         let Some(i) = self.slot(id) else { return false };
         let n = &self.nodes[i];
         self.presence_resting(i)
-            && !n.has_path
+            && !n.has_path()
             && self.values(i, prop::FRAME.id).map_or(n.frame, Rect::read_lanes) == frame
             && (self.store.active_len() == 0 || !self.store.is_node_animating(id))
     }
@@ -114,8 +114,8 @@ impl Scene {
             x if x == prop::OPACITY.id => l[0] = n.opacity,
             x if x == prop::SCALE.id || x == prop::PRESENCE.id || x == prop::PRESENCE_OPACITY.id => l[0] = 1.0,
             x if x == prop::FRAME.id => l[..4].copy_from_slice(&n.frame.edges()),
-            x if x == prop::RADIUS.id => l[..4].copy_from_slice(&n.radius.0),
-            x if x == prop::FILL.id => l = lanes(&n.fill),
+            x if x == prop::RADIUS.id => l[..4].copy_from_slice(&self.node_visual(i).0.0),
+            x if x == prop::FILL.id => l = lanes(&self.node_visual(i).1),
             x if x == prop::OFFSET.id || x == prop::ROTATION.id || x == prop::BLUR.id || x == prop::MASK.id => {}
             _ => return None,
         }

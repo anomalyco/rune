@@ -36,7 +36,7 @@ impl Scene {
     pub(super) fn set_frame_drawn(&mut self, id: NodeId, frame: Rect, anim: LayoutAnim, drawn: [Vec2; 2]) {
         let Some(i) = self.slot(id) else { return };
         let old = self.nodes[i].frame;
-        if old == frame && !self.nodes[i].has_path && self.node_track(i, prop::FRAME.id).is_none() {
+        if old == frame && !self.nodes[i].has_path() && self.node_track(i, prop::FRAME.id).is_none() {
             return;
         }
         if frame.w != old.w {
@@ -45,7 +45,7 @@ impl Scene {
         if frame.h != old.h {
             self.rebase_vertical(i, frame.h - old.h);
         }
-        let had_path = self.nodes[i].has_path;
+        let had_path = self.nodes[i].has_path();
         // An explicit landing also cancels motion toward an unchanged target. Comparing only
         // target frames here used to leave a spring running after Runtime::settle_all().
         if anim == LayoutAnim::INSTANT && !had_path && self.in_flight_to(id, prop::FRAME, frame) {
@@ -184,7 +184,7 @@ impl Scene {
         for &slot in &self.order {
             let i = slot as usize;
             let n = &self.nodes[i];
-            if !n.alive || !n.last.is_presented() { continue; }
+            if !n.is_alive() || !n.last.is_presented() { continue; }
             let shown_rect = snap_rect(Rect::new(n.origin.x, n.origin.y, n.world.w, n.world.h), self.presented_scale);
             let w = self.world_dual(i);
             let o = self.origin_dual(i);
@@ -241,7 +241,7 @@ impl Scene {
     pub(super) fn origin_dual(&self, i: usize) -> [D; 2] {
         let w = self.world_dual(i);
         let mut off = [D::c(0.0); 2];
-        if !self.nodes[i].has_path {
+        if !self.nodes[i].has_path() {
             self.lanes_dual(i, prop::OFFSET.id, &mut off);
         }
         let mut p = [D::c(1.0)];

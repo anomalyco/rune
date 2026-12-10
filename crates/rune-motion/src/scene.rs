@@ -18,14 +18,16 @@ mod layout;
 mod phase;
 mod presence;
 mod props;
+mod sparse;
 mod storage;
 mod trailing;
 mod travel;
 
-use intern::{TransitionId, TransitionTable};
+use intern::{TransitionId, TransitionTable, VisualId, VisualTable};
 use layout::D;
 use phase::{Act, Event as PhaseEvent, Presence, sample_fx_split};
-use storage::{HOT_TRACK_COUNT, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
+use sparse::{FLAG_ALIVE, is_default_anchor};
+use storage::{HotTrackSlab, LastPose, PresenceSlab, PresenceSlot, PresentedExtra};
 
 const NONE: u32 = u32::MAX;
 const B: usize = prop::BUILTIN_COUNT;
@@ -264,41 +266,19 @@ pub(super) struct Node {
     last_child: u32,
     next_sibling: u32,
     prev_sibling: u32,
-    alive: bool,
     frame: Rect,
     opacity: f32,
-    radius: Corners,
-    fill: Color,
     transition: TransitionId,
+    visual: VisualId,
     presence: PresenceSlot,
     /// How many exits this node has been through, reported with an exiting phase.
     generation: u32,
-    /// Pivot for the presented transform. Set by the effect each phase entered from, and kept:
-    /// a removal that scales moves it, and a static node still reports it.
-    anchor: Vec2,
-    /// Soft clip a reveal hides behind, or none. Kept across phases for the same reason.
-    reveal: Option<Reveal>,
-    /// Whether `Scene::paths` holds an active screen-space travel `Path` for this slot.
-    has_path: bool,
-    /// `set_ride_trailing`: x is kept against the parent's trailing edge while its width moves.
-    ride_trailing: bool,
-    /// `set_ride_vertical`: y is kept against the parent's anchored vertical edge (`0.0` top,
-    /// `0.5` centre, `1.0` bottom) while its height moves.
-    ride_vertical: f32,
-    /// Inline cache for the 4 hot tracks (`OPACITY`, `FRAME`, `OFFSET`, `PRESENCE`).
-    hot_tracks: [Option<TrackId>; HOT_TRACK_COUNT],
-    /// Bitmask of built-in properties (`0..B`) currently cached on this node (inline hot or cold).
+    /// Index into `Scene::hot_tracks`, or `NONE` when no hot built-in track is cached.
+    hot_slot: u32,
+    /// Bitmask of built-in properties (`0..B`) currently cached on this node (hot slab or cold).
     track_mask: u16,
-    /// Presents again next frame, with its subtree: what places it, sizes it or draws its
-    /// children changed.
-    dirty: bool,
-    /// Presents again next frame, alone: only what it draws itself changed (see [`self_only`]).
-    paint_dirty: bool,
-    /// Its subtree presents again in the walk under way. Written for each node before its
-    /// children read it, so it is never stale where it's read.
-    cascades: bool,
-    /// Already queued in `Scene::to_remove` for end-of-frame unmount (avoids O(E²) `.contains`).
-    retiring: bool,
+    /// Packed boolean and sparse-map presence flags (`FLAG_*` in `scene::sparse`).
+    node_flags: u16,
     /// Root-space layout rect this frame (unsnapped) and the origin children ride (with offsets).
     world: Rect,
     origin: Vec2,
@@ -306,7 +286,8 @@ pub(super) struct Node {
 }
 
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(core::mem::size_of::<Node>() <= 240);
+const _: () = assert!(core::mem::size_of::<Node>() == 128);
+const _: () = assert!(core::mem::size_of::<Node>() <= 128);
 
 /// A change to `p` shows on its node alone: the fill and corner radius a node draws are read
 /// by no descendant. (The renderer clips children to a rounded parent through its own
@@ -383,10 +364,20 @@ pub struct Scene {
     travelling: Vec<u32>,
     /// Sparse active screen-space travel paths keyed by scene node slot index.
     paths: FxMap<u32, Path>,
+    /// Sparse soft-clip reveal descriptors keyed by scene node slot index (`FLAG_HAS_REVEAL`).
+    reveals: FxMap<u32, Reveal>,
+    /// Sparse non-default transform anchors (`!= (0.5, 0.5)`) keyed by slot (`FLAG_HAS_ANCHOR`).
+    anchors: FxMap<u32, Vec2>,
+    /// Sparse non-zero vertical edge ride factors keyed by slot (`FLAG_HAS_RIDE_VERTICAL`).
+    ride_verticals: FxMap<u32, f32>,
     /// Interned transition definitions indexed by `Node::transition`.
     transitions: TransitionTable,
+    /// Interned base `(Corners, Color)` pairs indexed by `Node::visual`.
+    visuals: VisualTable,
     /// Dense side slab holding active `Entering`/`Exiting` and custom `Presence` pairs.
     presences: PresenceSlab,
+    /// Dense recycled slab holding hot built-in track caches indexed by `Node::hot_slot`.
+    hot_tracks: HotTrackSlab,
     /// Sparse side table for the 8 cold built-in tracks, keyed by `(slot << 4) | prop_id`.
     cold_tracks: FxMap<u64, TrackId>,
     /// Sparse side table holding non-derived `Presented` fields (radius/fill/mask/anchor/exiting_gen).
@@ -442,8 +433,13 @@ impl Scene {
             to_remove: Vec::new(),
             travelling: Vec::new(),
             paths: FxMap::default(),
+            reveals: FxMap::default(),
+            anchors: FxMap::default(),
+            ride_verticals: FxMap::default(),
             transitions: TransitionTable::new(),
+            visuals: VisualTable::new(),
             presences: PresenceSlab::new(),
+            hot_tracks: HotTrackSlab::new(),
             cold_tracks: FxMap::default(),
             presented_extras: FxMap::default(),
             presented_scale: 2.0,
@@ -500,13 +496,13 @@ impl Scene {
     #[inline]
     pub(super) fn mark_dirty(&mut self, i: usize) {
         let n = &mut self.nodes[i];
-        if !n.alive {
+        if !n.is_alive() {
             return;
         }
-        if !self.dirty_all && !n.dirty && !n.paint_dirty {
+        if !self.dirty_all && !n.is_dirty() && !n.is_paint_dirty() {
             self.dirty_slots.push(i as u32);
         }
-        n.dirty = true;
+        n.set_dirty(true);
     }
 
     #[inline]
@@ -517,23 +513,23 @@ impl Scene {
     #[inline]
     pub(super) fn push_changed(nodes: &mut [Node], dirty_slots: &mut Vec<u32>, dirty_all: bool, i: usize, p: PropId) {
         let n = &mut nodes[i];
-        if !n.alive {
+        if !n.is_alive() {
             return;
         }
-        if !dirty_all && !n.dirty && !n.paint_dirty {
+        if !dirty_all && !n.is_dirty() && !n.is_paint_dirty() {
             dirty_slots.push(i as u32);
         }
         if self_only(p) {
-            n.paint_dirty = true;
+            n.set_paint_dirty(true);
         } else {
-            n.dirty = true;
+            n.set_dirty(true);
         }
     }
 
     fn mark_all_dirty(&mut self) {
         let mut any = false;
-        for node in self.nodes.iter_mut().filter(|n| n.alive) {
-            node.dirty = true;
+        for node in self.nodes.iter_mut().filter(|n| n.is_alive()) {
+            node.set_dirty(true);
             any = true;
         }
         self.dirty_slots.clear();
@@ -636,7 +632,7 @@ impl Scene {
     }
     /// Normalized transform anchor fraction `(ax, ay)` of node `id`.
     pub fn anchor_frac(&self, id: NodeId) -> Option<Vec2> {
-        Some(self.nodes[self.slot(id)?].anchor)
+        Some(self.node_anchor(self.slot(id)?))
     }
     /// Root-space layout rect this frame (without this node's own offset or presence offset),
     /// snapped to the same 1/64 device-px grid as [`Presented::rect`].
@@ -706,9 +702,18 @@ impl Scene {
         {
             self.exiting.swap_remove(k);
         }
-        if self.nodes[i].has_path {
+        if self.nodes[i].has_path() {
             self.travelling.retain(|&x| x as usize != i);
             self.paths.remove(&(i as u32));
+        }
+        if self.nodes[i].has_reveal() {
+            self.reveals.remove(&(i as u32));
+        }
+        if self.nodes[i].has_anchor() {
+            self.anchors.remove(&(i as u32));
+        }
+        if self.nodes[i].has_ride_vertical() {
+            self.ride_verticals.remove(&(i as u32));
         }
         self.release_presence_slot(i);
         self.clear_all_node_tracks(i);
@@ -716,6 +721,7 @@ impl Scene {
             self.presented_extras.remove(&(i as u32));
         }
         self.transitions.release(self.nodes[i].transition, id);
+        self.visuals.release(self.nodes[i].visual, id);
         self.store.remove_node(id);
         if !self.transition_motion.is_empty() {
             self.transition_motion.remove(&id.0);
@@ -729,12 +735,8 @@ impl Scene {
         self.index.remove(&id.0);
         let n = &mut self.nodes[i];
         n.presence = PresenceSlot::LandedIdentity;
-        n.has_path = false;
-        n.alive = false;
-        n.dirty = false;
-        n.paint_dirty = false;
-        n.cascades = false;
-        n.retiring = false;
+        n.visual = VisualId::DEFAULT;
+        n.node_flags = 0;
         n.first_child = NONE;
         n.last_child = NONE;
         n.next_sibling = NONE;

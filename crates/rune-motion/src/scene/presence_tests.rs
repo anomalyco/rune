@@ -15,7 +15,7 @@ fn a_child_under_a_removed_parent_roots_instead_of_panicking() {
     let child = NodeId(8);
     scene.insert(child, spec(0.0, 0.0, 5.0, 5.0).parent(gone), Mount::Initial);
     let i = scene.slot(child).expect("the child still mounts");
-    assert!(scene.nodes[i].alive);
+    assert!(scene.nodes[i].is_alive());
     assert_eq!(scene.nodes[i].parent, NONE, "a stale parent id roots the node");
 }
 

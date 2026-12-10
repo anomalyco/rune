@@ -84,7 +84,7 @@ impl PresenceSlab {
         }
         let mut next = Vec::with_capacity(live);
         for node in nodes.iter_mut() {
-            if !node.alive {
+            if !node.is_alive() {
                 continue;
             }
             if let PresenceSlot::Active(old_idx) = node.presence {

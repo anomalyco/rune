@@ -1,0 +1,207 @@
+//! Packed per-node boolean / sparse-map presence flags and sparse side-table accessors for rare
+//! [`Node`] fields (`reveal`, non-default `anchor`, non-zero `ride_vertical`).
+//!
+//! Common resting nodes store all boolean flags in `Node::node_flags: u16` and gate sparse map
+//! lookups behind a single bit test so unchanged/common nodes do zero hash lookups.
+
+use super::*;
+
+pub(super) const FLAG_ALIVE: u16 = 1 << 0;
+const FLAG_HAS_PATH: u16 = 1 << 1;
+const FLAG_RIDE_TRAILING: u16 = 1 << 2;
+const FLAG_DIRTY: u16 = 1 << 3;
+const FLAG_PAINT_DIRTY: u16 = 1 << 4;
+const FLAG_CASCADES: u16 = 1 << 5;
+const FLAG_RETIRING: u16 = 1 << 6;
+const FLAG_HAS_REVEAL: u16 = 1 << 7;
+const FLAG_HAS_ANCHOR: u16 = 1 << 8;
+const FLAG_HAS_RIDE_VERTICAL: u16 = 1 << 9;
+
+/// Default normalized transform anchor `(0.5, 0.5)` matching [`Effect::IDENTITY`].
+const DEFAULT_ANCHOR: Vec2 = Vec2::new(0.5, 0.5);
+
+#[inline]
+pub(super) fn is_default_anchor(a: Vec2) -> bool {
+    a.x.to_bits() == DEFAULT_ANCHOR.x.to_bits() && a.y.to_bits() == DEFAULT_ANCHOR.y.to_bits()
+}
+
+impl Node {
+    #[inline]
+    const fn flag(&self, bit: u16) -> bool {
+        (self.node_flags & bit) != 0
+    }
+
+    #[inline]
+    fn set_flag(&mut self, bit: u16, on: bool) {
+        if on {
+            self.node_flags |= bit;
+        } else {
+            self.node_flags &= !bit;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn is_alive(&self) -> bool {
+        self.flag(FLAG_ALIVE)
+    }
+
+    #[inline]
+    pub(super) const fn has_path(&self) -> bool {
+        self.flag(FLAG_HAS_PATH)
+    }
+
+    #[inline]
+    pub(super) fn set_has_path(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_PATH, on);
+    }
+
+    #[inline]
+    pub(super) const fn ride_trailing(&self) -> bool {
+        self.flag(FLAG_RIDE_TRAILING)
+    }
+
+    #[inline]
+    pub(super) fn set_ride_trailing(&mut self, on: bool) {
+        self.set_flag(FLAG_RIDE_TRAILING, on);
+    }
+
+    #[inline]
+    pub(super) const fn is_dirty(&self) -> bool {
+        self.flag(FLAG_DIRTY)
+    }
+
+    #[inline]
+    pub(super) fn set_dirty(&mut self, on: bool) {
+        self.set_flag(FLAG_DIRTY, on);
+    }
+
+    #[inline]
+    pub(super) const fn is_paint_dirty(&self) -> bool {
+        self.flag(FLAG_PAINT_DIRTY)
+    }
+
+    #[inline]
+    pub(super) fn set_paint_dirty(&mut self, on: bool) {
+        self.set_flag(FLAG_PAINT_DIRTY, on);
+    }
+
+    #[inline]
+    pub(super) const fn cascades(&self) -> bool {
+        self.flag(FLAG_CASCADES)
+    }
+
+    #[inline]
+    pub(super) fn set_cascades(&mut self, on: bool) {
+        self.set_flag(FLAG_CASCADES, on);
+    }
+
+    #[inline]
+    pub(super) const fn is_retiring(&self) -> bool {
+        self.flag(FLAG_RETIRING)
+    }
+
+    #[inline]
+    pub(super) fn set_retiring(&mut self, on: bool) {
+        self.set_flag(FLAG_RETIRING, on);
+    }
+
+    #[inline]
+    pub(super) const fn has_reveal(&self) -> bool {
+        self.flag(FLAG_HAS_REVEAL)
+    }
+
+    #[inline]
+    pub(super) fn set_has_reveal(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_REVEAL, on);
+    }
+
+    #[inline]
+    pub(super) const fn has_anchor(&self) -> bool {
+        self.flag(FLAG_HAS_ANCHOR)
+    }
+
+    #[inline]
+    pub(super) fn set_has_anchor(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_ANCHOR, on);
+    }
+
+    #[inline]
+    pub(super) const fn has_ride_vertical(&self) -> bool {
+        self.flag(FLAG_HAS_RIDE_VERTICAL)
+    }
+
+    #[inline]
+    pub(super) fn set_has_ride_vertical(&mut self, on: bool) {
+        self.set_flag(FLAG_HAS_RIDE_VERTICAL, on);
+    }
+
+    #[inline]
+    pub(super) fn clear_present_dirty(&mut self) {
+        self.node_flags &= !(FLAG_DIRTY | FLAG_PAINT_DIRTY | FLAG_CASCADES);
+    }
+}
+
+impl Scene {
+    #[inline]
+    pub(super) fn node_reveal(&self, i: usize) -> Option<Reveal> {
+        if self.nodes[i].has_reveal() {
+            self.reveals.get(&(i as u32)).copied()
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_node_reveal(&mut self, i: usize, reveal: Option<Reveal>) {
+        if let Some(r) = reveal {
+            self.nodes[i].set_has_reveal(true);
+            self.reveals.insert(i as u32, r);
+        } else if self.nodes[i].has_reveal() {
+            self.nodes[i].set_has_reveal(false);
+            self.reveals.remove(&(i as u32));
+        }
+    }
+
+    #[inline]
+    pub(super) fn node_anchor(&self, i: usize) -> Vec2 {
+        if self.nodes[i].has_anchor() {
+            self.anchors
+                .get(&(i as u32))
+                .copied()
+                .unwrap_or(DEFAULT_ANCHOR)
+        } else {
+            DEFAULT_ANCHOR
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_node_anchor(&mut self, i: usize, anchor: Vec2) {
+        if !is_default_anchor(anchor) {
+            self.nodes[i].set_has_anchor(true);
+            self.anchors.insert(i as u32, anchor);
+        } else if self.nodes[i].has_anchor() {
+            self.nodes[i].set_has_anchor(false);
+            self.anchors.remove(&(i as u32));
+        }
+    }
+
+    #[inline]
+    pub(super) fn node_ride_vertical(&self, i: usize) -> f32 {
+        if self.nodes[i].has_ride_vertical() {
+            self.ride_verticals.get(&(i as u32)).copied().unwrap_or(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_node_ride_vertical(&mut self, i: usize, factor: f32) {
+        if factor != 0.0 {
+            self.nodes[i].set_has_ride_vertical(true);
+            self.ride_verticals.insert(i as u32, factor);
+        } else if self.nodes[i].has_ride_vertical() {
+            self.nodes[i].set_has_ride_vertical(false);
+            self.ride_verticals.remove(&(i as u32));
+        }
+    }
+}
