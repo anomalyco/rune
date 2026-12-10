@@ -115,44 +115,16 @@ pub fn step_pipeline(
             Some(PipelineEffect::AcquireHead)
         }
         (PipelineStage::AcquiringHead, PipelineEvent::HeadAcquired) => {
-            if plan.has_baseline {
-                *stage = PipelineStage::AcquiringBaseline;
-                Some(PipelineEffect::AcquireBaseline)
-            } else if plan.has_script {
-                *stage = PipelineStage::LoadingActions;
-                Some(PipelineEffect::LoadActions)
-            } else if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
+            enter_next_stage(stage, plan, 0)
         }
         (PipelineStage::AcquiringBaseline, PipelineEvent::BaselineAcquired) => {
-            if plan.has_script {
-                *stage = PipelineStage::LoadingActions;
-                Some(PipelineEffect::LoadActions)
-            } else if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
+            enter_next_stage(stage, plan, 1)
         }
         (PipelineStage::LoadingActions, PipelineEvent::ActionsLoaded) => {
-            if plan.has_interactive {
-                *stage = PipelineStage::LoadingInteractive;
-                Some(PipelineEffect::LoadInteractive)
-            } else {
-                *stage = PipelineStage::BuildingBundle;
-                Some(PipelineEffect::BuildBundle)
-            }
+            enter_next_stage(stage, plan, 2)
         }
         (PipelineStage::LoadingInteractive, PipelineEvent::InteractiveLoaded) => {
-            *stage = PipelineStage::BuildingBundle;
-            Some(PipelineEffect::BuildBundle)
+            enter_next_stage(stage, plan, 3)
         }
         (PipelineStage::BuildingBundle, PipelineEvent::BundleBuilt { out_dir }) => {
             *stage = PipelineStage::WritingBundle {
@@ -169,6 +141,30 @@ pub fn step_pipeline(
         }
         _ => None,
     }
+}
+
+/// Enters the first planned optional stage (baseline, actions, interactive) at or after index
+/// `from`, falling back to [`PipelineStage::BuildingBundle`].
+fn enter_next_stage(
+    stage: &mut PipelineStage,
+    plan: PipelinePlan,
+    from: usize,
+) -> Option<PipelineEffect> {
+    use PipelineEffect as E;
+    use PipelineStage as S;
+    let planned = [plan.has_baseline, plan.has_script, plan.has_interactive];
+    let (next, effect) = match (from..planned.len()).find(|&i| planned[i]) {
+        Some(0) => (S::AcquiringBaseline, E::AcquireBaseline),
+        Some(1) => (S::LoadingActions, E::LoadActions),
+        Some(_) => (S::LoadingInteractive, E::LoadInteractive),
+        None => (S::BuildingBundle, E::BuildBundle),
+    };
+    *stage = next;
+    Some(effect)
+}
+
+fn missing(what: &str) -> CliError {
+    CliError::new(format!("internal pipeline error: missing {what}"))
 }
 
 /// Executes `rune preview`.
@@ -207,111 +203,70 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
     let mut rendered: Option<RenderedBundle> = None;
 
     while let Some(next) = effect {
-        effect = match next {
-            PipelineEffect::AcquireHead => match acquire_head(&validated, args, &mut read_budget) {
-                Ok(loaded) => {
+        let event = match next {
+            PipelineEffect::AcquireHead => {
+                acquire_head(&validated, args, &mut read_budget).map(|loaded| {
                     head_side = Some(loaded);
-                    step_pipeline(&mut stage, plan, PipelineEvent::HeadAcquired)
-                }
-                Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-            },
+                    PipelineEvent::HeadAcquired
+                })
+            }
             PipelineEffect::AcquireBaseline => {
                 let Some(base_dir) = args.baseline.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing baseline dir",
-                    ));
+                    return Err(missing("baseline dir"));
                 };
                 let widths = head_side
                     .as_ref()
                     .map(|s| s.viewports.keys().copied().collect::<Vec<_>>())
                     .unwrap_or_else(|| validated.widths.clone());
-                match load_side_from_dir(
-                    base_dir,
-                    &widths,
-                    validated.height_px,
-                    "baseline",
-                    &mut read_budget,
-                ) {
-                    Ok(loaded) => {
+                let height = validated.height_px;
+                load_side_from_dir(base_dir, &widths, height, "baseline", &mut read_budget).map(
+                    |loaded| {
                         base_side = Some(loaded);
-                        step_pipeline(&mut stage, plan, PipelineEvent::BaselineAcquired)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
+                        PipelineEvent::BaselineAcquired
+                    },
+                )
             }
             PipelineEffect::LoadActions => {
                 let Some(script_path) = args.script.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing script path",
-                    ));
+                    return Err(missing("script path"));
                 };
-                match read_action_script(script_path) {
-                    Ok(steps) => {
-                        actions = steps;
-                        step_pipeline(&mut stage, plan, PipelineEvent::ActionsLoaded)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
+                read_action_script(script_path).map(|steps| {
+                    actions = steps;
+                    PipelineEvent::ActionsLoaded
+                })
             }
             PipelineEffect::LoadInteractive => {
                 let Some(inter_dir) = args.interactive.as_deref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing interactive dir",
-                    ));
+                    return Err(missing("interactive dir"));
                 };
-                match load_interactive_dir(
-                    inter_dir,
-                    args.requires_jspi,
-                    !args.no_webgpu,
-                    args.webgl2,
-                    &mut read_budget,
-                ) {
-                    Ok(loaded) => {
+                let (jspi, webgpu, webgl2) = (args.requires_jspi, !args.no_webgpu, args.webgl2);
+                load_interactive_dir(inter_dir, jspi, webgpu, webgl2, &mut read_budget).map(
+                    |loaded| {
                         interactive = Some(loaded);
-                        step_pipeline(&mut stage, plan, PipelineEvent::InteractiveLoaded)
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
+                        PipelineEvent::InteractiveLoaded
+                    },
+                )
             }
             PipelineEffect::BuildBundle => {
                 let Some(head) = head_side.take() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing head capture",
-                    ));
+                    return Err(missing("head capture"));
                 };
-                match assemble_bundle(
-                    &validated,
-                    args,
-                    head,
-                    base_side.take(),
-                    actions.clone(),
-                    interactive.take(),
-                ) {
-                    Ok(bundle) => {
+                let (base, steps) = (base_side.take(), actions.clone());
+                assemble_bundle(&validated, args, head, base, steps, interactive.take()).map(
+                    |bundle| {
                         rendered = Some(bundle);
-                        step_pipeline(
-                            &mut stage,
-                            plan,
-                            PipelineEvent::BundleBuilt {
-                                out_dir: validated.out_dir.clone(),
-                            },
-                        )
-                    }
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
+                        let out_dir = validated.out_dir.clone();
+                        PipelineEvent::BundleBuilt { out_dir }
+                    },
+                )
             }
             PipelineEffect::WriteBundle(out_dir) => {
                 let Some(bundle) = rendered.as_ref() else {
-                    return Err(CliError::new(
-                        "internal pipeline error: missing rendered bundle",
-                    ));
+                    return Err(missing("rendered bundle"));
                 };
-                match ensure_safe_out_dir(&out_dir, args.force)
+                ensure_safe_out_dir(&out_dir, args.force)
                     .and_then(|()| write_bundle(&out_dir, bundle).map_err(CliError::new))
-                {
-                    Ok(()) => step_pipeline(&mut stage, plan, PipelineEvent::BundleWritten),
-                    Err(err) => step_pipeline(&mut stage, plan, PipelineEvent::Fail(err.message)),
-                }
+                    .map(|()| PipelineEvent::BundleWritten)
             }
             PipelineEffect::EmitSummary(out_dir) => {
                 if let Some(bundle) = rendered.as_ref() {
@@ -321,6 +276,8 @@ pub fn run(args: &PreviewArgs) -> Result<(), CliError> {
             }
             PipelineEffect::Abort(message) => return Err(CliError::new(message)),
         };
+        let event = event.unwrap_or_else(|err| PipelineEvent::Fail(err.message));
+        effect = step_pipeline(&mut stage, plan, event);
     }
 
     Ok(())
@@ -436,34 +393,10 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from("target").join("rune-preview").join(&slug));
-    let title = args
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(story)
-        .to_owned();
-    let fixture_id = args
-        .fixture
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&slug)
-        .to_owned();
-    let font_pack_id = args
-        .font_pack
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_FONT_PACK)
-        .to_owned();
-    let virtual_clock = args
-        .clock
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_VIRTUAL_CLOCK)
-        .to_owned();
+    let title = trimmed_or(args.title.as_deref(), story);
+    let fixture_id = trimmed_or(args.fixture.as_deref(), &slug);
+    let font_pack_id = trimmed_or(args.font_pack.as_deref(), DEFAULT_FONT_PACK);
+    let virtual_clock = trimmed_or(args.clock.as_deref(), DEFAULT_VIRTUAL_CLOCK);
 
     if args.head.is_none()
         && args.variant.is_some()
@@ -488,6 +421,15 @@ fn validate_inputs(story: &str, args: &PreviewArgs) -> Result<ValidatedInputs, C
         handoff_displacement,
         out_dir,
     })
+}
+
+/// Trims `value`, falling back to `default` when it is absent or blank.
+fn trimmed_or(value: Option<&str>, default: &str) -> String {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default)
+        .to_owned()
 }
 
 fn assemble_bundle(
