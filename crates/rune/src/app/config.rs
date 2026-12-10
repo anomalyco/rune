@@ -88,11 +88,7 @@ impl<S: 'static> RuntimeConfig<S> {
     /// (uncapped display rate).
     #[inline]
     pub(crate) fn normalize_reveal_fps(fps: f32) -> f32 {
-        if fps.is_finite() && fps > 0.0 {
-            fps.max(1.0)
-        } else {
-            0.0
-        }
+        normalize_fps_cap(fps)
     }
 }
 
@@ -252,18 +248,15 @@ impl<S: 'static> Runtime<S> {
         self.hooks.map_pointer = map_pointer;
         self.hooks.on_focus = on_focus;
         self.hooks.on_key_capture = on_key_capture;
-        let has_on_key_up_capture = on_key_up_capture.is_some();
+        self.core_mut().set_has_on_key_up_capture(on_key_up_capture.is_some());
         self.hooks.on_key_up_capture = on_key_up_capture;
-        self.core_mut().set_has_on_key_up_capture(has_on_key_up_capture);
         self.hooks.on_mods = on_mods;
-        let has_on_file_drag = on_file_drag.is_some();
-        let has_on_frame_landed = on_frame_landed.is_some();
+        self.core_mut().set_has_on_file_drag(on_file_drag.is_some());
+        self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
-        self.core_mut().set_has_on_file_drag(has_on_file_drag);
-        self.core_mut().host.has_on_frame_landed = has_on_frame_landed;
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
         self.hooks.turn_scope = turn_scope;

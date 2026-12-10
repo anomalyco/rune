@@ -1,0 +1,113 @@
+//! [`Measurement`]: what a view build and its layout pass may read and write, borrowed from
+//! [`RuntimeCore`] for one measure pass.
+use super::*;
+
+/// Measurement capabilities: text/layout caches and virtual geometry only. In particular this
+/// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
+pub(in crate::runtime) struct Measurement<'a> {
+    pub(in crate::runtime) app: &'a dyn ViewDriver,
+    pub(in crate::runtime) a11y_active: bool,
+    pub(in crate::runtime) a11y_view: Option<&'a mut Option<bool>>,
+    pub(in crate::runtime) env: Env,
+    pub(in crate::runtime) window_key: Option<Rc<str>>,
+    pub(in crate::runtime) viewport: (f32, f32),
+    pub(in crate::runtime) window_size: (f32, f32),
+    pub(in crate::runtime) viewport_metrics: cx::viewport::ViewportMetrics,
+    pub(in crate::runtime) content_sizing: crate::ContentSizing,
+    pub(in crate::runtime) content_limits: crate::overlay::sizing::SizeLimits,
+    pub(in crate::runtime) system_reduced_motion: bool,
+    pub(in crate::runtime) pointer_locked: bool,
+    pub(in crate::runtime) pointer_mode: crate::PointerMode,
+    pub(in crate::runtime) titlebar_inset: f32,
+    pub(in crate::runtime) chrome: crate::ChromeInsets,
+    pub(in crate::runtime) safe_area: [f32; 4],
+    pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
+    pub(in crate::runtime) keymap: Rc<input::keymap::KeymapCxCell>,
+    pub(in crate::runtime) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
+    pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
+    pub(in crate::runtime) maximized: bool,
+    pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) keep_awake: bool,
+    pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
+    pub(in crate::runtime) window_backdrop_supported: u8,
+    pub(in crate::runtime) renderer_kind: crate::RendererKind,
+    /// Caption buttons drawn over the view's root.
+    pub(in crate::runtime) caption: Option<crate::titlebar::Caption>,
+    /// Resolved dark/light polarity for default own-frame caption button symbols.
+    pub(in crate::runtime) caption_dark: bool,
+    /// Interior resize bands drawn over the view's root for Wayland `DecorationMode::Server`.
+    pub(in crate::runtime) server_resize_edges: Option<crate::titlebar::linux::Sides>,
+    pub(in crate::runtime) system_accent: crate::SystemAccent,
+    pub(in crate::runtime) system_contrast: Option<crate::SystemContrast>,
+    pub(in crate::runtime) system_increased_contrast: bool,
+    pub(in crate::runtime) system_text_scale: f32,
+    pub(in crate::runtime) system_reduced_transparency: bool,
+    pub(in crate::runtime) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
+    pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
+    pub(in crate::runtime) languages_gen: u64,
+    pub(in crate::runtime) text_epoch: u64,
+    pub(in crate::runtime) reduced_motion: bool,
+    pub(in crate::runtime) time_scale: f32,
+    /// The window's zoom, then the one the view asked for (`Cx::zoom`) once it returns.
+    pub(in crate::runtime) zoom: f32,
+    /// `Cx::foreground` and `Cx::focus_ring`: the last view's, then this one's once it returns.
+    pub(in crate::runtime) defaults: cx::ViewDefaults,
+    /// `Cx::set_titlebar` and `Cx::titlebar_height`, as the view sets them.
+    pub(in crate::runtime) titlebar: crate::titlebar::TitlebarSet,
+    pub(in crate::runtime) commits: u64,
+    /// The last commit's nodes. A pass that commits drops the text layouts of the ones it keeps.
+    pub(in crate::runtime) nodes: &'a mut [Node],
+    pub(in crate::runtime) committing: bool,
+    pub(in crate::runtime) spare_nodes: &'a mut Vec<Node>,
+    pub(in crate::runtime) layout: &'a mut LayoutEngine,
+    pub(in crate::runtime) node_index: &'a mut NodeIndex,
+    pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
+    pub(in crate::runtime) tables: &'a mut types::NodeTables,
+    pub(in crate::runtime) memo: &'a mut crate::memo::MemoCache,
+    pub(in crate::runtime) next_id: &'a mut u64,
+    pub(in crate::runtime) scrolls: &'a mut HashMap<NodeId, ScrollState>,
+    pub(in crate::runtime) scroll_requests: &'a scroll::requests::Requests,
+    pub(in crate::runtime) resize_proportions: &'a mut measure::ResizeProportions,
+    pub(in crate::runtime) touch_scroll: &'a mut Option<scroll_touch::TouchScroll>,
+    pub(in crate::runtime) virtuals: &'a mut HashMap<String, crate::el::virtual_list::VirtualList>,
+    pub(in crate::runtime) recent_virtuals: &'a mut parked_virtuals::RecentVirtuals,
+    pub(in crate::runtime) virtual_items: &'a mut virtual_items::VirtualItemsState,
+    pub(in crate::runtime) retained: &'a mut crate::memo::retained::RetainedRegistry,
+    pub(in crate::runtime) virtual_culled: &'a mut HashSet<String>,
+    pub(in crate::runtime) virtual_inputs: &'a mut HashMap<String, Box<InputSpec>>,
+    pub(in crate::runtime) stats: &'a mut FrameStats,
+    pub(in crate::runtime) key_diagnostics: &'a mut crate::input::key_diagnostics::KeyDiagnostics,
+    pub(in crate::runtime) portal_warnings: Option<&'a mut portal::PortalWarnings>,
+    /// The focused element's path, so an index-built row holding it is still built.
+    pub(in crate::runtime) focused: Option<&'a str>,
+    /// True when `self.state` was not mutated since the previous commit.
+    pub(in crate::runtime) state_unchanged: bool,
+    /// Which pass this is: the first, a retry after estimates left part of a viewport blank, or
+    /// the forced full measurement that ends a runaway retry.
+    pub(in crate::runtime) pass: measure::Pass,
+    /// This commit is a live-only check's: virtual lists keep the rows they mount now.
+    pub(in crate::runtime) hold_windows: bool,
+    /// Windows picked for lists in a memo that `keeps_windows` then expanded, by list path.
+    pub(in crate::runtime) windowed: HashMap<String, measure::Window>,
+    /// Lists kept with their memo this pass, and which of their mounted rows mount quietly.
+    pub(in crate::runtime) kept_lists: Vec<(String, Vec<bool>)>,
+    pub(in crate::runtime) caret: Option<(String, [f32; 4])>,
+    pub(in crate::runtime) caret_read: bool,
+    pub(in crate::runtime) window_size_read: bool,
+    pub(in crate::runtime) wm_state: crate::WindowManagerState,
+    pub(in crate::runtime) wm_state_read: bool,
+    pub(in crate::runtime) primary_pointer: cx::PrimaryPointer,
+    pub(in crate::runtime) primary_pointer_read: bool,
+    pub(in crate::runtime) edr_headroom_read: bool,
+    pub(in crate::runtime) app_drag_pointer: Option<[f32; 2]>,
+    pub(in crate::runtime) app_drag_read: u8,
+    pub(in crate::runtime) layout_seen: layout_read::LayoutRects,
+    pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
+    pub(in crate::runtime) released_layouts: &'a mut Vec<Option<(NodeId, crate::text::LayoutId)>>,
+    pub(in crate::runtime) panic: &'a mut panic_recovery::PanicRecovery,
+    pub(in crate::runtime) frozen_texts: Option<&'a selectable::freeze::FrozenMap>,
+    pub(in crate::runtime) keyboard_cues: bool,
+    pub(in crate::runtime) clock: f64,
+    pub(in crate::runtime) live_clock: &'a Arc<()>,
+}

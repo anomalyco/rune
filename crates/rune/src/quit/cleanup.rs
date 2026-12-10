@@ -310,10 +310,10 @@ mod desktop {
             }
             (
                 Starting {
-                    attempt,
-                    deadline,
-                    after: prev_after,
-                    terminate_open: prev_term,
+                    after: prev_after, ..
+                }
+                | Waiting {
+                    after: prev_after, ..
                 },
                 Start {
                     reason,
@@ -324,63 +324,25 @@ mod desktop {
             ) => {
                 let merged_after = prev_after.max(after);
                 if reason.is_session_end() {
-                    *state = Done {
-                        outcome: CleanupOutcome::SessionEnd,
-                        after: merged_after,
-                    };
-                    Effects::two(
-                        CloseBarrier,
-                        ExitNow {
-                            after: merged_after,
-                            terminate_open: true,
-                        },
-                    )
-                } else {
-                    *state = Starting {
-                        attempt,
-                        deadline,
-                        after: merged_after,
-                        terminate_open: prev_term || terminate_open,
-                    };
-                    Effects::none()
+                    return finish(state, CleanupOutcome::SessionEnd, merged_after, true);
                 }
-            }
-            (
-                Waiting {
-                    attempt,
-                    deadline,
-                    after: prev_after,
-                    terminate_open: prev_term,
-                },
-                Start {
-                    reason,
-                    after,
-                    terminate_open,
+                // Re-entrant quit: keep the phase, attempt and deadline; merge `after` and
+                // `terminate_open`.
+                if let Starting {
+                    after: a,
+                    terminate_open: t,
                     ..
-                },
-            ) => {
-                let merged_after = prev_after.max(after);
-                if reason.is_session_end() {
-                    *state = Done {
-                        outcome: CleanupOutcome::SessionEnd,
-                        after: merged_after,
-                    };
-                    Effects::two(
-                        CloseBarrier,
-                        ExitNow {
-                            after: merged_after,
-                            terminate_open: true,
-                        },
-                    )
-                } else {
-                    *state = Waiting {
-                        attempt,
-                        deadline,
-                        after: merged_after,
-                        terminate_open: prev_term || terminate_open,
-                    };
-                    Effects::none()
                 }
+                | Waiting {
+                    after: a,
+                    terminate_open: t,
+                    ..
+                } = state
+                {
+                    *a = merged_after;
+                    *t |= terminate_open;
+                }
+                Effects::none()
             }
             (
                 Done {
@@ -409,29 +371,9 @@ mod desktop {
                 },
             ) if got == attempt => {
                 if remaining == 0 {
-                    *state = Done {
-                        outcome: CleanupOutcome::Completed,
-                        after,
-                    };
-                    Effects::two(
-                        CloseBarrier,
-                        ExitNow {
-                            after,
-                            terminate_open,
-                        },
-                    )
+                    finish(state, CleanupOutcome::Completed, after, terminate_open)
                 } else if now >= deadline {
-                    *state = Done {
-                        outcome: CleanupOutcome::TimedOut,
-                        after,
-                    };
-                    Effects::two(
-                        CloseBarrier,
-                        ExitNow {
-                            after,
-                            terminate_open,
-                        },
-                    )
+                    finish(state, CleanupOutcome::TimedOut, after, terminate_open)
                 } else {
                     *state = Waiting {
                         attempt,
@@ -450,19 +392,7 @@ mod desktop {
                     ..
                 },
                 CheckTokens { remaining: 0 },
-            ) => {
-                *state = Done {
-                    outcome: CleanupOutcome::Completed,
-                    after,
-                };
-                Effects::two(
-                    CloseBarrier,
-                    ExitNow {
-                        after,
-                        terminate_open,
-                    },
-                )
-            }
+            ) => finish(state, CleanupOutcome::Completed, after, terminate_open),
             (_, CheckTokens { .. }) => Effects::none(),
             (
                 Waiting {
@@ -472,32 +402,10 @@ mod desktop {
                     ..
                 },
                 Tick { now },
-            ) if now >= deadline => {
-                *state = Done {
-                    outcome: CleanupOutcome::TimedOut,
-                    after,
-                };
-                Effects::two(
-                    CloseBarrier,
-                    ExitNow {
-                        after,
-                        terminate_open,
-                    },
-                )
-            }
+            ) if now >= deadline => finish(state, CleanupOutcome::TimedOut, after, terminate_open),
             (_, Tick { .. }) => Effects::none(),
             (Starting { after, .. } | Waiting { after, .. }, SessionEnd) => {
-                *state = Done {
-                    outcome: CleanupOutcome::SessionEnd,
-                    after,
-                };
-                Effects::two(
-                    CloseBarrier,
-                    ExitNow {
-                        after,
-                        terminate_open: true,
-                    },
-                )
+                finish(state, CleanupOutcome::SessionEnd, after, true)
             }
             (Idle | Done { .. }, SessionEnd) => Effects::none(),
             (Starting { after, .. } | Waiting { after, .. }, Exiting) => {
@@ -509,6 +417,23 @@ mod desktop {
             }
             (Idle | Done { .. }, Exiting) => Effects::none(),
         }
+    }
+
+    /// Ends the cleanup phase with `outcome`: closes the barrier and exits.
+    fn finish(
+        state: &mut CleanupState,
+        outcome: CleanupOutcome,
+        after: After,
+        terminate_open: bool,
+    ) -> Effects<CleanupEffect> {
+        *state = CleanupState::Done { outcome, after };
+        Effects::two(
+            CleanupEffect::CloseBarrier,
+            CleanupEffect::ExitNow {
+                after,
+                terminate_open,
+            },
+        )
     }
 
     /// Per-event-loop owner pairing [`CleanupState`] with its attempt sequence and active

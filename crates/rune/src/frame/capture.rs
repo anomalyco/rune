@@ -415,31 +415,28 @@ impl ReplySink {
 
 /// Host-owned channel receiving asynchronous frame capture results, analogous to `clipboard::Client`.
 pub(crate) struct CaptureClient {
-    sender: mpsc::Sender<(u64, Result<CapturedData, CaptureError>)>,
+    sink: ReplySink,
     replies: mpsc::Receiver<(u64, Result<CapturedData, CaptureError>)>,
-    wake: Waker,
 }
 
 impl Default for CaptureClient {
     fn default() -> Self {
         let (sender, replies) = mpsc::channel();
-        Self { sender, replies, wake: Arc::new(|| {}) }
+        Self { sink: ReplySink { sender, wake: Arc::new(|| {}) }, replies }
     }
 }
 
 impl CaptureClient {
     pub(crate) fn connect(&mut self, wake: Waker) {
-        self.wake = wake;
+        self.sink.wake = wake;
     }
 
     pub(crate) fn sink(&self) -> ReplySink {
-        ReplySink { sender: self.sender.clone(), wake: self.wake.clone() }
+        self.sink.clone()
     }
 
     pub(crate) fn send(&self, id: u64, result: Result<CapturedData, CaptureError>) {
-        if self.sender.send((id, result)).is_ok() {
-            (self.wake)();
-        }
+        self.sink.send(id, result);
     }
 
     pub(crate) fn receive_core(&self, rt: &mut crate::runtime::RuntimeCore) -> bool {
@@ -626,38 +623,7 @@ impl GpuCaptureBatch {
         let fallback_ids: Vec<u64> = self.items.iter().map(|item| item.id).collect();
         let fallback_sink = sink.clone();
         let spawned = std::thread::Builder::new().name("rune-capture".into()).spawn(move || {
-            let map_status: Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            let map_slot = Arc::clone(&map_status);
-            let slice = self.readback.buffer().slice(..);
-            slice.map_async(wgpu::MapMode::Read, move |res| {
-                *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
-            });
-            let poll = rune_gpu::health::poll(&gpu.device, wgpu::PollType::wait_indefinitely());
-            let mapped_res = crate::sync::lock_unpoisoned(&map_status).take();
-            if gpu.is_lost() || poll.is_err() {
-                let err = if gpu.is_lost() {
-                    CaptureError::DeviceLost
-                } else {
-                    CaptureError::Failed(format!("GPU poll failed: {}", poll.unwrap_err()))
-                };
-                self.fail(err, &mut |id, r| sink.send(id, r));
-                return;
-            }
-            if !matches!(mapped_res, Some(Ok(()))) {
-                let err = CaptureError::Failed("buffer map failed".into());
-                self.fail(err, &mut |id, r| sink.send(id, r));
-                return;
-            }
-            let results = match slice.get_mapped_range() {
-                Ok(view) => self.decode_mapped(&view),
-                Err(e) => {
-                    let err = CaptureError::Failed(e.to_string());
-                    self.items.iter().map(|item| (item.id, Err(err.clone()))).collect()
-                }
-            };
-            self.readback.buffer().unmap();
-            for (id, res) in results {
+            for (id, res) in self.map_and_decode(&gpu.device, || gpu.is_lost()) {
                 sink.send(id, res);
             }
         });
@@ -675,30 +641,45 @@ impl GpuCaptureBatch {
         self,
         device: &wgpu::Device,
     ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
-        let map_status: Arc<std::sync::Mutex<Option<Result<(), wgpu::BufferAsyncError>>>> =
-            Arc::new(std::sync::Mutex::new(None));
+        self.map_and_decode(device, || false)
+    }
+
+    /// Maps the readback buffer, waiting on `device`, and decodes every request; fails them all
+    /// when `is_lost` reports the device lost, the poll fails or the buffer doesn't map.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn map_and_decode(
+        &self,
+        device: &wgpu::Device,
+        is_lost: impl Fn() -> bool,
+    ) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
+        let map_status = Arc::new(std::sync::Mutex::new(None));
         let map_slot = Arc::clone(&map_status);
         let slice = self.readback.buffer().slice(..);
         slice.map_async(wgpu::MapMode::Read, move |res| {
             *crate::sync::lock_unpoisoned(&map_slot) = Some(res);
         });
-        if let Err(err) = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely()) {
-            let e = CaptureError::Failed(format!("GPU poll failed: {err}"));
-            return self.items.into_iter().map(|item| (item.id, Err(e.clone()))).collect();
-        }
-        if !matches!(crate::sync::lock_unpoisoned(&map_status).take(), Some(Ok(()))) {
-            let e = CaptureError::Failed("buffer map failed".into());
-            return self.items.into_iter().map(|item| (item.id, Err(e.clone()))).collect();
-        }
-        let results = match slice.get_mapped_range() {
-            Ok(view) => self.decode_mapped(&view),
-            Err(e) => {
-                let err = CaptureError::Failed(e.to_string());
-                self.items.iter().map(|item| (item.id, Err(err.clone()))).collect()
-            }
+        let poll = rune_gpu::health::poll(device, wgpu::PollType::wait_indefinitely());
+        let mapped = crate::sync::lock_unpoisoned(&map_status).take();
+        let err = if is_lost() {
+            CaptureError::DeviceLost
+        } else if let Err(err) = poll {
+            CaptureError::Failed(format!("GPU poll failed: {err}"))
+        } else if !matches!(mapped, Some(Ok(()))) {
+            CaptureError::Failed("buffer map failed".into())
+        } else {
+            let results = match slice.get_mapped_range() {
+                Ok(view) => self.decode_mapped(&view),
+                Err(e) => self.fail_all(CaptureError::Failed(e.to_string())),
+            };
+            self.readback.buffer().unmap();
+            return results;
         };
-        self.readback.buffer().unmap();
-        results
+        self.fail_all(err)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fail_all(&self, err: CaptureError) -> Vec<(u64, Result<CapturedData, CaptureError>)> {
+        self.items.iter().map(|item| (item.id, Err(err.clone()))).collect()
     }
 
     /// Blocking GPU readback is unsupported on `wasm32` (live web hosts use async `map_async`).

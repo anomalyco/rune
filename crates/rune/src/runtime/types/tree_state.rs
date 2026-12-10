@@ -368,9 +368,9 @@ impl TreeState {
     ///   `rune.runtime.memo.{live,cold}`), and deduplicated once via `seen` when `!memo_active`.
     pub(in crate::runtime) fn retained_bytes(&self, memo_active: bool) -> usize {
         #[inline]
-        fn count_memo_shared(
+        fn count_memo_shared<T: ?Sized>(
             strong: usize,
-            ptr: usize,
+            shared: &T,
             memo_active: bool,
             seen: &mut HashSet<usize>,
         ) -> bool {
@@ -379,7 +379,7 @@ impl TreeState {
             } else if memo_active {
                 false
             } else {
-                seen.insert(ptr)
+                seen.insert(std::ptr::from_ref(shared).cast::<u8>().addr())
             }
         }
         let rc_hdr = 2 * size_of::<usize>();
@@ -399,43 +399,23 @@ impl TreeState {
                 path_bytes = path_bytes.saturating_add(rc_hdr).saturating_add(n.path.len());
             }
             if let Some(k) = n.key.as_ref()
-                && count_memo_shared(
-                    Rc::strong_count(k),
-                    std::ptr::from_ref(k.as_ref()).cast::<u8>().addr(),
-                    memo_active,
-                    &mut seen,
-                )
+                && count_memo_shared(Rc::strong_count(k), k.as_ref(), memo_active, &mut seen)
             {
                 key_bytes = key_bytes.saturating_add(rc_hdr).saturating_add(k.len());
             }
             if let Some(h) = n.handlers.get()
-                && count_memo_shared(
-                    n.handlers.strong_count(),
-                    std::ptr::from_ref(h) as usize,
-                    memo_active,
-                    &mut seen,
-                )
+                && count_memo_shared(n.handlers.strong_count(), h, memo_active, &mut seen)
             {
                 extra_box_bytes = extra_box_bytes.saturating_add(handlers_retained_bytes(h));
             }
             if let Some(ex) = n.vis.cold.extra_get()
-                && count_memo_shared(
-                    n.vis.cold.extra_strong_count(),
-                    std::ptr::from_ref(ex) as usize,
-                    memo_active,
-                    &mut seen,
-                )
+                && count_memo_shared(n.vis.cold.extra_strong_count(), ex, memo_active, &mut seen)
             {
                 extra_box_bytes = extra_box_bytes
                     .saturating_add(rc_hdr)
                     .saturating_add(size_of_val(ex));
                 if let Some(vc) = ex.cold.get()
-                    && count_memo_shared(
-                        ex.cold.strong_count(),
-                        std::ptr::from_ref(vc) as usize,
-                        memo_active,
-                        &mut seen,
-                    )
+                    && count_memo_shared(ex.cold.strong_count(), vc, memo_active, &mut seen)
                 {
                     extra_box_bytes = extra_box_bytes.saturating_add(visual_cold_retained_bytes(vc));
                 }
@@ -444,12 +424,7 @@ impl TreeState {
                 if let Some(tn) = ex.text.as_ref() {
                     text_box_bytes = text_box_bytes.saturating_add(size_of_val(ex));
                     let spec: &TextSpec = &tn.spec;
-                    if count_memo_shared(
-                        tn.spec.strong_count(),
-                        std::ptr::from_ref(spec) as usize,
-                        memo_active,
-                        &mut seen,
-                    ) {
+                    if count_memo_shared(tn.spec.strong_count(), spec, memo_active, &mut seen) {
                         text_box_bytes = text_box_bytes
                             .saturating_add(rc_hdr)
                             .saturating_add(spec.retained_bytes(&mut seen));
