@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -49,7 +49,9 @@ pub(crate) enum SaveTrigger {
 /// Reads `RUNE_DEV_STATE_FILE` from the process environment, returning `None` when unset or
 /// empty.
 pub(crate) fn snapshot_path_from_env() -> Option<PathBuf> {
-    parse_snapshot_path(std::env::var_os(STATE_FILE_ENV).as_deref())
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    PATH.get_or_init(|| parse_snapshot_path(std::env::var_os(STATE_FILE_ENV).as_deref()))
+        .clone()
 }
 
 /// Parses an environment variable value for `RUNE_DEV_STATE_FILE`.
@@ -60,7 +62,8 @@ pub(crate) fn parse_snapshot_path(value: Option<&OsStr>) -> Option<PathBuf> {
 /// Reads `RUNE_DEV_STATE_CONTROL` from the process environment, accepting loopback `ip:port`
 /// addresses only.
 pub(crate) fn control_addr_from_env() -> Option<SocketAddr> {
-    parse_control_addr(std::env::var_os(STATE_CONTROL_ENV).as_deref())
+    static ADDR: OnceLock<Option<SocketAddr>> = OnceLock::new();
+    *ADDR.get_or_init(|| parse_control_addr(std::env::var_os(STATE_CONTROL_ENV).as_deref()))
 }
 
 /// Parses a `RUNE_DEV_STATE_CONTROL` value, rejecting non-loopback or malformed addresses.

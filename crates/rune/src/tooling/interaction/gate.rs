@@ -50,6 +50,22 @@ impl Drop for HeadlessGateGuard {
     }
 }
 
+fn env_perf() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| rune_core::env::var("RUNE_PERF").map(String::into_boxed_str))
+        .as_deref()
+}
+
+fn env_otel() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| {
+            rune_core::env::var("OTEL_EXPORTER_OTLP_ENDPOINT").map(String::into_boxed_str)
+        })
+        .as_deref()
+}
+
 #[inline(always)]
 pub(crate) fn on() -> bool {
     #[cfg(target_arch = "wasm32")]
@@ -59,7 +75,7 @@ pub(crate) fn on() -> bool {
     #[cfg(all(not(target_arch = "wasm32"), not(test)))]
     {
         if SCOPED_HEADLESS.with(std::cell::Cell::get) {
-            return rune_core::env::var("RUNE_PERF").as_deref().map(str::trim) == Some("1");
+            return env_perf().map(str::trim) == Some("1");
         }
         match STATE.load(Ordering::Relaxed) {
             ON => true,
@@ -73,9 +89,8 @@ pub(crate) fn on() -> bool {
 pub(crate) fn headless() {
     #[cfg(not(target_arch = "wasm32"))]
     if SCOPED_HEADLESS.with(std::cell::Cell::get) {
-        if rune_core::env::var("RUNE_PERF").as_deref().map(str::trim) == Some("1") {
-            let otel = rune_core::env::var("OTEL_EXPORTER_OTLP_ENDPOINT");
-            ENDPOINT.set(endpoint(otel.as_deref())).ok();
+        if env_perf().map(str::trim) == Some("1") {
+            ENDPOINT.get_or_init(|| endpoint(env_otel()));
         }
         return;
     }
@@ -84,13 +99,13 @@ pub(crate) fn headless() {
 
 #[cold]
 fn decide(headless: bool) -> bool {
-    let perf = rune_core::env::var("RUNE_PERF");
+    let perf = env_perf();
     let ambient = crate::tooling::dev_tooling_enabled();
-    let otel = (ambient || perf.as_deref().map(str::trim) == Some("1"))
-        .then(|| rune_core::env::var("OTEL_EXPORTER_OTLP_ENDPOINT"))
+    let otel = (ambient || perf.map(str::trim) == Some("1"))
+        .then(env_otel)
         .flatten();
-    let on = !cfg!(test) && !cfg!(target_arch = "wasm32") && wanted(perf.as_deref(), otel.as_deref(), headless, ambient);
-    if on { ENDPOINT.set(endpoint(otel.as_deref())).ok(); }
+    let on = !cfg!(test) && !cfg!(target_arch = "wasm32") && wanted(perf, otel, headless, ambient);
+    if on { ENDPOINT.get_or_init(|| endpoint(otel)); }
     STATE.store(if on { ON } else { OFF }, Ordering::Relaxed);
     on
 }

@@ -7,17 +7,26 @@ use std::sync::{Arc, OnceLock};
 use super::{
     BeginSpawn, CacheHandleEffect, CacheHandleEvent, CacheHandleState, CacheKeyInput, EnvOverride,
     FinishSpawnAction, FinishStep, PrunePolicy, ReleaseDecision, SaveCoordinator, SyncOutcome,
-    cache_file_path_in_dir, compute_cache_key, env_allows_cache, parse_env_override,
-    read_cache_file, should_open_disk_cache, step_cache_handle, sync_cache_payload,
+    cache_file_path_in_dir, compute_cache_key, parse_env_override, read_cache_file,
+    should_open_disk_cache, step_cache_handle, sync_cache_payload,
 };
 
+fn pipeline_cache_env_override() -> EnvOverride {
+    static OVERRIDE: OnceLock<EnvOverride> = OnceLock::new();
+    *OVERRIDE
+        .get_or_init(|| parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref()))
+}
+
 #[cfg(target_os = "linux")]
-fn nvidia_gl_cache_env() -> Option<String> {
-    rune_core::env::var("__GL_SHADER_DISK_CACHE")
+fn nvidia_gl_cache_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| rune_core::env::var("__GL_SHADER_DISK_CACHE").map(String::into_boxed_str))
+        .as_deref()
 }
 
 #[cfg(target_os = "android")]
-fn nvidia_gl_cache_env() -> Option<String> {
+fn nvidia_gl_cache_env() -> Option<&'static str> {
     None
 }
 
@@ -45,9 +54,14 @@ pub fn platform_cache_dir() -> Option<PathBuf> {
 
 #[cfg(target_os = "linux")]
 pub fn platform_cache_dir() -> Option<PathBuf> {
-    let xdg = rune_core::env::var("XDG_CACHE_HOME");
-    let home = rune_core::env::var("HOME");
-    super::resolve_linux_cache_dir(xdg.as_deref(), home.as_deref())
+    static CACHE_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE_DIR
+        .get_or_init(|| {
+            let xdg = rune_core::env::var("XDG_CACHE_HOME");
+            let home = rune_core::env::var("HOME");
+            super::resolve_linux_cache_dir(xdg.as_deref(), home.as_deref())
+        })
+        .clone()
 }
 
 #[cfg(target_os = "android")]
@@ -176,8 +190,7 @@ impl DeviceDiskCache {
     /// `set_pipeline_cache(false)`, or on Linux proprietary NVIDIA where the driver's own shader
     /// disk cache already persists compiled binaries without pinning ~12.4 MiB per warm start.
     pub fn open(adapter: &wgpu::Adapter, device: &wgpu::Device) -> Option<Self> {
-        let env_override =
-            parse_env_override(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref());
+        let env_override = pipeline_cache_env_override();
         let api_enabled = super::pipeline_cache_enabled();
         if matches!(env_override, EnvOverride::ForceOff)
             || (matches!(env_override, EnvOverride::Default) && !api_enabled)
@@ -198,7 +211,7 @@ impl DeviceDiskCache {
             info.vendor,
             &info.driver,
             &info.driver_info,
-            gl_cache.as_deref(),
+            gl_cache,
         ) {
             return None;
         }
@@ -390,7 +403,7 @@ impl DeviceDiskCache {
         snapshot: impl Fn() -> Option<Vec<u8>> + Send + Sync + 'static,
         on_release: impl Fn(u64) + Send + Sync + 'static,
     ) {
-        let cache_dir = env_allows_cache(rune_core::env::var("RUNE_PIPELINE_CACHE").as_deref())
+        let cache_dir = (!matches!(pipeline_cache_env_override(), EnvOverride::ForceOff))
             .then(platform_cache_dir)
             .flatten();
         let Some(dir) = cache_dir else {

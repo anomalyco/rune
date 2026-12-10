@@ -220,16 +220,22 @@ fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
     }
 }
 
+fn cached_cpu_first_env() -> Option<&'static str> {
+    static VALUE: OnceLock<Option<Box<str>>> = OnceLock::new();
+    VALUE
+        .get_or_init(|| crate::env::var("RUNE_CPU_FIRST").map(String::into_boxed_str))
+        .as_deref()
+}
+
 /// Installs an `App<S>` (and any secondary windows added via `App::window`) into the Android
 /// UI-thread host slot and returns immediately. Called by `App::try_run` on `target_os = "android"`.
 ///
 /// Starts `embed::prewarm()` before running `init` and waiting on `surfaceCreated` unless opted
 /// out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
-    let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
     if super::prewarm::should_auto_prewarm(
         app.cpu_first,
-        env_cpu_first.as_deref(),
+        cached_cpu_first_env(),
         app.gpu.is_some(),
     ) {
         crate::platform::embed::prewarm();
@@ -260,8 +266,7 @@ pub(crate) fn run_windows(
     if specs.is_empty() {
         return Err("the app created no windows".into());
     }
-    let env_cpu_first = crate::env::var("RUNE_CPU_FIRST");
-    if super::prewarm::should_auto_prewarm_specs(&specs, env_cpu_first.as_deref()) {
+    if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
         crate::platform::embed::prewarm();
     }
     install_initial_specs(specs);
