@@ -309,15 +309,10 @@ impl RuntimeCore {
     }
 
     /// Whether `start` or any of its ancestors belongs to `hover_group_shared(key)`.
-    fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
-        let mut cur = Some(start);
-        while let Some(k) = cur {
-            if self.tree.nodes[k].vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key) {
-                return true;
-            }
-            cur = self.tree.nodes[k].parent();
-        }
-        false
+    pub(super) fn ancestor_has_hover_share(&self, start: usize, key: &Rc<str>) -> bool {
+        focus::ancestor_indices(&self.tree.nodes, Some(start)).any(|k| {
+            self.tree.nodes[k].vis.cold.get().and_then(|c| c.hover_share.as_ref()) == Some(key)
+        })
     }
 
     /// Whether node `i` (with `hover_group_shared(key)`) under the pointer may keep `key` active
