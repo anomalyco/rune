@@ -614,6 +614,38 @@ fn solid_push_triangles_reuses_shared_transforms_and_bounds_scratch() {
 }
 
 #[test]
+fn push_triangles_all_degenerate_allocates_no_output_capacity() {
+    let clip = [0.0, 0.0, 200.0, 100.0];
+    let fade = [0.0; 4];
+    let fill = premul(RED, 1.0, true);
+
+    // Shared-vertex scratch path (`3 * tris > verts + 4`): 4,096 collinear hard-edged triangles.
+    let shared_verts = [[0.0, 0.0], [10.0, 0.0], [20.0, 0.0]];
+    let shared_tris = vec![([0, 1, 2], 0u32); 4_096];
+    let mut shared_out = Vec::new();
+    push_triangles(&mut shared_out, &shared_verts, &shared_tris, true, |p| p, |_| fill, clip, fade);
+    assert!(shared_out.is_empty() && shared_out.capacity() == 0);
+
+    // Same collinear batch with `anti_alias = false` and non-zero AA edge bits.
+    let hard_tris = vec![([0, 1, 2], 7u32); 4_096];
+    let mut hard_out = Vec::new();
+    push_triangles(&mut hard_out, &shared_verts, &hard_tris, false, |p| p, |_| fill, clip, fade);
+    assert!(hard_out.is_empty() && hard_out.capacity() == 0);
+
+    // Direct non-shared path (`3 * tris <= verts + 4`): 4,096 distinct collinear triangles.
+    let direct_verts: Vec<[f32; 2]> = (0..4_096)
+        .flat_map(|i| {
+            let y = i as f32;
+            [[0.0, y], [5.0, y], [10.0, y]]
+        })
+        .collect();
+    let direct_tris: Vec<([usize; 3], u32)> = (0..4_096).map(|i| ([i * 3, i * 3 + 1, i * 3 + 2], 0u32)).collect();
+    let mut direct_out = Vec::new();
+    push_triangles(&mut direct_out, &direct_verts, &direct_tris, true, |p| p, |_| fill, clip, fade);
+    assert!(direct_out.is_empty() && direct_out.capacity() == 0);
+}
+
+#[test]
 fn linear_gradient_half_plane_fast_path_byte_parity_across_boundary_and_sparkline_cases() {
     let spark60 = sparkline_polygon(60, 136.0, 24.0);
     let spark60_tris = triangulate(&spark60);

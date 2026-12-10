@@ -421,7 +421,6 @@ fn push_triangles(
     }
     let packed_fade = crate::render::pack_fade(fade, clip, clip);
     let aa_mask = if anti_alias { u32::MAX } else { 0 };
-    out.reserve(tris.len());
     // Pre-transform shared vertices once when reuse beats scratch setup (`3 * tris > verts + 4`);
     // single ears, small quads, and non-shared `Op::Tris` stay direct.
     if tris.len().saturating_mul(3) > verts.len().saturating_add(4) {
