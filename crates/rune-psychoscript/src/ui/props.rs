@@ -307,14 +307,11 @@ impl Props {
         let flag = |v: Value<'_>| match v {
             Value::Bool(b) => Ok(b),
             Value::Nil => Ok(false),
-            other => expect_err(&format!("{pname} must be a boolean"), other),
+            other => prop_err(pname, "must be a boolean", other),
         };
         let color = |v: Value<'_>| match v {
             Value::Str(s) => env.resolve(s),
-            other => expect_err(
-                &format!("{pname} must be a color token or ui.hex(...)"),
-                other,
-            ),
+            other => prop_err(pname, "must be a color token or ui.hex(...)", other),
         };
         let string = |v| as_str(atom, v);
         match atom {
@@ -379,7 +376,7 @@ impl Props {
             Atom::Opacity => _ = e.set_opacity(num(v)?),
             Atom::Role => {
                 let s = string(v)?;
-                self.role = Some(role(s).ok_or_else(|| format!("unknown role {s}"))?);
+                self.role = Some(role(s).ok_or_else(|| unknown_role_err(s))?);
             }
             Atom::Label => _ = e.set_label(string(v)?),
             Atom::Help => _ = e.set_help(string(v)?),
@@ -566,7 +563,7 @@ impl Props {
             | Atom::Offset
             | Atom::PressOffset
             | Atom::Gradient => {
-                return expect_err(&format!("{pname} must be an object or array"), v);
+                return prop_err(pname, "must be an object or array", v);
             }
             Atom::LineHeight => self.text.0 = self.text.0.lh(num(v)?),
             Atom::Tracking => self.text.0 = self.text.0.tracking(num(v)?),
@@ -647,13 +644,24 @@ fn expect_err<T>(what: &str, v: Value<'_>) -> Result<T, String> {
     Err(format!("{what}, got {}", name(v)))
 }
 
+/// `<pname> <rule>, got <type>` in one buffer (no intermediate `format!`), built off the
+/// prop-apply hot path.
+#[cold]
+#[inline(never)]
+fn prop_err<T>(pname: &str, rule: &str, v: Value<'_>) -> Result<T, String> {
+    Err(format!("{pname} {rule}, got {}", name(v)))
+}
+
+#[cold]
+#[inline(never)]
+fn unknown_role_err(s: &str) -> String {
+    format!("unknown role {s}")
+}
+
 fn as_str(atom: Atom, v: Value<'_>) -> Result<&str, String> {
     match v {
         Value::Str(s) => Ok(s),
-        other => expect_err(
-            &format!("{} must be a string", atom.as_str()),
-            other,
-        ),
+        other => prop_err(atom.as_str(), "must be a string", other),
     }
 }
 

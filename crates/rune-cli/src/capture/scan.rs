@@ -22,7 +22,25 @@ pub(super) struct JsonCursor<'a> {
 }
 
 fn utf8<'s>(bytes: &'s [u8], what: &str) -> Result<&'s str, String> {
-    std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in JSON {what}: {e}"))
+    std::str::from_utf8(bytes).map_err(|e| utf8_err(what, e))
+}
+
+#[cold]
+#[inline(never)]
+fn utf8_err(what: &str, e: std::str::Utf8Error) -> String {
+    format!("invalid UTF-8 in JSON {what}: {e}")
+}
+
+#[cold]
+#[inline(never)]
+fn hex_digit_err(pos: usize) -> String {
+    format!("invalid hex digit in \\u escape at byte {pos}")
+}
+
+#[cold]
+#[inline(never)]
+fn non_finite_err(s: &str) -> String {
+    format!("non-finite number {s:?}")
 }
 
 #[cold]
@@ -176,7 +194,7 @@ impl<'a> JsonCursor<'a> {
         for &b in bytes {
             let d = char::from(b)
                 .to_digit(16)
-                .ok_or_else(|| format!("invalid hex digit in \\u escape at byte {}", self.pos))?;
+                .ok_or_else(|| hex_digit_err(self.pos))?;
             val = (val << 4) | d;
         }
         self.pos += 4;
@@ -338,9 +356,9 @@ impl<'a> JsonCursor<'a> {
         let s = self.scan_number_slice()?;
         let v = s
             .parse::<f64>()
-            .map_err(|_| format!("expected finite number, got {s:?}"))?;
+            .map_err(|_| number_parse_err("finite number", s))?;
         if !v.is_finite() {
-            return Err(format!("non-finite number {s:?}"));
+            return Err(non_finite_err(s));
         }
         Ok(v)
     }

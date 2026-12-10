@@ -73,15 +73,14 @@ impl RunePin {
     }
 
     pub fn parse(text: &str) -> Result<Self, String> {
-        let value: JsonValue =
-            serde_json::from_str(text).map_err(|err| format!("invalid {RUNE_PIN_FILE}: {err}"))?;
+        let value: JsonValue = serde_json::from_str(text).map_err(|err| pin_err(&err))?;
         let object = value
             .as_object()
-            .ok_or_else(|| format!("{RUNE_PIN_FILE} must be a JSON object"))?;
+            .ok_or_else(|| pin_field_err("must be a JSON object"))?;
         let repo = object
             .get("repo")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"repo\""))?;
+            .ok_or_else(|| pin_field_err("is missing \"repo\""))?;
         if !git_rev::is_upstream_rune_url(repo) {
             return Err(format!(
                 "{RUNE_PIN_FILE} \"repo\" is {repo}; expected {DEFAULT_REPO_URL}"
@@ -90,7 +89,7 @@ impl RunePin {
         let rev = object
             .get("rev")
             .and_then(JsonValue::as_str)
-            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"rev\""))?;
+            .ok_or_else(|| pin_field_err("is missing \"rev\""))?;
         if !is_full_git_sha(rev) {
             return Err(format!(
                 "{RUNE_PIN_FILE} \"rev\" is not a full 40-character commit: {rev}"
@@ -99,12 +98,12 @@ impl RunePin {
         let patches = object
             .get("required_patches")
             .and_then(JsonValue::as_array)
-            .ok_or_else(|| format!("{RUNE_PIN_FILE} is missing \"required_patches\""))?;
+            .ok_or_else(|| pin_field_err("is missing \"required_patches\""))?;
         let mut names = Vec::with_capacity(patches.len());
         for patch in patches {
             let name = patch
                 .as_str()
-                .ok_or_else(|| format!("{RUNE_PIN_FILE} \"required_patches\" must be strings"))?;
+                .ok_or_else(|| pin_field_err("\"required_patches\" must be strings"))?;
             names.push(name.to_string());
         }
         Ok(Self::new(rev, &names))
@@ -123,6 +122,27 @@ pub fn read_rune_pin(path: &Path) -> Result<Option<RunePin>, CliError> {
         .map_err(|err| CliError::new(format!("{}: {err}", path.display())))
 }
 
+/// `invalid .rune-pin.json: <err>`, built off [`RunePin::parse`]'s success path.
+#[cold]
+#[inline(never)]
+fn pin_err(err: &dyn fmt::Display) -> String {
+    format!("invalid {RUNE_PIN_FILE}: {err}")
+}
+
+/// `.rune-pin.json <detail>`, built off [`RunePin::parse`]'s success path.
+#[cold]
+#[inline(never)]
+fn pin_field_err(detail: &str) -> String {
+    format!("{RUNE_PIN_FILE} {detail}")
+}
+
+/// `invalid <what> TOML: <err>`, built off the manifest and lockfile parse success paths.
+#[cold]
+#[inline(never)]
+fn toml_err(what: &str, err: &dyn fmt::Display) -> String {
+    format!("invalid {what} TOML: {err}")
+}
+
 /// Returns `true` for a full 40-character hexadecimal commit.
 pub fn is_full_git_sha(sha: &str) -> bool {
     sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
@@ -132,7 +152,7 @@ pub fn is_full_git_sha(sha: &str) -> bool {
 pub fn check_pinned_rev(app_manifest_text: &str, pin_rev: &str) -> Result<Vec<String>, String> {
     let doc = app_manifest_text
         .parse::<DocumentMut>()
-        .map_err(|err| format!("invalid app manifest TOML: {err}"))?;
+        .map_err(|err| toml_err("app manifest", &err))?;
     let revs: BTreeSet<String> = collect_dep_entries(&doc)
         .into_iter()
         .filter(|entry| {
@@ -209,7 +229,7 @@ fn is_rune_crate(name: &str) -> bool {
 pub fn required_patches_from_manifest(rune_manifest_text: &str) -> Result<Vec<String>, String> {
     let doc = rune_manifest_text
         .parse::<DocumentMut>()
-        .map_err(|err| format!("invalid Rune manifest TOML: {err}"))?;
+        .map_err(|err| toml_err("Rune manifest", &err))?;
     let mut out = Vec::new();
     if let Some(table) = doc
         .get("patch")
@@ -235,7 +255,7 @@ pub fn check_pins(
 ) -> Result<Vec<String>, String> {
     let doc = app_manifest_text
         .parse::<DocumentMut>()
-        .map_err(|err| format!("invalid app manifest TOML: {err}"))?;
+        .map_err(|err| toml_err("app manifest", &err))?;
 
     let wanted: BTreeSet<String> = required_patches.iter().cloned().collect();
     let entries = collect_dep_entries(&doc);
@@ -417,7 +437,7 @@ fn check_lock(
 ) -> Result<Vec<String>, String> {
     let doc = lock_text
         .parse::<DocumentMut>()
-        .map_err(|err| format!("invalid Cargo.lock TOML: {err}"))?;
+        .map_err(|err| toml_err("Cargo.lock", &err))?;
     let mut problems = Vec::new();
     let mut commits: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut wasm_versions: BTreeSet<String> = BTreeSet::new();

@@ -329,7 +329,7 @@ fn read_versions(ctx: &HostCtx<'_>, arr: Val, count: usize) -> Result<Vec<u64>, 
             version_hash_budget(ctx, item, &mut total_budget)
         })();
         ctx.truncate_slots(mark);
-        let h = res.map_err(|e| format!("ui.virtualList rowVersions[{i}]: {e}"))?;
+        let h = res.map_err(|e| row_version_err(i, &e))?;
         out.push(h);
     }
     Ok(out)
@@ -482,6 +482,13 @@ pub(crate) fn attach<S: 'static>(list: El, spec: Spec) -> El {
         Some(viewport) => viewport.child(stack),
         None => stack,
     }
+}
+
+/// `ui.virtualList rowVersions[<i>]: <e>`, built off the per-row hash loop.
+#[cold]
+#[inline(never)]
+fn row_version_err(i: usize, e: &str) -> String {
+    format!("ui.virtualList rowVersions[{i}]: {e}")
 }
 
 fn upgrade(script: &Weak<Inner>) -> Option<Rc<Inner>> {
