@@ -191,7 +191,7 @@ pub fn capture_app<S: 'static>(
         let nodes = core.export_nodes();
         let node_count = nodes.len();
         let (html, raw_css) = crate::runtime::web_export::page(&[(width_px as f32, nodes)]);
-        let css = format!("{DEFAULT_CAPTURE_BASE_CSS}{raw_css}");
+        let css = [DEFAULT_CAPTURE_BASE_CSS, raw_css.as_str()].concat();
         viewports.push(CapturedViewport {
             width_px,
             height_px: height,

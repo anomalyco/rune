@@ -359,8 +359,19 @@ fn user_sid() -> String {
         let sid = (&raw const (*buf.as_ptr().cast::<TOKEN_USER>()).User.Sid).read();
         if sid.is_null() { return String::new(); }
         let bytes = std::slice::from_raw_parts(sid.cast_const().cast::<u8>(), GetLengthSid(sid) as usize);
-        bytes.iter().map(|b| format!("{b:02x}")).collect()
+        hex_lower(bytes)
     }
+}
+
+/// `bytes` as lowercase hex in one exact-size buffer, not one `String` per byte.
+fn hex_lower(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(char::from(DIGITS[usize::from(b >> 4)]));
+        out.push(char::from(DIGITS[usize::from(b & 0x0f)]));
+    }
+    out
 }
 
 fn wide(s: &str) -> Vec<u16> {

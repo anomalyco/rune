@@ -171,7 +171,7 @@ impl DragDevice {
             .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
         // SAFETY: `self.release.d3d12` was created on this queue's device.
         unsafe { hal.as_raw().Wait(&self.release.d3d12, release_value) }
-            .map_err(|e| format!("D3D12 queue wait on release fence: {e}"))
+            .map_err(|e| d3d_err("D3D12 queue wait on release fence", &e))
     }
 
     /// Signals the shared `ready` fence on `queue` after D3D12 submitted a drag frame, returning
@@ -185,7 +185,7 @@ impl DragDevice {
             .ok_or_else(|| "drag resize sync requires D3D12 queue".to_owned())?;
         // SAFETY: `self.ready.d3d12` was created on this queue's device.
         unsafe { hal.as_raw().Signal(&self.ready.d3d12, value) }
-            .map_err(|e| format!("D3D12 queue signal on ready fence: {e}"))?;
+            .map_err(|e| d3d_err("D3D12 queue signal on ready fence", &e))?;
         Ok(value)
     }
 
@@ -206,7 +206,7 @@ impl DragDevice {
             self.d3d11
                 .context
                 .Signal(&self.release.d3d11, value)
-                .map_err(|e| format!("D3D11 post-present signal: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 post-present signal", &e))?;
             self.d3d11.context.Flush();
         }
         Ok(value)
@@ -241,7 +241,7 @@ impl DragDevice {
                         .d3d11
                         .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE(self.fence_event))
                 }
-                .map_err(|e| format!("D3D11 release fence SetEventOnCompletion: {e}"))
+                .map_err(|e| d3d_err("D3D11 release fence SetEventOnCompletion", &e))
             },
             |remaining_ms| match unsafe { WaitForSingleObject(self.fence_event, remaining_ms) } {
                 WAIT_OBJECT_0 => FenceWaitOutcome::Signaled,
@@ -291,12 +291,12 @@ impl DragDevice {
             self.d3d11
                 .device
                 .CreateTexture2D(&staging_desc, None, Some(&mut staging))
-                .map_err(|e| format!("staging texture: {e}"))?;
+                .map_err(|e| d3d_err("staging texture", &e))?;
             let staging = staging.ok_or("staging texture")?;
             self.d3d11
                 .context
                 .Wait(&self.ready.d3d11, ready_value)
-                .map_err(|e| format!("D3D11 wait: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 wait", &e))?;
             self.d3d11.context.CopySubresourceRegion(
                 &staging,
                 0,
@@ -310,13 +310,13 @@ impl DragDevice {
             self.d3d11
                 .context
                 .Signal(&self.release.d3d11, release_value)
-                .map_err(|e| format!("D3D11 signal: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 signal", &e))?;
             self.d3d11.context.Flush();
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.d3d11
                 .context
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                .map_err(|e| format!("D3D11 map: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 map", &e))?;
             let row_bytes = (width as usize) * 4;
             let pitch = mapped.RowPitch as usize;
             let mut out = vec![0u8; row_bytes * (height as usize)];
@@ -357,7 +357,7 @@ impl DragDevice {
             self.d3d11
                 .device
                 .CreateTexture2D(&desc, None, Some(&mut raw))
-                .map_err(|e| format!("test dst texture: {e}"))?;
+                .map_err(|e| d3d_err("test dst texture", &e))?;
             raw.ok_or_else(|| "test dst texture".to_owned())
         }
     }
@@ -387,7 +387,7 @@ impl DragDevice {
             self.d3d11
                 .context
                 .Wait(&self.ready.d3d11, ready_value)
-                .map_err(|e| format!("D3D11 wait: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 wait", &e))?;
             self.d3d11.context.CopySubresourceRegion(
                 dst,
                 0,
@@ -401,7 +401,7 @@ impl DragDevice {
             self.d3d11
                 .context
                 .Signal(&self.release.d3d11, release_value)
-                .map_err(|e| format!("D3D11 signal: {e}"))?;
+                .map_err(|e| d3d_err("D3D11 signal", &e))?;
             self.d3d11.context.Flush();
         }
         Ok(release_value)
@@ -590,6 +590,13 @@ pub(crate) fn dxgi_format_for(format: wgpu::TextureFormat) -> Result<DXGI_FORMAT
         wgpu::TextureFormat::Rgba8UnormSrgb => Ok(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
         other => Err(format!("drag resize sync does not support surface format {other:?}")),
     }
+}
+
+/// `what: e` for a failed D3D call, outlined so the fence and copy paths stay small.
+#[cold]
+#[inline(never)]
+fn d3d_err(what: &str, e: &dyn std::fmt::Display) -> String {
+    format!("{what}: {e}")
 }
 
 /// Narrow seam isolating the HWND-bound presentation and DirectComposition calls so the state

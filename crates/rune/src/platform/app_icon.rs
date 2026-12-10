@@ -121,11 +121,11 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
             AppIcon::Image(bytes) => bytes,
             AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| format!("set_app_icon_choice: {e}"))?;
+                image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
                 light
             }
         };
-        let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
+        let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
         let (w, h) = image.dimensions();
         let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
         let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
@@ -141,11 +141,11 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
             AppIcon::Image(bytes) => bytes,
             AppIcon::Pair { light, dark } => {
-                image::load_from_memory(&dark).map_err(|e| format!("set_app_icon_choice: {e}"))?;
+                image::load_from_memory(&dark).map_err(|e| icon_err(&e))?;
                 light
             }
         };
-        let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
+        let image = image::load_from_memory(&bytes).map_err(|e| icon_err(&e))?.into_rgba8();
         let pixels = linux_pixels(&image);
         let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
         drop(prev);
@@ -153,6 +153,14 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = icon;
     Ok(())
+}
+
+/// `set_app_icon_choice`'s decode error, built off the hot path only when the bytes don't decode.
+#[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+#[cold]
+#[inline(never)]
+fn icon_err(e: &dyn std::fmt::Display) -> String {
+    format!("set_app_icon_choice: {e}")
 }
 
 /// Windows: the app's icon from the executable's own icon resource `id` (the one Explorer shows),

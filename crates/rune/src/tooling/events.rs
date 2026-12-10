@@ -307,12 +307,21 @@ pub(crate) fn dispatch_inspect_one_event(
     mut on_dismiss: impl FnMut(InspectDismiss),
 ) -> Result<(), String> {
     match &ev.kind {
-        Kind::FileDialog(path) => { rt.resolve_file_dialog(path.clone()).map_err(|e| format!("event {idx}: file dialog: {e}"))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
-        Kind::FileDialogFiles(paths) => { rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| format!("event {idx}: file dialog: {e}"))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
-        Kind::PopupMenu(picked) => { rt.resolve_popup(driver, picked.as_deref()).map_err(|e| format!("event {idx}: pop-up menu: {e}"))?; on_dismiss(InspectDismiss::PopupMenu); Ok(()) }
-        Kind::Menu(item) => fire_menu(item).map_err(|e| format!("event {idx}: menu: {e}")),
+        Kind::FileDialog(path) => { rt.resolve_file_dialog(path.clone()).map_err(|e| inspect_event_err(idx, "file dialog", &e))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
+        Kind::FileDialogFiles(paths) => { rt.resolve_file_dialog_files(Some(paths.clone())).map_err(|e| inspect_event_err(idx, "file dialog", &e))?; on_dismiss(InspectDismiss::FileDialog); Ok(()) }
+        Kind::PopupMenu(picked) => { rt.resolve_popup(driver, picked.as_deref()).map_err(|e| inspect_event_err(idx, "pop-up menu", &e))?; on_dismiss(InspectDismiss::PopupMenu); Ok(()) }
+        Kind::Menu(item) => fire_menu(item).map_err(|e| inspect_event_err(idx, "menu", &e)),
         _ => dispatch_inspect_runtime_event(rt, driver, idx, ev, window_key, last_down, drag_target, active_drag_out),
     }
+}
+
+/// `event {idx}: {what}: {e}` for an `--inspect-socket` event that failed, outlined so each
+/// closure-generic dispatcher copy doesn't carry its own formatting code.
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
+#[cold]
+#[inline(never)]
+pub(crate) fn inspect_event_err(idx: usize, what: &str, e: &dyn std::fmt::Display) -> String {
+    format!("event {idx}: {what}: {e}")
 }
 
 /// Outcome of dispatching an `--inspect-socket` `input` batch across one or more windows.
@@ -543,8 +552,16 @@ pub(crate) fn read_window_script(args: &Args) -> Option<Vec<Ev>> {
 
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 fn read_json_file(path: &std::path::Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+    let text = std::fs::read_to_string(path).map_err(|e| path_err(path, &e))?;
+    serde_json::from_str(&text).map_err(|e| path_err(path, &e))
+}
+
+/// `path: e`, built off the hot path only when the file can't be read or parsed.
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cold]
+#[inline(never)]
+fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
 }
 
 /// Fallible counterpart of [`read_window_script`].
