@@ -608,6 +608,8 @@ impl Measurement<'_> {
                     committing: self.committing,
                     committed: &self.memo.flattened,
                     committed_lists: &self.memo.flattened_lists,
+                    committed_siblings: Some(&self.memo.flattened_siblings),
+                    retained: Some(&*self.retained),
                     pending,
                     reused,
                     path_ids: &mut *self.path_ids,

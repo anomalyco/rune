@@ -106,8 +106,12 @@ impl Measurement<'_> {
         if keep_windows && !parent_sx && self.keeps_windows(el, &path, scroll, tx, force_all, bounds_xy, group, parent_flow) {
             return;
         }
-        let memo_region = el.memo.as_ref().map(|b| b.region);
-        let had_memo = memo_region.is_some();
+        let memo_region = el
+            .memo
+            .as_ref()
+            .or_else(|| el.cold.get().and_then(|c| c.expanded_memo.as_ref()))
+            .map(|b| b.region);
+        let had_memo = el.memo.is_some();
         let root_matches = el.memo_built().is_some_and(|b| memo_reuse::same_root_el(el, b, false));
         el.expand_memo();
         // Caller-applied modifiers on a memo root (e.g. `.opacity(..)` or `.py(..)` on a region

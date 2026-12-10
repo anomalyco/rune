@@ -4,8 +4,11 @@
 use super::*;
 
 mod same;
+mod siblings;
 pub(in crate::runtime) use same::same_root_el;
 pub(crate) use same::same_visual;
+pub(crate) use siblings::{FlatTarget, SiblingSpanKey};
+pub(in crate::runtime) use siblings::{attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct InheritedFlatten {
@@ -39,8 +42,7 @@ pub(crate) struct FlattenedMemo {
 }
 
 pub(crate) struct PendingFlat {
-    pub(in crate::runtime) built_id: u64,
-    pub(in crate::runtime) is_list: bool,
+    pub(in crate::runtime) target: FlatTarget,
     pub(in crate::runtime) start: usize,
     pub(in crate::runtime) len: usize,
     pub(in crate::runtime) inherited: InheritedFlatten,
@@ -378,6 +380,8 @@ pub(in crate::runtime) struct MemoFlattenCtx<'a> {
     pub(in crate::runtime) committing: bool,
     pub(in crate::runtime) committed: &'a HashMap<u64, FlattenedMemo>,
     pub(in crate::runtime) committed_lists: &'a HashMap<u64, FlattenedMemo>,
+    pub(in crate::runtime) committed_siblings: Option<&'a HashMap<SiblingSpanKey, FlattenedMemo>>,
+    pub(in crate::runtime) retained: Option<&'a crate::memo::retained::RetainedRegistry>,
     pub(in crate::runtime) pending: Vec<PendingFlat>,
     pub(in crate::runtime) reused: Vec<ReusedSpan>,
     pub(in crate::runtime) path_ids: &'a mut HashMap<types::NodePath, NodeId>,
@@ -433,7 +437,7 @@ pub(in crate::runtime) fn inherited_for(
     )
 }
 
-fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usize) -> bool {
+pub(super) fn path_matches(old_path: &str, parent_path: &str, key: Option<&str>, index: usize) -> bool {
     let tail = if parent_path.is_empty() {
         old_path
     } else {
@@ -608,7 +612,7 @@ fn reuse_flattened_slice(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn clone_reused_node(
+pub(super) fn clone_reused_node(
     old: &Node,
     k: usize,
     new_start: usize,
@@ -735,13 +739,21 @@ impl crate::memo::MemoCache {
         // index. `reused` spans are pairwise disjoint in `old_start..old_start + len` (each old
         // slot is claimed at most once per commit), so sorting by `old_start` (skipped when
         // already ordered) turns lookup into O(log R) binary search instead of an O(N * R) scan.
-        if !self.flattened.is_empty() || !self.flattened_lists.is_empty() {
+        #[cfg(test)]
+        {
+            self.last_reused_nodes = reused.iter().map(|s| s.len).sum();
+        }
+        if !self.flattened.is_empty()
+            || !self.flattened_lists.is_empty()
+            || !self.flattened_siblings.is_empty()
+        {
             if reused.iter().any(|s| s.len == 0) {
                 reused.retain(|s| s.len > 0);
             }
             if reused.is_empty() {
                 self.flattened.clear();
                 self.flattened_lists.clear();
+                self.flattened_siblings.clear();
             } else {
                 if !reused.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start) {
                     reused.sort_unstable_by_key(|s| s.old_start);
@@ -772,24 +784,32 @@ impl crate::memo::MemoCache {
                 };
                 rebase(&mut self.flattened);
                 rebase(&mut self.flattened_lists);
+                siblings::rebase_flattened_siblings(&mut self.flattened_siblings, &reused);
             }
         }
         for p in pending.drain(..) {
             if p.len == 0 || p.start + p.len > present_len {
                 continue;
             }
-            let target = if p.is_list { &mut self.flattened_lists } else { &mut self.flattened };
-            target.insert(
-                p.built_id,
-                FlattenedMemo {
-                    start: p.start,
-                    len: p.len,
-                    root_id: nodes[p.start].id,
-                    last_id: nodes[p.start + p.len - 1].id,
-                    inherited: p.inherited,
-                    hover_within: p.hover_within,
-                },
-            );
+            let flat = FlattenedMemo {
+                start: p.start,
+                len: p.len,
+                root_id: nodes[p.start].id,
+                last_id: nodes[p.start + p.len - 1].id,
+                inherited: p.inherited,
+                hover_within: p.hover_within,
+            };
+            match p.target {
+                FlatTarget::Memo(id) => {
+                    self.flattened.insert(id, flat);
+                }
+                FlatTarget::List(id) => {
+                    self.flattened_lists.insert(id, flat);
+                }
+                FlatTarget::Sibling(key) => {
+                    self.flattened_siblings.insert(key, flat);
+                }
+            }
         }
         reused.clear();
         self.pending_scratch = pending;
@@ -818,6 +838,7 @@ impl crate::memo::MemoCache {
         };
         rebase(&mut self.flattened);
         rebase(&mut self.flattened_lists);
+        siblings::on_prune_siblings(&mut self.flattened_siblings, remap);
     }
 }
 

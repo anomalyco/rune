@@ -217,6 +217,8 @@ impl EmitCtx<'_> {
             committing: self.committing,
             committed: self.empty_committed,
             committed_lists: self.empty_committed,
+            committed_siblings: None,
+            retained: None,
             pending: std::mem::take(&mut self.pending),
             reused: std::mem::take(&mut self.reused),
             path_ids: &mut *self.path_ids,
@@ -315,8 +317,7 @@ impl EmitCtx<'_> {
                             && let Some((flat_id, inherited, hover_within)) = plan.keep_flat
                         {
                             self.pending.push(memo_reuse::PendingFlat {
-                                built_id: flat_id,
-                                is_list: true,
+                                target: memo_reuse::FlatTarget::List(flat_id),
                                 start: new_list_idx,
                                 len: self.nodes.len() - new_list_idx,
                                 inherited,

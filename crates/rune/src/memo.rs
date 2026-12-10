@@ -85,7 +85,7 @@ mod verify;
 #[cfg(test)]
 mod verify_tests;
 
-pub(crate) use built::Built;
+pub(crate) use built::{Built, RetainedSiblingPlan};
 #[cfg(test)]
 pub(crate) use built::Shared;
 pub(crate) use built::el_flatten_reusable;
@@ -172,6 +172,7 @@ pub(crate) struct MemoCache {
     entries: HashMap<Rc<str>, Entry>,
     pub(crate) flattened: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) flattened_lists: crate::runtime::HashMap<u64, crate::runtime::memo_reuse::FlattenedMemo>,
+    pub(crate) flattened_siblings: crate::runtime::HashMap<crate::runtime::memo_reuse::SiblingSpanKey, crate::runtime::memo_reuse::FlattenedMemo>,
     pub(crate) pending_scratch: Vec<crate::runtime::memo_reuse::PendingFlat>,
     pub(crate) reused_scratch: Vec<crate::runtime::memo_reuse::ReusedSpan>,
     pub(crate) skip_scratch: Vec<crate::runtime::memo_reuse::CleanApplySpan>,
@@ -201,6 +202,8 @@ pub(crate) struct MemoCache {
     pub(crate) builds: usize,
     #[cfg(test)]
     pub(crate) dep_pull_validations: usize,
+    #[cfg(test)]
+    pub(crate) last_reused_nodes: usize,
 }
 
 impl MemoCache {
@@ -208,6 +211,7 @@ impl MemoCache {
         self.entries.clear();
         self.flattened.clear();
         self.flattened_lists.clear();
+        self.flattened_siblings.clear();
         self.present_len = 0;
         self.last_since = 0;
         self.gauges.clear();
