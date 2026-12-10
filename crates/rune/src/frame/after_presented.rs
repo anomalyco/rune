@@ -143,7 +143,7 @@ impl Tx {
 pub(crate) struct AfterPresentedQueue {
     next_id: u64,
     pending: Vec<u64>,
-    callbacks: Vec<(u64, AfterPresentedFn)>,
+    callbacks: VecDeque<(u64, AfterPresentedFn)>,
 }
 
 impl AfterPresentedQueue {
@@ -156,7 +156,7 @@ impl AfterPresentedQueue {
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
         self.pending.push(id);
-        self.callbacks.push((id, f));
+        self.callbacks.push_back((id, f));
     }
 
     #[inline]
@@ -171,7 +171,7 @@ impl AfterPresentedQueue {
 
     pub(crate) fn take_callback(&mut self, id: u64) -> Option<AfterPresentedFn> {
         let pos = self.callbacks.iter().position(|(cb_id, _)| *cb_id == id)?;
-        Some(self.callbacks.remove(pos).1)
+        self.callbacks.remove(pos).map(|(_, f)| f)
     }
 
     /// Drains all unpresented pending entries and returns the IDs of every still-unanswered
@@ -228,7 +228,7 @@ enum TrackedWait {
     /// `PresentedOutcome::Discarded`, while `presented` on the original sequence still completes
     /// immediately if it already scanned out.
     #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
-    WaylandPresentation { seqs: Vec<u64>, retries: u8 },
+    WaylandPresentation { seqs: VecDeque<u64>, retries: u8 },
     /// A shown surface's `wp_presentation_feedback` was discarded without a pre-armed
     /// superseding sequence; eligible for at most [`MAX_WAYLAND_DISCARD_RETRIES`] automatic
     /// follow-up commit attempts while shown, then stays quietly pending until the surface's next
@@ -249,7 +249,7 @@ enum TrackedWait {
 impl From<WaitKind> for TrackedWait {
     fn from(wait: WaitKind) -> Self {
         match wait {
-            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: vec![seq], retries: 0 },
+            WaitKind::WaylandPresentation(seq) => Self::WaylandPresentation { seqs: VecDeque::from([seq]), retries: 0 },
             WaitKind::WaylandFrame(id) => Self::WaylandFrame(id),
             WaitKind::Drawable(seq) => Self::Drawable(seq),
             WaitKind::NextTurn { ready } => Self::NextTurn { ready },
@@ -333,14 +333,14 @@ impl AfterPresentedTracker {
                 TrackedWait::WaylandPresentation { seqs, .. } => {
                     if !seqs.contains(&seq) {
                         if seqs.len() >= MAX_PENDING {
-                            seqs.remove(0);
+                            seqs.pop_front();
                         }
-                        seqs.push(seq);
+                        seqs.push_back(seq);
                     }
                 }
                 TrackedWait::WaylandPresentationAwaitingCommit { retries } => {
                     let retries = *retries;
-                    entry.wait = TrackedWait::WaylandPresentation { seqs: vec![seq], retries };
+                    entry.wait = TrackedWait::WaylandPresentation { seqs: VecDeque::from([seq]), retries };
                 }
                 TrackedWait::WaylandFrame(_)
                 | TrackedWait::Drawable(_)

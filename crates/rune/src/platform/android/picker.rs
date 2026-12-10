@@ -190,8 +190,10 @@ pub(crate) fn open_mime_types(filters: &[(String, Vec<String>)]) -> (String, Vec
     }
     if !any_extension || mimes.is_empty() {
         ("*/*".into(), Vec::new())
-    } else if mimes.len() == 1 {
-        (mimes.remove(0), Vec::new())
+    } else if mimes.len() == 1
+        && let Some(mime) = mimes.pop()
+    {
+        (mime, Vec::new())
     } else {
         ("*/*".into(), mimes)
     }

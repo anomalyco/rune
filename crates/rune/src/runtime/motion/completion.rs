@@ -5,6 +5,7 @@
 //! [`Runtime::take_motion_events`](crate::Runtime::take_motion_events).
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fmt;
 
 use rune_motion::MotionEvent;
@@ -107,8 +108,12 @@ impl Tx {
 /// Per-runtime motion completion state owned by [`tracks::MotionState`].
 #[derive(Default)]
 pub(in crate::runtime) struct CompletionState {
-    callbacks: Vec<(u64, AnimCompleteOnceFn)>,
+    callbacks: VecDeque<(u64, AnimCompleteOnceFn)>,
+    // Kept as a contiguous `Vec` because `Runtime::motion_events(&self)` returns `&[MotionEvent]`;
+    // `events_head` advances in O(1) on overflow and compacts amortized once `MAX_BUFFERED_MOTION_EVENTS`
+    // evicted entries accumulate.
     events: Vec<MotionEvent>,
+    events_head: usize,
 }
 
 impl CompletionState {
@@ -118,9 +123,9 @@ impl CompletionState {
             return;
         }
         if self.callbacks.len() >= MAX_PENDING_COMPLETIONS {
-            drop(self.callbacks.remove(0));
+            drop(self.callbacks.pop_front());
         }
-        self.callbacks.push((token, f));
+        self.callbacks.push_back((token, f));
     }
 
     #[inline]
@@ -133,28 +138,43 @@ impl CompletionState {
             return None;
         }
         let pos = self.callbacks.iter().position(|(t, _)| *t == token)?;
-        Some(self.callbacks.remove(pos).1)
+        self.callbacks.remove(pos).map(|(_, f)| f)
     }
 
     pub(in crate::runtime) fn record_event(&mut self, event: MotionEvent) {
-        if self.events.len() >= MAX_BUFFERED_MOTION_EVENTS {
-            self.events.remove(0);
+        if self.events.len() - self.events_head >= MAX_BUFFERED_MOTION_EVENTS {
+            self.events_head += 1;
+            if self.events_head >= MAX_BUFFERED_MOTION_EVENTS {
+                self.events.drain(..self.events_head);
+                self.events_head = 0;
+            }
         }
         self.events.push(event);
     }
 
     #[inline]
     pub(in crate::runtime) fn events(&self) -> &[MotionEvent] {
-        &self.events
+        &self.events[self.events_head..]
     }
 
     #[inline]
     pub(in crate::runtime) fn take_events(&mut self) -> Vec<MotionEvent> {
+        if self.events_head > 0 {
+            self.events.drain(..self.events_head);
+            self.events_head = 0;
+        }
         std::mem::take(&mut self.events)
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
-        crate::runtime::rest::shrink_vec(&mut self.callbacks, 8);
+        let cb_cap = (self.callbacks.len().saturating_mul(2)).max(8);
+        if self.callbacks.capacity() > cb_cap {
+            self.callbacks.shrink_to(cb_cap);
+        }
+        if self.events_head > 0 {
+            self.events.drain(..self.events_head);
+            self.events_head = 0;
+        }
         crate::runtime::rest::shrink_vec(&mut self.events, 16);
     }
 
