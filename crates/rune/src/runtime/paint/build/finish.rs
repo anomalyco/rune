@@ -313,12 +313,23 @@ impl RuntimeCore {
             let (pre_child_clip, mut own_child_fade) = (clip, [0.0f32; 4]);
             let n = &self.tree.nodes[i];
             // A scroll viewport clips its content with a hard edge unless it sets soft ones.
+            // When this node is the root of an eligible retained scroll capture with a hard
+            // rectangular viewport (no soft fade), leave `clip` open so overscan rows inside
+            // `cull_rect_px` paint without baking the fixed viewport clip into child instances
+            // (the live hardware scissor / `sample_outer_clip_px` clips to this viewport).
+            let skip_retained_root_scroll_clip = self.retained_capture_is_node(i)
+                && n.scroll.is_some()
+                && n.vis.clip.is_none()
+                && n.scroll_edges.fade == 0.0
+                && self.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).is_some_and(|c| c.early_fallback.is_none() && c.spec.scroll.is_some());
             if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
                 let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
                 let outer = [clip, fade, fade_origin];
                 // A sliding window a step moves clips from its anchor's pose (`slide_anchor`).
                 let rs = self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_paint_exact, r, if unscaled { 1.0 } else { sc });
-                clip = axes.intersect(clip, rs);
+                if !skip_retained_root_scroll_clip {
+                    clip = axes.intersect(clip, rs);
+                }
                 let (own, origin) = self.scroll_edge_fade(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3]);
                 own_child_fade = own;
                 inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);

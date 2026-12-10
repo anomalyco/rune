@@ -279,7 +279,9 @@ struct FrameState {
     used_copy_src: bool,
     #[cfg(target_os = "macos")]
     timeout_cause: Option<TimeoutCause>,
-    only_loops: bool,
+    frame_decision: crate::window::surface::FrameDecision,
+    pose_plan: Option<crate::present::PosePlan>,
+    encoded_present_frame_id: Option<crate::present::FrameId>,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,

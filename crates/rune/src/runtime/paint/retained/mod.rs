@@ -15,6 +15,7 @@ use crate::present::{
 use crate::runtime::RuntimeCore;
 
 mod fallback;
+mod pose;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
 #[derive(Clone, Copy)]
@@ -181,13 +182,14 @@ impl RuntimeCore {
     fn compute_capture_cull_px(
         spec: &crate::present::RetainedLayerSpec,
         base_bounds: PresentRect,
+        baked_offset: Vec2,
         scale: f32,
     ) -> [f32; 4] {
         let Some(sc) = spec.scroll else {
             return NO_CLIP;
         };
-        let ox = base_bounds.x - sc.initial_offset.x;
-        let oy = base_bounds.y - sc.initial_offset.y;
+        let ox = base_bounds.x - baked_offset.x;
+        let oy = base_bounds.y - baked_offset.y;
         let margin = 64.0 * scale;
         [
             (ox + sc.populated.min_x) * scale - margin,
@@ -271,7 +273,8 @@ impl RuntimeCore {
             outer_clip_px[2] / s,
             outer_clip_px[3] / s,
         );
-        let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, s);
+        let baked_offset = self.baked_scroll_offset_for_capture(root_node, &spec);
+        let cull_rect_px = Self::compute_capture_cull_px(&spec, base_bounds, baked_offset, s);
 
         let mut detected = spec.traits.union(self.detect_subtree_traits(i, args));
         let duplicate_id = self
@@ -471,7 +474,8 @@ impl RuntimeCore {
             None
         };
 
-        let base_scroll_offset = cap.spec.scroll.map_or(Vec2::ZERO, |sc| sc.initial_offset);
+        let base_scroll_offset = self.baked_scroll_offset_for_capture(cap.root_node, &cap.spec);
+        let painted_coverage = self.compute_painted_coverage(&cap, base_scroll_offset, &drained);
         let content_hash = hash_retained_content(
             cap.dpi_scale,
             cap.base_bounds,
@@ -574,6 +578,7 @@ impl RuntimeCore {
                 help_targets,
                 overlay_local_rects,
                 glyph_pages_mask: pages_mask,
+                painted_coverage,
                 content_hash,
             }),
         });
@@ -598,7 +603,8 @@ impl RuntimeCore {
         let frame = bridge.commit_captures(vp, scale, now_s);
         if bridge.contents.is_empty() {
             bridge.clear_base_stream();
-        } else if let Some(frame) = frame {
+        } else if let Some(mut frame) = frame {
+            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
             bridge.save_base_and_composite(
                 &frame,
                 &mut self.instances,
@@ -621,7 +627,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn has_post_composite_overlays(&self) -> bool {
+    pub(super) fn has_post_composite_overlays(&self) -> bool {
         !self.motion.flights().is_empty()
             || !self.motion.flying.is_empty()
             || crate::app_drag::peek_global().is_some()

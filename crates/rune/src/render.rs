@@ -22,6 +22,7 @@ mod offscreen;
 mod outlines;
 mod pass;
 mod pipelines;
+pub(crate) mod pose;
 pub mod residency;
 mod renderer_kind;
 // The kept frame it checks exists on every desktop target (`damaged`).
@@ -568,6 +569,10 @@ pub struct Renderer {
     clear_quad: std::sync::OnceLock<wgpu::Buffer>,
     /// The kept frame and the rectangles the next `draw` may redraw alone (`damaged`).
     damage: std::sync::Mutex<damaged::DamageState>,
+    /// Lazily allocated 16 B GPU pose projection state for one armed retained layer (`None` when unused).
+    pose: Option<Box<pose::PoseGpuState>>,
+    /// Cumulative offscreen layer render passes begun inside `encode_layers_timed`.
+    layer_encode_passes: std::sync::atomic::AtomicU64,
 }
 
 impl Renderer {

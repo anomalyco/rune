@@ -163,7 +163,8 @@ impl FrameHost for WindowFrame<'_> {
         let (Some(l), Some((_, renderer))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else { return Gate::Skip };
         // Only the window's loops asked for this frame (`LoopFrame`): a step of them may stand
         // for the whole of it (`Runtime::loop_step`), drawn only where they draw (`arm_loop`).
-        let untouched = l.loop_frame.only_loops();
+        let touch = l.loop_frame.take_touch();
+        let untouched = touch == crate::window::surface::TouchKind::Untouched;
         if !untouched { self.state.profile.set_loop_why("something reached the window"); }
         // The app's waker ran and its event is still on its way: what it brought may be readable now.
         let app_wake_pending = self.host.app_woken.is_pending();
@@ -176,14 +177,27 @@ impl FrameHost for WindowFrame<'_> {
         let native_blocking = false;
         let window_frame_pending = super::super::opacity::motion_pending(self.host.app.rt(), &self.host.opacity);
         let frame_moving = super::super::opacity::motion_moving(&self.host.frame_move, &self.host.opacity);
-        self.state.only_loops = crate::window::surface::LoopGate {
+        let loop_gate = crate::window::surface::LoopGate {
             untouched, app_wake_pending, hidden, live_resize,
             tracing,
             window_frame_pending, frame_moving,
             compositor_animating: self.host.app.compositor_animating(),
             native_blocking,
-        }
-        .allowed() && !self.host.app.rt().has_busy_retained_layers();
+        };
+        let has_active_retained = self.host.app.rt().has_active_retained_layers();
+        let has_busy_retained = self.host.app.rt().has_busy_retained_layers();
+        let runtime_pose = if has_active_retained { self.host.app.rt().can_pose_only_frame() } else { Err(crate::present::PoseRejectReason::NoArmedLayer) };
+        self.state.frame_decision = crate::window::surface::decide_frame_path(
+            loop_gate,
+            crate::window::surface::PoseGate {
+                touch,
+                has_active_retained,
+                has_busy_retained,
+                runtime_allows_pose: runtime_pose.is_ok(),
+                compositor_draws_own: self.host.app.compositor_draws_own(),
+                srgb_matches: renderer.srgb_blend() == self.host.app.rt().srgb_blend(),
+            },
+        );
         // Only a timer woke the resting window: build the frame first, and take no drawable
         // when it draws what's on screen.
         let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
@@ -261,7 +275,7 @@ impl FrameHost for WindowFrame<'_> {
             |h| {
                 // Skip loop_step when a passive shape is dirty so clock_advance updates scene loop
                 // poses before on_quiet_will_draw repaints in Live mode (avoids 1-frame stale pose).
-                let use_loop = h.state.only_loops && !h.host.app.rt().has_dirty_versioned_shape();
+                let use_loop = h.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly && !h.host.app.rt().has_dirty_versioned_shape();
                 let step = if use_loop { loop_step(&mut h.host.clock, h.host.app.rt_mut(), at) } else { Err("") };
                 match step {
                     Ok((patched, dt)) => {
@@ -419,15 +433,33 @@ impl FrameHost for WindowFrame<'_> {
         if self.state.hidden && self.host.win.as_ref().is_some_and(|l| l.first_frame.settles()) {
             self.host.app.rt_mut().settle_reveal();
         }
-        if self.host.flush_edr_for_frame() { self.state.only_loops = false; }
-        let stepped = if self.state.only_loops && !self.host.virtual_clock_enabled() { loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time) } else { Err("") };
+        if self.host.flush_edr_for_frame() { self.state.frame_decision = crate::window::surface::FrameDecision::Full; }
+        let virtual_clock = self.host.virtual_clock_enabled();
+        let stepped = if self.state.frame_decision == crate::window::surface::FrameDecision::LoopOnly && !virtual_clock {
+            loop_step(&mut self.host.clock, self.host.app.rt_mut(), frame_time)
+        } else {
+            Err("")
+        };
         if let Err(why) = stepped && !why.is_empty() { self.state.profile.set_loop_why(why); }
+        let pose_stepped = if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly && !self.state.hidden && !virtual_clock {
+            match self.host.try_step_retained_pose_only() {
+                Ok(plan) => Some(plan),
+                Err(_) => { self.state.frame_decision = crate::window::surface::FrameDecision::Full; None }
+            }
+        } else {
+            None
+        };
         let (animating, dt) = if self.state.hidden {
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
         } else if let Some(vdt) = self.host.take_virtual_dt() {
             self.host.clock.hold(frame_time);
             (self.host.app.frame(vdt) && self.host.has_pending_virtual_dt(), vdt)
+        } else if let Some(plan) = pose_stepped {
+            self.host.clock.hold(frame_time);
+            self.state.pose_plan = Some(plan);
+            self.state.encoded_present_frame_id = Some(plan.encoded_frame_id);
+            (self.host.app.rt().retained_present_animating(), 0.0)
         } else if let Ok((patched, dt)) = stepped {
             self.state.ran_loop_step = true;
             if !patched.is_empty() {
@@ -578,6 +610,10 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn on_missed(&mut self, missed: Missed, stepped: bool) {
+        if let Some(fid) = self.state.encoded_present_frame_id.take() {
+            let was_pose = self.state.pose_plan.take().is_some();
+            self.host.retire_failed_retained_frame(fid, was_pose, crate::present::PoseRejectReason::SubmitFailed);
+        }
         self.state.frame_scope.end();
         if missed == Missed::Unconfigured {
             self.host.missed_frame(Missed::Unconfigured, stepped);
@@ -649,15 +685,24 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn prepare_render(&mut self, drawable: wgpu::SurfaceTexture, info: &mut StepInfo) -> RenderPrep<PreparedWindowFrame> {
-        prepare_window_render(self.host, drawable, self.state.corners, self.state.looped.as_ref(), &mut self.state.profile, info)
+        let prep = prepare_window_render(self.host, drawable, self.state.corners, self.state.looped.as_ref(), self.state.pose_plan.take(), &mut self.state.profile, info);
+        if let RenderPrep::Ready(ref p) = prep {
+            self.state.encoded_present_frame_id = p.encoded_present_frame_id;
+        }
+        prep
     }
 
     fn render(&mut self, prepared: &mut PreparedWindowFrame, info: &StepInfo) -> bool {
-        render_window_frame(self.host, prepared, self.state.corners, &mut self.state.profile, info)
+        let ok = render_window_frame(self.host, prepared, self.state.corners, &mut self.state.profile, info);
+        if !ok && let Some(fid) = prepared.encoded_present_frame_id.take() {
+            self.state.encoded_present_frame_id = None;
+            self.host.retire_failed_retained_frame(fid, prepared.pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
+        }
+        ok
     }
 
     fn submit_and_present(&mut self, prepared: PreparedWindowFrame, info: &StepInfo) -> Instant {
-        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, #[cfg(target_os = "macos")] self.state.transactional, info)
+        submit_and_present_window(self.host, prepared, self.state.looped.as_ref(), &mut self.state.profile, &mut self.state.encoded, &mut self.state.drawable, &mut self.state.present_returned, &mut self.state.encoded_present_frame_id, #[cfg(target_os = "macos")] self.state.transactional, info)
     }
 
     fn present_targets(&mut self) -> (Option<&mut FrameClock>, &mut RuntimeCore) {
@@ -671,6 +716,9 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_scope.end();
             #[cfg(target_os = "windows")]
             self.host.on_resize_sync_event(crate::window::win32::resize_sync::Event::DeviceLost);
+            if let Some(fid) = self.state.encoded_present_frame_id.take() {
+                self.host.retire_failed_retained_frame(fid, self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
+            }
             self.host.reset_frame_presented(); self.host.note_retained_present_device_lost();
             self.host.cancel_window_after_presented();
             let outcome = if let Some(l) = self.host.win.as_mut() {
@@ -726,7 +774,7 @@ impl FrameHost for WindowFrame<'_> {
             super::super::gpu_loss::publish_frame_gpu_snapshots_if_enabled(renderer, self.host.app.rt(), &self.host.native_handle);
         }
         self.host.app.inspect_frame();
-        let drawable = self.state.drawable; self.host.note_retained_frame_encoded(frame_seq, drawable, info.presents_at);
+        let drawable = self.state.drawable; self.host.note_retained_frame_encoded_id(self.state.encoded_present_frame_id.take(), frame_seq, drawable, info.presents_at);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if !self.state.hidden && self.host.wayland && let Some(seq) = drawable {
             self.host.rearm_window_wayland_presentation(seq);

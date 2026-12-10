@@ -26,6 +26,8 @@ pub(super) struct PreparedWindowFrame {
     pub(super) whole_why: Option<&'static str>,
     pub(super) present_rect: Option<Vec<[i32; 4]>>,
     pub(super) capture: Option<crate::frame::capture::GpuCaptureBatch>,
+    pub(super) encoded_present_frame_id: Option<crate::present::FrameId>,
+    pub(super) pose_only: bool,
 }
 
 /// Optional `frame-profile` timestamps and diagnostics carried across one window frame.
@@ -227,16 +229,22 @@ impl FrameProfile {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_window_render(
     host: &mut Host,
     drawable: wgpu::SurfaceTexture,
     corners: f32,
     looped: Option<&Vec<u32>>,
+    pose_plan: Option<crate::present::PosePlan>,
     profile: &mut FrameProfile,
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
     let _upload = StageGuard::enter(FrameStage::Upload);
-    host.sync_retained_present_before_render();
+    let (size, has_alpha) = match host.win.as_ref() {
+        Some(l) => ((l.config.width, l.config.height), l.alpha.is_some()),
+        None => unreachable!("window lives across frame"),
+    };
+    let (encoded_present_frame_id, pose_only) = host.prepare_retained_pose_for_render(pose_plan, size, has_alpha);
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
@@ -245,11 +253,21 @@ pub(super) fn prepare_window_render(
         format: (target_format != l.config.format).then_some(target_format),
         ..Default::default()
     });
-    let size = (l.config.width, l.config.height);
     // A client-side frame's rounded bottom corners: the content outside them is cleared off
     // this drawable, right after everything else that draws there.
     if corners > 0. {
         crate::window::surface::corners::prepare(&mut l.corners, &gpu.device, &gpu.queue, size, target_format, corners);
+    }
+    if pose_only {
+        l.damage.reset();
+        profile.mark_uploaded();
+        let encoder = create_frame_encoder(gpu);
+        profile.set_whole_why("retained pose");
+        return RenderPrep::Ready(PreparedWindowFrame {
+            frame: drawable, view, encoder, target_format, size, part: None,
+            whole_why: Some("retained pose"), present_rect: None, capture: None,
+            encoded_present_frame_id, pose_only: true,
+        });
     }
     // Pending image atlas writes: in-place slot updates route to partial damage; full-page uploads draw whole.
     let dirty_images = host.app.rt().images.dirty_images();
@@ -328,16 +346,16 @@ pub(super) fn prepare_window_render(
             }
         }
     };
+    let (part, whole_why) = if host.maybe_stage_arm_retained_pose(size, has_alpha, !dirty_images.is_none()) {
+        if let Some(l) = host.win.as_mut() { l.damage.reset(); }
+        profile.set_whole_why("retained pose arm");
+        (None, Some("retained pose arm"))
+    } else {
+        (part, whole_why)
+    };
     RenderPrep::Ready(PreparedWindowFrame {
-        frame: drawable,
-        view,
-        encoder,
-        target_format,
-        size,
-        part,
-        whole_why,
-        present_rect: None,
-        capture: None,
+        frame: drawable, view, encoder, target_format, size, part, whole_why,
+        present_rect: None, capture: None, encoded_present_frame_id, pose_only: false,
     })
 }
 
@@ -418,6 +436,7 @@ pub(super) fn submit_and_present_window(
     encoded: &mut Option<Instant>,
     drawable: &mut Option<u64>,
     present_returned: &mut Option<Instant>,
+    encoded_present_frame_id_out: &mut Option<crate::present::FrameId>,
     #[cfg(target_os = "macos")] transactional: bool, info: &StepInfo,
 ) -> Instant {
     // macOS: the first frame of a window already on screen is taken as finished when it is
@@ -438,9 +457,15 @@ pub(super) fn submit_and_present_window(
         whole_why,
         present_rect,
         mut capture,
+        encoded_present_frame_id,
+        pose_only,
         ..
     } = prepared;
     if host.poll_device_for_terminal_loss() || host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost()) {
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(fid, pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
+        }
+        *encoded_present_frame_id_out = None;
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
         }
@@ -479,6 +504,10 @@ pub(super) fn submit_and_present_window(
     let terminal_lost = host.poll_device_for_terminal_loss();
     let gpu_lost = host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost());
     if !crate::render::loss_latch::should_present_after_submit(gpu_lost, terminal_lost) {
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(fid, pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
+        }
+        *encoded_present_frame_id_out = None;
         if let Some(batch) = capture.take() {
             batch.fail(crate::CaptureError::DeviceLost, &mut |id, res| host.frame_capture.send(id, res));
         }
@@ -572,7 +601,7 @@ pub(super) fn submit_and_present_window(
     // `frame` has been consumed by `queue.present`: mark released before any post-present polls.
     host.note_frame_texture_released();
     *present_returned = host.frame_reports.stamp();
-    let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
+    let (Some(l), Some((gpu, _))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         return crate::time::now();
     };
     #[cfg(x11)]
@@ -656,7 +685,20 @@ pub(super) fn submit_and_present_window(
     }
     // The frame reached the screen only if the device stayed alive through submit, present, and
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
-    if finalize_present_retries(gpu.is_lost(), &mut l.surface_retries) {
+    let present_ok = finalize_present_retries(gpu.is_lost(), &mut l.surface_retries);
+    if present_ok {
+        if pose_only && let Some(fid) = encoded_present_frame_id {
+            host.note_retained_pose_submit_succeeded(fid);
+        }
+        *encoded_present_frame_id_out = encoded_present_frame_id;
+    } else {
+        if let Some(fid) = encoded_present_frame_id {
+            host.retire_failed_retained_frame(fid, pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
+        }
+        *encoded_present_frame_id_out = None;
+    }
+    let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else { return crate::time::now(); };
+    if present_ok {
         #[cfg(target_os = "windows")]
         l.native.video_layers.drawn(l.native.mode.handover(), |key| renderer.surface_drew_isolated(key));
         l.note_gpu_frame_presented();

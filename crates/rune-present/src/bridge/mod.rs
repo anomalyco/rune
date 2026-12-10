@@ -20,6 +20,7 @@ use super::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use super::feedback::PresenterFeedback;
 use super::frame::PresenterConfig;
 use super::geom::PresentRect;
+use super::pose::{PoseFastPathState, PoseRejectReason, PoseTelemetry};
 use super::inline::InlinePresenter;
 use super::registry::TargetRegistry;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +35,7 @@ use rune_core::time::Instant;
 mod base_sync;
 mod commit;
 mod host_hit;
+mod pose;
 
 /// Maximum in-flight host drawable-to-[`FrameId`] correlations retained per window.
 const MAX_PENDING_HOST_FRAMES: usize = 64;
@@ -248,6 +250,14 @@ pub struct PresentBridge {
     local_feedback: VecDeque<PresenterFeedback>,
     /// Cached bitmask of glyph atlas pages referenced across all live retained layers.
     glyph_pages: u32,
+    /// Explicit GPU pose-only fast-path state machine (`Full -> Armed -> PosePending -> Armed`).
+    pose_state: PoseFastPathState,
+    /// Admission and exact rejection-reason telemetry for GPU pose-only scrolling.
+    pose_telemetry: PoseTelemetry,
+    /// Set when a pose-eligible wheel delta arrived since the last frame.
+    pending_pose_wheel: bool,
+    /// Monotonic revision bumped whenever `base_instances` is saved on a normal commit.
+    base_stream_rev: u64,
     /// Whether this bridge has been manually driven outside `El::retained_layer`.
     manual_active: bool,
     /// Shared host waker slot read by `ThreadedPresenter`'s observer so attaching the host waker
@@ -341,6 +351,10 @@ impl PresentBridge {
             pending_present: VecDeque::new(),
             local_feedback: VecDeque::new(),
             glyph_pages: 0,
+            pose_state: PoseFastPathState::Full,
+            pose_telemetry: PoseTelemetry::default(),
+            pending_pose_wheel: false,
+            base_stream_rev: 0,
             manual_active: false,
             #[cfg(not(target_arch = "wasm32"))]
             host_waker,
@@ -642,6 +656,9 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        if self.pose_state.armed_or_pending().is_some() {
+            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
+        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_surface_changed(self.surface_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -658,6 +675,9 @@ impl PresentBridge {
         self.needs_snapshot = true;
         self.pending_present.clear();
         self.last_target_stamped_frame_id = None;
+        if self.pose_state.armed_or_pending().is_some() {
+            let _ = self.invalidate_pose(PoseRejectReason::SurfaceOrDeviceLost, None, Vec2::ZERO);
+        }
         match &mut self.executor {
             Executor::Inline(p) => p.notify_device_lost(self.device_gen),
             #[cfg(not(target_arch = "wasm32"))]
@@ -679,6 +699,7 @@ impl PresentBridge {
         self.frame_captures.clear();
         self.drained_z_slots.clear();
         self.built_this_frame = false;
+        self.reset_pose_to_full_quiet();
         if self.has_base_stream {
             core::mem::swap(instances, &mut self.base_instances);
             if let Some(base_marks) = self.base_marks.as_mut() {
@@ -708,6 +729,7 @@ impl PresentBridge {
         self.shifts.clear();
         self.spliced_captures.clear();
         self.last_composited_frame_id = None;
+        self.reset_pose_to_full_quiet();
     }
 
     /// Looks up a previously captured `RetainedLayerContent` for zero-copy `Arc<[Instance]>` reuse.

@@ -95,7 +95,7 @@ pub(crate) fn is_unit_aligned_image(inst: &Instance) -> bool {
 /// Whether `inst` is a 1:1 device-pixel-aligned `Kind::Image` whose `IMAGE_FLAG_NEAREST` bit is
 /// currently unset and should be promoted on GPU upload.
 #[inline]
-pub(super) fn is_promotable_unit_image(inst: &Instance) -> bool {
+pub(in crate::render) fn is_promotable_unit_image(inst: &Instance) -> bool {
     if !is_unit_aligned_image(inst) {
         return false;
     }

@@ -737,9 +737,17 @@ impl RuntimeCore {
         self.note_wheel_direct_snap(id, true, before, delta, phased);
         self.release_hover_hold();
         self.dismiss_help_on_scroll();
+        let new_offset = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map_or(rune_motion::Vec2::ZERO, |s| rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32));
         log_event!(self, "wheel-x {dx:.1}");
         if moved {
             self.pointer.scroll_cancels_press(&self.tree, id);
+        }
+        if self.paint.has_active_retained_layers() {
+            let _ = self.route_wheel_to_retained_pose(id, new_offset, rune_motion::Vec2::new(delta as f32, 0.0), moved);
         }
     }
 

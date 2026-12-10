@@ -359,6 +359,7 @@ impl Renderer {
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
     /// surface-format or `srgb_blend` switch changed `self.layer_format()` from `old_layer_fmt`.
     pub(in crate::render) fn invalidate_layer_format(&mut self, old_layer_fmt: wgpu::TextureFormat) {
+        self.disarm_pose();
         self.layers.plan.clear();
         self.layers.planner.dispositions.clear();
         self.layers.targets.clear();
@@ -608,6 +609,7 @@ impl Renderer {
         if !all {
             self.uploads.trim_oversized();
         }
+        self.disarm_pose();
         self.drop_shader_modules();
         self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
@@ -683,6 +685,7 @@ impl Renderer {
         } else {
             self.drop_inactive_backdrops();
         }
+        self.disarm_pose();
         self.uploads.trim_oversized();
         if self.uploads.trim_unused_shadow(crate::time::now()) { self.clear_damage_loop_units(); }
         self.drop_shader_modules();

@@ -179,6 +179,8 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
+            pose: None,
+            layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -199,6 +201,7 @@ impl Renderer {
         self.image_batches.clear();
         self.count = 0;
         self.effects.clear();
+        self.disarm_pose();
         self.release_damage_retained();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
@@ -265,6 +268,8 @@ impl Renderer {
             max_texture_dim,
             clear_quad,
             damage,
+            pose: _,
+            layer_encode_passes: _,
         } = self;
         Some(WarmRenderer {
             effect_warm,

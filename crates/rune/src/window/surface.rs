@@ -58,7 +58,7 @@ pub(crate) use launch_display::{
 #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
 pub(crate) use launch_drawables::LaunchDrawables;
 #[cfg(not(target_arch = "wasm32"))]
-pub(in crate::window) use loop_frame::{LoopFrame, LoopGate};
+pub(in crate::window) use loop_frame::{FrameDecision, LoopFrame, LoopGate, PoseGate, TouchKind, decide_frame_path};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use native::Native;
 #[cfg(not(target_arch = "wasm32"))]

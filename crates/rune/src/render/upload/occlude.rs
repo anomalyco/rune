@@ -87,7 +87,7 @@ impl Occlusion {
 
     /// Drops the current occlusion map while retaining allocated capacities for reuse.
     #[inline]
-    pub(super) fn invalidate(&mut self) {
+    pub(in crate::render) fn invalidate(&mut self) {
         self.valid = false;
         self.occluded_by.clear();
         self.culled_count = 0;

@@ -198,8 +198,16 @@ impl RuntimeCore {
         st.land(stick);
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
         log_event!(self, "wheel {dy:.1}");
+        let new_offset = self
+            .scroll
+            .scrolls
+            .get(&id)
+            .map_or(rune_motion::Vec2::ZERO, |s| rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32));
         if moved { self.pointer.scroll_cancels_press(&self.tree, id); }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
+        if self.paint.has_active_retained_layers() {
+            let _ = self.route_wheel_to_retained_pose(id, new_offset, rune_motion::Vec2::new(0.0, -dy), moved);
+        }
     }
 
     /// When a downward wheel delta finds no viewport with room left to scroll (preserving outer
@@ -324,6 +332,9 @@ impl RuntimeCore {
             self.pointer.scroll_cancels_press(&self.tree, id);
         }
         self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
+        if self.paint.has_active_retained_layers() {
+            self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::UnsupportedSubtree);
+        }
     }
 
     /// Releases a scroll with `velocity` (points per second, positive moves content down);

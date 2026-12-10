@@ -1,0 +1,1 @@
+- Add 16-byte GPU pose-only retained scroll fast path with explicit `PoseOnly` frame routing, painted-coverage validation, hardware outer scissor clipping, encoded pose ID retirement on failure, and admission/rejection telemetry.

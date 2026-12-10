@@ -66,6 +66,7 @@ impl PresentBridge {
             Some(&mut self.spliced_captures),
         );
         splice_presented_overlay_hits(&self.base_overlay_hits, frame, &self.contents, overlay_hits);
+        self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
         self.last_composited_frame_id = Some(frame.frame_id);
         self.update_gauge();
     }
@@ -115,6 +116,19 @@ impl PresentBridge {
         let Some(present_frame_id) = self.last_composited_frame_id else {
             return;
         };
+        self.note_host_frame_encoded_for_id(present_frame_id, frame_seq, drawable_seq, presents_at);
+    }
+
+    /// Records predicted scanout target and `(frame_seq, drawable_seq)` correlation for the
+    /// exact `present_frame_id` latched when this frame was prepared (never re-querying latest).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn note_host_frame_encoded_for_id(
+        &mut self,
+        present_frame_id: FrameId,
+        frame_seq: Option<u64>,
+        drawable_seq: Option<u64>,
+        presents_at: Option<Instant>,
+    ) {
         // Stamp predicted scanout deadline at most once per FrameId so re-presenting an unchanged
         // settled frame does not push its display deadline forward to a future vsync.
         if let Some(target) = presents_at
@@ -481,6 +495,7 @@ impl PresentBridge {
     /// holds zero retained layers, pending confirmations, or undrained feedback/fences so
     /// `PaintState::present` can drop back to `None` (joining any background thread cleanly).
     pub fn rest(&mut self, idle_rest: bool) -> bool {
+        self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
@@ -548,6 +563,7 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
+        self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;

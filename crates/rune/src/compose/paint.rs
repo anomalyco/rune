@@ -47,6 +47,17 @@ impl<S: 'static> Frame<'_, S> {
     /// The default frame: every instance into the target, cleared to the window colour.
     pub fn draw_ui(&mut self) {
         let clear = self.rt.clear_color();
+        if self.ui.try_consume_staged_pose(
+            self.device,
+            self.queue,
+            self.encoder,
+            self.target,
+            self.rt.core_mut(),
+            self.size,
+            clear,
+        ) {
+            return;
+        }
         self.ui.set_fade_stops(self.rt.fade_stops());
         self.ui.set_element_shaders(self.rt.element_shaders());
         self.ui.set_layer_masks(self.rt.layer_masks());

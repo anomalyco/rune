@@ -7,6 +7,7 @@ use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 use super::content::RetainedLayerContent;
 use super::frame::{LayerSample, PresentedFrame};
 use super::geom::PresentRect;
+use super::pose::ClipProvenance;
 use super::types::{CompositingMode, sanitize_scale};
 
 /// Tolerance (device pixels) when recognizing an outer ancestor clip edge during capture so
@@ -140,6 +141,61 @@ pub fn normalize_outer_clip(instances: &mut [Instance], outer_clip_px: [f32; 4])
             inst.clip[3] = NO_CLIP[3];
         }
     }
+}
+
+/// Normalizes proven fixed outer clip edges on `instances` and returns whether outer/inner clip
+/// provenance is unambiguous (`ClipProvenance::ProvenFixedRect`) or ambiguous
+/// (`ClipProvenance::AmbiguousOuterClip`).
+///
+/// When `outer_clip_was_open` is `true` (capture opened with `NO_CLIP`), every closed clip edge
+/// already belongs strictly to an inner clip authored inside the subtree; we only verify that no
+/// soft/rounded clip fade (`fade != [0; 4]`) is present. When `outer_clip_was_open` is `false`,
+/// any non-zero `fade` or ambiguous edge coincidence between an instance's bounds and
+/// `outer_clip_px` declines cleanly instead of guessing which clip owned the edge.
+pub fn normalize_outer_clip_checked(
+    instances: &mut [Instance],
+    outer_clip_px: [f32; 4],
+    outer_clip_was_open: bool,
+) -> ClipProvenance {
+    for inst in instances.iter() {
+        if matches!(inst.kind(), Some(Kind::LayerEnd)) {
+            continue;
+        }
+        if inst.fade != [0; 4] {
+            return ClipProvenance::AmbiguousOuterClip;
+        }
+    }
+    if outer_clip_was_open {
+        return ClipProvenance::ProvenFixedRect;
+    }
+    if !outer_clip_px.iter().all(|v| v.is_finite()) {
+        return ClipProvenance::AmbiguousOuterClip;
+    }
+    for inst in instances.iter() {
+        if matches!(inst.kind(), Some(Kind::LayerEnd)) {
+            continue;
+        }
+        let matches_edge = |edge: f32, outer: f32| {
+            edge.abs() < OPEN_EDGE_PX && (edge - outer).abs() <= CLIP_MATCH_EPS_PX
+        };
+        let has_tighter_inner = (inst.clip[0].abs() < OPEN_EDGE_PX
+            && inst.clip[0] > outer_clip_px[0] + CLIP_MATCH_EPS_PX)
+            || (inst.clip[1].abs() < OPEN_EDGE_PX
+                && inst.clip[1] > outer_clip_px[1] + CLIP_MATCH_EPS_PX)
+            || (inst.clip[2].abs() < OPEN_EDGE_PX
+                && inst.clip[2] < outer_clip_px[2] - CLIP_MATCH_EPS_PX)
+            || (inst.clip[3].abs() < OPEN_EDGE_PX
+                && inst.clip[3] < outer_clip_px[3] - CLIP_MATCH_EPS_PX);
+        let touches_outer = matches_edge(inst.clip[0], outer_clip_px[0])
+            || matches_edge(inst.clip[1], outer_clip_px[1])
+            || matches_edge(inst.clip[2], outer_clip_px[2])
+            || matches_edge(inst.clip[3], outer_clip_px[3]);
+        if has_tighter_inner && touches_outer {
+            return ClipProvenance::AmbiguousOuterClip;
+        }
+    }
+    normalize_outer_clip(instances, outer_clip_px);
+    ClipProvenance::ProvenFixedRect
 }
 
 /// Intersects an instance's axis-aligned clip rectangle `[x0, y0, x1, y1]` with `outer_clip_px`,
