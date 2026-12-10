@@ -238,13 +238,15 @@ fn segments_touch_or_cross(
 
 fn point_seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let ab = [b[0] - a[0], b[1] - a[1]];
+    let ap = [p[0] - a[0], p[1] - a[1]];
     let len2 = ab[0] * ab[0] + ab[1] * ab[1];
     if len2 == 0.0 {
-        return (p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2);
+        return ap[0] * ap[0] + ap[1] * ap[1];
     }
-    let t = (((p[0] - a[0]) * ab[0] + (p[1] - a[1]) * ab[1]) / len2).clamp(0.0, 1.0);
+    let t = ((ap[0] * ab[0] + ap[1] * ab[1]) / len2).clamp(0.0, 1.0);
     let proj = [a[0] + ab[0] * t, a[1] + ab[1] * t];
-    (p[0] - proj[0]).powi(2) + (p[1] - proj[1]).powi(2)
+    let (dx, dy) = (p[0] - proj[0], p[1] - proj[1]);
+    dx * dx + dy * dy
 }
 
 /// Spatial hash table that merges vertices within `eps`.
@@ -274,7 +276,8 @@ impl VertexPool {
                 if let Some(bucket) = self.grid.get(&(gx + dx, gy + dy)) {
                     for &idx in bucket {
                         let q = self.verts[idx];
-                        let d2 = (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2);
+                        let (rx, ry) = (p[0] - q[0], p[1] - q[1]);
+                        let d2 = rx * rx + ry * ry;
                         if d2 <= self.eps2 && best.is_none_or(|(_, bd)| d2 < bd) {
                             best = Some((idx, d2));
                         }

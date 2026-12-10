@@ -421,8 +421,10 @@ impl MotionSamples {
         let mut travel = 0.0f32;
         for c in corners(rest) {
             let (a, m, b) = (pa.apply(rest, c), pm.apply(rest, c), pb.apply(rest, c));
-            let d1 = ((m[0] - a[0]).powi(2) + (m[1] - a[1]).powi(2)).sqrt();
-            let d2 = ((b[0] - m[0]).powi(2) + (b[1] - m[1]).powi(2)).sqrt();
+            let (dx1, dy1) = (m[0] - a[0], m[1] - a[1]);
+            let (dx2, dy2) = (b[0] - m[0], b[1] - m[1]);
+            let d1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+            let d2 = (dx2 * dx2 + dy2 * dy2).sqrt();
             travel = travel.max(d1 + d2);
         }
         let travel_px = travel * scale;

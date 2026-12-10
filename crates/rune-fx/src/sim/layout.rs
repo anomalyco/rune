@@ -112,8 +112,10 @@ pub(super) struct PickQuery {
 /// `(seed, style)`, preferring nearest origin, then exact dimension match, then recency.
 /// Returns `(index, cell)` or `None` to allocate a new grid at `q.desired_n`.
 pub(super) fn pick(claims: impl Iterator<Item = Claim>, q: PickQuery) -> Option<(usize, f32)> {
-    let dist =
-        |c: &Claim| (c.origin[0] - q.origin[0]).powi(2) + (c.origin[1] - q.origin[1]).powi(2);
+    let dist = |c: &Claim| {
+        let (dx, dy) = (c.origin[0] - q.origin[0], c.origin[1] - q.origin[1]);
+        dx * dx + dy * dy
+    };
     claims
         .enumerate()
         .filter(|(_, c)| {

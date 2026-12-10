@@ -340,7 +340,8 @@ pub(super) fn clear_corners(bytes: &mut [u8], stride: usize, size: (u32, u32), r
                 // The corner's square: from the arc's centre out to the window's edges.
                 let inside = at.1 >= centre.1 && if centre.0 == radius { at.0 <= centre.0 } else { at.0 >= centre.0 };
                 if !inside || !painted(x, y) { continue; }
-                let distance = ((at.0 - centre.0).powi(2) + (at.1 - centre.1).powi(2)).sqrt();
+                let (dx, dy) = (at.0 - centre.0, at.1 - centre.1);
+                let distance = (dx * dx + dy * dy).sqrt();
                 let t = (distance - (radius - 0.5)).clamp(0., 1.);
                 let keep = 1. - t * t * (3. - 2. * t);
                 if keep >= 1. { continue; }

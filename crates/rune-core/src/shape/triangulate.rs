@@ -790,7 +790,8 @@ fn loop_bbox(verts: &[[f64; 2]], ring: &[usize]) -> [f64; 4] {
 
 #[inline]
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
+    let (dx, dy) = (a[0] - b[0], a[1] - b[1]);
+    dx * dx + dy * dy
 }
 
 #[cfg(test)]
