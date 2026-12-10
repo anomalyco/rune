@@ -631,14 +631,14 @@ fn fmt_u64_tail(buf: &mut [u8], mut pos: usize, mut n: u64) -> usize {
 #[inline]
 fn write_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
     let mut buf = [0u8; 20];
-    let pos = fmt_u64_tail(&mut buf, buf.len(), n);
+    let pos = fmt_u64_tail(&mut buf, 20, n);
     out.write_all(&buf[pos..])
 }
 
 #[inline]
 fn write_comma_u64(out: &mut impl Write, n: u64) -> io::Result<()> {
     let mut buf = [0u8; 21];
-    let pos = fmt_u64_tail(&mut buf, buf.len(), n);
+    let pos = fmt_u64_tail(&mut buf, 21, n);
     buf[pos - 1] = b',';
     out.write_all(&buf[pos - 1..])
 }
