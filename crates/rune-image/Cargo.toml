@@ -30,6 +30,7 @@ jxl = ["dep:jxl-oxide"]
 
 [dependencies]
 blake3 = { workspace = true }
+procwatch = { workspace = true }
 resvg = { workspace = true, optional = true }
 rune-core = { workspace = true }
 

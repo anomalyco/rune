@@ -273,9 +273,12 @@ fn finish_state(
         return;
     }
     if let (Some(bytes), Some(cache)) = (retain_bytes, cache_weak.upgrade()) {
+        let id = state.id;
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain_in_lru(state.id, Arc::clone(&state), bytes);
+        guard.retain_in_lru(id, state, bytes);
         drop(guard);
+    } else {
+        drop(state);
     }
     waker();
 }

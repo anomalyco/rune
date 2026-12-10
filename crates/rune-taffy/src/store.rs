@@ -10,7 +10,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use taffy::DetailedGridInfo;
@@ -61,6 +61,11 @@ impl Hasher for FxU64 {
     #[inline(always)]
     fn write_u64(&mut self, i: u64) {
         self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline(always)]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
     }
 }
 
@@ -711,9 +716,10 @@ impl LayoutStore {
         let mut cold_style_bytes = 0usize;
         let mut cold_cache_bytes = 0usize;
         let mut cold_aux_bytes = 0usize;
+        let mut seen_styles: HashSet<usize, BuildHasherDefault<FxU64>> = HashSet::default();
         for &s in self.by_key.values() {
             let slot = &self.slots[s as usize];
-            cold_style_bytes += slot.style.heap_bytes();
+            cold_style_bytes += slot.style.heap_bytes_dedup(&mut seen_styles);
             cold_cache_bytes += slot.cache.heap_bytes();
             if slot.grid_info.is_some() {
                 cold_aux_bytes += core::mem::size_of::<DetailedLayoutInfo>() + core::mem::size_of::<DetailedGridInfo>();
