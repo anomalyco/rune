@@ -91,7 +91,7 @@ pub(super) fn layer(
     let max_end = len.min(u32::MAX as usize);
     let out = CUTS_SCRATCH.with_borrow_mut(|cuts| {
         cuts.clear();
-        cuts.reserve((syntax.len() + words.len()).saturating_mul(2));
+        cuts.reserve(syntax.len().saturating_add(words.len()).saturating_mul(2));
         for (r, _) in syntax {
             if r.start <= max_end {
                 cuts.push(r.start as u32);

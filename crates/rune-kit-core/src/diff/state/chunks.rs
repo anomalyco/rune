@@ -118,14 +118,20 @@ fn color_bits(c: Color) -> [u32; 4] {
     [c.r.to_bits(), c.g.to_bits(), c.b.to_bits(), c.a.to_bits()]
 }
 
+/// Threshold at which custom-colour deduplication switches from linear scan over `custom_colors`
+/// to a local Fx hash map so highlighters with >32 distinct colours stay `O(1)` per lookup and
+/// 100% deduplicated.
+const CUSTOM_COLOR_LINEAR_LIMIT: usize = 32;
+
 /// Packs tidy `(Range<usize>, Paint)` highlights into 12-byte [`PackedChunkRun`]s plus an optional
 /// deduplicated custom [`Color`] side table (empty when all runs are [`Paint::Kind`]).
 fn pack_highlights(hl: &[Highlight]) -> (Box<[PackedChunkRun]>, Box<[Color]>) {
     if hl.is_empty() {
         return (Box::default(), Box::default());
     }
-    let mut runs = Vec::with_capacity(hl.len());
+    let mut runs: Vec<PackedChunkRun> = Vec::with_capacity(hl.len());
     let mut custom_colors: Vec<Color> = Vec::new();
+    let mut custom_index: Option<HashMap<[u32; 4], u32, BuildHasherDefault<rune_motion::Fx>>> = None;
     for (r, paint) in hl {
         let (Ok(start), Ok(end)) = (u32::try_from(r.start), u32::try_from(r.end)) else {
             continue;
@@ -137,16 +143,39 @@ fn pack_highlights(hl: &[Highlight]) -> (Box<[PackedChunkRun]>, Box<[Color]>) {
             Paint::Kind(kind) => runs.push(PackedChunkRun::kind(start, end, kind)),
             Paint::Color(color) => {
                 let bits = color_bits(color);
-                let idx =
-                    custom_colors.iter().take(32).position(|&prev| color_bits(prev) == bits).unwrap_or_else(|| {
-                        let idx = custom_colors.len();
+                let idx = if let Some(map) = &mut custom_index {
+                    if let Some(&existing) = map.get(&bits) {
+                        existing
+                    } else {
+                        let Ok(next) = u32::try_from(custom_colors.len()) else { continue };
+                        if next >= CUSTOM_COLOR_BIT {
+                            continue;
+                        }
                         custom_colors.push(color);
-                        idx
-                    });
-                let Ok(idx) = u32::try_from(idx) else { continue };
-                if idx >= CUSTOM_COLOR_BIT {
-                    continue;
-                }
+                        map.insert(bits, next);
+                        next
+                    }
+                } else if let Some(pos) = custom_colors.iter().position(|&prev| color_bits(prev) == bits) {
+                    pos as u32
+                } else {
+                    let Ok(next) = u32::try_from(custom_colors.len()) else { continue };
+                    if next >= CUSTOM_COLOR_BIT {
+                        continue;
+                    }
+                    custom_colors.push(color);
+                    if custom_colors.len() > CUSTOM_COLOR_LINEAR_LIMIT {
+                        let mut map: HashMap<[u32; 4], u32, BuildHasherDefault<rune_motion::Fx>> =
+                            HashMap::with_capacity_and_hasher(
+                                custom_colors.len().saturating_mul(2),
+                                BuildHasherDefault::default(),
+                            );
+                        for (i, &c) in custom_colors.iter().enumerate() {
+                            map.insert(color_bits(c), i as u32);
+                        }
+                        custom_index = Some(map);
+                    }
+                    next
+                };
                 runs.push(PackedChunkRun::custom(start, end, idx));
             }
         }
@@ -155,111 +184,34 @@ fn pack_highlights(hl: &[Highlight]) -> (Box<[PackedChunkRun]>, Box<[Color]>) {
 }
 
 #[cfg(feature = "syntax")]
-mod builtin_lex {
-    use std::cell::RefCell;
-
-    use rune_highlights::{Highlighter, Lang};
-
-    use super::{DIFF_GAUGE, PackedChunkRun, syntax_to_u32};
-
-    /// Bytes coloured per chunk; matches `crate::syntax::MAX_SOURCE`.
-    const MAX_SOURCE: usize = 128 * 1024;
-    /// Coloured runs per chunk; matches `crate::syntax::MAX_TOKENS`.
-    const MAX_TOKENS: usize = 32 * 1024;
-
-    /// How much of `src` gets colour: all of it, or up to the last line end within `MAX_SOURCE`.
-    fn coloured_len(src: &str) -> usize {
-        if src.len() <= MAX_SOURCE {
-            return src.len();
-        }
-        src.as_bytes()[..MAX_SOURCE].iter().rposition(|&b| b == b'\n').unwrap_or(0)
-    }
-
-    struct DiffLexer {
-        hl: Highlighter,
-        gauge: procwatch::Lease,
-    }
-
-    impl DiffLexer {
-        fn new() -> Self {
-            Self { hl: Highlighter::new(), gauge: procwatch::Lease::empty(&DIFF_GAUGE) }
-        }
-
-        fn sync_gauge(&mut self) {
-            if procwatch::gauges_enabled() {
-                self.gauge.set(self.hl.heap_bytes());
-            }
-        }
-
-        fn shrink_idle(&mut self) {
-            self.hl.shrink_idle();
-            self.sync_gauge();
-        }
-    }
-
-    fn shrink_diff_lexer() {
-        DIFF_LEXER
-            .try_with(|l| {
-                if let Ok(mut l) = l.try_borrow_mut() {
-                    l.shrink_idle();
-                }
-            })
-            .ok();
-    }
-
-    thread_local! {
-        // Dedicated thread-local one-shot lexer for 128-line diff chunks so scrolling diffs
-        // bypasses `syntax::CACHE` (preventing eviction of settled Markdown/code blocks) and
-        // encodes directly into 12-byte `PackedChunkRun`s without intermediate 40-byte
-        // `Rc<[Highlight]>` allocations.
-        static DIFF_LEXER: RefCell<DiffLexer> = {
-            rune::register_thread_rest_hook(shrink_diff_lexer);
-            rune::register_thread_trim_hook(shrink_diff_lexer);
-            RefCell::new(DiffLexer::new())
-        };
-    }
-
-    pub(super) fn lex_packed(lang: Option<&str>, text: &str) -> Box<[PackedChunkRun]> {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
-            return Box::default();
-        };
-        let code = &text[..coloured_len(text)];
-        if code.is_empty() {
-            return Box::default();
-        }
-        DIFF_LEXER.with_borrow_mut(|l| {
-            let tokens = l.hl.highlight(lang, code);
-            l.sync_gauge();
-            let mut runs: Vec<PackedChunkRun> = Vec::with_capacity(tokens.len().min(MAX_TOKENS));
-            for (r, token) in tokens {
-                let Some(kind) = crate::syntax::kind(token) else { continue };
-                let (Ok(start), Ok(end)) = (u32::try_from(r.start), u32::try_from(r.end)) else {
-                    continue;
-                };
-                if start >= end {
-                    continue;
-                }
-                let tag = syntax_to_u32(kind);
-                if let Some(last) = runs.last_mut()
-                    && last.end == start
-                    && last.tag == tag
-                {
-                    last.end = end;
-                    continue;
-                }
-                if runs.len() == MAX_TOKENS {
-                    break;
-                }
-                runs.push(PackedChunkRun { start, end, tag });
-            }
-            runs.into_boxed_slice()
-        })
-    }
-}
-
-#[cfg(feature = "syntax")]
 fn lex_builtin_packed(lang: Option<&str>, text: &str) -> Box<[PackedChunkRun]> {
-    builtin_lex::lex_packed(lang, text)
+    let tokens = crate::syntax::lex_builtin_uncached(lang, text);
+    if tokens.is_empty() {
+        return Box::default();
+    }
+    let mut runs: Vec<PackedChunkRun> = Vec::with_capacity(tokens.len().min(crate::syntax::MAX_TOKENS));
+    for (r, token) in tokens {
+        let Some(kind) = crate::syntax::kind(token) else { continue };
+        let (Ok(start), Ok(end)) = (u32::try_from(r.start), u32::try_from(r.end)) else {
+            continue;
+        };
+        if start >= end {
+            continue;
+        }
+        let tag = syntax_to_u32(kind);
+        if let Some(last) = runs.last_mut()
+            && last.end == start
+            && last.tag == tag
+        {
+            last.end = end;
+            continue;
+        }
+        if runs.len() == crate::syntax::MAX_TOKENS {
+            break;
+        }
+        runs.push(PackedChunkRun { start, end, tag });
+    }
+    runs.into_boxed_slice()
 }
 
 #[cfg(not(feature = "syntax"))]
@@ -278,9 +230,9 @@ pub(super) struct Chunk {
 impl Chunk {
     /// Highlights a 128-line chunk concatenation into compact 12-byte runs.
     ///
-    /// Built-in highlighting bypasses `syntax::CACHE` via a dedicated thread-local lexer; custom
-    /// highlighters pack their returned [`Highlight`]s losslessly with an optional custom colour
-    /// side table.
+    /// Built-in highlighting bypasses `syntax::CACHE` by borrowing the existing thread-local
+    /// one-shot lexer in `crate::syntax`; custom highlighters pack their returned [`Highlight`]s
+    /// losslessly with an optional custom colour side table.
     pub(super) fn build(starts: Box<[u32]>, lang: Option<&str>, text: &str, highlighter: &Highlighter) -> Chunk {
         let (runs, custom_colors) = if highlighter.is_builtin() {
             (lex_builtin_packed(lang, text), Box::default())
@@ -304,8 +256,8 @@ impl Chunk {
             .iter()
             .take_while(|r| r.start < b)
             .filter_map(|r| {
-                let s = r.start.max(a) - a;
-                let e = r.end.min(b) - a;
+                let s = r.start.max(a).saturating_sub(a);
+                let e = r.end.min(b).saturating_sub(a);
                 (s < e).then(|| (s as usize..e as usize, r.paint(&self.custom_colors)))
             })
             .collect()
