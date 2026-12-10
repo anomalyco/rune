@@ -285,7 +285,29 @@ fn shape_scratch_reuses_buffers_skips_plain_rebreak_and_drops_to_zero_on_trim_an
     assert!(!text.family_stacks.has_shape_scratch(), "rest() must drop boxed ShapeScratch to 0 B");
     assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
 
-    // Shaping still works identically after rest().
-    let rebuilt = text.layout_rich("Post-rest layout check", &[], style, 1.0, Some(200.0));
+    // Keep::Secret uses a throwaway scratch box and never populates or reuses cached ShapeScratch.
+    let secret_input = crate::TextInput::plain("Secret\u{200B} \u{1F525} passphrase", &[], style);
+    let _ = text.layout_input(&secret_input, 1.0, Some(200.0), parley::Alignment::Start, crate::Keep::Secret);
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "Keep::Secret must not populate retained ShapeScratch"
+    );
+
+    // Shaping still works identically after rest(), Keep::Secret does not increment scratch_reuses
+    // when scratch is already retained, and release_hidden() drops scratch back to 0 B.
+    let rebuilt = text.layout_rich("Post-rest \u{1F525} layout check", &[], style, 1.0, Some(200.0));
     assert_eq!(rebuilt.lines().count(), 1);
+    assert!(text.family_stacks.has_shape_scratch());
+    let reuses_before_secret = text.family_stacks.scratch_reuses;
+    let ptr_before_secret = text.family_stacks.shape_scratch_ptr();
+    let _ = text.layout_input(&secret_input, 1.0, Some(200.0), parley::Alignment::Start, crate::Keep::Secret);
+    assert_eq!(text.family_stacks.scratch_reuses, reuses_before_secret);
+    assert_eq!(text.family_stacks.shape_scratch_ptr(), ptr_before_secret);
+
+    text.release_hidden();
+    assert!(
+        !text.family_stacks.has_shape_scratch(),
+        "release_hidden() must drop boxed ShapeScratch to 0 B"
+    );
+    assert_eq!(text.family_stacks.shape_scratch_total_capacity(), 0);
 }

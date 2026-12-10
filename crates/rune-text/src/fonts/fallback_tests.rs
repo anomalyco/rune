@@ -86,13 +86,18 @@ fn routes_into_matches_naive_across_prose_keycaps_zwj_flags_and_selectors() {
         "a\u{0301}\u{FE0F}",
         "a\u{0301}\u{FE0E}",
         "prefix a\u{FE0F} middle b\u{FE0E} suffix",
-        // CRLF interactions with emoji, keycaps, variation selectors, and keyboard glyphs.
+        // CRLF interactions with emoji, keycaps, variation selectors, Prepend, combining marks, and keyboard glyphs.
         "\u{1F525}\r\n\u{1F525}",
         "\u{1F525}\r\n1\u{FE0F}\u{20E3}",
         "hello\r\n\u{FE0F}world",
         "hello\r\u{FE0F}world",
         "\r\n\u{2318}\r\n",
         "1\u{FE0F}\u{20E3}\r\n#\u{FE0F}\u{20E3}",
+        "\u{0600}\r\n",
+        "\u{0600}\r\n1\u{FE0F}\u{20E3}",
+        "\u{00E9}\r\n\u{0301}",
+        "\u{00E9}\r\n\u{FE0F}",
+        "a\r\u{0301}",
         // ZWJ emoji clusters, skin tones, and tag sequences.
         "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}",
         "Family: \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466} and dev \u{1F469}\u{200D}\u{1F4BB}!",

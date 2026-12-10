@@ -138,6 +138,7 @@ impl TextSystem {
             stamp_id,
             allow_keyboard_route,
             byte_order,
+            base,
             has_indented_blocks,
             fit,
             pretty,
@@ -207,6 +208,7 @@ impl TextSystem {
         stamp_id: bool,
         allow_keyboard_route: bool,
         byte_order: bool,
+        base: parley::BaseDirection,
         has_indented_blocks: bool,
         fit: bool,
         pretty: bool,
@@ -217,8 +219,8 @@ impl TextSystem {
         g: u32,
         scratch: &mut ShapeScratch,
     ) -> Rc<Layout<Ink>> {
-        let (text, spans, blocks, text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere, base) =
-            (spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.base());
+        let (text, spans, blocks, text_indent, hanging_indent, pills, span_boxes, inline_boxes, no_wrap_ranges, span_styles, element_features, style, wrap_anywhere) =
+            (spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere);
         scratch.populate_inline_extras(text, pills, span_boxes, no_wrap_ranges, style.size, scale);
         let indented = has_indented_blocks || !scratch.pills.is_empty() || !scratch.padded_boxes.is_empty();
         let plain_single = align == Alignment::Start && !fit && !pretty && !indented && inline_boxes.is_empty()
@@ -372,7 +374,6 @@ impl TextSystem {
         } else {
             std::borrow::Cow::Borrowed(&super::span::LIGATURES_OFF[..])
         };
-        scratch.resolved_styles.clear();
         if has_resolved {
             self.resolve_span_and_script_styles_into(
                 text, spans, &flat_styles, &script_runs, style, features, &unligated, None, mono_style, &mono_spans,

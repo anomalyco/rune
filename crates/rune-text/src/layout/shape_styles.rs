@@ -227,16 +227,11 @@ impl FamilyStackCache {
     }
 
     pub(super) fn take_scratch(&mut self) -> Box<ShapeScratch> {
-        match self.shape_scratch.take() {
-            Some(scratch) => {
-                #[cfg(test)]
-                {
-                    self.scratch_reuses += 1;
-                }
-                scratch
-            }
-            None => Box::default(),
+        #[cfg(test)]
+        if self.shape_scratch.is_some() {
+            self.scratch_reuses += 1;
         }
+        self.shape_scratch.take().unwrap_or_default()
     }
 
     pub(super) fn put_scratch(&mut self, mut scratch: Box<ShapeScratch>) {

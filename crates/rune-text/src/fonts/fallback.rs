@@ -175,12 +175,14 @@ fn find_non_ascii(bytes: &[u8], from: usize) -> usize {
 
 /// Populates `out` with routed byte ranges of `text`, merging neighbours on the same route.
 ///
-/// No ASCII-only grapheme can match `Route::Emoji`, `Route::Keyboard`, or `Route::Math`, and any
-/// contiguous run of two or more ASCII bytes unconditionally contains a UAX #29 extended grapheme
-/// cluster boundary that resets lookbehind state (`Prepend`, `RI`, `ZWJ`, `InCB`). Skipping those
-/// runs via 8-byte word loads restricts `grapheme_indices(true)` to slices spanning non-ASCII
-/// runs plus one leading/trailing ASCII byte of context (preserving keycap sequences such as
-/// `1\u{FE0F}\u{20E3}`, `FE0E`/`FE0F` variation selectors, `\r\n`, and `Prepend + ASCII + Extend`).
+/// No ASCII-only grapheme can match `Route::Emoji`, `Route::Keyboard`, or `Route::Math`. Any run
+/// of two or more ASCII bytes resets UAX #29 lookbehind state (`Prepend`, `RI`, `ZWJ`, `InCB`) and
+/// contains a grapheme boundary between its first two bytes unless they are `\r\n` (GB3); even when
+/// a chunk cut splits `\r\n`, routes remain bit-exact because both halves are unrouted ASCII and
+/// GB4/GB5 (`÷ CR`, `LF ÷`) unconditionally break on the outer edges. Skipping ASCII runs via
+/// 8-byte word loads restricts `grapheme_indices(true)` to slices spanning non-ASCII runs plus one
+/// leading/trailing ASCII byte of context (preserving keycaps such as `1\u{FE0F}\u{20E3}`,
+/// `FE0E`/`FE0F` variation selectors, and `Prepend + ASCII + Extend`).
 pub(crate) fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
     out.clear();
     let bytes = text.as_bytes();
@@ -239,6 +241,7 @@ pub(crate) fn routes_into(text: &str, out: &mut Vec<(Range<usize>, Route)>) {
 }
 
 /// Routed byte ranges of `text`, merging neighbours on the same route.
+#[cfg(test)]
 pub(crate) fn routes(text: &str) -> Vec<(Range<usize>, Route)> {
     let mut out = Vec::new();
     routes_into(text, &mut out);
