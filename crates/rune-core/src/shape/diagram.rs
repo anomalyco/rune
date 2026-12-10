@@ -6,7 +6,6 @@
 //! [`PathFallbackReason`]) before issuing any analytic fill, so unsupported constructs or dense
 //! concentrated bands always fall back cleanly to triangulation with zero silent truncation.
 
-use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
@@ -14,6 +13,11 @@ use crate::color::Color;
 
 use super::gradient::rotate_point;
 use super::{FillRule, Op, Shape, dist, segments};
+
+mod budget;
+mod svg;
+
+pub use budget::{DiagramPathTransform, PathBackendChoice, PathBudget, PathFallbackReason};
 
 /// Default cubic-to-quadratic approximation tolerance in path units for [`DiagramPathSpec`].
 pub const DEFAULT_DIAGRAM_PATH_TOLERANCE: f32 = 0.02;
@@ -24,9 +28,6 @@ pub const MAX_RECORD_OFFSET_TEXELS: usize = u16::MAX as usize;
 
 /// Optimal cubic Bézier handle ratio for a 90° elliptical arc (`4 * (sqrt(2) - 1) / 3`).
 const KAPPA: f32 = 0.552_284_8;
-
-/// Relative tolerance for classifying `[scale_x, scale_y]` as a uniform 2D scale.
-const UNIFORM_SCALE_REL_EPS: f32 = 1.0e-4;
 
 #[inline]
 fn canonical_f32_bits(v: f32) -> u32 {
@@ -121,194 +122,6 @@ pub enum DiagramPaintKind {
     Gradient,
     /// Pattern, image or other external paint server (routes to fallback).
     Pattern,
-}
-
-/// Transform class under which a diagram path is evaluated.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum DiagramPathTransform {
-    /// Ordinary 2D translation plus uniform positive device-pixel scale (`device px / unit`).
-    Uniform2D { scale: f32 },
-    /// Anisotropic or non-positive 2D scaling.
-    NonUniform { scale_x: f32, scale_y: f32 },
-    /// Direct 2D rotation or skew.
-    Rotated,
-    /// Perspective or general projective transform.
-    Projective,
-}
-
-impl DiagramPathTransform {
-    /// Classifies axis scales `k = [kx, ky]` and whether direct 2D rotation is active.
-    #[inline]
-    pub fn from_scale_and_turn(k: [f32; 2], rotated: bool) -> Self {
-        if rotated {
-            return Self::Rotated;
-        }
-        let [sx, sy] = k;
-        if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
-            return Self::NonUniform { scale_x: sx, scale_y: sy };
-        }
-        let max_k = sx.max(sy);
-        if (sx - sy).abs() <= UNIFORM_SCALE_REL_EPS * max_k.max(1.0) {
-            Self::Uniform2D { scale: (sx + sy) * 0.5 }
-        } else {
-            Self::NonUniform { scale_x: sx, scale_y: sy }
-        }
-    }
-
-    /// Returns the finite positive uniform scale if this transform is [`Self::Uniform2D`].
-    #[inline]
-    pub fn uniform_scale(self) -> Option<f32> {
-        match self {
-            Self::Uniform2D { scale } if scale.is_finite() && scale > 0.0 => Some(scale),
-            _ => None,
-        }
-    }
-}
-
-/// Explicit complexity, projected-area and outline-store limits governing analytic diagram fills.
-///
-/// Any shape that exceeds a threshold switches to [`PathBackendChoice::FallbackTriangulated`]
-/// before issuing a draw rather than silently truncating curves or starving text outlines.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PathBudget {
-    /// Maximum monotone quadratic elements permitted inside any single horizontal row band.
-    pub max_curves_per_band: usize,
-    /// Maximum total non-horizontal monotone quadratic elements across all contours of one path.
-    pub max_total_curves: usize,
-    /// Maximum projected device-pixel quad area (`(w * scale + 2) * (h * scale + 2)`).
-    pub max_projected_area_px: f32,
-    /// Maximum `[u32; 4]` texels for a single compiled record (always clamped to `u16::MAX`).
-    pub max_record_texels: usize,
-    /// Minimum `[u32; 4]` texels kept free inside the shared outline store for text glyphs.
-    pub min_store_headroom_texels: usize,
-}
-
-impl PathBudget {
-    /// Conservative defaults balancing sharp zoomed diagram shapes against bounded worst-case
-    /// fragment work and glyph-outline headroom (1 MiB reserved out of the 32 MiB store).
-    pub const DEFAULT: Self = Self {
-        max_curves_per_band: 24,
-        max_total_curves: 256,
-        max_projected_area_px: 512.0 * 512.0,
-        max_record_texels: 4_096,
-        min_store_headroom_texels: 65_536,
-    };
-
-    #[inline]
-    pub const fn with_max_curves_per_band(mut self, max_curves_per_band: usize) -> Self {
-        self.max_curves_per_band = max_curves_per_band;
-        self
-    }
-
-    #[inline]
-    pub const fn with_max_total_curves(mut self, max_total_curves: usize) -> Self {
-        self.max_total_curves = max_total_curves;
-        self
-    }
-
-    #[inline]
-    pub const fn with_max_projected_area_px(mut self, max_projected_area_px: f32) -> Self {
-        self.max_projected_area_px = max_projected_area_px;
-        self
-    }
-
-    #[inline]
-    pub const fn with_max_record_texels(mut self, max_record_texels: usize) -> Self {
-        self.max_record_texels = max_record_texels;
-        self
-    }
-
-    #[inline]
-    pub const fn with_min_store_headroom_texels(mut self, min_store_headroom_texels: usize) -> Self {
-        self.min_store_headroom_texels = min_store_headroom_texels;
-        self
-    }
-
-    /// Effective per-record texel limit, always bounded by the 16-bit local offset ceiling.
-    #[inline]
-    pub const fn effective_max_record_texels(&self) -> usize {
-        if self.max_record_texels < MAX_RECORD_OFFSET_TEXELS {
-            self.max_record_texels
-        } else {
-            MAX_RECORD_OFFSET_TEXELS
-        }
-    }
-}
-
-impl Default for PathBudget {
-    #[inline]
-    fn default() -> Self { Self::DEFAULT }
-}
-
-impl Hash for PathBudget {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.max_curves_per_band.hash(state);
-        self.max_total_curves.hash(state);
-        canonical_f32_bits(self.max_projected_area_px).hash(state);
-        self.max_record_texels.hash(state);
-        self.min_store_headroom_texels.hash(state);
-    }
-}
-
-/// Explicit reason a diagram path chose [`PathBackendChoice::FallbackTriangulated`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PathFallbackReason {
-    /// No drawable contour segments or zero enclosed area.
-    EmptyPath,
-    /// A coordinate or curve approximation tolerance was non-finite (or tolerance was `<= 0`).
-    NonFiniteGeometry,
-    /// [`FillRule::EvenOdd`] is unsupported by signed-winding box integration.
-    UnsupportedFillRule,
-    /// A subpath lacked an explicit [`PathCommand::Close`] or drew before a `MoveTo`.
-    OpenContour,
-    /// Stroked contours require cap, join or dash expansion outside the solid-fill kernel.
-    StrokedPath,
-    /// Non-solid paint server (gradient or pattern).
-    UnsupportedPaint,
-    /// Path requires a clip stack or mask evaluation beyond simple instance clipping.
-    UnsupportedClipOrMask,
-    /// Non-antialiased crisp fill requested; analytic box coverage is always antialiased.
-    AliasedFillRequested,
-    /// Transform is rotated, skewed, non-uniformly scaled, non-positive or projective.
-    NonUniformOrProjectiveTransform,
-    /// Contour edges intersect, retrace or pinch at a non-adjacent vertex.
-    SelfIntersecting,
-    /// Non-horizontal monotone curve count exceeded [`PathBudget::max_total_curves`].
-    TotalCurveBudgetExceeded,
-    /// At least one row band exceeded [`PathBudget::max_curves_per_band`].
-    BandCurveBudgetExceeded,
-    /// Projected device-pixel quad area exceeded [`PathBudget::max_projected_area_px`].
-    ProjectedAreaBudgetExceeded,
-    /// Compiled record exceeded [`MAX_RECORD_OFFSET_TEXELS`] or [`PathBudget::max_record_texels`].
-    RecordOffsetOverflow,
-    /// Shared outline store lacks room after reserving [`PathBudget::min_store_headroom_texels`].
-    OutlineStoreCapacity,
-    /// Renderer reported outlines unavailable or no outline store was attached to this pass.
-    OutlinesUnavailable,
-}
-
-/// Selected rendering backend for a resolved diagram path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PathBackendChoice {
-    /// Draw with a single banded quadratic Bézier outline instance (box-filtered coverage).
-    AnalyticFill,
-    /// Route to the triangulated `Shape` pipeline (or caller's raster fallback) before draw.
-    FallbackTriangulated(PathFallbackReason),
-}
-
-impl PathBackendChoice {
-    /// Whether this decision selected [`Self::AnalyticFill`].
-    #[inline]
-    pub const fn is_analytic(self) -> bool { matches!(self, Self::AnalyticFill) }
-
-    /// Returns the typed fallback reason when [`Self::FallbackTriangulated`] was chosen.
-    #[inline]
-    pub const fn fallback_reason(self) -> Option<PathFallbackReason> {
-        match self {
-            Self::AnalyticFill => None,
-            Self::FallbackTriangulated(reason) => Some(reason),
-        }
-    }
 }
 
 /// Geometry-only cache key for compiled diagram path outlines: paint colour is excluded so
@@ -679,79 +492,6 @@ impl DiagramPathSpec {
         }
         contours.retain(|c| c.len() >= 3);
         contours
-    }
-
-    /// Appends SVG `d` path commands shifted by `offset` into `out`, preserving exact curves.
-    ///
-    /// Returns without modifying `out` when the path is empty, contains non-finite coordinates,
-    /// has a non-finite `offset`, overflows to a non-finite shifted coordinate, or emits a drawing
-    /// command before an initial `MoveTo` (preventing malformed SVG path grammar). Normalizes
-    /// `-0` to `0` and trims redundant trailing fractional zeros past 3 decimal places.
-    pub fn write_svg_path_data(&self, out: &mut String, offset: [f32; 2]) {
-        if !self.0.finite || !offset[0].is_finite() || !offset[1].is_finite() || self.0.commands.is_empty() {
-            return;
-        }
-        let shifted_ok = |p: [f32; 2]| (p[0] + offset[0]).is_finite() && (p[1] + offset[1]).is_finite();
-        let mut seen_move = false;
-        for &cmd in &self.0.commands {
-            match cmd {
-                PathCommand::MoveTo(p) => {
-                    if !shifted_ok(p) { return; }
-                    seen_move = true;
-                }
-                PathCommand::LineTo(p) => {
-                    if !seen_move || !shifted_ok(p) { return; }
-                }
-                PathCommand::QuadTo(c, p) => {
-                    if !seen_move || !shifted_ok(c) || !shifted_ok(p) { return; }
-                }
-                PathCommand::CubicTo(c1, c2, p) => {
-                    if !seen_move || !shifted_ok(c1) || !shifted_ok(c2) || !shifted_ok(p) { return; }
-                }
-                PathCommand::Close => {
-                    if !seen_move { return; }
-                }
-            }
-        }
-        let fmt_pt = |p: [f32; 2], s: &mut String| {
-            write_svg_num(s, p[0] + offset[0]);
-            s.push(',');
-            write_svg_num(s, p[1] + offset[1]);
-        };
-        for &cmd in &self.0.commands {
-            match cmd {
-                PathCommand::MoveTo(p) => { out.push('M'); fmt_pt(p, out); }
-                PathCommand::LineTo(p) => { out.push('L'); fmt_pt(p, out); }
-                PathCommand::QuadTo(c, p) => { out.push('Q'); fmt_pt(c, out); out.push(' '); fmt_pt(p, out); }
-                PathCommand::CubicTo(c1, c2, p) => {
-                    out.push('C');
-                    fmt_pt(c1, out);
-                    out.push(' ');
-                    fmt_pt(c2, out);
-                    out.push(' ');
-                    fmt_pt(p, out);
-                }
-                PathCommand::Close => out.push('Z'),
-            }
-        }
-    }
-}
-
-fn write_svg_num(out: &mut String, v: f32) {
-    let v = if v == 0.0 { 0.0 } else { v };
-    let start = out.len();
-    write!(out, "{v:.3}").ok();
-    if out[start..].contains('.') {
-        while out.ends_with('0') {
-            out.pop();
-        }
-        if out.ends_with('.') {
-            out.pop();
-        }
-    }
-    if &out[start..] == "-0" {
-        out.truncate(start);
-        out.push('0');
     }
 }
 
