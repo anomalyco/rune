@@ -30,17 +30,34 @@ static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime
 static BOOT_IMAGE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
 /// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
-/// and cached `psychoscript::Runtime` configurations (`PRELUDE_BASE` + `RUNTIME_CACHE`), even
-/// when zero [`Script`](crate::Script) VMs are currently live.
+/// shared prototypes (`AllocatedBytes::protos_shared`) and cached `psychoscript::Runtime`
+/// configurations (`PRELUDE_BASE` + `RUNTIME_CACHE`), even when zero [`Script`](crate::Script)
+/// VMs are currently live.
 ///
-/// Returns `0` until at least one script VM has booted (never initializes the `BootImage`
-/// eagerly). When live VMs are running alongside this global total, note that `BootImage` shares
-/// its immutable `Arc<FuncProto>` / `Arc<ProtoMeta>` bytecode (`AllocatedBytes::protos_shared`)
-/// with live sessions.
+/// Returns `0` until at least one script VM has initialized `PRELUDE_BASE` (never initializes
+/// eagerly, and does no heap walk during VM startup). Excludes per-VM session slabs
+/// (`heap_chunks`, `heap_payload`, `atoms`, `vm_tables`) that drop with each [`Script`](crate::Script).
+/// Because `protos_shared` is shared via `Arc` with live VMs, do not add it again on top of
+/// `Script::allocated_bytes_dedup` while live scripts are running.
 pub fn boot_image_retained_bytes() -> usize {
+    let Some(Ok(base_rt)) = PRELUDE_BASE.get() else {
+        return 0;
+    };
     let mut bytes = BOOT_IMAGE_BYTES.load(Ordering::Relaxed);
-    if bytes == 0 && PRELUDE_BASE.get().is_some_and(Result::is_ok) {
-        bytes = std::mem::size_of::<psychoscript::Runtime>();
+    if bytes == 0 {
+        if let Ok(live) = base_rt.live_session(
+            psychoscript::Code::Source("return undefined;"),
+            &psychoscript::ProgramOptions::new(),
+        ) {
+            let protos = live.allocated_bytes().protos_shared;
+            if protos > 0 {
+                BOOT_IMAGE_BYTES.fetch_max(protos, Ordering::Relaxed);
+                bytes = BOOT_IMAGE_BYTES.load(Ordering::Relaxed);
+            }
+        }
+        if bytes == 0 {
+            bytes = std::mem::size_of::<psychoscript::Runtime>();
+        }
     }
     if let Some(cache) = RUNTIME_CACHE.get()
         && let Ok(map) = cache.try_lock()
@@ -246,16 +263,6 @@ impl Base {
     pub(crate) fn new(setup: Setup) -> Result<Base, ScriptError> {
         let rt = prelude_runtime(setup.memory_limit, setup.slice_ms)?;
         let mut session = Session::start_with_runtime(&rt).map_err(ScriptError::from)?;
-        if BOOT_IMAGE_BYTES.load(Ordering::Relaxed) == 0 {
-            let alloc = session.allocated_bytes();
-            let boot_bytes = alloc
-                .heap_chunks
-                .saturating_add(alloc.heap_payload)
-                .saturating_add(alloc.protos_shared)
-                .saturating_add(alloc.atoms)
-                .saturating_add(alloc.vm_tables);
-            BOOT_IMAGE_BYTES.fetch_max(boot_bytes, Ordering::Relaxed);
-        }
 
         let id = session.vm_id();
         session.set_user_data(Sched::new(setup.shared, 0.0));

@@ -82,6 +82,28 @@ impl HitState {
         crate::runtime::rest::shrink_clear(&mut cache.entries, 32);
     }
 
+    /// Retained heap bytes of frame hit lists, disabled-cursor cache, and lazy spatial hit grids.
+    pub(in crate::runtime) fn retained_bytes(&self) -> usize {
+        #[inline(always)] fn vb<T>(v: &Vec<T>) -> usize { v.capacity().saturating_mul(size_of::<T>()) }
+        let cursor_bytes = self
+            .disabled_cursor_cache
+            .try_borrow()
+            .map_or(0, |c| vb(&c.entries));
+        let grid_bytes = self
+            .grids
+            .try_borrow()
+            .ok()
+            .and_then(|g| g.as_deref().map(grid::HitGrids::retained_bytes))
+            .unwrap_or(0);
+        vb(&self.hits)
+            .saturating_add(vb(&self.wheel_hits))
+            .saturating_add(vb(&self.overlay_hits))
+            .saturating_add(vb(&self.help_hits))
+            .saturating_add(vb(&self.drop_hits))
+            .saturating_add(cursor_bytes)
+            .saturating_add(grid_bytes)
+    }
+
     #[inline]
     pub(in crate::runtime) fn overlay_hits(&self) -> &[[f32; 4]] { &self.overlay_hits }
 

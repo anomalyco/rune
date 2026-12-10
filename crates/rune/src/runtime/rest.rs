@@ -588,7 +588,7 @@ impl RuntimeCore {
         // Release `spare_nodes` before trimming text/images so stale `Rc<Layout>` references from
         // prior commits drop their strong counts on this pass.
         self.prune_path_ids();
-        self.tree.rest(false, self.commit.memo.present_len > 0);
+        self.tree.rest(false, !self.commit.memo.is_empty());
         self.commit.trim_unused();
         self.text.trim_unused();
         self.images.trim_unused();
@@ -602,7 +602,7 @@ impl RuntimeCore {
     /// [`Self::drop_images`] first so retained `Pixels` references and CPU image atlas pages go too.
     pub(crate) fn rest(&mut self) {
         self.prune_path_ids();
-        self.tree.rest(true, self.commit.memo.present_len > 0);
+        self.tree.rest(true, !self.commit.memo.is_empty());
         self.commit.rest();
         if !self.text.glyph_cache.is_empty() {
             let seen = self.paint.seen();

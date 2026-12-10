@@ -182,6 +182,12 @@ impl WindowMonitor {
             .saturating_add(frozen_bytes)
     }
 
+    fn reserve_rings(&mut self) {
+        self.frames.reserve_full();
+        self.recent_breaches.reserve_full();
+        self.stats_window.reserve_full();
+    }
+
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
@@ -219,6 +225,9 @@ impl WindowMonitor {
     /// Lazily allocates (`active && export_capacity > 0`) or drops (`!active`) the export ring.
     /// Dropping is deferred while [`Capture::Frozen`] until unfreeze or [`Self::release_export_ring`].
     pub fn set_export_recording(&mut self, active: bool) {
+        if active {
+            self.reserve_rings();
+        }
         let frozen = matches!(self.capture, CaptureState::Frozen { .. });
         let capacity = self.config.export_capacity;
         self.export_ring.step(RingEvent::SetRecording { active, frozen, capacity });
@@ -261,10 +270,14 @@ impl WindowMonitor {
             return;
         }
         self.visibility = next;
-        if next == Visibility::Visible && !matches!(self.capture, CaptureState::Frozen { .. }) {
-            self.attempt.reset();
-            self.spans.reset();
-            self.activity.reset();
+        if next == Visibility::Visible {
+            self.reserve_rings();
+            if !matches!(self.capture, CaptureState::Frozen { .. }) {
+                self.attempt.reset();
+                self.spans.reset();
+                self.activity.reset();
+            }
+            self.sync_gauge();
         }
         self.sync_gate();
     }

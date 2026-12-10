@@ -736,18 +736,27 @@ impl TextRare {
 }
 
 impl TextSpec {
-    /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc` header).
-    pub(crate) fn retained_bytes(&self) -> usize {
+    /// Retained heap bytes owned by this `TextSpec` (excluding the enclosing `SharedBox` `Rc`
+    /// header), deduplicating shared `TextCold`, `TextRare`, and `copy_prefix` `Rc` boxes via
+    /// `seen` only when `strong_count() > 1`.
+    pub(crate) fn retained_bytes(&self, seen: &mut crate::runtime::HashSet<usize>) -> usize {
         let rc_hdr = 2 * std::mem::size_of::<usize>();
         let mut bytes = std::mem::size_of::<Self>()
             .saturating_add(self.content.capacity())
             .saturating_add(vec_cap_bytes(&self.spans));
-        if let Some(tc) = self.cold.get() {
+        if let Some(tc) = self.cold.get()
+            && (self.cold.strong_count() == 1 || seen.insert(std::ptr::from_ref(tc) as usize))
+        {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(std::mem::size_of::<TextCold>());
-            if let Some(prefix) = &tc.copy_prefix && std::rc::Rc::strong_count(prefix) == 1 {
+            if let Some(prefix) = &tc.copy_prefix
+                && (std::rc::Rc::strong_count(prefix) == 1
+                    || seen.insert(std::rc::Rc::as_ptr(prefix) as *const u8 as usize))
+            {
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(prefix.len());
             }
-            if let Some(tr) = tc.rare.get() {
+            if let Some(tr) = tc.rare.get()
+                && (tc.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(tr) as usize))
+            {
                 bytes = bytes.saturating_add(rc_hdr).saturating_add(tr.retained_bytes());
             }
         }

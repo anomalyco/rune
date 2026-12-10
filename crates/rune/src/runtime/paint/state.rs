@@ -381,6 +381,11 @@ impl PaintState {
         self.cache_check_scratch = Vec::new();
         self.cache_paint_scratch = Vec::new();
         self.cache_inside_scratch = Vec::new();
+        self.icon_anim_clocks = Default::default();
+        self.edge_top = Default::default();
+        self.static_scales = Default::default();
+        self.last_anchor_targets = Default::default();
+        self.unresolved_anchor_warnings = Default::default();
         self.node_caches = Default::default();
         self.text_rows = Default::default();
         self.materials = Vec::new();

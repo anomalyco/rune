@@ -79,6 +79,25 @@ pub(super) struct HitGrids {
     present_hits: PresentIds,
 }
 
+impl SpatialGrid {
+    fn retained_bytes(&self) -> usize {
+        let u32_caps = self.cell_offsets.capacity() + self.cell_entries.capacity()
+            + self.y_offsets.capacity() + self.y_entries.capacity()
+            + self.x_offsets.capacity() + self.x_entries.capacity() + self.overflow.capacity();
+        u32_caps.saturating_mul(size_of::<u32>())
+            .saturating_add(self.scratch.capacity().saturating_mul(size_of::<Placement>()))
+    }
+}
+
+impl HitGrids {
+    pub(super) fn retained_bytes(&self) -> usize {
+        size_of::<Self>()
+            .saturating_add(self.hits.retained_bytes()).saturating_add(self.wheel.retained_bytes())
+            .saturating_add(self.help.retained_bytes()).saturating_add(self.drops.retained_bytes())
+            .saturating_add(self.present_hits.ids.capacity().saturating_mul(size_of::<NodeId>() + 1))
+    }
+}
+
 /// Largest `f32` strictly less than positive finite `v`.
 #[inline]
 fn prev_f32_positive(v: f32) -> f32 {

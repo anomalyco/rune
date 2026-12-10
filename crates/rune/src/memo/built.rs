@@ -365,64 +365,11 @@ fn opt_box_bytes<T>(opt: &Option<Box<T>>) -> usize {
 }
 
 fn text_rare_heap_bytes(tr: &crate::el::TextRare) -> usize {
-    let mut bytes = std::mem::size_of_val(tr)
-        .saturating_add(vec_cap_bytes(&tr.links))
-        .saturating_add(vec_cap_bytes(&tr.helps))
-        .saturating_add(vec_cap_bytes(&tr.uncopied))
-        .saturating_add(vec_cap_bytes(&tr.rings))
-        .saturating_add(vec_cap_bytes(&tr.line_layouts))
-        .saturating_add(vec_cap_bytes(&tr.strikes))
-        .saturating_add(vec_cap_bytes(&tr.double_strikes))
-        .saturating_add(vec_cap_bytes(&tr.double_underlines))
-        .saturating_add(vec_cap_bytes(&tr.overlines))
-        .saturating_add(vec_cap_bytes(&tr.text_decorations))
-        .saturating_add(vec_cap_bytes(&tr.span_boxes))
-        .saturating_add(vec_cap_bytes(&tr.no_wrap_ranges))
-        .saturating_add(vec_cap_bytes(&tr.case_ranges))
-        .saturating_add(vec_cap_bytes(&tr.concealed))
-        .saturating_add(vec_cap_bytes(&tr.replacements))
-        .saturating_add(vec_cap_bytes(&tr.source_uncopied))
-        .saturating_add(vec_cap_bytes(&tr.a11y_replacements))
-        .saturating_add(vec_cap_bytes(&tr.source_a11y_replacements))
-        .saturating_add(vec_cap_bytes(&tr.span_styles))
-        .saturating_add(vec_cap_bytes(&tr.font_features))
-        .saturating_add(vec_cap_bytes(&tr.inline_boxes))
-        .saturating_add(vec_cap_bytes(&tr.inline_anchors))
-        .saturating_add(vec_cap_bytes(&tr.line_widgets))
-        .saturating_add(vec_cap_bytes(&tr.highlights))
-        .saturating_add(vec_cap_bytes(&tr.line_fills))
-        .saturating_add(vec_cap_bytes(&tr.blocks))
-        .saturating_add(vec_cap_bytes(&tr.soft_breaks))
-        .saturating_add(vec_cap_bytes(&tr.pills))
-        .saturating_add(vec_cap_bytes(&tr.isolates))
-        .saturating_add(vec_cap_bytes(&tr.text_shadows))
-        .saturating_add(opt_box_bytes(&tr.text_gradient));
     let link_closures = usize::from(tr.on_link.is_some())
         + usize::from(tr.on_link_secondary.is_some())
         + usize::from(tr.on_link_hover.is_some());
-    bytes = bytes.saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES));
-    if let Some(src) = &tr.source {
-        bytes = bytes
-            .saturating_add(std::mem::size_of_val(src.as_ref()))
-            .saturating_add(src.text.capacity());
-    }
-    for h in &tr.helps {
-        bytes = bytes.saturating_add(h.text.capacity());
-    }
-    for l in &tr.links {
-        bytes = bytes
-            .saturating_add(l.id.capacity())
-            .saturating_add(l.href.as_ref().map_or(0, String::capacity))
-            .saturating_add(l.label.as_ref().map_or(0, String::capacity))
-            .saturating_add(l.help.as_ref().map_or(0, String::capacity));
-    }
-    for (_, _, s) in tr.replacements.iter().chain(&tr.a11y_replacements).chain(&tr.source_a11y_replacements) {
-        bytes = bytes.saturating_add(s.capacity());
-    }
-    for p in &tr.pills {
-        bytes = bytes.saturating_add(opt_box_bytes(&p.bare));
-    }
-    bytes
+    tr.retained_bytes()
+        .saturating_add(link_closures.saturating_mul(CLOSURE_BOX_BYTES))
 }
 
 fn handlers_heap_bytes(h: &crate::el::Handlers) -> usize {

@@ -234,8 +234,8 @@ fn cow_owned_bytes(c: Option<&std::borrow::Cow<'_, str>>) -> usize {
 impl NodeCold {
     /// Retained heap bytes owned by this `NodeCold` box (including its `Rc` header) and any
     /// attached `NodeRare`, `A11yMore`, `FocusSpec`, and owned string/box fields. Strictly
-    /// read-only: never allocates `Cold` tails.
-    pub(in crate::runtime) fn retained_bytes(&self, seen: &mut HashSet<usize>, count_shared: bool) -> usize {
+    /// read-only: never allocates `Cold` tails, and inserts into `seen` only when `strong_count() > 1`.
+    pub(in crate::runtime) fn retained_bytes(&self, seen: &mut HashSet<usize>, memo_active: bool) -> usize {
         let rc_hdr = 2 * size_of::<usize>();
         let mut bytes = rc_hdr
             .saturating_add(size_of::<Self>())
@@ -252,11 +252,14 @@ impl NodeCold {
                 .saturating_add(m.value.as_ref().map_or(0, String::capacity))
                 .saturating_add(m.shortcut.as_ref().map_or(0, String::capacity))
                 .saturating_add(m.active.as_ref().map_or(0, String::capacity))
-                .saturating_add(m.href.as_ref().map_or(0, String::capacity));
+                .saturating_add(m.href.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.controls.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.owns.as_ref().map_or(0, String::capacity))
+                .saturating_add(m.test_id.as_ref().map_or(0, String::capacity));
         }
-        if count_shared
-            && let Some(f) = self.focus.get()
-            && seen.insert(std::ptr::from_ref(f) as usize)
+        if let Some(f) = self.focus.get()
+            && (self.focus.strong_count() == 1
+                || (!memo_active && seen.insert(std::ptr::from_ref(f) as usize)))
         {
             bytes = bytes
                 .saturating_add(rc_hdr)
@@ -265,7 +268,7 @@ impl NodeCold {
                 .saturating_add(f.return_to.as_ref().map_or(0, String::capacity));
         }
         if let Some(r) = self.rare.get()
-            && seen.insert(std::ptr::from_ref(r) as usize)
+            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r) as usize))
         {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(r.retained_bytes());
         }

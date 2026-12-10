@@ -57,6 +57,14 @@ impl<T: Copy> Ring<T> {
         RingIter { ring: self, offset: 0 }
     }
 
+    /// Pre-reserves the full ring capacity so subsequent visible-frame observations perform zero
+    /// heap allocations.
+    pub(crate) fn reserve_full(&mut self) {
+        if self.items.capacity() < self.cap {
+            self.items.reserve_exact(self.cap.saturating_sub(self.items.len()));
+        }
+    }
+
     #[inline]
     pub(crate) fn retained_bytes(&self) -> usize {
         self.items.capacity().saturating_mul(std::mem::size_of::<T>())
@@ -144,6 +152,14 @@ impl StatsWindow {
             self.head = (self.head + 1) % LATENCY_WINDOW;
         }
         self.add_slot(next);
+    }
+
+    /// Pre-reserves the full rolling window so visible-frame observations perform zero heap
+    /// allocations.
+    pub(crate) fn reserve_full(&mut self) {
+        if self.slots.capacity() < LATENCY_WINDOW {
+            self.slots.reserve_exact(LATENCY_WINDOW.saturating_sub(self.slots.len()));
+        }
     }
 
     #[inline]
