@@ -1,7 +1,7 @@
-//! Tests for additive Phase 1 `Runtime` / `RuntimeCore` Tier 1 configuration accessors
-//! (`env`, `viewport`, `reduced_motion`, `time_scale`, `transparent`) and Tier 2 latch helpers
-//! (`take_copy_request`, `take_shell_request`), verifying invariant preservation and zero-break
-//! field visibility (`#4055`).
+//! Tests for `Runtime` / `RuntimeCore` Tier 1 configuration accessors (`env`, `viewport`,
+//! `reduced_motion`, `time_scale`, `transparent`) and Tier 2 latch helpers (`take_copy_request`,
+//! `take_shell_request`), verifying invariant preservation alongside `pub(crate)` Tier 1
+//! encapsulation (`#4055`).
 
 use super::*;
 
@@ -92,7 +92,7 @@ fn viewport_and_env_scale_stay_synced_across_set_viewport_and_zoom() {
 }
 
 #[test]
-fn reduced_motion_stays_synced_with_scene_across_system_overrides_and_legacy_writes() {
+fn reduced_motion_stays_synced_with_scene_across_system_overrides_and_internal_desync() {
     fn view(override_: &Option<bool>, cx: &mut Cx<Option<bool>>) -> El {
         if let Some(on) = *override_ {
             cx.reduced_motion(on);
@@ -136,7 +136,7 @@ fn reduced_motion_stays_synced_with_scene_across_system_overrides_and_legacy_wri
     assert!(rt.reduced_motion());
     assert!(rt.scene.store().reduced_motion());
 
-    // Phase 1 legacy direct-write reconciliation: if external code sets `rt.reduced_motion = true`
+    // Crate-internal desync reconciliation: if internal code mutates `rt.reduced_motion = true`
     // while `Scene` still holds `false`, the next commit asking for `true` still syncs `Scene`.
     rt.set_system_reduced_motion(false);
     rt.frame(0.0);
@@ -216,7 +216,7 @@ fn transparent_disjoint_borrow_and_tier2_take_request_latches() {
     assert_eq!(rt.take_shell_request(), Some(Shell::Close));
     assert!(rt.take_shell_request().is_none(), "second take must return None");
 
-    // Existing Tier 1 `pub` fields remain directly readable in Phase 1 (zero breaking change).
+    // Crate-internal Tier 1 fields stay aligned with the public accessors.
     assert_eq!(rt.env.scale, rt.env().scale);
     assert_eq!(rt.viewport, rt.viewport());
     assert_eq!(rt.reduced_motion, rt.reduced_motion());

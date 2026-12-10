@@ -167,7 +167,7 @@ impl<S: 'static> Runtime<S> {
     /// is attached or while the playground is closed.
     ///
     /// A [`Compositor`](crate::compose::Compositor) drawing over marks on the stage can read
-    /// `f.rt.playground_env().unwrap_or(f.rt.env).system_dark` so its ink follows the stage's
+    /// `f.rt.playground_env().unwrap_or(f.rt.env()).system_dark` so its ink follows the stage's
     /// appearance instead of only the host window's.
     pub fn playground_env(&self) -> Option<Env> {
         self.hooks.playground.as_ref()?.stage_env(&self.state, self.env)

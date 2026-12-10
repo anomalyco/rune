@@ -373,7 +373,7 @@ impl Compositor<Cursed> for Gfx {
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
-        let scale = rt.env.scale;
+        let scale = rt.env().scale;
         let now = rt.t;
         let t = now as f32;
         let (w, h) = f.size;
@@ -418,7 +418,7 @@ impl Compositor<Cursed> for Gfx {
             cache: rect("cache-card"),
             sel: rect("nav-sel"),
         };
-        let dark_theme = crate::ui::dark_theme(&rt.state, rt.env.system_dark);
+        let dark_theme = crate::ui::dark_theme(&rt.state, rt.env().system_dark);
         let tint = rune_theme_opencode::kit(dark_theme).c.layer_03;
         let out = self.gags.frame(&In {
             s: &rt.state,
