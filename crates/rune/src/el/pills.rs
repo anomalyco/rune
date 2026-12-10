@@ -557,6 +557,8 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
 }
 
 #[cfg(test)]
+mod chip_hit_tests;
+#[cfg(test)]
 mod inline_image_tests;
 #[cfg(test)]
 mod tests;

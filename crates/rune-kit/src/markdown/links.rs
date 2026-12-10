@@ -578,3 +578,7 @@ impl Renderer<'_> {
 #[cfg(test)]
 #[path = "links_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "link_pill_tests.rs"]
+mod link_pill_tests;
