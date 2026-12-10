@@ -196,7 +196,9 @@ impl RuntimeCore {
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 f(app.states(), outcome, &mut one);
             })) {
-                Ok(()) => self.finish_update(app, stall, one, true, false),
+                Ok(()) => {
+                    self.finish_update(app, stall, one, true, false);
+                }
                 Err(payload) => {
                     drop(one);
                     stall.end_named("an `after_presented` callback");
