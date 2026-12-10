@@ -38,6 +38,12 @@ use crate::budget::EditOrigin;
 use crate::history::EditKind;
 use crate::{EditOutcome, Ime, InputBudget, KeyEvent, MULTILINE_SECURE_MASK, Masking, TextEdit, wipe};
 
+/// Static bullet slice for zero-allocation single-line password masking up to 64 scalars.
+const STATIC_BULLETS: &str =
+    "••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••••";
+const STATIC_BULLET_COUNT: usize = 64;
+const _: () = assert!(STATIC_BULLETS.len() == STATIC_BULLET_COUNT * '•'.len_utf8());
+
 /// Constant-time-over-shared-content equality for byte slices: never exits early on the first
 /// differing byte, and folds `a.len() ^ b.len()` into `diff`. Note that iteration stops at
 /// `min(a.len(), b.len())`, so byte length differences are not hidden from a timing observer.
@@ -93,7 +99,7 @@ impl SecretString {
 
     /// Unicode scalar (`char`) count of the secret (for single-line bullet masking).
     pub fn char_count(&self) -> usize {
-        self.buf.chars().count()
+        if self.buf.is_ascii() { self.buf.len() } else { self.buf.chars().count() }
     }
 
     /// Allocated heap capacity in bytes (all of which is volatile-zeroed on clear/replace/drop).
@@ -400,7 +406,11 @@ impl SecretInput {
 
     /// Unicode scalar (`char`) count of the current secret.
     pub fn char_count(&self) -> usize {
-        self.inner.text.chars().count()
+        if self.inner.text.is_ascii() {
+            self.inner.text.len()
+        } else {
+            self.inner.text.chars().count()
+        }
     }
 
     /// Allocated heap capacity in bytes of the backing secret buffer.
@@ -511,8 +521,13 @@ impl SecretInput {
     pub fn with_display<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         match self.inner.masking() {
             Masking::Hidden { multiline: false } => {
-                let mask = "•".repeat(self.inner.text.chars().count());
-                f(&mask)
+                let count = self.char_count();
+                if count <= STATIC_BULLET_COUNT {
+                    f(&STATIC_BULLETS[..count * '•'.len_utf8()])
+                } else {
+                    let mask = "•".repeat(count);
+                    f(&mask)
+                }
             }
             Masking::Hidden { multiline: true } if !self.inner.text.is_empty() => {
                 f(MULTILINE_SECURE_MASK)

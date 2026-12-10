@@ -80,7 +80,21 @@ fn chars_match_ci(a: char, b: char) -> bool {
 /// Escapes a title so Windows shows it literally: `&` would underline the next character as a
 /// mnemonic and a tab would start the right-aligned shortcut column. Shared with `popup_menu::win32`.
 pub(crate) fn escape_title(title: &str) -> String {
-    title.replace('&', "&&").replace('\t', " ")
+    let bytes = title.as_bytes();
+    if !bytes.iter().any(|&b| b == b'&' || b == b'\t') {
+        return title.to_owned();
+    }
+    let mut out = String::with_capacity(title.len() + 4);
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'&' || b == b'\t' {
+            out.push_str(&title[last..i]);
+            out.push_str(if b == b'&' { "&&" } else { " " });
+            last = i + 1;
+        }
+    }
+    out.push_str(&title[last..]);
+    out
 }
 
 /// Escapes `title` for Win32 menus while optionally inserting a single mnemonic `&` before the
@@ -93,6 +107,28 @@ pub(crate) fn format_title_with_access_key(title: &str, access_key: Option<char>
     };
     let mut out = String::with_capacity(title.len() + 4);
     let mut inserted = false;
+    if title.is_ascii() && key.is_ascii() {
+        let key_byte = key as u8;
+        for &b in title.as_bytes() {
+            if b == b'&' {
+                out.push_str("&&");
+            } else if b == b'\t' {
+                out.push(' ');
+            } else {
+                if !inserted && b.eq_ignore_ascii_case(&key_byte) {
+                    out.push('&');
+                    inserted = true;
+                }
+                out.push(char::from(b));
+            }
+        }
+        if !inserted {
+            out.push_str("(&");
+            out.push(char::from(key_byte.to_ascii_uppercase()));
+            out.push(')');
+        }
+        return out;
+    }
     for ch in title.chars() {
         if ch == '&' {
             out.push_str("&&");
@@ -123,11 +159,17 @@ pub(crate) fn format_item_label_with_access_key(
     access_key: Option<char>,
     equivalent: Option<&Shortcut>,
 ) -> String {
-    let title = format_title_with_access_key(title, access_key);
-    match equivalent {
-        Some(shortcut) => format!("{title}\t{}", shortcut.menu_keycaps().join("+")),
-        None => title,
+    let mut title = format_title_with_access_key(title, access_key);
+    if let Some(shortcut) = equivalent {
+        title.push('\t');
+        for (i, cap) in shortcut.menu_keycaps().iter().enumerate() {
+            if i > 0 {
+                title.push('+');
+            }
+            title.push_str(cap);
+        }
     }
+    title
 }
 
 /// Formats a menu item's title with its right-aligned shortcut hint after a tab, as Windows menus
@@ -428,7 +470,14 @@ mod imp {
     }
 
     pub(crate) fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
+        let mut out = Vec::with_capacity(s.len() + 1);
+        if s.is_ascii() {
+            out.extend(s.bytes().map(u16::from));
+        } else {
+            out.extend(s.encode_utf16());
+        }
+        out.push(0);
+        out
     }
 
     /// Builds a Win32 menu bar (`CreateMenu`) and its pop-ups from `plan`. Returns `Ok(None)`

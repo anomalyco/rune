@@ -219,7 +219,12 @@ pub(crate) fn modifier_glyphs(m: Mods) -> String {
 /// `"Space"`, `"F5"`) through [`crate::Label::Key`]. Single characters and macOS glyphs stay
 /// untouched so native key equivalents never pick up a translated word.
 fn key_word(word: &str) -> String {
-    if word.chars().nth(1).is_some() {
+    let multi = if word.is_ascii() {
+        word.len() > 1
+    } else {
+        word.len() > 4 || word.chars().nth(1).is_some()
+    };
+    if multi {
         crate::labels::label(crate::Label::Key(word))
     } else {
         word.to_owned()
@@ -237,9 +242,12 @@ pub(crate) fn modifier_keycaps(m: Mods) -> Vec<String> {
 /// Parses `"F1"`..`"F24"` (with `prefix = 'F'`) or `"f1"`..`"f24"` (with `prefix = 'f'`),
 /// rejecting `"F0"`, `"F01"`, `"F+1"`, and `"F25"`.
 pub(crate) fn parse_function_key(s: &str, prefix: char) -> Option<u8> {
-    let digits = s.strip_prefix(prefix)?;
-    if digits.is_empty() || digits.starts_with(['0', '+']) { return None; }
-    let n: u8 = digits.parse().ok()?;
+    let digits = s.strip_prefix(prefix)?.as_bytes();
+    let n = match digits {
+        [d @ b'1'..=b'9'] => d - b'0',
+        [d1 @ b'1'..=b'2', d2 @ b'0'..=b'9'] => (d1 - b'0') * 10 + (d2 - b'0'),
+        _ => return None,
+    };
     (1..=24).contains(&n).then_some(n)
 }
 
@@ -278,7 +286,12 @@ pub fn dom_key(key: &Key) -> Option<Cow<'static, str>> {
 pub fn key_from_dom(name: &str) -> Option<Key> {
     if let Some(n) = parse_function_key(name, 'F') { return Some(Key::Function(n)); }
     if let Some(k) = NAMED_KEYS.iter().find(|k| k.dom_name == name) { return Some(k.key.clone()); }
-    (name.chars().count() == 1).then(|| Key::Text(name.to_owned()))
+    let single_char = match name.len() {
+        1 => true,
+        2..=4 if !name.as_bytes()[0].is_ascii() => name.chars().nth(1).is_none(),
+        _ => false,
+    };
+    single_char.then(|| Key::Text(name.to_owned()))
 }
 
 // ── Physical Key Codes (W3C UI Events `KeyboardEvent.code`) ──────────────────
@@ -467,7 +480,10 @@ pub(crate) fn punctuation_name(sym: &str) -> Option<&'static str> {
 
 /// Capitalizes a single character for a keycap ("k" → "K"), leaving characters whose uppercase
 /// isn't one reversible character ("ß", Turkish "ı") untouched.
-fn cap_char(c: char) -> char {
+pub(crate) fn cap_char(c: char) -> char {
+    if c.is_ascii() {
+        return c.to_ascii_uppercase();
+    }
     let mut upper = c.to_uppercase();
     let (Some(u), None) = (upper.next(), upper.next()) else { return c };
     let mut lower = u.to_lowercase();
@@ -476,9 +492,15 @@ fn cap_char(c: char) -> char {
 
 /// Capitalizes a single-character keycap label ("k" → "K"); multi-character labels stay as given.
 pub(crate) fn capital_keycap(label: &str) -> String {
+    if label.len() == 1 {
+        return String::from(char::from(label.as_bytes()[0].to_ascii_uppercase()));
+    }
+    if label.is_empty() || label.len() > 4 || label.as_bytes()[0].is_ascii() {
+        return label.to_owned();
+    }
     let mut chars = label.chars();
     match (chars.next(), chars.next()) {
-        (Some(c), None) => cap_char(c).to_string(),
+        (Some(c), None) => String::from(cap_char(c)),
         _ => label.to_owned(),
     }
 }
@@ -486,9 +508,31 @@ pub(crate) fn capital_keycap(label: &str) -> String {
 /// Title-cases a keycap label ("k" → "K", "capslock" → "Capslock", "SPACE" → "Space"),
 /// leaving characters whose capital doesn't roundtrip ("ß", Turkish "ı") as typed.
 pub(crate) fn title_case(name: &str) -> String {
+    if name.is_empty() {
+        return String::new();
+    }
+    if name.is_ascii() {
+        let mut out = String::with_capacity(name.len());
+        let bytes = name.as_bytes();
+        out.push(char::from(bytes[0].to_ascii_uppercase()));
+        for &b in &bytes[1..] {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+        return out;
+    }
     let mut chars = name.chars();
     let Some(first) = chars.next() else { return String::new() };
-    format!("{}{}", cap_char(first), chars.as_str().to_lowercase())
+    let rest = chars.as_str();
+    let mut out = String::with_capacity(name.len());
+    out.push(cap_char(first));
+    if rest.is_ascii() {
+        for &b in rest.as_bytes() {
+            out.push(char::from(b.to_ascii_lowercase()));
+        }
+    } else {
+        out.push_str(&rest.to_lowercase());
+    }
+    out
 }
 
 #[cfg(test)]
