@@ -1,4 +1,4 @@
-use std::{fs::{File, OpenOptions, TryLockError}, io::{self, Write}, path::Path,
+use std::{fs::{File, OpenOptions, TryLockError}, io::{self, BufWriter, Write}, path::Path,
     sync::{atomic::Ordering::Relaxed, mpsc::{Receiver, RecvTimeoutError}}, time::{Duration, Instant}};
 use serde_json::{Value, json};
 use procwatch::Usage;
@@ -246,11 +246,43 @@ fn usage_json(u: Usage) -> Value {
         "peak_footprint_bytes": u.footprint_peak, "open_fds": u.fds})
 }
 
+struct BoundedWriter<W> {
+    inner: W,
+    written: usize,
+    limit: usize,
+}
+
+impl<W: Write> Write for BoundedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > self.limit.saturating_sub(self.written) {
+            return Err(io::Error::other("performance record exceeds byte cap"));
+        }
+        let n = self.inner.write(buf)?;
+        self.written += n;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 fn atomic_json(dir: &Path, name: &str, value: &Value, limit: usize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > limit { return Err(io::Error::other("performance record exceeds byte cap")); }
     let tmp = dir.join(format!(".{name}.tmp"));
-    std::fs::write(&tmp, bytes)?;
+    let write_res = (|| -> io::Result<()> {
+        let file = File::create(&tmp)?;
+        let mut writer = BoundedWriter {
+            inner: BufWriter::new(file),
+            written: 0,
+            limit,
+        };
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()
+    })();
+    if let Err(e) = write_res {
+        std::fs::remove_file(&tmp).ok();
+        return Err(e);
+    }
     std::fs::rename(tmp, dir.join(name))
 }
 

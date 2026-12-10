@@ -680,6 +680,18 @@ pub fn run(cmd: &CaptureCommand) -> Result<(), CliError> {
     }
 }
 
+fn write_json_pretty_stdout(value: &Value, err_prefix: &str) -> Result<(), CliError> {
+    use std::io::{self, BufWriter, Write};
+    let stdout = io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
+    serde_json::to_writer_pretty(&mut writer, value)
+        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|e| CliError::new(format!("{err_prefix}: {e}")))
+}
+
 fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
     let decoded = read_file(&opts.path)?;
     let first_bad = find_first_bad_frame(&decoded.payload);
@@ -702,9 +714,7 @@ fn run_inspect(opts: &CaptureInspectArgs) -> Result<(), CliError> {
             "unsupportedFeatures": uf,
             "firstBadFrame": first_bad,
         });
-        let text = serde_json::to_string_pretty(&out)
-            .map_err(|e| CliError::new(format!("failed to serialize summary: {e}")))?;
-        println!("{text}");
+        write_json_pretty_stdout(&out, "failed to serialize summary")?;
     } else {
         print!("{}", format_inspect_summary(&decoded));
     }
@@ -722,9 +732,7 @@ fn run_diff(opts: &CaptureDiffArgs) -> Result<(), CliError> {
             "baseFirstBadFrame": find_first_bad_frame(&base.payload),
             "otherFirstBadFrame": find_first_bad_frame(&other.payload),
         });
-        let text = serde_json::to_string_pretty(&out)
-            .map_err(|e| CliError::new(format!("failed to serialize diff: {e}")))?;
-        println!("{text}");
+        write_json_pretty_stdout(&out, "failed to serialize diff")?;
     } else if let Some(d) = &diff {
         println!(
             "DIVERGED (expected rev {}, actual rev {}): {}",
@@ -771,9 +779,7 @@ fn run_save(opts: &CaptureSaveArgs) -> Result<(), CliError> {
     }
     let result = &resp["result"];
     if opts.json {
-        let text = serde_json::to_string_pretty(result)
-            .map_err(|e| CliError::new(format!("serialize error: {e}")))?;
-        println!("{text}");
+        write_json_pretty_stdout(result, "serialize error")?;
     } else {
         println!(
             "Saved .runecap to {} ({} bytes, truncated={}, frames={})",

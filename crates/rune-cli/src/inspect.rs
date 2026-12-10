@@ -12,7 +12,7 @@ mod tests;
 pub(crate) mod unix_socket;
 
 use std::ffi::OsStr;
-use std::io::{self, Read};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
@@ -363,6 +363,23 @@ pub fn format_json_output(value: &Value, compact: bool) -> Result<String, CliErr
     .map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))
 }
 
+fn write_json_output<W: Write>(
+    mut writer: W,
+    value: &Value,
+    compact: bool,
+) -> Result<(), CliError> {
+    let res = if compact {
+        serde_json::to_writer(&mut writer, value)
+    } else {
+        serde_json::to_writer_pretty(&mut writer, value)
+    };
+    res.map_err(|e| CliError::new(format!("failed to serialize JSON reply: {e}")))?;
+    writer
+        .write_all(b"\n")
+        .and_then(|()| writer.flush())
+        .map_err(|e| CliError::new(format!("failed to write JSON reply: {e}")))
+}
+
 /// Executes a non-`mcp` [`InspectCommand`] with client/server `hello` compatibility checking.
 ///
 /// Always builds CLI parameters (including CWD-relative file paths for `snap`, `capture-save`,
@@ -442,7 +459,6 @@ pub fn run(cmd: &InspectCommand) -> Result<(), CliError> {
         |rpc| send_inspect_rpc(socket, rpc),
         |msg| eprintln!("rune: warning: {msg}"),
     )?;
-    let text = format_json_output(&result, compact)?;
-    println!("{text}");
-    Ok(())
+    let stdout = io::stdout();
+    write_json_output(BufWriter::new(stdout.lock()), &result, compact)
 }

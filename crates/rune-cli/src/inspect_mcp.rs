@@ -1,7 +1,7 @@
 //! Cross-platform client transport (Unix domain socket + Windows local named pipe) and thin
 //! optional MCP (Model Context Protocol) stdio JSON-RPC 2.0 adapter (`rune inspect mcp`).
 
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -518,13 +518,15 @@ fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Opt
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 line"))
 }
 
+fn write_json_line<W: Write>(writer: &mut BufWriter<W>, value: &Value) -> io::Result<()> {
+    serde_json::to_writer(&mut *writer, value)?;
+    writer.write_all(b"\n")?;
+    writer.flush()
+}
+
 /// Sends one newline-delimited JSON-RPC 2.0 request to a local `rune-inspect` socket or Windows
 /// named pipe and reads one bounded JSON reply.
 pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliError> {
-    let mut wire = serde_json::to_vec(request)
-        .map_err(|e| CliError::new(format!("failed to encode JSON-RPC request: {e}")))?;
-    wire.push(b'\n');
-
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -536,10 +538,12 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
         })?;
         stream.set_read_timeout(Some(rpc_read_timeout(request))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
-        stream
-            .write_all(&wire)
-            .and_then(|()| stream.flush())
-            .map_err(|e| CliError::new(format!("failed to write to {}: {e}", socket.display())))?;
+        {
+            let mut writer = BufWriter::new(&mut stream);
+            write_json_line(&mut writer, request).map_err(|e| {
+                CliError::new(format!("failed to write to {}: {e}", socket.display()))
+            })?;
+        }
         let mut reader = BufReader::new(stream);
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| CliError::new(format!("failed to read reply: {e}")))?
@@ -587,9 +591,11 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
                 }
             }
         };
-        pipe.write_all(&wire)
-            .and_then(|()| pipe.flush())
-            .map_err(|e| CliError::new(format!("failed to write to pipe {normalized}: {e}")))?;
+        {
+            let mut writer = BufWriter::new(&mut pipe);
+            write_json_line(&mut writer, request)
+                .map_err(|e| CliError::new(format!("failed to write to pipe {normalized}: {e}")))?;
+        }
         let mut reader = BufReader::new(pipe);
         let line = read_line_bounded(&mut reader, MAX_RPC_REPLY_BYTES)
             .map_err(|e| CliError::new(format!("failed to read pipe reply: {e}")))?
@@ -600,7 +606,7 @@ pub fn send_inspect_rpc(socket: &Path, request: &Value) -> Result<Value, CliErro
 
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = (socket, wire);
+        let _ = (socket, request);
         Err(CliError::new(
             "inspect socket client is only supported on Unix and Windows",
         ))
@@ -724,7 +730,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = BufReader::new(stdin.lock());
-    let mut writer = stdout.lock();
+    let mut writer = BufWriter::new(stdout.lock());
     let client = crate::inspect::ClientVersionInfo::current();
     let mut compat_checked = false;
     let hello_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "hello", "params": {} });
@@ -743,8 +749,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
                     "id": Value::Null,
                     "error": { "code": -32700, "message": format!("parse error: {err}") }
                 });
-                writeln!(writer, "{resp}")
-                    .and_then(|()| writer.flush())
+                write_json_line(&mut writer, &resp)
                     .map_err(|e| CliError::new(format!("MCP stdout write error: {e}")))?;
                 continue;
             }
@@ -764,8 +769,7 @@ pub fn run(opts: &InspectMcpArgs) -> Result<(), CliError> {
             }
         }
         if let Some(resp) = handle_mcp_request(&req, |rpc| send_inspect_rpc(&opts.socket, rpc)) {
-            writeln!(writer, "{resp}")
-                .and_then(|()| writer.flush())
+            write_json_line(&mut writer, &resp)
                 .map_err(|e| CliError::new(format!("MCP stdout write error: {e}")))?;
         }
     }
