@@ -446,7 +446,7 @@ mod tests {
     fn inline_fallback_diagnostic_reemits_for_newly_installed_tap() {
         let plan = [oversized_layer()];
         let pools: Pools<'_, TestTarget> = Pools {
-            slots: &[],
+            slots: &[None],
             retained: &[],
             spare: &[],
             bpp: 4,
