@@ -41,6 +41,7 @@ mod live_velocity;
 mod loop_sleep;
 mod loop_step_cycle;
 mod loop_step_icons;
+mod matched_clip;
 mod matched_in_place;
 mod matched_scroll;
 mod matched_zoom;

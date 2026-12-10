@@ -454,6 +454,8 @@ impl crate::runtime::tracks::MotionState {
         target_y: f32,
         root_dy: f32,
         env_scale: f32,
+        clip_scale: f32,
+        viewport: (f32, f32),
         live: bool,
         pinh: &mut Inh,
         pcold: &mut InhCold,
@@ -554,6 +556,7 @@ impl crate::runtime::tracks::MotionState {
         let anc_off = ancestor_scene_offset(nodes, scene, node_parent);
         if lifted {
             self.settle_lifted(node_id, node_parent, paint, pinh, pcold, scale, dxy, [0.0; 2], [0.0; 2]);
+            self.flight_clips_mut().apply(node_id, travel, clip_scale, viewport, live, pinh, pcold);
         } else {
             pinh.scale = scale;
             pinh.dx = dxy[0];

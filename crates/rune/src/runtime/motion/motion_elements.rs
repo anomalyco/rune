@@ -123,7 +123,7 @@ impl RuntimeCore {
             });
             // O(1): the parent's clip and turn were worked out when the frame drew.
             let clip = if self.motion.launches.flying(node.id) { NO_CLIP } else {
-                flight.map_or_else(|| self.screen_clip_of_parent(node.parent()), |f| f.clip.map(|v| v * s))
+                flight.map_or_else(|| self.motion.flight_clips.drawn_px(node.id, s).unwrap_or_else(|| self.screen_clip_of_parent(node.parent())), |f| f.clip.map(|v| v * s))
             };
             let (x0, y0) = (rect[0].max(clip[0] / s), rect[1].max(clip[1] / s));
             let (x1, y1) = ((rect[0] + rect[2]).min(clip[2] / s), (rect[1] + rect[3]).min(clip[3] / s));
