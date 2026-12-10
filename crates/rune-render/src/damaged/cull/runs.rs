@@ -1,7 +1,10 @@
 //! Partial-frame run culling: for each damage rectangle, the ascending unit ranges that reach it
 //! (a pixel wider still), bridging short gaps of plain instances into one draw.
 
-use super::{Cull, Instance, Kind, MAX_RECTS, Runs, Units, rect_empty, rect_to_u32};
+use super::{
+    Cull, Instance, Kind, MAX_RECTS, Runs, UNIT_BLOCK, UnitBlock, Units, hash_block_geom,
+    hash_block_layers, layer_scope_bounds, rect_empty, rect_to_u32, unit_bounds,
+};
 
 const GAP_BRIDGE_MAX: u32 = 16;
 
@@ -204,4 +207,79 @@ pub fn cull_runs(instances: &[Instance], units: &Units, rects: &[[i32; 4]], alwa
     let mut spare = Vec::new();
     let layers = cull_runs_into(instances, units, rects, always, &mut runs, &mut spare);
     (rects.iter().map(rect_to_u32).collect(), std::sync::Arc::new(runs), layers)
+}
+
+/// Patches cached per-unit bounds across `unit_blocks[skip_blocks..]`, skipping `hash_block_geom`
+/// on certified leading `[0..skip_blocks)` blocks that are proven bit-identical to the cached
+/// baseline. Returns `Some((dirty_blocks, skipped_blocks))` when every changed block patched in
+/// place, or `None` when a layer marker changed or too many blocks dirtied (triggering a full
+/// `units_into` rebuild).
+pub(super) fn patch_cached_unit_blocks(
+    units: &mut Units,
+    unit_blocks: &mut [UnitBlock],
+    instances: &[Instance],
+    size: (u32, u32),
+    has_layers: bool,
+    skip_blocks: usize,
+) -> Option<(usize, usize)> {
+    let (total, w, h) = (unit_blocks.len(), size.0 as i32, size.1 as i32);
+    let skip = skip_blocks.min(total);
+    let start_inst = skip.saturating_mul(UNIT_BLOCK).min(instances.len());
+    debug_assert!(
+        instances[..start_inst]
+            .chunks(UNIT_BLOCK)
+            .zip(&unit_blocks[..skip])
+            .all(|(block, slot)| {
+                hash_block_layers(block) == slot.layer_digest
+                    && hash_block_geom(block, slot.layer_digest != 0) == slot.digest
+            }),
+        "CullScratch skipped a leading block whose geometry or layer digest differed from cached units"
+    );
+    let (max_dirty, mut dirty, mut last_layer_unit) = (total.max(4) / 4, 0usize, None);
+    for (rel, (block, slot)) in instances[start_inst..]
+        .chunks(UNIT_BLOCK)
+        .zip(unit_blocks[skip..].iter_mut())
+        .enumerate()
+    {
+        let b = skip + rel;
+        let (start, meta) = (b * UNIT_BLOCK, *slot);
+        let digest = hash_block_geom(block, meta.layer_digest != 0);
+        if digest == meta.digest {
+            continue;
+        }
+        dirty += 1;
+        if dirty > max_dirty || hash_block_layers(block) != meta.layer_digest {
+            return None;
+        }
+        if !has_layers {
+            for (u, inst) in units[start..start + block.len()].iter_mut().zip(block) {
+                u.1 = unit_bounds(inst, w, h);
+            }
+        } else {
+            let mut u_idx = units.partition_point(|(r, _)| r.end <= start as u32);
+            let block_end = (start + block.len()) as u32;
+            while let Some((range, bounds)) = units.get_mut(u_idx) {
+                if range.start >= block_end {
+                    break;
+                }
+                if range.end - range.start > 1 {
+                    if last_layer_unit != Some(u_idx) {
+                        *bounds = layer_scope_bounds(
+                            instances,
+                            range.start as usize,
+                            range.end as usize,
+                            w,
+                            h,
+                        );
+                        last_layer_unit = Some(u_idx);
+                    }
+                } else {
+                    *bounds = unit_bounds(&instances[range.start as usize], w, h);
+                }
+                u_idx += 1;
+            }
+        }
+        slot.digest = digest;
+    }
+    Some((dirty, skip))
 }

@@ -543,3 +543,171 @@ fn patch_cached_units_rebuilds_on_layer_marker_edits_in_has_layer_blocks() {
     );
     assert!(scratch.units_key.is_none());
 }
+
+#[test]
+fn prefix_bounded_cull_scratch_skips_certified_leading_blocks_with_exact_parity() {
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 120, 90], [880, 480, 1040, 640]];
+    let mut insts: Vec<Instance> = (0..512usize)
+        .map(|i| rect_inst([(i % 32) as f32 * 36.0, (i / 32) as f32 * 40.0, 20.0, 18.0]))
+        .collect();
+    // Balanced layer wholly inside leading blocks (10..=20) plus a multi-block layer starting in
+    // block 2 (150..=300) whose tail edits in block 4 (256..320).
+    insts[10] = opacity_layer([40.0, 40.0, 60.0, 50.0]);
+    insts[20] = Instance::end_layer();
+    insts[150] = opacity_layer([200.0, 120.0, 80.0, 60.0]);
+    insts[300] = Instance::end_layer();
+
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    let id_of = |slice: &[Instance]| (slice.as_ptr().addr(), slice.len());
+
+    // Frame 1 (seed): tags CullScratch baseline with stream_gen = 10.
+    scratch.set_pending_verified_prefix(0, 10, id_of(&insts), 0);
+    let (r0, l0) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("seed");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.skipped_blocks, 0);
+    let exp_units0 = units(&insts, size).expect("exp0");
+    let (_, exp_r0, exp_l0) = cull_runs(&insts, &exp_units0, &rects, &[]);
+    assert_eq!((&*r0, l0), (&*exp_r0, exp_l0));
+
+    // Frame 2: edit tail instance 400 (block 6) with certified prefix 320 (5 full blocks).
+    insts[400].rect = [900.0, 500.0, 42.0, 32.0];
+    scratch.set_pending_verified_prefix(10, 11, id_of(&insts), 320);
+    let (r1, l1) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("skip 5 blocks");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.patched_blocks, 1);
+    assert_eq!(scratch.skipped_blocks, (320 / UNIT_BLOCK) as u64);
+    let exp_units1 = units(&insts, size).expect("exp1");
+    let (_, exp_r1, exp_l1) = cull_runs(&insts, &exp_units1, &rects, &[]);
+    assert_eq!(scratch.units, exp_units1);
+    assert_eq!((&*r1, l1), (&*exp_r1, exp_l1));
+
+    // Frame 3: edit instance 280 inside the multi-block layer (150..=300) with certified prefix
+    // 220 (3 full blocks, 0..192 unchanged while layer spans 150..=300).
+    insts[280].rect = [910.0, 510.0, 48.0, 36.0];
+    scratch.set_pending_verified_prefix(11, 12, id_of(&insts), 220);
+    let (r2, l2) = scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("skip 3 blocks across multi-block layer");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.patched_blocks, 2);
+    assert_eq!(
+        scratch.skipped_blocks,
+        (320 / UNIT_BLOCK + 220 / UNIT_BLOCK) as u64
+    );
+    let exp_units2 = units(&insts, size).expect("exp2");
+    let (_, exp_r2, exp_l2) = cull_runs(&insts, &exp_units2, &rects, &[]);
+    assert_eq!(scratch.units, exp_units2);
+    assert_eq!((&*r2, l2), (&*exp_r2, exp_l2));
+}
+
+#[test]
+fn prefix_bounded_cull_scratch_fails_closed_on_mismatched_baseline_or_untagged_calls() {
+    let size = (1280u32, 720u32);
+    let rects = [[0i32, 0, 120, 90], [880, 480, 1040, 640]];
+    let mut insts: Vec<Instance> = (0..384usize)
+        .map(|i| rect_inst([(i % 24) as f32 * 36.0, (i / 24) as f32 * 40.0, 20.0, 18.0]))
+        .collect();
+    let mut scratch = CullScratch::default();
+    let mut active = None;
+    let id_of = |slice: &[Instance]| (slice.as_ptr().addr(), slice.len());
+
+    // Seed CullScratch at stream_gen = 20.
+    scratch.set_pending_verified_prefix(0, 20, id_of(&insts), 0);
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("seed");
+    assert_eq!(scratch.full_rebuilds, 1);
+    assert_eq!(scratch.skipped_blocks, 0);
+
+    // 1. Intervening whole frame advanced Uploads to stream_gen = 21 and modified block 0, while
+    //    CullScratch still caches stream_gen = 20. Passing base_stream_gen = 21 must fail closed
+    //    (`skip_blocks == 0`), scan block 0, and patch the change accurately.
+    insts[4].rect = [900.0, 500.0, 32.0, 24.0];
+    scratch.set_pending_verified_prefix(21, 22, id_of(&insts), 256);
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("mismatched base_stream_gen");
+    assert_eq!(
+        scratch.skipped_blocks, 0,
+        "mismatched base_stream_gen must not skip"
+    );
+    assert_eq!(scratch.patched_blocks, 1);
+    assert_eq!(
+        scratch.units,
+        units(&insts, size).expect("parity after mismatch")
+    );
+
+    // 2. Untagged `cull_instances` call clears cached `stream_gen` so a subsequent frame claiming
+    //    base_stream_gen = 22 fails closed too.
+    insts[12].rect = [910.0, 510.0, 28.0, 20.0];
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("untagged");
+    assert_eq!(scratch.skipped_blocks, 0);
+    assert_eq!(scratch.patched_blocks, 2);
+
+    insts[16].rect = [920.0, 520.0, 24.0, 18.0];
+    scratch.set_pending_verified_prefix(22, 23, id_of(&insts), 256);
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("after untagged");
+    assert_eq!(
+        scratch.skipped_blocks, 0,
+        "stale stream_gen after untagged call must not skip"
+    );
+    assert_eq!(scratch.patched_blocks, 3);
+    assert_eq!(
+        scratch.units,
+        units(&insts, size).expect("parity after untagged")
+    );
+
+    // 3. Cleared pending prefix (`clear_pending_verified_prefix`) does not skip.
+    insts[20].rect = [930.0, 530.0, 20.0, 16.0];
+    scratch.set_pending_verified_prefix(23, 24, id_of(&insts), 256);
+    scratch.clear_pending_verified_prefix();
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("cleared pending");
+    assert_eq!(scratch.skipped_blocks, 0);
+    assert_eq!(scratch.patched_blocks, 4);
+    assert_eq!(
+        scratch.units,
+        units(&insts, size).expect("parity after clear")
+    );
+
+    // 4. Abandoned frame followed by a mismatched-ptr/len call consumes and clears any stale
+    //    `pending_prefix`, so a subsequent call on the original mutated buffer cannot resurrect it.
+    let other: Vec<Instance> = (0..384usize)
+        .map(|i| rect_inst([(i % 24) as f32 * 36.0, (i / 24) as f32 * 40.0, 20.0, 18.0]))
+        .collect();
+    scratch.set_pending_verified_prefix(0, 30, id_of(&insts), 0);
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("re-seed at gen 30");
+    assert_eq!(scratch.skipped_blocks, 0);
+
+    // Abandoned frame sets pending_prefix for `insts` (base 30 -> next 31), never culls `insts`,
+    // then another slice (`other`) culls (consuming & clearing the stale hint), then `insts` is
+    // mutated in place in block 0 (keeping identical ptr & len) and culled directly.
+    scratch.set_pending_verified_prefix(30, 31, id_of(&insts), 256);
+    scratch
+        .cull_instances(&mut active, &other, size, &rects)
+        .expect("intervening different slice consumes stale pending_prefix");
+    assert_eq!(scratch.skipped_blocks, 0);
+
+    insts[2].rect = [940.0, 540.0, 24.0, 20.0];
+    scratch
+        .cull_instances(&mut active, &insts, size, &rects)
+        .expect("subsequent cull on original slice must not resurrect stale hint");
+    assert_eq!(scratch.skipped_blocks, 0);
+    assert_eq!(
+        scratch.units,
+        units(&insts, size).expect("parity after abandoned frame")
+    );
+}
