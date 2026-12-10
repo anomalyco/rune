@@ -360,7 +360,7 @@ impl Measurement<'_> {
                             .filter_map(|row_i| {
                                 let key = &keys[row_i];
                                 plan.can_reuse_row(self.nodes, self.layout, key, row_i)
-                                    .then(|| plan.mounted_rows.get(key))
+                                    .then(|| plan.mounted_rows.get(key.as_str()))
                                     .flatten()
                                     .map(|&(rs, _)| self.nodes[rs].path.as_str())
                             })
