@@ -104,19 +104,23 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
 pub fn pack_fade(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
     // A negative width is a linear ramp (`El::clip_fade_linear`); `width > STOP_FADE_BIAS` tags
     // an edge using explicit piecewise-linear stops (`ScrollFade::stops`, bit 7 of its offset byte).
-    let mut halves = [0u32; 4];
-    let mut offsets = 0u32;
-    for edge in 0..4 {
-        let is_stops = width[edge] > STOP_FADE_BIAS;
-        let raw_w = if is_stops { width[edge] - STOP_FADE_BIAS } else { width[edge] };
-        halves[edge] = u32::from(f32_to_f16_bits(raw_w.clamp(-65504.0, 65504.0)));
-        let distance = if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
+    let pack_edge = |w_in: f32, distance: f32| -> (u32, u8) {
+        let is_stops = w_in > STOP_FADE_BIAS;
+        let raw_w = if is_stops { w_in - STOP_FADE_BIAS } else { w_in };
+        let half = u32::from(f32_to_f16_bits(raw_w.clamp(-65504.0, 65504.0)));
         let w = raw_w.abs();
         let offset = if w > 0.0 { (distance / w).clamp(0.0, 1.0) } else { 0.0 };
-        let byte = ((offset * 127.0 + 0.5) as u32).min(127) | if is_stops { 0x80 } else { 0 };
-        offsets |= byte << (edge * 8);
-    }
-    [halves[0] | (halves[1] << 16), halves[2] | (halves[3] << 16), offsets, 0]
+        let byte = (((offset * 127.0 + 0.5) as u32).min(127) as u8) | if is_stops { 0x80 } else { 0 };
+        (half, byte)
+    };
+    let [w0, w1, w2, w3] = width;
+    let [o0, o1, o2, o3] = origin;
+    let [c0, c1, c2, c3] = clip;
+    let (h0, b0) = pack_edge(w0, c0 - o0);
+    let (h1, b1) = pack_edge(w1, c1 - o1);
+    let (h2, b2) = pack_edge(w2, o2 - c2);
+    let (h3, b3) = pack_edge(w3, o3 - c3);
+    [h0 | (h1 << 16), h2 | (h3 << 16), u32::from_le_bytes([b0, b1, b2, b3]), 0]
 }
 
 /// Decode widths and normalized origin offsets for tools inspecting the instance stream. A
@@ -199,4 +203,37 @@ pub fn unpack_u64_f32(a: [f32; 4]) -> u64 {
         | ((a[1] as u64 & 0xFFFF) << 16)
         | ((a[2] as u64 & 0xFFFF) << 32)
         | ((a[3] as u64 & 0xFFFF) << 48)
+}
+
+#[cfg(test)]
+mod fade_tests {
+    use super::*;
+
+    fn pack_fade_ref(width: [f32; 4], origin: [f32; 4], clip: [f32; 4]) -> [u32; 4] {
+        let mut halves = [0u32; 4];
+        let mut offsets = 0u32;
+        for edge in 0..4 {
+            let is_stops = width[edge] > STOP_FADE_BIAS;
+            let raw_w = if is_stops { width[edge] - STOP_FADE_BIAS } else { width[edge] };
+            halves[edge] = u32::from(f32_to_f16_bits(raw_w.clamp(-65504.0, 65504.0)));
+            let distance =
+                if edge < 2 { clip[edge] - origin[edge] } else { origin[edge] - clip[edge] };
+            let w = raw_w.abs();
+            let offset = if w > 0.0 { (distance / w).clamp(0.0, 1.0) } else { 0.0 };
+            let byte = ((offset * 127.0 + 0.5) as u32).min(127) | if is_stops { 0x80 } else { 0 };
+            offsets |= byte << (edge * 8);
+        }
+        [halves[0] | (halves[1] << 16), halves[2] | (halves[3] << 16), offsets, 0]
+    }
+
+    #[test]
+    fn pack_fade_matches_indexed_reference_bit_for_bit() {
+        let cases = [
+            ([0.0, 16.0, -24.0, STOP_FADE_BIAS + 32.0], [10.0, 20.0, 300.0, 400.0], [14.0, 30.0, 288.0, 360.0]),
+            ([STOP_FADE_BIAS + 8.0, -100_000.0, 100_000.0, 0.5], [0.0, 50.0, 100.0, 200.0], [20.0, 10.0, 120.0, 199.75]),
+        ];
+        for (w, o, c) in cases {
+            assert_eq!(pack_fade(w, o, c), pack_fade_ref(w, o, c));
+        }
+    }
 }
