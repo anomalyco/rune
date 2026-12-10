@@ -2,7 +2,7 @@
 //! [`super::GutterPlan`].
 //!
 //! Caches compact per-logical-line `(hash, byte_len, visual_rows)` entries per
-//! `(style, quantized_wrap_width, wrap_anywhere)` configuration and diffs edits via common
+//! `(style, exact wrap_width, wrap_anywhere, font_epoch)` configuration and diffs edits via common
 //! prefix/suffix matching so single-line edits re-measure only the `1..=2` changed logical lines
 //! instead of re-shaping the entire document.
 
@@ -19,7 +19,7 @@ use crate::syntax::hash_of;
 
 /// Byte budget for cached soft-wrap visual row counts per runtime.
 pub(super) const WRAP_ROWS_BUDGET: usize = 512 * 1024;
-/// Maximum distinct documents retained per `(style, width_q, wrap_anywhere)` bucket.
+/// Maximum distinct documents retained per `(style, width_bits, wrap_anywhere, font_epoch)` bucket.
 const MAX_DOCS_PER_CONFIG: usize = 8;
 /// Above this many changed logical lines (cold load, width resize, large paste/unfold), measure
 /// the contiguous changed slice in one batched `measure_lines_with` call instead of per-line calls.
@@ -96,8 +96,9 @@ impl WrapRowsDoc {
 #[derive(Clone, Copy, PartialEq)]
 struct WrapRowsConfig {
     style: TextStyle,
-    width_q: u32,
+    width_bits: u32,
     wrap_anywhere: bool,
+    font_epoch: u64,
 }
 
 pub(super) struct WrapRowsBucket {
@@ -108,7 +109,7 @@ pub(super) struct WrapRowsBucket {
 
 /// Counts visual lines per logical line at `wrap_width` points using Parley's own line breaker,
 /// incrementally reusing unchanged prefix/suffix logical lines from the per-runtime cache keyed by
-/// style, quantized width, and wrap mode.
+/// style, exact width, wrap mode, and font epoch.
 pub(in crate::code_editor) fn visual_rows_per_logical_line(
     display_text: &str,
     line_count: usize,
@@ -122,10 +123,11 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
     if display_text.is_empty() {
         return std::iter::repeat_n(1usize, line_count).collect();
     }
-    let width_q = (wrap_width * 2.0).round() as u32;
+    let width_bits = if wrap_width == 0.0 { 0u32 } else { wrap_width.to_bits() };
+    let font_epoch = rune::text::font_epoch();
     let line_starts_hash = hash_line_starts(line_starts);
-    let config = WrapRowsConfig { style, width_q, wrap_anywhere };
-    let config_key = hash_of((style, width_q, wrap_anywhere));
+    let config = WrapRowsConfig { style, width_bits, wrap_anywhere, font_epoch };
+    let config_key = hash_of((style, width_bits, wrap_anywhere, font_epoch));
     let doc_hash = hash_of((line_count, line_starts_hash, display_text));
     let edges = text_edges(display_text.as_bytes());
     let target_id = (doc_hash, edges, display_text.len(), line_count, line_starts_hash);
@@ -153,7 +155,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
         new_keys.push(line_key(&display_text[r.start..r.end]));
     }
 
-    // Pick the cached document under the same `(style, width_q, wrap_anywhere)` that shares the
+    // Pick the cached document under the same `(style, width_bits, wrap_anywhere, font_epoch)` that shares the
     // most leading + trailing logical lines.
     let mut best: Option<(usize, usize, usize)> = None;
     for (idx, cand) in candidates.iter().enumerate() {
@@ -250,6 +252,7 @@ pub(in crate::code_editor) fn visual_rows_per_logical_line(
             total_bytes = total_bytes.saturating_sub(dropped.estimated_bytes());
         }
         guard.wrap_rows.insert(config_key, WrapRowsBucket { config, entries }, total_bytes);
+        guard.wrap_rows.evict_lru_to(WRAP_ROWS_BUDGET, &config_key);
     }
     rows
 }

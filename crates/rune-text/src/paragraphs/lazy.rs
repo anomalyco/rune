@@ -21,6 +21,7 @@ pub(crate) struct Lazy {
     pub(super) style_key: u64,
     pub(super) forced: Option<Flow>,
     pub(super) start_flow: Flow,
+    pub(super) element_features: Box<[([u8; 4], u16)]>,
     pub(super) mono_tab_columns: std::num::NonZeroU8,
     pub(super) byte_order: bool,
     pub(super) ascii: Rc<AsciiLine>,
@@ -150,14 +151,25 @@ impl TextSystem {
     /// Printable ASCII in `style` at `scale`, measured once: None when its characters don't all
     /// come from one font, whose one line is then not every ASCII line's.
     pub(crate) fn ascii_line(&mut self, style: TextStyle, scale: f32, wrap_anywhere: bool) -> Option<Rc<AsciiLine>> {
+        self.ascii_line_with(style, scale, wrap_anywhere, &[])
+    }
+
+    /// Like [`Self::ascii_line`], applying element-level OpenType `element_features`.
+    pub(crate) fn ascii_line_with(
+        &mut self,
+        style: TextStyle,
+        scale: f32,
+        wrap_anywhere: bool,
+        element_features: &[([u8; 4], u16)],
+    ) -> Option<Rc<AsciiLine>> {
         let key = {
             let mut h = hash::KeyHasher::default();
-            (hash::text_hash("", &[], style, scale, None), wrap_anywhere).hash(&mut h);
+            (hash::text_hash("", &[], style, scale, None), wrap_anywhere, element_features).hash(&mut h);
             h.finish()
         };
         if let Some(m) = self.ascii.get(&key) { return m.clone(); }
         let sample: String = (0x21u8..0x7f).flat_map(|b| [b as char, ' ']).collect();
-        let base_in = TextInput { wrap_anywhere, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
+        let base_in = TextInput { wrap_anywhere, element_features, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain("", &[], style) };
         let l = self.layout_input(&TextInput { content: &sample, ..base_in }, scale, None, Alignment::Start, Keep::Owned);
         let empty = self.layout_input(&base_in, scale, None, Alignment::Start, Keep::Owned);
         let measured = (|| {
@@ -234,13 +246,13 @@ impl TextSystem {
             let words = &lazy.content[p.start..p.end];
             let spans: Vec<Span> = spans_in(&lazy.spans, p.start, p.end, &[], lazy.disjoint_spans).collect();
             let dir = if lazy.byte_order { TextDir::ByteOrder } else { TextDir::Fixed(p.flow) };
-            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: laid.hanging_indent, line_layouts: para_ll, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(words, &spans, lazy.style) };
+            let para_in = TextInput { shape_key: Some(p.key), text_indent: para_indent, hanging_indent: laid.hanging_indent, line_layouts: para_ll, element_features: &lazy.element_features, mono_tab_columns: lazy.mono_tab_columns, wrap_anywhere: lazy.wrap_anywhere, dir, ..TextInput::plain(words, &spans, lazy.style) };
             let l = self.layout_input(&para_in, lazy.scale, laid.max_width, laid.align, Keep::Owned);
             moved |= l.height() != p.height;
             (p.height, p.widths, p.layout, p.shaped) = (l.height(), [l.width(), l.full_width()], l, true);
             shaped_any = true;
         }
-        let (mut y, mut width, mut full_width) = (0.0f64, 0.0f32, 0.0f32);
+        let (mut y, mut width, mut full_width, mut line_offset) = (0.0f64, 0.0f32, 0.0f32, 0u32);
         for (k, p) in paragraphs.iter_mut().enumerate() {
             let want_frac = if p.shaped && p.layout.len() > 1 { (y - y.floor()) as f32 } else { 0.0 };
             if p.shaped && (want_frac - p.y_frac).abs() > 1e-5 {
@@ -253,6 +265,8 @@ impl TextSystem {
             }
             p.y = if want_frac != 0.0 { y.floor() as f32 } else { y.round() as f32 };
             p.y_frac = want_frac;
+            p.line_offset = line_offset;
+            line_offset = line_offset.saturating_add(flow::para_visual_lines(p).min(u32::MAX as usize) as u32);
             if p.shaped {
                 y += f64::from(p.height);
             } else {
@@ -308,7 +322,7 @@ fn split_run(lazy: &Lazy, max_width: Option<f32>, paragraphs: &[Paragraph], k: u
                 run = None;
                 let key = keying::run_key(&lazy.content, start, e, lazy.style_key, flow, lines, &lazy.spans, lazy.disjoint_spans);
                 let height = (f64::from(lines) * f64::from(h)) as f32;
-                out.push(Paragraph { start, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [widest, widest], pad: [0.0, 0.0], flow, key, isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines, run: true });
+                out.push(Paragraph { start, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [widest, widest], pad: [0.0, 0.0], flow, key, isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines, line_offset: 0, run: true });
                 y += f64::from(height);
             }
             continue;
@@ -317,7 +331,7 @@ fn split_run(lazy: &Lazy, max_width: Option<f32>, paragraphs: &[Paragraph], k: u
         (words, lazy.style_key, flow == Flow::Rtl, Block::Paragraph).hash(&mut hs);
         keying::hash_layout_spans(&lazy.spans, s, e, &[], lazy.disjoint_spans, &mut hs);
         let (height, w) = lazy.ascii.one_line(words, max_width, 0.0, true).unwrap_or((h, 0.0));
-        out.push(Paragraph { start: s, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [w, w], pad: [0.0, 0.0], flow, key: hs.finish(), isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines: 1, run: false });
+        out.push(Paragraph { start: s, end: e, y: y.round() as f32, y_frac: 0.0, height, widths: [w, w], pad: [0.0, 0.0], flow, key: hs.finish(), isolates: Box::default(), layout: r.layout.clone(), shaped: false, lines: 1, line_offset: 0, run: false });
         y += f64::from(height);
     }
     out

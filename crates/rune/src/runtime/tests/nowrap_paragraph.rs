@@ -2,7 +2,10 @@ use super::*;
 use crate::color::Color;
 use crate::el::{Align, col, text, text_input};
 use crate::text::{Span, TextFlow, TextLayout};
-use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle};
+use crate::{
+    Cx, Direction, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle,
+    VirtualSelectionAffinity, VirtualSelectionEndpoint,
+};
 
 const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
 const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
@@ -150,4 +153,82 @@ fn nowrap_by_line_end_aligned_gutter_uses_paragraph_layout_and_reuses_prefix() {
         panic!("still ParagraphLayout");
     };
     assert!((TextFlow::Paragraphs(pl1).height() - 401.0 * 20.0 * 2.0).abs() <= 1.0);
+}
+
+#[test]
+fn nowrap_rtl_short_line_virtual_selection_line_x_bounds_aligns_with_caret() {
+    struct RtlApp {
+        doc: String,
+    }
+    let doc = "שלום עולם שורה ארוכה מאוד שלא אמורה להישבר\nקצר\nשורה".to_owned();
+    let short_start = doc.find("קצר").unwrap();
+
+    fn view(s: &RtlApp, _: &mut Cx<RtlApp>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .key("root")
+            .size(640.0, 200.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .size(640.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(
+                        col()
+                            .key("list")
+                            .w_full()
+                            .growth(GrowthSpec::default())
+                            .selection_group(true)
+                            .virtual_rows(
+                                1,
+                                80.0,
+                                |_: &RtlApp, _| "row-0".into(),
+                                move |s, _| {
+                                    text(s.doc.clone())
+                                        .font(style)
+                                        .dir(Direction::Rtl)
+                                        .by_line()
+                                        .selectable(true)
+                                },
+                            ),
+                    ),
+            )
+    }
+
+    let mut rt = Runtime::new(RtlApp { doc }, view, (640.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.016);
+
+    let row_node = rt.tree.nodes.iter().find(|n| n.path.as_str() == "root/scroll/list/row-0").expect("row-0 node");
+    let TextLayout::Paragraphs(pl) = row_node.text_layout().expect("row-0 layout") else {
+        panic!("RTL nowrap by_line text must use ParagraphLayout");
+    };
+    let short_piece = TextFlow::Paragraphs(pl).piece_at(short_start);
+    assert!(short_piece.x > 10.0, "short RTL nowrap paragraph must shift right, got x={}", short_piece.x);
+
+    let long_ep = VirtualSelectionEndpoint::new("root/scroll/list", "row-0", "", 0);
+    let short_ep = VirtualSelectionEndpoint::new("root/scroll/list", "row-0", "", short_start);
+    let long_geo = rt
+        .virtual_selection_endpoint_geometry(&long_ep, VirtualSelectionAffinity::Downstream)
+        .ready()
+        .expect("long RTL line geometry");
+    let short_geo = rt
+        .virtual_selection_endpoint_geometry(&short_ep, VirtualSelectionAffinity::Downstream)
+        .ready()
+        .expect("short RTL line geometry");
+
+    assert!(short_geo.visible, "short RTL endpoint must be visible");
+    assert!(short_geo.line_rect[2] > 0.0, "short RTL line_rect must have positive width");
+    let caret_x = short_geo.caret_rect[0];
+    let line_x0 = short_geo.line_rect[0];
+    let line_x1 = short_geo.line_rect[0] + short_geo.line_rect[2];
+    assert!(
+        caret_x >= line_x0 - 2.0 && caret_x <= line_x1 + 2.0,
+        "short RTL nowrap line_rect [{line_x0}, {line_x1}] must align with caret x={caret_x}",
+    );
+    assert!(
+        line_x0 > long_geo.line_rect[0] + 10.0,
+        "short RTL line_rect.x ({line_x0}) must be shifted right of long line ({})",
+        long_geo.line_rect[0],
+    );
 }

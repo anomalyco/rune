@@ -214,3 +214,126 @@ fn nowrap_rtl_multiline_right_aligns_short_lines_to_widest_line() {
     let hit = pf.hit(pc.x0 as f32 - 2.0, (pc.y0 + pc.y1) as f32 * 0.5);
     assert!(hit.index >= short_start && hit.index <= short_start + "קצר".len());
 }
+
+fn glyph_ids_of(layout: &Layout<Ink>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::GlyphRun(gr) = item {
+                ids.extend(gr.glyphs().map(|g| g.id));
+            }
+        }
+    }
+    ids
+}
+
+#[test]
+fn lazy_paragraph_fill_preserves_element_features() {
+    let lines: Vec<String> = (0..200).map(|i| format!("0111 item {i:03}")).collect();
+    let content = lines.join("\n");
+    let line100 = &lines[100];
+    let line100_start = content.find(line100).unwrap();
+    let style = TextStyle::new(16.0, 400.0).lh(22.0);
+    let feat = [(*b"zero", 1u16), (*b"tnum", 1u16)];
+    let scale = 1.0;
+
+    for max_w in [None, Some(400.0)] {
+        let mut ts = mono_ts();
+        let mut spec = nowrap_input(&content, &[], style, false, TextDir::Fixed(Flow::Ltr));
+        spec.element_features = &feat;
+        let initial = ts.layout_text(&spec, true, scale, max_w, Alignment::Start, None);
+        let pl0 = as_paragraphs(&initial);
+        assert!(pl0.waiting(), "max_w={max_w:?}: 200-line input should defer interior ASCII lines");
+        assert!(
+            !pl0.paragraphs.iter().any(|p| p.shaped && p.start == line100_start),
+            "max_w={max_w:?}: line 100 must begin unshaped so fill_paragraphs shapes it lazily",
+        );
+
+        let (filled, _) = ts
+            .fill_paragraphs(pl0, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+            .expect("fill waiting paragraphs");
+        assert!(!filled.waiting());
+        assert_eq!(filled.paragraphs.len(), 200);
+
+        let mut ref_ts = mono_ts();
+        let eager_feat_in = TextInput { element_features: &feat, dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain(line100, &[], style) };
+        let eager_feat = ref_ts.layout_for_spec(&eager_feat_in, scale, max_w, Alignment::Start);
+        let eager_plain_in = TextInput { dir: TextDir::Fixed(Flow::Ltr), ..TextInput::plain(line100, &[], style) };
+        let eager_plain = ref_ts.layout_for_spec(&eager_plain_in, scale, max_w, Alignment::Start);
+
+        let lazy_p = &filled.paragraphs[100];
+        assert_eq!(
+            glyph_ids_of(&lazy_p.layout),
+            glyph_ids_of(&eager_feat),
+            "max_w={max_w:?}: lazily filled paragraph must preserve element_features glyph IDs",
+        );
+        assert!(
+            (lazy_p.widths[0] - eager_feat.width()).abs() <= 1e-3,
+            "max_w={max_w:?}: lazily filled width {} must match eager width {}",
+            lazy_p.widths[0],
+            eager_feat.width(),
+        );
+        assert_ne!(
+            glyph_ids_of(&lazy_p.layout),
+            glyph_ids_of(&eager_plain),
+            "max_w={max_w:?}: slashed zero feature must alter glyph IDs relative to plain shaping",
+        );
+        assert!(
+            lazy_p.widths[0] > eager_plain.width() + 0.5,
+            "max_w={max_w:?}: tabular numerals must widen '0111 item 100' (feat={}, plain={})",
+            lazy_p.widths[0],
+            eager_plain.width(),
+        );
+    }
+}
+
+#[test]
+fn paragraph_line_offset_and_visual_line_match_cumulative_counts() {
+    assert!(
+        std::mem::size_of::<Paragraph>() <= 88,
+        "line_offset must pack into Paragraph's existing alignment padding (size={})",
+        std::mem::size_of::<Paragraph>(),
+    );
+
+    let style = TextStyle::new(14.0, 400.0).lh(20.0).mono();
+    let wrapped_doc = "short\nthis line is intentionally long enough to soft wrap into multiple visual lines at narrow width\n\nfinal wrapped line with plenty of words to wrap again";
+    let mut ts = mono_ts();
+    let tl = ts.layout_text(&nowrap_input(wrapped_doc, &[], style, false, TextDir::Fixed(Flow::Ltr)), true, 1.0, Some(160.0), Alignment::Start, None);
+    let pl = as_paragraphs(&tl);
+    let flow = tl.view();
+
+    let mut expected = 0usize;
+    for (k, q) in pl.paragraphs.iter().enumerate() {
+        assert_eq!(pl.paragraph_line_offset(k), expected, "paragraph {k} line_offset mismatch");
+        let (vl, total) = flow.visual_line(q.start, Affinity::Downstream);
+        assert_eq!(vl, expected, "visual_line at paragraph {k} start");
+        assert_eq!(total, pl.paragraph_line_offset(pl.paragraphs.len()));
+        expected += flow::para_visual_lines(q);
+    }
+    assert_eq!(pl.paragraph_line_offset(pl.paragraphs.len()), expected);
+    assert!(expected > pl.paragraphs.len(), "wrapped fixture must span multiple visual lines");
+
+    // Deferred 200-line layout: offsets stay exact before and after fill_paragraphs.
+    let deferred_doc: String = (0..200).map(|i| format!("line {i:03}")).collect::<Vec<_>>().join("\n");
+    let tl_def = ts.layout_text(&nowrap_input(&deferred_doc, &[], style, false, TextDir::Fixed(Flow::Ltr)), true, 1.0, None, Alignment::Start, None);
+    let pl_def = as_paragraphs(&tl_def);
+    assert!(pl_def.waiting());
+    let mut acc = 0usize;
+    for (k, q) in pl_def.paragraphs.iter().enumerate() {
+        assert_eq!(pl_def.paragraph_line_offset(k), acc);
+        acc += flow::para_visual_lines(q);
+    }
+    assert_eq!(acc, 200);
+    assert_eq!(pl_def.paragraph_line_offset(pl_def.paragraphs.len()), 200);
+    let line100_at = deferred_doc.find("line 100").unwrap();
+    assert_eq!(tl_def.view().visual_line(line100_at, Affinity::Downstream), (100, 200));
+
+    let (filled, _) = ts
+        .fill_paragraphs(pl_def, std::time::Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY)
+        .expect("fill deferred paragraphs");
+    assert_eq!(filled.paragraphs.len(), 200);
+    for k in 0..=200 {
+        assert_eq!(filled.paragraph_line_offset(k), k);
+    }
+    assert_eq!(TextFlow::Paragraphs(&filled).visual_line(line100_at, Affinity::Downstream), (100, 200));
+}

@@ -142,10 +142,20 @@ impl ParagraphLayout {
         self.lazy.as_deref().filter(|_| self.align == Alignment::Start).map(|l| &*l.ascii)
     }
 
+    /// Total visual line count across all paragraphs in this layout.
+    #[inline]
+    pub(super) fn total_visual_lines(&self) -> usize {
+        self.paragraphs.last().map_or(0, |q| q.line_offset as usize + flow::para_visual_lines(q))
+    }
+
     /// 0-based visual line index where paragraph `index` begins within this document.
     #[doc(hidden)]
+    #[inline]
     pub fn paragraph_line_offset(&self, index: usize) -> usize {
-        self.paragraphs[..index.min(self.paragraphs.len())].iter().map(flow::para_visual_lines).sum()
+        match self.paragraphs.get(index) {
+            Some(q) => q.line_offset as usize,
+            None => self.total_visual_lines(),
+        }
     }
 
     /// Widest line width (device px) when this layout is unwrapped (`max_width.is_none()`),
@@ -212,6 +222,8 @@ pub struct Paragraph {
     /// How many lines of the text it holds: more than one for a run of waiting lines, which a
     /// long paste keeps as one record so its frame doesn't touch every line.
     pub lines: u32,
+    /// Cumulative 0-based visual line index where this paragraph begins (packs into alignment pad).
+    pub(super) line_offset: u32,
     /// A run as keying found it, keyed by its bytes: a fill takes it apart into its lines first.
     pub(super) run: bool,
 }

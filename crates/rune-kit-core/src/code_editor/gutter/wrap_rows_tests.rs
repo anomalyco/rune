@@ -1,5 +1,8 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use rune::text::{RichLayoutOptions, measure_lines_with};
-use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle};
+use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, el};
 
 use super::wrap_rows::take_measured_logical_lines;
 use super::{GutterOptions, GutterPlan, visual_rows_per_logical_line};
@@ -257,4 +260,100 @@ fn gutter_plan_with_folds_and_code_editor_gutter_stay_aligned() {
             input.rect[3],
         );
     }
+}
+
+#[test]
+fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
+    std::thread::spawn(|| {
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+        let line = "alpha beta gamma delta epsilon";
+        let options = RichLayoutOptions::default();
+
+        let mut lo = 10.0f32;
+        let mut hi = 600.0f32;
+        assert!(measure_lines_with(line, style, Some(lo), options).len() >= 2);
+        assert_eq!(measure_lines_with(line, style, Some(hi), options).len(), 1);
+        for _ in 0..32 {
+            let mid = 0.5 * (lo + hi);
+            if measure_lines_with(line, style, Some(mid), options).len() >= 2 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert!(hi - lo < 0.5, "straddling widths must be within 0.5 pt (lo={lo}, hi={hi})");
+
+        let doc = format!("{line}\nshort");
+        let rows_narrow = visual_rows_per_logical_line(&doc, 2, style, lo, false, None);
+        let rows_wide = visual_rows_per_logical_line(&doc, 2, style, hi, false, None);
+        let rows_narrow_again = visual_rows_per_logical_line(&doc, 2, style, lo, false, None);
+
+        assert_eq!(&*rows_narrow, &reference_rows(&doc, 2, style, lo, false, None));
+        assert_eq!(&*rows_wide, &reference_rows(&doc, 2, style, hi, false, None));
+        assert_eq!(&*rows_narrow_again, &*rows_narrow);
+        assert!(rows_narrow[0] >= 2, "narrow width {lo} must wrap, got {rows_narrow:?}");
+        assert_eq!(rows_wide[0], 1, "wide width {hi} must stay on 1 row, got {rows_wide:?}");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn wrap_rows_cache_enforces_budget_across_configs_and_invalidates_on_font_epoch() {
+    std::thread::spawn(|| {
+        // 1. Cross-config budget cap holds even when many widths are populated inside one commit.
+        struct BudgetApp {
+            doc: String,
+            slot: Rc<RefCell<Option<Rc<RefCell<super::GutterCaches>>>>>,
+        }
+        fn view(s: &BudgetApp, _: &mut Cx<BudgetApp>) -> El {
+            let k = Kit::neutral(true);
+            for i in 0..8usize {
+                let w = 120.0 + i as f32;
+                let _ = visual_rows_per_logical_line(&s.doc, 4000, k.ty.mono, w, false, None);
+            }
+            *s.slot.borrow_mut() = Some(super::gutter_caches_slot());
+            el()
+        }
+        let doc = std::iter::repeat_n("a", 4000).collect::<Vec<_>>().join("\n");
+        let cap = Rc::new(RefCell::new(None));
+        let mut rt = Runtime::new(
+            BudgetApp { doc, slot: Rc::clone(&cap) },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let slot = cap.borrow().clone().expect("gutter cache slot");
+        let used = slot.borrow().wrap_rows_bytes();
+        assert!(used > 0, "expected wrap_rows cache to hold recent config");
+        assert!(
+            used <= super::wrap_rows::WRAP_ROWS_BUDGET,
+            "wrap_rows cache exceeded WRAP_ROWS_BUDGET across configs: {used} > {}",
+            super::wrap_rows::WRAP_ROWS_BUDGET,
+        );
+        drop(rt);
+
+        // 2. Advancing font_epoch invalidates cached wrap_rows entries for the same config.
+        let k = Kit::neutral(true);
+        let style = k.ty.mono;
+        let sample = build_fixture(12).join("\n");
+        let r0 = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
+        take_measured_logical_lines();
+        let _hit = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
+        assert_eq!(take_measured_logical_lines(), 0, "same font_epoch hits cache");
+
+        let _fonts = rune::text::with_families("Inter", "IBM Plex Mono");
+        let r1 = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
+        assert_eq!(
+            take_measured_logical_lines(),
+            12,
+            "advancing font_epoch must re-measure instead of returning stale rows",
+        );
+        assert_eq!(&*r1, &reference_rows(&sample, 12, style, 160.0, false, None));
+        assert_eq!(r0.len(), r1.len());
+    })
+    .join()
+    .unwrap();
 }

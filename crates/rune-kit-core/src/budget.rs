@@ -358,6 +358,39 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         removed
     }
 
+    /// Evicts the least-recently-used entries other than `keep` (regardless of commit age) until
+    /// total tracked bytes are at or below `max_bytes`.
+    #[cfg(feature = "studio")]
+    pub(crate) fn evict_lru_to(&mut self, max_bytes: usize, keep: &K) {
+        if self.bytes <= max_bytes {
+            return;
+        }
+        let mut candidates: Vec<(u64, usize)> = self
+            .map
+            .iter()
+            .filter(|&(k, _)| k != keep)
+            .map(|(_, s)| (s.used, s.bytes))
+            .collect();
+        candidates.sort_unstable();
+        let mut bytes = self.bytes;
+        let mut last = None;
+        for (used, b) in candidates {
+            if bytes <= max_bytes {
+                break;
+            }
+            bytes = bytes.saturating_sub(b);
+            last = Some(used);
+        }
+        let Some(last) = last else { return };
+        let before = self.map.len();
+        self.map.retain(|k, s| k == keep || s.used > last);
+        self.bytes = self.map.values().map(|s| s.bytes).sum();
+        if self.map.len() < before {
+            self.evict_exhausted_commit = 0;
+            self.shrink_sparse();
+        }
+        self.sync_gauge();
+    }
 }
 
 #[cfg(test)]

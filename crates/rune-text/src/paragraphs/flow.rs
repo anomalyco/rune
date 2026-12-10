@@ -311,17 +311,9 @@ impl<'a> TextFlow<'a> {
                     return (0, 1);
                 }
                 let p = self.piece_at(at);
-                let mut before = 0usize;
-                let mut total = 0usize;
-                for (k, q) in pl.paragraphs.iter().enumerate() {
-                    let count = para_visual_lines(q);
-                    if k < p.index {
-                        before += count;
-                    }
-                    total += count;
-                }
+                let before = pl.paragraph_line_offset(p.index);
+                let total = pl.total_visual_lines().max(1);
                 let local = para_local_line(pl, &p, at, side);
-                let total = total.max(1);
                 ((before + local).min(total - 1), total)
             }
         }

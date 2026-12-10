@@ -118,7 +118,7 @@ fn line_x_bounds(flow: TextFlow<'_>, byte: usize, affinity: parley::Affinity) ->
             }
             let line = find_line_for_cursor(p.layout, p.shaped(byte), affinity)?;
             let m = line.metrics();
-            let x0 = m.inline_min_coord + m.offset;
+            let x0 = p.x + m.inline_min_coord + m.offset;
             Some((x0, x0 + m.advance.max(0.0)))
         }
     }
