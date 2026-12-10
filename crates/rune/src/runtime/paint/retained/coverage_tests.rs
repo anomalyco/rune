@@ -311,6 +311,7 @@ fn direct_leaf_band_omission_inside_small_populated_range_shrinks_proven_interva
             shown: [10.0, 150.0],
             shown_x: [10.0, 210.0],
             text_fades: false,
+            loop_vis: true,
             input_caret: None,
             caret: None,
             selected_ink: None,
