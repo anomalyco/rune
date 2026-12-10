@@ -538,7 +538,7 @@ fn text_quads_rest_evicts_offscreen_and_stale_pieces_and_enforces_idle_cap() {
     }
 
     // Idle cap: even if > IDLE_TEXT_QUAD_BYTES of visible nodes are cached, idle rest bounds it.
-    let big = vec![sample; 1024]; // ~57 KiB per entry
+    let big = vec![sample; 1024]; // ~40 KiB per entry (24 B quad + 16 B extra_uv)
     for i in 10..40u64 {
         tq.insert(NodeId(i), 0, layout_id, meta, true, &big, &[(0, 1024)]);
     }
@@ -553,5 +553,367 @@ fn text_quads_rest_evicts_offscreen_and_stale_pieces_and_enforces_idle_cap() {
     assert_eq!(tq.bytes(), 0);
     if procwatch::gauges_enabled() {
         assert_eq!(tq.gauge_bytes(), 0);
+    }
+}
+
+fn make_glyph(
+    rect: [f32; 4],
+    fill: [f32; 4],
+    coverage: f32,
+    page: u16,
+    lcd: bool,
+    uv: [f32; 4],
+) -> Instance {
+    Instance {
+        rect,
+        radii: [lcd as u8 as f32, 0.0, 0.0, 0.0],
+        fill,
+        border: [0.0; 4],
+        params: [0.0, KIND_GLYPH, page as f32, coverage],
+        uv,
+        clip: [0.0, 0.0, 500.0, 500.0],
+        fade: [0; 4],
+    }
+}
+
+fn meta_for(key: u64, origin: [f32; 2], instances: &[Instance]) -> QuadMeta {
+    let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for inst in instances {
+        let (x0, y0) = (inst.rect[0], inst.rect[1]);
+        let (x1, y1) = (x0 + inst.rect[2], y0 + inst.rect[3]);
+        cull = [cull[0].min(x1), cull[1].min(y1), cull[2].max(x0), cull[3].max(y0)];
+        bounds = [bounds[0].min(x0), bounds[1].min(y0), bounds[2].max(x1), bounds[3].max(y1)];
+    }
+    QuadMeta {
+        key,
+        origin,
+        cull,
+        bounds,
+        margin: 40.0,
+        lead: [0.0, 0.0],
+        ltr_unindented: true,
+    }
+}
+
+fn assert_instance_bits_eq(actual: &Instance, expected: &Instance, ctx: &str) {
+    assert_eq!(actual.rect.map(f32::to_bits), expected.rect.map(f32::to_bits), "{ctx}: rect");
+    assert_eq!(actual.radii.map(f32::to_bits), expected.radii.map(f32::to_bits), "{ctx}: radii");
+    assert_eq!(actual.fill.map(f32::to_bits), expected.fill.map(f32::to_bits), "{ctx}: fill");
+    assert_eq!(actual.border.map(f32::to_bits), expected.border.map(f32::to_bits), "{ctx}: border");
+    assert_eq!(actual.params.map(f32::to_bits), expected.params.map(f32::to_bits), "{ctx}: params");
+    assert_eq!(actual.uv.map(f32::to_bits), expected.uv.map(f32::to_bits), "{ctx}: uv");
+    assert_eq!(actual.clip.map(f32::to_bits), expected.clip.map(f32::to_bits), "{ctx}: clip");
+    assert_eq!(actual.fade, expected.fade, "{ctx}: fade");
+}
+
+fn exact_live_bytes(tq: &TextQuads) -> usize {
+    tq.entries.values().map(Entry::heap_bytes).sum()
+}
+
+fn side_lens(tq: &TextQuads, node: NodeId, piece: usize) -> Option<(usize, usize)> {
+    tq.entries
+        .get(&(node, piece))
+        .map(|e| (e.extra_styles.len(), e.extra_uvs.len()))
+}
+
+#[test]
+fn compact_glyph_quad_layout_and_bit_exact_roundtrip() {
+    assert_eq!(size_of::<GlyphQuad>(), 24);
+    assert_eq!(size_of::<QuadStyle>(), 20);
+    assert_eq!(MAX_TEXT_QUAD_BYTES, 2 << 20);
+    assert_eq!(ACTIVE_SOFT_TEXT_QUAD_BYTES, 1 << 20);
+    assert_eq!(IDLE_TEXT_QUAD_BYTES, 512 << 10);
+
+    let layout_id = LayoutId::default();
+    let clip = [0.0, 0.0, 500.0, 500.0];
+    let fade = [11u32, 22, 33, 44];
+    let mut tq = TextQuads::new();
+
+    // 1. Single-color paragraph with integer UVs (including u16::MAX, -0.0 fill, lcd false/true):
+    //    zero extra_styles and zero extra_uvs allocations.
+    let single_src = vec![
+        make_glyph([10.0, 20.0, 8.0, 12.0], [1.0, -0.0, 0.25, 1.0], 1.15, 0, false, [0.0, 0.0, 0.0, 0.0]),
+        make_glyph([20.0, 20.0, 8.0, 12.0], [1.0, -0.0, 0.25, 1.0], 1.15, 3, true, [128.0, 2047.0, 0.0, 0.0]),
+        make_glyph(
+            [30.0, 20.0, 8.0, 12.0],
+            [1.0, -0.0, 0.25, 1.0],
+            1.15,
+            u16::MAX,
+            false,
+            [u16::MAX as f32, u16::MAX as f32, 0.0, 0.0],
+        ),
+    ];
+    let single_meta = meta_for(1, [10.0, 20.0], &single_src);
+    tq.insert(NodeId(1), 0, layout_id, single_meta, true, &single_src, &[(0, 10)]);
+    assert_eq!(side_lens(&tq, NodeId(1), 0), Some((0, 0)));
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+
+    let mut out = Vec::new();
+    let mut cycles = keep::cycle::CyclePaint::default();
+    let cached = tq.get(NodeId(1), 0, layout_id, 1, [10.0, 20.0], clip, 1.0, 1.0).unwrap();
+    assert_eq!(cached.emit_into(&mut out, &mut cycles, clip, fade), single_src.len());
+    for (i, (got, want)) in out.iter().zip(&single_src).enumerate() {
+        let mut expected = *want;
+        expected.clip = clip;
+        expected.fade = fade;
+        assert_instance_bits_eq(got, &expected, &format!("single[{i}]"));
+    }
+
+    // Translated & partially clipped emission also matches bit-for-bit.
+    out.clear();
+    let sub_clip = [23.0, 15.0, 36.0, 40.0];
+    let cached = tq.get(NodeId(1), 0, layout_id, 1, [14.0, 17.0], sub_clip, 1.0, 1.0).unwrap();
+    assert_eq!(cached.delta, [4.0, -3.0]);
+    assert_eq!(cached.emit_into(&mut out, &mut cycles, sub_clip, fade), 2);
+    for (got, want) in out.iter().zip(&single_src[1..]) {
+        let mut expected = *want;
+        expected.rect[0] += 4.0;
+        expected.rect[1] -= 3.0;
+        expected.clip = sub_clip;
+        expected.fade = fade;
+        assert_instance_bits_eq(got, &expected, "single-clipped");
+    }
+
+    // 2. Multi-color (> STYLE_MAP_THRESHOLD) including +0.0 vs -0.0 fill and differing coverage.
+    let mut multi_src = vec![
+        make_glyph([10.0, 20.0, 8.0, 12.0], [0.0, 0.0, 0.0, 1.0], 1.0, 0, false, [4.0, 8.0, 0.0, 0.0]),
+        make_glyph([20.0, 20.0, 8.0, 12.0], [-0.0, 0.0, 0.0, 1.0], 1.0, 0, true, [12.0, 8.0, 0.0, 0.0]),
+        make_glyph([30.0, 20.0, 8.0, 12.0], [0.0, 0.0, 0.0, 1.0], 1.25, 1, false, [20.0, 8.0, 0.0, 0.0]),
+    ];
+    for i in 1..=12u16 {
+        let fill = [i as f32 / 16.0, 0.5, 0.25, 1.0];
+        multi_src.push(make_glyph(
+            [40.0 + i as f32 * 10.0, 20.0, 8.0, 12.0],
+            fill,
+            1.0 + i as f32 * 0.05,
+            i % 4,
+            i % 2 == 1,
+            [i as f32 * 8.0, 16.0, 0.0, 0.0],
+        ));
+    }
+    multi_src.push(multi_src[0]);
+    multi_src.push(multi_src[5]);
+    let multi_meta = meta_for(2, [10.0, 20.0], &multi_src);
+    tq.insert(NodeId(2), 0, layout_id, multi_meta, true, &multi_src, &[(0, 16)]);
+    assert_eq!(side_lens(&tq, NodeId(2), 0), Some((14, 0)));
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+
+    out.clear();
+    let cached = tq.get(NodeId(2), 0, layout_id, 2, [10.0, 20.0], clip, 1.0, 1.0).unwrap();
+    assert_eq!(cached.emit_into(&mut out, &mut cycles, clip, fade), multi_src.len());
+    for (i, (got, want)) in out.iter().zip(&multi_src).enumerate() {
+        let mut expected = *want;
+        expected.clip = clip;
+        expected.fade = fade;
+        assert_instance_bits_eq(got, &expected, &format!("multi[{i}]"));
+    }
+
+    // 3. Fallback extra_uvs for fractional, negative, -0.0, > u16::MAX, and non-zero uv[2..4].
+    let uv_cases: [[f32; 4]; 9] = [
+        [10.0, 20.0, 0.0, 0.0],           // inline
+        [12.5, 34.25, 0.0, 0.0],          // fractional -> extra
+        [-1.0, 4.0, 0.0, 0.0],            // negative -> extra
+        [-0.0, 0.0, 0.0, 0.0],            // -0.0 in uv[0] -> extra
+        [0.0, -0.0, 0.0, 0.0],            // -0.0 in uv[1] -> extra
+        [0.0, 0.0, -0.0, 0.0],            // -0.0 in uv[2] -> extra
+        [65536.0, 70000.0, 0.0, 0.0],     // > u16::MAX -> extra
+        [16.0, 32.0, 8.0, 12.0],          // non-zero uv[2..4] -> extra
+        [u16::MAX as f32, 0.0, 0.0, 0.0], // inline
+    ];
+    let uv_src: Vec<Instance> = uv_cases
+        .iter()
+        .enumerate()
+        .map(|(i, &uv)| {
+            make_glyph(
+                [10.0 + i as f32 * 10.0, 20.0, 8.0, 12.0],
+                [0.8, 0.7, 0.6, 1.0],
+                1.0,
+                (i % 3) as u16,
+                i % 2 == 1,
+                uv,
+            )
+        })
+        .collect();
+    let uv_meta = meta_for(3, [10.0, 20.0], &uv_src);
+    tq.insert(NodeId(3), 0, layout_id, uv_meta, true, &uv_src, &[(0, 9)]);
+    assert_eq!(side_lens(&tq, NodeId(3), 0), Some((0, 7)));
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), tq.retained_bytes());
+    }
+
+    out.clear();
+    let cached = tq.get(NodeId(3), 0, layout_id, 3, [10.0, 20.0], clip, 1.0, 1.0).unwrap();
+    assert_eq!(cached.emit_into(&mut out, &mut cycles, clip, fade), uv_src.len());
+    for (i, (got, want)) in out.iter().zip(&uv_src).enumerate() {
+        let mut expected = *want;
+        expected.clip = clip;
+        expected.fade = fade;
+        assert_instance_bits_eq(got, &expected, &format!("uv[{i}]"));
+    }
+}
+
+#[test]
+fn text_quads_style_overflow_guard_skips_cleanly_without_corrupting_meta() {
+    let layout_id = LayoutId::default();
+    let clip = [0.0, 0.0, 500.0, 500.0];
+    let fade = [0u32; 4];
+    let mut tq = TextQuads::new();
+
+    // Boundary: 16,384 distinct styles (base_style + 16,383 extra_styles = MAX_EXTRA_STYLES).
+    // Final glyph exercises max style_idx (0x3FFF) + lcd (bit 14) + extra_uv (bit 15) = 0xFFFF.
+    let mut boundary: Vec<Instance> = (0..=MAX_EXTRA_STYLES)
+        .map(|i| {
+            let is_last = i == MAX_EXTRA_STYLES;
+            make_glyph(
+                [10.0, 20.0, 8.0, 12.0],
+                [i as f32, 0.25, 0.5, 1.0],
+                1.0,
+                if is_last { 5 } else { 0 },
+                is_last,
+                if is_last { [12.5, 34.5, 8.0, 12.0] } else { [4.0, 8.0, 0.0, 0.0] },
+            )
+        })
+        .collect();
+    let meta = meta_for(77, [10.0, 20.0], &boundary);
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &boundary, &[(0, 16)]);
+    assert_eq!(tq.len(), 1);
+    assert_eq!(side_lens(&tq, NodeId(1), 0), Some((MAX_EXTRA_STYLES, 1)));
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+
+    let mut out = Vec::new();
+    let mut cycles = keep::cycle::CyclePaint::default();
+    let cached = tq.get(NodeId(1), 0, layout_id, 77, [10.0, 20.0], clip, 1.0, 1.0).unwrap();
+    assert_eq!(cached.emit_into(&mut out, &mut cycles, clip, fade), boundary.len());
+    for idx in [0usize, 1, 7, 8, 9, MAX_EXTRA_STYLES / 2, MAX_EXTRA_STYLES] {
+        assert_instance_bits_eq(&out[idx], &boundary[idx], &format!("boundary[{idx}]"));
+    }
+
+    // Overflow: 16,385 distinct styles (16,384 extra) on a fresh slot skips cleanly.
+    boundary.push(make_glyph(
+        [10.0, 20.0, 8.0, 12.0],
+        [(MAX_EXTRA_STYLES + 1) as f32, 0.25, 0.5, 1.0],
+        1.0,
+        0,
+        false,
+        [4.0, 8.0, 0.0, 0.0],
+    ));
+    let bytes_before = tq.bytes();
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &boundary, &[(0, 16)]);
+    assert_eq!(tq.len(), 1);
+    assert!(tq.get(NodeId(2), 0, layout_id, 77, [10.0, 20.0], clip, 1.0, 1.0).is_none());
+    assert_eq!(tq.bytes(), bytes_before);
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+
+    // Overflow overwriting an existing cached slot removes the stale entry with zero drift.
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &boundary, &[(0, 16)]);
+    assert_eq!(tq.len(), 0);
+    assert_eq!(tq.bytes(), 0);
+    assert_eq!(exact_live_bytes(&tq), 0);
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), tq.retained_bytes());
+    }
+}
+
+#[test]
+fn text_quads_active_trim_unused_shrinks_slack_drops_stale_pieces_and_evicts_offscreen_to_soft_cap() {
+    let sample = make_glyph([20.0, 30.0, 8.0, 12.0], [1.0; 4], 1.0, 0, false, [4.0, 8.0, 0.0, 0.0]);
+    let meta = meta_for(11, [20.0, 30.0], &[sample]);
+    let clip = [0.0, 0.0, 200.0, 200.0];
+    let layout_id = LayoutId::default();
+    let mut tq = TextQuads::new();
+
+    // Frame 1: slack nodes (1 & 2), multi-piece nodes (3, 4, 5), and soon-unmounted node (6).
+    tq.begin_frame();
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    tq.insert(NodeId(1), 0, layout_id, meta, true, &[sample; 7], &[(0, 7)]); // 56% slack > 25%
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 16], &[(0, 16)]);
+    tq.insert(NodeId(2), 0, layout_id, meta, true, &[sample; 13], &[(0, 13)]); // 18.75% slack <= 25%
+    tq.insert(NodeId(3), 0, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    tq.insert(NodeId(4), 0, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    tq.insert(NodeId(4), 1, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    tq.insert(NodeId(5), 1, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+    tq.insert(NodeId(6), 0, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+
+    // Advance past ACTIVE_STALE_PIECE_FRAMES (16) and paint node 3's newer piece 1.
+    for _ in 0..20 {
+        tq.begin_frame();
+    }
+    tq.insert(NodeId(3), 1, layout_id, meta, true, &[sample; 8], &[(0, 8)]);
+
+    // Active trim: nodes 1..=5 mounted (6 unmounted); nodes 1, 2, 3, 5 seen (4 offscreen).
+    tq.trim_unused(
+        |id| (1..=5).contains(&id.0),
+        |id| matches!(id.0, 1 | 2 | 3 | 5),
+    );
+    assert_eq!(tq.instance_ptr_and_cap(NodeId(1), 0).unwrap().1, 7, ">25% Vec slack shrunk");
+    assert_eq!(tq.instance_ptr_and_cap(NodeId(2), 0).unwrap().1, 16, "<=25% Vec slack preserved");
+    assert!(tq.get(NodeId(3), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_none(), "stale superseded piece dropped");
+    assert!(tq.get(NodeId(3), 1, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(), "active piece kept");
+    assert!(tq.get(NodeId(4), 1, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_none(), "stale offscreen piece>0 dropped");
+    assert!(tq.get(NodeId(4), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(), "offscreen piece 0 kept under 1 MiB");
+    assert!(tq.get(NodeId(5), 1, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(), "seen PaintKeep piece>0 kept");
+    assert!(tq.get(NodeId(6), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_none(), "unmounted node dropped");
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+
+    // Offscreen LRU eviction down to ACTIVE_SOFT_TEXT_QUAD_BYTES (1 MiB) while keeping seen warm.
+    tq.clear();
+    let chunk = vec![sample; 1024]; // ~24.8 KiB per entry
+    for i in 100..116u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &chunk, &[(0, 1024)]);
+    }
+    for i in 200..244u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &chunk, &[(0, 1024)]);
+    }
+    // Bump NodeId(200) to newest stamp so LRU evicts 201.. before 200.
+    assert!(tq.get(NodeId(200), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some());
+    assert!(tq.bytes() > ACTIVE_SOFT_TEXT_QUAD_BYTES);
+    assert!(tq.bytes() <= MAX_TEXT_QUAD_BYTES);
+
+    tq.trim_unused(|_| true, |id| (100..116).contains(&id.0));
+    assert!(
+        tq.bytes() <= ACTIVE_SOFT_TEXT_QUAD_BYTES,
+        "active trim must cap offscreen bytes to 1 MiB, got {}",
+        tq.bytes()
+    );
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), tq.retained_bytes());
+    }
+    for i in 100..116u64 {
+        assert!(
+            tq.get(NodeId(i), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(),
+            "seen node {i} must stay warm"
+        );
+    }
+    assert!(
+        tq.get(NodeId(201), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_none(),
+        "oldest unseen offscreen node must evict first"
+    );
+    assert!(
+        tq.get(NodeId(200), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(),
+        "recently touched unseen node must survive ahead of older offscreen entries"
+    );
+    assert!(
+        tq.get(NodeId(243), 0, layout_id, 11, [20.0, 30.0], clip, 1.0, 1.0).is_some(),
+        "newest unseen offscreen node must survive within 1 MiB budget"
+    );
+
+    // If seen entries alone exceed ACTIVE_SOFT_TEXT_QUAD_BYTES, trim_unused evicts all unseen
+    // entries while preserving every seen entry.
+    tq.clear();
+    for i in 300..348u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &chunk, &[(0, 1024)]);
+    }
+    for i in 400..404u64 {
+        tq.insert(NodeId(i), 0, layout_id, meta, true, &chunk, &[(0, 1024)]);
+    }
+    tq.trim_unused(|_| true, |id| (300..348).contains(&id.0));
+    assert_eq!(tq.len(), 48, "all 48 seen entries survive while all 4 unseen entries evict");
+    assert!(tq.bytes() > ACTIVE_SOFT_TEXT_QUAD_BYTES);
+    assert_eq!(tq.bytes(), exact_live_bytes(&tq));
+    if procwatch::gauges_enabled() {
+        assert_eq!(tq.gauge_bytes(), tq.retained_bytes());
     }
 }
