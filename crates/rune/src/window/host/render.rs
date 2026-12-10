@@ -303,7 +303,8 @@ pub(super) fn prepare_window_render(
         // `plan`, even when only a loop asked for it (the step has run; the frame draws it whole).
         let swap = l.surface.as_ref().map_or(0, crate::window::surface::configure::generation);
         let atlas = damage::GlyphAtlas::of(&rt.text.atlas);
-        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color(), swap, atlas) {
+        let fade_stops = rt.fade_stops();
+        let loop_ok = looped.is_none_or(|p| match l.damage.can_patch_loop(renderer.last_instances(), &rt.instances, p, size, rt.clear_color(), swap, atlas, fade_stops) {
             Ok(()) => true,
             Err(why) => { profile.set_loop_why(why); false }
         });
@@ -316,7 +317,7 @@ pub(super) fn prepare_window_render(
         if let Some(present) = armed {
             (Some(present), None)
         } else {
-            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, whole.is_none(), dirty_images.as_rects());
+            let planned = l.damage.plan_with_images(renderer.last_instances(), &rt.instances, size, rt.clear_color(), swap, atlas, fade_stops, whole.is_none(), dirty_images.as_rects());
             match planned.plan {
                 damage::Plan::All(why) => { let r = whole.unwrap_or(why); profile.set_whole_why(r); (None, Some(r)) }
                 damage::Plan::Part { draw, present } => {

@@ -87,8 +87,8 @@ fn static_opaque_sheet_keeps_flinging_grid_on_partial_damage_and_excludes_sheet_
     let mut dmg = Damage::default();
     let clear = [0.0, 0.0, 0.0, 1.0];
     let atlas = GlyphAtlas::default();
-    assert!(matches!(dmg.plan_with(None, &frame_a, size, clear, 1, atlas, true, false), Plan::All(_)));
-    let plan = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, true, false);
+    assert!(matches!(dmg.plan_with(None, &frame_a, size, clear, 1, atlas, [0.0; 2], true, false), Plan::All(_)));
+    let plan = dmg.plan_with(Some(&frame_a), &frame_b, size, clear, 1, atlas, [0.0; 2], true, false);
     let Plan::Part { draw, present } = plan else {
         panic!("flinging grid behind static opaque sheet must stay on Plan::Part, got {plan:?}");
     };
@@ -114,8 +114,8 @@ fn static_opaque_sheet_keeps_flinging_grid_on_partial_damage_and_excludes_sheet_
     let card_a = build_scene(0.0, 16, card, 256);
     let card_b = build_scene(64.0, 16, card, 256);
     let mut card_dmg = Damage::default();
-    assert!(matches!(card_dmg.plan_with(None, &card_a, size, clear, 1, atlas, true, false), Plan::All(_)));
-    let card_plan = card_dmg.plan_with(Some(&card_a), &card_b, size, clear, 1, atlas, true, false);
+    assert!(matches!(card_dmg.plan_with(None, &card_a, size, clear, 1, atlas, [0.0; 2], true, false), Plan::All(_)));
+    let card_plan = card_dmg.plan_with(Some(&card_a), &card_b, size, clear, 1, atlas, [0.0; 2], true, false);
     let Plan::Part { present: card_present, .. } = card_plan else {
         panic!("912 px static opaque card must narrow background fling to Plan::Part, got {card_plan:?}");
     };
@@ -168,10 +168,10 @@ fn fullscreen_opaque_modal_collapses_hidden_background_fling_even_with_new_glyph
     let b = build_scene(120.0, 16, fullscreen, 120);
     let mut dmg = Damage::default();
     let clear = [0.0, 0.0, 0.0, 1.0];
-    assert!(matches!(dmg.plan_with(None, &a, size, clear, 1, GlyphAtlas::default(), true, false), Plan::All(_)));
+    assert!(matches!(dmg.plan_with(None, &a, size, clear, 1, GlyphAtlas::default(), [0.0; 2], true, false), Plan::All(_)));
     // Hidden grid rasterized a fresh glyph (`rasterized` bumped from 0 -> 1): suffix glyphs are unaffected.
     let atlas_new_glyph = GlyphAtlas { resets: 0, rasterized: 1, dirty_rows: true, pending_fills: false };
-    let plan = dmg.plan_with(Some(&a), &b, size, clear, 1, atlas_new_glyph, true, false);
+    let plan = dmg.plan_with(Some(&a), &b, size, clear, 1, atlas_new_glyph, [0.0; 2], true, false);
     assert_eq!(
         plan,
         Plan::Part { draw: vec![[0, 0, 1, 1]], present: vec![[0, 0, 1, 1]] },
@@ -218,9 +218,9 @@ fn suffix_occlusion_bails_safely_on_translucent_blur_effect_open_layer_and_inpla
     // 5. In-place glyph atlas overwrite (`dirty_rows && rasterized == prev_rasterized`) disables suffix occlusion.
     let (oa, ob) = (build_scene(0.0, 16, opaque_sheet, 64), build_scene(48.0, 16, opaque_sheet, 64));
     let mut dmg = Damage::default();
-    assert!(matches!(dmg.plan_with(None, &oa, size, clear, 1, GlyphAtlas::default(), true, false), Plan::All(_)));
+    assert!(matches!(dmg.plan_with(None, &oa, size, clear, 1, GlyphAtlas::default(), [0.0; 2], true, false), Plan::All(_)));
     let inplace_atlas = GlyphAtlas { resets: 0, rasterized: 0, dirty_rows: true, pending_fills: false };
-    assert!(matches!(dmg.plan_with(Some(&oa), &ob, size, clear, 1, inplace_atlas, true, false), Plan::All(_)));
+    assert!(matches!(dmg.plan_with(Some(&oa), &ob, size, clear, 1, inplace_atlas, [0.0; 2], true, false), Plan::All(_)));
 }
 
 #[test]

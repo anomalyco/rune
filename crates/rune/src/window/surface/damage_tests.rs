@@ -3,9 +3,9 @@ use super::*;
 #[derive(Default)] struct TrackedDamage { inner: Damage, last: Option<Vec<Instance>> }
 #[allow(clippy::too_many_arguments)] impl TrackedDamage {
     fn plan(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool) -> Plan { self.plan_with(i, s, c, sw, a, ip, whole_frames()) }
-    fn plan_with(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool, w: bool) -> Plan { let p = self.inner.plan_with(self.last.as_deref(), i, s, c, sw, a, ip, w); if s.0 > 0 && s.1 > 0 { self.last = Some(i.to_vec()); } p }
-    fn can_patch_loop(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas) -> Result<(), &'static str> { self.inner.can_patch_loop(self.last.as_deref(), i, p, s, c, sw, a) }
-    fn can_patch_loop_with(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, w: bool) -> Result<(), &'static str> { self.inner.can_patch_loop_with(self.last.as_deref(), i, p, s, c, sw, a, w) }
+    fn plan_with(&mut self, i: &[Instance], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, ip: bool, w: bool) -> Plan { let p = self.inner.plan_with(self.last.as_deref(), i, s, c, sw, a, [0.0; 2], ip, w); if s.0 > 0 && s.1 > 0 { self.last = Some(i.to_vec()); } p }
+    fn can_patch_loop(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas) -> Result<(), &'static str> { self.inner.can_patch_loop(self.last.as_deref(), i, p, s, c, sw, a, [0.0; 2]) }
+    fn can_patch_loop_with(&self, i: &[Instance], p: &[u32], s: (u32, u32), c: [f32; 4], sw: u64, a: GlyphAtlas, w: bool) -> Result<(), &'static str> { self.inner.can_patch_loop_with(self.last.as_deref(), i, p, s, c, sw, a, [0.0; 2], w) }
     fn reset(&mut self) { self.inner.reset(); }
 }
 use crate::render::{KIND_BACKDROP_BLUR, KIND_DASHED, KIND_EFFECT, KIND_GLYPH, KIND_GRADIENT, KIND_IMAGE, KIND_INSET, KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, KIND_TRIANGLE, Kind, LayerSpec, NO_CLIP, cpu_boot};
@@ -308,15 +308,15 @@ fn glyph_atlas_changes_force_full_redraw_without_breaking_partial_updates() {
         "atlas reset must redraw whole even when another instance also changed"
     );
 
-    // Animated icon in-place double-buffered update: dirty rows with flipped icon UV stays
-    // partial in both `can_patch_loop` and `plan`.
+    // Animated icon in-place double-buffered update: dirty rows decline `can_patch_loop` so the
+    // frame falls through to `plan`, where a lone flipped icon still stays partial.
     let icon_a = [glyph(10.0, [1.0, 1.0, 18.0, 18.0])];
     let icon_b = [glyph(10.0, [20.0, 1.0, 18.0, 18.0])];
     let clean = GlyphAtlas { resets: 3, rasterized: 10, dirty_rows: false, pending_fills: false };
     let icon_dirty = GlyphAtlas { dirty_rows: true, ..clean };
     let mut d_icon = TrackedDamage::default();
     let _ = d_icon.plan(&icon_a, size, clear, swap, clean, true);
-    assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty).is_ok());
+    assert_eq!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, icon_dirty), Err("glyph atlas"));
     assert!(d_icon.can_patch_loop(&icon_a, &[0], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_a, &[], size, clear, swap, icon_dirty).is_err());
     assert!(d_icon.can_patch_loop(&icon_b, &[0], size, clear, swap, GlyphAtlas { pending_fills: true, ..clean }).is_err());
