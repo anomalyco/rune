@@ -257,10 +257,7 @@ impl RuntimeCore {
                 }
                 eb
             } else {
-                let sh = n.vis.shadows.iter().enumerate().fold(0.0f32, |m, (k, sh)| {
-                    let sh = self.shadow_at(n.id, k, sh);
-                    m.max((sh.x.abs() + sh.y.abs() + sh.spread.max(0.0) + sh.blur * 3.0) * eff_scale)
-                });
+                let sh = self.shadow_bleed_px(n.id, &n.vis.shadows, 3.0, true, eff_scale);
                 [r[0] - sh, r[1] - sh, r[2] + sh, r[3] + sh]
             };
             let cache_vis = match node_turn {
@@ -479,7 +476,7 @@ impl RuntimeCore {
         let soft_fade_isolate = visible && effective_opacity > 0.001 && fade.iter().any(|&f| f != 0.0)
             && in_fade([r[0], r[1], r[0] + w, r[1] + h], *clip, *fade, *fade_origin)
             && {
-                let paints = own_paints(n);
+                let paints = own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id));
                 let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
