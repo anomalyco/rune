@@ -505,7 +505,9 @@ impl PerfPanelState {
                 let base = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
                 core.live_ring.clear();
                 step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil: base });
-                self.observer.bump_drawn_gen();
+                self.observer.reset_live_chart_pace(&mut core);
+            } else if cmd == Control::Resume {
+                self.observer.reset_live_chart_pace(&mut core);
             }
             core.raw_gen = core.raw_gen.wrapping_add(1);
             core.monitor.snapshot(at).capture()
@@ -757,6 +759,7 @@ impl PerfPanelState {
                             self_only_draw,
                         },
                     );
+                    self.observer.flush_live_chart_pace(now);
                     outcome.changed = true;
                     self.apply_post_publish_effects(pub_fx, outcome);
                 }

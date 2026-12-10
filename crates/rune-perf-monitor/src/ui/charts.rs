@@ -9,16 +9,50 @@
 //!   the single verified breach culprit arc (`culprit_key`) on [`PerfChartKind::StageRing`].
 //! - Analytic `ShapeGradient::vertical` on full histogram bars for single-quad GPU rendering.
 
+use std::cell::RefCell;
+
 use rune::{Shape, ShapeGradient};
 
 use crate::ui::donut::build_stage_ring;
 use crate::ui::ring::{
     LiveBar, LiveRing, PLOT_CAPACITY, PixelGrid, base_ceil_for_budget, ceil_rung_for_max,
-    push_collinear_pt, sanitize_budget_ms,
+    sanitize_budget_ms,
 };
 use crate::ui::snapshot::{FramePoint, PanelSnapshot};
 use crate::ui::sparkline::build_memory_spark;
 use crate::ui::theme::PerfTheme;
+
+struct P995Scratch {
+    pts: Vec<[f32; 2]>,
+    runs: Vec<(usize, usize)>,
+}
+
+impl P995Scratch {
+    const fn new() -> Self {
+        Self {
+            pts: Vec::new(),
+            runs: Vec::new(),
+        }
+    }
+}
+
+thread_local! {
+    // Reusable UI-thread scratch for histogram rolling-P99.5 polyline runs (bounded by PLOT_CAPACITY).
+    static P995_SCRATCH: RefCell<P995Scratch> = const { RefCell::new(P995Scratch::new()) };
+}
+
+#[inline]
+fn push_collinear_run_pt(pts: &mut Vec<[f32; 2]>, run_start: usize, x: f32, y: f32) {
+    let n = pts.len();
+    if n.saturating_sub(run_start) >= 2
+        && (pts[n - 1][1] - y).abs() <= 1e-4
+        && (pts[n - 2][1] - y).abs() <= 1e-4
+    {
+        pts[n - 1][0] = x;
+    } else {
+        pts.push([x, y]);
+    }
+}
 
 /// Six primary stage groups (`key`, `label`, `theme.stages` ramp index).
 pub const STAGE_DEFS: [(&str, &str, usize); 6] = [
@@ -353,84 +387,95 @@ fn render_vertical_bars(
     let tip_span = (y_budget - pad_top).max(1e-3);
     let base_max = (y_zero - 1.0).max(y_budget);
     let tip_max = (y_budget - px).max(0.0);
-    let mut p995_runs: Vec<Vec<[f32; 2]>> = Vec::new();
-    let mut p995_pts = if full {
-        Vec::with_capacity(32)
-    } else {
-        Vec::new()
-    };
+    let emit_bars = |mut shape: Shape, mut scratch: Option<&mut P995Scratch>| -> Shape {
+        let mut run_start = 0usize;
+        if let Some(sc) = scratch.as_deref_mut() {
+            sc.pts.clear();
+            sc.runs.clear();
+        }
 
-    for (i, bar) in bars.enumerate() {
-        let x0 = grid.slot_pos(i, count);
-        if let Some(ms) = bar.work_ms_pos() {
-            let y_base =
-                (pad_top + plot_h * (1.0 - ms.min(budget) * inv_ceil)).clamp(y_budget, base_max);
-            let bh = y_zero - y_base;
-            if bh > 0.0 {
-                shape = if full {
-                    let t = ((y_base - y_budget) / calm_span).clamp(0.0, 1.0);
-                    let top = theme.bar_calm_top.mix(theme.bar_calm, t);
-                    shape.rect_gradient(
-                        [x0, y_base, bar_w, bh],
-                        ShapeGradient::vertical(top, theme.bar_calm),
-                    )
-                } else {
-                    shape.rect([x0, y_base, bar_w, bh], theme.bar_calm_top)
-                };
-            }
-            // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
-            if ms > budget {
-                if y_budget > 0.0 {
-                    let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
-                    if y_budget_f - y_top_f > 0.15 {
-                        let y_top = y_top_f.clamp(0.0, tip_max);
-                        let th = y_budget - y_top;
-                        if th > 0.0 {
-                            shape = if full {
-                                let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
-                                let top = theme.vermilion_top.mix(theme.vermilion, t);
-                                shape.rect_gradient(
-                                    [x0, y_top, bar_w, th],
-                                    ShapeGradient::vertical(top, theme.vermilion),
-                                )
-                            } else {
-                                shape.rect([x0, y_top, bar_w, th], theme.vermilion)
-                            };
+        for (i, bar) in bars.enumerate() {
+            let x0 = grid.slot_pos(i, count);
+            if let Some(ms) = bar.work_ms_pos() {
+                let y_base = (pad_top + plot_h * (1.0 - ms.min(budget) * inv_ceil))
+                    .clamp(y_budget, base_max);
+                let bh = y_zero - y_base;
+                if bh > 0.0 {
+                    shape = if full {
+                        let t = ((y_base - y_budget) / calm_span).clamp(0.0, 1.0);
+                        let top = theme.bar_calm_top.mix(theme.bar_calm, t);
+                        shape.rect_gradient(
+                            [x0, y_base, bar_w, bh],
+                            ShapeGradient::vertical(top, theme.bar_calm),
+                        )
+                    } else {
+                        shape.rect([x0, y_base, bar_w, bh], theme.bar_calm_top)
+                    };
+                }
+                // Strict geometric boundary: vermilion ONLY for frames strictly `ms > budget`.
+                if ms > budget {
+                    if y_budget > 0.0 {
+                        let y_top_f = pad_top + plot_h * (1.0 - ms.min(ceil) * inv_ceil);
+                        if y_budget_f - y_top_f > 0.15 {
+                            let y_top = y_top_f.clamp(0.0, tip_max);
+                            let th = y_budget - y_top;
+                            if th > 0.0 {
+                                shape = if full {
+                                    let t = ((y_top - pad_top) / tip_span).clamp(0.0, 1.0);
+                                    let top = theme.vermilion_top.mix(theme.vermilion, t);
+                                    shape.rect_gradient(
+                                        [x0, y_top, bar_w, th],
+                                        ShapeGradient::vertical(top, theme.vermilion),
+                                    )
+                                } else {
+                                    shape.rect([x0, y_top, bar_w, th], theme.vermilion)
+                                };
+                            }
                         }
                     }
+                    if ms > ceil {
+                        shape = shape.rect([x0, 0.0, bar_w, cap_h], theme.vermilion);
+                    }
                 }
-                if ms > ceil {
-                    shape = shape.rect([x0, 0.0, bar_w, cap_h], theme.vermilion);
+            }
+            if let Some(sc) = scratch.as_deref_mut() {
+                if let Some(q) = bar.p995_ms_opt() {
+                    push_collinear_run_pt(
+                        &mut sc.pts,
+                        run_start,
+                        x0 + bar_w * 0.5,
+                        pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil),
+                    );
+                } else if sc.pts.len().saturating_sub(run_start) >= 2 {
+                    sc.runs.push((run_start, sc.pts.len()));
+                    run_start = sc.pts.len();
+                } else {
+                    sc.pts.truncate(run_start);
                 }
             }
         }
-        if full {
-            if let Some(q) = bar.p995_ms_opt() {
-                push_collinear_pt(
-                    &mut p995_pts,
-                    x0 + bar_w * 0.5,
-                    pad_top + plot_h * (1.0 - q.clamp(0.0, ceil) * inv_ceil),
-                );
-            } else if p995_pts.len() >= 2 {
-                p995_runs.push(std::mem::take(&mut p995_pts));
-            } else {
-                p995_pts.clear();
-            }
-        }
-    }
 
-    let line_h = hairline(px, h);
-    shape = shape.rect(
-        [0.0, y_budget.min(h - line_h), w, line_h],
-        theme.chart_budget,
-    );
-    for run in p995_runs {
-        shape = shape.stroke(run, 1.25, theme.p995);
+        let line_h = hairline(px, h);
+        shape = shape.rect(
+            [0.0, y_budget.min(h - line_h), w, line_h],
+            theme.chart_budget,
+        );
+        if let Some(sc) = scratch {
+            if sc.pts.len().saturating_sub(run_start) >= 2 {
+                sc.runs.push((run_start, sc.pts.len()));
+            }
+            for &(start, end) in &sc.runs {
+                shape = shape.stroke(&sc.pts[start..end], 1.25, theme.p995);
+            }
+        }
+        shape
+    };
+
+    if full {
+        P995_SCRATCH.with_borrow_mut(|scratch| emit_bars(shape, Some(scratch)))
+    } else {
+        emit_bars(shape, None)
     }
-    if p995_pts.len() >= 2 {
-        shape = shape.stroke(p995_pts, 1.25, theme.p995);
-    }
-    shape
 }
 
 fn render_alloc_bars(

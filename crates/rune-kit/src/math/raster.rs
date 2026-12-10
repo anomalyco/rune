@@ -7,7 +7,7 @@
 //!   RGBA against an 8 MiB LRU cache, preventing self-eviction / whole-cache wipes).
 //! - All geometry and dashes are clipped to canvas bounds with a hard dash cap (`MAX_DASHES`).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Pixels};
 use skrifa::outline::DrawSettings;
@@ -63,10 +63,10 @@ const MAIN_REGULAR_IDX: usize = 8;
 struct FontStore {
     pack: Vec<u8>,
     ranges: [Option<(usize, usize)>; 20],
-    parsed: [OnceLock<Option<FontRef<'static>>>; 20],
+    _lease: procwatch::Lease,
 }
 
-static FONTS: OnceLock<Option<FontStore>> = OnceLock::new();
+static FONTS: Mutex<Option<Arc<FontStore>>> = Mutex::new(None);
 
 fn font_index(name: &str) -> Option<usize> {
     let stripped = name.strip_prefix("KaTeX_").unwrap_or(name);
@@ -108,33 +108,79 @@ fn load_font_store() -> Option<FontStore> {
         }
         pos = data_end;
     }
+    let lease = super::cache::MATH_GAUGE.track(pack.capacity());
     Some(FontStore {
         pack,
         ranges,
-        parsed: std::array::from_fn(|_| OnceLock::new()),
+        _lease: lease,
     })
 }
 
-fn font_store() -> Option<&'static FontStore> {
-    FONTS.get_or_init(load_font_store).as_ref()
-}
-
-fn font_at(store: &'static FontStore, idx: usize) -> Option<&'static FontRef<'static>> {
-    store.parsed[idx]
-        .get_or_init(|| {
-            let (start, end) = store.ranges[idx]?;
-            FontRef::new(&store.pack[start..end]).ok()
-        })
-        .as_ref()
-}
-
-fn resolve_font(store: &'static FontStore, name: &str) -> Option<&'static FontRef<'static>> {
-    if let Some(idx) = font_index(name)
-        && let Some(f) = font_at(store, idx)
+fn font_store() -> Option<Arc<FontStore>> {
     {
-        return Some(f);
+        let guard = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(store) = guard.as_ref() {
+            return Some(Arc::clone(store));
+        }
     }
-    font_at(store, MAIN_REGULAR_IDX)
+    let loaded = Arc::new(load_font_store()?);
+    let mut guard = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+    Some(Arc::clone(guard.get_or_insert_with(|| loaded)))
+}
+
+/// Drops the cached inflated KaTeX font pack, returning its heap bytes and `MATH_GAUGE` lease.
+/// Re-inflates lazily on the next math rasterisation.
+pub(super) fn clear_font_store() {
+    let dropped = {
+        let mut guard = FONTS.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    };
+    drop(dropped);
+}
+
+/// Serializes math unit tests that assert on process-wide `FONTS` load/clear state.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(super) static FONT_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(super) fn font_store_bytes() -> usize {
+    FONTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |s| s.pack.capacity())
+}
+
+struct FontFaces<'a> {
+    store: &'a FontStore,
+    parsed: [OnceLock<Option<FontRef<'a>>>; 20],
+}
+
+impl<'a> FontFaces<'a> {
+    fn new(store: &'a FontStore) -> Self {
+        Self {
+            store,
+            parsed: [const { OnceLock::new() }; 20],
+        }
+    }
+
+    fn at(&self, idx: usize) -> Option<&FontRef<'a>> {
+        self.parsed[idx]
+            .get_or_init(|| {
+                let (start, end) = self.store.ranges[idx]?;
+                FontRef::new(&self.store.pack[start..end]).ok()
+            })
+            .as_ref()
+    }
+
+    fn resolve(&self, name: &str) -> Option<&FontRef<'a>> {
+        if let Some(idx) = font_index(name)
+            && let Some(f) = self.at(idx)
+        {
+            return Some(f);
+        }
+        self.at(MAIN_REGULAR_IDX)
+    }
 }
 
 struct TinyPen {
@@ -226,6 +272,7 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
     }
 
     let store = font_store()?;
+    let faces = FontFaces::new(&store);
     let mut pixmap = Pixmap::new(px_w, px_h)?;
     let em_px = em_pt * scale;
     let margin_px = RASTER_MARGIN_PT * scale;
@@ -244,11 +291,11 @@ pub(super) fn rasterize(dl: &DisplayList, body_pt: f32, ink: Color, scale: f32) 
                 if ch.is_whitespace() {
                     continue;
                 }
-                let primary = resolve_font(store, font)?;
+                let primary = faces.resolve(font)?;
                 let (face, gid) = match primary.charmap().map(*char_code) {
                     Some(g) => (primary, g),
                     None => {
-                        let fallback = font_at(store, MAIN_REGULAR_IDX)?;
+                        let fallback = faces.at(MAIN_REGULAR_IDX)?;
                         let g = fallback.charmap().map(*char_code)?;
                         (fallback, g)
                     }

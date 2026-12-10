@@ -25,6 +25,10 @@ use crate::{
 /// Minimum spacing between shared OS process memory worker requests (`1 Hz`).
 pub const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_millis(1_000);
 
+/// Minimum spacing between passive live bar chart (`El::shape_with_rev`) revision bumps during
+/// continuous high-refresh drawing (~30 Hz).
+pub(crate) const LIVE_CHART_PACE: Duration = Duration::from_millis(33);
+
 /// Common monotonic process launch origin shared across per-window frame and shared process
 /// memory projections so `at_ms` and `last_rest_reclaim_at_ms` align on one timeline.
 #[inline]
@@ -47,12 +51,67 @@ pub(super) enum WakeSlot {
     CancelPending,
 }
 
+/// Explicit pacing state machine for passive `El::shape_with_rev` live bar chart bumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LiveChartPace {
+    /// No bar pushed since creation or explicit reset.
+    #[default]
+    Idle,
+    /// Last revision bump happened at `last_bump` and all pushed bars are reflected.
+    Paced { last_bump: Instant },
+    /// One or more bars arrived within `LIVE_CHART_PACE` of `last_bump` and await the next
+    /// 33 ms slot or an explicit flush (`Publish`, `Clear`, ceiling step, or freeze).
+    Pending { last_bump: Instant },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LiveChartEvent {
+    BarPushed { now: Instant, immediate: bool },
+    PublishFlush { now: Instant },
+    Reset,
+}
+
+/// Advances [`LiveChartPace`], returning `true` when `drawn_gen` must bump.
+pub(super) fn step_live_chart_pace(state: &mut LiveChartPace, event: LiveChartEvent) -> bool {
+    match (*state, event) {
+        (_, LiveChartEvent::Reset) => {
+            *state = LiveChartPace::Idle;
+            true
+        }
+        (LiveChartPace::Idle, LiveChartEvent::BarPushed { now, .. }) => {
+            *state = LiveChartPace::Paced { last_bump: now };
+            true
+        }
+        (
+            LiveChartPace::Paced { last_bump } | LiveChartPace::Pending { last_bump },
+            LiveChartEvent::BarPushed { now, immediate },
+        ) => {
+            if immediate || now.saturating_duration_since(last_bump) >= LIVE_CHART_PACE {
+                *state = LiveChartPace::Paced { last_bump: now };
+                true
+            } else {
+                *state = LiveChartPace::Pending { last_bump };
+                false
+            }
+        }
+        (LiveChartPace::Pending { .. }, LiveChartEvent::PublishFlush { now }) => {
+            *state = LiveChartPace::Paced { last_bump: now };
+            true
+        }
+        (
+            LiveChartPace::Idle | LiveChartPace::Paced { .. },
+            LiveChartEvent::PublishFlush { .. },
+        ) => false,
+    }
+}
+
 pub(super) struct MonitorCore {
     pub(super) config: MonitorConfig,
     pub(super) monitor: WindowMonitor,
     pub(super) origin: Instant,
     pub(super) live_ring: LiveRing,
     pub(super) ceil_state: CeilState,
+    pub(super) live_chart_pace: LiveChartPace,
     pub(super) raw_gen: u64,
     pub(super) self_draw: SelfDraw,
     waker: Option<Waker>,
@@ -158,6 +217,7 @@ impl PerfObserverHandle {
                 origin: launch_origin(),
                 live_ring: LiveRing::new(),
                 ceil_state: CeilState::new(budget_ms),
+                live_chart_pace: LiveChartPace::Idle,
                 raw_gen: 0,
                 self_draw: SelfDraw::Normal,
                 waker: None,
@@ -254,6 +314,27 @@ impl PerfObserverHandle {
         self.drawn_gen.set(self.drawn_gen.get().wrapping_add(1));
     }
 
+    /// Resets live chart pacing and bumps `drawn_gen` immediately (on clear or resume).
+    #[inline]
+    pub(super) fn reset_live_chart_pace(&self, core: &mut MonitorCore) {
+        if step_live_chart_pace(&mut core.live_chart_pace, LiveChartEvent::Reset) {
+            self.bump_drawn_gen();
+        }
+    }
+
+    /// Flushes any bars buffered within the current 33 ms pacing window on snapshot publish.
+    #[inline]
+    pub(super) fn flush_live_chart_pace(&self, now: Instant) {
+        if let Ok(mut core) = self.core.try_borrow_mut()
+            && step_live_chart_pace(
+                &mut core.live_chart_pace,
+                LiveChartEvent::PublishFlush { now },
+            )
+        {
+            self.bump_drawn_gen();
+        }
+    }
+
     /// Feeds one [`FrameObservation`] from `App::on_frame_observation_when` on the UI thread.
     ///
     /// Performs zero allocations and never mutates the live bar ring while frozen.
@@ -292,6 +373,7 @@ impl PerfObserverHandle {
             step_ceil(&mut core.ceil_state, CeilEvent::Frozen);
             return None;
         }
+        let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
         if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
             let bar = LiveBar::from_sample(&sample);
             core.live_ring.push(bar);
@@ -302,10 +384,17 @@ impl PerfObserverHandle {
                 &mut core.ceil_state,
                 CeilEvent::Sample { raw_rung, now: at },
             );
-            self.bump_drawn_gen();
+            let ceil_changed = core.ceil_state.rung_ms() != prev_ceil;
+            if step_live_chart_pace(
+                &mut core.live_chart_pace,
+                LiveChartEvent::BarPushed {
+                    now: at,
+                    immediate: just_froze || ceil_changed,
+                },
+            ) {
+                self.bump_drawn_gen();
+            }
         }
-
-        let just_froze = !was_frozen && core.monitor.snapshot(at).capture() == Capture::Frozen;
         let ceil_stepped_up = core.ceil_state.rung_ms() > prev_ceil;
         if core.self_draw == SelfDraw::IgnoreNextUnprompted {
             if is_drawn {

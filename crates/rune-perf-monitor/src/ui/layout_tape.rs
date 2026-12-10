@@ -457,7 +457,24 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 .help_side(Side::Left);
         }
         if show_mini_spark {
-            let spark_ver = (ctx.pub_rev, p.revision, p.status, track_w as i32, *theme);
+            let latest_spark = p.latest().map(|s| {
+                (
+                    s.at_ms.to_bits(),
+                    s.footprint_bytes,
+                    s.footprint_peak_bytes,
+                    s.resident_bytes,
+                    s.resident_peak_bytes,
+                    s.anonymous_resident_bytes,
+                )
+            });
+            let spark_ver = (
+                p.revision,
+                p.status,
+                p.samples.len(),
+                latest_spark,
+                track_w as i32,
+                *theme,
+            );
             let mini_tray = rune::memo("rt-mem-tray", spark_ver, || {
                 chart_tray(
                     "rt-mem-tray",

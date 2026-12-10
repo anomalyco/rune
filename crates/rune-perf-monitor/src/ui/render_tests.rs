@@ -781,3 +781,169 @@ fn headless_runtime_polish_radius_rtl_chevron_close_hint_tooltips_and_heap_row()
 
     rt.state.panel.close();
 }
+
+#[test]
+fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    let obs = panel.observer();
+    let gen_cell = obs.drawn_gen();
+    let start_gen = gen_cell.get();
+
+    // 18 frames at 6 ms intervals (~165 Hz over 102 ms):
+    // bumps immediately at t=0, then at t=36 ms and t=72 ms (3 bumps total), while keeping all 18 bars.
+    for i in 0..18u64 {
+        obs.observe_encoded_parts_for_test(
+            at_ms(base, i * 6),
+            i + 1,
+            FrameOutcome::Drawn,
+            Some(2.0),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    assert_eq!(panel.live_ring_bars().len(), 18);
+    assert_eq!(
+        gen_cell.get() - start_gen,
+        3,
+        "165 Hz burst over 102 ms must pace passive drawn_gen bumps to ~30 Hz (33 ms)"
+    );
+
+    // Ceiling step-up bumps drawn_gen immediately even inside the 33 ms pacing window (32 ms after t=72 ms).
+    let before_spike = gen_cell.get();
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 104),
+        19,
+        FrameOutcome::Drawn,
+        Some(24.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    assert!(panel.ceil_ms() > 8.0);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 1,
+        "ceiling step-up must bypass 33 ms pacing immediately"
+    );
+
+    // Trailing frame inside the 33 ms window buffers in Pending, then flushes on Publish.
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 110),
+        20,
+        FrameOutcome::Drawn,
+        Some(2.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(gen_cell.get(), before_spike + 1);
+    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
+    assert!(pub_out.changed);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 2,
+        "snapshot publish must flush buffered trailing bars"
+    );
+
+    // Control::Clear resets pacing and bumps drawn_gen immediately.
+    panel.control(Control::Clear, at_ms(base, 410), &feed);
+    assert_eq!(gen_cell.get(), before_spike + 3);
+    panel.close();
+}
+
+#[test]
+fn steady_1hz_ticks_keep_memos_valid_and_chart_trays_layer_free() {
+    let base = launch_origin();
+
+    for scale in [1.0f32, 1.5f32] {
+        let mut feed = PerfProcessFeed::manual().with_origin(base);
+        assert!(feed.push_sample(mem_sample(base, 140, 64)));
+        assert!(feed.push_sample(mem_sample(at_ms(base, 1_000), 140, 64)));
+
+        let mut p = PerfPanelState::default()
+            .with_origin(base)
+            .with_layout(PerfLayout::BottomFull);
+        let _out = p.show(&mut feed, base, 0.0);
+        push_drawn_with_stage(&p, at_ms(base, 20), 1, FrameStage::Paint, 3.0);
+        let _out = p.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
+
+        let mut rt = Runtime::new(
+            ParityHarness {
+                panel: p,
+                rtl: false,
+                auto_compact: true,
+                viewport_override: None,
+                close_hint: None,
+            },
+            parity_view,
+            (1_100.0, 680.0),
+            Env::new(true, scale),
+        );
+        rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+        rt.frame(0.0);
+
+        let mut tray_rt = Runtime::new(
+            (),
+            |_, _| {
+                let theme = PerfTheme::dark();
+                col()
+                    .w(240.0)
+                    .h(140.0)
+                    .p(12.0)
+                    .radius(CARD_CORNER_RADIUS)
+                    .clip_rounded(CARD_CORNER_RADIUS)
+                    .child(
+                        chart_tray(
+                            "t-hist",
+                            &theme,
+                            6.0,
+                            3.0,
+                            rune::el().w_full().h_full().fill(theme.bar_calm),
+                        )
+                        .w_full()
+                        .h(96.0),
+                    )
+            },
+            (240.0, 140.0),
+            Env::new(true, scale),
+        );
+        tray_rt.frame(0.0);
+        let layer_count = tray_rt
+            .instances()
+            .iter()
+            .filter(|i| i.params[1] == rune::render::KIND_LAYER)
+            .count();
+        assert_eq!(
+            layer_count, 0,
+            "chart_tray must not create isolated GPU layers at scale {scale}"
+        );
+
+        // Steady 1 Hz tick with identical formatted values: memos reuse with zero stale diffs.
+        push_drawn_with_stage(&rt.state.panel, at_ms(base, 1_400), 2, FrameStage::Paint, 3.0);
+        let _out = rt
+            .state
+            .panel
+            .poll_with_clock(&mut feed, at_ms(base, 1_500), 1.5, true);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.stale_memo_reuses().is_empty());
+
+        // Subsequent tick with updated memory and stage values reflects the new text cleanly.
+        assert!(feed.push_sample(mem_sample(at_ms(base, 2_500), 176, 80)));
+        push_drawn_with_stage(&rt.state.panel, at_ms(base, 2_600), 3, FrameStage::Layout, 4.2);
+        let _out = rt
+            .state
+            .panel
+            .poll_with_clock(&mut feed, at_ms(base, 2_700), 2.7, true);
+        rt.invalidate();
+        rt.frame(1.0 / 60.0);
+        assert!(rt.stale_memo_reuses().is_empty());
+        rt.state.panel.close();
+    }
+}
