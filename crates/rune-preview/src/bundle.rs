@@ -233,7 +233,8 @@ pub fn build_bundle(mut input: PreviewBuildInput) -> Result<RenderedBundle, Stri
             input.notes.len()
         ));
     }
-    input.viewports.sort_by_key(|v| v.width_px);
+    // Duplicate widths are rejected immediately below, so valid inputs have unique keys.
+    input.viewports.sort_unstable_by_key(|v| v.width_px);
     for pair in input.viewports.windows(2) {
         if pair[0].width_px == pair[1].width_px {
             return Err(format!("duplicate viewport width {}px", pair[0].width_px));
@@ -479,7 +480,11 @@ fn insert_optional_still(
 }
 
 fn is_svg_asset(media_type: &str, ext: &str) -> bool {
-    ext.eq_ignore_ascii_case("svg") || media_type.to_ascii_lowercase().contains("svg")
+    ext.eq_ignore_ascii_case("svg")
+        || media_type
+            .as_bytes()
+            .windows(3)
+            .any(|w| w.eq_ignore_ascii_case(b"svg"))
 }
 
 /// Inserts an interactive `wasm-bindgen` artifact tree under a single content-addressed root

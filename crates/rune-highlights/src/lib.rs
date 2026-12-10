@@ -170,16 +170,16 @@ impl Highlighter {
             return Vec::new();
         }
         let wasm = self.wasm.get_or_insert_with(Wasm::new);
-        let result = catch_unwind(AssertUnwindSafe(|| records(wasm, lang, src)));
+        let mut out = Vec::new();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let (at, n) = run_records(wasm, lang, src);
+            push_runs_bytes(&mut out, src, &wasm.mem[at..at + n]);
+        }));
         if self.wasm.as_ref().is_some_and(|w| w.mem.capacity() > KEEP_PAGES * PAGE) {
             self.wasm = None;
         }
         match result {
-            Ok(r) => {
-                let mut out = Vec::new();
-                push_runs(&mut out, src, &r, 0);
-                out
-            }
+            Ok(()) => out,
             // A trap is a bug in the lexers; the code draws plain rather than taking the app down.
             Err(_) => {
                 self.wasm = None;
@@ -195,8 +195,9 @@ impl Default for Highlighter {
     }
 }
 
-/// Runs `src` through the module in one-shot output mode [`RECORDS`] and returns the records.
-fn records(w: &mut Wasm, lang: Lang, src: &str) -> Vec<u32> {
+/// Runs `src` through the module in one-shot output mode [`RECORDS`] and returns the
+/// `(offset, byte_len)` slice of the raw record pairs inside `w.mem`.
+fn run_records(w: &mut Wasm, lang: Lang, src: &str) -> (usize, usize) {
     let len = src.len();
     let need = (1 + (len + SLACK).div_ceil(PAGE)) * PAGE;
     if w.mem.len() < need {
@@ -208,26 +209,45 @@ fn records(w: &mut Wasm, lang: Lang, src: &str) -> Vec<u32> {
     w.mem[1] = RECORDS;
     w.mem[2..6].copy_from_slice(&(len as u32).to_le_bytes());
     w.highlight();
-    let word = |at: usize| u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize;
-    let (at, n) = (word(6), word(10));
-    w.mem[at..at + n].as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
+    let word = |at: usize| {
+        u32::from_le_bytes([w.mem[at], w.mem[at + 1], w.mem[at + 2], w.mem[at + 3]]) as usize
+    };
+    (word(6), word(10))
 }
 
-/// Appends the records' runs to `out`, typed runs only, as byte ranges of `src` moved on by
-/// `at`.
-fn push_runs(out: &mut Vec<(Range<usize>, Token)>, src: &str, records: &[u32], at: usize) {
-    out.reserve(records.len() / 2);
-    let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
+/// Appends the raw little-endian `(utf16_end, token_type)` record pairs to `out`, typed runs
+/// only, as UTF-8 byte ranges of `src`.
+fn push_runs_bytes(out: &mut Vec<(Range<usize>, Token)>, src: &str, record_bytes: &[u8]) {
+    out.reserve(record_bytes.len() / 8);
     let mut start = 0usize;
-    for pair in records.as_chunks::<2>().0.iter() {
-        let (end, ty) = (pair[0] as usize, pair[1]);
+    if src.is_ascii() {
+        let len = src.len();
+        for pair in record_bytes.as_chunks::<8>().0 {
+            let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
+            let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
+            let end = end_u16.min(len);
+            if ty == u32::MAX {
+                start = end;
+                continue;
+            }
+            if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                out.push((start..end, Token(ty as u8)));
+            }
+            start = end;
+        }
+        return;
+    }
+    let mut cursor = Utf16Cursor { src, byte: 0, unit: 0 };
+    for pair in record_bytes.as_chunks::<8>().0 {
+        let end_u16 = u32::from_le_bytes([pair[0], pair[1], pair[2], pair[3]]) as usize;
+        let ty = u32::from_le_bytes([pair[4], pair[5], pair[6], pair[7]]);
         if ty == u32::MAX {
-            start = cursor.byte_at(end);
+            start = cursor.byte_at(end_u16);
             continue;
         }
-        let end = cursor.byte_at(end);
+        let end = cursor.byte_at(end_u16);
         if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-            out.push((start + at..end + at, Token(ty as u8)));
+            out.push((start..end, Token(ty as u8)));
         }
         start = end;
     }

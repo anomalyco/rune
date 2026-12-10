@@ -75,14 +75,14 @@ pub fn check_no_symlink_dir(path: &Path) -> Result<(), String> {
 /// non-symlink directory, and that the leaf path (if present) is a regular non-symlink file.
 pub fn check_no_symlink_within(root: &Path, rel_posix: &str) -> Result<PathBuf, String> {
     check_no_symlink_dir(root)?;
-    let segments: Vec<&str> = rel_posix.split('/').filter(|s| !s.is_empty()).collect();
-    if segments.is_empty() {
+    let mut segments = rel_posix.split('/').filter(|s| !s.is_empty()).peekable();
+    if segments.peek().is_none() {
         return Err("relative path must not be empty".to_owned());
     }
     let mut cur = root.to_path_buf();
-    for (idx, seg) in segments.iter().enumerate() {
+    while let Some(seg) = segments.next() {
         cur.push(seg);
-        let is_leaf = idx + 1 == segments.len();
+        let is_leaf = segments.peek().is_none();
         let meta = fs::symlink_metadata(&cur)
             .map_err(|e| format!("failed to stat {}: {e}", cur.display()))?;
         if is_symlink_or_reparse(&meta) {

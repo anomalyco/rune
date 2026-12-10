@@ -204,11 +204,11 @@ pub fn compute_viewport_diff(input: ViewportDiffInput<'_>) -> ViewportDiffStats 
         )
     };
 
-    let base_text = extract_visible_text_tokens(base_html);
-    let head_text = extract_visible_text_tokens(input.head_html);
     let (text_added, text_removed, sample_changes) = if html_identical {
         (0, 0, Vec::new())
     } else {
+        let base_text = extract_visible_text_tokens(base_html);
+        let head_text = extract_visible_text_tokens(input.head_html);
         diff_text_samples(&base_text, &head_text)
     };
 
@@ -319,30 +319,43 @@ fn diff_text_samples(base: &[String], head: &[String]) -> (usize, usize, Vec<Str
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    for (count, ch) in s.chars().enumerate() {
-        if count >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
+    if s.len() <= max_chars {
+        return s.to_owned();
     }
-    out
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => {
+            let mut out = String::with_capacity(idx + '…'.len_utf8());
+            out.push_str(&s[..idx]);
+            out.push('…');
+            out
+        }
+        None => s.to_owned(),
+    }
 }
 
 fn flush_text_token(buf: &mut String, out: &mut Vec<String>) {
-    let collapsed: String = buf.split_whitespace().collect::<Vec<_>>().join(" ");
-    buf.clear();
-    if collapsed.is_empty() {
+    let mut words = buf.split_whitespace();
+    let Some(first) = words.next() else {
+        buf.clear();
         return;
+    };
+    let mut collapsed = String::with_capacity(buf.len());
+    collapsed.push_str(first);
+    for word in words {
+        collapsed.push(' ');
+        collapsed.push_str(word);
     }
-    let decoded = decode_basic_entities(&collapsed);
+    buf.clear();
+    let decoded = decode_basic_entities(collapsed);
     if !decoded.is_empty() {
         out.push(decoded);
     }
 }
 
-fn decode_basic_entities(s: &str) -> String {
+fn decode_basic_entities(s: String) -> String {
+    if !s.contains('&') {
+        return s;
+    }
     s.replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")

@@ -453,7 +453,7 @@ pub fn resume(recording: u32) {
     RECORDING.set(recording);
 }
 
-fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
+fn pop_frame() -> ReadFrame {
     RECORDING.set(RECORDING.get().saturating_sub(1));
     let mut frame = READS
         .try_with(|r| r.borrow_mut().pop())
@@ -463,6 +463,11 @@ fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
     frame.keys.sort_unstable();
     frame.keys.dedup();
     dedup_deps(&mut frame.deps);
+    frame
+}
+
+fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
+    let frame = pop_frame();
     let keys = frame.keys.into_iter().map(|key| (key, snapshot_version(key))).collect();
     (keys, frame.deps)
 }
@@ -472,15 +477,24 @@ fn end_frame() -> (Vec<(CellKey, u64)>, Vec<RecordedDep>) {
 /// drop-and-reuse) never aliases a stale dependency.
 #[doc(hidden)]
 pub fn end_generational() -> Vec<(u64, u64)> {
-    end_frame().0.into_iter().map(|(key, ver)| (key.pack(), ver)).collect()
+    pop_frame()
+        .keys
+        .into_iter()
+        .map(|key| (key.pack(), snapshot_version(key)))
+        .collect()
 }
 
 /// Like [`end_generational`], also returning deduplicated pull-validated
 /// [`Selector`](crate::Selector) dependencies recorded inside the frame.
 #[doc(hidden)]
 pub fn end_generational_with_deps() -> (Vec<(u64, u64)>, Vec<RecordedDep>) {
-    let (keys, deps) = end_frame();
-    (keys.into_iter().map(|(key, ver)| (key.pack(), ver)).collect(), deps)
+    let frame = pop_frame();
+    let keys = frame
+        .keys
+        .into_iter()
+        .map(|key| (key.pack(), snapshot_version(key)))
+        .collect();
+    (keys, frame.deps)
 }
 
 /// The [`Tracked`] values and [`Selector`](crate::Selector) outputs a closure read, at the
@@ -529,7 +543,7 @@ impl Reads {
                 .try_with(|r| {
                     if let Some(frame) = r.borrow_mut().last_mut() {
                         frame.keys.extend(self.keys.iter().map(|&(key, _)| key));
-                        frame.deps.extend(self.deps.iter().cloned());
+                        frame.deps.extend_from_slice(&self.deps);
                     }
                 })
                 .ok();

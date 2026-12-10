@@ -1,6 +1,7 @@
 //! Incremental edit validation, UTF-8 / UTF-16 boundary checks, CRLF-aware byte edits,
 //! native batch staging, and lightweight `Lang::PLAIN` storage.
 
+use std::borrow::Cow;
 use std::ops::Range;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -488,6 +489,12 @@ pub(super) fn checked_utf16_to_byte(
         if u16_len == s.len() {
             return Ok(unit);
         }
+    } else if s.is_ascii() {
+        return if unit <= s.len() {
+            Ok(unit)
+        } else {
+            Err(EditError::ColumnOutOfBounds { line, column: unit, line_len: s.len() })
+        };
     }
     let mut cur = 0usize;
     for (byte, ch) in s.char_indices() {
@@ -507,18 +514,19 @@ pub(super) fn checked_utf16_to_byte(
     }
 }
 
-struct ResolvedEdit {
+struct ResolvedEdit<'a> {
     sl: usize,
     sc_u16: usize,
     sc_byte: usize,
     el: usize,
     ec_u16: usize,
     ec_byte: usize,
-    new_text: String,
+    new_text: Cow<'a, str>,
 }
 
-fn sort_and_check_overlaps(items: &mut [ResolvedEdit]) -> Result<(), EditError> {
-    items.sort_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
+fn sort_and_check_overlaps(items: &mut [ResolvedEdit<'_>]) -> Result<(), EditError> {
+    // Valid batches have strictly disjoint ranges; any equal keys fail the overlap check below.
+    items.sort_unstable_by_key(|e| (e.sl, e.sc_u16, e.el, e.ec_u16));
     for pair in items.windows(2) {
         let (prev, cur) = (&pair[0], &pair[1]);
         if prev.el > cur.sl || (prev.el == cur.sl && prev.ec_u16 > cur.sc_u16) {
@@ -537,11 +545,11 @@ fn sort_and_check_overlaps(items: &mut [ResolvedEdit]) -> Result<(), EditError> 
     Ok(())
 }
 
-fn resolve_and_merge_live(
+fn resolve_and_merge_live<'a>(
     wasm: &mut Wasm,
     line_count: usize,
-    edits: &[SessionEdit<'_>],
-) -> Result<Vec<ResolvedEdit>, EditError> {
+    edits: &[SessionEdit<'a>],
+) -> Result<Vec<ResolvedEdit<'a>>, EditError> {
     let mut items = Vec::with_capacity(edits.len());
     for edit in edits {
         let (sl, sc_u16, sc_byte, el, ec_u16, ec_byte) = match edit.range {
@@ -589,12 +597,12 @@ fn resolve_and_merge_live(
             el,
             ec_u16,
             ec_byte,
-            new_text: edit.new_text.to_owned(),
+            new_text: Cow::Borrowed(edit.new_text),
         });
     }
     sort_and_check_overlaps(&mut items)?;
 
-    let mut merged: Vec<ResolvedEdit> = Vec::with_capacity(items.len());
+    let mut merged: Vec<ResolvedEdit<'a>> = Vec::with_capacity(items.len());
     for e in items {
         if is_noop_live(wasm, &e) {
             continue;
@@ -607,8 +615,9 @@ fn resolve_and_merge_live(
             let gap = live_line_str(wasm, e.sl)
                 .and_then(|s| s.get(prev.ec_byte..e.sc_byte))
                 .unwrap_or("");
-            prev.new_text.push_str(gap);
-            prev.new_text.push_str(&e.new_text);
+            let text = prev.new_text.to_mut();
+            text.push_str(gap);
+            text.push_str(&e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;
             prev.ec_byte = e.ec_byte;
@@ -619,7 +628,7 @@ fn resolve_and_merge_live(
     Ok(merged)
 }
 
-fn removed_bytes_live(wasm: &mut Wasm, e: &ResolvedEdit) -> usize {
+fn removed_bytes_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> usize {
     if e.sl == e.el {
         return e.ec_byte - e.sc_byte;
     }
@@ -634,7 +643,7 @@ fn removed_bytes_live(wasm: &mut Wasm, e: &ResolvedEdit) -> usize {
     total + e.ec_byte
 }
 
-fn is_noop_live(wasm: &mut Wasm, e: &ResolvedEdit) -> bool {
+fn is_noop_live(wasm: &mut Wasm, e: &ResolvedEdit<'_>) -> bool {
     let range_bytes = removed_bytes_live(wasm, e);
     if range_bytes != e.new_text.len() {
         return false;
@@ -712,16 +721,16 @@ fn apply_edits_plain(
             el,
             ec_u16,
             ec_byte,
-            new_text: edit.new_text.to_owned(),
+            new_text: Cow::Borrowed(edit.new_text),
         });
     }
     sort_and_check_overlaps(&mut items)?;
 
-    let mut merged: Vec<ResolvedEdit> = Vec::with_capacity(items.len());
+    let mut merged: Vec<ResolvedEdit<'_>> = Vec::with_capacity(items.len());
     for e in items {
         let a = doc.lines[e.sl].start + e.sc_byte;
         let b = doc.lines[e.el].start + e.ec_byte;
-        if doc.text[a..b] == e.new_text {
+        if doc.text[a..b] == *e.new_text {
             continue;
         }
         if let Some(prev) = merged.last_mut()
@@ -729,8 +738,9 @@ fn apply_edits_plain(
         {
             let gap_start = doc.lines[e.sl].start + prev.ec_byte;
             let gap_end = doc.lines[e.sl].start + e.sc_byte;
-            prev.new_text.push_str(&doc.text[gap_start..gap_end]);
-            prev.new_text.push_str(&e.new_text);
+            let text = prev.new_text.to_mut();
+            text.push_str(&doc.text[gap_start..gap_end]);
+            text.push_str(&e.new_text);
             prev.el = e.el;
             prev.ec_u16 = e.ec_u16;
             prev.ec_byte = e.ec_byte;
