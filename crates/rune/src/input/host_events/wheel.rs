@@ -287,13 +287,23 @@ pub(crate) fn wheel_from_delta_with_cancel(
                 target_os = "windows",
                 all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             )),
-            // On macOS too: Chromium hands a page Ctrl + wheel and a trackpad pinch alike, as a
-            // wheel with `ctrlKey`, so a zoom handler hears both (`MagnifyEvent::wheel` tells them
-            // apart); a real pinch still arrives as its own gesture.
-            pinch: true,
+            // On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`),
+            // not `Ctrl + scrollWheel:`. Only treat discrete mouse-wheel notches (`!precise`) as
+            // Ctrl+wheel pinch on macOS so holding Ctrl (e.g. a Ctrl+Opt hotkey) while two-finger
+            // trackpad scrolling still scrolls normally; off macOS both line and pixel deltas pinch.
+            pinch: ctrl_wheel_pinches(cfg!(target_os = "macos"), precise),
         },
     );
     wheel_core(rt, input)
+}
+
+/// Whether `Ctrl + wheel` translates into `pinch_wheel` on this platform.
+///
+/// On macOS, native trackpad pinch arrives via `magnifyWithEvent:` (`PinchGesture`), so precise
+/// trackpad scroll deltas (`precise == true`) stay normal scrolls even while `Ctrl` is held.
+#[inline]
+pub(crate) const fn ctrl_wheel_pinches(is_macos: bool, precise: bool) -> bool {
+    !is_macos || !precise
 }
 
 #[cfg(test)]

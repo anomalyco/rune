@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use super::drain::{PresentDrain, TickDecision};
+use super::drain::{DrainPhase, PresentDrain, TickDecision};
 use crate::timing::surface_stats::Pacing;
 use rune_core::machine::Effects;
 use rune_core::time::Instant;
@@ -310,22 +310,38 @@ pub fn permits(
     permits_paced(last, last_target, target, now, period, period)
 }
 
-/// Whether a CoreVideo tick that fired `tick_age` ago is still fresh enough to drive a frame
-/// right now. While `LinkState::Coasting`, CoreVideo updates `target` on every vsync without
-/// waking the main thread; because `output.hostTime` sits 1.4-2 refreshes ahead of `now`, an
-/// input arriving 8-15 ms after a coasting tick still satisfies `now < target`. Drawing on
-/// that stale tick submits out of phase with vsync, causing back-to-back double frames and
-/// skipped next refreshes. Rejecting stale coasting ticks older than `hw_period / 4` (or active
-/// ticks older than `hw_period / 2`) lets the already-resumed `Active` link lock cleanly onto
-/// the upcoming vsync.
+/// Minimum lead time before `output.hostTime` (`target`) required to build and submit a frame
+/// for that refresh without missing scanout.
 #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool) -> bool {
-    let limit = if was_coasting {
-        hw_period / 4
+pub fn min_tick_lead(hw_period: Duration) -> Duration {
+    hw_period / 4
+}
+
+/// Whether a CoreVideo tick that fired `tick_age` ago targeting a scanout `target_lead` in the
+/// future is still fresh enough to drive a frame right now.
+///
+/// Rejects ancient/stalled ticks (`tick_age >= hw_period`), ticks without sufficient lead time
+/// before scanout (`target_lead <= min_tick_lead(hw_period)`), and coasting ticks so close to
+/// the upcoming hardware refresh (`tick_age > hw_period * 3 / 4`) that submitting now would
+/// collide with `min_present_gap` on the next tick. Valid mid-interval ticks whose `target` still
+/// has ample lead time are accepted rather than discarded at `hw_period / 4`.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub fn tick_is_fresh(
+    tick_age: Duration,
+    target_lead: Duration,
+    hw_period: Duration,
+    was_coasting: bool,
+) -> bool {
+    if hw_period.is_zero() {
+        return false;
+    }
+    let min_lead = min_tick_lead(hw_period);
+    let max_age = if was_coasting {
+        hw_period * 3 / 4
     } else {
-        hw_period / 2
+        hw_period.saturating_sub(Duration::from_micros(500).min(min_lead))
     };
-    tick_age <= limit
+    tick_age <= max_age && target_lead > min_lead
 }
 
 fn permits_paced(
@@ -405,6 +421,15 @@ pub fn pacing_of(state: Option<LinkState>, failure: Option<i32>, moving: bool) -
         _ if moving => Pacing::Unpaced,
         _ => Pacing::Idle,
     }
+}
+
+/// Saved pre-claim pacing state returned by [`DisplayLinkCore::claim_with_rollback`] so an
+/// unchanged quiet display tick can release its tentative vsync slot without presenting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimRollback {
+    last_target: Option<Instant>,
+    urgent: UrgentAdmission,
+    drain_phase: DrainPhase,
 }
 
 /// Pure, clock-injected core of macOS display-link pacing.
@@ -643,6 +668,31 @@ impl DisplayLinkCore {
     #[doc(hidden)]
     pub fn drain(&self) -> &PresentDrain {
         &self.drain
+    }
+
+    /// Snapshot of pre-claim pacing state so an unchanged quiet `DisplayTick` can roll back a
+    /// tentative claim without consuming the vsync slot or advancing `last_target`.
+    pub fn claim_with_rollback(
+        &mut self,
+        tick: Option<Instant>,
+        now: Instant,
+    ) -> (Opportunity, ClaimRollback) {
+        let rollback = ClaimRollback {
+            last_target: self.last_target,
+            urgent: self.urgent,
+            drain_phase: self.drain.phase(),
+        };
+        let opp = self.claim(tick, now);
+        (opp, rollback)
+    }
+
+    /// Restores pacing state after an unchanged quiet `DisplayTick` declined to acquire or
+    /// present a drawable, so a real input arriving later in the same refresh interval can still
+    /// claim this vsync slot.
+    pub fn unclaim(&mut self, rollback: ClaimRollback) {
+        self.last_target = rollback.last_target;
+        self.urgent = rollback.urgent;
+        self.drain.restore_phase(rollback.drain_phase);
     }
 
     pub fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {

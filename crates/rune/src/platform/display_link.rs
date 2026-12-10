@@ -27,7 +27,7 @@ use objc2_core_video::{CVDisplayLink, CVGetCurrentHostTime, CVGetHostClockFreque
 use winit::{platform::macos::MonitorHandleExtMacOS, window::Window};
 
 use crate::time::Instant;
-use super::display_link_machine::{DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
+use super::display_link_machine::{ClaimRollback, DisplayLinkCore, LinkEffect, ThermalState, pacing_of, power_poll_due, tick_is_fresh};
 pub(crate) use super::display_link_machine::Opportunity;
 use super::macos::display_link_recovery::{
     AttachmentEffect, AttachmentEvent, AttachmentState, DisplayWakeObserver, WakeSignal, retry_due,
@@ -80,12 +80,21 @@ impl Callback {
     /// Clears `wake_pending` before reading a coherent `(target, fired_at)` snapshot so a tick
     /// arriving after this read is guaranteed to wake the main thread and never pairs a stale
     /// target with a newer fire timestamp.
+    #[cfg(test)]
     fn take_target(&self) -> (u64, u64) {
+        let (target, fired_at, _) = self.take_target_seq();
+        (target, fired_at)
+    }
+
+    /// Like `take_target`, also returning `Some((consumed_seq, prev_consumed_seq))` so an
+    /// unchanged quiet display tick can restore the tick if no newer tick has arrived.
+    fn take_target_seq(&self) -> (u64, u64, Option<(u64, u64)>) {
         self.wake_pending.store(false, Ordering::SeqCst);
         loop {
             let s1 = self.seq.load(Ordering::SeqCst);
-            if s1 == self.consumed_seq.load(Ordering::Relaxed) {
-                return (0, 0);
+            let prev = self.consumed_seq.load(Ordering::Relaxed);
+            if s1 == prev {
+                return (0, 0, None);
             }
             if s1 & 1 != 0 {
                 std::hint::spin_loop();
@@ -94,10 +103,19 @@ impl Callback {
             let target = self.target.load(Ordering::Relaxed);
             let fired_at = self.fired_at.load(Ordering::Relaxed);
             std::sync::atomic::fence(Ordering::Acquire);
-            let s2 = self.seq.load(Ordering::Relaxed);
+            let s2 = self.seq.load(Ordering::SeqCst);
             if s1 == s2 {
                 self.consumed_seq.store(s1, Ordering::Relaxed);
-                return (target, fired_at);
+                return (target, fired_at, Some((s1, prev)));
+            }
+        }
+    }
+
+    /// Restores `consumed_seq` back to `prev` if no newer tick has overwritten `consumed`.
+    fn unconsume(&self, consumed: u64, prev: u64) {
+        if self.seq.load(Ordering::Acquire) == consumed {
+            match self.consumed_seq.compare_exchange(consumed, prev, Ordering::AcqRel, Ordering::Relaxed) {
+                Ok(_) | Err(_) => {}
             }
         }
     }
@@ -150,6 +168,9 @@ pub(crate) struct DisplayLink {
     display: Option<u32>,
     screen_max_hz: Option<f64>,
     last_power_check: Option<Instant>,
+    /// Saved rollback for the most recent `next_frame` claim so an unchanged quiet `DisplayTick`
+    /// can release the vsync slot without advancing `last_target` or losing the tick.
+    last_claim: Option<(ClaimRollback, Option<(u64, u64)>)>,
 }
 
 static CREATE_FAILED: AtomicBool = AtomicBool::new(false);
@@ -352,6 +373,7 @@ impl DisplayLink {
             display: None,
             screen_max_hz: None,
             last_power_check: None,
+            last_claim: None,
         };
         pacing.apply_display(window);
         Some(pacing)
@@ -476,6 +498,7 @@ impl DisplayLink {
     }
 
     fn reset_core_for_rebuild(&mut self) {
+        self.last_claim = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();
@@ -656,12 +679,13 @@ impl DisplayLink {
     /// when the surface has rested (`rested`) or one-shot urgent admission bypassed `Wait`.
     /// Consume before rendering so a tick arriving during rendering can queue the next opportunity.
     pub(crate) fn next_frame(&mut self) -> Opportunity {
+        self.last_claim = None;
         let was_coasting = !self.core.paced();
         if !self.start() {
             drop(self.core.take_urgent());
             return Opportunity::Now;
         }
-        let (raw_target, raw_fired) = self.callback.take_target();
+        let (raw_target, raw_fired, consumed) = self.callback.take_target_seq();
         let now = crate::time::now();
         if power_poll_due(self.last_power_check, now) {
             self.refresh_power_state(now);
@@ -671,8 +695,9 @@ impl DisplayLink {
             Some(NativeBackend::Ca(_)) => {
                 let media_now = current_media_time();
                 let age = media_tick_age(media_now, f64::from_bits(raw_fired));
-                tick_is_fresh(age, self.core.hw_period(), was_coasting)
-                    .then(|| media_target_time(now, media_now, f64::from_bits(raw_target)))
+                let target = media_target_time(now, media_now, f64::from_bits(raw_target));
+                let lead = target.saturating_duration_since(now);
+                tick_is_fresh(age, lead, self.core.hw_period(), was_coasting).then_some(target)
             }
             Some(NativeBackend::Cv { .. }) | None => {
                 let host_now = CVGetCurrentHostTime();
@@ -681,13 +706,28 @@ impl DisplayLink {
                 } else {
                     Duration::ZERO
                 };
-                tick_is_fresh(age, self.core.hw_period(), was_coasting)
-                    .then(|| target_time(now, host_now, raw_target, self.callback.host_frequency))
+                let target = target_time(now, host_now, raw_target, self.callback.host_frequency);
+                let lead = target.saturating_duration_since(now);
+                tick_is_fresh(age, lead, self.core.hw_period(), was_coasting).then_some(target)
             }
         }).flatten();
-        let opportunity = self.core.claim(tick, now);
+        let (opportunity, rollback) = self.core.claim_with_rollback(tick, now);
+        if opportunity.target().is_some() {
+            self.last_claim = Some((rollback, consumed));
+        }
         self.sync_promotion(now);
         opportunity
+    }
+
+    /// Rolls back the tentative claim from `next_frame` when a quiet `DisplayTick` produced no
+    /// visual change and skipped acquiring/presenting a drawable.
+    pub(crate) fn unclaim(&mut self) {
+        if let Some((rollback, consumed)) = self.last_claim.take() {
+            self.core.unclaim(rollback);
+            if let Some((seq, prev)) = consumed {
+                self.callback.unconsume(seq, prev);
+            }
+        }
     }
 
     /// Whether a frame that may draw nothing (a timer's, on a resting surface) can decide that
@@ -711,7 +751,7 @@ impl DisplayLink {
     pub(crate) fn with_focused(mut self, focused: bool) -> Self { self.core.set_focused(focused); self }
     pub(crate) fn set_focused(&mut self, focused: bool) { self.core.set_focused(focused); self.sync_promotion(crate::time::now()); }
     pub(crate) fn note_input(&mut self, at: Instant) { self.core.note_input(at); self.sync_promotion(at); }
-    pub(crate) fn presented(&mut self, at: Instant) { self.core.presented(at); self.sync_promotion(at); }
+    pub(crate) fn presented(&mut self, at: Instant) { self.last_claim = None; self.core.presented(at); self.sync_promotion(at); }
     pub(crate) fn note_submitted(&mut self, drawable_seq: u64, target: Instant, cpu_work: Duration) { self.sync_period(); self.core.note_submitted(drawable_seq, target, cpu_work); }
     pub(crate) fn note_presented(&mut self, drawable_seq: u64, presented_at: Option<Instant>) { self.sync_period(); self.core.note_presented(drawable_seq, presented_at); }
 
@@ -722,6 +762,7 @@ impl DisplayLink {
     /// Keeps an active link coasting briefly (~150 ms) with zero draws and zero presents after
     /// a visible window settles idle. A stopped link stays stopped.
     pub(crate) fn coast(&mut self) {
+        self.last_claim = None;
         self.sync_period();
         for effect in self.core.coast() {
             if let LinkEffect::ArmCoast { ticks_left } = effect {
@@ -749,6 +790,7 @@ impl DisplayLink {
     /// Hard-stops the link immediately (occlusion, hide, minimize, backoff, zero resize,
     /// prewarm, device loss, or drop).
     pub(crate) fn stop(&mut self) {
+        self.last_claim = None;
         for effect in self.core.stop() {
             if effect == LinkEffect::StopLink {
                 self.stop_backend();

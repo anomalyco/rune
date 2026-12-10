@@ -293,6 +293,11 @@ impl RuntimeCore {
         // An instant scroll's hold draws nothing until it ends: wake for the one frame that
         // resolves hover then, taken from the state each frame so a re-arm moves it on.
         if let Some(due) = hold_wake { self.wake_for_clock(due); }
+        if self.pointer.hover_held()
+            && let Some(due) = self.scroll.wheel_phased_hover_hold_due(self.clock)
+        {
+            self.wake_for_clock(due);
+        }
         self.images.end_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);

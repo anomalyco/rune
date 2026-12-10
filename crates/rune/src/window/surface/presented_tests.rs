@@ -280,43 +280,41 @@ fn composed_or_unrested_native_surface_frame_never_blocks_next_present() {
 fn presented_retains_capacity_across_idle_moving_idle_transitions() {
     let mut host = SurfaceHost::new();
     assert!(Presented::is_valid(&host.presented));
-    let (inst_cap, inst_ptr, surf_cap, surf_ptr) = {
+    let (surf_cap, surf_ptr) = {
         let p = host.presented.as_ref().unwrap();
-        assert!(!p.instances.is_empty() && !p.surfaces.is_empty());
-        (p.instances.capacity(), p.instances.as_ptr() as usize, p.surfaces.capacity(), p.surfaces.as_ptr() as usize)
+        assert!(p.instances_len > 0 && !p.surfaces.is_empty());
+        (p.surfaces.capacity(), p.surfaces.as_ptr() as usize)
     };
 
-    // Idle -> moving: invalidated (not resting, never matches), but keeps Vec allocations alive.
+    // Idle -> moving: not resting (`!is_valid`, `!same`, `!unchanged`), keeps stamp buffers alive
+    // and retains the 128-bit shown digest so an unchanged quiet `DisplayTick` can skip acquire.
     let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, true, None, true, false);
     assert!(!idle);
     assert!(!Presented::is_valid(&host.presented));
+    assert!(Presented::has_shown(&host.presented));
     {
         let p = host.presented.as_ref().expect("moving settle retains Presented allocation");
-        assert!(p.instances.is_empty() && p.surfaces.is_empty());
-        assert_eq!(p.instances.capacity(), inst_cap);
-        assert_eq!(p.instances.as_ptr() as usize, inst_ptr);
         assert_eq!(p.surfaces.capacity(), surf_cap);
         assert_eq!(p.surfaces.as_ptr() as usize, surf_ptr);
         assert!(!p.same(&host.rt, &host.config));
         assert!(!p.unchanged(&host.rt, &host.config, false, None));
+        assert!(p.unchanged_tick_core(host.rt.core(), &host.config));
     }
 
-    // Moving -> idle: reuses existing buffers with zero reallocation.
+    // Moving -> idle: reuses existing stamp buffers with zero reallocation.
     let idle = Presented::settle(&mut host.presented, &host.rt, &host.config, false, None, true, false);
     assert!(idle && Presented::is_valid(&host.presented));
     {
         let p = host.presented.as_ref().unwrap();
-        assert_eq!(p.instances.capacity(), inst_cap);
-        assert_eq!(p.instances.as_ptr() as usize, inst_ptr);
         assert_eq!(p.surfaces.capacity(), surf_cap);
         assert_eq!(p.surfaces.as_ptr() as usize, surf_ptr);
         assert!(p.same(&host.rt, &host.config));
         assert!(p.unchanged(&host.rt, &host.config, false, None));
     }
 
-    // Never-settled `None` stays `None` on a moving frame (zero eager allocation).
+    // Unrested (`rests = false`) leaves `None` unallocated.
     let mut empty = None;
-    assert!(!Presented::settle(&mut empty, &host.rt, &host.config, true, None, true, false));
+    assert!(!Presented::settle(&mut empty, &host.rt, &host.config, true, None, false, false));
     assert!(empty.is_none());
 }
 

@@ -13,9 +13,48 @@ pub(in crate::window) fn composing<S: 'static>(comp: Option<&dyn Compositor<S>>)
 /// taking a drawable; when it would draw these same pixels, nothing is acquired or presented.
 /// A compositor's frame lets the window rest but never counts as the same: it may draw
 /// differently from the same instances.
+/// Fast 128-bit digest of packed `Instance` bytes, avoiding a full-frame `Vec<Instance>` clone
+/// on every settled or presented frame while detecting any single-bit pixel/layout/colour change.
+fn instances_digest(instances: &[crate::render::Instance]) -> [u64; 2] {
+    const K0: u64 = 0x9e37_79b9_7f4a_7c15;
+    const K1: u64 = 0xbf58_476d_1ce4_e5b9;
+    const K2: u64 = 0x94d0_49bb_1331_11eb;
+    let bytes = bytemuck::cast_slice::<_, u8>(instances);
+    let mut h0 = (bytes.len() as u64).wrapping_mul(K0) ^ K1;
+    let mut h1 = (bytes.len() as u64).wrapping_mul(K2) ^ K0;
+    let (chunks, rem) = bytes.as_chunks::<16>();
+    for chunk in chunks {
+        let a = u64::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let b = u64::from_ne_bytes([chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15]]);
+        h0 = (h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
+        h1 = (h1 ^ b).rotate_left(31).wrapping_mul(K2).wrapping_add(a ^ K0);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 16];
+        tail[..rem.len()].copy_from_slice(rem);
+        let a = u64::from_ne_bytes([tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7]]);
+        let b = u64::from_ne_bytes([tail[8], tail[9], tail[10], tail[11], tail[12], tail[13], tail[14], tail[15]]);
+        h0 = (h0 ^ a).rotate_left(27).wrapping_mul(K1).wrapping_add(b);
+        h1 = (h1 ^ b).rotate_left(31).wrapping_mul(K2).wrapping_add(a ^ K0);
+    }
+    let mix = |mut x: u64| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(K1);
+        x ^= x >> 27;
+        x = x.wrapping_mul(K2);
+        x ^ (x >> 31)
+    };
+    [mix(h0 ^ h1.rotate_left(17)), mix(h1 ^ h0.rotate_left(43) ^ K0)]
+}
+
 pub(crate) struct Presented {
+    /// Window settled idle & resting on this frame.
     valid: bool,
-    instances: Vec<crate::render::Instance>,
+    /// Holds the digest and stamps of the most recently presented frame (even while moving, so an
+    /// unchanged `DisplayTick` can skip acquiring and presenting a duplicate 0-movement frame).
+    shown: bool,
+    instances_len: usize,
+    instances_digest: [u64; 2],
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
     native_views: Vec<crate::native_view::NativeViewStamp>,
@@ -34,19 +73,39 @@ pub(crate) struct Presented {
 }
 
 impl Presented {
-    /// Whether `this` currently holds a valid resting frame snapshot. An invalidated `Some(_)`
-    /// keeps its `instances`/`surfaces` heap capacity alive for the next idle settle.
+    /// Whether `this` currently holds a valid resting frame snapshot.
     #[inline(always)]
     pub(crate) fn is_valid(this: &Option<Self>) -> bool {
         this.as_ref().is_some_and(|p| p.valid)
     }
 
-    /// Marks any recorded snapshot invalid while retaining its `instances`/`surfaces` capacity.
+    /// Whether `this` holds the digest of the most recently presented frame (resting or active).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn has_shown(this: &Option<Self>) -> bool {
+        this.as_ref().is_some_and(|p| p.shown)
+    }
+
+    /// Promotes an already-shown frame digest to resting (`valid = true`) after an unchanged quiet
+    /// `DisplayTick` confirms all motion has settled.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    pub(crate) fn mark_valid(this: &mut Option<Self>) {
+        if let Some(p) = this.as_mut()
+            && p.shown
+        {
+            p.valid = true;
+        }
+    }
+
+    /// Marks any recorded snapshot invalid while retaining its stamp-vector capacity.
     #[inline(always)]
     pub(crate) fn invalidate(this: &mut Option<Self>) {
         if let Some(p) = this.as_mut() {
             p.valid = false;
-            p.instances.clear();
+            p.shown = false;
+            p.instances_len = 0;
+            p.instances_digest = [0; 2];
             p.surfaces.clear();
             p.materials.clear();
             p.native_views.clear();
@@ -74,7 +133,11 @@ impl Presented {
             || rt.has_pending_subtree_captures()
             || rt.has_pending_after_presented()
             || super::pacing::timer_wants_frame_core(rt, next_tick));
-        if idle && rests { Self::record_core(this, rt, config, composed) } else { Self::invalidate(this) }
+        if rests {
+            Self::record_core_inner(this, rt, config, composed, idle);
+        } else {
+            Self::invalidate(this);
+        }
         idle
     }
 
@@ -85,23 +148,31 @@ impl Presented {
     }
 
     pub(crate) fn record_core(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool) {
+        Self::record_core_inner(this, rt, config, composed, true);
+    }
+
+    fn record_core_inner(this: &mut Option<Self>, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration, composed: bool, resting: bool) {
         let (clear, size, srgb, scale, window_scale, transparent) =
             (rt.clear_color(), (config.width, config.height), rt.srgb_blend(), rt.env.scale, rt.window_scale(), rt.transparent);
         let (atlas_rasterized, atlas_resets, outlines_gen) = (rt.text.atlas.rasterized(), rt.text.atlas.resets(), rt.text.atlas.outlines.generation());
         let p = this.get_or_insert_with(|| Self {
-            valid: true, instances: Vec::new(), surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(), host_dot_cycles: Vec::new(),
+            valid: resting, shown: true, instances_len: 0, instances_digest: [0; 2],
+            surfaces: Vec::new(), materials: Vec::new(), native_views: Vec::new(), host_dot_cycles: Vec::new(),
             clear, size, format: config.format, srgb, scale, window_scale, transparent, composed,
             atlas_rasterized, atlas_resets, outlines_gen,
         });
-        p.valid = true;
+        p.valid = resting;
+        p.shown = true;
         p.surfaces.clear();
         p.materials.clear();
         p.native_views.clear();
         p.host_dot_cycles.clear();
         if composed {
-            p.instances.clear();
+            p.instances_len = 0;
+            p.instances_digest = [0; 2];
         } else {
-            p.instances.clone_from(&rt.instances);
+            p.instances_len = rt.instances.len();
+            p.instances_digest = instances_digest(&rt.instances);
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
             p.materials.extend_from_slice(rt.system_materials());
             p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
@@ -130,6 +201,18 @@ impl Presented {
             && !super::pacing::timer_wants_frame_core(rt, next_tick) && self.same_core(rt, config)
     }
 
+    /// Whether an active `DisplayTick` frame stepped before acquiring a drawable produced the exact
+    /// same pixels already on screen (0 px movement, no pending work) and can skip acquiring and
+    /// presenting a duplicate frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn unchanged_tick_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
+        self.shown && !rt.has_pending_input() && !rt.live_pending() && !rt.text.async_fallbacks_ready() && rt.host.window_frame.is_none() && rt.host.window_opacity.is_none()
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_subtree_captures()
+            && !rt.has_pending_after_presented()
+            && self.same_shown_core(rt, config)
+    }
+
     /// Whether `rt`'s built frame draws what this one did: the same instances, `SurfaceDraw`
     /// stamps, and `MaterialDraw` entries (at the same `window_scale`) into the same surface,
     /// with no glyph or image upload waiting, and no compositor drawing outside them.
@@ -140,8 +223,12 @@ impl Presented {
     }
 
     fn same_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
+        self.valid && self.same_shown_core(rt, config)
+    }
+
+    fn same_shown_core(&self, rt: &RuntimeCore, config: &wgpu::SurfaceConfiguration) -> bool {
         let atlas = &rt.text.atlas;
-        self.valid && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
+        self.shown && !self.composed && self.size == (config.width, config.height) && self.format == config.format && self.srgb == rt.srgb_blend()
             && self.scale == rt.env.scale && self.window_scale == rt.window_scale() && self.clear == rt.clear_color() && self.transparent == rt.transparent
             && self.materials.as_slice() == rt.system_materials()
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
@@ -152,7 +239,8 @@ impl Presented {
             && self.atlas_rasterized == atlas.rasterized() && self.atlas_resets == atlas.resets() && self.outlines_gen == atlas.outlines.generation()
             && atlas.dirty.is_none() && atlas.pages.iter().all(|p| p.dirty.is_none()) && !atlas.has_pending_fills()
             && rt.images.pages.iter().all(|p| p.dirty.is_none())
-            && bytemuck::cast_slice::<_, u8>(&self.instances) == bytemuck::cast_slice::<_, u8>(&rt.instances)
+            && self.instances_len == rt.instances.len()
+            && self.instances_digest == instances_digest(&rt.instances)
     }
 }
 

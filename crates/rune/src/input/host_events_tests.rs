@@ -889,12 +889,16 @@ fn ctrl_wheel_line_delta_uses_chrome_notch_step_and_keeps_pixel_delta_scale() {
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, 1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
     // One backward notch zooms out by 1/1.2x (-1/6) so forward + backward round-trips cleanly.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(0.0, -1.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
-    // Pixel-precise Ctrl+wheel keeps dy / 200.0 (at scale 2.0, physical 40 -> 20 pt -> 0.1).
-    wheel(rt.core_mut(), MouseScrollDelta::PixelDelta(PhysicalPosition::new(0.0, 40.0)), GesturePhase::Moved, 2.0, ModifiersState::CONTROL);
+    // Pixel-precise Ctrl+wheel keeps dy / 200.0 when pinch routing is enabled (off macOS; on
+    // macOS native trackpad pinch arrives via magnifyWithEvent:, so Ctrl + precise scrolls).
+    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
+    assert_eq!(
+        wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 20.0, ticks: None, unrouted_dy: None, page: false, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: true, notch: false, pinch: true }),
+        WheelOutcome::Pinched,
+    );
     // Horizontal line-delta wheel does not pinch.
     wheel(rt.core_mut(), MouseScrollDelta::LineDelta(1.0, 0.0), GesturePhase::Moved, 1.0, ModifiersState::CONTROL);
     // Line-delta Ctrl+wheel is independent of scroll-line pixel distance (e.g. WHEEL_PAGESCROLL or 0 lines).
-    let ctrl = crate::Mods { ctrl: true, ..crate::Mods::default() };
     assert_eq!(
         wheel_core(rt.core_mut(), WheelInput { dx: 0.0, dy: 700.0, ticks: Some(1.0), unrouted_dy: None, page: true, mods: ctrl, phase: GesturePhase::Moved, cancelled: false, precise: false, notch: true, pinch: true }),
         WheelOutcome::Pinched,

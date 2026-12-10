@@ -187,16 +187,24 @@ impl Host {
 
     pub(in crate::window) fn redraw(&mut self) { self.draw(false) }
 
+    /// Draws a frame woken by `WakeEvent::DisplayTick`: when no new input or dirty work arrived,
+    /// routes through step-before-acquire so 0-movement ticks never acquire or present a drawable.
+    pub(in crate::window) fn redraw_display_tick(&mut self) { self.draw_with(false, true) }
+
     /// Draws a frame. `resizing` draws one for a size the user just dragged the window to, at
     /// once: AppKit shows the new size when the event returns, with or without it.
     pub(in crate::window) fn draw(&mut self, resizing: bool) {
-        #[cfg(target_os = "macos")]
-        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing));
-        #[cfg(not(target_os = "macos"))]
-        self.draw_inner(resizing);
+        self.draw_with(resizing, false);
     }
 
-    fn draw_inner(&mut self, resizing: bool) {
+    fn draw_with(&mut self, resizing: bool, from_display_tick: bool) {
+        #[cfg(target_os = "macos")]
+        objc2::rc::autoreleasepool(|_| self.draw_inner(resizing, from_display_tick));
+        #[cfg(not(target_os = "macos"))]
+        self.draw_inner(resizing, from_display_tick);
+    }
+
+    fn draw_inner(&mut self, resizing: bool, from_display_tick: bool) {
         self.reset_frame_hold();
         if self.poll_gpu_loss() { return; }
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
@@ -218,6 +226,7 @@ impl Host {
         let mut frame = WindowFrame {
             host: self,
             resizing,
+            from_display_tick,
             state: FrameState { frame_scope, ..FrameState::default() },
         };
         host_step::run(&mut frame);
@@ -247,6 +256,7 @@ struct FrameState {
     #[cfg(target_os = "macos")]
     used_copy_src: bool,
     only_loops: bool,
+    quiet_tick: bool,
     ran_loop_step: bool,
     looped: Option<Vec<u32>>,
     profile: FrameProfile,
@@ -263,6 +273,7 @@ struct FrameState {
 struct WindowFrame<'a> {
     host: &'a mut Host,
     resizing: bool,
+    from_display_tick: bool,
     state: FrameState,
 }
 
@@ -379,6 +390,23 @@ impl WindowFrame<'_> {
             l.restore_hidden_drawable();
             if !self.state.hidden && (self.host.app.rt().has_pending_after_presented() || self.host.app.rt().wants_present_feedback()) {
                 l.ensure_after_presented_hook();
+            }
+        }
+        if !self.state.hidden
+            && self.host.frame_latency.is_none()
+            && {
+                let rt = self.host.app.rt();
+                rt.animating || rt.has_active_scroll()
+            }
+            && let Some(next) = self.host.win.as_mut().and_then(|l| {
+                l.surface_ok
+                    .then(|| l.native.launch_drawables.boost_for_motion(true, l.config.desired_maximum_frame_latency))
+                    .flatten()
+            })
+        {
+            self.host.apply_frame_latency(next);
+            if let Some(l) = self.host.win.as_mut() {
+                l.damage.reset();
             }
         }
         let (Some(l), Some((gpu, _))) = (self.host.win.as_mut(), self.host.gpu.as_ref()) else {
@@ -597,6 +625,10 @@ mod tests;
 #[cfg(test)]
 #[path = "draw/material_gate_tests.rs"]
 mod material_gate_tests;
+
+#[cfg(test)]
+#[path = "draw/trackpad_pacing_tests.rs"]
+mod trackpad_pacing_tests;
 
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]

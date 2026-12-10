@@ -73,6 +73,7 @@ mod scroll_carried;
 mod scroll_children;
 mod scroll_growth;
 mod scroll_hover;
+mod trackpad_hover;
 mod scroll_retarget;
 mod scroll_snap_sync;
 mod scroll_spring;

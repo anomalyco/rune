@@ -15,6 +15,10 @@ use crate::time::Instant;
 pub(crate) enum LaunchDrawables {
     Capped { steady: u32, since: Option<Instant> },
     Steady,
+    /// Auto-latency `<= 65 Hz` surface temporarily promoted from 2 to 3 drawables during active
+    /// scroll or animation so `nextDrawable()` cannot stall the main thread before `step_runtime`;
+    /// drops back to `rest` (`1`) when the window rests (`give_back`).
+    Boosted { rest: u32 },
 }
 
 /// Pure transition inputs for [`LaunchDrawables`].
@@ -25,6 +29,10 @@ pub(crate) enum LaunchDrawablesEvent {
     /// The window's display refresh rate now resolves to `target` (`1..=2`), while the surface
     /// configuration currently holds `current`.
     DisplayTarget { target: u32, current: u32 },
+    /// Active scroll or animation is about to acquire a drawable on an automatic-latency surface.
+    BoostForMotion { auto_latency: bool, current: u32 },
+    /// The window entered idle rest (`give_back`): release any temporary motion boost.
+    Rest { current: u32 },
 }
 
 /// Pure transition output for [`LaunchDrawables::step`].
@@ -49,7 +57,7 @@ impl LaunchDrawables {
         matches!(self, Self::Capped { .. })
     }
 
-    /// Pure state transition for launch capping and display refresh-rate changes.
+    /// Pure state transition for launch capping, active-motion boost, and display changes.
     pub(crate) fn step(&mut self, event: LaunchDrawablesEvent) -> Option<LaunchDrawablesEffect> {
         match (*self, event) {
             (Self::Capped { steady, since }, LaunchDrawablesEvent::Settle { idle, now }) => {
@@ -61,7 +69,7 @@ impl LaunchDrawables {
                 *self = Self::Steady;
                 Some(LaunchDrawablesEffect::Configure(steady))
             }
-            (Self::Steady, LaunchDrawablesEvent::Settle { .. }) => None,
+            (Self::Steady | Self::Boosted { .. }, LaunchDrawablesEvent::Settle { .. }) => None,
             (Self::Capped { since, .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
                 let target = target.clamp(1, 2);
                 if target <= 1 {
@@ -76,22 +84,55 @@ impl LaunchDrawables {
                 let target = target.clamp(1, 2);
                 (target != current).then_some(LaunchDrawablesEffect::Configure(target))
             }
+            (Self::Boosted { .. }, LaunchDrawablesEvent::DisplayTarget { target, current }) => {
+                let target = target.clamp(1, 2);
+                if target >= 2 {
+                    *self = Self::Steady;
+                    (target != current).then_some(LaunchDrawablesEffect::Configure(target))
+                } else {
+                    *self = Self::Boosted { rest: target };
+                    None
+                }
+            }
+            (Self::Steady, LaunchDrawablesEvent::BoostForMotion { auto_latency: true, current })
+                if current <= 1 =>
+            {
+                *self = Self::Boosted { rest: current.clamp(1, 2) };
+                Some(LaunchDrawablesEffect::Configure(2))
+            }
+            (_, LaunchDrawablesEvent::BoostForMotion { .. }) => None,
+            (Self::Boosted { rest }, LaunchDrawablesEvent::Rest { current }) => {
+                *self = Self::Steady;
+                (current != rest).then_some(LaunchDrawablesEffect::Configure(rest))
+            }
+            (_, LaunchDrawablesEvent::Rest { .. }) => None,
         }
     }
 
     /// After a frame on screen: the frame latency to configure, once, when launch ends.
     pub(crate) fn settle(&mut self, idle: bool, now: Instant) -> Option<u32> {
-        match self.step(LaunchDrawablesEvent::Settle { idle, now }) {
-            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
-            None => None,
-        }
+        self.step(LaunchDrawablesEvent::Settle { idle, now })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
     }
 
     /// Reconciles the target steady latency after a display change.
     pub(crate) fn sync_target(&mut self, target: u32, current: u32) -> Option<u32> {
-        match self.step(LaunchDrawablesEvent::DisplayTarget { target, current }) {
-            Some(LaunchDrawablesEffect::Configure(latency)) => Some(latency),
-            None => None,
-        }
+        self.step(LaunchDrawablesEvent::DisplayTarget { target, current })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
+    }
+
+    /// Promotes an auto-latency double-buffered (`<= 65 Hz`) surface to 3 drawables before active
+    /// scroll/animation acquisition so `nextDrawable()` cannot stall the main thread.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn boost_for_motion(&mut self, auto_latency: bool, current: u32) -> Option<u32> {
+        self.step(LaunchDrawablesEvent::BoostForMotion { auto_latency, current })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
+    }
+
+    /// Reverts a temporarily boosted surface back to its resting 2-drawable count on idle rest.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub(crate) fn rest(&mut self, current: u32) -> Option<u32> {
+        self.step(LaunchDrawablesEvent::Rest { current })
+            .map(|LaunchDrawablesEffect::Configure(latency)| latency)
     }
 }

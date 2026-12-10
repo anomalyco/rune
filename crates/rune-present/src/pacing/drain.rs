@@ -209,6 +209,10 @@ impl PresentDrain {
         self.phase
     }
 
+    pub(crate) fn restore_phase(&mut self, phase: DrainPhase) {
+        self.phase = phase;
+    }
+
     #[doc(hidden)]
     pub const fn floor(&self) -> Duration {
         self.floor

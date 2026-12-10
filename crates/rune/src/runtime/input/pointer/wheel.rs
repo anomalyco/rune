@@ -180,7 +180,14 @@ impl RuntimeCore {
     /// [`Self::wheel`], with where its chain starts when the caller already found it.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
-        self.scroll_input_begins();
+        // Phased trackpad & OS momentum scrolls keep hover held under a stationary pointer
+        // (matching AppKit NSTrackingArea) while unphased mouse wheels let hover follow.
+        if phased {
+            self.drop_scroll_holds();
+            self.dismiss_help_on_scroll();
+        } else {
+            self.scroll_input_begins();
+        }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             return;
@@ -221,6 +228,23 @@ impl RuntimeCore {
             }
             self.disarm_stop_if_past(i);
         }
+    }
+
+    /// Whether a platform-phased trackpad scroll or its OS momentum phase is actively in flight.
+    #[inline]
+    pub(crate) fn wheel_gesture_active(&self) -> bool {
+        self.scroll.wheel_active_phased(self.now_clock())
+    }
+
+    /// Whether any viewport currently has an active scroll motion (phased gesture, wheel ease,
+    /// glide, or momentum).
+    #[inline]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn has_active_scroll(&self) -> bool {
+        self.wheel_gesture_active()
+            || self.scroll.scrolls.values().any(|st| {
+                !matches!(st.mode, ScrollMode::Rest(_)) || !matches!(st.x.motion, XMotion::Rest)
+            })
     }
 
     /// A wheel, a notch, a hand glide or a fling lets go of the hover hold and scroll holds, and closes help.

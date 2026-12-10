@@ -847,15 +847,31 @@ fn stale_coasting_ticks_are_rejected_while_fresh_and_active_ticks_pass() {
     let p60 = Duration::from_nanos(1_000_000_000 / 60);
     let p120 = Duration::from_nanos(1_000_000_000 / 120);
 
-    // Resuming from Coasting rejects ticks older than hw_period / 4 (4.17 ms at 60 Hz, 2.08 ms at 120 Hz).
-    assert!(tick_is_fresh(Duration::from_millis(2), p60, true));
-    assert!(!tick_is_fresh(Duration::from_millis(6), p60, true));
-    assert!(tick_is_fresh(Duration::from_millis(2), p120, true));
-    assert!(!tick_is_fresh(Duration::from_millis(3), p120, true));
+    // CoreVideo output.hostTime sits ~1.5 refreshes ahead of the tick fire time.
+    let lead_for = |period: Duration, age: Duration| (period * 3 / 2).saturating_sub(age);
 
-    // Active ticks tolerate up to hw_period / 2 before being treated as stale.
-    assert!(tick_is_fresh(Duration::from_millis(6), p60, false));
-    assert!(!tick_is_fresh(Duration::from_millis(10), p60, false));
-    assert!(tick_is_fresh(Duration::from_millis(3), p120, false));
-    assert!(!tick_is_fresh(Duration::from_millis(5), p120, false));
+    // Resuming from Coasting accepts mid-interval ticks up to 3/4 * hw_period while target still
+    // has sufficient lead time (> hw_period / 4), and rejects near-boundary / ancient ticks.
+    assert!(tick_is_fresh(Duration::from_millis(2), lead_for(p60, Duration::from_millis(2)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p60, Duration::from_millis(6)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(12), lead_for(p60, Duration::from_millis(12)), p60, true));
+    assert!(!tick_is_fresh(Duration::from_millis(14), lead_for(p60, Duration::from_millis(14)), p60, true));
+    assert!(tick_is_fresh(Duration::from_millis(2), lead_for(p120, Duration::from_millis(2)), p120, true));
+    assert!(tick_is_fresh(Duration::from_millis(3), lead_for(p120, Duration::from_millis(3)), p120, true));
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p120, Duration::from_millis(6)), p120, true));
+    assert!(!tick_is_fresh(Duration::from_millis(7), lead_for(p120, Duration::from_millis(7)), p120, true));
+
+    // Active ticks pass across the refresh interval while target lead > hw_period / 4, and
+    // reject stalled/ancient ticks (>= hw_period) or ticks too close to scanout.
+    assert!(tick_is_fresh(Duration::from_millis(6), lead_for(p60, Duration::from_millis(6)), p60, false));
+    assert!(tick_is_fresh(Duration::from_millis(10), lead_for(p60, Duration::from_millis(10)), p60, false));
+    assert!(!tick_is_fresh(Duration::from_millis(17), lead_for(p60, Duration::from_millis(17)), p60, false));
+    assert!(tick_is_fresh(Duration::from_millis(3), lead_for(p120, Duration::from_millis(3)), p120, false));
+    assert!(tick_is_fresh(Duration::from_millis(5), lead_for(p120, Duration::from_millis(5)), p120, false));
+    assert!(!tick_is_fresh(Duration::from_millis(9), lead_for(p120, Duration::from_millis(9)), p120, false));
+
+    // Insufficient lead time (<= hw_period / 4) is always rejected even for a zero-age tick.
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::from_millis(4), p60, false));
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::from_millis(2), p120, false));
+    assert!(!tick_is_fresh(Duration::ZERO, Duration::ZERO, p60, false));
 }

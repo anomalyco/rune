@@ -176,21 +176,35 @@ impl FrameHost for WindowFrame<'_> {
             native_blocking,
         }
         .allowed() && !self.host.app.rt().has_busy_retained_layers();
-        // Only a timer woke the resting window: build the frame first, and take no drawable
-        // when it draws what's on screen.
-        let quiet = l.timer_frame.take_quiet() && !hidden && !live_resize && Presented::is_valid(&l.presented)
+        // Only a timer woke the resting window, or an untouched `DisplayTick` arrived with no new
+        // input/app work: step before acquiring a drawable so an unchanged tick (0 px movement)
+        // never calls `nextDrawable()` or presents a duplicate frame.
+        let quiet_timer = l.timer_frame.take_quiet() && Presented::is_valid(&l.presented);
+        let rt = self.host.app.rt();
+        let quiet_tick = !quiet_timer
+            && self.from_display_tick
+            && untouched
+            && !app_wake_pending
+            && !rt.has_pending_input()
+            && !rt.stale()
+            && !rt.live_pending()
+            && !self.host.app.compositor_animating()
+            && !self.host.inspect.virtual_clock_enabled()
+            && Presented::has_shown(&l.presented);
+        let quiet = (quiet_timer || quiet_tick) && !hidden && !live_resize
             && !self.host.app.compositor_draws_own()
             && self.host.trace.is_none() && self.host.args.trace.is_none()
-            && self.host.app.rt().live_visible()
+            && rt.live_visible()
             && !window_frame_pending && !frame_moving
-            && !self.host.app.rt().has_pending_frame_captures()
-            && !self.host.app.rt().has_pending_after_presented()
-            && renderer.srgb_blend() == self.host.app.rt().srgb_blend();
+            && !rt.has_pending_frame_captures()
+            && !rt.has_pending_after_presented()
+            && renderer.srgb_blend() == rt.srgb_blend();
         #[cfg(target_os = "macos")]
         let quiet = quiet && !native_blocking;
         #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
         let quiet = quiet && !l.native.materials.native();
         if quiet {
+            self.state.quiet_tick = quiet_tick;
             #[cfg(target_os = "macos")]
             l.set_live_resize(false);
             l.backoff_step(BackoffEvent::Lapsed);
@@ -284,26 +298,59 @@ impl FrameHost for WindowFrame<'_> {
         let next_tick = l.next_tick(now);
         self.state.looped.is_none() && !self.host.app.rt().has_uncomposited_retained_frame()
             && renderer.srgb_blend() == self.host.app.rt().srgb_blend()
-            && l.presented.as_ref().is_some_and(|p| p.unchanged_core(self.host.app.rt(), &l.config, info.animating, next_tick))
+            && l.presented.as_ref().is_some_and(|p| {
+                if self.state.quiet_tick {
+                    p.unchanged_tick_core(self.host.app.rt(), &l.config)
+                } else {
+                    p.unchanged_core(self.host.app.rt(), &l.config, info.animating, next_tick)
+                }
+            })
     }
 
-    fn on_unchanged(&mut self, _info: &StepInfo) {
+    fn on_unchanged(&mut self, info: &StepInfo) {
         let menu_scheme = self.host.effective_menu_scheme();
         let Some(l) = self.host.win.as_mut() else { return };
         sync_platform_core(l, self.host.app.rt_mut(), &mut self.host.secure_input, &mut self.host.ime, self.host.ime_waits, &self.host.clipboard, menu_scheme);
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
+        let now = self.state.now.unwrap_or_else(crate::time::now);
+        let window_moving = self.host.window_motion_moving();
+        let composed = self.host.app.compositor_draws_own();
         let Some(l) = self.host.win.as_mut() else { return };
         #[cfg(target_os = "macos")]
         l.redraw_step(RedrawEvent::DrewOutsidePaint);
-        // When `deferred` is true, the link was already `Stopped` or `Coasting`: leave a coasting
-        // countdown running without aborting or extending it.
-        #[cfg(target_os = "macos")]
-        if !self.state.deferred { l.stop_pacing(); }
-        #[cfg(not(target_os = "macos"))]
-        l.stop_pacing();
-        self.host.meter.set_pacing(l.pacing_state(false));
+        let pacing_moving = if self.state.quiet_tick {
+            #[cfg(target_os = "macos")]
+            l.unclaim_pacing();
+            let next_tick = l.next_tick(now).filter(|_| !self.state.hidden);
+            let rt = self.host.app.rt();
+            let keep_active = info.animating
+                || rt.wheel_gesture_active()
+                || rt.retained_present_animating()
+                || window_moving
+                || crate::window::surface::pacing::timer_wants_frame_core(rt, next_tick);
+            if !keep_active {
+                #[cfg(target_os = "macos")]
+                l.coast_pacing();
+                #[cfg(not(target_os = "macos"))]
+                l.stop_pacing();
+                if !composed && !rt.stale() {
+                    crate::window::Presented::mark_valid(&mut l.presented);
+                    self.host.idle = true;
+                }
+            }
+            keep_active
+        } else {
+            // When `deferred` is true, the link was already `Stopped` or `Coasting`: leave a
+            // coasting countdown running without aborting or extending it.
+            #[cfg(target_os = "macos")]
+            if !self.state.deferred { l.stop_pacing(); }
+            #[cfg(not(target_os = "macos"))]
+            l.stop_pacing();
+            false
+        };
+        self.host.meter.set_pacing(l.pacing_state(pacing_moving));
         self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
     }
@@ -754,7 +801,12 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(target_os = "macos")]
         self.settle_launch_drawables(now);
         let Some(l) = self.host.win.as_mut() else { return };
-        if !self.state.hidden && (!self.host.idle || (self.host.trace.is_some() && self.host.args.frames.is_some())) {
+        let trace_frames = self.host.trace.is_some() && self.host.args.frames.is_some();
+        #[cfg(target_os = "macos")]
+        let gesture_active = self.host.app.rt().wheel_gesture_active();
+        #[cfg(not(target_os = "macos"))]
+        let gesture_active = false;
+        if !self.state.hidden && (!self.host.idle || gesture_active || trace_frames) {
             // Without a running display link, macOS hands out drawables faster than the
             // display shows them, so a timer paces the next frame instead of the loop.
             #[cfg(target_os = "macos")]

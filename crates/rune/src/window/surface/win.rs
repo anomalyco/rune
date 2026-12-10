@@ -478,6 +478,13 @@ impl Win {
         }
     }
 
+    /// Rolls back a tentative display-link claim when an unchanged quiet `DisplayTick` declined
+    /// to acquire or present a drawable.
+    #[cfg(target_os = "macos")]
+    pub(in crate::window) fn unclaim_pacing(&mut self) {
+        if let Some(pacing) = &mut self.native.pacing { pacing.unclaim(); }
+    }
+
     /// Keeps the macOS display link coasting briefly (~150 ms) with zero draws and zero presents
     /// when a visible window settles idle after presenting.
     pub(in crate::window) fn coast_pacing(&mut self) {
