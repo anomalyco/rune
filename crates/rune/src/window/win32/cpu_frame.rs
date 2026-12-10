@@ -31,9 +31,10 @@ use crate::window::cpu_first::NeedsGpuLogGate;
 use crate::window::cpu_first::frame_host::{
     CpuFrameBackend, CpuFrameState, CpuPaintOpts, CpuPaintOutcome, CpuWinInit, PreparedFrame,
     fill_cpu_masks, initial_cpu_render_tier, install_cpu_win, log_needs_gpu, mark_first_paint,
-    paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
+    note_cpu_frame_rest, paint_cpu_buffer, run_cpu_frame, sync_cpu_win_after_create,
 };
 use crate::window::host::Host;
+use crate::window::state::{Life, Rest, rest};
 use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim, native, win};
 
 /// The CPU renderer's side of a window: the buffer it paints in place and the painter that
@@ -216,6 +217,27 @@ impl Cpu {
             Buffer::Missing => None,
         }
     }
+}
+
+/// Whether a presented Win32 CPU frame counts as a visible draw for `RestEvent::Drew`.
+/// Excludes hidden launcher ticks, hidden/unopened/finished life states, occluded (`Covered`)
+/// windows (such as `CoveredDraw` or covered handover frames), and minimized windows.
+pub(super) fn win32_cpu_rest_visible(life: Life, minimized: bool, hidden: bool) -> bool {
+    !hidden && !minimized && life.uncovered()
+}
+
+/// Notifies `rest_state` with `RestEvent::Drew` when a `copy_last` blit succeeded on a visible
+/// window before `Win32CpuFrame::gate` short-circuits with `Gate::Skip`.
+pub(super) fn note_copy_last_rest(
+    rest_state: &mut Rest,
+    life: Life,
+    minimized: bool,
+    blitted: bool,
+    now: Instant,
+    low: bool,
+) -> bool {
+    let visible = win32_cpu_rest_visible(life, minimized, false);
+    note_cpu_frame_rest(rest_state, !visible, blitted, now, low)
 }
 
 /// The last frame copied to the window, whole, again (`draw_cpu`). Runs when `owed` is `true` for
@@ -460,13 +482,27 @@ impl CpuFrameBackend for Win32CpuFrame {
         // hand-over waits for a frame at rest; otherwise, with the GPU's frame not finished yet,
         // nothing new until it is (a repaint the system asks for meanwhile gets the last frame).
         let mut copy_last_failed = false;
+        let minimized = host.win.as_ref().is_some_and(Win::minimized);
         if let Some(w) = host.win.as_mut() && let SurfaceMode::HandingOver { cpu, done, paused, since, readback, .. } = &mut w.native.mode {
             if host.app.rt().has_pending_input() {
                 if !*paused { crate::marks::mark("gpu.window.paused"); }
                 (*done, *readback, *paused, *since) = (None, None, true, crate::time::now());
             } else if done.is_some() {
-                copy_last_failed = copy_last(cpu, &w.window, owed) == PresentOutcome::Failed;
-                if !copy_last_failed { return Gate::Skip; }
+                match copy_last(cpu, &w.window, owed) {
+                    PresentOutcome::Blitted => {
+                        note_copy_last_rest(
+                            &mut host.rest,
+                            host.life,
+                            minimized,
+                            true,
+                            crate::time::now(),
+                            rest::low_memory(),
+                        );
+                        return Gate::Skip;
+                    }
+                    PresentOutcome::Empty => return Gate::Skip,
+                    PresentOutcome::Failed => copy_last_failed = true,
+                }
             }
         }
         if copy_last_failed {
@@ -480,8 +516,8 @@ impl CpuFrameBackend for Win32CpuFrame {
         // would stay on the CPU until it showed again.
         let handing = matches!(l.native.mode, SurfaceMode::HandingOver { done: None, .. });
         // A covered window's owed frame (`CoveredDraw`) draws, settled.
-        let cover_owed = !l.minimized() && l.covered_draw.drawing();
-        let covered = !owed && !handing && !cover_owed && ((!launcher && !host.life.uncovered()) || l.minimized());
+        let cover_owed = !minimized && l.covered_draw.drawing();
+        let covered = !owed && !handing && !cover_owed && ((!launcher && !host.life.uncovered()) || minimized);
         if covered { return state.skip_covered(host); }
         if cover_owed {
             host.app.rt_mut().settle_reveal();
@@ -758,7 +794,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             }
         }
         self.present_failed = present_failed;
-        state.presented = sent && !minimized;
+        state.presented = sent && win32_cpu_rest_visible(host.life, minimized, state.hidden);
         false
     }
 

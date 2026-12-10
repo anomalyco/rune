@@ -26,6 +26,7 @@ use crate::window::cpu_first::frame_host::{
 };
 use crate::window::host::Host;
 use crate::window::host::stepping::FrameMove;
+use crate::window::state::Life;
 use crate::window::surface::{BackoffEvent, Native, TIMER_FRAME, Win, drawable_size, max_surface_dim};
 use crate::window::warm_frame::warm_instances;
 
@@ -220,12 +221,15 @@ impl CpuFrameBackend for LinuxCpuFrame {
 
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
+        let minimized = l.minimized();
         let Some(cpu) = l.native.mode.cpu() else { return Gate::Skip };
         // The display threw away what the window showed and asks for it again: the window is in
-        // sight, so this frame is drawn and sent whole.
-        let owed = cpu.frames.exposed(false);
-        let covered = !owed && (!host.life.uncovered() || l.minimized());
-        if covered { return state.skip_covered(host); }
+        // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
+        // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
+        let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
+        if linux_cpu_frame_covered(host.life, minimized, owed) {
+            return state.skip_covered(host);
+        }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
@@ -332,19 +336,21 @@ impl CpuFrameBackend for LinuxCpuFrame {
         let Some(plan) = prepared.as_ref() else { return false };
         let Some(l) = host.win.as_mut() else { return false };
         let size = (l.config.width, l.config.height);
+        let visible = host.life.shown() && !l.minimized();
         let Some(cpu) = l.native.mode.cpu() else { return false };
         // A frame that changed nothing looks again, having waited for the display, whether it
         // wants the window's pixels: the request that asked for this frame may be why. Also poll
         // non-blockingly when rects are present so an `Expose` drained during X11 SHM completion
-        // wait still repaints the whole window.
-        let owed = state.owed || cpu.frames.exposed(plan.is_empty());
+        // wait still repaints the whole window (only when visible, so hidden/minimized windows
+        // never repaint off-screen from a stale expose).
+        let owed = state.owed || (visible && cpu.frames.exposed(plan.is_empty()));
         let upload = plan.upload_plan(size, cpu.frames.stride());
         let put = Put::from_plan(upload, owed);
         let _present = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Present);
         // winit asks the compositor for the next frame's time with what is committed now.
         if owed || !plan.is_empty() { l.window.pre_present_notify(); }
         let sent = cpu.frames.present(put);
-        state.presented = sent;
+        state.presented = sent && visible;
         #[cfg(x11)]
         if !host.wayland && sent {
             crate::platform::x11::resize_sync::ack_after_present(&l.window);
@@ -418,6 +424,13 @@ pub(super) enum NextCpuFrame {
     RequestRedraw,
     /// Unpaced path (X11, or Wayland frame that presented nothing): pace by display refresh.
     Backoff,
+}
+
+/// Whether a Linux CPU frame must skip as covered. A pending X11 `Expose` (`owed`) only
+/// overrides occlusion on a shown, non-minimized window; hidden or minimized windows always skip
+/// so stale exposes cannot present off-screen or emit `RestEvent::Drew`.
+pub(super) fn linux_cpu_frame_covered(life: Life, minimized: bool, owed: bool) -> bool {
+    !life.shown() || minimized || (!owed && !life.uncovered())
 }
 
 pub(super) fn next_cpu_frame(idle: bool, paced: bool) -> NextCpuFrame {

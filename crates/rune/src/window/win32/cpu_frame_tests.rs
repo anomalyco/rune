@@ -1,7 +1,9 @@
 use super::{
-    BackoffEvent, Blit, FirstCopy, PresentOutcome, Shown, TIMER_FRAME, settle_flags_for,
-    should_lift_held_cloak, should_lift_show_cloak,
+    BackoffEvent, Blit, FirstCopy, PresentOutcome, Shown, TIMER_FRAME, note_copy_last_rest,
+    settle_flags_for, should_lift_held_cloak, should_lift_show_cloak, win32_cpu_rest_visible,
 };
+use crate::window::state::rest::{REST_AFTER, SUSTAINED_TRIM_AFTER};
+use crate::window::state::{Cover, Life, Rest, Sight};
 use crate::window::surface::Backoff;
 
 #[test]
@@ -220,4 +222,53 @@ fn failed_present_schedules_retry_and_holds_reveal_cloak() {
     assert!(should_lift_show_cloak(ok_first));
     assert!(should_lift_held_cloak(copied));
     assert_eq!(settle_flags_for(false, true, ok_first == FirstCopy::Failed), (false, true));
+}
+
+#[test]
+fn copy_last_emits_rest_drew_only_on_successful_visible_blit() {
+    let mut rest = Rest::default();
+    let t0 = crate::time::now();
+    let visible = Life::Shown { sight: Sight::Seen };
+    let occluded = Life::Shown {
+        sight: Sight::Seen.step(Cover::Windows, true),
+    };
+
+    // Failed blit, minimized, hidden, or occluded windows never emit `RestEvent::Drew`.
+    assert!(!note_copy_last_rest(&mut rest, visible, false, false, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, true, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Hidden { at: 1 }, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Unopened, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Finished, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, occluded, false, true, t0, false));
+    assert_eq!(rest, Rest::Rested);
+
+    // Successful visible `copy_last` blit before `Gate::Skip` arms `Rest::Drawing`.
+    assert!(note_copy_last_rest(&mut rest, visible, false, true, t0, false));
+    assert_eq!(
+        rest,
+        Rest::Drawing {
+            due: t0 + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        }
+    );
+}
+
+#[test]
+fn win32_cpu_rest_visible_gates_hidden_minimized_and_occluded() {
+    let seen = Life::Shown { sight: Sight::Seen };
+    let covered_win = Life::Shown {
+        sight: Sight::Seen.step(Cover::Windows, true),
+    };
+    let covered_sys = Life::Shown {
+        sight: Sight::Seen.step(Cover::System, true),
+    };
+
+    assert!(win32_cpu_rest_visible(seen, false, false));
+    assert!(!win32_cpu_rest_visible(seen, true, false));
+    assert!(!win32_cpu_rest_visible(seen, false, true));
+    assert!(!win32_cpu_rest_visible(covered_win, false, false));
+    assert!(!win32_cpu_rest_visible(covered_sys, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Hidden { at: 1 }, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Unopened, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Finished, false, false));
 }

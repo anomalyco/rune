@@ -195,6 +195,45 @@ fn wayland_pool_layout_rejects_sizes_exceeding_i32_max_before_mmap() {
     assert_eq!(pool_layout((u32::MAX, u32::MAX)), None);
 }
 
+#[test]
+fn wayland_present_returns_false_on_fatal_flush_or_backend_error() {
+    use std::io::{Error, ErrorKind};
+    use wayland_backend::client::WaylandError;
+    use wayland_backend::protocol::ProtocolError;
+    use super::super::wayland::finish_present;
+
+    let broken_pipe = WaylandError::Io(Error::new(ErrorKind::BrokenPipe, "compositor gone"));
+    let would_block = WaylandError::Io(Error::new(ErrorKind::WouldBlock, "try again"));
+    let interrupted = WaylandError::Io(Error::new(ErrorKind::Interrupted, "eintr"));
+    let proto = WaylandError::Protocol(ProtocolError {
+        code: 1,
+        object_id: 7,
+        object_interface: "wl_surface".into(),
+        message: "invalid buffer".into(),
+    });
+
+    // Fatal I/O error on flush returns false and keeps the slot non-busy so it isn't leaked.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(!finish_present(&mut slots, at, Put::All, Some(&broken_pipe), None));
+    assert_eq!(slots.latest(), Some(0));
+    assert_eq!(slots.pick(), Some((0, Fill::Kept)));
+
+    // Fatal protocol error on backend `last_error` also returns false.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(!finish_present(&mut slots, at, Put::Rects(&[A]), None, Some(&proto)));
+    assert_eq!(slots.pick(), Some((0, Fill::Kept)));
+
+    // Transient WouldBlock / Interrupted socket backpressure still counts as committed.
+    let mut slots = Slots::default();
+    let (at, _) = slots.pick().unwrap();
+    assert!(finish_present(&mut slots, at, Put::All, Some(&would_block), None));
+    assert_eq!(slots.pick(), Some((1, Fill::All { from: 0 })));
+    assert!(finish_present(&mut slots, 1, Put::Rects(&[A]), Some(&interrupted), None));
+    assert_eq!(slots.pick(), Some((2, Fill::All { from: 1 })));
+}
+
 #[cfg(x11)]
 #[test]
 fn x11_visual_matching_supports_32bit_argb_and_24bit_opaque_fallback() {
