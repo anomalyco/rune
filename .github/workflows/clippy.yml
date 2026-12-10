@@ -34,3 +34,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets
       - name: Clippy rune-perf-monitor ui feature
         run: cargo clippy -p rune-perf-monitor --features ui --all-targets --no-deps -- -D warnings
+      - name: Clippy lean rune-kit-core (studio disabled)
+        run: |
+          cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
+          cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
