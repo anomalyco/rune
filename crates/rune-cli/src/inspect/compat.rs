@@ -3,6 +3,8 @@
 //! Protocol and Rune revision/version compatibility diagnostics between `rune-cli` and a live
 //! `rune-inspect` server.
 
+use std::fmt::{self, Write as _};
+
 use serde_json::Value;
 
 use crate::CliError;
@@ -64,9 +66,8 @@ pub fn revs_match(a: &str, b: &str) -> bool {
         return true;
     }
     if is_valid_git_sha(a) && is_valid_git_sha(b) {
-        let al = a.to_ascii_lowercase();
-        let bl = b.to_ascii_lowercase();
-        return al.starts_with(&bl) || bl.starts_with(&al);
+        let n = a.len().min(b.len());
+        return a.as_bytes()[..n].eq_ignore_ascii_case(&b.as_bytes()[..n]);
     }
     false
 }
@@ -81,10 +82,37 @@ pub fn short_rev(rev: &str) -> &str {
     }
 }
 
-fn format_rev_label(rev: Option<&str>) -> String {
+fn format_rev_label(rev: Option<&str>) -> &str {
     match rev.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(r) => short_rev(r).to_owned(),
-        None => "unknown".to_owned(),
+        Some(r) => short_rev(r),
+        None => "unknown",
+    }
+}
+
+struct OptVersion(Option<u32>);
+
+impl fmt::Display for OptVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            Some(v) => write!(f, "v{v}"),
+            None => f.write_str("unknown"),
+        }
+    }
+}
+
+struct CommaMethods<'a>(&'a [Value]);
+
+impl fmt::Display for CommaMethods<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for m in self.0.iter().filter_map(Value::as_str) {
+            if !first {
+                f.write_str(", ")?;
+            }
+            first = false;
+            f.write_str(m)?;
+        }
+        Ok(())
     }
 }
 
@@ -159,17 +187,25 @@ pub fn check_hello_compatibility(
         requested_method,
         hello.get("methods").and_then(Value::as_array),
     ) {
-        let supported: Vec<&str> = methods_arr.iter().filter_map(Value::as_str).collect();
-        if !supported.is_empty() && !supported.contains(&method) {
-            let ver_lbl = server_ver.map_or_else(|| "unknown".into(), |v| format!("v{v}"));
+        let mut any_method = false;
+        let mut has_method = false;
+        for m in methods_arr.iter().filter_map(Value::as_str) {
+            any_method = true;
+            if m == method {
+                has_method = true;
+                break;
+            }
+        }
+        if any_method && !has_method {
+            let ver_lbl = OptVersion(server_ver);
             let s_rev_lbl = format_rev_label(server_rev);
             let c_rev_lbl = format_rev_label(client_rev);
+            let supported = CommaMethods(methods_arr);
             return Some(CompatDiagnostic {
                 severity: CompatSeverity::Incompatible,
                 message: format!(
                     "method {method:?} is not supported by this server (protocol {ver_lbl}, \
-                     server rev {s_rev_lbl}, client rev {c_rev_lbl}; supported: {})",
-                    supported.join(", ")
+                     server rev {s_rev_lbl}, client rev {c_rev_lbl}; supported: {supported})"
                 ),
             });
         }
@@ -260,12 +296,13 @@ pub fn format_rpc_error_with_compat(
             && h.get("runeRev").and_then(Value::as_str).is_none()
             && !client.rune_rev.trim().is_empty()
         {
-            let ver = parse_u32_field(h, "version")
-                .map_or_else(|| "unknown".into(), |v| format!("v{v}"));
-            text.push_str(&format!(
+            let ver = OptVersion(parse_u32_field(h, "version"));
+            write!(
+                text,
                 "; hint: server did not report runeRev (older Rune pin; protocol {ver}, client rev {})",
                 short_rev(client.rune_rev)
-            ));
+            )
+            .ok();
         }
     }
 

@@ -509,7 +509,7 @@ impl<'a> Ctx<'a> {
                 *slot = c - span + 2.0 * span * k as f32 / 8.0;
             }
             xs[9] = aim.clamp(c - span, c + span);
-            xs.sort_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()));
+            xs.sort_unstable_by(|a, b| (a - aim).abs().total_cmp(&(b - aim).abs()).then_with(|| a.total_cmp(b)));
             slotted.into_iter().chain(xs).map(|x| self.port_within(v, x, s)).find(|&p| self.clear(i, p, toward, ends))
         };
         if let Some(a) = near(from, out[1], s0, slot[0]) {
@@ -558,7 +558,7 @@ impl<'a> Ctx<'a> {
         }
 
         let mut lanes: Vec<f32> = path[1..path.len() - 1].iter().map(|p| p[0]).collect();
-        lanes.sort_by(|x, y| ((x - a[0]).abs() + (x - b[0]).abs()).total_cmp(&((y - a[0]).abs() + (y - b[0]).abs())));
+        lanes.sort_unstable_by(|x, y| ((x - a[0]).abs() + (x - b[0]).abs()).total_cmp(&((y - a[0]).abs() + (y - b[0]).abs())).then_with(|| x.total_cmp(y)));
         lanes.dedup_by(|x, y| (*x - *y).abs() < 1.0);
         for x in lanes {
             if (x - a[0]).abs() < 0.5 || (x - b[0]).abs() < 0.5 {
@@ -621,7 +621,7 @@ impl<'a> Ctx<'a> {
         }
         let cost = |&(a, b): &(f32, f32)| (a - b).abs() * 4.0 + (a - c0).abs() + (b - c1).abs();
         let best = |mut pairs: Vec<(f32, f32)>| {
-            pairs.sort_by(|p, q| cost(p).total_cmp(&cost(q)));
+            pairs.sort_unstable_by(|p, q| cost(p).total_cmp(&cost(q)).then_with(|| p.0.total_cmp(&q.0)).then_with(|| p.1.total_cmp(&q.1)));
             pairs.dedup_by(|p, q| (p.0 - q.0).abs() < 0.5 && (p.1 - q.1).abs() < 0.5);
             pairs.into_iter().take(TRIES).find_map(|(x0, x1)| {
                 let (a, b) = (self.port_within(from, x0, s0), self.port_within(to, x1, -s1));

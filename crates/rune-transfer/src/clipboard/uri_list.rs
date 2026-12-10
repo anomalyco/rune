@@ -120,7 +120,10 @@ fn push_percent(byte: u8, out: &mut Vec<u8>) {
     out.push(HEX[(byte & 0x0f) as usize]);
 }
 
-fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
+fn percent_decode(input: &[u8]) -> Option<Cow<'_, [u8]>> {
+    if !input.contains(&b'%') {
+        return Some(Cow::Borrowed(input));
+    }
     let mut out = Vec::with_capacity(input.len());
     let mut i = 0;
     while i < input.len() {
@@ -134,38 +137,69 @@ fn percent_decode(input: &[u8]) -> Option<Vec<u8>> {
             i += 1;
         }
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
+const HEX_VAL: [u8; 256] = {
+    let mut lut = [0xFFu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        lut[b as usize] = b - b'0';
+        b += 1;
     }
+    let mut b = b'a';
+    while b <= b'f' {
+        lut[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        lut[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    lut
+};
+
+#[inline]
+fn hex_val(byte: u8) -> Option<u8> {
+    let v = HEX_VAL[byte as usize];
+    (v != 0xFF).then_some(v)
 }
 
 #[cfg(unix)]
-fn bytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt as _;
-    Some(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+fn bytes_to_path(bytes: Cow<'_, [u8]>) -> Option<PathBuf> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    match bytes {
+        Cow::Borrowed(raw) => Some(PathBuf::from(std::ffi::OsStr::from_bytes(raw))),
+        Cow::Owned(vec) => Some(PathBuf::from(std::ffi::OsString::from_vec(vec))),
+    }
 }
 
 #[cfg(not(unix))]
-fn bytes_to_path(bytes: Vec<u8>) -> Option<PathBuf> {
-    let mut text = String::from_utf8(bytes).ok()?;
-    let raw = text.as_bytes();
+fn bytes_to_path(bytes: Cow<'_, [u8]>) -> Option<PathBuf> {
     // `file:///C:/…` (a drive path) needs that leading slash for the authority's path. Only a
     // single letter plus `:` followed by the path (or nothing) is a drive; `/ab/c` is not.
-    if raw.first() == Some(&b'/')
-        && raw.get(1).is_some_and(u8::is_ascii_alphabetic)
-        && raw.get(2) == Some(&b':')
-        && matches!(raw.get(3), None | Some(b'/'))
-    {
-        text.remove(0);
+    let is_drive = |raw: &[u8]| {
+        raw.first() == Some(&b'/')
+            && raw.get(1).is_some_and(u8::is_ascii_alphabetic)
+            && raw.get(2) == Some(&b':')
+            && matches!(raw.get(3), None | Some(b'/'))
+    };
+    match bytes {
+        Cow::Borrowed(raw) => {
+            let text = std::str::from_utf8(raw).ok()?;
+            let slice = if is_drive(raw) { &text[1..] } else { text };
+            Some(PathBuf::from(slice))
+        }
+        Cow::Owned(vec) => {
+            let text = String::from_utf8(vec).ok()?;
+            if is_drive(text.as_bytes()) {
+                Some(PathBuf::from(&text[1..]))
+            } else {
+                Some(PathBuf::from(text))
+            }
+        }
     }
-    Some(PathBuf::from(text))
 }
 
 #[cfg(test)]
