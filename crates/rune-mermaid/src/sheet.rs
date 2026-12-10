@@ -93,14 +93,25 @@ impl StyleSheet {
 
     pub(crate) fn add_class(&mut self, id: &str, class: &str) {
         if !id.is_empty() && !class.is_empty() {
-            self.classes.entry(id.to_owned()).or_default().push(class.to_owned());
+            // Look up by `&str` first so a repeat id allocates no key.
+            match self.classes.get_mut(id) {
+                Some(list) => list.push(class.to_owned()),
+                None => {
+                    self.classes.insert(id.to_owned(), vec![class.to_owned()]);
+                }
+            }
         }
     }
 
     pub(crate) fn add_style(&mut self, id: &str, st: NodeStyle) {
         if !id.is_empty() {
-            let cur = self.inline.get(id).copied().unwrap_or_default();
-            self.inline.insert(id.to_owned(), cur.merge(st));
+            // One borrowed probe; a repeat id merges in place and allocates no key.
+            match self.inline.get_mut(id) {
+                Some(cur) => *cur = cur.merge(st),
+                None => {
+                    self.inline.insert(id.to_owned(), NodeStyle::default().merge(st));
+                }
+            }
         }
     }
 

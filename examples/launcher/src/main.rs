@@ -208,7 +208,7 @@ fn notes_view(s: &Notes, _: &mut Cx<Notes>) -> El {
         list = list.child(row().key(format!("note-{i}")).h(30.0).px(10.0).gap(8.0).radius(6.0).center_y()
             .fill(if on { accent.alpha(0.85) } else { Color::TRANSPARENT })
             .child(item_icon(s.icons.get(i), entry.title, on, &t))
-            .child(text(format!("{}{suffix}", entry.title)).font(type_::BODY).color(if on { Color::WHITE } else { t.text }))
+            .child(text([entry.title, suffix].concat()).font(type_::BODY).color(if on { Color::WHITE } else { t.text }))
             .on_press(move |s: &mut Notes, tx: &mut Tx| s.select_note(i, tx)));
     }
     let chip = |key: &'static str, label: &'static str, active: bool| {

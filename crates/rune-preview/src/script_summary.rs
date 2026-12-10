@@ -98,17 +98,17 @@ fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
 
 fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<String> {
     if let Some(mark) = obj.get("mark").and_then(Value::as_str) {
-        return Some(format!("mark: {mark}"));
+        return Some(["mark: ", mark].concat());
     }
     if let Some(name) = obj.get("name").and_then(Value::as_str) {
-        return Some(format!("key: {name}"));
+        return Some(["key: ", name].concat());
     }
     if let Some(chord) = obj
         .get("shortcut")
         .or_else(|| obj.get("chord"))
         .and_then(Value::as_str)
     {
-        return Some(format!("shortcut: {chord}"));
+        return Some(["shortcut: ", chord].concat());
     }
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
         return Some(format!("text: {text:?}"));

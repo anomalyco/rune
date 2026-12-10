@@ -232,7 +232,7 @@ impl PaContextGuard {
             )
         };
         if rc < 0 {
-            return Err(format!("pa_context_connect failed ({rc})"));
+            return Err(pa_failed("pa_context_connect", rc));
         }
         self.connected = true;
         Ok(())
@@ -367,19 +367,27 @@ fn pump_mainloop_once(
     // SAFETY: `mainloop` is a live `pa_mainloop` owned exclusively by this thread.
     let rc = unsafe { (api.mainloop_prepare)(mainloop, timeout_us) };
     if rc < 0 {
-        return Err(format!("pa_mainloop_prepare failed ({rc})"));
+        return Err(pa_failed("pa_mainloop_prepare", rc));
     }
     // SAFETY: `mainloop_prepare` succeeded; waits up to `timeout_us` for I/O readiness.
     let rc = unsafe { (api.mainloop_poll)(mainloop) };
     if rc < 0 {
-        return Err(format!("pa_mainloop_poll failed ({rc})"));
+        return Err(pa_failed("pa_mainloop_poll", rc));
     }
     // SAFETY: `mainloop_poll` succeeded; dispatches pending callbacks on this thread.
     let rc = unsafe { (api.mainloop_dispatch)(mainloop) };
     if rc < 0 {
-        return Err(format!("pa_mainloop_dispatch failed ({rc})"));
+        return Err(pa_failed("pa_mainloop_dispatch", rc));
     }
     Ok(())
+}
+
+/// The error text for a PulseAudio call that returned a negative `rc`, kept out of line so the
+/// mainloop pump's hot path stays small.
+#[cold]
+#[inline(never)]
+fn pa_failed(call: &str, rc: c_int) -> String {
+    format!("{call} failed ({rc})")
 }
 
 pub(super) fn query_pulse_with_api(

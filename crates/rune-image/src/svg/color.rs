@@ -250,9 +250,9 @@ fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn find_ascii_icase(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    let (&first, rest) = needle.split_first()?;
-    let first_lo = first.to_ascii_lowercase();
-    haystack
-        .windows(needle.len())
-        .position(|w| w[0].to_ascii_lowercase() == first_lo && w[1..].eq_ignore_ascii_case(rest))
+    // `windows(0)` panics, and an empty needle matches nothing here.
+    if needle.is_empty() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))
 }
