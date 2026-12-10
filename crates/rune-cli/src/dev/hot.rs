@@ -129,7 +129,7 @@ pub fn classify_change(
         });
     }
 
-    let prefix = format!("{}/", crate_key.trim_end_matches('/'));
+    let prefix = [crate_key.trim_end_matches('/'), "/"].concat();
     let mut non_patchable: Vec<&str> = Vec::new();
     for key in &diff.modified {
         let is_patchable = key.strip_prefix(&prefix).is_some_and(|rel| {
@@ -277,7 +277,9 @@ pub fn build_dx_args_with_tty(
         }
     }
 
-    let mut args = vec![
+    // 18 fixed arguments, then at most `--bin <name>`, the hot-profile flag and `--args=`.
+    let mut args = Vec::with_capacity(22);
+    args.extend([
         "serve".to_string(),
         "--hot-patch".to_string(),
         "--platform".to_string(),
@@ -296,7 +298,7 @@ pub fn build_dx_args_with_tty(
         features.join(","),
         "--profile".to_string(),
         HOT_PROFILE_NAME.to_string(),
-    ];
+    ]);
 
     if let Some(bin) = &cfg.bin {
         args.push("--bin".to_string());

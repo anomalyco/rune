@@ -414,9 +414,9 @@ impl<'a> DateWheel<'a> {
 
         let cols = order_columns(self.order);
         let col_keys: [String; 3] = cols.map(|c| match c {
-            DateCol::Year => format!("{}-year", self.key),
-            DateCol::Month => format!("{}-month", self.key),
-            DateCol::Day => format!("{}-day", self.key),
+            DateCol::Year => [self.key.as_str(), "-year"].concat(),
+            DateCol::Month => [self.key.as_str(), "-month"].concat(),
+            DateCol::Day => [self.key.as_str(), "-day"].concat(),
         });
 
         let mut children = Vec::with_capacity(3);

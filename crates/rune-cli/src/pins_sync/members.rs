@@ -199,13 +199,19 @@ fn push_descendants(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), CliError> 
     Ok(())
 }
 
+/// Builds the "failed to read" error for `dir` off the happy path.
+#[cold]
+#[inline(never)]
+fn read_dir_failed(dir: &Path, err: std::io::Error) -> CliError {
+    CliError::new(format!("failed to read {}: {err}", dir.display()))
+}
+
 fn push_matching_child_dirs(
     dir: &Path,
     pattern: &str,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), CliError> {
-    let read_error =
-        |err: std::io::Error| CliError::new(format!("failed to read {}: {err}", dir.display()));
+    let read_error = |err: std::io::Error| read_dir_failed(dir, err);
     for entry in fs::read_dir(dir).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;
         let name = entry.file_name();
@@ -225,8 +231,7 @@ fn push_matching_child_dirs(
 }
 
 fn child_dirs(dir: &Path) -> Result<Vec<PathBuf>, CliError> {
-    let read_error =
-        |err: std::io::Error| CliError::new(format!("failed to read {}: {err}", dir.display()));
+    let read_error = |err: std::io::Error| read_dir_failed(dir, err);
     let mut children = Vec::new();
     for entry in fs::read_dir(dir).map_err(read_error)? {
         let entry = entry.map_err(read_error)?;

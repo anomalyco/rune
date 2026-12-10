@@ -329,7 +329,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             } else {
                 el().pin(Some(0.0), None, Some(0.0), Some(0.0))
             };
-            layers.push(strip.key(format!("{}-edge-strip", self.key)).w(strip_w.max(1.0)).touch_drag_axis(true).on_drag_handler(handler).a11y_hidden());
+            layers.push(strip.key([self.key.as_str(), "-edge-strip"].concat()).w(strip_w.max(1.0)).touch_drag_axis(true).on_drag_handler(handler).a11y_hidden());
         }
 
         let width_slot = Rc::clone(&slot);
@@ -549,8 +549,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     ) -> El {
         let prefix = match kind {
             LayerKind::Active => self.key.clone(),
-            LayerKind::Underlay => format!("{}-underlay", self.key),
-            LayerKind::Departing => format!("{}-departing", self.key),
+            LayerKind::Underlay => [self.key.as_str(), "-underlay"].concat(),
+            LayerKind::Departing => [self.key.as_str(), "-departing"].concat(),
         };
         let [safe_top, safe_right, safe_bottom, safe_left] = self.safe_area;
         let mut layer = col()
@@ -565,31 +565,31 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 let chevron = if rtl { &glyphs::CHEVRON_RIGHT } else { &glyphs::CHEVRON_LEFT };
                 let mut btn = Button::new(back_text).variant(ButtonVariant::Ghost).control_size(ControlSize::Large).icon(chevron);
                 if let Some(h) = back_handler { btn = btn.on_press(h); }
-                leading.push(btn.build(k).key(format!("{prefix}-back")));
+                leading.push(btn.build(k).key([prefix.as_str(), "-back"].concat()));
             }
             leading.extend(page.leading);
 
-            let mut title_el = text(page.title.clone()).key(format!("{prefix}-title")).font(k.ty.ui_medium).color(k.c.text_base).truncate();
+            let mut title_el = text(page.title.clone()).key([prefix.as_str(), "-title"].concat()).font(k.ty.ui_medium).color(k.c.text_base).truncate();
             if matches!(kind, LayerKind::Active) { title_el = title_el.role("heading"); }
 
-            let center = row().key(format!("{prefix}-bar-center")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            let center = row().key([prefix.as_str(), "-bar-center"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .center().px(TITLE_CLEARANCE_X).child(title_el);
             let bar_h = self.bar_height.unwrap_or_else(|| NAV_BAR_HEIGHT + k.text_size(28.0) - 28.0);
-            let mut band = row().key(format!("{prefix}-bar-row")).w_full().h(bar_h)
+            let mut band = row().key([prefix.as_str(), "-bar-row"].concat()).w_full().h(bar_h)
                 .pl(BAR_PAD_X + safe_left).pr(BAR_PAD_X + safe_right).gap(8.0).center_y()
                 .child(center)
-                .child(row().key(format!("{prefix}-bar-leading")).gap(4.0).center_y().shrink().min_w(0.0).children(leading))
-                .child(row().key(format!("{prefix}-bar-spacer")).grow(1.0).a11y_hidden())
-                .child(row().key(format!("{prefix}-bar-trailing")).gap(4.0).center_y().children(page.trailing));
+                .child(row().key([prefix.as_str(), "-bar-leading"].concat()).gap(4.0).center_y().shrink().min_w(0.0).children(leading))
+                .child(row().key([prefix.as_str(), "-bar-spacer"].concat()).grow(1.0).a11y_hidden())
+                .child(row().key([prefix.as_str(), "-bar-trailing"].concat()).gap(4.0).center_y().children(page.trailing));
             if matches!(kind, LayerKind::Active) {
                 band = band.role("toolbar");
                 if let Some(lbl) = nonblank(page.title) { band = band.label(lbl); }
             }
-            let hairline = el().key(format!("{prefix}-bar-divider")).w_full().h(k.divider_thickness()).fill(k.c.border_muted).a11y_hidden();
-            layer = layer.child(col().key(format!("{prefix}-bar")).w_full().pt(safe_top).fill(page.bar_fill.unwrap_or(k.c.bg_base)).child(band).child(hairline));
+            let hairline = el().key([prefix.as_str(), "-bar-divider"].concat()).w_full().h(k.divider_thickness()).fill(k.c.border_muted).a11y_hidden();
+            layer = layer.child(col().key([prefix.as_str(), "-bar"].concat()).w_full().pt(safe_top).fill(page.bar_fill.unwrap_or(k.c.bg_base)).child(band).child(hairline));
         }
 
-        let mut body = col().key(format!("{prefix}-body")).w_full().grow(1.0).min_h(0.0).pl(safe_left).pr(safe_right);
+        let mut body = col().key([prefix.as_str(), "-body"].concat()).w_full().grow(1.0).min_h(0.0).pl(safe_left).pr(safe_right);
         if self.pad_bottom_safe_area && safe_bottom > 0.0 { body = body.pb(safe_bottom); }
         layer.child(body.child(page.content))
     }
@@ -599,7 +599,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 enum LayerKind { Active, Underlay, Departing }
 
 fn build_scrim(key: &str, k: &Kit, slot: &LiveSlide, anim: Anim) -> El {
-    el().key(format!("{key}-scrim")).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    el().key([key, "-scrim"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(k.c.black).live_opacity(slot.scrim_opacity.smooth_with(anim)).inert().a11y_hidden()
 }
 

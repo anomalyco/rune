@@ -34,13 +34,15 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 /// Builds the `cargo run` argument list for watch-and-restart mode.
 pub fn build_cargo_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
-    let mut args = vec![
+    // 5 fixed arguments, then at most `--bin <name>`, `--features <list>` and `--` + app args.
+    let mut args = Vec::with_capacity(10 + cfg.app_args.len());
+    args.extend([
         "run".to_string(),
         "--manifest-path".to_string(),
-        cfg.meta.manifest_path.to_string_lossy().to_string(),
+        cfg.meta.manifest_path.to_string_lossy().into_owned(),
         "--package".to_string(),
         cfg.package.clone(),
-    ];
+    ]);
     if let Some(bin) = &cfg.bin {
         args.push("--bin".to_string());
         args.push(bin.clone());
@@ -51,7 +53,7 @@ pub fn build_cargo_run_args(cfg: &ResolvedDevConfig) -> Vec<String> {
     }
     if !cfg.app_args.is_empty() {
         args.push("--".to_string());
-        args.extend(cfg.app_args.iter().cloned());
+        args.extend_from_slice(&cfg.app_args);
     }
     args
 }
