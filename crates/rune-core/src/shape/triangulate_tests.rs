@@ -457,3 +457,32 @@ fn compound_callers_single_and_multi_contour_match_legacy() {
         .sum();
     assert!((total_area - 8400.0).abs() < 1e-2, "expected ring area 8400, got {total_area}");
 }
+
+#[test]
+fn usize_fallback_matches_legacy() {
+    let mut cw_convex = regular_polygon(12, 80.0, 50.0, 0.25, [40.0, 40.0]);
+    cw_convex.reverse();
+    let collinear = vec![[0.0, 0.0], [10.0, 0.0], [20.0, 0.0], [20.0, 20.0], [0.0, 20.0]];
+    let mut rng = Lcg(0x5EED_F00D);
+    let self_intersecting: Vec<[f32; 2]> = (0..18)
+        .map(|_| [rng.next_f32() * 100.0 - 50.0, rng.next_f32() * 100.0 - 50.0])
+        .collect();
+    let non_finite = vec![[0.0, 0.0], [10.0, 0.0], [f32::NAN, 10.0], [0.0, 10.0]];
+
+    for (label, pts) in [
+        ("empty", Vec::new()),
+        ("triangle", vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]),
+        ("convex_ccw", regular_polygon(12, 80.0, 50.0, 0.25, [40.0, 40.0])),
+        ("convex_cw", cw_convex),
+        ("sparkline_non_convex", sparkline_area(32, 777, 40.0)),
+        ("collinear", collinear),
+        ("self_intersecting_fan", self_intersecting),
+        ("non_finite", non_finite),
+    ] {
+        assert_eq!(
+            fallback::triangulate_usize_fallback(&pts),
+            triangulate_legacy(&pts),
+            "{label}: usize fallback diverged from legacy"
+        );
+    }
+}

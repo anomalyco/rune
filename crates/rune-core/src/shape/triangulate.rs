@@ -5,6 +5,8 @@
 //! planar arrangement when edges cross or touch, stitched with mutually-visible Eberly bridges,
 //! and ear-clipped with only true contour edges marked in the 3-bit antialiasing mask.
 
+mod fallback;
+
 use rustc_hash::FxHashSet;
 
 use super::FillRule;
@@ -25,7 +27,9 @@ pub fn triangulate(points: &[[f32; 2]]) -> Vec<([usize; 3], u32)> {
     let n = points.len();
     if n < 3 { return Vec::new(); }
     if n == 3 { return vec![([0, 1, 2], 0b111)]; }
-    assert!(n < REMOVED as usize, "polygon vertex count exceeds u32::MAX - 1");
+    if matches!(u32::try_from(n), Err(_) | Ok(REMOVED)) {
+        return fallback::triangulate_usize_fallback(points);
+    }
 
     // Exact legacy f32 area accumulation + conditioning/bounds check in one pass.
     let (mut area, mut well_conditioned) = (0.0_f32, true);
