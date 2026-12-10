@@ -223,11 +223,13 @@ impl RuntimeCore {
                 continue;
             }
             let resolved_scroll = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
+            let mut saw_resolved_ancestor = false;
             let mut cur = Some(li);
             while let Some(idx) = cur {
                 if nodes[idx].scroll.is_some() {
                     let sid = nodes[idx].id;
                     if Some(sid) == resolved_scroll && idx != li && !v.nested {
+                        saw_resolved_ancestor = true;
                         match owners.entry(sid) {
                             std::collections::hash_map::Entry::Vacant(e) => {
                                 let rc = ln
@@ -251,7 +253,7 @@ impl RuntimeCore {
                 cur = nodes[idx].parent();
             }
             if let Some(sid) = resolved_scroll
-                && !owners.contains_key(&sid)
+                && !saw_resolved_ancestor
             {
                 owners.insert(sid, VirtualScrollOwner::Invalid);
             }
@@ -260,7 +262,7 @@ impl RuntimeCore {
             let Some(&ii) = self
                 .tree
                 .path_ids
-                .get(item_path)
+                .get(item_path.as_str())
                 .and_then(|id| self.tree.node_index.get(id))
             else {
                 continue;

@@ -425,7 +425,8 @@ impl RuntimeCore {
                     if max_cl < raw - VISIBLE_BOUND_GUARD_PT {
                         raw - VISIBLE_BOUND_GUARD_PT
                     } else {
-                        raw
+                        painted_coverage.has_pose_blocking_descendants = true;
+                        return None;
                     }
                 } else {
                     f64::INFINITY
@@ -435,7 +436,8 @@ impl RuntimeCore {
                     if min_cl + vp > raw + VISIBLE_BOUND_GUARD_PT {
                         raw + VISIBLE_BOUND_GUARD_PT
                     } else {
-                        raw
+                        painted_coverage.has_pose_blocking_descendants = true;
+                        return None;
                     }
                 } else {
                     f64::NEG_INFINITY
@@ -533,12 +535,23 @@ impl RuntimeCore {
             Ok(Some(pair)) => pair,
             Ok(None) | Err(()) => return Err(PoseRejectReason::UnsupportedSubtree),
         };
+        let live_scroll_max = self
+            .scroll
+            .scrolls
+            .get(&armed.root_node)
+            .map(|st| st.max.to_bits());
         if self.tree.nodes[list_idx].id != cert.list_node
             || v.keys_gen() != cert.keys_gen
             || v.layout_gen() != cert.layout_gen
             || v.extents_gen() != cert.extents_gen
             || v.row_count() != cert.total_rows
             || v.mounted_row_range() != (cert.mounted_start..cert.mounted_end)
+            || f64::from(v.top).to_bits() != cert.list_top_pt.to_bits()
+            || f64::from(v.viewport).to_bits() != cert.list_viewport_pt.to_bits()
+            || v.pad_start_f64().to_bits() != cert.list_pad_top_pt.to_bits()
+            || v.max_offset().to_bits() != cert.max_list_offset_pt.to_bits()
+            || (f64::from(v.viewport) * f64::from(v.edge_vp())).to_bits() != cert.edge_pt.to_bits()
+            || live_scroll_max != Some(cert.scroll_max_y_pt.to_bits())
         {
             return Err(PoseRejectReason::GenerationMismatch);
         }

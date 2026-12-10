@@ -171,7 +171,6 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
             generation: TargetGeneration(1),
             local_bounds: bounds,
             screen_bounds: bounds,
-            snapped_bounds: bounds,
             clip_rect: cert.viewport,
             visible_bounds: Some(bounds),
             translation: Vec2::ZERO,
