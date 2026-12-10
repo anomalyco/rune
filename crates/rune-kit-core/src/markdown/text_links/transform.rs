@@ -177,18 +177,20 @@ fn transform_block(
                     Block::Table(t) => block_vals.push(transform_table(t, map, pre, key, wire)),
                     Block::Quote(inner) => {
                         let inner_maps = if let BlockMap::Quote(m) = map { m.as_slice() } else { &[][..] };
+                        let pre_inner = pre.inner();
                         stack.push(Step::FinishQuote(b, pre, inner.len()));
                         for (i, child) in inner.iter().enumerate().rev() {
-                            if let Some(cpre) = pre.inner.get(i) {
+                            if let Some(cpre) = pre_inner.get(i) {
                                 stack.push(Step::Enter(child, inner_maps.get(i).unwrap_or(EMPTY_MAP), cpre));
                             }
                         }
                     }
                     Block::List { start, items } => {
                         let item_maps = if let BlockMap::List(m) = map { m.as_slice() } else { &[][..] };
+                        let pre_items = pre.items();
                         stack.push(Step::FinishList(*start, b, pre, items.len()));
                         for (k, item) in items.iter().enumerate().rev() {
-                            if let Some(ipre) = pre.items.get(k) {
+                            if let Some(ipre) = pre_items.get(k) {
                                 let imap = item_maps.get(k).map_or(&[][..], Vec::as_slice);
                                 stack.push(Step::FinishItem(item, ipre, item.len()));
                                 for (j, child) in item.iter().enumerate().rev() {
@@ -209,7 +211,7 @@ fn transform_block(
                     BlockOut::Unchanged
                 } else {
                     let Block::Quote(orig_inner) = orig_b else { unreachable!() };
-                    let merged = merge_block_children(children, orig_inner, &orig_pre.inner);
+                    let merged = merge_block_children(children, orig_inner, orig_pre.inner());
                     let new_pre = memo::rebuild_quote_meta(merged.pres);
                     let block_edits = edits_if(merged.any_edits, || BlockEdits::Quote(merged.edits));
                     BlockOut::Changed(Block::Quote(merged.blocks), new_pre, block_edits)
@@ -233,9 +235,10 @@ fn transform_block(
                     BlockOut::Unchanged
                 } else {
                     let Block::List { items: orig_items, .. } = orig_b else { unreachable!() };
+                    let orig_item_pres = orig_pre.items();
                     let mut any_edits = false;
                     let parts = items_out.into_iter().enumerate().map(|(k, it)| match it {
-                        ItemOut::Unchanged => (orig_items[k].clone(), orig_pre.items[k].clone(), Box::default()),
+                        ItemOut::Unchanged => (orig_items[k].clone(), orig_item_pres[k].clone(), Box::default()),
                         ItemOut::Changed(nb, np, ne) => {
                             any_edits |= ne.iter().any(|e| !e.is_none());
                             (nb, np, ne)
@@ -307,7 +310,7 @@ fn resolve_table_row(res: Option<RowRes>, cells: &[Inline], pre: Option<&PreRow>
 fn transform_table(t: &Table, map: &BlockMap, pre: &Rc<PreBlock>, key: (u64, u64), wire: &TextLinksWire) -> BlockOut {
     let (head_maps, row_maps) =
         if let BlockMap::Table(tm) = map { (tm.head.as_slice(), tm.rows.as_slice()) } else { (&[][..], &[][..]) };
-    let pre_table = pre.table.as_deref();
+    let pre_table = pre.table();
     let head_pre = pre_table.map(|pt| &pt.head);
     let row_pre = |i: usize| pre_table.and_then(|pt| pt.rows.get(i));
     let row_map = |i: usize| row_maps.get(i).map_or(&[][..], Vec::as_slice);

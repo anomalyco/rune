@@ -65,7 +65,7 @@ fn assert_doc_matches_whole(
         assert_eq!(meta[i].digest, fresh.digest, "PreBlock digest mismatch at block {i}");
         assert_eq!(meta[i].flags, fresh.flags, "PreBlock flags mismatch at block {i}");
         assert_eq!(meta[i].dir, fresh.dir, "PreBlock dir mismatch at block {i}");
-        assert_eq!(meta[i].links, fresh.links, "PreBlock links mismatch at block {i}");
+        assert_eq!(meta[i].links(), fresh.links(), "PreBlock links mismatch at block {i}");
     }
     if let Some(sk) = slot_key {
         let (ast_bytes, meta_bytes, cuts_match) = STREAMS.with_borrow(|c| {
@@ -704,4 +704,116 @@ fn verified_cache_bounds_active_rest_eviction_and_exact_gauge_accounting() {
     assert_eq!(single.len(), 0);
     assert_eq!(single.bytes(), 0);
     assert_eq!(single.gauge_bytes(), 0);
+}
+
+#[test]
+fn verified_cache_rest_and_trim_shrink_buffer_slack_while_keeping_active_entries() {
+    use std::rc::Rc;
+
+    use super::super::source::{CopySourceOwner, CopySourceSnap, EpochBacking};
+
+    let mut rt = Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), Env::default());
+    let mut commit = || {
+        rt.invalidate();
+        rt.frame(0.01);
+    };
+    commit();
+
+    let dialect = Dialect::default();
+    let mut cache = VerifiedCache::new(MAX_VERIFIED_ENTRIES, 4 << 20);
+
+    // Seed 12 cold streams to expand the hash table.
+    for i in 0..12u64 {
+        let s = format!("# Cold {i}\n\nParagraph {i}.");
+        let parsed =
+            super::super::parse_full(&s, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+        let sk = VerifiedSlotKey { source_id: 1000 + i, dialect, transform_id: None };
+        cache.insert(sk, VerifiedEntry { epoch: 1, len: s.len(), parsed, backing: None });
+    }
+    let cap_before = cache.capacity();
+
+    // Advance commit so the 12 cold streams are no longer live, then insert 1 live stream with
+    // deliberate spare Vec + EpochBacking capacity (simulating geometric streaming growth).
+    commit();
+    let live_src = "# Active Stream\n\nStill visible at rest.";
+    let mut parsed =
+        super::super::parse_full(live_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+    Rc::get_mut(&mut parsed.doc.0).unwrap().reserve(512);
+    Rc::get_mut(&mut parsed.doc.4).unwrap().reserve(512);
+    Rc::get_mut(&mut parsed.meta).unwrap().reserve(512);
+    let blocks_cap_before = parsed.doc.0.capacity();
+    let maps_cap_before = parsed.doc.4.capacity();
+    let meta_cap_before = parsed.meta.capacity();
+    let backing = EpochBacking::from_str(live_src);
+    backing.borrow_mut().buf.reserve(4096);
+    let backing_cap_before = backing.borrow().buf.capacity();
+    let snap = CopySourceSnap::new(&backing, live_src.len());
+    let live_sk = VerifiedSlotKey { source_id: 2000, dialect, transform_id: None };
+    let live_entry_init = VerifiedEntry { epoch: 1, len: live_src.len(), parsed, backing: Some(backing) };
+    let live_bytes_before = bytes::verified_entry_heap_bytes(&live_entry_init);
+    cache.insert(live_sk, live_entry_init);
+    assert_eq!(cache.bytes(), cache.gauge_bytes());
+
+    // `rest()` drops the 12 cold streams, shrinks the map AND the surviving entry's own vector
+    // and backing capacities, preserves `CopySourceSnap`, and keeps byte + gauge accounting exact.
+    cache.rest();
+    assert_eq!(cache.len(), 1, "active entry must stay warm on rest()");
+    assert!(cache.capacity() < cap_before, "sparse map must shrink on rest(): {} < {cap_before}", cache.capacity());
+    let live_entry = cache.peek(&live_sk).expect("active entry present");
+    assert!(live_entry.parsed.doc.0.capacity() < blocks_cap_before, "surviving blocks Vec must shrink on rest()");
+    assert!(live_entry.parsed.doc.4.capacity() < maps_cap_before, "surviving maps Vec must shrink on rest()");
+    assert!(live_entry.parsed.meta.capacity() < meta_cap_before, "surviving meta Vec must shrink on rest()");
+    assert!(
+        live_entry.backing.as_ref().unwrap().borrow().buf.capacity() < backing_cap_before,
+        "surviving EpochBacking must shrink on rest()",
+    );
+    assert!(
+        cache.bytes() < live_bytes_before,
+        "surviving entry bytes must shrink on rest(): {} < {live_bytes_before}",
+        cache.bytes(),
+    );
+    assert_eq!(cache.bytes(), bytes::verified_entry_heap_bytes(live_entry));
+    assert_eq!(cache.bytes(), cache.gauge_bytes());
+    assert_eq!(CopySourceOwner::Epoch(snap).with_str(ToOwned::to_owned), live_src);
+
+    // `trim_unused()` leaves actively-touched streams untouched, then trims slack once quiet for
+    // `SWEEP_INTERVAL` commits while keeping the entry warm and gauge accounting exact.
+    let quiet_src = "# Quiet Stream\n\nFinished streaming but still within TTL.";
+    let mut q_parsed =
+        super::super::parse_full(quiet_src, crate::markdown::stream::parse_streaming_with_refs, true, dialect, None);
+    Rc::get_mut(&mut q_parsed.doc.0).unwrap().reserve(512);
+    Rc::get_mut(&mut q_parsed.doc.4).unwrap().reserve(512);
+    Rc::get_mut(&mut q_parsed.meta).unwrap().reserve(512);
+    let q_blocks_cap = q_parsed.doc.0.capacity();
+    let q_maps_cap = q_parsed.doc.4.capacity();
+    let q_meta_cap = q_parsed.meta.capacity();
+    let q_backing = EpochBacking::from_str(quiet_src);
+    q_backing.borrow_mut().buf.reserve(4096);
+    let q_backing_cap = q_backing.borrow().buf.capacity();
+    let quiet_sk = VerifiedSlotKey { source_id: 2001, dialect, transform_id: None };
+    cache
+        .insert(quiet_sk, VerifiedEntry { epoch: 1, len: quiet_src.len(), parsed: q_parsed, backing: Some(q_backing) });
+    let bytes_before_trim = cache.bytes();
+
+    // Same commit: active entry keeps its spare capacity for in-place streaming growth.
+    cache.trim_unused();
+    let active_q = cache.peek(&quiet_sk).expect("active quiet entry present");
+    assert_eq!(active_q.parsed.doc.0.capacity(), q_blocks_cap);
+    assert_eq!(active_q.backing.as_ref().unwrap().borrow().buf.capacity(), q_backing_cap);
+
+    // Advance `SWEEP_INTERVAL` commits so the entry is quiet (still well below `STALE_COMMITS`).
+    for _ in 0..super::SWEEP_INTERVAL {
+        commit();
+    }
+    cache.trim_unused();
+    let trimmed_q = cache.peek(&quiet_sk).expect("quiet entry must stay warm on trim_unused()");
+    assert!(trimmed_q.parsed.doc.0.capacity() < q_blocks_cap, "quiet blocks Vec must shrink on trim_unused()");
+    assert!(trimmed_q.parsed.doc.4.capacity() < q_maps_cap, "quiet maps Vec must shrink on trim_unused()");
+    assert!(trimmed_q.parsed.meta.capacity() < q_meta_cap, "quiet meta Vec must shrink on trim_unused()");
+    assert!(
+        trimmed_q.backing.as_ref().unwrap().borrow().buf.capacity() < q_backing_cap,
+        "quiet EpochBacking must shrink on trim_unused()",
+    );
+    assert!(cache.bytes() < bytes_before_trim, "quiet entry bytes must drop on trim_unused()");
+    assert_eq!(cache.bytes(), cache.gauge_bytes());
 }

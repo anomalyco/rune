@@ -33,6 +33,21 @@ pub(super) const HAS_INLINE_CODE: u8 = 1 << 5;
 pub(super) const HAS_MATH: u8 = 1 << 6;
 pub(super) const HAS_DIFF: u8 = 1 << 7;
 
+const COUNT_OVERFLOW: u16 = u16::MAX;
+
+#[inline]
+fn pack_counts(src_n: u32, diff_n: u32, task_n: u32) -> ((u16, u16, u16), Option<Box<(u32, u32, u32)>>) {
+    let limit = u32::from(COUNT_OVERFLOW);
+    if src_n < limit && diff_n < limit && task_n < limit {
+        ((src_n as u16, diff_n as u16, task_n as u16), None)
+    } else {
+        (
+            (src_n.min(limit) as u16, diff_n.min(limit) as u16, task_n.min(limit) as u16),
+            Some(Box::new((src_n, diff_n, task_n))),
+        )
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PreRow {
     pub(super) digest: (u64, u64),
@@ -47,29 +62,68 @@ pub(super) struct PreTable {
 }
 
 #[derive(Clone)]
+struct PreItemCold {
+    links: Box<[Rc<str>]>,
+    overflow_counts: Option<Box<(u32, u32, u32)>>,
+}
+
+impl PreItemCold {
+    #[inline]
+    fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            + self.overflow_counts.as_ref().map_or(0, |_| size_of::<(u32, u32, u32)>())
+            + self.links.len() * size_of::<Rc<str>>()
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct PreItem {
     pub(super) digest: (u64, u64),
+    pub(super) inner: Box<[Rc<PreBlock>]>,
+    cold: Option<Box<PreItemCold>>,
+    src_n: u16,
+    diff_n: u16,
+    task_n: u16,
     pub(super) flags: u8,
     pub(super) dir: Option<rune::Direction>,
-    pub(super) links: Box<[Rc<str>]>,
-    pub(super) src_n: u32,
-    pub(super) diff_n: u32,
-    pub(super) task_n: u32,
-    pub(super) inner: Box<[Rc<PreBlock>]>,
+}
+
+enum PreBlockExtra {
+    None,
+    Quote(Box<[Rc<PreBlock>]>),
+    List(Box<[PreItem]>),
+    Table(Box<PreTable>),
+}
+
+struct PreBlockCold {
+    links: Box<[Rc<str>]>,
+    extra: PreBlockExtra,
+    overflow_counts: Option<Box<(u32, u32, u32)>>,
+}
+
+impl PreBlockCold {
+    #[inline]
+    fn overflow_bytes(&self) -> usize {
+        self.overflow_counts.as_ref().map_or(0, |_| std::mem::size_of::<(u32, u32, u32)>())
+    }
 }
 
 pub(super) struct PreBlock {
     pub(super) digest: (u64, u64),
+    cold: Option<Box<PreBlockCold>>,
+    src_n: u16,
+    diff_n: u16,
+    task_n: u16,
     pub(super) flags: u8,
     pub(super) dir: Option<rune::Direction>,
-    pub(super) links: Box<[Rc<str>]>,
-    pub(super) src_n: u32,
-    pub(super) diff_n: u32,
-    pub(super) task_n: u32,
-    pub(super) items: Box<[PreItem]>,
-    pub(super) inner: Box<[Rc<PreBlock>]>,
-    pub(super) table: Option<Box<PreTable>>,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PreBlock>() <= 32);
+    assert!(std::mem::size_of::<PreItem>() <= 48);
+};
 
 impl PreRow {
     fn heap_bytes(&self) -> usize {
@@ -78,32 +132,204 @@ impl PreRow {
     }
 }
 
+impl PreItem {
+    fn new(
+        digest: (u64, u64),
+        flags: u8,
+        dir: Option<rune::Direction>,
+        links: Box<[Rc<str>]>,
+        (src_n, diff_n, task_n): (u32, u32, u32),
+        inner: Box<[Rc<PreBlock>]>,
+    ) -> Self {
+        let ((src_n, diff_n, task_n), overflow_counts) = pack_counts(src_n, diff_n, task_n);
+        let cold = if links.is_empty() && overflow_counts.is_none() {
+            None
+        } else {
+            Some(Box::new(PreItemCold { links, overflow_counts }))
+        };
+        Self { digest, inner, cold, src_n, diff_n, task_n, flags, dir }
+    }
+
+    #[inline]
+    pub(super) fn links(&self) -> &[Rc<str>] {
+        self.cold.as_deref().map_or(&[], |c| &c.links)
+    }
+
+    #[inline]
+    pub(super) fn src_n(&self) -> u32 {
+        if self.src_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.0)
+        } else {
+            u32::from(self.src_n)
+        }
+    }
+
+    #[inline]
+    pub(super) fn diff_n(&self) -> u32 {
+        if self.diff_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.1)
+        } else {
+            u32::from(self.diff_n)
+        }
+    }
+
+    #[inline]
+    pub(super) fn task_n(&self) -> u32 {
+        if self.task_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.2)
+        } else {
+            u32::from(self.task_n)
+        }
+    }
+
+    #[inline]
+    fn cold_heap_bytes(&self) -> usize {
+        self.cold.as_deref().map_or(0, PreItemCold::heap_bytes)
+    }
+}
+
 impl PreBlock {
-    /// Heap bytes owned beneath this top-level block (nested items, child blocks, table rows,
-    /// and copied link URLs), counted iteratively (`O(1)` call stack); a plain top-level block
-    /// with none of those adds `0`.
+    fn new(
+        digest: (u64, u64),
+        flags: u8,
+        dir: Option<rune::Direction>,
+        links: Box<[Rc<str>]>,
+        (src_n, diff_n, task_n): (u32, u32, u32),
+        extra: PreBlockExtra,
+    ) -> Self {
+        let ((src_n, diff_n, task_n), overflow_counts) = pack_counts(src_n, diff_n, task_n);
+        let extra = match extra {
+            PreBlockExtra::Quote(inner) if inner.is_empty() => PreBlockExtra::None,
+            PreBlockExtra::List(items) if items.is_empty() => PreBlockExtra::None,
+            other => other,
+        };
+        let cold = if links.is_empty() && matches!(extra, PreBlockExtra::None) && overflow_counts.is_none() {
+            None
+        } else {
+            Some(Box::new(PreBlockCold { links, extra, overflow_counts }))
+        };
+        Self { digest, cold, src_n, diff_n, task_n, flags, dir }
+    }
+
+    #[inline]
+    pub(super) fn links(&self) -> &[Rc<str>] {
+        self.cold.as_deref().map_or(&[], |c| &c.links)
+    }
+
+    #[inline]
+    pub(super) fn items(&self) -> &[PreItem] {
+        match self.cold.as_deref().map(|c| &c.extra) {
+            Some(PreBlockExtra::List(items)) => items,
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub(super) fn inner(&self) -> &[Rc<PreBlock>] {
+        match self.cold.as_deref().map(|c| &c.extra) {
+            Some(PreBlockExtra::Quote(inner)) => inner,
+            _ => &[],
+        }
+    }
+
+    #[inline]
+    pub(super) fn table(&self) -> Option<&PreTable> {
+        match self.cold.as_deref().map(|c| &c.extra) {
+            Some(PreBlockExtra::Table(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(super) fn src_n(&self) -> u32 {
+        if self.src_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.0)
+        } else {
+            u32::from(self.src_n)
+        }
+    }
+
+    #[inline]
+    pub(super) fn diff_n(&self) -> u32 {
+        if self.diff_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.1)
+        } else {
+            u32::from(self.diff_n)
+        }
+    }
+
+    #[inline]
+    pub(super) fn task_n(&self) -> u32 {
+        if self.task_n == COUNT_OVERFLOW {
+            self.cold
+                .as_deref()
+                .and_then(|c| c.overflow_counts.as_deref())
+                .map_or(u32::from(COUNT_OVERFLOW), |c| c.2)
+        } else {
+            u32::from(self.task_n)
+        }
+    }
+
+    /// Heap bytes owned beneath this top-level block (cold metadata box, nested items, child
+    /// blocks, table rows, and copied link URLs), counted iteratively (`O(1)` call stack); a plain
+    /// top-level block with `cold: None` adds `0`.
     pub(super) fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
         const RC_HEADER: usize = 2 * size_of::<usize>();
-        if self.items.is_empty() && self.inner.is_empty() && self.table.is_none() {
-            return self.links.len() * size_of::<Rc<str>>()
-                + self.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>();
+        let Some(cold) = self.cold.as_deref() else { return 0 };
+        if matches!(cold.extra, PreBlockExtra::None) {
+            return size_of::<PreBlockCold>()
+                + cold.overflow_bytes()
+                + cold.links.len() * size_of::<Rc<str>>()
+                + cold.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>();
         }
         let mut total = 0usize;
         let mut stack: Vec<(&Self, bool)> = vec![(self, false)];
         while let Some((pb, count_rc)) = stack.pop() {
-            if count_rc { total += size_of::<Rc<Self>>() + RC_HEADER + size_of::<Self>(); }
-            let own_urls = pb.items.is_empty() && pb.inner.is_empty() && pb.table.is_none();
-            total += pb.links.len() * size_of::<Rc<str>>()
-                + if own_urls { pb.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>() } else { 0 };
-            for it in &pb.items {
-                total += size_of::<PreItem>() + it.links.len() * size_of::<Rc<str>>();
-                for c in &it.inner { stack.push((c, true)); }
+            if count_rc {
+                total += size_of::<Rc<Self>>() + RC_HEADER + size_of::<Self>();
             }
-            for c in &pb.inner { stack.push((c, true)); }
-            if let Some(t) = &pb.table {
-                total += size_of::<PreTable>() + t.head.heap_bytes() + t.rows.capacity() * size_of::<PreRow>()
-                    + t.rows.iter().map(PreRow::heap_bytes).sum::<usize>();
+            let Some(cold) = pb.cold.as_deref() else { continue };
+            total += size_of::<PreBlockCold>() + cold.overflow_bytes();
+            let own_urls = matches!(cold.extra, PreBlockExtra::None);
+            total += cold.links.len() * size_of::<Rc<str>>()
+                + if own_urls { cold.links.iter().map(|u| RC_HEADER + u.len()).sum::<usize>() } else { 0 };
+            match &cold.extra {
+                PreBlockExtra::None => {}
+                PreBlockExtra::List(items) => {
+                    for it in items {
+                        total += size_of::<PreItem>() + it.cold_heap_bytes();
+                        for c in &it.inner {
+                            stack.push((c, true));
+                        }
+                    }
+                }
+                PreBlockExtra::Quote(inner) => {
+                    for c in inner {
+                        stack.push((c, true));
+                    }
+                }
+                PreBlockExtra::Table(t) => {
+                    total += size_of::<PreTable>()
+                        + t.head.heap_bytes()
+                        + t.rows.capacity() * size_of::<PreRow>()
+                        + t.rows.iter().map(PreRow::heap_bytes).sum::<usize>();
+                }
             }
         }
         total
@@ -163,13 +389,14 @@ pub(super) fn extend_table_meta(
 ) -> Option<Rc<PreBlock>> {
     let (head, mut rows) = match Rc::try_unwrap(prev) {
         Ok(pb) => {
-            let mut pt = *pb.table?;
+            let PreBlockExtra::Table(pt) = pb.cold?.extra else { return None };
+            let mut pt = *pt;
             if settled_rows > pt.rows.len() { return None; }
             pt.rows.truncate(settled_rows);
             (pt.head, pt.rows)
         }
         Err(shared) => {
-            let pt = shared.table.as_deref()?;
+            let pt = shared.table()?;
             if settled_rows > pt.rows.len() { return None; }
             let mut rows = Vec::with_capacity(t.rows.len());
             rows.extend_from_slice(&pt.rows[..settled_rows]);
@@ -197,11 +424,14 @@ pub(super) fn rebuild_table_meta(t: &Table, head: PreRow, rows: Vec<PreRow>) -> 
         flags |= pr.flags;
         links.extend_from_slice(&pr.links);
     }
-    Rc::new(PreBlock {
-        digest: h.finish128(), flags, dir: bidi::table_dir(t), links: links.into_boxed_slice(),
-        src_n: 0, diff_n: 0, task_n: 0, items: Box::default(), inner: Box::default(),
-        table: Some(Box::new(PreTable { head, rows })),
-    })
+    Rc::new(PreBlock::new(
+        h.finish128(),
+        flags,
+        bidi::table_dir(t),
+        links.into_boxed_slice(),
+        (0, 0, 0),
+        PreBlockExtra::Table(Box::new(PreTable { head, rows })),
+    ))
 }
 
 fn fold_pre_blocks(children: &[Rc<PreBlock>], h: &mut PairHasher, init_flags: u8) -> (u8, Option<rune::Direction>, Box<[Rc<str>]>, u32, u32, u32) {
@@ -210,10 +440,10 @@ fn fold_pre_blocks(children: &[Rc<PreBlock>], h: &mut PairHasher, init_flags: u8
         cp.digest.hash(h);
         flags |= cp.flags;
         dir = dir.or(cp.dir);
-        links.extend_from_slice(&cp.links);
-        src_n += cp.src_n;
-        diff_n += cp.diff_n;
-        task_n += cp.task_n;
+        links.extend_from_slice(cp.links());
+        src_n = src_n.saturating_add(cp.src_n());
+        diff_n = diff_n.saturating_add(cp.diff_n());
+        task_n = task_n.saturating_add(cp.task_n());
     }
     (flags, dir, links.into_boxed_slice(), src_n, diff_n, task_n)
 }
@@ -222,30 +452,38 @@ pub(super) fn rebuild_quote_meta(inner: Box<[Rc<PreBlock>]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (8u8, inner.len()).hash(&mut h);
     let (flags, dir, links, src_n, diff_n, task_n) = fold_pre_blocks(&inner, &mut h, HAS_QUOTE);
-    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links, src_n, diff_n, task_n, items: Box::default(), inner, table: None })
+    Rc::new(PreBlock::new(h.finish128(), flags, dir, links, (src_n, diff_n, task_n), PreBlockExtra::Quote(inner)))
 }
 
 pub(super) fn rebuild_item_meta(children: Box<[Rc<PreBlock>]>) -> PreItem {
     let mut ih = PairHasher::new();
     children.len().hash(&mut ih);
     let (flags, dir, links, src_n, diff_n, task_n) = fold_pre_blocks(&children, &mut ih, 0u8);
-    PreItem { digest: ih.finish128(), flags, dir, links, src_n, diff_n, task_n, inner: children }
+    PreItem::new(ih.finish128(), flags, dir, links, (src_n, diff_n, task_n), children)
 }
 
 pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (9u8, start, items.len()).hash(&mut h);
-    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, items.len() as u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) =
+        (0u8, None, Vec::new(), 0u32, 0u32, u32::try_from(items.len()).unwrap_or(u32::MAX));
     for it in &items {
         it.digest.hash(&mut h);
         flags |= it.flags;
         dir = dir.or(it.dir);
-        links.extend_from_slice(&it.links);
-        src_n += it.src_n;
-        diff_n += it.diff_n;
-        task_n += it.task_n;
+        links.extend_from_slice(it.links());
+        src_n = src_n.saturating_add(it.src_n());
+        diff_n = diff_n.saturating_add(it.diff_n());
+        task_n = task_n.saturating_add(it.task_n());
     }
-    Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n, items, inner: Box::default(), table: None })
+    Rc::new(PreBlock::new(
+        h.finish128(),
+        flags,
+        dir,
+        links.into_boxed_slice(),
+        (src_n, diff_n, task_n),
+        PreBlockExtra::List(items),
+    ))
 }
 
 /// Precomputes `root_b`'s 128-bit digest tree iteratively (`O(1)` call stack at up to `511` nested
@@ -289,7 +527,14 @@ pub(super) fn precompute_block(root_b: &Block, root_map: Option<&BlockMap>) -> R
                         (Block::Image { src, alt, title }, _) => { flags |= HAS_IMAGE; (7u8, src, alt, title).hash(&mut h); }
                         (Block::Table(_) | Block::Quote(_) | Block::List { .. }, _) => unreachable!(),
                     }
-                    vals.push(Rc::new(PreBlock { digest: h.finish128(), flags, dir, links: links.into_boxed_slice(), src_n, diff_n, task_n: 0, items: Box::default(), inner: Box::default(), table: None }));
+                    vals.push(Rc::new(PreBlock::new(
+                        h.finish128(),
+                        flags,
+                        dir,
+                        links.into_boxed_slice(),
+                        (src_n, diff_n, 0),
+                        PreBlockExtra::None,
+                    )));
                 }
             },
             Step::FinishQuote(n) => { let inner = vals.split_off(vals.len() - n).into_boxed_slice(); vals.push(rebuild_quote_meta(inner)); }
@@ -371,4 +616,174 @@ impl Renderer<'_> {
 
 fn hash_align(a: Align, h: &mut impl Hasher) {
     (match a { Align::Start => 0u8, Align::Center => 1u8, Align::End => 2u8 }).hash(h);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pre_block_and_pre_item_compact_layout_heap_bytes_and_render_parity() {
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert!(std::mem::size_of::<PreBlock>() <= 32, "PreBlock inline size must stay <= 32 B");
+            assert!(std::mem::size_of::<PreItem>() <= 48, "PreItem inline size must stay <= 48 B");
+        }
+
+        let src = "\
+Plain paragraph.
+
+# Plain heading
+
+```rust
+fn main() {}
+```
+
+```diff
+-old
++new
+```
+
+---
+
+Paragraph with [link](https://example.com/a).
+
+> Quoted plain line.
+
+- Plain item
+- Item with [nested](https://example.com/b) and:
+
+  ```txt
+  code
+  ```
+
+| Head | [Url](https://example.com/h) |
+| --- | --- |
+| Cell | [Row](https://example.com/r) |
+";
+        let (blocks, _, _, _, _, maps) = crate::markdown::parser::parse_doc_with(src, Dialect::default());
+        let pres: Vec<Rc<PreBlock>> =
+            blocks.iter().enumerate().map(|(i, b)| precompute_block(b, maps.get(i))).collect();
+
+        // Plain blocks (para, heading, code, diff, rule) allocate zero `PreBlockCold` boxes.
+        for (i, label) in [(0, "para"), (1, "heading"), (2, "code"), (3, "diff"), (4, "rule")] {
+            assert!(pres[i].cold.is_none(), "{label} must not allocate PreBlockCold");
+            assert_eq!(pres[i].heap_bytes(), 0, "{label} heap_bytes must be 0");
+            assert!(pres[i].links().is_empty());
+            assert!(pres[i].items().is_empty());
+            assert!(pres[i].inner().is_empty());
+            assert!(pres[i].table().is_none());
+        }
+        assert_eq!(pres[2].src_n(), 1);
+        assert_eq!(pres[3].diff_n(), 1);
+
+        // Linked paragraph allocates PreBlockCold and accounts for it plus the link URL.
+        const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
+        let linked = &pres[5];
+        assert!(linked.cold.is_some());
+        assert_eq!(linked.links().len(), 1);
+        assert_eq!(&*linked.links()[0], "https://example.com/a");
+        assert_eq!(
+            linked.heap_bytes(),
+            std::mem::size_of::<PreBlockCold>()
+                + std::mem::size_of::<Rc<str>>()
+                + RC_HEADER
+                + "https://example.com/a".len(),
+        );
+
+        // Quote, list, and table populate their cold payloads and exact counts.
+        let quote = &pres[6];
+        assert_eq!(quote.inner().len(), 1);
+        assert!(quote.inner()[0].cold.is_none());
+        assert!(quote.heap_bytes() > std::mem::size_of::<PreBlockCold>());
+
+        let list = &pres[7];
+        assert_eq!(list.items().len(), 2);
+        assert!(list.items()[0].cold.is_none(), "plain list item must not allocate PreItemCold");
+        assert!(list.items()[1].cold.is_some(), "linked list item allocates PreItemCold");
+        assert_eq!(list.src_n(), 1);
+        assert_eq!(list.task_n(), 2);
+        assert_eq!(list.links().len(), 1);
+        assert_eq!(&*list.links()[0], "https://example.com/b");
+        assert!(list.heap_bytes() > std::mem::size_of::<PreBlockCold>());
+
+        let table = &pres[8];
+        let pt = table.table().expect("table PreTable present");
+        assert_eq!(pt.rows.len(), 1);
+        assert_eq!(table.links().len(), 2);
+        assert!(table.heap_bytes() > std::mem::size_of::<PreBlockCold>() + std::mem::size_of::<PreTable>());
+
+        // Exact u16::MAX - 1 counts stay inline with zero cold box; mixed and overflowing counts
+        // round-trip exact u32 values and account for the overflow tuple.
+        let max_inline = PreBlock::new(
+            (0, 1),
+            0,
+            None,
+            Box::default(),
+            (65_534, 65_534, 65_534),
+            PreBlockExtra::None,
+        );
+        assert!(max_inline.cold.is_none());
+        assert_eq!(max_inline.heap_bytes(), 0);
+        assert_eq!((max_inline.src_n(), max_inline.diff_n(), max_inline.task_n()), (65_534, 65_534, 65_534));
+
+        let mixed = PreBlock::new(
+            (1, 2),
+            0,
+            None,
+            Box::default(),
+            (65_534, 65_535, 65_536),
+            PreBlockExtra::None,
+        );
+        assert_eq!((mixed.src_n(), mixed.diff_n(), mixed.task_n()), (65_534, 65_535, 65_536));
+        assert_eq!(
+            mixed.heap_bytes(),
+            std::mem::size_of::<PreBlockCold>() + std::mem::size_of::<(u32, u32, u32)>(),
+        );
+
+        let big = PreBlock::new(
+            (2, 3),
+            0,
+            None,
+            Box::default(),
+            (u32::from(u16::MAX) + 17, 100_000, 70_000),
+            PreBlockExtra::None,
+        );
+        assert_eq!(big.src_n(), u32::from(u16::MAX) + 17);
+        assert_eq!(big.diff_n(), 100_000);
+        assert_eq!(big.task_n(), 70_000);
+        assert_eq!(
+            big.heap_bytes(),
+            std::mem::size_of::<PreBlockCold>() + std::mem::size_of::<(u32, u32, u32)>(),
+        );
+
+        let big_item = PreItem::new(
+            (3, 4),
+            0,
+            None,
+            Box::default(),
+            (65_534, 65_535, 65_536),
+            Box::default(),
+        );
+        assert_eq!((big_item.src_n(), big_item.diff_n(), big_item.task_n()), (65_534, 65_535, 65_536));
+        assert_eq!(
+            big_item.cold_heap_bytes(),
+            std::mem::size_of::<PreItemCold>() + std::mem::size_of::<(u32, u32, u32)>(),
+        );
+
+        // End-to-end rendering parity with memoised compact PreBlocks.
+        let mut rt = rune::Runtime::new(
+            src.to_owned(),
+            |s: &String, _: &mut rune::Cx<String>| {
+                col().w(600.0).child(Markdown::new(s).render(&MarkdownStyle::neutral(true)))
+            },
+            (600.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let text: String = rt.elements().into_iter().filter_map(|e| e.text).collect::<Vec<_>>().join("\n");
+        for needle in ["Plain paragraph.", "Plain heading", "Quoted plain line.", "Plain item", "Cell"] {
+            assert!(text.contains(needle), "rendered output missing {needle:?}: {text:?}");
+        }
+    }
 }

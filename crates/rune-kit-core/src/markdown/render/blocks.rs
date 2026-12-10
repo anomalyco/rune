@@ -232,7 +232,7 @@ impl Renderer<'_> {
                 self.run_frames(
                     vec![
                         RenderFrame::quote(b, quote_dir, inner, inner_maps, saved, first_task),
-                        RenderFrame::blocks(inner, pb.map(|p| &*p.inner), inner_maps, false, false, false, false, col().w_full()),
+                        RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, false, false, col().w_full()),
                     ],
                     dirs,
                     quote_plain_cache,
@@ -244,7 +244,7 @@ impl Renderer<'_> {
                 let saved = self.flow.get();
                 let list_dir = pb.map_or_else(|| dirs.of(b), |p| p.dir);
                 self.run_frames(
-                    vec![RenderFrame::list(self.s, list_dir, *start, items, pb.map(|p| &*p.items), item_maps, saved, false, false)],
+                    vec![RenderFrame::list(self.s, list_dir, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, false, false)],
                     dirs,
                     quote_plain_cache,
                     None,
@@ -326,9 +326,9 @@ impl Renderer<'_> {
                             && !(self.streaming && is_deep_tail)
                             && !attach_trailing;
                         if can_memo_here {
-                            let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n as usize));
-                            let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n as usize));
-                            let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n as usize));
+                            let (src_at, src_n) = (self.next_source.get(), pb.map_or_else(|| memo::source_count(b), |p| p.src_n() as usize));
+                            let (diff_at, diff_n) = (self.next_diff.get(), pb.map_or_else(|| memo::diff_count(b), |p| p.diff_n() as usize));
+                            let (task_at, task_n) = (self.next_task.get(), pb.map_or_else(|| memo::task_count(b), |p| p.task_n() as usize));
                             if let Some(digest) = self.settled_block_digest(b, pb, map, &key, top, dir, cap_prose, (src_at, src_n), (task_at, task_n)) {
                                 note_memo_lookup();
                                 let cached_el = rune::memo::cached(digest, || {
@@ -362,7 +362,7 @@ impl Renderer<'_> {
                                 let first_task = self.next_task.get();
                                 self.flow.set(Flow { ink: q.text.or(saved.ink), inset: saved.inset + q.width + q.pad, quoted: true, ..saved });
                                 stack.push(RenderFrame::quote(b, own, inner, inner_maps, saved, first_task));
-                                stack.push(RenderFrame::blocks(inner, pb.map(|p| &*p.inner), inner_maps, false, false, child_open_tail, am, col().w_full()));
+                                stack.push(RenderFrame::blocks(inner, pb.map(memo::PreBlock::inner), inner_maps, false, false, child_open_tail, am, col().w_full()));
                                 descended = true;
                                 break;
                             }
@@ -370,7 +370,7 @@ impl Renderer<'_> {
                                 *pending = Some((key, top, prose, cap_prose, own));
                                 let item_maps = match map { BlockMap::List(m) => m.as_slice(), _ => &[][..] };
                                 let saved = self.flow.get();
-                                stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(|p| &*p.items), item_maps, saved, child_open_tail, am));
+                                stack.push(RenderFrame::list(self.s, own, *start, items, pb.map(memo::PreBlock::items), item_maps, saved, child_open_tail, am));
                                 descended = true;
                                 break;
                             }
@@ -481,9 +481,9 @@ impl Renderer<'_> {
                             };
                             self.flow.set(Flow { lists: sf.lists + 1, inset: sf.inset + item_inset, cols: sf.cols + lead.width(), lead: Some((sf.cols, lead, if k == 0 && sf.lists == 0 { 2 } else { 1 })), ..sf });
                             if task.is_none() && am && !item_open_tail {
-                                let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n as usize));
-                                let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n as usize));
-                                let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n as usize));
+                                let (src_at, src_n) = (self.next_source.get(), ipre.map_or_else(|| item.iter().map(memo::source_count).sum::<usize>(), |p| p.src_n() as usize));
+                                let (diff_at, diff_n) = (self.next_diff.get(), ipre.map_or_else(|| item.iter().map(memo::diff_count).sum::<usize>(), |p| p.diff_n() as usize));
+                                let (task_at, task_n) = (self.next_task.get(), ipre.map_or_else(|| item.iter().map(memo::task_count).sum::<usize>(), |p| p.task_n() as usize));
                                 if let Some(digest) = self.settled_item_digest(item, ipre, imap, (src_at, src_n), (task_at, task_n)) {
                                     let body = rune::memo::cached(digest, || {
                                         memo::note_block_build();
@@ -716,7 +716,7 @@ impl Renderer<'_> {
                     BlockMap::Table(tm) => (tm.head.as_slice(), tm.rows.as_slice()),
                     _ => (&[][..], &[][..]),
                 };
-                bidi::directed(self.table(t, pre.and_then(|p| p.table.as_deref()), head_maps, row_maps, top_level), bidi::table_dir(t))
+                bidi::directed(self.table(t, pre.and_then(memo::PreBlock::table), head_maps, row_maps, top_level), bidi::table_dir(t))
             }
             Block::Image { src, alt, title } => self.image(src, alt, title),
             Block::Rule if s.rule.a <= 0.0 => el().w_full().h(0.0),
