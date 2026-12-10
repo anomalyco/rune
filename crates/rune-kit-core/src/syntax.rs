@@ -505,6 +505,7 @@ thread_local! {
     // Pure font-independent syntax highlight spans shared across windows; rested once all runtimes rest.
     static CACHE: RefCell<Budget<u64, Entry>> = {
         rune::register_thread_rest_hook(rest_syntax_cache);
+        rune::register_thread_trim_hook(trim_unused);
         RefCell::new(Budget::with_gauge(CACHE_BYTES, &SYNTAX_GAUGE))
     };
 }

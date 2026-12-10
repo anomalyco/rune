@@ -452,16 +452,17 @@ impl<S: 'static> SortableList<S> {
             );
         }
 
-        let mut measured_groups = Vec::new();
-        let (static_layout, selected_ids) = match &content {
-            ListContent::Flat(items) => (flat_static_layout(items), collect_selected_ids_from(items.iter())),
+        let (group_cap, static_layout, selected_ids) = match &content {
+            ListContent::Flat(items) => (1, flat_static_layout(items), collect_selected_ids_from(items.iter())),
             ListContent::Grouped(groups) => (
+                groups.len(),
                 grouped_static_layout(groups),
                 collect_selected_ids_from(groups.iter().flat_map(|g| g.items.iter())),
             ),
             ListContent::Virtual(_) => unreachable!("handled above"),
         };
-        let mut body_children = Vec::new();
+        let mut measured_groups = Vec::with_capacity(group_cap);
+        let mut body_children = Vec::with_capacity(group_cap);
         let mut ghost_content: Option<El> = None;
 
         match content {
@@ -542,7 +543,7 @@ impl<S: 'static> SortableList<S> {
         measure: &Rc<SortableMeasure>,
         active_scroll_key: &Option<String>,
         static_layout: &SortableLayout,
-        selected_ids: &Option<Rc<Vec<String>>>,
+        selected_ids: &Option<Rc<[String]>>,
         list_spring: Spring,
         ghost_content: &mut Option<El>,
         k: &Kit,
@@ -667,7 +668,7 @@ impl<S: 'static> SortableList<S> {
         measure: &Rc<SortableMeasure>,
         scroll_key: &Option<String>,
         static_layout: &SortableLayout,
-        selected_ids: &Option<Rc<Vec<String>>>,
+        selected_ids: &Option<Rc<[String]>>,
         list_spring: Spring,
         ghost_content: &mut Option<El>,
         k: &Kit,

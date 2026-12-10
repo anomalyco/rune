@@ -106,7 +106,15 @@ impl ImageCache {
         let Some(&(url, width)) = sorted.iter().find(|s| s.1 as f32 >= need).or(sorted.last()) else {
             return self.url("", size_pt, scale);
         };
-        let srcset: String = sorted.iter().map(|(u, w)| format!("{u} {w}w")).collect::<Vec<_>>().join(", ");
+        let mut srcset = String::with_capacity(
+            sorted.iter().map(|(u, _)| u.len() + 10).sum(),
+        );
+        for (i, (u, w)) in sorted.iter().enumerate() {
+            if i > 0 {
+                srcset.push_str(", ");
+            }
+            std::fmt::Write::write_fmt(&mut srcset, format_args!("{u} {w}w")).ok();
+        }
         let mut hash = blake3::Hasher::new();
         hash.update(b"rune-url-set\0");
         hash.update(url.as_bytes());

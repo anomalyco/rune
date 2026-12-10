@@ -716,7 +716,8 @@ impl Gpu {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn log_surface_gpu(gpu: &Gpu) {
-        if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") {
+        static GPU_LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *GPU_LOG.get_or_init(|| std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0")) {
             let label = crate::gpu::backend::describe(&gpu.device);
             match gpu.whole_frames_reason() {
                 Some(reason) => eprintln!("rune: a surface draws with {label} (whole frames: {reason})"),

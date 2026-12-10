@@ -108,14 +108,32 @@ impl ColorInputState {
     }
 }
 
+fn fmt_u8(n: u8, buf: &mut [u8; 3]) -> &str {
+    let start = if n >= 100 {
+        buf[0] = b'0' + n / 100;
+        buf[1] = b'0' + (n / 10) % 10;
+        buf[2] = b'0' + n % 10;
+        0
+    } else if n >= 10 {
+        buf[1] = b'0' + n / 10;
+        buf[2] = b'0' + n % 10;
+        1
+    } else {
+        buf[2] = b'0' + n;
+        2
+    };
+    std::str::from_utf8(&buf[start..]).expect("ASCII digits")
+}
+
 /// Writes `hsv`'s 8-bit sRGB channels (`0..=255`) into `rgb`, skipping channels whose accepted
 /// value and text already match cleanly.
 pub(super) fn sync_rgb(rgb: &mut [NumberFieldState; 3], hsv: Hsv) {
+    let mut buf = [0u8; 3];
     for (field, ch) in rgb.iter_mut().zip(hsv.to_srgb8()) {
         let value = f64::from(ch);
-        let text = ch.to_string();
+        let text = fmt_u8(ch, &mut buf);
         if field.value() != Some(value) || field.text() != text || field.is_invalid() {
-            field.set_value_formatted(Some(value), text);
+            field.set_value_formatted(Some(value), text.to_owned());
         }
     }
 }

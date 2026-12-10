@@ -7,7 +7,7 @@ pub(crate) struct OleApartment { initialized: bool }
 
 impl OleApartment {
     pub(crate) const fn initialized() -> Self { Self { initialized: true } }
-    pub(crate) fn take_uninitialize(&mut self) -> bool { std::mem::replace(&mut self.initialized, false) }
+    pub(crate) fn take_uninitialize(&mut self) -> bool { std::mem::take(&mut self.initialized) }
 }
 
 /// Runs an `IDropTarget` body inside `catch_unwind`, mapping panics to `(Some(EFFECT_NONE), Ok(()))`.
@@ -116,6 +116,16 @@ mod win {
         out.fill(0);
         let cap = N.saturating_sub(1);
         if cap == 0 { return; }
+        if text.is_ascii() {
+            let mut len = 0usize;
+            for &b in text.as_bytes() {
+                if b == 0 { continue; }
+                if len == cap { break; }
+                out[len] = u16::from(b);
+                len += 1;
+            }
+            return;
+        }
         let mut len = 0usize;
         for ch in text.chars() {
             if ch == '\0' { continue; }
@@ -195,12 +205,15 @@ mod win {
             use windows_sys::Win32::UI::Shell::DragQueryFileW;
             let drop = medium.u.hGlobal.0 as windows_sys::Win32::UI::Shell::HDROP;
             let count = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0);
-            let out = (0..count).filter_map(|i| {
+            let mut out = Vec::with_capacity((count as usize).min(1024));
+            let mut buf = Vec::new();
+            for i in 0..count {
                 let len = DragQueryFileW(drop, i, std::ptr::null_mut(), 0) as usize;
-                let mut buf = vec![0u16; len + 1];
-                (DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize == len)
-                    .then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
-            }).collect();
+                buf.resize(len + 1, 0);
+                if DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as u32) as usize == len {
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+            }
             ReleaseStgMedium(&mut medium);
             out
         }

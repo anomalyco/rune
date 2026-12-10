@@ -2,6 +2,7 @@
 
 use std::env;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use toml_edit::{DocumentMut, Item, TableLike};
@@ -120,20 +121,21 @@ pub fn find_workspace_root(crate_dir: &Path) -> Result<PathBuf, CliError> {
         return canonical_or_self(&crate_dir.join(explicit));
     }
 
+    if doc.get("workspace").is_some() {
+        return canonical_or_self(crate_dir);
+    }
+
     let mut dir = crate_dir.to_path_buf();
-    loop {
+    while dir.pop() {
         let candidate = dir.join("Cargo.toml");
-        if candidate.is_file()
-            && let Ok(candidate_text) = fs::read_to_string(&candidate)
+        if let Ok(candidate_text) = fs::read_to_string(&candidate)
             && let Ok(candidate_doc) = candidate_text.parse::<DocumentMut>()
             && candidate_doc.get("workspace").is_some()
         {
             return canonical_or_self(&dir);
         }
-        if !dir.pop() {
-            return canonical_or_self(crate_dir);
-        }
     }
+    canonical_or_self(crate_dir)
 }
 
 /// Reads crate and workspace metadata from `manifest_path`.
@@ -219,24 +221,42 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
     })
 }
 
+fn read_optional_toml_file(path: &Path) -> Result<Option<String>, CliError> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err)
+            if err.kind() == io::ErrorKind::NotFound
+                || err.kind() == io::ErrorKind::IsADirectory
+                || (cfg!(windows)
+                    && err.kind() == io::ErrorKind::PermissionDenied
+                    && path.is_dir()) =>
+        {
+            Ok(None)
+        }
+        Err(err) => Err(CliError::new(format!(
+            "failed to read {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 /// Loads `rune.toml` beside the crate manifest, falling back to the workspace root.
 pub fn load_rune_toml(
     crate_dir: &Path,
     workspace_root: &Path,
 ) -> Result<Option<(PathBuf, FileDevConfig)>, CliError> {
     let crate_cfg = crate_dir.join("rune.toml");
-    let chosen = if crate_cfg.is_file() {
-        Some(crate_cfg)
-    } else {
+    let (path, text) = if let Some(text) = read_optional_toml_file(&crate_cfg)? {
+        (crate_cfg, text)
+    } else if workspace_root != crate_dir {
         let ws_cfg = workspace_root.join("rune.toml");
-        if ws_cfg.is_file() { Some(ws_cfg) } else { None }
-    };
-
-    let Some(path) = chosen else {
+        let Some(text) = read_optional_toml_file(&ws_cfg)? else {
+            return Ok(None);
+        };
+        (ws_cfg, text)
+    } else {
         return Ok(None);
     };
-    let text = fs::read_to_string(&path)
-        .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))?;
     let doc = parse_toml(&text, &path)?;
     let dev = doc
         .get("dev")

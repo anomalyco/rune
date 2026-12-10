@@ -77,9 +77,54 @@ impl ChunkCache {
         self.gauge.set(self.bytes);
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    /// Retains only cached chunks matching `keep`, updating byte accounting and shrinking sparse
+    /// backing storage on both `map` and `order`.
+    pub(super) fn retain(&mut self, mut keep: impl FnMut(&ChunkKey) -> bool) {
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+            if self.order.capacity() > 0 {
+                self.order.shrink_to_fit();
+            }
+            return;
+        }
+        let bytes = &mut self.bytes;
+        self.map.retain(|k, chunk| {
+            if keep(k) {
+                true
+            } else {
+                *bytes -= chunk.bytes();
+                false
+            }
+        });
+        let map = &self.map;
+        self.order.retain(|k| map.contains_key(k));
+        if self.map.is_empty() {
+            self.map.shrink_to_fit();
+            self.order.shrink_to_fit();
+        } else {
+            let map_cap = self.map.len().saturating_mul(2).max(8);
+            if self.map.capacity() > map_cap {
+                self.map.shrink_to(map_cap);
+            }
+            let order_cap = self.order.len().saturating_mul(2).max(8);
+            if self.order.capacity() > order_cap {
+                self.order.shrink_to(order_cap);
+            }
+        }
+        self.gauge.set(self.bytes);
+    }
+
     pub(super) fn clear(&mut self) {
         self.map.clear();
+        self.map.shrink_to_fit();
         self.order.clear();
+        self.order.shrink_to_fit();
         self.bytes = 0;
         self.gauge.set(0);
     }
@@ -87,6 +132,11 @@ impl ChunkCache {
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.map.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize) {
+        (self.map.capacity(), self.order.capacity())
     }
 
     #[cfg(test)]

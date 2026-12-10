@@ -214,7 +214,15 @@ pub fn compute_ruler_ticks(
     let minor_step = ruler_minor_step_frames(major_step, px_per_frame).max(1);
     let (vis_start, vis_end) = visible_frame_range(scroll_frame, px_per_frame, viewport_width, 2.0);
     let first = (vis_start / minor_step).saturating_mul(minor_step);
-    let mut ticks = Vec::new();
+    let est = if vis_end >= first {
+        usize::try_from(vis_end.saturating_sub(first) / minor_step)
+            .unwrap_or(MAX_RULER_TICKS)
+            .saturating_add(1)
+            .min(MAX_RULER_TICKS)
+    } else {
+        0
+    };
+    let mut ticks = Vec::with_capacity(est);
     let mut frame = first;
     while frame <= vis_end && ticks.len() < MAX_RULER_TICKS {
         let x = frame_to_x(frame as f64, scroll_frame, px_per_frame);

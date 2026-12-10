@@ -507,8 +507,11 @@ impl RoleTag {
 
     /// The tag for `role`, or `None` when it isn't in the canonical role table.
     #[inline]
-    pub(crate) fn of(role: &str) -> Option<RoleTag> {
-        crate::a11y::roles::ROLES.iter().position(|r| r.name == role).map(|i| RoleTag(i as u8))
+    pub(crate) const fn of(role: &str) -> Option<RoleTag> {
+        match crate::a11y::roles::index(role) {
+            Some(i) => Some(RoleTag(i)),
+            None => None,
+        }
     }
 
     /// The role's name; `CUSTOM` has none of its own.

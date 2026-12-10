@@ -263,7 +263,8 @@ pub(crate) fn valid_keyboard_targets(
     from_group: Option<&str>,
     from_index: usize,
 ) -> Vec<SortableTarget> {
-    let mut slots = Vec::new();
+    let cap: usize = layout.groups.iter().map(|g| if g.collapsed { 1 } else { g.items.len() + 1 }).sum();
+    let mut slots = Vec::with_capacity(cap);
     for g in &layout.groups {
         let is_source = g.id.as_deref() == from_group;
         if g.collapsed && !is_source {

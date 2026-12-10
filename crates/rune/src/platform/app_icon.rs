@@ -99,11 +99,12 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
         if icon.images().any(|bytes| decode(bytes).is_none()) {
             return Err("set_app_icon_choice: the bytes aren't an image AppKit reads".into());
         }
-        {
+        let prev = {
             let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
             let asked = current.as_ref().map_or(0, |(n, _)| n + 1);
-            *current = Some((asked, icon));
-        }
+            current.replace((asked, icon))
+        };
+        drop(prev);
         if LAUNCHED.load(Ordering::SeqCst) { crate::platform::main_queue::on_main(apply); }
     }
     #[cfg(target_os = "windows")]
@@ -111,7 +112,11 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
         let bytes = match icon {
             AppIcon::Bundle => {
                 let resource = *RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
-                *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = resource.map(WindowsIcon::Resource);
+                let prev = std::mem::replace(
+                    &mut *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()),
+                    resource.map(WindowsIcon::Resource),
+                );
+                drop(prev);
                 return Ok(());
             }
             AppIcon::Image(bytes) => bytes,
@@ -123,13 +128,15 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
         let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
         let (w, h) = image.dimensions();
         let (small, big) = resize::resize_icon_pair(w, h, image.as_raw(), SMALL, BIG);
-        *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Pixels { small, big });
+        let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Pixels { small, big });
+        drop(prev);
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     {
         let bytes = match icon {
             AppIcon::Bundle => {
-                *LINUX.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(prev);
                 return Ok(());
             }
             AppIcon::Image(bytes) => bytes,
@@ -139,7 +146,9 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
             }
         };
         let image = image::load_from_memory(&bytes).map_err(|e| format!("set_app_icon_choice: {e}"))?.into_rgba8();
-        *LINUX.lock().unwrap_or_else(|e| e.into_inner()) = Some(linux_pixels(&image));
+        let pixels = linux_pixels(&image);
+        let prev = LINUX.lock().unwrap_or_else(|e| e.into_inner()).replace(pixels);
+        drop(prev);
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))))]
     let _ = icon;
@@ -153,13 +162,15 @@ pub fn set_app_icon_choice(icon: AppIcon) -> Result<(), String> {
 #[cfg(target_os = "windows")]
 pub fn set_app_icon_resource(id: u16) {
     *RESOURCE.lock().unwrap_or_else(|e| e.into_inner()) = Some(id);
-    *WINDOWS.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowsIcon::Resource(id));
+    let prev = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).replace(WindowsIcon::Resource(id));
+    drop(prev);
 }
 
 /// Windows: where each new window's `HICON`s come from. The small one draws in the title bar and
 /// the taskbar's small mode; the big one on the taskbar and in Alt+Tab, where Windows scales it to
 /// the display's DPI.
 #[cfg(target_os = "windows")]
+#[derive(Clone)]
 enum WindowsIcon {
     /// Pixels at the two sizes, from `set_app_icon`.
     Pixels { small: Vec<u8>, big: Vec<u8> },
@@ -188,12 +199,12 @@ const BIG_RESOURCE: u32 = 128;
 pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
     use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
     use winit::window::Icon;
-    let icon = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
-    let (small, big) = match icon.as_ref() {
+    let icon = WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let (small, big) = match icon {
         None => return attrs,
-        Some(WindowsIcon::Pixels { small, big }) => (Icon::from_rgba(small.clone(), SMALL, SMALL).ok(), Icon::from_rgba(big.clone(), BIG, BIG).ok()),
+        Some(WindowsIcon::Pixels { small, big }) => (Icon::from_rgba(small, SMALL, SMALL).ok(), Icon::from_rgba(big, BIG, BIG).ok()),
         Some(WindowsIcon::Resource(id)) => {
-            let at = |px: u32| Icon::from_resource(*id, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
+            let at = |px: u32| Icon::from_resource(id, Some(winit::dpi::PhysicalSize::new(px, px))).ok();
             (at(SMALL), at(BIG_RESOURCE))
         }
     };
@@ -217,10 +228,10 @@ fn linux_pixels(image: &image::RgbaImage) -> Vec<u8> {
 /// `xdg-toplevel-icon-v1` on Wayland (before the window's first commit) and `_NET_WM_ICON` on X11.
 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
 pub(crate) fn with_icon(attrs: winit::window::WindowAttributes) -> winit::window::WindowAttributes {
-    let icon = LINUX.lock().unwrap_or_else(|e| e.into_inner());
-    match icon.as_ref() {
+    let icon = LINUX.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    match icon {
         None => attrs,
-        Some(rgba) => attrs.with_window_icon(winit::window::Icon::from_rgba(rgba.clone(), LINUX_SIZE, LINUX_SIZE).ok()),
+        Some(rgba) => attrs.with_window_icon(winit::window::Icon::from_rgba(rgba, LINUX_SIZE, LINUX_SIZE).ok()),
     }
 }
 

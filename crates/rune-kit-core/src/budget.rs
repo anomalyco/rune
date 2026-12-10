@@ -12,8 +12,13 @@ struct Slot<V> {
     bytes: usize,
     /// When it was last used, in lookups.
     used: u64,
-    /// The [`rune::commit_generation`] it was last used in.
+    /// The commit generation it was last used in (`rune::commit_generation` for shared caches, or
+    /// `rune::runtime_commit_generation` for per-runtime slots).
     commit: u64,
+    /// Secondary live sibling commit preserved across cross-window hits on shared caches so a
+    /// faster sibling advancing past `STALE_COMMITS` cannot evict an entry another live window
+    /// still displays on its last commit.
+    prev_live: u64,
 }
 
 /// Commits an entry may stay unused before periodic active eviction drops it during sustained
@@ -130,6 +135,9 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         let slot = self.map.get_mut(key)?;
         self.clock += 1;
         slot.used = self.clock;
+        if !self.per_runtime && slot.commit != now && rune::is_live_commit(slot.commit) {
+            slot.prev_live = slot.commit;
+        }
         slot.commit = now;
         Some(&slot.value)
     }
@@ -192,7 +200,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
         let now = rune::commit_generation();
         self.last_sweep = now;
-        self.map.retain(|_, s| rune::is_live_commit(s.commit));
+        self.map.retain(|_, s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
         self.finish_rest();
     }
 
@@ -207,6 +215,12 @@ impl<K: Hash + Eq, V> Budget<K, V> {
     /// hysteresis while keeping warm entries cached.
     pub(crate) fn trim_unused(&mut self) {
         let now = self.current_commit();
+        self.trim_unused_at(now);
+    }
+
+    /// Sweeps stale entries older than [`STALE_COMMITS`] relative to `now` (this runtime's commit
+    /// generation for per-runtime slots) and shrinks sparse capacity with hysteresis.
+    pub(crate) fn trim_unused_at(&mut self, now: u64) {
         if now > 0 {
             self.sweep_stale(now);
         }
@@ -239,7 +253,23 @@ impl<K: Hash + Eq, V> Budget<K, V> {
             evicted |= self.sweep_stale(now);
         }
         self.clock += 1;
-        let slot = Slot { value, bytes, used: self.clock, commit: now };
+        let prev_live = if !self.per_runtime {
+            self.map
+                .get(&key)
+                .map(|old| {
+                    if old.commit != now && rune::is_live_commit(old.commit) {
+                        old.commit
+                    } else if rune::is_live_commit(old.prev_live) {
+                        old.prev_live
+                    } else {
+                        0
+                    }
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let slot = Slot { value, bytes, used: self.clock, commit: now, prev_live };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes -= old.bytes;
         }
@@ -262,7 +292,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.map.retain(|_, s| {
             if s.commit == 0
                 || now.saturating_sub(s.commit) <= STALE_COMMITS
-                || (!per_runtime && rune::is_live_commit(s.commit))
+                || (!per_runtime && (rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live)))
             {
                 true
             } else {
@@ -516,5 +546,66 @@ mod tests {
         b3.rest();
         assert!(b3.map.is_empty());
         assert_eq!(b3.capacity(), 0, "rest() must shrink empty budget map to 0");
+    }
+
+    #[test]
+    fn shared_budget_trim_unused_preserves_sibling_live_commit_after_hit_overwrite() {
+        std::thread::spawn(|| {
+            let mut rt_a = rune::Runtime::new(
+                (),
+                |_: &(), _: &mut rune::Cx<()>| rune::el(),
+                (10.0, 10.0),
+                rune::Env::default(),
+            );
+            let mut rt_b = rune::Runtime::new(
+                (),
+                |_: &(), _: &mut rune::Cx<()>| rune::el(),
+                (10.0, 10.0),
+                rune::Env::default(),
+            );
+            let mut b = Budget::new(64 * 1024);
+
+            // Seed a stale entry on an earlier commit that neither window keeps live.
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            b.insert(2u32, (), 64);
+
+            // Window A displays shared entry 1 on its live commit.
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            b.insert(1u32, (), 64);
+
+            // Window B hits entry 1 (overwriting `slot.commit` with B's commit), then hits it
+            // again on a second commit before advancing past STALE_COMMITS without touching it.
+            rt_b.invalidate();
+            rt_b.frame(0.01);
+            assert!(b.get(&1u32).is_some());
+            rt_b.invalidate();
+            rt_b.frame(0.01);
+            assert!(b.get(&1u32).is_some());
+
+            for _ in 0..=STALE_COMMITS {
+                rt_b.invalidate();
+                rt_b.frame(0.01);
+            }
+
+            b.trim_unused();
+            assert!(
+                b.peek(&1u32).is_some(),
+                "shared entry still displayed by Window A must survive Window B's stale sweep"
+            );
+            assert!(b.peek(&2u32).is_none(), "abandoned entry must be evicted by trim_unused");
+
+            // Once Window A moves to a new commit without touching entry 1, trim_unused reclaims it.
+            rt_a.invalidate();
+            rt_a.frame(0.01);
+            b.trim_unused();
+            assert!(
+                b.peek(&1u32).is_none(),
+                "entry must evict once Window A's old commit is no longer live"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

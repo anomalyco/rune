@@ -197,23 +197,61 @@ impl A11yItem {
     }
 }
 
+const ANCHOR_ID_BYTE_LUT: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        lut[i] = b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+        i += 1;
+    }
+    lut
+};
+
+/// ASCII bytes permitted in a sanitized CSS font family name (non-ASCII bytes `>= 0x80` are
+/// `false` so the fast byte loop falls through to Unicode `char::is_control` handling).
+const FONT_FAMILY_SAFE_ASCII: [bool; 256] = {
+    let mut lut = [false; 256];
+    let mut i = 0x20usize;
+    while i < 0x7f {
+        let b = i as u8;
+        lut[i] = !matches!(b, b'"' | b'\'' | b'\\' | b';' | b'{' | b'}' | b'<' | b'>');
+        i += 1;
+    }
+    lut
+};
+
 /// An element id from a key, for anchors: non-empty ASCII letters, digits, `-` and `_`.
 /// Leading digits are valid HTML5 ids (fragment links match verbatim; CSS selectors escape them).
 pub(crate) fn anchor_id(key: Option<&str>) -> Option<String> {
     let key = key?;
-    let ok = !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    let ok = !key.is_empty() && key.bytes().all(|b| ANCHOR_ID_BYTE_LUT[b as usize]);
     ok.then(|| key.to_owned())
 }
 
 /// Strips control characters and CSS/HTML syntax characters from a font family name so it
 /// stays inside a CSS double-quoted string and cannot break out of `<style>` or `cssText`.
 pub(crate) fn sanitize_font_family(name: &str) -> String {
-    name.chars()
-        .filter(|&c| !c.is_control() && !matches!(c, '"' | '\'' | '\\' | ';' | '{' | '}' | '<' | '>'))
-        .collect::<String>()
-        .trim()
-        .to_owned()
+    if name.bytes().all(|b| FONT_FAMILY_SAFE_ASCII[b as usize]) {
+        return name.trim().to_owned();
+    }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        let ok = if c.is_ascii() {
+            FONT_FAMILY_SAFE_ASCII[c as usize]
+        } else {
+            !c.is_control()
+        };
+        if ok {
+            out.push(c);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 pub(crate) fn family_name(family: crate::tok::Family) -> String {

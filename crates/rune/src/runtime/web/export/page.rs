@@ -284,12 +284,8 @@ fn merge_children<'a>(
             out.push(target);
         }
     }
-    for (_, node) in old_iter {
-        out.push(node);
-    }
-    for (_, src) in inc_iter {
-        out.push(new_merged(src, k, width_count));
-    }
+    out.extend(old_iter.map(|(_, node)| node));
+    out.extend(inc_iter.map(|(_, src)| new_merged(src, k, width_count)));
     *merged = out;
 }
 
@@ -354,8 +350,11 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
     // Per range: declaration text to class name.
     let mut classes: Vec<BTreeMap<String, String>> = vec![BTreeMap::new(); width_count];
     let mut node_classes: Vec<Vec<String>> = Vec::with_capacity(count);
+    let mut props: Vec<&'static str> = Vec::new();
+    let mut decl_buf = String::new();
+    let mut last_buf = String::new();
     for node in &flat {
-        let mut props: Vec<&'static str> = Vec::new();
+        props.clear();
         for n in node.found.iter().flatten() {
             for (p, _) in &n.decls {
                 if !props.contains(p) {
@@ -367,15 +366,15 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
             props.push("display");
         }
         let mut mine = Vec::new();
-        let mut last: Option<Cow<'static, str>> = None;
+        let mut has_last = false;
         for (k, n) in node.found.iter().enumerate() {
-            let text: Cow<'static, str> = match n {
-                None => Cow::Borrowed("display:none"),
+            let text_str: &str = match n {
+                None => "display:none",
                 Some(n) => {
-                    let mut buf = String::new();
+                    decl_buf.clear();
                     for (idx, p) in props.iter().enumerate() {
                         if idx > 0 {
-                            buf.push(';');
+                            decl_buf.push(';');
                         }
                         let v = n
                             .decls
@@ -383,26 +382,27 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
                             .rev()
                             .find(|(q, _)| q == p)
                             .map_or(initial(node.rep.tag, p), |(_, v)| v.as_ref());
-                        buf.push_str(p);
-                        buf.push(':');
-                        buf.push_str(v);
+                        decl_buf.push_str(p);
+                        decl_buf.push(':');
+                        decl_buf.push_str(v);
                     }
-                    Cow::Owned(buf)
+                    decl_buf.as_str()
                 }
             };
             // Only the base width writes a rule that sets nothing.
-            let text_str: &str = &text;
-            if last.as_deref() != Some(text_str) && !(k == 0 && text_str.is_empty()) {
+            if (!has_last || last_buf.as_str() != text_str) && !(k == 0 && text_str.is_empty()) {
                 let name = if let Some(existing) = classes[k].get(text_str) {
                     existing.clone()
                 } else {
                     let name = class_name(k, classes[k].len());
-                    classes[k].insert(text.clone().into_owned(), name.clone());
+                    classes[k].insert(text_str.to_owned(), name.clone());
                     name
                 };
                 mine.push(name);
             }
-            last = Some(text);
+            last_buf.clear();
+            last_buf.push_str(text_str);
+            has_last = true;
         }
         node_classes.push(mine);
     }

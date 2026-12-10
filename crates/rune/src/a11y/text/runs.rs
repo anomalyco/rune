@@ -65,15 +65,16 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
     g.iter()
         .filter_map(|l| {
             let words = content.get(l.range.clone())?;
-            let n = words.chars().count();
             let x0 = *l.carets.first()?;
+            let lengths = if words.is_ascii() { vec![1u8; words.len()] } else { words.chars().map(|c| c.len_utf8() as u8).collect() };
+            let n = lengths.len();
             let at = |k: usize| l.carets.get(k).or(l.carets.last()).copied().unwrap_or(x0);
             Some(Line {
                 range: l.range.clone(),
                 text: None,
                 raw_offsets: None,
                 rect: [origin[0] + l.rect[0] * z, origin[1] + l.rect[1] * z, l.rect[2] * z, l.rect[3] * z],
-                lengths: words.chars().map(|c| c.len_utf8() as u8).collect(),
+                lengths,
                 positions: (0..n).map(|k| (at(k) - l.rect[0]) * z).collect(),
                 widths: (0..n).map(|k| (at(k + 1) - at(k)) * z).collect(),
                 word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
@@ -403,14 +404,13 @@ fn push_bidi_line_runs(
                 }
                 if let Some(lbl) = *label {
                     spoken.push_str(lbl);
-                    let count = lbl.chars().count();
+                    let start_len = lengths.len();
+                    if lbl.is_ascii() { lengths.resize(start_len + lbl.len(), 1); } else { lengths.extend(lbl.chars().map(|ch| ch.len_utf8() as u8)); }
+                    let count = lengths.len() - start_len;
                     let cw = if count > 0 { vis_w.max(0.0) / count as f32 } else { 0.0 };
-                    for (ci, ch) in lbl.chars().enumerate() {
-                        raw_offsets.push(span_start);
-                        lengths.push(ch.len_utf8() as u8);
-                        positions.push(pos + ci as f32 * cw);
-                        widths.push(cw);
-                    }
+                    raw_offsets.resize(raw_offsets.len() + count, span_start);
+                    positions.extend((0..count).map(|ci| pos + ci as f32 * cw));
+                    widths.resize(widths.len() + count, cw);
                 } else {
                     push_spoken_chunks(
                         content,
@@ -689,28 +689,33 @@ fn custom_lines(custom: &crate::text::CustomTextLayout, content: &str, origin: [
         .iter()
         .filter_map(|l| {
             let words = content.get(l.bytes.clone())?;
-            let n = words.chars().count();
-            let mut lengths = Vec::with_capacity(n);
-            let mut positions = Vec::with_capacity(n);
-            let mut widths = Vec::with_capacity(n);
+            let ascii = words.is_ascii();
+            let n = if ascii { words.len() } else { words.chars().count() };
+            let mut lengths = if ascii { vec![1u8; n] } else { Vec::with_capacity(n) };
+            let (mut positions, mut widths) = (Vec::with_capacity(n), Vec::with_capacity(n));
             let line_x0 = l.clusters.first().map_or(0.0, |c| c.x.start);
-            let mut cursor_b = l.bytes.start;
-            for ch in words.chars() {
-                let len = ch.len_utf8();
-                let next_b = cursor_b + len;
+            let mut push_at = |cursor_b: usize| {
                 let (cx0, cw) = l
                     .clusters
                     .iter()
                     .find(|cl| cl.bytes.start <= cursor_b && cursor_b < cl.bytes.end)
                     .map_or((0.0, 0.0), |cl| {
-                        let first_in_cluster = cl.bytes.start == cursor_b;
                         let span_w = (cl.x.end - cl.x.start).max(0.0);
-                        (cl.x.start - line_x0, if first_in_cluster { span_w } else { 0.0 })
+                        (cl.x.start - line_x0, if cl.bytes.start == cursor_b { span_w } else { 0.0 })
                     });
-                lengths.push(len as u8);
                 positions.push(cx0.max(0.0));
                 widths.push(cw);
-                cursor_b = next_b;
+            };
+            if ascii {
+                for cursor_b in l.bytes.start..l.bytes.end { push_at(cursor_b); }
+            } else {
+                let mut cursor_b = l.bytes.start;
+                for ch in words.chars() {
+                    push_at(cursor_b);
+                    let len = ch.len_utf8();
+                    lengths.push(len as u8);
+                    cursor_b += len;
+                }
             }
             Some(Line {
                 range: l.bytes.clone(),

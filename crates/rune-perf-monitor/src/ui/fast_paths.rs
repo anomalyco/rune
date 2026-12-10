@@ -5,6 +5,8 @@
 //! across the `Renderer::write_instances` call population without emitting percentages on a zero
 //! denominator or fabricating a GPU upload readout on CPU-only windows.
 
+use std::fmt::Write as _;
+
 use rune::{Direction, El, Side, row, text};
 
 use crate::ui::sep_dot;
@@ -44,68 +46,51 @@ pub fn format_remount_fast_path_help(r: &RemountFastPathsReport) -> String {
         ("cross-boundary", b.cross_boundary),
         ("post-check", b.post_check),
     ];
-    let mut detail = String::new();
-    for (name, count) in reasons {
-        if count > 0 {
-            if detail.is_empty() {
-                detail.push_str(": ");
-            } else {
-                detail.push_str(", ");
-            }
-            detail.push_str(name);
-            detail.push(' ');
-            detail.push_str(&count.to_string());
-        }
-    }
-    format!(
-        "Bounded remounts {}/{classified} classified ({pct:.1}% · {blocked} blocked{detail} · {samples} frames)",
+    let mut out = String::with_capacity(128);
+    write!(
+        out,
+        "Bounded remounts {}/{classified} classified ({pct:.1}% · {blocked} blocked",
         r.bounded
     )
+    .ok();
+    let mut first = true;
+    for (name, count) in reasons {
+        if count > 0 {
+            out.push_str(if first { ": " } else { ", " });
+            first = false;
+            write!(out, "{name} {count}").ok();
+        }
+    }
+    write!(out, " · {samples} frames)").ok();
+    out
 }
 
 /// Formats the inline GPU upload prefix readout separating candidate `hits`/`fallbacks` from
 /// `no-candidate` and `patched` `write_instances` calls, with no percentage when candidate
 /// denominator is zero. Returns `(label, has_fallbacks)`.
 pub fn format_upload_fast_path(u: &UploadFastPathsReport) -> (String, bool) {
-    let other_tail = if u.patched_calls > 0 {
-        format!("{}nc+{}p", u.no_candidate_calls, u.patched_calls)
-    } else {
-        format!("{}nc", u.no_candidate_calls)
-    };
-    let cold = u.prefix_fallbacks > u.prefix_hits;
-    match u.candidate_hit_rate().filter(|v| v.is_finite()) {
+    let mut out = String::with_capacity(40);
+    write!(out, "{}h/{}f", u.prefix_hits, u.prefix_fallbacks).ok();
+    let cold = match u.candidate_hit_rate().filter(|v| v.is_finite()) {
         Some(rate) => {
             let pct = (rate * 100.0).clamp(0.0, 100.0);
-            (
-                format!(
-                    "{}h/{}f ({pct:.0}%) · {other_tail}",
-                    u.prefix_hits, u.prefix_fallbacks
-                ),
-                cold,
-            )
+            write!(out, " ({pct:.0}%)").ok();
+            u.prefix_fallbacks > u.prefix_hits
         }
-        None => (
-            format!("{}h/{}f · {other_tail}", u.prefix_hits, u.prefix_fallbacks),
-            false,
-        ),
+        None => false,
+    };
+    if u.patched_calls > 0 {
+        write!(out, " · {}nc+{}p", u.no_candidate_calls, u.patched_calls).ok();
+    } else {
+        write!(out, " · {}nc", u.no_candidate_calls).ok();
     }
+    (out, cold)
 }
 
 /// Formats the accessible fixed-category tooltip for [`UploadFastPathsReport`], keeping candidate
 /// `hits`/`fallbacks`, `no-candidate` calls, and `patched` calls distinct across `write_calls`.
 pub fn format_upload_fast_path_help(u: &UploadFastPathsReport) -> String {
     let candidates = u.candidate_calls();
-    let cand_str = match u.candidate_hit_rate().filter(|v| v.is_finite()) {
-        Some(rate) => format!(
-            " ({:.1}% of {candidates} candidates)",
-            (rate * 100.0).clamp(0.0, 100.0)
-        ),
-        None => String::new(),
-    };
-    let call_str = match u.write_call_hit_rate().filter(|v| v.is_finite()) {
-        Some(rate) => format!(" ({:.1}% of write calls)", (rate * 100.0).clamp(0.0, 100.0)),
-        None => String::new(),
-    };
     let rr = &u.reject_reasons;
     let reasons = [
         ("no-shadow", rr.no_shadow_baseline),
@@ -117,23 +102,44 @@ pub fn format_upload_fast_path_help(u: &UploadFastPathsReport) -> String {
         ("layer/effect", rr.layer_or_effect_active),
         ("guard", rr.guard_mismatch),
     ];
-    let mut detail = String::new();
+    let mut out = String::with_capacity(192);
+    write!(
+        out,
+        "Upload write calls {}: prefix {} hits / {} fallbacks",
+        u.write_calls, u.prefix_hits, u.prefix_fallbacks
+    )
+    .ok();
+    if let Some(rate) = u.candidate_hit_rate().filter(|v| v.is_finite()) {
+        write!(
+            out,
+            " ({:.1}% of {candidates} candidates)",
+            (rate * 100.0).clamp(0.0, 100.0)
+        )
+        .ok();
+    }
+    write!(
+        out,
+        "; non-candidate {} no-proof, {} patched",
+        u.no_candidate_calls, u.patched_calls
+    )
+    .ok();
+    if let Some(rate) = u.write_call_hit_rate().filter(|v| v.is_finite()) {
+        write!(
+            out,
+            " ({:.1}% of write calls)",
+            (rate * 100.0).clamp(0.0, 100.0)
+        )
+        .ok();
+    }
+    let mut first = true;
     for (name, count) in reasons {
         if count > 0 {
-            if detail.is_empty() {
-                detail.push_str(" · fallbacks: ");
-            } else {
-                detail.push_str(", ");
-            }
-            detail.push_str(name);
-            detail.push(' ');
-            detail.push_str(&count.to_string());
+            out.push_str(if first { " · fallbacks: " } else { ", " });
+            first = false;
+            write!(out, "{name} {count}").ok();
         }
     }
-    format!(
-        "Upload write calls {}: prefix {} hits / {} fallbacks{cand_str}; non-candidate {} no-proof, {} patched{call_str}{detail}",
-        u.write_calls, u.prefix_hits, u.prefix_fallbacks, u.no_candidate_calls, u.patched_calls,
-    )
+    out
 }
 
 pub(crate) fn render_fast_paths_strip(

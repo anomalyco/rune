@@ -113,10 +113,19 @@ impl TableMetricCaches {
         self.widths.rest_at(commit_gen);
         self.row_widths.rest_at(commit_gen);
     }
+
+    fn trim_unused(&mut self, commit_gen: u64) {
+        self.widths.trim_unused_at(commit_gen);
+        self.row_widths.trim_unused_at(commit_gen);
+    }
 }
 
 fn table_caches_slot() -> Rc<RefCell<TableMetricCaches>> {
-    rune::runtime_slot(TableMetricCaches::new, Some(TableMetricCaches::rest))
+    rune::runtime_slot_with_trim(
+        TableMetricCaches::new,
+        Some(TableMetricCaches::rest),
+        Some(TableMetricCaches::trim_unused),
+    )
 }
 
 impl Renderer<'_> {

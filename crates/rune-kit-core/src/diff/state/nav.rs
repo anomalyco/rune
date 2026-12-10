@@ -138,11 +138,12 @@ impl DiffState {
         let mut selector = String::new();
         for &(file, side, line) in self.by_line.keys() {
             let Some(row) = self.row_of_line(file as usize, side, line) else { continue };
-            let Some(row_key) = self.keys.get(row) else { continue };
+            let Some(&row_key) = self.keys.get(row) else { continue };
+            let key_buf = row_key.format_buf();
             selector.clear();
             selector.push_str(rows_prefix);
             selector.push('/');
-            selector.push_str(row_key);
+            selector.push_str(key_buf.as_str());
             selector.push_str("/notes");
             if tx.focus_within(&selector) {
                 return true;
@@ -246,15 +247,15 @@ impl DiffState {
 
     /// Keep cursor row `r` inside the viewport and clear of any sticky file header.
     pub(super) fn reveal_cursor(&self, r: u32, tx: &mut Tx) {
-        let Some(key) = self.keys.get(r as usize) else { return };
+        let Some(&key) = self.keys.get(r as usize) else { return };
         if self.visible_rows.is_empty() {
-            self.scroll_key_into_view(key, tx);
+            self.scroll_key_into_view(key.format_buf().as_str(), tx);
             return;
         }
         if self.row_below_header().is_some_and(|top| r < top) {
             self.reveal_below_header(r, tx);
         } else if (r as usize).saturating_add(1) >= self.visible_rows.end {
-            self.scroll_key_into_view(key, tx);
+            self.scroll_key_into_view(key.format_buf().as_str(), tx);
         }
     }
 
@@ -269,11 +270,11 @@ impl DiffState {
 
     /// Scroll so row `r` is at the top: to the end first, so the reveal comes from below.
     fn reveal_at_top(&self, r: u32, tx: &mut Tx) {
-        let Some(key) = self.keys.get(r as usize) else { return };
-        if let Some(last) = self.keys.last() {
-            self.scroll_key_into_view(last, tx);
+        let Some(&key) = self.keys.get(r as usize) else { return };
+        if let Some(&last) = self.keys.last() {
+            self.scroll_key_into_view(last.format_buf().as_str(), tx);
         }
-        self.scroll_key_into_view(key, tx);
+        self.scroll_key_into_view(key.format_buf().as_str(), tx);
     }
 
     /// Scroll so row `r` sits just below the sticky header: the row a header's height above

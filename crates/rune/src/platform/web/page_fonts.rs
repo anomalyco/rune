@@ -8,6 +8,7 @@
 //! updates automatically when host-page CSS `@font-face` fonts finish loading.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use parley::fontique::{Blob, Collection, CollectionOptions, FontStyle};
@@ -101,15 +102,21 @@ pub(super) fn share<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) {
         } else {
             Cow::Borrowed(bytes)
         };
+        let mut weight_buf = String::with_capacity(16);
         for (id, faces) in collection.register_fonts(Blob::new(Arc::new(sfnt.into_owned())), None) {
-            let Some(family) = collection.family_name(id).map(str::to_owned) else { continue };
+            let Some(family) = collection.family_name(id) else { continue };
             // A collection file's later faces would need their own file; its first is the one.
             for face in faces.iter().filter(|f| f.index() == 0) {
-                let declared = crate::text::face_weights::declared(&family, face.weight().value()).map(|r| format!("{} {}", r.0, r.1));
-                let weight = declared.or_else(|| face.axes().iter().find(|a| a.tag.to_string() == "wght").map(|a| format!("{} {}", a.min, a.max)))
-                    .unwrap_or_else(|| face.weight().value().to_string());
+                weight_buf.clear();
+                if let Some(r) = crate::text::face_weights::declared(family, face.weight().value()) {
+                    write!(weight_buf, "{} {}", r.0, r.1).ok();
+                } else if let Some(a) = face.axes().iter().find(|a| a.tag.to_be_bytes() == *b"wght") {
+                    write!(weight_buf, "{} {}", a.min, a.max).ok();
+                } else {
+                    write!(weight_buf, "{}", face.weight().value()).ok();
+                }
                 let style = match face.style() { FontStyle::Normal => "normal", FontStyle::Italic => "italic", FontStyle::Oblique(_) => "oblique" };
-                add_font_face(&family, bytes, &weight, style);
+                add_font_face(family, bytes, &weight_buf, style);
             }
         }
     }

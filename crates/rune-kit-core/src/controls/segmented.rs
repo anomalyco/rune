@@ -3,7 +3,7 @@
 
 use rune::{El, Icon, TextStyle, Tx, el, icon, row, text};
 
-use super::actions::{compose_help, format_shortcut};
+use super::actions::{compose_help_with_shortcut, format_shortcut};
 use crate::{Acts, Kit, ScrollOverflow, State, headless};
 
 /// How wide the control is.
@@ -542,12 +542,16 @@ impl SegmentedControl {
         }
         let room = self.room(r, w);
         let n = self.labels.len().max(1) as f32;
-        let need = self.needs(r)?;
+        let mut need = self.needs(r)?;
         let total: f32 = need.iter().sum();
         if need.iter().all(|&x| x <= room / n) || total > room + 0.01 {
             return None;
         }
-        Some(need.iter().map(|x| x + (room - total) / n).collect())
+        let extra = (room - total) / n;
+        for x in &mut need {
+            *x += extra;
+        }
+        Some(need)
     }
 
     pub fn build(self, k: &Kit) -> El {
@@ -623,7 +627,7 @@ impl SegmentedControl {
         }
         let mut seg_items = Vec::with_capacity(count);
         let mut extras = self.segments.into_iter();
-        for (i, l) in self.labels.into_iter().enumerate() {
+        for (i, mut l) in self.labels.into_iter().enumerate() {
             let extra = extras.next().unwrap_or_default();
             let st = self.states.get(i).copied().unwrap_or_default();
             let disabled = st == State::Disabled;
@@ -645,9 +649,9 @@ impl SegmentedControl {
                 help_text
             };
             let shortcut_raw = extra.shortcut.as_deref().filter(|s| !s.trim().is_empty());
-            let tip = compose_help(effective_help, has_label.then_some(l.as_str()), shortcut_raw);
-            let a11y_name = if has_label { l.clone() } else { help_text.unwrap_or("").to_owned() };
-            let has_shortcut = shortcut_raw.is_some_and(|s| !format_shortcut(s).is_empty());
+            let formatted_sc = shortcut_raw.map(format_shortcut).filter(|s| !s.is_empty());
+            let has_shortcut = formatted_sc.is_some();
+            let tip = compose_help_with_shortcut(effective_help, has_label.then_some(l.as_str()), formatted_sc);
             let desc_value = if let Some(desc) = extra.description {
                 Some(desc)
             } else if let Some(h) = effective_help {
@@ -665,6 +669,13 @@ impl SegmentedControl {
                 None
             };
             let shortcut_value = shortcut_raw.map(str::to_owned);
+            let a11y_name = if !has_label {
+                help_text.unwrap_or("").to_owned()
+            } else if hide_label {
+                std::mem::take(&mut l)
+            } else {
+                l.clone()
+            };
             let seg_pad_x = if hide_label {
                 match rw {
                     ResolvedWidth::Fit if extra.trailing.is_some() => {

@@ -92,30 +92,32 @@ pub fn decode_utf16_nul(raw: &[u8]) -> Option<String> {
 /// Packs absolute paths into a Win32 `CF_HDROP` (`DROPFILES` header + double-NUL UTF-16LE list).
 pub(crate) fn pack_hdrop(paths: &[PathBuf]) -> Option<Vec<u8>> {
     const DROPFILES_HEADER: usize = 20;
-    let mut body = Vec::new();
-    let mut count = 0usize;
+    let estimated_body: usize = paths
+        .iter()
+        .filter_map(|p| p.to_str())
+        .filter(|s| !s.is_empty() && !s.contains('\0'))
+        .map(|s| (s.len() + 1) * 2)
+        .sum();
+    if estimated_body == 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(DROPFILES_HEADER + estimated_body + 2);
+    out.extend_from_slice(&(DROPFILES_HEADER as u32).to_le_bytes()); // pFiles
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
+    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
+    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
+    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
     for path in paths {
         let Some(s) = path.to_str() else { continue };
         if s.is_empty() || s.contains('\0') {
             continue;
         }
         for unit in s.encode_utf16() {
-            body.extend_from_slice(&unit.to_le_bytes());
+            out.extend_from_slice(&unit.to_le_bytes());
         }
-        body.extend_from_slice(&0u16.to_le_bytes());
-        count += 1;
+        out.extend_from_slice(&0u16.to_le_bytes());
     }
-    if count == 0 {
-        return None;
-    }
-    body.extend_from_slice(&0u16.to_le_bytes());
-    let mut out = Vec::with_capacity(DROPFILES_HEADER + body.len());
-    out.extend_from_slice(&(DROPFILES_HEADER as u32).to_le_bytes()); // pFiles
-    out.extend_from_slice(&0i32.to_le_bytes()); // pt.x
-    out.extend_from_slice(&0i32.to_le_bytes()); // pt.y
-    out.extend_from_slice(&0u32.to_le_bytes()); // fNC
-    out.extend_from_slice(&1u32.to_le_bytes()); // fWide = TRUE
-    out.extend_from_slice(&body);
+    out.extend_from_slice(&0u16.to_le_bytes());
     Some(out)
 }
 
@@ -529,10 +531,12 @@ pub(super) mod win32 {
         offer: &ClipboardOffer,
         exclude_from_monitoring: bool,
     ) -> Result<(), String> {
-        let mut prepared: Vec<(u32, Vec<u8>)> = Vec::new();
+        let formats = offer.formats();
+        let mut prepared: Vec<(u32, Vec<u8>)> =
+            Vec::with_capacity(formats.len() + usize::from(exclude_from_monitoring) * 2);
         let mut has_text = false;
 
-        for mime in offer.formats() {
+        for mime in formats {
             let Some(bytes) = offer.resolve(mime) else { continue };
             match mime_to_win_format(mime) {
                 WinFormatKind::UnicodeText => {

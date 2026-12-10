@@ -194,8 +194,12 @@ impl FormatCache {
     fn new() -> Self { Self { by_name: rustc_hash::FxHashMap::default() } }
 
     fn get_or_register(&mut self, mime: &str, register: impl FnOnce(&str) -> u16) -> Option<u16> {
-        let key = mime.to_ascii_lowercase();
-        if let Some(&id) = self.by_name.get(&key) {
+        let key: std::borrow::Cow<'_, str> = if mime.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(mime.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(mime)
+        };
+        if let Some(&id) = self.by_name.get(key.as_ref()) {
             return Some(id);
         }
         if self.by_name.len() >= MAX_CUSTOM_FORMATS {
@@ -205,7 +209,7 @@ impl FormatCache {
         if id == 0 {
             return None;
         }
-        self.by_name.insert(key, id);
+        self.by_name.insert(key.into_owned(), id);
         Some(id)
     }
 }

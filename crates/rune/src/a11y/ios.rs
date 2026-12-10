@@ -516,26 +516,41 @@ fn resolve_value(node: &Node, label: Option<&str>) -> Option<String> {
 }
 
 fn resolve_hint(node: &Node, label: Option<&str>, value: Option<&str>) -> Option<String> {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts = [""; 3];
+    let mut len = 0usize;
     if let Some(desc) = node.description().map(str::trim).filter(|s| !s.is_empty())
         && Some(desc) != label
     {
-        parts.push(desc);
+        parts[len] = desc;
+        len += 1;
     }
     if value.is_none()
         && let Some(ph) = node.placeholder().map(str::trim).filter(|s| !s.is_empty())
         && Some(ph) != label
-        && !parts.contains(&ph)
+        && !parts[..len].contains(&ph)
     {
-        parts.push(ph);
+        parts[len] = ph;
+        len += 1;
     }
     if let Some(rd) = node.role_description().map(str::trim).filter(|s| !s.is_empty())
         && Some(rd) != label
-        && !parts.contains(&rd)
+        && !parts[..len].contains(&rd)
     {
-        parts.push(rd);
+        parts[len] = rd;
+        len += 1;
     }
-    (!parts.is_empty()).then(|| parts.join(". "))
+    if len == 0 {
+        return None;
+    }
+    let cap = parts[..len].iter().map(|s| s.len()).sum::<usize>() + (len - 1) * 2;
+    let mut out = String::with_capacity(cap);
+    for (i, part) in parts[..len].iter().enumerate() {
+        if i > 0 {
+            out.push_str(". ");
+        }
+        out.push_str(part);
+    }
+    Some(out)
 }
 
 fn format_number(value: f64) -> String {

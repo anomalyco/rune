@@ -109,7 +109,9 @@ pub(super) fn selector_for_message(message: &str) -> Option<Sel> {
     if !is_valid_service_message(message) {
         return None;
     }
-    let full = format!("{message}{SELECTOR_SUFFIX}");
+    let mut full = String::with_capacity(message.len() + SELECTOR_SUFFIX.len());
+    full.push_str(message);
+    full.push_str(SELECTOR_SUFFIX);
     let c_name = CString::new(full).ok()?;
     Some(Sel::register(&c_name))
 }

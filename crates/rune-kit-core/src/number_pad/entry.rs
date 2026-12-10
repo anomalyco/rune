@@ -187,6 +187,11 @@ impl NumericEntryConfig {
     }
 }
 
+#[inline]
+fn char_len(s: &str) -> usize {
+    if s.is_ascii() { s.len() } else { s.chars().count() }
+}
+
 /// Applies `key` to `buf` according to `cfg`, deduplicating decimals and honouring `max_len`.
 pub fn apply_pad_key_to_string(
     buf: &mut String,
@@ -198,14 +203,15 @@ pub fn apply_pad_key_to_string(
             if d > 9 {
                 return StringEditOutcome::Rejected;
             }
-            let len = buf.chars().count();
-            if cfg.max_len.is_some_and(|m| len >= m) {
-                return StringEditOutcome::Rejected;
-            }
-            buf.push((b'0' + d) as char);
-            if cfg.max_len.is_some_and(|m| len + 1 == m) {
-                StringEditOutcome::Completed
+            if let Some(max_len) = cfg.max_len {
+                let len = char_len(buf);
+                if len >= max_len {
+                    return StringEditOutcome::Rejected;
+                }
+                buf.push((b'0' + d) as char);
+                if len + 1 == max_len { StringEditOutcome::Completed } else { StringEditOutcome::Changed }
             } else {
+                buf.push((b'0' + d) as char);
                 StringEditOutcome::Changed
             }
         }
@@ -218,20 +224,22 @@ pub fn apply_pad_key_to_string(
                 return StringEditOutcome::Rejected;
             }
             let need_zero = cfg.leading_zero_on_decimal && (buf.is_empty() || buf == "-");
-            let add_len = sep.chars().count().saturating_add(usize::from(need_zero));
-            let cur_len = buf.chars().count();
-            if cfg.max_len.is_some_and(|m| cur_len.saturating_add(add_len) > m) {
-                return StringEditOutcome::Rejected;
-            }
+            let completed = if let Some(max_len) = cfg.max_len {
+                let add_len = char_len(sep).saturating_add(usize::from(need_zero));
+                let cur_len = char_len(buf);
+                let next_len = cur_len.saturating_add(add_len);
+                if next_len > max_len {
+                    return StringEditOutcome::Rejected;
+                }
+                next_len == max_len
+            } else {
+                false
+            };
             if need_zero {
                 buf.push('0');
             }
             buf.push_str(sep);
-            if cfg.max_len.is_some_and(|m| cur_len + add_len == m) {
-                StringEditOutcome::Completed
-            } else {
-                StringEditOutcome::Changed
-            }
+            if completed { StringEditOutcome::Completed } else { StringEditOutcome::Changed }
         }
         PadKey::Sign => {
             if !cfg.allow_negative {
@@ -241,8 +249,7 @@ pub fn apply_pad_key_to_string(
                 buf.remove(0);
                 return StringEditOutcome::Changed;
             }
-            let cur_len = buf.chars().count();
-            if cfg.max_len.is_some_and(|m| cur_len >= m) {
+            if cfg.max_len.is_some_and(|m| char_len(buf) >= m) {
                 return StringEditOutcome::Rejected;
             }
             buf.insert(0, '-');
@@ -283,7 +290,9 @@ pub fn apply_pad_key_to_string(
 pub fn pad_key_to_key_event(key: PadKey, decimal_separator: &str) -> Option<KeyEvent> {
     let sep = if decimal_separator.is_empty() { "." } else { decimal_separator };
     let key = match key {
-        PadKey::Digit(d) if d <= 9 => Key::Text(((b'0' + d) as char).to_string()),
+        PadKey::Digit(d) if d <= 9 => {
+            Key::Text(["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"][usize::from(d)].to_owned())
+        }
         PadKey::Digit(_) => return None,
         PadKey::Decimal => Key::Text(sep.to_owned()),
         PadKey::Sign => Key::Text("-".to_owned()),

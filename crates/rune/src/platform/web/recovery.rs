@@ -144,7 +144,8 @@ impl Browser {
     pub(super) fn cancel_webgpu_recovery(&mut self) {
         let (seq, recovery) = &mut self.webgpu_recovery;
         let _ = recovery.step(seq, web_math::gpu_recovery::WebGpuRecoveryEvent::Cancel);
-        if let Some((_, Ok(ready))) = self.pending_webgpu_recovery.borrow_mut().take() {
+        let pending = self.pending_webgpu_recovery.borrow_mut().take();
+        if let Some((_, Ok(ready))) = pending {
             drop(ready.renderer);
             ready.gpu.device.destroy();
         }
@@ -275,14 +276,16 @@ impl Browser {
                 }
             };
             if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::WebGpuRecovered(probe)).is_err() {
-                warmed.borrow_mut().take();
+                let old_warmed = warmed.borrow_mut().take();
+                drop(old_warmed);
                 if let Ok(ready_gpu) = ready {
                     drop(ready_gpu.renderer);
                     ready_gpu.gpu.device.destroy();
                 }
                 return;
             }
-            if let Some((_, Ok(old))) = pending.borrow_mut().replace((probe, ready)) {
+            let prev = pending.borrow_mut().replace((probe, ready));
+            if let Some((_, Ok(old))) = prev {
                 drop(old.renderer);
                 old.gpu.device.destroy();
             }

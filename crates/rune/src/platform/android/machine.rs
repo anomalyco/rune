@@ -274,7 +274,7 @@ pub(crate) const ANDROID_FOLD_STATE_HALF_OPENED: i32 = 2;
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn decode_display_features(packed: &[i32], scale: f32) -> Vec<crate::DisplayFeature> {
     let scale = sanitize_scale(scale);
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(packed.len() / DISPLAY_FEATURE_STRIDE);
     for chunk in packed.chunks_exact(DISPLAY_FEATURE_STRIDE) {
         let kind = match chunk[4] {
             ANDROID_FOLD_TYPE_FOLD => crate::DisplayFeatureKind::Fold,
@@ -559,11 +559,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
-        Event::DisplayFeaturesChanged(raw) => {
-            let clean: Vec<_> = raw.into_iter().map(crate::DisplayFeature::sanitized).collect();
-            if clean != state.display_features {
-                state.display_features = clean.clone();
-                effects.push(Effect::SetDisplayFeatures(clean));
+        Event::DisplayFeaturesChanged(mut raw) => {
+            for feature in &mut raw {
+                *feature = feature.sanitized();
+            }
+            if raw != state.display_features {
+                state.display_features.clone_from(&raw);
+                effects.push(Effect::SetDisplayFeatures(raw));
                 request_frame(state, &mut effects);
             }
         }

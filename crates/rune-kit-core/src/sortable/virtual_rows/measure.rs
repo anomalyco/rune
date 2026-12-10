@@ -249,29 +249,31 @@ impl VirtualMeasure {
     ) -> (Vec<usize>, Vec<String>) {
         let rows = self.rows.borrow();
         let mut indices = Vec::new();
-        let mut ids: Vec<String> = Vec::new();
-        let mut seen: Option<std::collections::HashSet<String>> = None;
+        let mut id_refs: Vec<&str> = Vec::new();
+        let mut seen: Option<std::collections::HashSet<&str>> = None;
         for (&idx, entry) in rows.iter() {
             if !entry.selected || !entry.item_draggable || !is_draggable(idx) {
                 continue;
             }
+            let id = entry.id.as_str();
             let unique = if let Some(set) = &mut seen {
-                set.insert(entry.id.clone())
-            } else if ids.iter().any(|existing| existing == &entry.id) {
+                set.insert(id)
+            } else if id_refs.contains(&id) {
                 false
             } else {
-                if ids.len() >= 15 {
-                    let mut set: std::collections::HashSet<String> = ids.iter().cloned().collect();
-                    set.insert(entry.id.clone());
+                if id_refs.len() >= 15 {
+                    let mut set: std::collections::HashSet<&str> = id_refs.iter().copied().collect();
+                    set.insert(id);
                     seen = Some(set);
                 }
                 true
             };
             if unique {
                 indices.push(idx);
-                ids.push(entry.id.clone());
+                id_refs.push(id);
             }
         }
+        let ids = id_refs.into_iter().map(str::to_owned).collect();
         (indices, ids)
     }
 

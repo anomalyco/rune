@@ -349,7 +349,7 @@ pub(crate) fn keysym_to_utf8(sym: Keysym) -> String {
         return String::new();
     }
     let text_len = (len as usize - 1).min(buf.len());
-    String::from_utf8(buf[..text_len].to_vec()).unwrap_or_default()
+    std::str::from_utf8(&buf[..text_len]).map(str::to_owned).unwrap_or_default()
 }
 
 pub(crate) fn keysym_to_utf32(sym: Keysym) -> u32 {
@@ -371,7 +371,7 @@ fn read_utf8_snprintf(mut fill: impl FnMut(*mut c_char, usize) -> c_int) -> Opti
     }
     let len = n as usize;
     if len < stack.len() {
-        return String::from_utf8(stack[..len].to_vec()).ok();
+        return std::str::from_utf8(&stack[..len]).ok().map(str::to_owned);
     }
     let cap = len.checked_add(1)?;
     let mut heap = vec![0u8; cap];

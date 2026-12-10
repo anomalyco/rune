@@ -57,7 +57,7 @@ fn split_pairs_changes_and_keeps_keys() {
     let mut s = DiffState::new(vec![FileDiff::from_texts("x", old, new)]);
     let unified = shown(&s);
     assert_eq!(unified, ["file", "1|1", "2|-", "3|-", "-|2", "-|3", "-|4", "4|5"]);
-    let key_b = s.keys[2].clone();
+    let key_b = s.keys[2];
     s.set_mode(DiffMode::Split);
     assert_eq!(shown(&s), ["file", "1|1", "2|2", "3|3", "-|4", "4|5"]);
     assert_eq!(s.keys[2], key_b);
@@ -251,7 +251,7 @@ fn render_diff(state: DiffState) -> rune::Runtime<DiffState> {
 }
 
 fn assert_unique_keys(s: &DiffState) {
-    let unique: std::collections::HashSet<&str> = s.keys.iter().map(String::as_str).collect();
+    let unique: std::collections::HashSet<String> = s.keys.iter().map(|k| k.to_key_string()).collect();
     assert_eq!(unique.len(), s.keys.len(), "duplicate virtual row keys: {:?}", s.keys);
 }
 
@@ -576,4 +576,138 @@ fn languages_come_from_the_extension() {
     assert_eq!(f("web/App.tsx"), Some("tsx"));
     assert_eq!(f(".gitignore"), None);
     assert_eq!(f("Makefile"), Some("makefile"));
+}
+
+#[test]
+fn compact_diff_key_size_and_exact_string_parity() {
+    assert_eq!(std::mem::size_of::<CompactDiffKey>(), 16);
+
+    let cases = [
+        (CompactDiffKey::new(0, DiffKeyKind::File, 0, 0), "df0"),
+        (CompactDiffKey::new(3, DiffKeyKind::Note, 0, 0), "df3.note"),
+        (CompactDiffKey::new(1, DiffKeyKind::Gap, 4, 0), "df1.g4"),
+        (CompactDiffKey::new(2, DiffKeyKind::Context, 42, 0), "df2.c42"),
+        (CompactDiffKey::new(2, DiffKeyKind::Old, 17, 0), "df2.o17"),
+        (CompactDiffKey::new(2, DiffKeyKind::New, 19, 0), "df2.n19"),
+        (CompactDiffKey::edit(7), "df7.edit"),
+        (CompactDiffKey::new(0, DiffKeyKind::Context, 5, 1), "df0.c5#1"),
+        (CompactDiffKey::new(0, DiffKeyKind::Old, 5, 2), "df0.o5#2"),
+        (CompactDiffKey::new(9, DiffKeyKind::New, 100, 123), "df9.n100#123"),
+    ];
+    for (key, expected) in cases {
+        assert_eq!(key.format_buf().as_str(), expected);
+        assert_eq!(key.to_key_string(), expected);
+        assert_eq!(format!("{key}"), expected);
+    }
+    assert_eq!(edit::edit_row_key(7), "df7.edit");
+    // Lossless full u32 dup parity across and past the 28-bit boundary (268435455 vs 268435456).
+    let dup_lo = CompactDiffKey::new(0, DiffKeyKind::Context, 1, 268_435_455);
+    let dup_hi = CompactDiffKey::new(0, DiffKeyKind::Context, 1, 268_435_456);
+    assert_ne!(dup_lo, dup_hi);
+    assert_eq!(dup_lo.to_key_string(), "df0.c1#268435455");
+    assert_eq!(dup_hi.to_key_string(), "df0.c1#268435456");
+    let max_key = CompactDiffKey::new(u32::MAX, DiffKeyKind::New, u32::MAX, u32::MAX);
+    assert_eq!(max_key.to_key_string(), format!("df{}.n{}#{}", u32::MAX, u32::MAX, u32::MAX));
+
+    // End-to-end parity across duplicate hunks, binary note, gaps, context/old/new, and edit row.
+    let dup_patch = concat!(
+        "diff --git a/dup.rs b/dup.rs\n",
+        "--- a/dup.rs\n",
+        "+++ b/dup.rs\n",
+        "@@ -1,2 +1,2 @@\n",
+        " let a = 1;\n",
+        "-old\n",
+        "+new\n",
+        "@@ -1,2 +1,2 @@\n",
+        " let a = 1;\n",
+        "-old2\n",
+        "+new2\n",
+        "diff --git a/bin.dat b/bin.dat\n",
+        "Binary files a/bin.dat and b/bin.dat differ\n",
+    );
+    let mut files = crate::diff::parse(dup_patch);
+    let old_c = numbered(40);
+    let new_c = old_c.replace("line 20\n", "line twenty\n");
+    files.push(FileDiff::from_texts("c.rs", &old_c, &new_c));
+
+    let mut s = DiffState::new(files);
+    let rendered: Vec<String> = s.keys.iter().map(|k| k.to_key_string()).collect();
+    assert_eq!(
+        &rendered[..10],
+        &[
+            "df0",
+            "df0.c1",
+            "df0.o2",
+            "df0.n2",
+            "df0.c1#1",
+            "df0.o2#1",
+            "df0.n2#1",
+            "df1",
+            "df1.note",
+            "df2",
+        ],
+    );
+    assert!(rendered.contains(&"df2.g0".to_owned()));
+    assert!(rendered.contains(&"df2.c17".to_owned()));
+    assert!(rendered.contains(&"df2.o20".to_owned()));
+    assert!(rendered.contains(&"df2.n20".to_owned()));
+    assert!(rendered.contains(&"df2.g1".to_owned()));
+    assert_unique_keys(&s);
+
+    assert!(s.start_edit(2, 20, crate::diff::DiffOptions::new()));
+    let edit_row = s.row_of_line(2, Side::New, 20).expect("edited line row");
+    assert_eq!(s.keys[edit_row].format_buf().as_str(), "df2.edit");
+}
+
+#[test]
+fn chunk_cache_trim_to_visible_and_rest_shrinks_backing_storage() {
+    let old = numbered(1_000);
+    let new = old.replace("line 500\n", "line five-hundred\n");
+    let mut s = DiffState::new(vec![FileDiff::from_texts("big.rs", &old, &new)]);
+    s.set_gaps_expanded(true);
+    s.set_highlighter(plain_highlighter());
+
+    for c in 0..128 {
+        touch_chunk(&s, c);
+    }
+    let _ = s.highlights(0, Side::Old, 500);
+    let (map_cap_before, order_cap_before) = s.chunks.borrow().capacities();
+    assert!(s.chunks.borrow().len() >= 128);
+    assert!(map_cap_before >= 128 && order_cap_before >= 128);
+
+    // Line 500 sits in chunk 3 ((500 - 1) / 128 == 3); keep visible chunks plus ±1 chunk overscan.
+    let r500 = s.row_of_line(0, Side::New, 500).expect("row for line 500");
+    s.set_visible_rows(r500.saturating_sub(2)..(r500 + 3).min(s.row_count()));
+    s.trim_chunks_to_visible();
+
+    {
+        let cache = s.chunks.borrow();
+        assert_eq!(cache.len(), 4, "visible old/new chunks plus ±1 chunk overscan remain");
+        assert!(cache.contains(&(0, Side::New, 2)));
+        assert!(cache.contains(&(0, Side::New, 3)));
+        assert!(cache.contains(&(0, Side::New, 4)));
+        assert!(cache.contains(&(0, Side::Old, 3)));
+        assert!(!cache.contains(&(0, Side::New, 1)));
+        assert!(!cache.contains(&(0, Side::New, 5)));
+        assert!(!cache.contains(&(0, Side::New, 0)));
+        assert!(!cache.contains(&(0, Side::New, 100)));
+        let (map_cap_after, order_cap_after) = cache.capacities();
+        assert!(
+            map_cap_after < map_cap_before && order_cap_after < order_cap_before,
+            "trim_chunks_to_visible must shrink sparse capacities: before=({map_cap_before}, {order_cap_before}), after=({map_cap_after}, {order_cap_after})"
+        );
+    }
+
+    // rest() drops all cached chunks and shrinks both backing containers to 0.
+    s.rest();
+    assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
+    assert_eq!(s.chunks.borrow().capacities(), (0, 0));
+
+    // Empty visible_rows (e.g. whole mode or before first viewport report) must not evict chunks.
+    for c in 0..32 {
+        touch_chunk(&s, c);
+    }
+    s.set_visible_rows(0..0);
+    s.trim_chunks_to_visible();
+    assert_eq!(s.chunks.borrow().len(), 32);
 }

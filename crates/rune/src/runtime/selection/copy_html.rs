@@ -296,22 +296,52 @@ fn inline_html(spec: &crate::el::TextSpec, a: usize, b: usize) -> String {
         let link = active_link_ids.first().and_then(|&idx| spec.resolved_link_href(&links[idx], crate::el::LinkIds::Absolute));
         if href != link {
             if href.is_some() { out.push_str("</a>"); }
-            if let Some(h) = &link { write!(out, "<a href=\"{}\">", escape(h)).ok(); }
+            if let Some(h) = &link {
+                out.push_str("<a href=\"");
+                write_escaped(&mut out, h, false);
+                out.push_str("\">");
+            }
             href = link;
         }
-        let mut piece = escape(&text).replace('\n', "<br>");
-        if code { piece = format!("<code>{piece}</code>"); }
-        if struck { piece = format!("<s>{piece}</s>"); }
-        if italic { piece = format!("<em>{piece}</em>"); }
-        if bold { piece = format!("<strong>{piece}</strong>"); }
-        out.push_str(&piece);
+        if bold { out.push_str("<strong>"); }
+        if italic { out.push_str("<em>"); }
+        if struck { out.push_str("<s>"); }
+        if code { out.push_str("<code>"); }
+        write_escaped(&mut out, &text, true);
+        if code { out.push_str("</code>"); }
+        if struck { out.push_str("</s>"); }
+        if italic { out.push_str("</em>"); }
+        if bold { out.push_str("</strong>"); }
     }
     if href.is_some() { out.push_str("</a>"); }
     out
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+const HTML_ESCAPE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    lut[b'&' as usize] = 1;
+    lut[b'<' as usize] = 2;
+    lut[b'>' as usize] = 3;
+    lut[b'"' as usize] = 4;
+    lut[b'\n' as usize] = 5;
+    lut
+};
+
+const HTML_ESCAPES: [&str; 6] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "<br>"];
+
+fn write_escaped(out: &mut String, s: &str, breaks: bool) {
+    let max_idx = if breaks { 5 } else { 4 };
+    let mut last = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let idx = HTML_ESCAPE_LUT[b as usize];
+        if idx == 0 || idx > max_idx {
+            continue;
+        }
+        out.push_str(&s[last..i]);
+        out.push_str(HTML_ESCAPES[idx as usize]);
+        last = i + 1;
+    }
+    out.push_str(&s[last..]);
 }
 
 #[cfg(test)]

@@ -224,7 +224,7 @@ pub(crate) fn build_day_options(year: i32, month: u8, min: DateValue, max: DateV
     (1u8..=count)
         .map(|d| {
             let out_of_range = DateValue::new(year, month, d).is_none_or(|dt| dt < min || dt > max);
-            WheelOption::new(d, format!("{d:02}")).disabled(out_of_range)
+            WheelOption::new(d, super::format_two_digits(d)).disabled(out_of_range)
         })
         .collect()
 }

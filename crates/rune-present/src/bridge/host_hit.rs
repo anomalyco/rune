@@ -703,7 +703,7 @@ impl PresentBridge {
             let mut live_targets: FxHashSet<TargetId> =
                 FxHashSet::with_capacity_and_hasher(live_target_count, Default::default());
             for meta in self.committed.values() {
-                for r in &meta.hit_regions {
+                for r in meta.hit_regions.iter() {
                     live_targets.insert(r.target);
                 }
             }

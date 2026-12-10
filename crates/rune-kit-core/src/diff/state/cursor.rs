@@ -48,11 +48,12 @@ impl DiffState {
     pub fn cursor_key(&self) -> Option<String> {
         let c = self.cursor?;
         let r = self.cursor_row()?;
-        let key = self.keys.get(r)?;
+        let key_buf = self.keys.get(r)?.format_buf();
+        let key = key_buf.as_str();
         let row = *self.rows.get(r)?;
         let wrapped = self.has_annotation.get() && self.row_has_annotations(row);
         match (self.mode, wrapped) {
-            (DiffMode::Unified, false) => Some(key.clone()),
+            (DiffMode::Unified, false) => Some(key.to_owned()),
             (DiffMode::Unified, true) => Some(format!("{key}/line")),
             (DiffMode::Split, false) => Some(format!("{key}/{}", side_key(c.at.side))),
             (DiffMode::Split, true) => Some(format!("{key}/line/{}", side_key(c.at.side))),

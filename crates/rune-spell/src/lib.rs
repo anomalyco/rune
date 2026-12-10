@@ -78,7 +78,7 @@ const MAX_WORDS: usize = 8192;
 /// Empty where the platform finds each text's language itself (macOS) or has no checker.
 pub fn available_languages() -> Vec<String> {
     let mut found = platform::available();
-    found.sort_by_key(|tag| language_name(tag));
+    found.sort_by_cached_key(|tag| language_name(tag));
     found
 }
 
@@ -108,12 +108,17 @@ pub fn set_web_dictionaries(tags: &[&str]) {
 
 /// Check with these dictionaries. None, or none the platform has, follows the system languages.
 pub fn set_languages(tags: &[String]) {
-    if let Ok(mut chosen) = CHOSEN.lock() {
+    let prev = {
+        let Ok(mut chosen) = CHOSEN.lock() else {
+            GENERATION.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         if chosen.as_slice() == tags {
             return;
         }
-        *chosen = tags.to_vec();
-    }
+        std::mem::replace(&mut *chosen, tags.to_vec())
+    };
+    drop(prev);
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -167,7 +172,7 @@ const DIALECTS: &[(&str, &str)] = &[
 /// Primary language subtag of a BCP 47 / POSIX tag (`en-AU` and `en_AU` both yield `en`).
 fn base_language(tag: &str) -> &str {
     let tag = tag.trim();
-    tag.split(['-', '_']).next().unwrap_or(tag)
+    tag.split_once(['-', '_']).map_or(tag, |(base, _)| base)
 }
 
 /// Exact tag equality ignoring ASCII case and `-` vs `_` separators.

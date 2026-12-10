@@ -82,7 +82,35 @@ fn modifier(code: Code, logical: Option<Modifier>) -> Option<Modifier> {
     })
 }
 
-fn bit(m: Modifier) -> u16 { 1 << ALL.iter().position(|&a| a == m).unwrap_or(0) }
+#[inline]
+const fn bit(m: Modifier) -> u16 {
+    let idx = match m {
+        Modifier::ShiftLeft => 0,
+        Modifier::ShiftRight => 1,
+        Modifier::ControlLeft => 2,
+        Modifier::ControlRight => 3,
+        Modifier::AltLeft => 4,
+        Modifier::AltRight => 5,
+        Modifier::SuperLeft => 6,
+        Modifier::SuperRight => 7,
+        Modifier::HyperLeft => 8,
+        Modifier::HyperRight => 9,
+        Modifier::MetaLeft => 10,
+        Modifier::MetaRight => 11,
+        Modifier::Fn => 12,
+        Modifier::AltGraph => 13,
+        _ => 0,
+    };
+    1 << idx
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < ALL.len() {
+        assert!(bit(ALL[i]) == 1 << i);
+        i += 1;
+    }
+};
 
 /// Both sides of `m`'s modifier.
 fn pair(m: Modifier) -> u16 {

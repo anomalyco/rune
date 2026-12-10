@@ -3,7 +3,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::io::{BufRead, BufReader};
 use std::os::fd::FromRawFd;
 use std::sync::Once;
@@ -12,16 +12,35 @@ use std::sync::Once;
 unsafe extern "C" {}
 
 fn write_log(priority: ndk_sys::android_LogPriority, text: &str) {
-    let sanitized = if text.contains('\0') {
-        text.replace('\0', " ")
-    } else {
-        text.to_owned()
-    };
-    if let Ok(msg) = CString::new(sanitized) {
-        // SAFETY: both tag and message are valid NUL-terminated C strings.
-        unsafe {
-            ndk_sys::__android_log_write(priority.0 as std::os::raw::c_int, c"Rune".as_ptr(), msg.as_ptr());
+    const STACK_CAP: usize = 512;
+    let bytes = text.as_bytes();
+    let mut stack = [0u8; STACK_CAP];
+    let heap: CString;
+    let cstr: &CStr = if bytes.len() < STACK_CAP {
+        for (dst, &b) in stack[..bytes.len()].iter_mut().zip(bytes) {
+            *dst = if b == 0 { b' ' } else { b };
         }
+        stack[bytes.len()] = 0;
+        let Ok(c) = CStr::from_bytes_with_nul(&stack[..=bytes.len()]) else {
+            return;
+        };
+        c
+    } else {
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        buf.extend(bytes.iter().map(|&b| if b == 0 { b' ' } else { b }));
+        let Ok(c) = CString::new(buf) else {
+            return;
+        };
+        heap = c;
+        &heap
+    };
+    // SAFETY: both tag and message are valid NUL-terminated C strings.
+    unsafe {
+        ndk_sys::__android_log_write(
+            priority.0 as std::os::raw::c_int,
+            c"Rune".as_ptr(),
+            cstr.as_ptr(),
+        );
     }
 }
 
@@ -53,14 +72,26 @@ pub(super) fn install() {
             .spawn(move || {
                 // SAFETY: `read_fd` is an owned open file descriptor from `pipe`.
                 let file = unsafe { std::fs::File::from_raw_fd(read_fd) };
-                let reader = BufReader::new(file);
-                for line in reader.lines() {
-                    match line {
-                        Ok(line) if !line.is_empty() => {
-                            write_log(ndk_sys::android_LogPriority::ANDROID_LOG_INFO, &line);
+                let mut reader = BufReader::new(file);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if line.ends_with('\n') {
+                                line.pop();
+                                if line.ends_with('\r') {
+                                    line.pop();
+                                }
+                            }
+                            if !line.is_empty() {
+                                write_log(ndk_sys::android_LogPriority::ANDROID_LOG_INFO, &line);
+                            }
+                            if line.capacity() > 4096 {
+                                line.shrink_to(1024);
+                            }
                         }
-                        Ok(_) => {}
-                        Err(_) => break,
                     }
                 }
             });

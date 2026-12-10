@@ -110,10 +110,53 @@ pub(super) fn route(href: &str) -> bool {
 }
 
 /// What Rune changed on the page, to put back when the app ends.
+/// Fixed-capacity stack UTF-8 formatting buffer for short CSS property values without heap churn.
+pub(super) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub(super) const fn new() -> Self {
+        Self { buf: [0; N], len: 0 }
+    }
+
+    pub(super) fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+pub(super) fn fmt_px(v: f32) -> StackBuf<64> {
+    use std::fmt::Write as _;
+    let mut buf = StackBuf::new();
+    write!(buf, "{v}px").ok();
+    buf
+}
+
+pub(super) fn fmt_translate_y(top: f32) -> StackBuf<96> {
+    use std::fmt::Write as _;
+    let mut buf = StackBuf::new();
+    write!(buf, "translate3d(0,{top}px,0)").ok();
+    buf
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        if bytes.len() > avail {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+        self.len += bytes.len();
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Borrowed {
     canvas_style: Option<(web_sys::HtmlCanvasElement, String)>,
-    canvas_attrs: Option<(web_sys::HtmlCanvasElement, Vec<(&'static str, Option<String>)>)>,
+    canvas_attrs: Option<(web_sys::HtmlCanvasElement, [Option<String>; CANVAS_ATTRIBUTES.len()])>,
     body: Option<String>,
     title: Option<String>,
 }
@@ -124,7 +167,7 @@ const CANVAS_ATTRIBUTES: [&str; 5] = ["tabindex", "alt", "width", "height", "dat
 impl Borrowed {
     /// Remembers a canvas the page owns, before Rune styles it.
     pub(super) fn canvas(&mut self, canvas: &web_sys::HtmlCanvasElement) {
-        let attributes = CANVAS_ATTRIBUTES.iter().map(|&name| (name, canvas.get_attribute(name))).collect();
+        let attributes = CANVAS_ATTRIBUTES.map(|name| canvas.get_attribute(name));
         self.canvas_style = Some((canvas.clone(), canvas.style().css_text()));
         self.canvas_attrs = Some((canvas.clone(), attributes));
     }
@@ -155,7 +198,7 @@ impl Borrowed {
     pub(super) fn give_back(mut self) {
         self.give_back_styles();
         if let Some((canvas, attributes)) = self.canvas_attrs.take() {
-            for (name, value) in attributes {
+            for (name, value) in CANVAS_ATTRIBUTES.into_iter().zip(attributes) {
                 match value { Some(value) => canvas.set_attribute(name, &value).ok(), None => canvas.remove_attribute(name).ok() };
             }
         }

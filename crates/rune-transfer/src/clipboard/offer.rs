@@ -416,8 +416,9 @@ pub(super) fn assemble_offered_content(
 /// Deduplicates and filters a list of advertised MIME type names while preserving first-seen order.
 #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
 pub fn normalize_offered_types(raw: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = Vec::new();
-    for mime in raw {
+    let iter = raw.into_iter();
+    let mut out = Vec::with_capacity(iter.size_hint().0);
+    for mime in iter {
         if !mime.is_empty() && !out.contains(&mime) {
             out.push(mime);
         }

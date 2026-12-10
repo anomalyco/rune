@@ -519,7 +519,7 @@ impl NodeGraphState {
 
     /// Removes every edge whose ID appears in `ids`, returning the IDs actually removed.
     pub fn remove_edges(&mut self, ids: &[GraphEdgeId]) -> Vec<GraphEdgeId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(ids.len());
         for id in ids {
             if self.remove_edge(id).is_some() {
                 out.push(id.clone());
@@ -536,19 +536,16 @@ impl NodeGraphState {
             return changes;
         }
         let node_ids: Vec<GraphNodeId> = self.selected_nodes.iter().cloned().collect();
-        let edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
+        let mut edge_ids: Vec<GraphEdgeId> = self.selected_edges.iter().cloned().collect();
         if !node_ids.is_empty() {
             let (ids, removed_edges) = self.remove_nodes(&node_ids);
             if !ids.is_empty() {
                 changes.push(NodeGraphChange::RemoveNodes { ids, removed_edges });
             }
         }
-        let remaining_edges: Vec<GraphEdgeId> = edge_ids
-            .into_iter()
-            .filter(|id| self.edges.iter().any(|e| &e.id == id))
-            .collect();
-        if !remaining_edges.is_empty() {
-            let ids = self.remove_edges(&remaining_edges);
+        edge_ids.retain(|id| self.edges.iter().any(|e| &e.id == id));
+        if !edge_ids.is_empty() {
+            let ids = self.remove_edges(&edge_ids);
             if !ids.is_empty() {
                 changes.push(NodeGraphChange::RemoveEdges { ids });
             }

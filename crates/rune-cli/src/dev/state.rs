@@ -77,11 +77,19 @@ impl DevStateHandoff {
                         break;
                     };
                     stream.set_nodelay(true).ok();
-                    if let Ok(mut guard) = accept_inner.clients.lock() {
+                    let rejected = {
+                        let Ok(mut guard) = accept_inner.clients.lock() else {
+                            continue;
+                        };
                         if accept_inner.closed.load(Ordering::Acquire) {
-                            break;
+                            Some(stream)
+                        } else {
+                            guard.push(stream);
+                            None
                         }
-                        guard.push(stream);
+                    };
+                    if rejected.is_some() {
+                        break;
                     }
                 }
             })
@@ -154,9 +162,13 @@ impl DevStateHandoff {
 impl Drop for DevStateHandoff {
     fn drop(&mut self) {
         self.inner.closed.store(true, Ordering::Release);
-        if let Ok(mut guard) = self.inner.clients.lock() {
-            guard.clear();
-        }
+        let dropped = self
+            .inner
+            .clients
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .ok();
+        drop(dropped);
         // Wake the blocked accept() thread so it observes `closed` and exits promptly.
         TcpStream::connect_timeout(&self.control_addr, Duration::from_millis(50)).ok();
         if let Some(dir) = self.owned_dir.take() {

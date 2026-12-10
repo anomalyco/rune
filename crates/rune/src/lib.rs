@@ -366,8 +366,8 @@ pub use runtime::{
 };
 #[doc(hidden)]
 pub use runtime::{
-    child_path, is_live_commit, path_segment, register_thread_rest_hook, runtime_commit_generation,
-    runtime_slot, scroll_watch_state,
+    child_path, is_live_commit, path_segment, register_thread_rest_hook, register_thread_trim_hook,
+    runtime_commit_generation, runtime_slot, runtime_slot_with_trim, scroll_watch_state,
 };
 pub use session_lock::{SessionLockEvent, SessionLockHandle, session_lock_supported};
 pub use shape::{

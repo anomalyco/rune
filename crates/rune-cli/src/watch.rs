@@ -1,6 +1,6 @@
 //! Cross-platform, race-free file scanning and change detection for `rune dev`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -73,16 +73,18 @@ impl SnapshotDiff {
     }
 
     pub fn all_changed(&self) -> Vec<String> {
-        let mut all = BTreeSet::new();
-        for k in self
-            .added
-            .iter()
-            .chain(self.removed.iter())
-            .chain(self.modified.iter())
-        {
-            all.insert(k.clone());
-        }
-        all.into_iter().collect()
+        let mut all =
+            Vec::with_capacity(self.added.len() + self.removed.len() + self.modified.len());
+        all.extend(
+            self.added
+                .iter()
+                .chain(self.removed.iter())
+                .chain(self.modified.iter())
+                .cloned(),
+        );
+        all.sort_unstable();
+        all.dedup();
+        all
     }
 }
 
@@ -130,7 +132,7 @@ pub fn is_ignored_file(path: &Path) -> bool {
 pub fn walk_files(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     walk_recursive(root, root, &mut out);
-    out.sort();
+    out.sort_unstable();
     out
 }
 

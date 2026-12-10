@@ -4,37 +4,45 @@
 //! Keep the `.runecap` v1 interval-spike / idle-gap heuristic synchronized with
 //! `crates/rune-cli/src/capture.rs` (which intentionally avoids depending on `rune` / `wgpu`).
 
-use std::collections::BTreeMap;
-use std::fmt::Write as _;
+use std::fmt::{self, Write as _};
 
-use crate::runtime::HashSet;
+use crate::runtime::{HashMap, HashSet};
 
 use super::{
     BadFrameFinding, BadFrameReason, CaptureSummary, IDLE_GAP_THRESHOLD_MS, MAX_CAPTURE_ELEMENTS,
     Runecap, SemanticDelta, SemanticDivergence, SemanticNode, SemanticNodeUpdate, SemanticSnapshot,
 };
 
-fn escape_control_chars(s: &str) -> String {
-    if !s.chars().any(char::is_control) {
-        return s.to_owned();
-    }
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch.is_control() {
-            for esc in ch.escape_default() {
-                out.push(esc);
-            }
-        } else {
-            out.push(ch);
+struct EscapedControl<'a>(&'a str);
+
+impl fmt::Display for EscapedControl<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if !self.0.chars().any(char::is_control) {
+            return f.write_str(self.0);
         }
+        for ch in self.0.chars() {
+            if ch.is_control() {
+                fmt::Display::fmt(&ch.escape_default(), f)?;
+            } else {
+                f.write_char(ch)?;
+            }
+        }
+        Ok(())
     }
-    out
 }
 
 /// Computes the exact incremental semantic delta transforming `base` into `next`.
 pub fn diff_semantic_snapshots(base: &SemanticSnapshot, next: &SemanticSnapshot) -> SemanticDelta {
-    let base_map: BTreeMap<u32, &SemanticNode> = base.nodes.iter().map(|n| (n.id, n)).collect();
-    let next_map: BTreeMap<u32, &SemanticNode> = next.nodes.iter().map(|n| (n.id, n)).collect();
+    let mut base_map: HashMap<u32, &SemanticNode> = HashMap::default();
+    base_map.reserve(base.nodes.len());
+    for n in &base.nodes {
+        base_map.insert(n.id, n);
+    }
+    let mut next_ids: HashSet<u32> = HashSet::default();
+    next_ids.reserve(next.nodes.len());
+    for n in &next.nodes {
+        next_ids.insert(n.id);
+    }
 
     let mut added = Vec::new();
     let mut updated = Vec::new();
@@ -55,7 +63,7 @@ pub fn diff_semantic_snapshots(base: &SemanticSnapshot, next: &SemanticSnapshot)
         }
     }
     for node in &base.nodes {
-        if !next_map.contains_key(&node.id) {
+        if !next_ids.contains(&node.id) {
             removed.push(node.id);
         }
     }
@@ -116,33 +124,35 @@ pub fn first_semantic_divergence(
             detail: format!("capture node #{id} present in expected snapshot is missing"),
         });
     }
-    if let Some(node) = delta.added.first() {
+    if let Some(node) = delta.added.into_iter().next() {
+        let detail = format!(
+            "unexpected capture node #{} (role {:?}) added",
+            node.id, node.role
+        );
         return Some(SemanticDivergence {
             expected_revision: expected.revision,
             actual_revision: actual.revision,
             kind: "added".into(),
             capture_id: node.id,
-            static_name: node.static_name.clone(),
+            static_name: node.static_name,
             changed_fields: Vec::new(),
-            detail: format!(
-                "unexpected capture node #{} (role {:?}) added",
-                node.id, node.role
-            ),
+            detail,
         });
     }
-    if let Some(upd) = delta.updated.first() {
+    if let Some(upd) = delta.updated.into_iter().next() {
+        let detail = format!(
+            "capture node #{} changed fields: {}",
+            upd.node.id,
+            upd.changed_fields.join(", ")
+        );
         return Some(SemanticDivergence {
             expected_revision: expected.revision,
             actual_revision: actual.revision,
             kind: "updated".into(),
             capture_id: upd.node.id,
-            static_name: upd.node.static_name.clone(),
-            changed_fields: upd.changed_fields.clone(),
-            detail: format!(
-                "capture node #{} changed fields: {}",
-                upd.node.id,
-                upd.changed_fields.join(", ")
-            ),
+            static_name: upd.node.static_name,
+            changed_fields: upd.changed_fields,
+            detail,
         });
     }
     None
@@ -169,17 +179,23 @@ impl Runecap {
     /// Returns the median and maximum **active** observed frame intervals (ms), excluding resting
     /// idle pauses (`>= IDLE_GAP_THRESHOLD_MS`).
     pub fn interval_stats_ms(&self) -> Option<(f32, f32)> {
-        let mut sorted: Vec<f32> = self
-            .frame_intervals
-            .iter()
-            .map(|s| s.dt_ms)
-            .filter(|&v| v.is_finite() && v >= 0.0 && v < IDLE_GAP_THRESHOLD_MS)
-            .collect();
-        if sorted.is_empty() {
+        let mut active = Vec::with_capacity(self.frame_intervals.len());
+        let mut max = f32::NEG_INFINITY;
+        for s in &self.frame_intervals {
+            let v = s.dt_ms;
+            if v.is_finite() && v >= 0.0 && v < IDLE_GAP_THRESHOLD_MS {
+                active.push(v);
+                if v.total_cmp(&max).is_gt() {
+                    max = v;
+                }
+            }
+        }
+        if active.is_empty() {
             return None;
         }
-        sorted.sort_by(f32::total_cmp);
-        Some((sorted[sorted.len() / 2], sorted[sorted.len() - 1]))
+        let mid = active.len() / 2;
+        let median = *active.select_nth_unstable_by(mid, f32::total_cmp).1;
+        Some((median, max))
     }
 
     /// Counts observed intervals at or above [`IDLE_GAP_THRESHOLD_MS`] (resting window pauses).
@@ -212,11 +228,13 @@ impl Runecap {
         };
 
         // 1. Earliest geometry jump in the retained rewind timeline.
-        let mut state: BTreeMap<u32, [i32; 5]> = self
-            .timeline_elements
-            .iter()
-            .filter_map(|e| e.initial_q.map(|q| (e.id, q)))
-            .collect();
+        let mut state: HashMap<u32, [i32; 5]> = HashMap::default();
+        state.reserve(self.timeline_elements.len());
+        for e in &self.timeline_elements {
+            if let Some(q) = e.initial_q {
+                state.insert(e.id, q);
+            }
+        }
         for (idx, frame) in self.timeline_frames.iter().enumerate() {
             let mut jump_ids = Vec::new();
             let mut jump_seen: HashSet<u32> = HashSet::default();
@@ -329,7 +347,7 @@ impl Runecap {
     /// truncation, and non-replay scope disclosures.
     pub fn format_summary(&self) -> String {
         let sum = self.summarize();
-        let mut out = String::new();
+        let mut out = String::with_capacity(1024);
         writeln!(
             out,
             "# Observed Diagnostic Capture (.runecap v{})",
@@ -339,17 +357,17 @@ impl Runecap {
         writeln!(
             out,
             "- Kind: `{}` (exact arbitrary-process replay: `{}`)",
-            escape_control_chars(&self.capture_kind),
+            EscapedControl(&self.capture_kind),
             self.exact_replay_supported
         )
         .ok();
         writeln!(
             out,
             "- Build: rune {} on {}/{} (build_id: {})",
-            escape_control_chars(&self.identity.rune_version),
-            escape_control_chars(&self.identity.target_os),
-            escape_control_chars(&self.identity.target_arch),
-            escape_control_chars(self.identity.build_id.as_deref().unwrap_or("none"))
+            EscapedControl(&self.identity.rune_version),
+            EscapedControl(&self.identity.target_os),
+            EscapedControl(&self.identity.target_arch),
+            EscapedControl(self.identity.build_id.as_deref().unwrap_or("none"))
         )
         .ok();
         writeln!(
@@ -365,7 +383,7 @@ impl Runecap {
         writeln!(
             out,
             "- Privacy: `{}` (raw text excluded: {}, dynamic keys excluded: {}, secure input excluded: {}, IME/key events excluded: {}, external effects excluded: {})",
-            escape_control_chars(&self.privacy.mode),
+            EscapedControl(&self.privacy.mode),
             self.privacy.raw_text_excluded,
             self.privacy.dynamic_keys_excluded,
             self.privacy.secure_input_excluded,
@@ -385,15 +403,19 @@ impl Runecap {
         )
         .ok();
         if self.truncation.truncated {
-            let codes: Vec<&str> = self.truncation.reasons.iter().map(|r| r.as_str()).collect();
-            writeln!(
+            write!(
                 out,
-                "- TRUNCATED: yes ({} / {} bytes; reasons: {})",
-                self.truncation.encoded_bytes,
-                self.truncation.byte_budget,
-                codes.join(", ")
+                "- TRUNCATED: yes ({} / {} bytes; reasons: ",
+                self.truncation.encoded_bytes, self.truncation.byte_budget
             )
             .ok();
+            for (i, r) in self.truncation.reasons.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(r.as_str());
+            }
+            out.push_str(")\n");
         } else {
             writeln!(
                 out,
@@ -424,17 +446,24 @@ impl Runecap {
             .ok();
         }
         match &sum.first_bad_frame {
-            Some(bad) => {
-                let rel = bad
-                    .rel_ms
-                    .map_or_else(|| "evicted".into(), |ms| format!("{ms:.2} ms"));
-                writeln!(
-                    out,
-                    "- First observed bad frame: #{} ({rel}) — {:?}",
-                    bad.frame_index, bad.reason
-                )
-                .ok();
-            }
+            Some(bad) => match bad.rel_ms {
+                Some(ms) => {
+                    writeln!(
+                        out,
+                        "- First observed bad frame: #{} ({ms:.2} ms) — {:?}",
+                        bad.frame_index, bad.reason
+                    )
+                    .ok();
+                }
+                None => {
+                    writeln!(
+                        out,
+                        "- First observed bad frame: #{} (evicted) — {:?}",
+                        bad.frame_index, bad.reason
+                    )
+                    .ok();
+                }
+            },
             None => {
                 writeln!(out, "- First observed bad frame: none detected").ok();
             }
@@ -442,14 +471,11 @@ impl Runecap {
         if !self.unsupported_features.is_empty() {
             writeln!(out, "- Unsupported/GPU-specific features observed:").ok();
             for u in &self.unsupported_features {
-                let feat = escape_control_chars(&u.feature);
+                let feat = EscapedControl(&u.feature);
                 match u.sample_capture_id {
-                    Some(id) => writeln!(
-                        out,
-                        "  - `{feat}` (count: {}, sample node #{id})",
-                        u.count
-                    )
-                    .ok(),
+                    Some(id) => {
+                        writeln!(out, "  - `{feat}` (count: {}, sample node #{id})", u.count).ok()
+                    }
                     None => writeln!(out, "  - `{feat}` (count: {})", u.count).ok(),
                 };
             }

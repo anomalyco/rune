@@ -530,6 +530,9 @@ pub(super) fn collect_unwind_extras(
     grab_stack: &[WirePopupKey],
     staged: &HashMap<WirePopupKey, StagedConfigure>,
 ) -> Vec<WirePopupKey> {
+    if creation_order.len() <= 1 {
+        return Vec::new();
+    }
     let mut to_unwind = HashSet::new();
     to_unwind.insert(key);
     if let Some(pos) = grab_stack.iter().position(|k| *k == key) {
@@ -549,12 +552,13 @@ pub(super) fn collect_unwind_extras(
             }
         }
     }
-    creation_order
-        .iter()
-        .copied()
-        .rev()
-        .filter(|k| *k != key && to_unwind.contains(k))
-        .collect()
+    let mut out = Vec::with_capacity(to_unwind.len().saturating_sub(1));
+    for &k in creation_order.iter().rev() {
+        if k != key && to_unwind.contains(&k) {
+            out.push(k);
+        }
+    }
+    out
 }
 
 pub(super) fn resolve_seat_grab(

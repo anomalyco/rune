@@ -416,7 +416,7 @@ pub(super) fn parse_truncation(cur: &mut JsonCursor<'_>) -> Result<TruncationRep
         "reasons" => {
             let mut list = Vec::new();
             c.parse_array_bounded("truncation.reasons", 16, |ac, _| {
-                let code = ac.parse_string()?;
+                let code = ac.parse_str_cow()?;
                 let r = TruncationReason::from_str_code(&code)
                     .ok_or_else(|| format!("unknown truncation reason {code:?}"))?;
                 list.push(r);

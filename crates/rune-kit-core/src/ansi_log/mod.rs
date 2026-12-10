@@ -536,7 +536,13 @@ impl AnsiLog {
         let s = first.text.floor_char_boundary(start_byte.min(first.text.len()));
         let e = last.text.floor_char_boundary(end_byte.min(last.text.len()));
 
-        let mut out = String::new();
+        let mut cap = first.text.len() - s + e + (end_line - start_line);
+        for row in (start_line + 1)..end_line {
+            if let Some(mid) = self.buf.lines.get(row) {
+                cap += mid.text.len();
+            }
+        }
+        let mut out = String::with_capacity(cap);
         out.push_str(&first.text[s..]);
         for row in (start_line + 1)..end_line {
             out.push('\n');

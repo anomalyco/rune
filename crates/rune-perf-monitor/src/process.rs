@@ -38,7 +38,11 @@ impl MemorySample {
         {
             let usage = procwatch::usage();
             let heap_live_bytes = procwatch::alloc::live_bytes();
-            Self { at: rune::time::now(), usage, heap_live_bytes }
+            Self {
+                at: rune::time::now(),
+                usage,
+                heap_live_bytes,
+            }
         }
     }
 }
@@ -64,7 +68,9 @@ pub(crate) mod native {
         Stopped,
         Idle,
         Requested,
-        Reading { queued: bool },
+        Reading {
+            queued: bool,
+        },
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,7 +122,10 @@ pub(crate) mod native {
 
     impl Default for Inner {
         fn default() -> Self {
-            Self { state: Mutex::new(State::default()), wake: Condvar::new() }
+            Self {
+                state: Mutex::new(State::default()),
+                wake: Condvar::new(),
+            }
         }
     }
 
@@ -169,7 +178,10 @@ pub(crate) mod native {
         }
 
         pub(super) fn subscribers(&self) -> usize {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).subscribers
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .subscribers
         }
 
         pub(super) fn latest(&self) -> Option<MemorySample> {
@@ -178,7 +190,10 @@ pub(crate) mod native {
 
         #[cfg(test)]
         pub(crate) fn generation(&self) -> u64 {
-            self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
         }
 
         #[cfg(test)]
@@ -203,7 +218,10 @@ pub(crate) mod native {
 
         #[cfg(test)]
         pub(crate) fn exit_guard_for_test(&self, worker_gen: u64) -> WorkerExitGuard<'_> {
-            WorkerExitGuard { inner: self, worker_gen }
+            WorkerExitGuard {
+                inner: self,
+                worker_gen,
+            }
         }
 
         /// Commits a completed read only if `read_gen` still matches the active subscriber
@@ -240,7 +258,10 @@ pub(crate) mod native {
     }
 
     fn worker_loop(inner: Arc<Inner>, worker_gen: u64) {
-        let _exit_guard = WorkerExitGuard { inner: &inner, worker_gen };
+        let _exit_guard = WorkerExitGuard {
+            inner: &inner,
+            worker_gen,
+        };
         loop {
             let read_gen = {
                 let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -327,7 +348,9 @@ impl ProcessSampler {
     /// cleared and the native worker exits without timers.
     pub fn subscribe(&self) -> SamplingLease {
         self.inner.subscribe();
-        SamplingLease { inner: Arc::clone(&self.inner) }
+        SamplingLease {
+            inner: Arc::clone(&self.inner),
+        }
     }
 
     /// Returns the number of currently active [`SamplingLease`] handles subscribed to this sampler.
@@ -410,7 +433,11 @@ impl ExportMemoryRing {
     fn try_new() -> Option<Self> {
         let mut samples = Vec::new();
         samples.try_reserve_exact(EXPORT_MEMORY_CAPACITY).ok()?;
-        Some(Self { samples, head: 0, len: 0 })
+        Some(Self {
+            samples,
+            head: 0,
+            len: 0,
+        })
     }
 
     fn push(&mut self, sample: MemorySample) {
@@ -502,7 +529,8 @@ impl ProcessHistory {
                         exp.push(sample);
                     }
                     if let (Some(origin), Some(rss)) = (self.origin, sample.usage.resident) {
-                        self.trend.push(sample.at.saturating_duration_since(origin), rss);
+                        self.trend
+                            .push(sample.at.saturating_duration_since(origin), rss);
                     }
                     return;
                 }
@@ -521,12 +549,16 @@ impl ProcessHistory {
             exp.push(sample);
         }
         if let Some(rss) = sample.usage.resident {
-            self.trend.push(sample.at.saturating_duration_since(origin), rss);
+            self.trend
+                .push(sample.at.saturating_duration_since(origin), rss);
         }
     }
 
     pub fn samples(&self) -> impl Iterator<Item = &MemorySample> + '_ {
-        HistoryIter { history: self, offset: 0 }
+        HistoryIter {
+            history: self,
+            offset: 0,
+        }
     }
 
     /// Chronological iterator over the opt-in 240-sample export history ring (empty when inactive).
@@ -609,7 +641,15 @@ impl<'a> Iterator for ExportHistoryIter<'a> {
         self.offset += 1;
         Some(&ring.samples[idx])
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.ring.map_or(0, |r| r.len.saturating_sub(self.offset));
+        (rem, Some(rem))
+    }
 }
+
+impl ExactSizeIterator for ExportHistoryIter<'_> {}
 
 struct HistoryIter<'a> {
     history: &'a ProcessHistory,
@@ -629,4 +669,12 @@ impl<'a> Iterator for HistoryIter<'a> {
         }
         None
     }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.history.len.saturating_sub(self.offset);
+        (rem, Some(rem))
+    }
 }
+
+impl ExactSizeIterator for HistoryIter<'_> {}
