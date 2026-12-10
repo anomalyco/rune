@@ -13,8 +13,8 @@ use rune::text::RichLayoutOptions;
 use rune::{Align, Color, El, MotionIntent, Span, Spring, TextStyle, Tx, col, el, text};
 
 use super::fold::{
-    FOLD_LANE_WIDTH, FoldMap, FoldMarker, FoldRange, FoldToggleFn, build_fold_controls,
-    erase_fold_toggle, map_source_to_display_byte, resolve_line_starts,
+    FOLD_LANE_WIDTH, FoldMap, FoldMarker, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
+    map_source_to_display_byte, resolve_line_starts,
 };
 use crate::Kit;
 use crate::budget::Budget;
@@ -69,17 +69,17 @@ impl GutterCaches {
                     return false;
                 }
                 *occ.get_mut() = width;
+                return true;
             }
             std::collections::hash_map::Entry::Vacant(vac) => {
                 if !at_cap {
                     vac.insert(width);
-                } else {
-                    drop(vac);
-                    self.wrap_widths.clear();
-                    self.wrap_widths.insert(site, width);
+                    return true;
                 }
             }
         }
+        self.wrap_widths.clear();
+        self.wrap_widths.insert(site, width);
         true
     }
 
@@ -113,11 +113,7 @@ pub fn gutter_width_for_lines(line_count: usize, style: TextStyle) -> f32 {
     gutter_width_for_digits(digit_count(line_count).max(2), style)
 }
 
-pub(super) fn resolve_gutter_digits(
-    first_line: usize,
-    line_count: usize,
-    min_digits: Option<usize>,
-) -> usize {
+pub(super) fn resolve_gutter_digits(first_line: usize, line_count: usize, min_digits: Option<usize>) -> usize {
     let first_line = first_line.max(1);
     let last_line = first_line.saturating_add(line_count.max(1) - 1);
     let natural = digit_count(last_line);
@@ -138,10 +134,7 @@ pub(super) fn resolve_gutter_width_with_folds(
     match explicit_width.filter(|&w| w.is_finite() && w > 0.0) {
         Some(w) => w,
         None => {
-            let base = gutter_width_for_digits(
-                resolve_gutter_digits(first_line, line_count, min_digits),
-                style,
-            );
+            let base = gutter_width_for_digits(resolve_gutter_digits(first_line, line_count, min_digits), style);
             if has_folds { base + FOLD_LANE_WIDTH } else { base }
         }
     }
@@ -150,11 +143,7 @@ pub(super) fn resolve_gutter_width_with_folds(
 /// Subtle layer tint used for the active-line band across both light and dark themes.
 pub(super) fn active_line_bg(k: &Kit) -> Color {
     let c = &k.c;
-    c.hover.alpha(if k.dark {
-        (c.hover.a * 1.1).clamp(0.05, 0.14)
-    } else {
-        (c.hover.a * 1.1).clamp(0.04, 0.10)
-    })
+    c.hover.alpha(if k.dark { (c.hover.a * 1.1).clamp(0.05, 0.14) } else { (c.hover.a * 1.1).clamp(0.04, 0.10) })
 }
 
 /// Inputs controlling line-number formatting, width, and wrap measurement for [`GutterPlan`].
@@ -265,25 +254,12 @@ impl GutterPlan {
             }
             _ => None,
         };
-        let measure_starts = if folds.is_some_and(FoldMap::has_collapsed) {
-            projected_starts.as_deref()
-        } else {
-            line_starts
-        };
+        let measure_starts =
+            if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
 
-        let visual_rows = opts
-            .wrap_width
-            .filter(|&w| w > 0.0 && w.is_finite())
-            .map(|w| {
-                visual_rows_per_logical_line(
-                    display_text,
-                    vis_count,
-                    style,
-                    w,
-                    opts.wrap_anywhere,
-                    measure_starts,
-                )
-            });
+        let visual_rows = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite()).map(|w| {
+            visual_rows_per_logical_line(display_text, vis_count, style, w, opts.wrap_anywhere, measure_starts)
+        });
 
         if !opts.format_numbers {
             let (active_y, active_h) = match (active_vis, visual_rows.as_deref()) {
@@ -322,10 +298,7 @@ impl GutterPlan {
         let mut active_h = line_px;
 
         for vis_idx in 0..vis_count {
-            let src_line = vis_sources
-                .as_ref()
-                .and_then(|v| v.get(vis_idx).copied())
-                .unwrap_or(vis_idx);
+            let src_line = vis_sources.as_ref().and_then(|v| v.get(vis_idx).copied()).unwrap_or(vis_idx);
             let rows = visual_rows.as_deref().map_or(1, |v| v[vis_idx]);
             let row_y = visual_row as f32 * line_px;
             let is_active = active_vis == Some(vis_idx);
@@ -357,15 +330,7 @@ impl GutterPlan {
             visual_row += rows;
         }
 
-        GutterPlan {
-            gutter_width,
-            gutter_text,
-            active_num_range,
-            active_y,
-            active_h,
-            has_folds,
-            fold_markers,
-        }
+        GutterPlan { gutter_width, gutter_text, active_num_range, active_y, active_h, has_folds, fold_markers }
     }
 }
 
@@ -416,11 +381,7 @@ pub(super) fn visual_rows_per_logical_line(
         return hit;
     }
 
-    let options = if wrap_anywhere {
-        RichLayoutOptions::new().wrap_anywhere()
-    } else {
-        RichLayoutOptions::default()
-    };
+    let options = if wrap_anywhere { RichLayoutOptions::new().wrap_anywhere() } else { RichLayoutOptions::default() };
     let lines = rune::text::measure_lines_with(display_text, style, Some(wrap_width), options);
     let mut counts = vec![0usize; line_count];
     if !lines.is_empty() {
@@ -432,16 +393,10 @@ pub(super) fn visual_rows_per_logical_line(
             let mut logical = 0usize;
             for (range, _) in lines {
                 let start = range.start.min(bytes.len());
-                if range.is_empty()
-                    && start == bytes.len()
-                    && trailing_nl
-                    && last_rel < bytes.len()
-                {
+                if range.is_empty() && start == bytes.len() && trailing_nl && last_rel < bytes.len() {
                     continue;
                 }
-                while logical + 1 < starts.len()
-                    && starts[logical + 1].saturating_sub(base) <= start
-                {
+                while logical + 1 < starts.len() && starts[logical + 1].saturating_sub(base) <= start {
                     logical += 1;
                 }
                 counts[logical] += 1;
@@ -516,9 +471,8 @@ pub(super) fn build_gutter(
         .color(k.c.text_faint)
         .w_full();
     if active_bg.is_some() && plan.active_num_range.start < plan.active_num_range.end {
-        numbers = numbers.spans(vec![
-            Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base),
-        ]);
+        numbers =
+            numbers.spans(vec![Span::new(plan.active_num_range.start, plan.active_num_range.end).color(k.c.text_base)]);
     }
 
     let mut gutter = col()
@@ -562,8 +516,7 @@ pub(super) fn build_gutter(
 
     gutter = gutter.child(numbers);
     if !plan.fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, disabled)
-        {
+        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, disabled) {
             gutter = gutter.child(btn);
         }
     }
@@ -700,10 +653,7 @@ impl<'a> LineNumberGutter<'a> {
     }
 
     /// Invoked with the 0-based `start_line` when a gutter fold disclosure button is pressed.
-    pub fn on_fold_toggle<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, usize, &mut Tx) + 'static,
-    ) -> Self {
+    pub fn on_fold_toggle<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> Self {
         self.on_fold_toggle = Some(erase_fold_toggle(f));
         self
     }
@@ -712,16 +662,12 @@ impl<'a> LineNumberGutter<'a> {
     pub fn build(self, k: &Kit) -> El {
         let style = self.style.unwrap_or(k.ty.mono);
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
-        let line_count = line_starts.map_or_else(
-            || self.source.bytes().filter(|&b| b == b'\n').count() + 1,
-            <[usize]>::len,
-        );
-        let fold_map = (!self.folds.is_empty())
-            .then(|| FoldMap::new(line_count, &self.folds))
-            .filter(FoldMap::has_folds);
-        let display_text = fold_map
-            .as_ref()
-            .map_or(Cow::Borrowed(self.source), |fm| fm.display_text(self.source, line_starts));
+        let line_count =
+            line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len);
+        let fold_map =
+            (!self.folds.is_empty()).then(|| FoldMap::new(line_count, &self.folds)).filter(FoldMap::has_folds);
+        let display_text =
+            fold_map.as_ref().map_or(Cow::Borrowed(self.source), |fm| fm.display_text(self.source, line_starts));
         let plan = GutterPlan::build_with_folds(
             self.source,
             &display_text,
@@ -740,16 +686,7 @@ impl<'a> LineNumberGutter<'a> {
             fold_map.as_ref(),
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
-        build_gutter(
-            k,
-            &plan,
-            style,
-            self.pad_y,
-            self.min_inner_height,
-            active_bg,
-            self.on_fold_toggle.as_ref(),
-            false,
-        )
+        build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg, self.on_fold_toggle.as_ref(), false)
     }
 }
 
