@@ -8,9 +8,8 @@ pub(in crate::runtime) struct Caster {
     pub radii: [f32; 4],
     /// The radii the box itself draws with (negative for continuous corners), for `bands`.
     pub shape: [f32; 4],
-    /// Device pixels per point.
+    /// Device pixels per local point (element scale times window scale).
     pub k_px: f32,
-    pub scale: f32,
     pub opacity: f32,
     pub srgb: bool,
     pub clip: [f32; 4],
@@ -67,7 +66,7 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         radii,
         fill,
         border: [0.0; 4],
-        params: [0.0, KIND_SHADOW, (sh.blur * cast.scale * 0.5).max(0.5), 1.0],
+        params: [0.0, KIND_SHADOW, (sh.blur * cast.k_px * 0.5).max(0.5), 1.0],
         uv,
         clip,
         fade,
@@ -78,3 +77,7 @@ pub(in crate::runtime) fn push_shadow(out: &mut Vec<Instance>, sh: &crate::el::S
         out.push(inst);
     }
 }
+
+#[cfg(test)]
+#[path = "shadow_tests.rs"]
+mod tests;
