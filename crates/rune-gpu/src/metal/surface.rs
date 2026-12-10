@@ -151,7 +151,7 @@ impl MetalSurface {
         }
     }
 
-    fn arm_pace_wake(&self, shared: &Shared, target: u64) {
+    fn arm_pace_wake(&self, shared: &Arc<Shared>, target: u64) {
         let wake = self.pace_wake.lock().as_ref().map(PaceWake::arm);
         self.wake_armed.store(true, Ordering::Release);
         shared.arm_pace_wake(self.id, target, wake);
