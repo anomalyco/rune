@@ -323,10 +323,12 @@ impl Tx {
     /// for `http:` and `https:`, the mail app for `mailto:`. Other schemes (`file:`, an app's
     /// own) and malformed links are refused here with the reason and nothing opens. Headless
     /// runs and tests open nothing; read the requests with `Runtime::take_url_requests`.
-    /// [`Tx::open_url_then`] also says whether the open worked.
+    /// [`Tx::open_url_then`] also says whether the open worked; failure logs strip userinfo,
+    /// non-root paths, queries, fragments, and `mailto:` recipients, and
+    /// [`Tx::open_url_redacted`] / [`Tx::open_url_redacted_then`] omit the URL completely.
     pub fn open_url(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: false, redact_logs: false, opened: None });
         Ok(())
     }
 
@@ -334,10 +336,12 @@ impl Tx {
     /// [`App::same_tab_router`](crate::App::same_tab_router) gets it first (a single-page app
     /// routes it with `history.pushState`), else the browser loads it with `location.assign`.
     /// On web a link without a scheme (`/notes/42`) is relative to the page. Native opens it as
-    /// `open_url` does, and headless runs record it with the others.
+    /// `open_url` does, and headless runs record it with the others. Use
+    /// [`Tx::open_url_same_tab_redacted`] or [`Tx::open_url_same_tab_redacted_then`] to omit
+    /// the URL completely from failure logs.
     pub fn open_url_same_tab(&mut self, url: &str) -> Result<(), crate::open_url::OpenUrlError> {
         let url = crate::open_url::check_same_tab(url)?;
-        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, opened: None });
+        self.cold_mut().open_urls.push(crate::open_url::Link { url, same_tab: true, redact_logs: false, opened: None });
         Ok(())
     }
 
