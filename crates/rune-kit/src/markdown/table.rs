@@ -7,6 +7,8 @@ use super::style::{TableBody, TableFrame};
 #[cfg(test)]
 mod card_tests;
 mod measure;
+#[cfg(test)]
+mod motion_tests;
 pub(super) use measure::auto_layout;
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
@@ -34,6 +36,25 @@ pub enum TableShrink {
 /// two (`2^20`, exact in `bf16`) that swamps the `1.0` total growth of the trailing gaps while
 /// any cell can still grow, so gaps receive space only after every cell reaches its natural width.
 const WIDEST_FIRST_CELL_GROW: f32 = 1_048_576.0;
+
+/// Horizontal layout spring shared by a streaming table's outer frame, body card, rules and cells.
+const COL_SPRING: rune::Spring = rune::Spring::new(0.20, 0.0);
+
+fn col_motion(e: El, live_cols: bool) -> El {
+    if live_cols {
+        e.animate_layout().animated_changes().frame_motion(COL_SPRING)
+    } else {
+        e
+    }
+}
+
+fn table_root_motion(e: El, live_cols: bool) -> El {
+    if live_cols {
+        col_motion(e, true).instant_entrances()
+    } else {
+        e
+    }
+}
 
 /// `features` with tabular figures on, interned so the result is `'static` like a
 /// [`TextStyle`]'s features (a style has few distinct feature lists).
@@ -330,7 +351,11 @@ impl Renderer<'_> {
                 None => frame = frame.radius(6.0).fill(fill),
             }
         }
-        if self.has_streaming_motion() {
+        // Keep horizontal frame/column springs active throughout the entire stream—not only while
+        // `t.open` is true—because every `\n`-terminated row and table close sets `t.open = false`
+        // right on the commit that widens the table to that finished row.
+        let live_cols = self.has_streaming_motion();
+        if live_cols {
             match fixed {
                 Some(_) => {
                     decor = decor.growth_card(0.0, 38.0);
@@ -345,7 +370,7 @@ impl Renderer<'_> {
         let body_font = self.body_font();
         let head_pad = self.head_pad();
         let build_head = || self.table_row(&t.head, head_maps, t, &cols, widths, head_font, s.table_head_text, head_pad, "columnheader").key("th");
-        let rule = |key: String| el().key(key).w_full().h(0.5).fill(s.table_rule).a11y_hidden();
+        let rule = |key: String| col_motion(el().key(key).w_full().h(0.5).fill(s.table_rule).a11y_hidden(), live_cols);
         let row_at = |i: usize, cells: &[Inline]| {
             let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
             let r = self.table_row(cells, rmap, t, &cols, widths, body_font, s.text, s.table_pad, "cell").key(format!("r{i}"));
@@ -375,7 +400,6 @@ impl Renderer<'_> {
             // stationary viewport when `fixed` is set).
             let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
             let clip_head = round && !stationary_body;
-            let live_cols = self.has_streaming_motion() && t.open;
             let head_extra = hash_of((1u8, clip_head, r.to_bits(), live_cols));
             let style_head = |h: El| if clip_head { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
             let head = self.memoized_table_row(
@@ -407,7 +431,7 @@ impl Renderer<'_> {
                     );
                     rows = rows.child(row);
                 }
-                let rows = if self.has_streaming_motion() { rows.growth_card(inset, 0.0) } else { rows };
+                let rows = if live_cols { col_motion(rows, true).growth_card(inset, 0.0) } else { rows };
                 if fixed.is_some() {
                     // Keep the raised `bg_base` body card stationary inside `decor` behind the
                     // horizontal scroll viewport—spanning `tbc`'s exact laid-out vertical bounds—so
@@ -420,12 +444,12 @@ impl Renderer<'_> {
                         .radius(body.radius)
                         .fill(body.fill)
                         .a11y_hidden();
-                    let card_bg = if self.has_streaming_motion() { card_bg.growth_card(inset, 0.0) } else { card_bg };
+                    let card_bg = if live_cols { col_motion(card_bg, true).growth_card(inset, 0.0) } else { card_bg };
                     decor = decor.child(body.shadows.iter().fold(card_bg, |c, sh| c.box_shadow(*sh)));
                     frame = frame.child(rows.clip_in_scroll());
                 } else {
                     let card = col().key("tb").w_full().radius(body.radius).fill(body.fill);
-                    let card = if self.has_streaming_motion() { card.growth_card(inset, 0.0) } else { card };
+                    let card = if live_cols { col_motion(card, true).growth_card(inset, 0.0) } else { card };
                     frame = frame.child(body.shadows.iter().fold(card, |c, sh| c.box_shadow(*sh)).child(rows));
                 }
             }
@@ -440,7 +464,6 @@ impl Renderer<'_> {
             // frame's corners, so it rounds by the radius left inside the inset.
             let r = (6.0 - inset).max(0.0);
             let b = if t.rows.is_empty() { r } else { 0.0 };
-            let live_cols = self.has_streaming_motion() && t.open;
             let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits(), live_cols));
             let style_head = |h: El| {
                 let h = h.fill(s.table_head_fill);
@@ -486,7 +509,7 @@ impl Renderer<'_> {
             // Centred, the frame and its scroll viewport are only as wide as the table, so they
             // sit in the middle of the column; wider than the column, the viewport keeps the
             // column's width and the rows scroll inside it.
-            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), viewport_corners);
+            return self.wide_frame(decor, frame.w(rows_w), over, center.then_some(card), viewport_corners, live_cols);
         }
         let card = total + 2.0 * inset;
         let prose_cap = s.prose_width.filter(|_| center).map(|pw| if s.table_full_width { card.max(pw) } else { card });
@@ -506,45 +529,55 @@ impl Renderer<'_> {
             if s.table_fade > 0.0 {
                 viewport = viewport.scroll_edge_fade(s.table_fade);
             }
-            return viewport.child(frame);
+            return table_root_motion(viewport, live_cols).child(col_motion(frame, live_cols));
         }
         if let Some(cap) = prose_cap {
             frame = frame.max_w(cap).self_center();
         }
-        frame
+        table_root_motion(frame, live_cols)
     }
 
     /// `rows`, a table sized to the text width, scrolling sideways in `decor` when `over` it, with
     /// a floating overlay scroll bar over its bottom edge that adds zero layout height.
-    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4]) -> El {
+    fn wide_frame(&self, decor: El, rows: El, over: bool, cap: Option<f32>, corners: [f32; 4], live_cols: bool) -> El {
         let decor = match cap {
             Some(cap) => decor.max_w(cap).self_center(),
             None => decor,
         };
         let mut viewport = col().key("scroll").w_full().scroll_x();
         viewport = if corners == [0.0; 4] { viewport.clip_soft(0.0) } else { viewport.clip_corners(corners) };
-        if self.has_streaming_motion() {
+        if live_cols {
             viewport = viewport.growth_card(0.0, 38.0);
         }
         if self.s.table_fade > 0.0 {
             viewport = viewport.scroll_edge_fade(self.s.table_fade);
         }
-        let viewport = viewport.child(rows);
-        let Some([thumb, hover]) = self.s.table_bar.filter(|_| over) else { return decor.child(viewport) };
+        let viewport = col_motion(viewport, live_cols).child(col_motion(rows, live_cols));
+        let decor = table_root_motion(decor, live_cols);
+        // Keep the `scroll-scroll-area` wrapper in place whenever a scroll bar is configured so
+        // crossing `over` (`false -> true`) mid-stream preserves every descendant's key path,
+        // active column springs, reveal tracks and text selection without mounting a bar on fitting
+        // tables.
+        let Some([thumb, hover]) = self.s.table_bar else { return decor.child(viewport) };
+        if !over {
+            let (_, _, outer, viewport) = viewport.wrap_scroll_area(("markdown/table", 0, 0));
+            return decor.child(col_motion(outer, live_cols).child(viewport));
+        }
         let bar = crate::ScrollBarStyle::table_overlay(thumb, hover).horizontal();
-        decor.child(crate::ScrollBar::scroll_bar_styled(viewport, bar))
+        decor.child(col_motion(crate::ScrollBar::scroll_bar_styled(viewport, bar), live_cols))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn table_row(&self, cells: &[Inline], maps: &[SpanMap], t: &Table, cols: &Columns, widths: Option<&[f32]>, font: TextStyle, color: Color, [pad_x, pad_y]: [f32; 2], cell_role: &'static str) -> El {
         let empty = Inline::default();
         let total: f32 = cols.natural.iter().sum();
-        let mut r = row().role("row").w_full();
+        let live_cols = self.has_streaming_motion();
+        let mut r = col_motion(row().role("row").w_full(), live_cols);
         let table_dir = super::bidi::table_dir(t);
         let widest_first = widths.is_none() && !self.scroll_wide && self.s.table_shrink == TableShrink::WidestFirst;
         let full = self.s.table_full_width && total > 0.0;
         let with_col_rule = |e: El, c: Option<Color>| match c {
-            Some(c) => e.child(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden()),
+            Some(c) => e.child(col_motion(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(), live_cols)),
             None => e,
         };
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
@@ -570,7 +603,38 @@ impl Renderer<'_> {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align).wrap_greedy();
+            let min_col_w = widths
+                .and_then(|w| w.get(j))
+                .copied()
+                .unwrap_or(if self.scroll_wide { *natural } else { *min });
+            let min_inner_w = (min_col_w - self.pad_left(j, pad_x) - pad_x).max(0.0);
+            let single_line_aligned = (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
+                && !self.wrap_anywhere
+                && !inl.text.is_empty()
+                && !inl.text.contains('\n')
+                && decor.is_none()
+                && shortcuts.is_empty()
+                && link_pills.is_empty()
+                && !self.has_link_icons(&resolved, &link_pills)
+                && self.emoji.is_none()
+                && !inl.spans.iter().any(|s| s.2 == Style::Math)
+                && {
+                    let max_w = if span_styles.is_empty() {
+                        rune::text::content_widths(&inl.text, &spans, font).1
+                    } else {
+                        rune::text::content_widths_styled(
+                            &inl.text,
+                            &spans,
+                            &span_styles,
+                            font,
+                            rune::text::RichLayoutOptions::default(),
+                        )
+                        .1
+                    };
+                    max_w <= min_inner_w + 1e-3
+                };
+            let mut cell_text = rich(inl.text.clone(), spans).font(font).color(color).align(align);
+            cell_text = if single_line_aligned { cell_text.nowrap() } else { cell_text.wrap_greedy() };
             if !span_styles.is_empty() {
                 cell_text = cell_text.span_styles(span_styles);
             }
@@ -588,7 +652,7 @@ impl Renderer<'_> {
             );
             let content = self.with_inline_decorations(content, decor);
             let content = self.with_reveal(content).w_full();
-            let content = super::bidi::directed(super::bidi::isolated(content, inl), dir);
+            let content = col_motion(super::bidi::directed(super::bidi::isolated(content, inl), dir), live_cols);
             // Full width: each column's share of the row is its share of the natural width, so
             // a wider row widens columns in proportion and a narrower one shrinks them as
             // without it. A table that scrolls never shrinks a column below its content.
@@ -606,24 +670,15 @@ impl Renderer<'_> {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let live_cols = self.has_streaming_motion() && t.open;
-            let col_spring = rune::Spring::new(0.20, 0.0);
-            let mut cell = cell
-                .pl(self.pad_left(j, pad_x))
-                .pr(pad_x)
-                .py(pad_y)
-                .clip_soft(0.0);
-            if live_cols {
-                cell = cell.animate_layout().animated_changes().frame_motion(col_spring);
-            }
-            let cell = cell.child(self.select_inline_resolved(content, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect()));
+            let cell = col_motion(
+                cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0),
+                live_cols,
+            )
+            .child(self.select_inline_resolved(content, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect()));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;
-                let gap = |key: String, g: f32| {
-                    let g = el().key(key).grow(g).a11y_hidden();
-                    if live_cols { g.animate_layout().animated_changes().frame_motion(col_spring) } else { g }
-                };
+                let gap = |key: String, g: f32| col_motion(el().key(key).grow(g).a11y_hidden(), live_cols);
                 match col_align {
                     Align::Start => r = r.child(with_col_rule(cell, col_rule)).child(gap(format!("g{j}"), share)),
                     Align::End => r = r.child(with_col_rule(gap(format!("g{j}"), share), col_rule)).child(cell),
