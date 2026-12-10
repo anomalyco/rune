@@ -103,6 +103,8 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+#[cold]
+#[inline(never)]
 fn last_error(what: &str) -> TrayError {
     // SAFETY: Reads this thread's last Win32 status immediately after a failed call.
     TrayError::Backend(format!("{what} failed: Win32 error {}", unsafe { GetLastError() }))
