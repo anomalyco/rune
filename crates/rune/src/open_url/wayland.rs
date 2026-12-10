@@ -19,6 +19,7 @@
     allow(dead_code)
 )]
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use crate::machine::{Attempt, Seq};
@@ -43,12 +44,12 @@ struct PendingLink<T> {
 /// links opened from one window.
 pub(crate) struct ExternalLinkQueue<T> {
     seq: Seq,
-    pending: Vec<PendingLink<T>>,
+    pending: VecDeque<PendingLink<T>>,
 }
 
 impl<T> Default for ExternalLinkQueue<T> {
     fn default() -> Self {
-        Self { seq: Seq::default(), pending: Vec::new() }
+        Self { seq: Seq::default(), pending: VecDeque::new() }
     }
 }
 
@@ -115,7 +116,7 @@ impl<T> ExternalLinkQueue<T> {
             ExternalLinkEvent::Enqueue { link, can_request_token, now } => {
                 if can_request_token && self.pending.len() < MAX_IN_FLIGHT {
                     let attempt = self.seq.next();
-                    self.pending.push(PendingLink {
+                    self.pending.push_back(PendingLink {
                         attempt,
                         deadline: now + EXTERNAL_TOKEN_TIMEOUT,
                         link,
@@ -126,15 +127,17 @@ impl<T> ExternalLinkQueue<T> {
                 }
             }
             ExternalLinkEvent::TokenStartFailed { attempt } => {
-                if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt) {
-                    let entry = self.pending.remove(pos);
+                if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt)
+                    && let Some(entry) = self.pending.remove(pos)
+                {
                     effects.push(ExternalLinkEffect::DestroyToken { attempt });
                     effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
                 }
             }
             ExternalLinkEvent::TokenDone { attempt, token } => {
-                if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt) {
-                    let entry = self.pending.remove(pos);
+                if let Some(pos) = self.pending.iter().position(|e| e.attempt == attempt)
+                    && let Some(entry) = self.pending.remove(pos)
+                {
                     effects.push(ExternalLinkEffect::DestroyToken { attempt });
                     effects.push(ExternalLinkEffect::Launch {
                         link: entry.link,
@@ -143,10 +146,17 @@ impl<T> ExternalLinkQueue<T> {
                 }
             }
             ExternalLinkEvent::Tick { now } => {
-                let mut i = 0;
+                while self.pending.front().is_some_and(|e| e.deadline <= now)
+                    && let Some(entry) = self.pending.pop_front()
+                {
+                    effects.push(ExternalLinkEffect::DestroyToken { attempt: entry.attempt });
+                    effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
+                }
+                let mut i = 1;
                 while i < self.pending.len() {
-                    if self.pending[i].deadline <= now {
-                        let entry = self.pending.remove(i);
+                    if self.pending[i].deadline <= now
+                        && let Some(entry) = self.pending.remove(i)
+                    {
                         effects.push(ExternalLinkEffect::DestroyToken { attempt: entry.attempt });
                         effects.push(ExternalLinkEffect::Launch { link: entry.link, token: None });
                     } else {

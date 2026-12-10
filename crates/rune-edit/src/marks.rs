@@ -276,7 +276,7 @@ impl TextEdit {
             }
         }
 
-        merged.sort_by_key(|m| (m.start, m.end, m.mark.kind_order()));
+        merged.sort_unstable_by_key(|m| (m.start, m.end, m.mark.kind_order()));
         self.marks.replace_if_changed(merged);
     }
 
@@ -368,18 +368,20 @@ impl TextEdit {
             }
             return out;
         }
-        let mut out = Vec::new();
+        let has_heading_bold = self.allows_mark(&Mark::Bold)
+            && self.blocks.any(Block::is_heading)
+            && self.range_has_mark(a, b, &Mark::Bold);
+        if self.marks.is_empty() && !has_heading_bold {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(4);
+        if has_heading_bold {
+            out.push(Mark::Bold);
+        }
         for m in &self.marks {
             if m.start <= a && b <= m.end && !out.iter().any(|existing: &Mark| existing == &m.mark) {
                 out.push(m.mark.clone());
             }
-        }
-        if self.allows_mark(&Mark::Bold)
-            && !out.contains(&Mark::Bold)
-            && self.blocks.any(Block::is_heading)
-            && self.range_has_mark(a, b, &Mark::Bold)
-        {
-            out.insert(0, Mark::Bold);
         }
         out
     }

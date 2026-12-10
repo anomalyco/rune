@@ -349,12 +349,11 @@ impl D3d11FrameBridge {
             self.slot_spec = Some(spec);
         }
         if let Some(i) = self.slots.iter().position(|s| s.in_use.strong_count() == 0) {
-            let mut slot = self.slots.remove(i);
+            self.slots[i..].rotate_left(1);
+            let slot = self.slots.last_mut().expect("position guarantees non-empty");
             let lease = Arc::new(());
             slot.in_use = Arc::downgrade(&lease);
-            let out = (slot.texture.clone(), slot.handle.clone(), Some(lease));
-            self.slots.push(slot);
-            return Ok(out);
+            return Ok((slot.texture.clone(), slot.handle.clone(), Some(lease)));
         }
         let (texture, handle) = create_shared_slot_texture(&self.device, size, dxgi_format)?;
         if self.slots.len() < BRIDGE_SLOTS {
