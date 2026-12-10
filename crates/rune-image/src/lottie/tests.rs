@@ -1,0 +1,535 @@
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
+
+use rune_core::{DotLottieLimits, LottieError};
+
+use super::{LottieCache, LottieCacheConfig, LottieStatus, LottieUrlPolicy};
+use crate::{ImageCache, ImageLimits};
+
+const MOVING_RECT_JSON: &str = r##"{
+  "v": "5.12.2",
+  "nm": "Moving Rect",
+  "fr": 60,
+  "ip": 0,
+  "op": 60,
+  "w": 100,
+  "h": 100,
+  "layers": [
+    {
+      "ind": 1,
+      "ty": 4,
+      "ip": 0,
+      "op": 60,
+      "ks": {
+        "p": { "a": 1, "k": [{ "t": 0, "s": [10, 50] }, { "t": 60, "s": [90, 50] }] },
+        "a": { "a": 0, "k": [0, 0] },
+        "s": { "a": 0, "k": [100, 100] },
+        "r": { "a": 0, "k": 0 },
+        "o": { "a": 0, "k": 100 }
+      },
+      "shapes": [
+        { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [20, 20] }, "r": { "a": 0, "k": 0 } },
+        { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } }
+      ]
+    }
+  ]
+}"##;
+
+fn make_box_json(name: &str, size: u32) -> String {
+    format!(
+        r##"{{
+          "v": "5.12.2",
+          "nm": "{name}",
+          "fr": 60,
+          "ip": 0,
+          "op": 30,
+          "w": {size},
+          "h": {size},
+          "layers": [
+            {{
+              "ind": 1,
+              "ty": 4,
+              "ip": 0,
+              "op": 30,
+              "ks": {{
+                "p": {{ "a": 0, "k": [20, 20] }},
+                "a": {{ "a": 0, "k": [0, 0] }},
+                "s": {{ "a": 0, "k": [100, 100] }},
+                "r": {{ "a": 0, "k": 0 }},
+                "o": {{ "a": 0, "k": 100 }}
+              }},
+              "shapes": [
+                {{ "ty": "rc", "p": {{ "a": 0, "k": [0, 0] }}, "s": {{ "a": 0, "k": [10, 10] }}, "r": {{ "a": 0, "k": 0 }} }},
+                {{ "ty": "fl", "c": {{ "a": 0, "k": [0, 1, 0, 1] }}, "o": {{ "a": 0, "k": 100 }} }}
+              ]
+            }}
+          ]
+        }}"##
+    )
+}
+
+fn make_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    let mut buf = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(w, h, image::Rgba(rgba))
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .expect("encode png");
+    buf.into_inner()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &b in bytes {
+        let mut c = (crc ^ u32::from(b)) & 0xff;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xedb8_8320 } else { c >> 1 };
+        }
+        crc = c ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn build_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len());
+    for &(name, data) in entries {
+        offsets.push(out.len() as u32);
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+    }
+    let cd_offset = out.len() as u32;
+    for (&(name, data), &off) in entries.iter().zip(&offsets) {
+        let crc = crc32(data);
+        let len = data.len() as u32;
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+    }
+    let cd_size = (out.len() as u32) - cd_offset;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn json_and_dotlottie_with_embedded_png_produce_identical_frames_and_decode_image() {
+    let png = make_png(4, 3, [255, 64, 32, 255]);
+    let json_with_img = r##"{
+      "v": "5.12.2",
+      "nm": "Moving Rect",
+      "fr": 60,
+      "ip": 0,
+      "op": 60,
+      "w": 100,
+      "h": 100,
+      "assets": [
+        { "id": "img_0", "w": 4, "h": 3, "u": "i/", "p": "sprite.png", "e": 0 }
+      ],
+      "layers": [
+        {
+          "ind": 1,
+          "ty": 4,
+          "ip": 0,
+          "op": 60,
+          "ks": {
+            "p": { "a": 1, "k": [{ "t": 0, "s": [10, 50] }, { "t": 60, "s": [90, 50] }] },
+            "a": { "a": 0, "k": [0, 0] },
+            "s": { "a": 0, "k": [100, 100] },
+            "r": { "a": 0, "k": 0 },
+            "o": { "a": 0, "k": 100 }
+          },
+          "shapes": [
+            { "ty": "rc", "p": { "a": 0, "k": [0, 0] }, "s": { "a": 0, "k": [20, 20] }, "r": { "a": 0, "k": 0 } },
+            { "ty": "fl", "c": { "a": 0, "k": [1, 0, 0, 1] }, "o": { "a": 0, "k": 100 } }
+          ]
+        }
+      ]
+    }"##;
+    let manifest = r##"{"version":"2","initial":{"animation":"one"},"animations":[{"id":"one"},{"id":"two"}]}"##;
+    let two_json = make_box_json("Second", 120);
+    let zip = build_stored_zip(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("a/one.json", json_with_img.as_bytes()),
+        ("a/two.json", two_json.as_bytes()),
+        ("i/sprite.png", &png),
+    ]);
+
+    let (tx, rx) = mpsc::channel();
+    let waker = Arc::new(move || {
+        tx.send(()).ok();
+    });
+    let images = Arc::new(ImageCache::new(waker.clone()));
+    let cache = LottieCache::with_image_cache(waker, images, LottieCacheConfig::default());
+
+    let h_json = cache.load(MOVING_RECT_JSON.as_bytes());
+    let h_zip = cache.load(&zip[..]);
+    let h_two = cache.load_animation(&zip[..], Some("two"));
+
+    let anim_json = h_json.wait().expect("json anim");
+    let anim_zip = h_zip.wait().expect("dotlottie default anim");
+    let anim_two = h_two.wait().expect("dotlottie second anim");
+
+    assert!(rx.recv_timeout(Duration::from_secs(5)).is_ok(), "waker must fire");
+    assert_eq!(anim_json.sample_shape(0.5), anim_zip.sample_shape(0.5));
+    assert_eq!(anim_two.name(), Some("Second"));
+    assert_eq!(anim_two.size(), [120.0, 120.0]);
+    assert_ne!(h_zip.id(), h_two.id(), "different animation ids use distinct cache keys");
+
+    // Embedded PNG inside .lottie was decoded through ImageCache.
+    let img = h_zip.image("img_0").expect("embedded sprite decoded");
+    assert_eq!(img.wait(), Ok([4, 3]));
+    assert!(matches!(h_zip.status(), LottieStatus::Ready(_)));
+    assert!(h_zip.control().is_some());
+}
+
+#[test]
+fn cache_deduplicates_parses_once_and_supports_keyed_and_asset_hits() {
+    let parse_runs = Arc::new(AtomicUsize::new(0));
+    let cache = LottieCache::new(Arc::new(|| {}));
+
+    // 1. Two elements requesting the same bytes share one State / one parse.
+    let a = cache.load(MOVING_RECT_JSON.as_bytes());
+    let b = cache.load(MOVING_RECT_JSON.as_bytes());
+    assert!(Arc::ptr_eq(a.state(), b.state()));
+    let anim_a = a.wait().expect("anim a");
+    let anim_b = b.wait().expect("anim b");
+    assert!(Arc::ptr_eq(&anim_a, &anim_b));
+    assert_eq!(cache.stats().hits, 1);
+
+    // 2. load_async runs loader closure exactly once across repeated hits.
+    let key = [42u8; 32];
+    let runs_1 = Arc::clone(&parse_runs);
+    let h1 = cache.load_async(key, None, move || {
+        runs_1.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+    });
+    assert!(h1.wait().is_ok());
+    let runs_2 = Arc::clone(&parse_runs);
+    let h2 = cache.load_async(key, None, move || {
+        runs_2.fetch_add(1, Ordering::SeqCst);
+        Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+    });
+    assert!(Arc::ptr_eq(h1.state(), h2.state()));
+    assert_eq!(parse_runs.load(Ordering::SeqCst), 1, "loader must run once");
+
+    // 3. load_asset & load_keyed hit in O(1) without converting bytes on hit.
+    let asset1 = cache.load_asset("builtin/spinner", MOVING_RECT_JSON.as_bytes());
+    assert!(asset1.wait().is_ok());
+    let asset2 = cache.load_asset("builtin/spinner", b"not even parsed on hit".as_slice());
+    assert!(Arc::ptr_eq(asset1.state(), asset2.state()));
+
+    let keyed1 = cache.load_keyed([9u8; 32], MOVING_RECT_JSON.as_bytes());
+    assert!(keyed1.wait().is_ok());
+    let keyed2 = cache.load_keyed([9u8; 32], b"ignored on hit".as_slice());
+    assert!(Arc::ptr_eq(keyed1.state(), keyed2.state()));
+}
+
+#[test]
+fn external_asset_resolver_callback_decodes_images_through_image_cache() {
+    let png = make_png(6, 5, [0, 128, 255, 255]);
+    let json = r##"{
+      "v": "5.12.2",
+      "nm": "External",
+      "fr": 60,
+      "ip": 0,
+      "op": 10,
+      "w": 64,
+      "h": 64,
+      "assets": [
+        { "id": "hero_img", "w": 6, "h": 5, "u": "cdn/", "p": "hero.png", "e": 0 }
+      ],
+      "layers": []
+    }"##;
+
+    let cache = LottieCache::new(Arc::new(|| {}));
+    let png_arc: Arc<[u8]> = Arc::from(png);
+    let handle = cache.load_with_resolver([11u8; 32], json.as_bytes(), None, move |asset| {
+        (asset.relative_path().as_deref() == Some("cdn/hero.png")).then(|| Arc::clone(&png_arc))
+    });
+    let anim = handle.wait().expect("resolved load");
+    assert_eq!(anim.image_assets().len(), 1);
+    let img = handle.image("hero_img").expect("decoded external image");
+    assert_eq!(img.wait(), Ok([6, 5]));
+}
+
+#[test]
+fn bounded_lru_evicts_by_max_entries_and_max_bytes() {
+    // 1. max_entries = 2 evicts the least-recently-used entry when a 3rd finishes.
+    let cache = LottieCache::with_config(
+        Arc::new(|| {}),
+        LottieCacheConfig {
+            max_entries: 2,
+            max_bytes: 16 * 1024 * 1024,
+            ..LottieCacheConfig::default()
+        },
+    );
+
+    let j1 = make_box_json("One", 40);
+    let j2 = make_box_json("Two", 50);
+    let j3 = make_box_json("Three", 60);
+
+    let h1 = cache.load(j1.as_bytes());
+    assert!(h1.wait().is_ok());
+    let h2 = cache.load(j2.as_bytes());
+    assert!(h2.wait().is_ok());
+    assert_eq!(cache.len(), 2);
+
+    // Touch h1 so h2 becomes the LRU victim.
+    let h1_hit = cache.load(j1.as_bytes());
+    assert!(Arc::ptr_eq(h1.state(), h1_hit.state()));
+    let id2 = h2.id();
+    drop(h2);
+    drop(h1_hit);
+
+    let h3 = cache.load(j3.as_bytes());
+    assert!(h3.wait().is_ok());
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.stats().evictions, 1);
+
+    // h1 is still retained in LRU; h2 was evicted and dropped so reloading creates a new State.
+    let h1_again = cache.load(j1.as_bytes());
+    assert!(Arc::ptr_eq(h1.state(), h1_again.state()));
+    let h2_reloaded = cache.load(j2.as_bytes());
+    assert_eq!(h2_reloaded.id(), id2);
+    assert!(cache.stats().misses >= 4, "evicted h2 must be re-parsed as a miss");
+
+    // 2. max_bytes budget caps retained bytes and shrinks immediately on set_budget.
+    let one_bytes = h1.estimated_bytes();
+    assert!(one_bytes > 0);
+    cache.set_budget(64, one_bytes);
+    assert!(cache.cached_bytes() <= one_bytes);
+    assert!(cache.len() <= 1);
+
+    // Item larger than max_bytes still loads cleanly without blowing the LRU budget.
+    cache.set_budget(64, 1);
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.cached_bytes(), 0);
+    let big = cache.load(MOVING_RECT_JSON.as_bytes());
+    assert!(big.wait().is_ok());
+    assert_eq!(cache.len(), 0, "oversized entry must not be retained in LRU");
+}
+
+#[test]
+fn dropped_pending_handle_cancels_without_waking() {
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let cache = LottieCache::new(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+
+    let (gate_tx, gate_rx) = mpsc::channel();
+    let pending = cache.load_gated([77u8; 32], MOVING_RECT_JSON.as_bytes(), gate_rx);
+    assert!(pending.is_pending());
+    drop(pending);
+    gate_tx.send(()).expect("release worker");
+
+    // Queue a second load to flush the worker pool cleanly, then check wakes == 1 (only second).
+    let live = cache.load(MOVING_RECT_JSON.as_bytes());
+    assert!(live.wait().is_ok());
+    assert_eq!(
+        wakes.load(Ordering::SeqCst),
+        1,
+        "dropped pending handle must not fire waker"
+    );
+}
+
+#[test]
+fn waker_runs_unlocked_and_recovers_from_poisoned_cache_mutex() {
+    let slot: Arc<OnceLock<Arc<LottieCache>>> = Arc::new(OnceLock::new());
+    let slot_waker = Arc::clone(&slot);
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let unlocked_waker = Arc::clone(&unlocked);
+
+    let cache = Arc::new(LottieCache::new(Arc::new(move || {
+        if let Some(c) = slot_waker.get()
+            && !matches!(c.inner.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+        {
+            unlocked_waker.store(true, Ordering::SeqCst);
+        }
+    })));
+    assert!(slot.set(Arc::clone(&cache)).is_ok());
+
+    let to_poison = Arc::clone(&cache);
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = to_poison.inner.lock().unwrap();
+        panic!("poison LottieCache::inner");
+    }));
+    assert!(poisoned.is_err());
+
+    let h = cache.load(MOVING_RECT_JSON.as_bytes());
+    assert!(h.wait().is_ok());
+    assert!(unlocked.load(Ordering::SeqCst), "waker must run with cache mutex unlocked");
+}
+
+#[test]
+fn file_and_url_loading_and_ssrf_scheme_security_policy() {
+    let dir = std::env::temp_dir().join(format!("rune-lottie-url-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let json_path = dir.join("sample.json");
+    std::fs::write(&json_path, MOVING_RECT_JSON).expect("write json");
+
+    let cache = LottieCache::new(Arc::new(|| {}));
+
+    // Load from filesystem via `file` and `url`.
+    let by_file = cache.file(&json_path);
+    assert_eq!(by_file.wait().expect("file load").name(), Some("Moving Rect"));
+    let by_path_url = cache.url(json_path.to_str().unwrap());
+    assert_eq!(by_path_url.wait().expect("path url").name(), Some("Moving Rect"));
+    #[cfg(not(windows))]
+    {
+        let file_uri = format!("file://{}", json_path.display());
+        assert_eq!(cache.url(&file_uri).wait().expect("file:// url").name(), Some("Moving Rect"));
+    }
+
+    // Strict SSRF & scheme rejection (fetcher must NEVER be invoked for blocked URLs).
+    let strict = LottieUrlPolicy::strict();
+    let blocked_urls = [
+        "",
+        "http://example.com/a.lottie",
+        "javascript:alert(1)",
+        "data:application/json;base64,e30=",
+        "ftp://example.com/a.lottie",
+        "gopher://127.0.0.1:70/",
+        "blob:https://example.com/123",
+        "https://localhost/a.lottie",
+        "https://sub.localhost/a.lottie",
+        "https://127.0.0.1/a.lottie",
+        "https://127.1/a.lottie",
+        "https://2130706433/a.lottie",
+        "https://0x7f000001/a.lottie",
+        "https://10.0.0.1/a.lottie",
+        "https://172.16.0.1/a.lottie",
+        "https://192.168.1.1/a.lottie",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://100.64.0.1/a.lottie",
+        "https://[::1]/a.lottie",
+        "https://[::ffff:127.0.0.1]/a.lottie",
+        "https://[::ffff:169.254.169.254]/a.lottie",
+        "https://[fe80::1]/a.lottie",
+        "https://[fc00::1]/a.lottie",
+        "https://metadata.google.internal/a.lottie",
+        "https://user:pass@cdn.example.com/a.lottie",
+        "//cdn.example.com/a.lottie",
+        "../secret.lottie",
+        "assets/../../etc/passwd",
+        "https://cdn.example.com/a.lottie\r\nX-Inject: 1",
+    ];
+
+    for bad in blocked_urls {
+        let called = Arc::new(AtomicBool::new(false));
+        let called_cb = Arc::clone(&called);
+        let h = cache.load_url_with_fetcher(bad, None, &strict, move |_| {
+            called_cb.store(true, Ordering::SeqCst);
+            Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+        });
+        assert!(
+            matches!(h.error(), Some(LottieError::UrlRejected(_))),
+            "expected UrlRejected for {bad:?}, got {:?}",
+            h.error()
+        );
+        assert!(!called.load(Ordering::SeqCst), "fetcher must not run for blocked URL {bad:?}");
+    }
+
+    // Valid public HTTPS URL passes policy and invokes fetcher once.
+    let fetch_hits = Arc::new(AtomicUsize::new(0));
+    let fh1 = Arc::clone(&fetch_hits);
+    let ok_policy = LottieUrlPolicy::https_only().with_allowed_hosts(["cdn.example.com"]);
+    let remote = cache.load_url_with_fetcher(
+        "https://cdn.example.com/anim/hero.json",
+        None,
+        &ok_policy,
+        move |_| {
+            fh1.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::from(MOVING_RECT_JSON.as_bytes()))
+        },
+    );
+    assert_eq!(remote.wait().expect("remote fetch").name(), Some("Moving Rect"));
+    assert_eq!(fetch_hits.load(Ordering::SeqCst), 1);
+
+    // Host outside allowlist is rejected.
+    let wrong_host = cache.load_url_with_fetcher(
+        "https://other.example.com/hero.json",
+        None,
+        &ok_policy,
+        |_| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
+    );
+    assert!(matches!(wrong_host.error(), Some(LottieError::UrlRejected(_))));
+
+    // Local dev policy explicitly permits http://127.0.0.1.
+    let dev_policy = LottieUrlPolicy::allow_local_dev();
+    let local_dev = cache.load_url_with_fetcher(
+        "http://127.0.0.1:8080/dev.json",
+        None,
+        &dev_policy,
+        |_| Ok(Arc::from(MOVING_RECT_JSON.as_bytes())),
+    );
+    assert_eq!(local_dev.wait().expect("local dev").name(), Some("Moving Rect"));
+
+    // Tight limits on load_with_limits never poison a full-budget load of the same bytes.
+    let tight = DotLottieLimits {
+        lottie: rune_core::LottieLimits { max_bytes: 16, ..rune_core::LottieLimits::default() },
+        ..DotLottieLimits::default()
+    };
+    let rejected = cache.load_with_limits(MOVING_RECT_JSON.as_bytes(), tight);
+    assert!(matches!(rejected.wait(), Err(LottieError::InputTooLarge { .. })));
+    let full = cache.load(MOVING_RECT_JSON.as_bytes());
+    assert!(full.wait().is_ok());
+
+    // Enforce image_limits on embedded image decode.
+    let tiny_img_cache = LottieCache::with_config(
+        Arc::new(|| {}),
+        LottieCacheConfig {
+            image_limits: ImageLimits::new().with_max_side(2),
+            ..LottieCacheConfig::default()
+        },
+    );
+    let big_png = make_png(8, 8, [255, 0, 0, 255]);
+    let manifest = r##"{"version":"2","animations":[{"id":"a"}]}"##;
+    let img_json = r##"{"w":64,"h":64,"fr":60,"ip":0,"op":10,"assets":[{"id":"big","w":8,"h":8,"u":"i/","p":"big.png","e":0}],"layers":[]}"##;
+    let img_zip = build_stored_zip(&[
+        ("manifest.json", manifest.as_bytes()),
+        ("a/a.json", img_json.as_bytes()),
+        ("i/big.png", &big_png),
+    ]);
+    let h_img_lim = tiny_img_cache.load(&img_zip[..]);
+    assert!(h_img_lim.wait().is_ok());
+    let big_img = h_img_lim.image("big").expect("image handle present");
+    assert!(big_img.wait().is_err(), "8x8 embedded PNG must be rejected by max_side(2)");
+
+    std::fs::remove_dir_all(&dir).ok();
+}

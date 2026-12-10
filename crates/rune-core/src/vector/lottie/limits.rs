@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::shape::Shape;
 
+use super::dotlottie::LottieImageAsset;
 use super::lower::parse_lottie_slice;
 use super::super::scene::{VectorFit, VectorScene};
 
@@ -95,6 +96,28 @@ pub enum LottieError {
     VertexLimitExceeded { max: usize },
     /// Precomp expansion exceeded [`LottieLimits::max_precomp_depth`] or formed a cycle.
     PrecompDepthExceeded { max: usize },
+    /// Malformed or unsupported `.lottie` ZIP archive structure, CRC, or compression.
+    InvalidArchive(String),
+    /// Archive entry or asset path attempted traversal (`..`, absolute path, symlink, etc.).
+    ArchivePathTraversal(String),
+    /// Archive entry count exceeded [`DotLottieLimits::max_entries`](super::DotLottieLimits::max_entries).
+    ArchiveEntryLimitExceeded { count: usize, max: usize },
+    /// Archive compressed or decompressed byte count exceeded configured limits.
+    ArchiveSizeLimitExceeded { bytes: usize, max: usize },
+    /// Archive entry inflation ratio exceeded [`DotLottieLimits::max_compression_ratio`](super::DotLottieLimits::max_compression_ratio).
+    ArchiveCompressionRatioExceeded { compressed: usize, decompressed: usize, max_ratio: usize },
+    /// Missing or invalid `manifest.json` inside a `.lottie` archive.
+    InvalidManifest(String),
+    /// Requested animation id was not found in the `.lottie` archive.
+    AnimationNotFound(String),
+    /// Embedded or inline image asset count or byte size exceeded configured limits.
+    ImageAssetLimitExceeded { max: usize },
+    /// Filesystem or byte-source I/O failure while loading a Lottie file.
+    Io(String),
+    /// URL rejected by scheme, SSRF, host allowlist, or platform fetch policy.
+    UrlRejected(String),
+    /// Async or background load was cancelled because all handles were dropped.
+    Cancelled,
 }
 
 impl fmt::Display for LottieError {
@@ -133,6 +156,28 @@ impl fmt::Display for LottieError {
             Self::PrecompDepthExceeded { max } => {
                 write!(f, "lottie precomp nesting exceeded limit ({max}) or cycled")
             }
+            Self::InvalidArchive(msg) => write!(f, "invalid .lottie archive: {msg}"),
+            Self::ArchivePathTraversal(msg) => write!(f, "unsafe .lottie path: {msg}"),
+            Self::ArchiveEntryLimitExceeded { count, max } => {
+                write!(f, ".lottie archive entry count ({count}) exceeded limit ({max})")
+            }
+            Self::ArchiveSizeLimitExceeded { bytes, max } => {
+                write!(f, ".lottie archive size ({bytes} bytes) exceeded limit ({max})")
+            }
+            Self::ArchiveCompressionRatioExceeded { compressed, decompressed, max_ratio } => {
+                write!(
+                    f,
+                    ".lottie entry inflation ratio ({decompressed}/{compressed}) exceeded max {max_ratio}x"
+                )
+            }
+            Self::InvalidManifest(msg) => write!(f, "invalid .lottie manifest: {msg}"),
+            Self::AnimationNotFound(id) => write!(f, "animation `{id}` not found in .lottie archive"),
+            Self::ImageAssetLimitExceeded { max } => {
+                write!(f, "lottie image asset exceeded limit ({max})")
+            }
+            Self::Io(msg) => write!(f, "lottie I/O error: {msg}"),
+            Self::UrlRejected(msg) => write!(f, "lottie URL rejected: {msg}"),
+            Self::Cancelled => f.write_str("lottie load cancelled"),
         }
     }
 }
@@ -211,6 +256,8 @@ pub struct LottieAnimation {
     pub(super) scene: Arc<VectorScene>,
     pub(super) markers: Vec<LottieMarker>,
     pub(super) warnings: Vec<LottieWarning>,
+    pub(super) image_assets: Vec<LottieImageAsset>,
+    pub(super) estimated_bytes: usize,
 }
 
 impl LottieAnimation {
@@ -330,6 +377,24 @@ impl LottieAnimation {
     #[inline]
     pub fn warnings(&self) -> &[LottieWarning] {
         &self.warnings
+    }
+
+    /// Raster image assets declared in the composition's `assets[]` array, including inline
+    /// `data:` base64 images, `.lottie` archive images, and externally resolved assets.
+    #[inline]
+    pub fn image_assets(&self) -> &[LottieImageAsset] {
+        &self.image_assets
+    }
+
+    /// Looks up a declared raster image asset by exact Bodymovin asset `id`.
+    pub fn image_asset(&self, id: &str) -> Option<&LottieImageAsset> {
+        self.image_assets.iter().find(|a| a.id == id)
+    }
+
+    /// Deterministic estimate of retained CPU memory bytes for bounded cache accounting.
+    #[inline]
+    pub const fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
     }
 
     /// Samples the animation at `time_secs` into a freshly allocated [`Shape`] carrying `view_box`.

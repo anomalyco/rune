@@ -206,3 +206,38 @@ fn lottie_element_a11y_live_playback_reduced_motion_and_size_invariants() {
         .any(|(_, n)| n.author_id() == Some("deco"));
     assert!(!in_a11y, "a11y_hidden decorative lottie must be excluded from a11y tree");
 }
+
+#[test]
+fn lottie_cache_loads_cached_animation_into_runtime_and_keeps_size_invariants() {
+    assert_eq!(std::mem::size_of::<El>(), 192, "El must remain 192 bytes");
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 192, "Node must remain 192 bytes");
+    assert!(
+        std::mem::size_of::<Tx>() <= 400,
+        "Tx must remain <= 400 bytes, got {}",
+        std::mem::size_of::<Tx>()
+    );
+
+    let cache = crate::LottieCache::new(Arc::new(|| {}));
+    let first = cache.load_asset("demo/spinner", LOTTIE_SAMPLE_JSON.as_bytes());
+    let second = cache.load_asset("demo/spinner", b"cached-hit".as_slice());
+    assert_eq!(first.id(), second.id());
+
+    let anim = first.wait().expect("cached lottie load");
+    let anim2 = second.wait().expect("second handle");
+    assert!(Arc::ptr_eq(&anim, &anim2), "shared parse across handles");
+
+    let ctrl = first.control().expect("control from ready Lottie");
+    let _step = ctrl.step(0.0, false, true);
+
+    let mut rt = Runtime::new(
+        ctrl,
+        |c: &crate::LottieControl, _: &mut Cx<crate::LottieControl>| {
+            crate::lottie_fit(c, VectorFit::Contain).size(100.0, 100.0)
+        },
+        (100.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    let _frame = rt.frame(0.0);
+    assert!(!rt.instances.is_empty(), "cached Lottie renders through lottie_fit");
+}
