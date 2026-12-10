@@ -13,22 +13,22 @@ const MAX_GLYPH_SCALE: f32 = 100.0;
 const MIN_GLYPH_SCALE: f32 = 0.01;
 
 #[derive(Debug, Clone)]
-pub(super) struct DisplayList {
+pub(super) struct DisplayList<'a> {
     pub(super) width: f32,
     pub(super) height: f32,
     pub(super) depth: f32,
-    pub(super) items: Vec<DisplayItem>,
+    pub(super) items: Vec<DisplayItem<'a>>,
 }
 
 #[derive(Debug, Clone)]
-pub(super) enum DisplayItem {
+pub(super) enum DisplayItem<'a> {
     Glyph {
         x: f32,
         y: f32,
         scale: f32,
         char_code: u32,
         color: [u8; 4],
-        font: String,
+        font: &'a str,
     },
     Line {
         x: f32,
@@ -113,7 +113,7 @@ impl<'a> Cursor<'a> {
 
 /// Decodes and validates an untrusted `RM01` byte slice from the math guest.
 /// Returns `None` on any framing error, trailing garbage, out-of-range coordinate, or cap breach.
-pub(super) fn decode(bytes: &[u8]) -> Option<DisplayList> {
+pub(super) fn decode(bytes: &[u8]) -> Option<DisplayList<'_>> {
     if bytes.len() < 20 || bytes.len() > MAX_WIRE_BYTES {
         return None;
     }
@@ -154,7 +154,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DisplayList> {
                 if !name_bytes.iter().all(|b| b.is_ascii_graphic()) {
                     return None;
                 }
-                let font = std::str::from_utf8(name_bytes).ok()?.to_owned();
+                let font = std::str::from_utf8(name_bytes).ok()?;
                 items.push(DisplayItem::Glyph { x, y, scale, char_code, color, font });
             }
             1 => {

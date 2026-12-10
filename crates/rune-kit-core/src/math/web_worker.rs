@@ -85,7 +85,7 @@ struct Live {
 #[derive(Default)]
 struct WebSandbox {
     machine: Machine<Job>,
-    wasm_bytes: Option<Vec<u8>>,
+    wasm_bytes: Option<Box<[u8]>>,
     live: Option<Live>,
 }
 
@@ -150,19 +150,15 @@ fn kill(st: &mut WebSandbox, id: Attempt) {
 /// Makes worker `id` and sends it the module; false when any step fails.
 fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> bool {
     let mut st = cell.borrow_mut();
-    let wasm = match &st.wasm_bytes {
-        Some(b) => b.clone(),
-        None => {
-            let Ok(b) = miniz_oxide::inflate::decompress_to_vec_with_limit(
-                RATEX_WASM_DEFLATE,
-                MAX_WASM_INFLATE_BYTES,
-            ) else {
-                return false;
-            };
-            st.wasm_bytes = Some(b.clone());
-            b
-        }
-    };
+    if st.wasm_bytes.is_none() {
+        let Ok(b) = miniz_oxide::inflate::decompress_to_vec_with_limit(
+            RATEX_WASM_DEFLATE,
+            MAX_WASM_INFLATE_BYTES,
+        ) else {
+            return false;
+        };
+        st.wasm_bytes = Some(b.into_boxed_slice());
+    }
     let parts = Array::new();
     parts.push(&JsValue::from_str(WORKER_JS));
     let bag = BlobPropertyBag::new();
@@ -194,7 +190,12 @@ fn spawn(cell: &Rc<RefCell<WebSandbox>>, id: Attempt) -> bool {
 
     let init = Object::new();
     Reflect::set(&init, &JsValue::from_str("kind"), &JsValue::from_str("init")).ok();
-    let buf = Uint8Array::from(wasm.as_slice()).buffer();
+    let Some(wasm) = st.wasm_bytes.as_deref() else {
+        worker.terminate();
+        Url::revoke_object_url(&url).ok();
+        return false;
+    };
+    let buf = Uint8Array::from(wasm).buffer();
     Reflect::set(&init, &JsValue::from_str("wasm"), &buf).ok();
     let transfer = Array::new();
     transfer.push(&buf);

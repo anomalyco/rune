@@ -137,7 +137,7 @@ impl Renderer<'_> {
             && self.link_keys.link_favicon.is_none()
             && self.s.link_icon.is_some()
             && let Some(host) = link_icon::link_host(url)
-            && host != "github.com"
+            && !host.eq_ignore_ascii_case("github.com")
             && let Some((fav, _)) = &self.link_favicon
         {
             match fav(url) {
@@ -389,7 +389,7 @@ impl Renderer<'_> {
 
     pub(in crate::markdown) fn table_row_width_key(
         &self, cells: &[Inline], pre: Option<&PreRow>, (n, is_head, cell_color): (usize, bool, Color),
-        fkey: &(u32, u32, u32, u32, String), inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
+        fkey: TextStyle, inline_code_key: (u32, u32, u32, u32, bool, Family), epoch: u64,
     ) -> (u64, u64) {
         let mut h = PairHasher::new();
         (

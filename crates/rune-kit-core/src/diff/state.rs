@@ -103,6 +103,16 @@ pub enum Expand {
     All,
 }
 
+impl Expand {
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Expand::Up => "Up",
+            Expand::Down => "Down",
+            Expand::All => "All",
+        }
+    }
+}
+
 /// Lines one expand step reveals.
 pub const EXPAND_STEP: u32 = 20;
 

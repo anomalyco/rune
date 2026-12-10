@@ -498,8 +498,16 @@ impl Lexers {
                     || rune::is_live_commit(s.commit)
             });
         }
-        while self.streams.len() > MAX_STREAMS || (self.streams.len() > 1 && self.stream_bytes() > STREAM_CACHE_BYTES) {
-            self.streams.remove(0);
+        let mut bytes = self.stream_bytes();
+        let mut evict_n = 0usize;
+        while self.streams.len() - evict_n > MAX_STREAMS
+            || (self.streams.len() - evict_n > 1 && bytes > STREAM_CACHE_BYTES)
+        {
+            bytes = bytes.saturating_sub(self.streams[evict_n].bytes());
+            evict_n += 1;
+        }
+        if evict_n > 0 {
+            self.streams.drain(..evict_n);
         }
         self.sync_gauge();
     }

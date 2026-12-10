@@ -233,11 +233,11 @@ impl View {
         if self.touch_select_code {
             box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
-        let mut code = self.bind.bind_code_hover(
-            box_el.child(t),
-            side,
-            format!("{row_key}.{}", side as u8),
-        );
+        let mut hover_key = String::with_capacity(row_key.len() + 2);
+        hover_key.push_str(row_key);
+        hover_key.push('.');
+        hover_key.push((b'0' + side as u8) as char);
+        let mut code = self.bind.bind_code_hover(box_el.child(t), side, hover_key);
         if c.no_newline {
             let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);
             if split_unwrapped {

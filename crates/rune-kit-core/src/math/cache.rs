@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use rune::Color;
 
-use super::{MathKey, RenderedMath};
+use super::{BorrowedMathKey, MathKey, MathKeyRef, MathStatus, RenderedMath};
 
 /// Rust-heap breakdown gauge for math rendering: cached RGBA bitmaps, live native `wasmi`
 /// sandbox bytes (compiled module + guest linear memory), and the inflated KaTeX font pack.
@@ -133,25 +133,52 @@ impl Default for MathCache {
 }
 
 impl MathCache {
+    /// Looks up `lookup` without allocating an `Arc<str>`, updates `used`, and promotes ready
+    /// entries to most recently used in one table lookup.
+    pub(super) fn hit_borrowed(&mut self, lookup: &BorrowedMathKey<'_>, commit: u64) -> Option<MathStatus> {
+        let MathCache { entries, order, .. } = self;
+        let c = entries.get_mut(lookup as &dyn MathKeyRef)?;
+        c.used = commit;
+        let status = match &c.entry {
+            CacheEntry::Ready(r) => MathStatus::Ready(r.clone()),
+            CacheEntry::Pending => MathStatus::Pending,
+            CacheEntry::Failed => MathStatus::Failed,
+        };
+        if matches!(status, MathStatus::Ready(_)) {
+            c.tick = order.move_to(c.tick, || lookup.to_owned_key());
+        }
+        Some(status)
+    }
+
     /// Marks `key` most recently used.
+    #[cfg(test)]
     pub(super) fn touch(&mut self, key: &MathKey) {
         let Some(c) = self.entries.get_mut(key) else { return };
         c.tick = self.order.move_to(c.tick, || (*key).clone());
     }
 
-    pub(super) fn remove_entry(&mut self, key: &MathKey) {
-        let Some(c) = self.entries.remove(key) else { return };
+    fn take_entry(&mut self, key: &MathKey) -> Option<RenderedMath> {
+        let c = self.entries.remove(key)?;
         let _ = self.order.remove(c.tick);
         if let CacheEntry::Ready(r) = c.entry {
             self.total_bytes = self.total_bytes.saturating_sub(r.byte_len);
-            self.gauge.set(self.total_bytes);
             if let Some(count) = self.rendered_srcs.get_mut(&key.src) {
                 *count = count.saturating_sub(1);
                 if *count == 0 {
                     self.rendered_srcs.remove(&key.src);
                 }
             }
+            return Some(r);
         }
+        None
+    }
+
+    pub(super) fn remove_entry(&mut self, key: &MathKey) {
+        let dropped = self.take_entry(key);
+        if dropped.is_some() {
+            self.gauge.set(self.total_bytes);
+        }
+        drop(dropped);
     }
 
     /// Whether `key` may go to make room: not still rendering, and neither drawn nor finished within
@@ -162,9 +189,17 @@ impl MathCache {
         self.entries.get(key).is_some_and(|c| !matches!(c.entry, CacheEntry::Pending) && c.used.saturating_add(KEEP_COMMITS) < self.commit)
     }
 
+    #[cfg(test)]
     pub(super) fn insert(&mut self, key: MathKey, entry: CacheEntry) {
+        drop(self.insert_returning_evicted(key, entry));
+    }
+
+    pub(super) fn insert_returning_evicted(&mut self, key: MathKey, entry: CacheEntry) -> Vec<RenderedMath> {
         let used = self.commit;
-        self.remove_entry(&key);
+        let mut evicted = Vec::new();
+        if let Some(prev) = self.take_entry(&key) {
+            evicted.push(prev);
+        }
         if let CacheEntry::Ready(ref r) = entry {
             self.total_bytes = self.total_bytes.saturating_add(r.byte_len);
             *self.rendered_srcs.entry(key.src.clone()).or_insert(0) += 1;
@@ -173,21 +208,35 @@ impl MathCache {
         self.entries.insert(key.clone(), Cached { entry, used, tick });
         while self.entries.len() > MAX_CACHE_ENTRIES || self.total_bytes > MAX_CACHE_BYTES {
             let Some(oldest) = self.order.iter().find(|k| **k != key && self.evictable(k)).cloned() else { break };
-            self.remove_entry(&oldest);
+            if let Some(old) = self.take_entry(&oldest) {
+                evicted.push(old);
+            }
         }
         self.gauge.set(self.total_bytes);
+        evicted
     }
 
-    pub(super) fn clear_bitmaps(&mut self) {
-        let ready_keys: Vec<MathKey> = self
-            .entries
-            .iter()
-            .filter(|(_, v)| matches!(v.entry, CacheEntry::Ready(_)))
-            .map(|(k, _)| k.clone())
-            .collect();
-        for k in &ready_keys {
-            self.remove_entry(k);
-        }
+    pub(super) fn take_bitmaps(&mut self) -> Vec<RenderedMath> {
+        let mut dropped = Vec::new();
+        let MathCache { entries, order, rendered_srcs, total_bytes, gauge, .. } = self;
+        entries.retain(|k, v| {
+            if !matches!(v.entry, CacheEntry::Ready(_)) {
+                return true;
+            }
+            let _ = order.remove(v.tick);
+            if let CacheEntry::Ready(r) = std::mem::replace(&mut v.entry, CacheEntry::Failed) {
+                *total_bytes = total_bytes.saturating_sub(r.byte_len);
+                if let Some(count) = rendered_srcs.get_mut(&k.src) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        rendered_srcs.remove(&k.src);
+                    }
+                }
+                dropped.push(r);
+            }
+            false
+        });
+        gauge.set(*total_bytes);
         let cap = (self.entries.len().saturating_mul(2)).max(8);
         if self.entries.capacity() > cap {
             self.entries.shrink_to(cap);
@@ -196,6 +245,12 @@ impl MathCache {
         if self.rendered_srcs.capacity() > src_cap {
             self.rendered_srcs.shrink_to(src_cap);
         }
+        dropped
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_bitmaps(&mut self) {
+        drop(self.take_bitmaps());
     }
 
     #[cfg(test)]
@@ -262,17 +317,16 @@ impl Finished {
 
     /// Keeps only the sources `keep` says to.
     pub(super) fn retain(&mut self, keep: impl Fn(&Arc<str>) -> bool) {
-        let gone: Vec<(u64, Arc<str>)> = self
-            .order
-            .order
-            .iter()
-            .filter(|(_, s)| !keep(s))
-            .map(|(&n, s)| (n, s.clone()))
-            .collect();
-        for (at, src) in gone {
-            let _ = self.order.remove(at);
-            self.drop_src(at, &src);
-        }
+        let Finished { by_src, order, floor, bytes, .. } = self;
+        order.order.retain(|&at, src| {
+            if keep(src) {
+                return true;
+            }
+            by_src.remove(src);
+            *bytes = bytes.saturating_sub(src.len() + FINISHED_OVERHEAD);
+            *floor = (*floor).max(at);
+            false
+        });
     }
 
     fn drop_src(&mut self, at: u64, src: &Arc<str>) {

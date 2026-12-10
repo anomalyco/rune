@@ -1,6 +1,7 @@
 //! Virtual row layout, row keying, line lookup, gap discovery, and chunked syntax highlighting.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::rc::Rc;
 
 use super::prepared::{ProvidedHighlights, row_line_in};
@@ -87,7 +88,7 @@ impl DiffState {
         let key = (f as u32, side, c);
         let chunk = self.chunks.borrow().get(&key);
         let chunk = chunk.unwrap_or_else(|| {
-            let mut text = String::new();
+            let mut text = String::with_capacity(CHUNK as usize * 48);
             let mut starts = Vec::with_capacity(CHUNK as usize + 1);
             let base = c * CHUNK + 1;
             for i in 0..CHUNK {
@@ -208,9 +209,24 @@ pub(super) fn build_layout(
     only: Option<usize>,
     edit: Option<(usize, u32, u32)>,
 ) -> BuiltLayout {
-    let mut rows = Vec::new();
+    let (mut est_rows, mut est_hunks) = (0usize, 0usize);
+    for (f, file) in files.iter().enumerate() {
+        if only.is_some_and(|o| o != f) {
+            continue;
+        }
+        est_rows += 1;
+        if !ui[f].collapsed {
+            est_hunks += file.hunks.len();
+            if file.hunks.is_empty() {
+                est_rows += 1;
+            } else {
+                est_rows += file.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(est_rows);
     let mut file_rows = Vec::with_capacity(files.len());
-    let mut hunk_rows = Vec::new();
+    let mut hunk_rows = Vec::with_capacity(est_hunks);
     for (f, file) in files.iter().enumerate() {
         let fu = f as u32;
         file_rows.push(rows.len() as u32);
@@ -279,8 +295,7 @@ pub(super) fn build_layout(
             let slot = key_slot(files, r);
             let count = seen.entry(slot).or_insert(0);
             *count += 1;
-            let base = key_from_slot(slot);
-            if *count == 1 { base } else { format!("{base}#{}", *count - 1) }
+            key_from_slot(slot, *count)
         })
         .collect();
     static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -307,15 +322,32 @@ fn key_slot(files: &[FileDiff], r: Row) -> (u32, u8, u32) {
     }
 }
 
-fn key_from_slot((f, kind, n): (u32, u8, u32)) -> String {
+fn key_from_slot((f, kind, n): (u32, u8, u32), count: u32) -> String {
+    let mut out = String::with_capacity(16);
     match kind {
-        0 => format!("df{f}"),
-        1 => format!("df{f}.note"),
-        2 => format!("df{f}.g{n}"),
-        3 => format!("df{f}.c{n}"),
-        4 => format!("df{f}.o{n}"),
-        _ => format!("df{f}.n{n}"),
+        0 => {
+            write!(out, "df{f}").ok();
+        }
+        1 => {
+            write!(out, "df{f}.note").ok();
+        }
+        2 => {
+            write!(out, "df{f}.g{n}").ok();
+        }
+        3 => {
+            write!(out, "df{f}.c{n}").ok();
+        }
+        4 => {
+            write!(out, "df{f}.o{n}").ok();
+        }
+        _ => {
+            write!(out, "df{f}.n{n}").ok();
+        }
     }
+    if count > 1 {
+        write!(out, "#{}", count - 1).ok();
+    }
+    out
 }
 
 /// The unchanged ranges before each hunk of `f` and after its last (incorporating `ext_new_len`

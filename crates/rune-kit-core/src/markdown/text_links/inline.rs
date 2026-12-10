@@ -90,7 +90,7 @@ pub(super) fn link_inline(
     }
 
     let mut new_text = String::with_capacity(inl.text.len());
-    let mut edits: Vec<Edit> = Vec::new();
+    let mut edits: Vec<Edit> = Vec::with_capacity(applied.len());
     let mut added_links: Vec<(usize, usize, String)> = Vec::with_capacity(applied.len());
     let mut pos = 0usize;
     for item in applied {
@@ -141,7 +141,7 @@ fn push_link(
 }
 
 fn sync_link_order(inl: &mut Inline) {
-    inl.links.sort_by_key(|l| (l.0, l.1));
+    inl.links.sort_unstable_by_key(|l| (l.0, l.1));
     let mut k = 0;
     for sp in &mut inl.spans {
         if matches!(sp.2, Style::Link) && k < inl.links.len() {

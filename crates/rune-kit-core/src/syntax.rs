@@ -238,15 +238,15 @@ fn builtin_streaming_certified_spans(
 /// `None` for text drawn in the code's own colour (embedded code, emphasis, JSX text).
 #[cfg(feature = "syntax")]
 pub fn kind(token: Token) -> Option<Syntax> {
-    static TABLE: OnceLock<Vec<Option<Syntax>>> = OnceLock::new();
+    static TABLE: OnceLock<Box<[Option<Syntax>]>> = OnceLock::new();
     TABLE.get_or_init(|| Token::all().map(|t| resolve(t.name())).collect())[token.index()]
 }
 
 #[cfg(feature = "syntax")]
 fn resolve(mut name: &str) -> Option<Syntax> {
     loop {
-        if let Some((_, k)) = KINDS.iter().find(|(n, _)| *n == name) {
-            return *k;
+        if let Ok(idx) = KINDS.binary_search_by_key(&name, |(n, _)| *n) {
+            return KINDS[idx].1;
         }
         name = &name[..name.rfind('.')?];
     }
@@ -359,7 +359,7 @@ impl Highlighter {
         let key = hash_of((self.id, lang, code));
         if let Some(out) = CACHE.with_borrow_mut(|c| {
             c.get(&key)
-                .filter(|e| e.id == self.id && e.lang.as_deref() == lang && e.src == code)
+                .filter(|e| e.id == self.id && e.lang.as_deref() == lang && &*e.src == code)
                 .map(|e| e.out.clone())
         }) {
             return out;
@@ -370,7 +370,7 @@ impl Highlighter {
         };
         let bytes = code.len() + out.len() * size_of::<Highlight>() + 96;
         CACHE.with_borrow_mut(|c| {
-            c.insert(key, Entry { id: self.id, lang: lang.map(Into::into), src: code.to_owned(), out: out.clone() }, bytes);
+            c.insert(key, Entry { id: self.id, lang: lang.map(Into::into), src: code.into(), out: out.clone() }, bytes);
         });
         out
     }
@@ -474,7 +474,7 @@ const CACHE_BYTES: usize = 2 << 20;
 struct Entry {
     id: u64,
     lang: Option<Box<str>>,
-    src: String,
+    src: Box<str>,
     out: Rc<[Highlight]>,
 }
 
@@ -526,7 +526,7 @@ pub(crate) fn cache_contains(lang: Option<&str>, code: &str) -> bool {
     let code = &code[..coloured_len(code)];
     let key = hash_of((0u64, lang, code));
     CACHE.with_borrow(|c| {
-        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && e.src == code)
+        c.peek(&key).is_some_and(|e| e.id == 0 && e.lang.as_deref() == lang && &*e.src == code)
     })
 }
 
