@@ -167,11 +167,13 @@ impl Renderer {
         self.core.upload_images_retaining_cpu(device, queue, images);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn clear_images(&mut self) -> bool {
         self.core.clear_images()
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         self.core.prune_images(images)
@@ -418,6 +420,7 @@ impl Renderer {
     }
 
     #[doc(hidden)]
+    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn fill_drift(
         &self,
