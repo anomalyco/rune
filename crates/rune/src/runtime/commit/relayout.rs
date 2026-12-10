@@ -269,9 +269,8 @@ impl RuntimeCore {
                 #[cfg(test)]
                 force_full_solve: self.commit.reuse.force_full_remount_solve,
                 #[cfg(test)]
-                inject_mid_pass_epoch_bump: std::mem::replace(
+                inject_mid_pass_epoch_bump: std::mem::take(
                     &mut self.commit.reuse.inject_mid_pass_epoch_bump,
-                    false,
                 ),
             };
             let (mut m, text) = self.measurement(app, true);

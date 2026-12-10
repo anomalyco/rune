@@ -73,7 +73,7 @@ impl RuntimeCore {
                     i = p;
                 }
             } else {
-                let seg = rest.split('/').next().unwrap_or(rest);
+                let seg = rest.split_once('/').map_or(rest, |(head, _)| head);
                 let decoded = crate::runtime::commit::path::decode_key_segment(seg);
                 let matches = |k: &str| decoded.as_deref() == Some(k);
                 if !v.focused_row.as_deref().is_some_and(matches) {

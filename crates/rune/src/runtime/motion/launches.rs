@@ -60,14 +60,10 @@ impl Launches {
 
 impl Drop for Launches {
     fn drop(&mut self) {
-        let mut gates = Vec::new();
         for l in self.launches.drain(..) {
-            if let Some(g) = l.into_gate() {
-                gates.push(g);
+            if let Some(gate) = l.into_gate() {
+                gate.set(1.0);
             }
-        }
-        for gate in gates {
-            gate.set(1.0);
         }
     }
 }
@@ -156,6 +152,14 @@ impl Launch {
         match &self.phase {
             LaunchPhase::Waiting { gate, .. } => gate.as_ref(),
             LaunchPhase::Airborne(Airborne::Launched(flight)) => flight.gate.as_ref(),
+            LaunchPhase::Airborne(Airborne::Unclipped { .. }) => None,
+        }
+    }
+
+    fn take_gate(&mut self) -> Option<crate::Live<f32>> {
+        match &mut self.phase {
+            LaunchPhase::Waiting { gate, .. } => gate.take(),
+            LaunchPhase::Airborne(Airborne::Launched(flight)) => flight.gate.take(),
             LaunchPhase::Airborne(Airborne::Unclipped { .. }) => None,
         }
     }
@@ -349,10 +353,10 @@ impl Launches {
                     let to = flight.id;
                     self.launches.remove(at);
                     let mut dropped_gates = Vec::new();
-                    self.launches.retain(|l| {
+                    self.launches.retain_mut(|l| {
                         let drop_it = l.airborne_id() == Some(to);
-                        if drop_it && let Some(g) = l.gate() {
-                            dropped_gates.push(g.clone());
+                        if drop_it && let Some(g) = l.take_gate() {
+                            dropped_gates.push(g);
                         }
                         !drop_it
                     });
@@ -364,12 +368,14 @@ impl Launches {
             LaunchEvent::Missed { attempt, reason, tracing } => {
                 let mut released = Vec::new();
                 let mut missed_targets = Vec::new();
-                self.launches.retain(|l| {
+                self.launches.retain_mut(|l| {
                     let drop_it = l.attempt == attempt && matches!(l.phase, LaunchPhase::Waiting { .. });
-                    if drop_it && let LaunchPhase::Waiting { target, gate, .. } = &l.phase {
-                        missed_targets.push(target.clone());
-                        if let Some(g) = gate {
-                            released.push(g.clone());
+                    if drop_it && let LaunchPhase::Waiting { target, gate, .. } = &mut l.phase {
+                        if tracing {
+                            missed_targets.push(std::mem::take(target));
+                        }
+                        if let Some(g) = gate.take() {
+                            released.push(g);
                         }
                     }
                     !drop_it
@@ -402,12 +408,14 @@ impl Launches {
             LaunchEvent::Flights { flying, tracing } => {
                 let mut released = Vec::new();
                 let mut landed_targets = Vec::new();
-                self.launches.retain(|l| {
+                self.launches.retain_mut(|l| {
                     let keep = l.airborne_id().is_none_or(|id| flying.iter().any(|f| f.0 == id));
-                    if !keep && let LaunchPhase::Airborne(Airborne::Launched(f)) = &l.phase {
-                        landed_targets.push(f.target.clone());
-                        if let Some(g) = &f.gate {
-                            released.push(g.clone());
+                    if !keep && let LaunchPhase::Airborne(Airborne::Launched(f)) = &mut l.phase {
+                        if tracing {
+                            landed_targets.push(std::mem::take(&mut f.target));
+                        }
+                        if let Some(g) = f.gate.take() {
+                            released.push(g);
                         }
                     }
                     keep

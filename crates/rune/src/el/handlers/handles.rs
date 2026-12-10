@@ -269,6 +269,7 @@ impl EditLens {
     ///
     /// Panics if a fallible lens (created with [`Self::new_opt`] or [`Self::from_erased_opt`])
     /// returns `None`. Use [`Self::try_call`] when the lens may decline.
+    #[track_caller]
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         match self.try_call(state) {

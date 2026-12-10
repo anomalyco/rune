@@ -335,19 +335,72 @@ impl CutScratch {
 /// Grapheme boundaries in `content[start..end]`, omitting interior offsets of any pill so
 /// truncation and clamping keep or drop every pill (including replaced inline images) whole.
 pub(super) fn cut_bounds(content: &str, start: usize, end: usize, pills: &[crate::text::PillChip]) -> Vec<usize> {
+    let slice = &content[start..end];
+    if slice.is_ascii() {
+        let bytes = slice.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        let mut prev = 0u8;
+        if pills.is_empty() {
+            for (i, &byte) in bytes.iter().enumerate() {
+                let skip = prev == b'\r' && byte == b'\n';
+                prev = byte;
+                if !skip {
+                    out.push(start + i);
+                }
+            }
+            out.push(end);
+            return out;
+        }
+        let mut pi = pills.partition_point(|p| (p.end as usize) <= start);
+        let mut push_checked = |b: usize| {
+            while pi < pills.len() && (pills[pi].end as usize) <= b {
+                pi += 1;
+            }
+            if !(pi < pills.len() && (pills[pi].start as usize) < b && b < (pills[pi].end as usize)) {
+                out.push(b);
+            }
+        };
+        for (i, &byte) in bytes.iter().enumerate() {
+            let skip = prev == b'\r' && byte == b'\n';
+            prev = byte;
+            if !skip {
+                push_checked(start + i);
+            }
+        }
+        push_checked(end);
+        return out;
+    }
     use unicode_segmentation::UnicodeSegmentation;
-    let iter = content[start..end].grapheme_indices(true).map(|(i, _)| start + i).chain([end]);
-    if pills.is_empty() { return iter.collect(); }
-    let mut pi = 0usize;
-    iter.filter(|&b| {
-        while pi < pills.len() && (pills[pi].end as usize) <= b { pi += 1; }
-        !(pi < pills.len() && (pills[pi].start as usize) < b && b < (pills[pi].end as usize))
-    }).collect()
+    let iter = slice.grapheme_indices(true).map(|(i, _)| start + i).chain([end]);
+    let mut out = Vec::with_capacity(slice.len() / 2 + 1);
+    if pills.is_empty() {
+        out.extend(iter);
+        return out;
+    }
+    let mut pi = pills.partition_point(|p| (p.end as usize) <= start);
+    for b in iter {
+        while pi < pills.len() && (pills[pi].end as usize) <= b {
+            pi += 1;
+        }
+        if !(pi < pills.len() && (pills[pi].start as usize) < b && b < (pills[pi].end as usize)) {
+            out.push(b);
+        }
+    }
+    out
 }
 
 pub(super) fn has_pill_overlap(pills: &[crate::text::PillChip], a: usize, b: usize) -> bool {
     let i = pills.partition_point(|p| (p.end as usize) <= a);
     i < pills.len() && (pills[i].start as usize) < b
+}
+
+#[inline]
+fn is_blank_slice(s: &str) -> bool {
+    if s.is_ascii() {
+        s.bytes().all(|b| matches!(b, b' ' | b'\t'..=b'\r'))
+    } else {
+        s.chars().all(char::is_whitespace)
+    }
 }
 
 fn pill_start_before(pills: &[crate::text::PillChip], at: usize) -> usize {
@@ -423,7 +476,7 @@ pub(in crate::runtime) fn truncated(text: &mut TextSystem, spec: &TextSpec, cont
     let pills = spec.cold.pills.as_slice();
     let bounds = cut_bounds(content, 0, content.len(), pills);
     let n = bounds.len() - 1;
-    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
+    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
     let mut scratch = CutScratch::new(spec, content.len(), ellipsis_len);
     let input = spec.as_text_input_for(content, scale, false);
     let mut make = |text: &mut TextSystem, e: Elision| scratch.layout(text, spec, &input, e, ellipsis, scale, None, parley::Alignment::Start);
@@ -557,7 +610,7 @@ where
     let end = pill_end_after(pills, full.lines().nth(lines).map_or(content.len(), |l| l.text_range().end.min(content.len())), content.len());
     let bounds = cut_bounds(content, start, end, pills);
     let floor = pills.iter().filter(|p| p.end as usize <= start).map(|p| p.end as usize).max().unwrap_or(0);
-    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
+    let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
     let cut = |mut k: usize| {
         while k > 0 && blank(k - 1) { k -= 1; }
         let head = if k == 0 { floor + content[floor..start].trim_end().len() } else { bounds[k] };
@@ -622,7 +675,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, conten
             if !fits(&l0) {
                 clamp_end(text, content, pills, full, lines, max_w, ellipsis_len, &mut make)?
             } else {
-                let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
+                let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
                 let cut = |mut head: usize| {
                     while head > 0 && blank(head - 1) { head -= 1; }
                     Elision::new(bounds[head], tail_b, ellipsis_len)
@@ -654,7 +707,7 @@ pub(in crate::runtime) fn clamped(text: &mut TextSystem, spec: &TextSpec, conten
     } else {
         let bounds = cut_bounds(content, 0, content.len(), pills);
         let n = bounds.len() - 1;
-        let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && content[bounds[g]..bounds[g + 1]].chars().all(char::is_whitespace);
+        let blank = |g: usize| !has_pill_overlap(pills, bounds[g], bounds[g + 1]) && is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
         let cut = |k: usize| {
             let (mut head, tail_keep) = match spec.elide() {
                 crate::el::Elide::Middle => (k - k / 2, k / 2),
