@@ -308,7 +308,7 @@ fn code_overflows_at_streaming_prefix_memo_matches_fresh_scan_across_append_edit
         "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet short = 5;".to_owned(),
         format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n{wide_line}\nlet tail = 1;"),
         format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\n{wide_line}\nlet tail = 1;\nlet more = 2;"),
-        format!("let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet wide = \"x\";\nlet tail = 1;\nlet more = 2;"),
+        "let a = 1;\nlet b = 2;\nlet c = 3;\nlet d = 4;\nlet wide = \"x\";\nlet tail = 1;\nlet more = 2;".to_owned(),
         "let a = 1;\nlet b = 2;\n".to_owned(),
         format!("short\r\n{wide_line}\r\nend"),
         format!("short\r\nshort2\r{wide_line}"),
