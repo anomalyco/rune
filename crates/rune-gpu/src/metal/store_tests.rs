@@ -372,10 +372,11 @@ fn a_submit_after_a_reaping_write_runs_the_queued_callback() {
     assert_eq!(heard.ran(), 1, "the submit ran it");
 }
 
-/// Multi-pane frames with more than 8 dirty spans (up to `LOG = 64`) keep copying only the missed
-/// hull rather than the full buffer, and exceeding `LOG` still falls back to a full copy cleanly.
+/// Multi-pane frames with many dirty spans (up to `LOG = 256`) replay only their disjoint
+/// written bytes rather than the bounding hull or full buffer, and exceeding `LOG` falls back
+/// fail-closed to a full copy while preserving exact contents.
 #[test]
-fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
+fn log_tracks_up_to_256_dirty_spans_before_falling_back_to_full_copy() {
     use wgpu::BufferUsages as B;
     const BYTES: u64 = 4096;
     let (device, queue) = gpu();
@@ -394,9 +395,9 @@ fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
     let idx0 = queue.submit([cb0]);
     device.poll(wgpu::PollType::Wait { submission_index: Some(idx0), timeout: None }).unwrap();
 
-    // Perform 20 distinct 4-byte writes inside the first 256 bytes while current is idle, then
-    // hold current in an encoder and write 4 bytes at offset 0: swap must copy only inside [0..256),
-    // well below the full 4096-byte buffer.
+    // Perform 20 disjoint 4-byte writes spaced 8 bytes apart, then hold current in an encoder
+    // and overwrite offset 0..4: disjoint replay copies only the 19 remaining 4-byte spans
+    // (76 bytes), not the 156-byte hull or the 4096-byte buffer.
     for k in 0..20usize {
         let at = k * 8;
         let bytes = [(k as u8) + 10; 4];
@@ -410,12 +411,12 @@ fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
     model[0..4].fill(99);
     assert!(write_in_place(&source, 0, &model[0..4]));
     let copied_20 = store.copied() - copied_before;
-    assert!(copied_20 < 256, "20 dirty spans must copy only their hull, copied {copied_20} bytes");
+    assert_eq!(copied_20, 19 * 4, "20 disjoint 4-byte spans minus 0..4 must copy exactly 76 bytes");
     let idx1 = queue.submit([cb1]);
     device.poll(wgpu::PollType::Wait { submission_index: Some(idx1), timeout: None }).unwrap();
 
-    // Exceed LOG (70 writes): fallback copies the full buffer and preserves exact contents.
-    for k in 0..70usize {
+    // Exceed LOG (LOG + 6 writes): fail-closed fallback copies the full buffer minus 0..4.
+    for k in 0..(super::store::LOG + 6) {
         let at = (k * 4) % 256;
         let bytes = [(k as u8).wrapping_add(120); 4];
         model[at..at + 4].copy_from_slice(&bytes);
@@ -433,6 +434,169 @@ fn log_tracks_up_to_64_dirty_spans_before_falling_back_to_full_copy() {
     enc3.copy_buffer_to_buffer(&source, 0, &out, 0, BYTES);
     queue.submit([enc3.finish()]);
     assert_eq!(read(&device, &out), model);
+}
+
+#[test]
+fn disjoint_copy_plan_replays_only_opposite_end_writes_not_hull() {
+    use super::store::plan_missed_copies;
+    use std::collections::VecDeque;
+
+    const SIZE: u64 = 655_360;
+    let mut log = VecDeque::new();
+    log.push_back((1, 0..SIZE));
+    log.push_back((2, 12_800..12_928));
+    log.push_back((3, 614_400..614_528));
+
+    // Incoming write overwrites the first 128 B range -> only the second 128 B range copies.
+    let plan = plan_missed_copies(&log, 3, 1, SIZE, 12_800..12_928);
+    assert_eq!(plan.as_slice(), &[(614_400, 614_528)]);
+
+    // Incoming write lands at an unrelated middle offset -> both 128 B ranges copy (256 B total).
+    let plan = plan_missed_copies(&log, 3, 1, SIZE, 300_000..300_128);
+    assert_eq!(plan.as_slice(), &[(12_800, 12_928), (614_400, 614_528)]);
+
+    // Caught-up spare (held == writes) copies nothing.
+    let plan = plan_missed_copies(&log, 3, 3, SIZE, 0..128);
+    assert_eq!(plan.as_slice(), &[]);
+}
+
+#[test]
+fn disjoint_copy_plan_coalesces_overlapping_and_adjacent_and_clips_incoming() {
+    use super::store::plan_missed_copies;
+    use std::collections::VecDeque;
+
+    const SIZE: u64 = 4096;
+    let mut log = VecDeque::new();
+    log.push_back((2, 150..250));
+    log.push_back((3, 100..200));
+    log.push_back((4, 250..300)); // directly adjacent to 150..250
+    log.push_back((5, 10..20)); // unsorted earlier span
+    log.push_back((6, 50..50)); // empty write ignored
+
+    // Unclipped (empty incoming write): coalesces to [(10, 20), (100, 300)].
+    let plan = plan_missed_copies(&log, 6, 1, SIZE, 50..50);
+    assert_eq!(plan.as_slice(), &[(10, 20), (100, 300)]);
+
+    // Incoming write splits the middle of (100, 300).
+    let plan = plan_missed_copies(&log, 6, 1, SIZE, 180..220);
+    assert_eq!(plan.as_slice(), &[(10, 20), (100, 180), (220, 300)]);
+
+    // Incoming write bridges across both spans.
+    let plan = plan_missed_copies(&log, 6, 1, SIZE, 15..150);
+    assert_eq!(plan.as_slice(), &[(10, 15), (150, 300)]);
+
+    // Incoming write covers everything missed -> zero copies.
+    let plan = plan_missed_copies(&log, 6, 1, SIZE, 0..400);
+    assert_eq!(plan.as_slice(), &[]);
+}
+
+#[test]
+fn disjoint_copy_plan_handles_exact_log_capacity_split_and_overflow() {
+    use super::store::{LOG, plan_missed_copies};
+    use std::collections::VecDeque;
+
+    const SIZE: u64 = 65_536;
+    let mut log = VecDeque::with_capacity(LOG);
+    for k in 0..LOG {
+        let start = (k as u64) * 16;
+        log.push_back((k as u64 + 1, start..start + 8));
+    }
+
+    // Exact LOG disjoint spans + incoming write splitting the first span -> LOG + 1 spans.
+    let plan = plan_missed_copies(&log, LOG as u64, 0, SIZE, 2..4);
+    assert_eq!(plan.as_slice().len(), LOG + 1);
+    assert_eq!(plan.as_slice()[0], (0, 2));
+    assert_eq!(plan.as_slice()[1], (4, 8));
+    assert_eq!(plan.as_slice()[LOG], (((LOG - 1) as u64) * 16, ((LOG - 1) as u64) * 16 + 8));
+
+    // Exact LOG disjoint spans + incoming write splitting the last span -> LOG + 1 spans.
+    let last_start = ((LOG - 1) as u64) * 16;
+    let plan = plan_missed_copies(&log, LOG as u64, 0, SIZE, last_start + 2..last_start + 4);
+    assert_eq!(plan.as_slice().len(), LOG + 1);
+    assert_eq!(plan.as_slice()[LOG - 1], (last_start, last_start + 2));
+    assert_eq!(plan.as_slice()[LOG], (last_start + 4, last_start + 8));
+
+    // Wrap by 1 entry past held -> fail-closed full copy clipped by incoming write.
+    log.pop_front();
+    log.push_back((LOG as u64 + 1, 0..8));
+    let plan = plan_missed_copies(&log, LOG as u64 + 1, 0, SIZE, 100..200);
+    assert_eq!(plan.as_slice(), &[(0, 100), (200, SIZE)]);
+
+    // Fresh spare (held == u64::MAX) copies full buffer minus incoming write, or nothing on full overwrite.
+    let plan = plan_missed_copies(&log, LOG as u64 + 1, u64::MAX, SIZE, 100..200);
+    assert_eq!(plan.as_slice(), &[(0, 100), (200, SIZE)]);
+    let plan = plan_missed_copies(&log, LOG as u64 + 1, u64::MAX, SIZE, 0..SIZE);
+    assert_eq!(plan.as_slice(), &[]);
+}
+
+/// Two small 128 B updates at opposite ends of a 512 KiB buffer replay only the disjoint written
+/// spans (<= 256 B, not the 500 KiB convex hull) across both double- and triple-buffered slot
+/// rotations, with bit-identical GPU readback on every frame.
+#[test]
+fn opposite_end_writes_copy_only_disjoint_bytes_across_double_and_triple_buffering() {
+    use std::collections::VecDeque;
+    use wgpu::BufferUsages as B;
+
+    const SIZE: usize = 512 * 1024;
+    const SPAN: usize = 128;
+    const LO: usize = 0;
+    const HI: usize = 500_000;
+    const MID: usize = 250_000;
+    const FRAMES: usize = 6;
+
+    let (device, queue) = gpu();
+    for depth in [1usize, 2usize] {
+        let source = buffer(&device, SIZE as u64, B::COPY_SRC | B::COPY_DST);
+        let out = buffer(&device, (SIZE * FRAMES) as u64, B::COPY_DST | B::MAP_READ);
+        let store = &source.as_custom::<MetalBuffer>().unwrap().store;
+
+        let mut model: Vec<u8> = (0..SIZE).map(|i| ((i / 128).wrapping_mul(31) ^ i) as u8).collect();
+        assert!(write_in_place(&source, 0, &model));
+
+        let mut in_flight: VecDeque<wgpu::CommandBuffer> = VecDeque::new();
+        let mut expected: Vec<Vec<u8>> = Vec::with_capacity(FRAMES);
+        for frame in 0..FRAMES {
+            let copied_before = store.copied();
+            if frame == FRAMES - 1 {
+                // Unrelated third 128 B write forces replaying both missed opposite-end spans.
+                let mid = [(frame as u8).wrapping_mul(17) ^ 0x5A; SPAN];
+                model[MID..MID + SPAN].copy_from_slice(&mid);
+                assert!(write_in_place(&source, MID as u64, &mid));
+            } else {
+                let lo = [(frame as u8).wrapping_mul(13) + 1; SPAN];
+                let hi = [(frame as u8).wrapping_mul(29) + 2; SPAN];
+                model[LO..LO + SPAN].copy_from_slice(&lo);
+                assert!(write_in_place(&source, LO as u64, &lo));
+                model[HI..HI + SPAN].copy_from_slice(&hi);
+                assert!(write_in_place(&source, HI as u64, &hi));
+            }
+            let copied_delta = store.copied() - copied_before;
+            if frame > depth {
+                let limit = if frame == FRAMES - 1 { (SPAN * 2) as u64 } else { SPAN as u64 };
+                assert_eq!(
+                    copied_delta, limit,
+                    "depth {depth} frame {frame}: expected {limit} disjoint bytes copied, got {copied_delta}"
+                );
+            }
+            expected.push(model.clone());
+
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&source, 0, &out, (frame * SIZE) as u64, SIZE as u64);
+            in_flight.push_back(enc.finish());
+            if in_flight.len() > depth {
+                let oldest = in_flight.pop_front().expect("in-flight command buffer");
+                let idx = queue.submit([oldest]);
+                device.poll(wgpu::PollType::Wait { submission_index: Some(idx), timeout: None }).unwrap();
+            }
+        }
+        assert_eq!(swaps(&source).0, depth, "depth {depth} retains {depth} warm spare(s)");
+        queue.submit(in_flight);
+        let got = read(&device, &out);
+        for (frame, want) in expected.iter().enumerate() {
+            let slice = &got[frame * SIZE..(frame + 1) * SIZE];
+            assert_eq!(slice, want.as_slice(), "depth {depth} frame {frame} bytes must match");
+        }
+    }
 }
 
 /// Idle buffer spares stay warm within `SPARE_IDLE_COOLDOWN` (avoiding thrashing on

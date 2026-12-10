@@ -11,13 +11,19 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::msg_send;
+#[cfg(target_os = "macos")]
+use objc2::rc::Weak;
 use objc2::rc::{Retained, autoreleasepool};
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::runtime::{NSObject, NSObjectProtocol};
+#[cfg(target_os = "macos")]
+use objc2::runtime::ProtocolObject;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use objc2::sel;
 use objc2_core_foundation::{CFRetained, CGSize};
 use objc2_core_graphics::CGColorSpace;
+#[cfg(target_os = "macos")]
+use objc2_quartz_core::CALayerDelegate;
 use objc2_quartz_core::{CALayer, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 use raw_window_metal::Layer;
@@ -64,12 +70,38 @@ impl std::fmt::Debug for ConfiguredSurface {
     }
 }
 
+/// Zeroing Objective-C weak references to a shallow (depth 0 or depth 1) hosting delegate and
+/// `NSWindow` for a macOS `MetalSurface`. Steady-state `get_current_texture` calls validate
+/// superlayer, delegate, and window identity directly without `respondsToSelector:` or ancestor
+/// walks while immediately detecting reparenting, delegate swaps, view-to-window moves, and frees.
+#[cfg(target_os = "macos")]
+struct CachedWindow {
+    /// `None` for a detached depth-0 host directly on `MetalSurface::layer`; `Some` when `layer`
+    /// has no delegate and the hosting delegate sits on `layer.superlayer()` (depth 1).
+    superlayer: Option<Weak<CALayer>>,
+    delegate: Weak<ProtocolObject<dyn CALayerDelegate>>,
+    window: Weak<NSObject>,
+    responds_occlusion: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Debug for CachedWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedWindow")
+            .field("has_superlayer", &self.superlayer.is_some())
+            .field("responds_occlusion", &self.responds_occlusion)
+            .finish()
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MetalSurface {
     id: u64,
     layer: Retained<CAMetalLayer>,
     configured: Mutex<Option<ConfiguredSurface>>,
     pace_wake: Mutex<Option<PaceWake>>,
+    #[cfg(target_os = "macos")]
+    window_cache: Mutex<Option<CachedWindow>>,
     last_timeout: AtomicU8,
     wake_armed: AtomicBool,
 }
@@ -77,6 +109,10 @@ pub(crate) struct MetalSurface {
 impl Drop for MetalSurface {
     fn drop(&mut self) {
         *self.pace_wake.get_mut() = None;
+        #[cfg(target_os = "macos")]
+        {
+            *self.window_cache.get_mut() = None;
+        }
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
         if let Some(cfg) = self.configured.get_mut().take() {
@@ -126,6 +162,8 @@ pub(super) unsafe fn create(target: wgpu::SurfaceTargetUnsafe) -> DispatchSurfac
         layer,
         configured: Mutex::new(None),
         pace_wake: Mutex::new(None),
+        #[cfg(target_os = "macos")]
+        window_cache: Mutex::new(None),
         last_timeout: AtomicU8::new(TIMEOUT_NONE),
         wake_armed: AtomicBool::new(false),
     })
@@ -157,6 +195,62 @@ impl MetalSurface {
         self.wake_armed.store(true, Ordering::Release);
         shared.arm_pace_wake(self.id, target, wake);
     }
+
+    /// Whether the window hosting this surface's layer is fully covered or hidden, where
+    /// `nextDrawable` would wait out its timeout for a vsync that never comes. On iOS the host
+    /// stops its display link while the app is in the background, so there is nothing to check.
+    #[cfg(target_os = "macos")]
+    fn is_occluded(&self) -> bool {
+        let Some(_mtm) = occlusion_main_thread() else {
+            return false;
+        };
+        // SAFETY: `_mtm` proves main-thread access for AppKit views and windows.
+        unsafe { self.is_occluded_on_main() }
+    }
+
+    /// Cached occlusion check running inside a single autorelease pool.
+    ///
+    /// # Safety
+    /// Caller must hold main-thread access for real AppKit views/windows (or thread-safe test doubles).
+    #[cfg(target_os = "macos")]
+    unsafe fn is_occluded_on_main(&self) -> bool {
+        autoreleasepool(|_| {
+            let snapshot = {
+                let guard = self.window_cache.lock();
+                guard.as_ref().map(|c| (c.superlayer.as_ref().map(Weak::load), c.delegate.load(), c.window.load(), c.responds_occlusion))
+            };
+            if let Some((cached_sl, Some(cached_del), Some(cached_win), responds_occ)) = snapshot {
+                let cur_del = match cached_sl {
+                    Some(Some(exp_sl)) if self.layer.delegate().is_none() => self
+                        .layer
+                        .superlayer()
+                        .filter(|sl| same_obj(sl, &exp_sl))
+                        .and_then(|sl| sl.delegate()),
+                    Some(_) => None,
+                    None => self.layer.superlayer().is_none().then(|| self.layer.delegate()).flatten(),
+                };
+                if let Some(cur_del) = cur_del && same_obj(&cur_del, &cached_del) {
+                    // SAFETY: `cur_del` matches `cached_del` (`window` selector verified on insert); main-thread gated.
+                    let cur_win: Option<Retained<NSObject>> = unsafe { msg_send![&*cur_del, window] };
+                    if let Some(cur_win) = cur_win && same_obj(&cur_win, &cached_win) {
+                        // SAFETY: `responds_occ` verified on insert; caller holds main-thread access.
+                        return responds_occ && unsafe { read_ns_window_occluded_unchecked(&cur_win) };
+                    }
+                }
+            }
+
+            // SAFETY: caller holds main-thread access (or uses thread-safe test doubles).
+            let (resolved, next_cache) = unsafe { resolve_hosting_window_for_cache(&self.layer) };
+            let prev = std::mem::replace(&mut *self.window_cache.lock(), next_cache);
+            drop(prev);
+            let Some((window, responds_occ)) = resolved else { return false };
+            // SAFETY: `responds_occ` was just verified by `resolve_hosting_window_for_cache`.
+            responds_occ && unsafe { read_ns_window_occluded_unchecked(&window) }
+        })
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn is_occluded(&self) -> bool { false }
 }
 
 /// The `NSWindow` (macOS) or `UIWindow` (iOS) hosting `layer`: the first ancestor layer whose
@@ -348,37 +442,99 @@ pub(super) const fn is_occlusion_state_occluded(state: usize) -> bool {
     state & NS_WINDOW_OCCLUSION_STATE_VISIBLE == 0
 }
 
-/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double). Returns `false`
-/// (non-occluded) when the object does not answer `occlusionState`.
-///
-/// Caller must ensure AppKit main-thread access when passing a real `NSWindow`.
 #[cfg(target_os = "macos")]
-pub(super) fn read_ns_window_occluded(window: &NSObject) -> bool {
-    if !window.respondsToSelector(sel!(occlusionState)) {
-        return false;
+fn same_obj<T: objc2::Message>(a: &Retained<T>, b: &Retained<T>) -> bool {
+    std::ptr::eq(Retained::as_ptr(a), Retained::as_ptr(b))
+}
+
+/// Resolves `layer`'s hosting `NSWindow` and `occlusionState` capability, returning a
+/// [`CachedWindow`] only for shallow depth-0 (detached `layer`) or depth-1 (`layer.superlayer()`,
+/// with no delegate on `layer`) hosts.
+///
+/// # Safety
+/// Caller must hold main-thread access when `layer` is hosted by a real `NSView`/`NSWindow`.
+#[cfg(target_os = "macos")]
+unsafe fn resolve_hosting_window_for_cache(
+    layer: &CALayer,
+) -> (Option<(Retained<NSObject>, bool)>, Option<CachedWindow>) {
+    let own_delegate = layer.delegate();
+    if let Some(delegate) = &own_delegate && delegate.respondsToSelector(sel!(window)) {
+        // SAFETY: `delegate` answers `window` and caller holds main-thread access.
+        let window: Option<Retained<NSObject>> = unsafe { msg_send![&**delegate, window] };
+        let Some(window) = window else { return (None, None) };
+        let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+        let cached = layer.superlayer().is_none().then(|| CachedWindow {
+            superlayer: None, delegate: Weak::from_retained(delegate), window: Weak::from_retained(&window), responds_occlusion,
+        });
+        return (Some((window, responds_occlusion)), cached);
     }
-    // SAFETY: `window` was verified to respond to `occlusionState` (an `NSWindow` property
-    // returning `NSWindowOcclusionState`, `NSUInteger` / `usize`), and callers accessing real
-    // AppKit windows gate on `MainThreadMarker`.
+    let Some(superlayer) = layer.superlayer() else { return (None, None) };
+    if let Some(delegate) = superlayer.delegate() && delegate.respondsToSelector(sel!(window)) {
+        // SAFETY: `delegate` answers `window` and caller holds main-thread access.
+        let window: Option<Retained<NSObject>> = unsafe { msg_send![&*delegate, window] };
+        let Some(window) = window else { return (None, None) };
+        let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+        let cached = own_delegate.is_none().then(|| CachedWindow {
+            superlayer: Some(Weak::from_retained(&superlayer)), delegate: Weak::from_retained(&delegate),
+            window: Weak::from_retained(&window), responds_occlusion,
+        });
+        return (Some((window, responds_occlusion)), cached);
+    }
+    let Some(parent) = superlayer.superlayer() else { return (None, None) };
+    let Some(window) = hosting_window(&parent) else { return (None, None) };
+    let responds_occlusion = window.respondsToSelector(sel!(occlusionState));
+    (Some((window, responds_occlusion)), None)
+}
+
+/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double) already known
+/// to answer `occlusionState`.
+///
+/// # Safety
+///
+/// Caller must have verified `window.respondsToSelector(sel!(occlusionState))` and must hold
+/// `MainThreadMarker` when `window` is a real AppKit `NSWindow`.
+#[cfg(target_os = "macos")]
+unsafe fn read_ns_window_occluded_unchecked(window: &NSObject) -> bool {
+    // SAFETY: caller verified `window` responds to `occlusionState` (an `NSWindow` property
+    // returning `NSWindowOcclusionState`, `NSUInteger` / `usize`) and holds main-thread access.
     let state: usize = unsafe { msg_send![window, occlusionState] };
     is_occlusion_state_occluded(state)
 }
 
-/// Whether the window hosting `layer` is fully covered or hidden, where `nextDrawable` would
-/// wait out its timeout for a vsync that never comes. On iOS the host stops its display link
-/// while the app is in the background, so there is nothing to check.
+/// Reads `-[NSWindow occlusionState]` from a macOS `NSWindow` (or test double). Returns `false`
+/// (non-occluded) when the object does not answer `occlusionState`.
 ///
-/// AppKit's `-[NSView window]` and `-[NSWindow occlusionState]` are main-thread-only; calling
-/// off the main thread skips AppKit and returns `false` (non-occluded) after logging once.
+/// Caller must ensure AppKit main-thread access when passing a real `NSWindow`.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn read_ns_window_occluded(window: &NSObject) -> bool {
+    if !window.respondsToSelector(sel!(occlusionState)) {
+        return false;
+    }
+    // SAFETY: `window` was verified to respond to `occlusionState` above, and callers accessing
+    // real AppKit windows gate on `MainThreadMarker`.
+    unsafe { read_ns_window_occluded_unchecked(window) }
+}
+
+/// Shared main-thread witness for AppKit occlusion checks so off-thread calls log once.
 #[cfg(target_os = "macos")]
-pub(super) fn occluded(layer: &CALayer) -> bool {
+fn occlusion_main_thread() -> Option<objc2::MainThreadMarker> {
     // `NSView` and `NSWindow` are main-thread-only; off-thread access is UB.
     static WARN_ONCE: std::sync::Once = std::sync::Once::new();
-    let Some(mtm) = require_main_thread(
+    require_main_thread(
         &WARN_ONCE,
         "get_current_texture",
         "skipping AppKit occlusion check",
-    ) else {
+    )
+}
+
+/// Whether the window hosting `layer` is fully covered or hidden, where `nextDrawable` would
+/// wait out its timeout for a vsync that never comes.
+///
+/// AppKit's `-[NSView window]` and `-[NSWindow occlusionState]` are main-thread-only; calling
+/// off the main thread skips AppKit and returns `false` (non-occluded) after logging once.
+#[cfg(all(test, target_os = "macos"))]
+pub(super) fn occluded(layer: &CALayer) -> bool {
+    let Some(mtm) = occlusion_main_thread() else {
         return false;
     };
     autoreleasepool(|_| {
@@ -388,9 +544,6 @@ pub(super) fn occluded(layer: &CALayer) -> bool {
         read_ns_window_occluded(&window)
     })
 }
-
-#[cfg(not(target_os = "macos"))]
-fn occluded(_: &CALayer) -> bool { false }
 
 impl SurfaceInterface for MetalSurface {
     fn get_capabilities(&self, _: &DispatchAdapter) -> wgpu::SurfaceCapabilities {
@@ -486,6 +639,11 @@ impl SurfaceInterface for MetalSurface {
             });
             (target, action.wants_edr(), prev)
         };
+        #[cfg(target_os = "macos")]
+        {
+            let prev_window = self.window_cache.lock().take();
+            drop(prev_window);
+        }
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Release);
         if let Some(prev) = prev_configured {
@@ -530,7 +688,7 @@ impl SurfaceInterface for MetalSurface {
         let none = |status, shared| {
             (None, status, DispatchSurfaceOutputDetail::custom(MetalOutput { drawable: None, transaction: false, surface_id, shared }))
         };
-        if occluded(&self.layer) { return none(wgpu::SurfaceStatus::Occluded, shared) }
+        if self.is_occluded() { return none(wgpu::SurfaceStatus::Occluded, shared) }
         let transaction = self.layer.presentsWithTransaction();
         if let Some(shared) = &shared {
             // Drop completed `CAMetalDrawable`s before asking the layer for a new one.
@@ -579,3 +737,7 @@ impl SurfaceOutputDetailInterface for MetalOutput {
     }
     fn texture_release(&self) {}
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "surface_cache_tests.rs"]
+mod surface_cache_tests;
