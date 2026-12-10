@@ -313,7 +313,7 @@ fn place_exit_slots(
     n: usize,
     rank: &impl Fn(usize) -> (i32, u8),
 ) {
-    let mut placed: Vec<(usize, usize)> = Vec::new();
+    let mut placed: Vec<(usize, usize)> = Vec::with_capacity(tree.exit_slots.len());
     for (&exit_id, &before_id) in &tree.exit_slots {
         let Some(&e) = tree.node_index.get(&exit_id) else { continue };
         let Some(&s) = tree.node_index.get(&before_id) else { continue };

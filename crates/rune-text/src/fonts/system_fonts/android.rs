@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 use crate::fonts::fallback;
 
 mod xml;
@@ -16,8 +17,8 @@ use xml::parse_familyset;
 use super::coverage::script_tags;
 use super::installed::{RawFamily, push_weight_range, reader_sfnt_meta};
 
-const SYSTEM_CONFIG_PATHS: &[&str] = &["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];
-const SYSTEM_FONT_DIRS: &[&str] = &["/system/fonts", "/product/fonts", "/system_ext/fonts"];
+const SYSTEM_CONFIG_PATHS: [&str; 2] = ["/system/etc/font_fallback.xml", "/system/etc/fonts.xml"];
+const SYSTEM_FONT_DIRS: [&str; 3] = ["/system/fonts", "/product/fonts", "/system_ext/fonts"];
 const MAX_XML_BYTES: u64 = 4 * 1024 * 1024;
 
 static CONFIG: OnceLock<FontConfig> = OnceLock::new();
@@ -75,14 +76,13 @@ impl LangTag {
         let mut script = None;
         let mut region = None;
         for part in parts {
-            let lower = part.to_ascii_lowercase();
-            if script.is_none() && lower.len() == 4 && lower.bytes().all(|b| b.is_ascii_alphabetic()) {
-                script = Some(lower);
+            if script.is_none() && part.len() == 4 && part.bytes().all(|b| b.is_ascii_alphabetic()) {
+                script = Some(part.to_ascii_lowercase());
             } else if region.is_none()
-                && ((lower.len() == 2 && lower.bytes().all(|b| b.is_ascii_alphabetic()))
-                    || (lower.len() == 3 && lower.bytes().all(|b| b.is_ascii_digit())))
+                && ((part.len() == 2 && part.bytes().all(|b| b.is_ascii_alphabetic()))
+                    || (part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit())))
             {
-                region = Some(lower);
+                region = Some(part.to_ascii_lowercase());
             }
         }
         Some(Self { lang, script, region })
@@ -137,13 +137,24 @@ impl FontConfig {
         let parsed = parse_familyset(xml, resolve_file);
         let mut named_index: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, fam) in parsed.families.iter().enumerate() {
-            if let Some(name) = fam.name.as_deref() {
-                named_index.entry(name.to_lowercase()).or_default().push(i);
+            if let Some(name) = fam.name.as_deref()
+                && !with_lowercase(name, |k| {
+                    if let Some(list) = named_index.get_mut(k) {
+                        list.push(i);
+                        true
+                    } else {
+                        false
+                    }
+                })
+            {
+                named_index.insert(to_lowercase_owned(name), vec![i]);
             }
         }
         let mut alias_index: HashMap<String, usize> = HashMap::new();
         for (i, alias) in parsed.aliases.iter().enumerate() {
-            alias_index.entry(alias.name.to_lowercase()).or_insert(i);
+            if !with_lowercase(&alias.name, |k| alias_index.contains_key(k)) {
+                alias_index.insert(to_lowercase_owned(&alias.name), i);
+            }
         }
         Self {
             families: parsed.families,
@@ -157,25 +168,29 @@ impl FontConfig {
     /// Resolves an alias chain `name -> ... -> target`, returning the final target lowercase name
     /// and the first weight filter along the chain (with a cycle guard).
     fn resolve_alias(&self, lower_name: &str) -> Option<(String, Option<u16>)> {
-        let mut cur = lower_name.to_owned();
-        let mut weight = None;
-        let mut seen = HashSet::new();
-        let mut resolved = false;
-        for _ in 0..16 {
-            if !seen.insert(cur.clone()) {
-                return None;
-            }
+        let &first_idx = self.alias_index.get(lower_name)?;
+        let first = &self.aliases[first_idx];
+        let mut weight = first.weight;
+        let mut cur = to_lowercase_owned(&first.to);
+        let mut seen = [0usize; 16];
+        seen[0] = first_idx;
+        let mut seen_len = 1usize;
+        for _ in 1..16 {
             let Some(&idx) = self.alias_index.get(&cur) else {
                 break;
             };
+            if seen[..seen_len].contains(&idx) {
+                return None;
+            }
+            seen[seen_len] = idx;
+            seen_len += 1;
             let alias = &self.aliases[idx];
             if weight.is_none() {
                 weight = alias.weight;
             }
-            cur = alias.to.to_lowercase();
-            resolved = true;
+            cur = to_lowercase_owned(&alias.to);
         }
-        resolved.then_some((cur, weight))
+        Some((cur, weight))
     }
 
     fn push_named_family(&self, lower_name: &str, weight_filter: Option<u16>, out: &mut Vec<PathBuf>) -> bool {
@@ -215,46 +230,46 @@ impl FontConfig {
             if name.is_empty() {
                 continue;
             }
-            let lower = name.to_lowercase();
+            with_lowercase(name, |lower| {
+                // 1. Direct `<family name="...">` match.
+                if self.push_named_family(lower, None, &mut out) {
+                    return;
+                }
 
-            // 1. Direct `<family name="...">` match.
-            if self.push_named_family(&lower, None, &mut out) {
-                continue;
-            }
+                // 2. `<alias name="..." to="..." weight="...">` match.
+                if let Some((target, weight)) = self.resolve_alias(lower)
+                    && self.push_named_family(&target, weight, &mut out)
+                {
+                    return;
+                }
 
-            // 2. `<alias name="..." to="..." weight="...">` match.
-            if let Some((target, weight)) = self.resolve_alias(&lower)
-                && self.push_named_family(&target, weight, &mut out)
-            {
-                continue;
-            }
-
-            // 3. Exact file name (e.g. `Roboto-Regular.ttf`) or normalized base stem (e.g.
-            //    `Noto Color Emoji` -> `notocoloremoji`, `Droid Sans Mono` -> `droidsansmono`).
-            let norm = normalize_query(name);
-            let mut matched = false;
-            for fam in &self.families {
-                for font in &fam.fonts {
-                    if font.file_name.eq_ignore_ascii_case(name)
-                        || (!norm.is_empty() && font.base_stem == norm)
-                    {
-                        push_unique(&mut out, &font.path);
-                        matched = true;
+                // 3. Exact file name (e.g. `Roboto-Regular.ttf`) or normalized base stem (e.g.
+                //    `Noto Color Emoji` -> `notocoloremoji`, `Droid Sans Mono` -> `droidsansmono`).
+                let has_norm = name.bytes().any(|b| b.is_ascii_alphanumeric());
+                let mut matched = false;
+                for fam in &self.families {
+                    for font in &fam.fonts {
+                        if font.file_name.eq_ignore_ascii_case(name)
+                            || (has_norm && eq_normalized_query(&font.base_stem, name))
+                        {
+                            push_unique(&mut out, &font.path);
+                            matched = true;
+                        }
                     }
                 }
-            }
-            if matched {
-                continue;
-            }
-
-            // 4. Cached SFNT family name map (populated when `installed_families()` runs).
-            if let Some(sfnt) = self.sfnt_index.get()
-                && let Some(paths) = sfnt.get(&lower)
-            {
-                for path in paths {
-                    push_unique(&mut out, path);
+                if matched {
+                    return;
                 }
-            }
+
+                // 4. Cached SFNT family name map (populated when `installed_families()` runs).
+                if let Some(sfnt) = self.sfnt_index.get()
+                    && let Some(paths) = sfnt.get(lower)
+                {
+                    for path in paths {
+                        push_unique(&mut out, path);
+                    }
+                }
+            });
         }
         out
     }
@@ -412,7 +427,8 @@ impl FontConfig {
     }
 
     fn push_script_fallbacks(&self, script: &[u8; 4], locale: Option<&LangTag>, out: &mut Vec<PathBuf>) {
-        let script_lower = std::str::from_utf8(script).unwrap_or_default().to_ascii_lowercase();
+        let script_bytes = script.map(|b| b.to_ascii_lowercase());
+        let script_lower = std::str::from_utf8(&script_bytes).unwrap_or_default();
         let locale_lang = locale.map(|l| l.lang.as_str()).filter(|l| *l != "und");
 
         let mut ranked: Vec<(u8, FamilyVariant, usize)> = Vec::new();
@@ -423,14 +439,14 @@ impl FontConfig {
             let mut best_tier: Option<u8> = None;
             for tag in &fam.langs {
                 let tag_script = tag.effective_script();
-                if tag_script != Some(script_lower.as_str()) {
+                if tag_script != Some(script_lower) {
                     continue;
                 }
                 let tier = if let Some(loc_lang) = locale_lang
                     && tag.lang == loc_lang
                 {
                     0u8
-                } else if tag.lang == "und" || is_generic_lang_for_script(&tag.lang, &script_lower) {
+                } else if tag.lang == "und" || is_generic_lang_for_script(&tag.lang, script_lower) {
                     1u8
                 } else {
                     2u8
@@ -502,8 +518,16 @@ impl FontConfig {
                 if let Some((min, max)) = meta.wght_axis {
                     push_weight_range(&mut weights, min, max);
                 }
-                let entry = sfnt_map.entry(meta.family.to_lowercase()).or_default();
-                push_unique(entry, &font.path);
+                if !with_lowercase(&meta.family, |k| {
+                    if let Some(entry) = sfnt_map.get_mut(k) {
+                        push_unique(entry, &font.path);
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    sfnt_map.insert(to_lowercase_owned(&meta.family), vec![font.path.clone()]);
+                }
                 raw.push(RawFamily {
                     name: meta.family,
                     monospace: meta.monospace || xml_mono,
@@ -582,21 +606,15 @@ fn is_generic_lang_for_script(lang: &str, script: &str) -> bool {
     GENERIC_LANG_SCRIPTS.iter().any(|&(l, s)| l == lang && s == script)
 }
 
-fn sans_fallback_fonts(fam: &XmlFamily) -> Vec<&XmlFont> {
-    let default_fonts: Vec<&XmlFont> = fam
-        .fonts
-        .iter()
-        .filter(|f| {
-            f.fallback_for
-                .as_deref()
-                .is_none_or(|t| t.eq_ignore_ascii_case("sans-serif"))
-        })
-        .collect();
-    if !default_fonts.is_empty() {
-        default_fonts
-    } else {
-        fam.fonts.iter().collect()
-    }
+fn is_sans_fallback(font: &XmlFont) -> bool {
+    font.fallback_for
+        .as_deref()
+        .is_none_or(|t| t.eq_ignore_ascii_case("sans-serif"))
+}
+
+fn sans_fallback_fonts(fam: &XmlFamily) -> impl Iterator<Item = &XmlFont> {
+    let has_default = fam.fonts.iter().any(is_sans_fallback);
+    fam.fonts.iter().filter(move |f| !has_default || is_sans_fallback(f))
 }
 
 fn push_sans_fallback_fonts(fam: &XmlFamily, out: &mut Vec<PathBuf>) {
@@ -628,11 +646,21 @@ fn resolve_font_in_dirs(file: &str, font_dirs: &[&Path]) -> Option<PathBuf> {
     None
 }
 
+fn eq_normalized_query(stem: &str, name: &str) -> bool {
+    stem.bytes().eq(name
+        .bytes()
+        .filter(u8::is_ascii_alphanumeric)
+        .map(|b| b.to_ascii_lowercase()))
+}
+
 fn normalize_query(name: &str) -> String {
-    name.chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push(b.to_ascii_lowercase() as char);
+        }
+    }
+    out
 }
 
 fn normalize_base_stem(file_name: &str) -> String {
@@ -658,8 +686,8 @@ fn char_script_is_common_or_inherited(ch: char) -> bool {
 
 fn system_config() -> &'static FontConfig {
     CONFIG.get_or_init(|| {
-        let configs: Vec<&Path> = SYSTEM_CONFIG_PATHS.iter().map(Path::new).collect();
-        let dirs: Vec<&Path> = SYSTEM_FONT_DIRS.iter().map(Path::new).collect();
+        let configs = SYSTEM_CONFIG_PATHS.map(Path::new);
+        let dirs = SYSTEM_FONT_DIRS.map(Path::new);
         FontConfig::load_from_paths(&configs, &dirs)
     })
 }

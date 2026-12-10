@@ -47,7 +47,8 @@ static LAST: Mutex<Option<Drift>> = Mutex::new(None);
 
 /// Whether the hand-over should measure its drift (`RUNE_CPU_BOOT_DRIFT` set and not `0`).
 pub fn drift_wanted() -> bool {
-    std::env::var_os("RUNE_CPU_BOOT_DRIFT").is_some_and(|v| v != "0")
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| rune_core::env::var_os("RUNE_CPU_BOOT_DRIFT").is_some_and(|v| v != "0"))
 }
 
 /// Compares the CPU frame with the GPU frame that replaced it over their common area, keeps the

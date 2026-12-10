@@ -2,6 +2,7 @@
 //! moved outlined and labelled, a track along the bottom that lights up where things moved, and
 //! Send for the selected stretch.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -205,17 +206,19 @@ impl Scrub {
         let layer = el().key("rewind").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).child(dim);
         // Recorded frames: they land where they were, never springing between steps.
         let mut marks = el().key("rewind-marks").absolute(-ox, -oy).size(vw, vh).motion(crate::Spring::NONE);
+        let mut picked_unchanged = None;
         for (id, shot) in clip.frame(self.frame) {
             if changes.iter().any(|c| c.id == id) { continue; }
+            if self.picked == Some(id) {
+                picked_unchanged = Some(shot);
+            }
             let r = shot.rect;
             marks = marks.child(el().key(format!("rewind-el-{id}")).absolute(r[0], r[1]).size(r[2].max(1.0), r[3].max(1.0))
                 .border(0.5, Color::WHITE.alpha(0.08 + 0.14 * shot.opacity.clamp(0.0, 1.0))));
         }
         if let Some(id) = self.picked { marks = marks.children(self.path_view(clip, id)); }
         for c in changes.iter().rev() { marks = marks.children(outline(c, actions.toggle_pick)); }
-        if let Some(id) = self.picked.filter(|id| !changes.iter().any(|c| c.id == *id))
-            && let Some((_, s)) = clip.frame(self.frame).into_iter().find(|(i, _)| *i == id)
-        {
+        if let Some(s) = picked_unchanged {
             marks = marks.child(el().key("rewind-picked").absolute(s.rect[0], s.rect[1]).size(s.rect[2].max(1.0), s.rect[3].max(1.0)).border(1.0, Color::WHITE.alpha(0.7)));
         }
         layer.child(marks).child(self.bar(clip, w, &changes, actions))
@@ -241,9 +244,10 @@ impl Scrub {
         let t = tok::theme(true);
         let sel = self.selection();
         let moved = changes.iter().filter(|c| c.before.is_some() && c.after.is_some()).count();
-        let mut facts = vec![format!("{:+.2} s", clip.time(self.frame)), format!("frame {} of {}", self.frame + 1, clip.len())];
-        if moved > 0 { facts.push(format!("{moved} moved")); }
-        if sel.len() > 1 { facts.push(format!("{} frames selected", sel.len())); }
+        let mut facts = String::with_capacity(64);
+        write!(facts, "{:+.2} s  ·  frame {} of {}", clip.time(self.frame), self.frame + 1, clip.len()).ok();
+        if moved > 0 { write!(facts, "  ·  {moved} moved").ok(); }
+        if sel.len() > 1 { write!(facts, "  ·  {} frames selected", sel.len()).ok(); }
         let track_w = (w - PAD * 2.0).max(1.0);
         let send = (actions.send)(row().key("rewind-send").h(24.0).px(10.0).center_y().radius(tok::radius::SM).fill(t.card)
             .border(0.5, t.card_border).hover(t.hover).press(t.press)
@@ -252,7 +256,7 @@ impl Scrub {
         let note = (actions.note)(text_input(&self.note, type_::BODY).key("rewind-note").single_line().grow(1.0)
             .placeholder("What's wrong here?", t.text_secondary));
         let mut controls = row().w_full().h(24.0).gap(12.0).center_y()
-            .child(text(facts.join("  ·  ")).font(type_::MONO_CAPTION.mono()).color(t.text_secondary))
+            .child(text(facts).font(type_::MONO_CAPTION.mono()).color(t.text_secondary))
             .child(note);
         if w >= HINT_MIN_W {
             controls = controls.child(text("←→ step  ⇧ select  ⌥ next move  esc resume").font(type_::LABEL).color(t.text_secondary));
@@ -279,7 +283,7 @@ fn outline(c: &Change, toggle_pick: &dyn Fn(El, u32) -> El) -> Vec<El> {
     let Some(now) = c.after.or(c.before) else { return Vec::new() };
     let color = if c.jump { jump_color() } else { moved_color() };
     let id = c.id;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(3);
     if let (Some(b), Some(_)) = (c.before, c.after) {
         out.push(el().key(format!("rewind-was-{id}")).absolute(b.rect[0], b.rect[1]).size(b.rect[2].max(1.0), b.rect[3].max(1.0)).border(1.0, color.alpha(0.35)));
     }

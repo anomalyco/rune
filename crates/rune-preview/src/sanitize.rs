@@ -2,6 +2,8 @@
 
 //! Fixed-point HTML snapshot sanitization, inline `<style>` escaping, and SVG still validation.
 
+use std::borrow::Cow;
+
 const MAX_SANITIZE_PASSES: usize = 16;
 
 /// Paired container tags whose entire subtree (and any unclosed tail) is stripped.
@@ -64,7 +66,11 @@ pub fn sanitize_html_fragment(raw: &str) -> String {
 /// Escapes CSS text embedded inside an inline `<style>` element so `</style` (any ASCII case)
 /// can never terminate the style block early.
 pub fn escape_style_text(css: &str) -> String {
-    let clean = css.replace('\0', "");
+    let clean: Cow<'_, str> = if css.contains('\0') {
+        Cow::Owned(css.replace('\0', ""))
+    } else {
+        Cow::Borrowed(css)
+    };
     let bytes = clean.as_bytes();
     let mut out = String::with_capacity(clean.len());
     let mut i = 0;
@@ -95,8 +101,7 @@ pub fn validate_svg_still(bytes: &[u8]) -> Result<(), String> {
     if text.contains('\0') {
         return Err("SVG still must not contain NUL bytes".to_owned());
     }
-    let lower = text.to_ascii_lowercase();
-    if lower.contains("<!doctype") || lower.contains("<!entity") {
+    if contains_xml_decl_ci(text.as_bytes()) {
         return Err("SVG still must not contain DOCTYPE or ENTITY declarations".to_owned());
     }
     let raw_bytes = text.as_bytes();
@@ -333,23 +338,53 @@ fn is_disallowed_tag(tag: &[u8]) -> bool {
             .any(|cand| local.eq_ignore_ascii_case(cand))
 }
 
+fn contains_xml_decl_ci(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(rel) = bytes[i..].iter().position(|&b| b == b'<') {
+        let pos = i + rel;
+        if bytes.get(pos + 1) == Some(&b'!') {
+            let rest = &bytes[pos + 2..];
+            if rest
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"doctype"))
+                || rest
+                    .get(..6)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(b"entity"))
+            {
+                return true;
+            }
+        }
+        i = pos + 1;
+    }
+    false
+}
+
+fn starts_with_on_ci(name: &str) -> bool {
+    name.as_bytes()
+        .get(..2)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"on"))
+}
+
+fn is_disallowed_attr(name: &str) -> bool {
+    name.eq_ignore_ascii_case("srcdoc") || name.eq_ignore_ascii_case("formaction")
+}
+
 fn find_unsafe_attr(attr_slice: &str) -> Option<String> {
     let (attrs, _) = parse_attrs(attr_slice);
     for (name, value) in attrs {
-        let lc = name.to_ascii_lowercase();
-        if lc.starts_with("on") {
+        if starts_with_on_ci(name) {
             return Some(format!("disallowed event attribute '{name}'"));
         }
-        if matches!(lc.as_str(), "srcdoc" | "formaction") {
+        if is_disallowed_attr(name) {
             return Some(format!("disallowed attribute '{name}'"));
         }
-        if is_url_attr(&lc)
+        if is_url_attr(name)
             && let Some(val) = value
             && is_dangerous_url(val)
         {
             return Some(format!("disallowed URL scheme in '{name}'"));
         }
-        if lc == "style"
+        if name.eq_ignore_ascii_case("style")
             && let Some(val) = value
             && has_dangerous_css(val)
         {
@@ -364,17 +399,16 @@ fn write_sanitized_open_tag(out: &mut String, tag: &str, attr_slice: &str) {
     out.push('<');
     out.push_str(tag);
     for (name, value) in attrs {
-        let lc = name.to_ascii_lowercase();
-        if lc.starts_with("on") || matches!(lc.as_str(), "srcdoc" | "formaction") {
+        if starts_with_on_ci(name) || is_disallowed_attr(name) {
             continue;
         }
-        if is_url_attr(&lc)
+        if is_url_attr(name)
             && let Some(val) = value
             && is_dangerous_url(val)
         {
             continue;
         }
-        if lc == "style" {
+        if name.eq_ignore_ascii_case("style") {
             if let Some(val) = value {
                 let cleaned = sanitize_inline_style(val);
                 if !cleaned.is_empty() {
@@ -490,26 +524,45 @@ fn push_idempotent_attr_val(out: &mut String, val: &str) {
     }
 }
 
-fn is_url_attr(name_lc: &str) -> bool {
-    matches!(
-        name_lc,
-        "href" | "src" | "xlink:href" | "action" | "poster" | "background" | "data" | "cite"
-    )
+fn is_url_attr(name: &str) -> bool {
+    const URL_ATTRS: [&str; 8] = [
+        "href",
+        "src",
+        "xlink:href",
+        "action",
+        "poster",
+        "background",
+        "data",
+        "cite",
+    ];
+    URL_ATTRS.iter().any(|cand| name.eq_ignore_ascii_case(cand))
 }
 
 fn is_dangerous_url(raw: &str) -> bool {
     let decoded = decode_entities_for_scheme(raw);
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_ascii_whitespace())
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
-    compact.starts_with("javascript:")
-        || compact.starts_with("vbscript:")
-        || compact.starts_with("data:")
+    let mut prefix = [0u8; 11];
+    let mut len = 0;
+    for c in decoded.chars() {
+        if c.is_control() || c.is_ascii_whitespace() {
+            continue;
+        }
+        if !c.is_ascii() {
+            break;
+        }
+        prefix[len] = (c as u8).to_ascii_lowercase();
+        len += 1;
+        if len == prefix.len() {
+            break;
+        }
+    }
+    let p = &prefix[..len];
+    p.starts_with(b"javascript:") || p.starts_with(b"vbscript:") || p.starts_with(b"data:")
 }
 
-fn decode_entities_for_scheme(raw: &str) -> String {
+fn decode_entities_for_scheme(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('&') {
+        return Cow::Borrowed(raw);
+    }
     let bytes = raw.as_bytes();
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
@@ -528,7 +581,7 @@ fn decode_entities_for_scheme(raw: &str) -> String {
             break;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn decode_entity_at(after_amp: &str) -> Option<(char, usize)> {
@@ -575,36 +628,48 @@ fn decode_one_entity(body: &str) -> Option<char> {
         let code = dec.parse::<u32>().ok()?;
         return char::from_u32(code);
     }
-    match body.to_ascii_lowercase().as_str() {
-        "colon" => Some(':'),
-        "tab" => Some('\t'),
-        "newline" => Some('\n'),
-        "amp" => Some('&'),
-        "quot" => Some('"'),
-        "apos" => Some('\''),
-        _ => None,
+    if body.eq_ignore_ascii_case("colon") {
+        Some(':')
+    } else if body.eq_ignore_ascii_case("tab") {
+        Some('\t')
+    } else if body.eq_ignore_ascii_case("newline") {
+        Some('\n')
+    } else if body.eq_ignore_ascii_case("amp") {
+        Some('&')
+    } else if body.eq_ignore_ascii_case("quot") {
+        Some('"')
+    } else if body.eq_ignore_ascii_case("apos") {
+        Some('\'')
+    } else {
+        None
     }
 }
 
 fn sanitize_inline_style(raw: &str) -> String {
-    let mut kept = Vec::new();
+    let mut out = String::new();
     for decl in raw.split(';') {
         let trimmed = decl.trim();
         if trimmed.is_empty() || has_dangerous_css(trimmed) {
             continue;
         }
-        kept.push(trimmed);
+        if out.is_empty() {
+            out.reserve(raw.len());
+        } else {
+            out.push(';');
+        }
+        out.push_str(trimmed);
     }
-    kept.join(";")
+    out
 }
 
 fn has_dangerous_css(raw: &str) -> bool {
     let decoded = decode_entities_for_scheme(raw);
-    let compact: String = decoded
-        .chars()
-        .filter(|c| !c.is_control() && !c.is_ascii_whitespace() && *c != '\\')
-        .map(|c| c.to_ascii_lowercase())
-        .collect();
+    let mut compact = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        if !c.is_control() && !c.is_ascii_whitespace() && c != '\\' {
+            compact.push(c.to_ascii_lowercase());
+        }
+    }
     compact.contains("expression(")
         || compact.contains("url(")
         || compact.contains("@import")

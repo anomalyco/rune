@@ -289,7 +289,14 @@ impl TreeStore {
         let rev = self.next_revision();
         let root_id = tree.id;
 
-        self.insert_spec_iterative(tree, rev, &old_inputs, &mut new_nodes, &mut new_inputs);
+        self.insert_spec_iterative(
+            tree,
+            seen.len(),
+            rev,
+            &old_inputs,
+            &mut new_nodes,
+            &mut new_inputs,
+        );
 
         self.nodes = new_nodes;
         self.inputs = new_inputs;
@@ -333,8 +340,12 @@ impl TreeStore {
         &mut self,
         ids: impl IntoIterator<Item = NodeId>,
     ) -> Result<bool, PatchError> {
-        let mut next = FxHashSet::default();
-        for id in ids {
+        let iter = ids.into_iter();
+        let mut next = FxHashSet::with_capacity_and_hasher(
+            iter.size_hint().0.min(self.limits.max_nodes),
+            Default::default(),
+        );
+        for id in iter {
             if next.len() >= self.limits.max_nodes && !next.contains(&id) {
                 return Err(PatchError::LimitExceeded {
                     what: "want_rects",
@@ -543,12 +554,13 @@ impl TreeStore {
     fn insert_spec_iterative(
         &self,
         root: TreeSpec,
+        expected_nodes: usize,
         rev: u64,
         old_inputs: &FxHashMap<NodeId, ControlledInput>,
         out_nodes: &mut FxHashMap<NodeId, RetainedNode>,
         out_inputs: &mut FxHashMap<NodeId, ControlledInput>,
     ) {
-        let mut order = Vec::new();
+        let mut order = Vec::with_capacity(expected_nodes);
         let mut stack = vec![(root, None)];
         while let Some((spec, parent)) = stack.pop() {
             let id = spec.id;

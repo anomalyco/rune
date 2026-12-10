@@ -111,12 +111,14 @@ impl IslandSlot {
 
     fn close(self) {
         self.control.mark_mounted(false);
-        if let Some(mut r) = self.running.borrow_mut().take() {
+        let running = self.running.borrow_mut().take();
+        if let Some(mut r) = running {
             r.app.cancel_frame_captures(crate::CaptureError::WindowClosed);
-        r.app.cancel_after_presented();
+            r.app.cancel_after_presented();
             r.close();
         }
-        if let Some(Ok(ready)) = self.pending_gpu.borrow_mut().take() {
+        let pending = self.pending_gpu.borrow_mut().take();
+        if let Some(Ok(ready)) = pending {
             let own_device = ready.gpu.adapter.get_info().backend != wgpu::Backend::BrowserWebGpu;
             drop(ready.renderer);
             if own_device {

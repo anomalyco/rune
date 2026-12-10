@@ -29,9 +29,35 @@ const CLAMPED_ROLES: [&str; 3] = ["list", "tree", "grid"];
 /// links and form controls are, and the items of trees and grids, which a reader moves through
 /// by arrows once their group has focus (`El::focus_group` keeps the group one Tab stop).
 /// Roles F6 cycles between, as a browser's and Windows' pane navigation does.
-const LANDMARK_ROLES: [&str; 6] = ["banner", "navigation", "main", "complementary", "form", "search"];
+const LANDMARK_ROLES: [&str; 6] = ["banner", "complementary", "form", "main", "navigation", "search"];
 
-const PRESSABLE_ROLES: [&str; 9] = ["button", "link", "tab", "checkbox", "switch", "radio", "combobox", "treeitem", "gridcell"];
+const PRESSABLE_ROLES: [&str; 9] = [
+    "button", "checkbox", "combobox", "gridcell", "link", "radio", "switch", "tab", "treeitem",
+];
+
+const fn is_sorted_roles(roles: &[&str]) -> bool {
+    let mut i = 1;
+    while i < roles.len() {
+        let (a, b) = (roles[i - 1].as_bytes(), roles[i].as_bytes());
+        let len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut j = 0;
+        let mut ordered = a.len() < b.len();
+        while j < len {
+            if a[j] != b[j] {
+                ordered = a[j] < b[j];
+                break;
+            }
+            j += 1;
+        }
+        if !ordered {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESSABLE_ROLES));
 
 /// Invalidation stamp for per-build modal bounding boxes and overflow candidate lists.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -260,7 +286,8 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
 /// Whether node `i` in `nodes` is a landmark F6 cycles between.
 fn is_landmark(nodes: &[Node], i: usize) -> bool {
     let n = &nodes[i];
-    LANDMARK_ROLES.contains(&n.role()) || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
+    LANDMARK_ROLES.binary_search(&n.role()).is_ok()
+        || (n.role() == "region" && n.label.as_deref().is_some_and(|l| !l.trim().is_empty()))
 }
 
 /// Node `j` is node `i` or inside it.

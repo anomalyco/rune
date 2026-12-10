@@ -274,10 +274,18 @@ fn request(instance: &wgpu::Instance, surface: Option<&wgpu::Surface<'_>>, power
     .map_err(|error| format!("no GPU adapter: {error}"))
 }
 
+/// Whether `haystack` contains `needle` ignoring case, without allocating on ASCII inputs.
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() { return true; }
+    if haystack.is_ascii() && needle.is_ascii() {
+        return haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle.as_bytes()));
+    }
+    haystack.to_lowercase().contains(&needle.to_lowercase())
+}
+
 /// The first usable adapter whose name contains `name`, ignoring case.
 fn by_name(name: &str, adapters: &[(wgpu::AdapterInfo, bool)]) -> Option<usize> {
-    let name = name.to_lowercase();
-    adapters.iter().position(|(info, usable)| *usable && info.name.to_lowercase().contains(&name))
+    adapters.iter().position(|(info, usable)| *usable && contains_ignore_case(&info.name, name))
 }
 
 /// The usable adapter on PCI device `pci`, Vulkan first.
@@ -375,14 +383,14 @@ mod dxgi {
             String::from_utf16_lossy(&d.Description[..len])
         };
         if let Some(wanted) = rune_core::env::var("WGPU_ADAPTER_NAME") {
-            let wanted_lower = wanted.to_lowercase();
             // Software adapters too: `Microsoft Basic Render Driver` names WARP. Try every match
             // in DXGI order: headless Windows lists a non-software WARP entry that `expose_adapter`
             // rejects before the real software WARP adapter, and multi-adapter matches should skip
             // unusable ones just like `by_name`.
             let mut tried = Vec::new();
-            for (adapter, desc) in all.iter().filter(|(_, d)| description(d).to_lowercase().contains(&wanted_lower)) {
+            for (adapter, desc) in &all {
                 let label = description(desc);
+                if !super::contains_ignore_case(&label, &wanted) { continue; }
                 without_patch::UNPATCHED.with(|unpatched| unpatched.set(false));
                 // SAFETY: `adapter` comes from a DXGI factory in this process, as `expose_adapter` asks.
                 let Some(exposed) = (unsafe { hal.expose_adapter(adapter) }) else {
@@ -716,12 +724,12 @@ fn dev_numbers(bytes: &[u8]) -> Option<(u32, u32)> {
 /// None for a device that isn't on PCI.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn pci_address(link: &std::path::Path) -> Option<String> {
-    let name = link.file_name()?.to_str()?.to_ascii_lowercase();
+    let name = link.file_name()?.to_str()?;
     let (domain, rest) = name.split_once(':')?;
     let (bus, rest) = rest.split_once(':')?;
     let (device, function) = rest.split_once('.')?;
     let hex = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit());
-    (hex(domain, 4) && hex(bus, 2) && hex(device, 2) && hex(function, 1)).then_some(name)
+    (hex(domain, 4) && hex(bus, 2) && hex(device, 2) && hex(function, 1)).then(|| name.to_ascii_lowercase())
 }
 
 /// The kernel driver name a DRM node's `device/driver` link points at

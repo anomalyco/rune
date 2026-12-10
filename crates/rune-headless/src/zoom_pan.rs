@@ -329,7 +329,8 @@ pub fn decode_zoom_pan_key(ev: &KeyEvent) -> Option<ZoomPanKeyAction> {
     }
     let c = match &ev.key {
         Key::Text(t) if !m.cmd && !m.ctrl && !m.logo => {
-            t.chars().next().filter(|_| t.chars().count() == 1)
+            let mut chars = t.chars();
+            chars.next().filter(|_| chars.next().is_none())
         }
         Key::Command(c) => Some(*c),
         _ => None,

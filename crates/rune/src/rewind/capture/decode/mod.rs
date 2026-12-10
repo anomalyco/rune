@@ -8,6 +8,8 @@
 mod scan;
 mod sections;
 
+use std::borrow::Cow;
+
 use crate::runtime::HashSet;
 
 #[cfg(test)]
@@ -179,9 +181,9 @@ fn parse_timeline_frames(
     Ok(frames)
 }
 
-fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, String> {
+fn parse_observed_event<'a>(cur: &mut JsonCursor<'a>) -> Result<ObservedEvent, String> {
     let mut frame_index: Option<u32> = None;
-    let mut tag: Option<String> = None;
+    let mut tag: Option<Cow<'a, str>> = None;
     let mut arg0: Option<i64> = None;
     let mut arg1: Option<i64> = None;
 
@@ -191,7 +193,7 @@ fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, Strin
             Ok(())
         }
         1 => {
-            tag = Some(c.parse_string()?);
+            tag = Some(c.parse_str_cow()?);
             Ok(())
         }
         2 => {
@@ -210,7 +212,7 @@ fn parse_observed_event(cur: &mut JsonCursor<'_>) -> Result<ObservedEvent, Strin
     let tag_s = req(tag, "observedEvent.kind")?;
     let a = req(arg0, "observedEvent.arg0")?;
     let b = req(arg1, "observedEvent.arg1")?;
-    let kind = match tag_s.as_str() {
+    let kind = match tag_s.as_ref() {
         "ptr_btn" => ObservedEventKind::PointerButton { pressed: a != 0 },
         "ptr_move" => ObservedEventKind::PointerMove,
         "wheel" => ObservedEventKind::Wheel,

@@ -445,12 +445,13 @@ pub(crate) fn poll(session: &mut Session, now: f64) -> usize {
     let Some((done, due)) = session.with_user_data_mut::<Sched, _>(|s| {
         s.clock = now;
         s.read_at = rune::time::now();
-        let done: Vec<_> = s
-            .shared
-            .take_completions_for(vm_id)
-            .into_iter()
-            .filter_map(|item| Some((s.jobs.remove(&item.id)?, item)))
-            .collect();
+        let completions = s.shared.take_completions_for(vm_id);
+        let mut done = Vec::with_capacity(completions.len());
+        for item in completions {
+            if let Some(settle) = s.jobs.remove(&item.id) {
+                done.push((settle, item));
+            }
+        }
         let mut due = Vec::new();
         while let Some(Reverse(Due(at, id))) = s.timers.peek().copied() {
             if at > now {

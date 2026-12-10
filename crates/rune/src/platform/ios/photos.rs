@@ -82,11 +82,14 @@ impl PhotoBatch {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.delivered = true;
-        // Release any already-copied temporary files immediately.
-        guard.slots.clear();
-        guard.remaining = 0;
+        let slots = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.delivered = true;
+            guard.remaining = 0;
+            std::mem::take(&mut guard.slots)
+        };
+        // Release any already-copied temporary files outside the lock.
+        drop(slots);
     }
 
     fn complete(self: &Arc<Self>, index: usize, item: Result<FileHandle, String>) {
@@ -94,7 +97,7 @@ impl PhotoBatch {
             drop(item);
             return;
         }
-        let outcome = {
+        let slots = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard.delivered || index >= guard.slots.len() || guard.slots[index].is_some() {
                 drop(guard);
@@ -107,9 +110,9 @@ impl PhotoBatch {
                 return;
             }
             guard.delivered = true;
-            let slots = std::mem::take(&mut guard.slots);
-            finalize_slots(slots)
+            std::mem::take(&mut guard.slots)
         };
+        let outcome = finalize_slots(slots);
         if self.is_cancelled() {
             drop(outcome);
             return;
@@ -397,7 +400,8 @@ impl ActivePhotoPicker {
     /// files), and dismisses the sheet if still presented.
     pub(super) fn dismiss_and_cleanup(self) {
         self.delegate.disarm();
-        if let Some(batch) = self.batch_slot.borrow_mut().take() {
+        let batch = self.batch_slot.borrow_mut().take();
+        if let Some(batch) = batch {
             batch.cancel();
         }
         // SAFETY: main-thread UIKit dismissal of a live `PHPickerViewController`.

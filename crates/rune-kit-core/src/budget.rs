@@ -1,0 +1,520 @@
+//! A cache bounded by bytes, not entries. What the last two commits used always stays, so a
+//! screen showing many documents never thrashes; past the budget the least recently used of the
+//! rest go first.
+#![cfg_attr(not(feature = "markdown"), allow(dead_code))]
+
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
+
+struct Slot<V> {
+    value: V,
+    bytes: usize,
+    /// When it was last used, in lookups.
+    used: u64,
+    /// The [`rune::commit_generation`] it was last used in.
+    commit: u64,
+}
+
+/// Commits an entry may stay unused before periodic active eviction drops it during sustained
+/// drawing (where full idle `rest` hooks do not fire). 1,024 commits (~6 s at 165 Hz) keeps
+/// memoized rows, paused streams, and recent tabs warm while reclaiming abandoned tabs twice as
+/// fast; sweeps also only run past half budget.
+const STALE_COMMITS: u64 = 1024;
+/// Minimum commit advance between active stale-entry sweeps on `insert`.
+const SWEEP_INTERVAL: u64 = 64;
+
+pub(crate) struct Budget<K, V> {
+    map: HashMap<K, Slot<V>>,
+    bytes: usize,
+    limit: usize,
+    clock: u64,
+    last_sweep: u64,
+    /// Commit generation where `evict` already exhausted every non-live entry while still above
+    /// target, so later inserts in the same commit skip repeated O(N) fruitless scans.
+    evict_exhausted_commit: u64,
+    per_runtime: bool,
+    gauge: Option<procwatch::Lease>,
+    #[cfg(test)]
+    evict_scans: usize,
+}
+
+impl<K: Hash + Eq, V> Budget<K, V> {
+    #[cfg(test)]
+    pub(crate) fn new(limit: usize) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: false,
+            gauge: None,
+            #[cfg(test)]
+            evict_scans: 0,
+        }
+    }
+
+    /// Creates an ungauged budget stamped with the active runtime's own commit generation
+    /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
+    #[cfg(feature = "studio")]
+    pub(crate) fn per_runtime(limit: usize) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: true,
+            gauge: None,
+            #[cfg(test)]
+            evict_scans: 0,
+        }
+    }
+
+    pub(crate) fn with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: false,
+            gauge: Some(procwatch::Lease::empty(gauge)),
+            #[cfg(test)]
+            evict_scans: 0,
+        }
+    }
+
+    /// Creates a gauge-tracked budget stamped with the active runtime's own commit generation
+    /// (`rune::runtime_commit_generation`) for caches stored inside `rune::runtime_slot`.
+    pub(crate) fn per_runtime_with_gauge(limit: usize, gauge: &'static procwatch::Gauge) -> Self {
+        Budget {
+            map: HashMap::new(),
+            bytes: 0,
+            limit,
+            clock: 0,
+            last_sweep: 0,
+            evict_exhausted_commit: 0,
+            per_runtime: true,
+            gauge: Some(procwatch::Lease::empty(gauge)),
+            #[cfg(test)]
+            evict_scans: 0,
+        }
+    }
+
+    #[inline]
+    fn current_commit(&self) -> u64 {
+        if self.per_runtime {
+            rune::runtime_commit_generation()
+        } else {
+            rune::commit_generation()
+        }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if let Some(g) = &mut self.gauge {
+            g.set(self.bytes);
+        }
+    }
+
+    pub(crate) fn get<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        let now = self.current_commit();
+        let slot = self.map.get_mut(key)?;
+        self.clock += 1;
+        slot.used = self.clock;
+        slot.commit = now;
+        Some(&slot.value)
+    }
+
+    /// Looks `key` up without counting it as used.
+    pub(crate) fn peek<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+    {
+        self.map.get(key).map(|s| &s.value)
+    }
+
+    /// Drops `key`, returning whether it was there.
+    pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        let Some(slot) = self.map.remove(key) else { return false };
+        self.bytes -= slot.bytes;
+        self.shrink_sparse();
+        self.sync_gauge();
+        true
+    }
+
+    /// Whether `key` was used in the commit running now (never outside one).
+    pub(crate) fn used_now<Q: Hash + Eq + ?Sized>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+    {
+        let now = self.current_commit();
+        now > 0 && self.map.get(key).is_some_and(|s| s.commit == now)
+    }
+
+    /// Estimated bytes held.
+    #[cfg(test)]
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.as_ref().map_or(0, procwatch::Lease::bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
+
+    /// Iterates over currently cached keys without counting them as used.
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &K> {
+        self.map.keys()
+    }
+
+    /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity at rest.
+    pub(crate) fn rest(&mut self) {
+        if self.per_runtime {
+            self.rest_at(rune::runtime_commit_generation());
+            return;
+        }
+        let now = rune::commit_generation();
+        self.last_sweep = now;
+        self.map.retain(|_, s| rune::is_live_commit(s.commit));
+        self.finish_rest();
+    }
+
+    /// Drops entries not used in `now` (this runtime's last commit) and shrinks sparse capacity.
+    pub(crate) fn rest_at(&mut self, now: u64) {
+        self.last_sweep = now;
+        self.map.retain(|_, s| now > 0 && s.commit == now);
+        self.finish_rest();
+    }
+
+    /// Sweeps stale entries older than [`STALE_COMMITS`] and shrinks sparse capacity with
+    /// hysteresis while keeping warm entries cached.
+    pub(crate) fn trim_unused(&mut self) {
+        let now = self.current_commit();
+        if now > 0 {
+            self.sweep_stale(now);
+        }
+        self.shrink_sparse();
+        self.sync_gauge();
+    }
+
+    fn finish_rest(&mut self) {
+        self.evict_exhausted_commit = 0;
+        self.bytes = self.map.values().map(|s| s.bytes).sum();
+        if self.map.is_empty() {
+            if self.map.capacity() > 0 {
+                self.map.shrink_to_fit();
+            }
+        } else {
+            let cap = (self.map.len().saturating_mul(2)).max(8);
+            if self.map.capacity() > cap {
+                self.map.shrink_to(cap);
+            }
+        }
+        self.sync_gauge();
+    }
+
+    /// Inserts `key`, returning `true` if active TTL sweeping or budget eviction removed at least
+    /// one entry.
+    pub(crate) fn insert(&mut self, key: K, value: V, bytes: usize) -> bool {
+        let now = self.current_commit();
+        let mut evicted = false;
+        if now > 0 && self.bytes > self.limit / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
+            evicted |= self.sweep_stale(now);
+        }
+        self.clock += 1;
+        let slot = Slot { value, bytes, used: self.clock, commit: now };
+        if let Some(old) = self.map.insert(key, slot) {
+            self.bytes -= old.bytes;
+        }
+        self.bytes += bytes;
+        if self.bytes > self.limit && (now == 0 || self.evict_exhausted_commit != now) {
+            evicted |= self.evict(now);
+        }
+        self.sync_gauge();
+        evicted
+    }
+
+    fn sweep_stale(&mut self, now: u64) -> bool {
+        self.last_sweep = now;
+        if self.map.is_empty() {
+            return false;
+        }
+        let before = self.map.len();
+        let per_runtime = self.per_runtime;
+        let bytes = &mut self.bytes;
+        self.map.retain(|_, s| {
+            if s.commit == 0
+                || now.saturating_sub(s.commit) <= STALE_COMMITS
+                || (!per_runtime && rune::is_live_commit(s.commit))
+            {
+                true
+            } else {
+                *bytes -= s.bytes;
+                false
+            }
+        });
+        let removed = self.map.len() < before;
+        if removed {
+            self.shrink_sparse();
+        }
+        removed
+    }
+
+    fn shrink_sparse(&mut self) {
+        if self.map.is_empty() {
+            if self.map.capacity() > 16 {
+                self.map.shrink_to_fit();
+            }
+            return;
+        }
+        let cap = (self.map.len().saturating_mul(2)).max(8);
+        if self.map.capacity() > cap.saturating_mul(2) {
+            self.map.shrink_to(cap);
+        }
+    }
+
+    /// Drops the least recently used entries the last two commits didn't use, down to three
+    /// quarters of the budget so the next few inserts don't evict again.
+    fn evict(&mut self, now: u64) -> bool {
+        #[cfg(test)]
+        {
+            self.evict_scans += 1;
+        }
+        // Outside any commit (a test, a tool) nothing counts as on screen.
+        let kept = |s: &Slot<V>| now > 0 && s.commit + 1 >= now;
+        let mut old: Vec<(u64, usize)> = self.map.values().filter(|s| !kept(s)).map(|s| (s.used, s.bytes)).collect();
+        old.sort_unstable();
+        let target = self.limit / 4 * 3;
+        let mut bytes = self.bytes;
+        // Every lookup gets its own stamp, so evicting up to a stamp evicts exactly these.
+        let mut last = None;
+        for (used, b) in old {
+            if bytes <= target {
+                break;
+            }
+            bytes -= b;
+            last = Some(used);
+        }
+        if now > 0 && bytes > target {
+            // Every non-live entry was evicted (or none existed) and the cache still exceeds
+            // target; later inserts in the same commit cannot make any remaining slot evictable.
+            self.evict_exhausted_commit = now;
+        }
+        let Some(last) = last else { return false };
+        let before = self.map.len();
+        self.map.retain(|_, s| kept(s) || s.used > last);
+        self.bytes = bytes;
+        let removed = self.map.len() < before;
+        if removed {
+            self.shrink_sparse();
+        }
+        removed
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_the_last_two_commits_used_outlives_the_budget() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+        let mut b = Budget::new(100);
+        for k in ["a", "b", "c"] {
+            b.insert(k, (), 60);
+        }
+        assert_eq!(b.map.len(), 3, "all three are on screen");
+        commit();
+        assert!(b.get("c").is_some());
+        commit();
+        b.insert("d", (), 60);
+        // a and b are two commits old; c was used last commit.
+        let mut left: Vec<_> = b.map.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, ["c", "d"]);
+        assert_eq!(b.bytes, 120);
+        commit();
+        commit();
+        b.insert("e", (), 10);
+        let mut left: Vec<_> = b.map.keys().copied().collect();
+        left.sort();
+        assert_eq!(left, ["d", "e"], "the least recently used go until under three quarters");
+        assert_eq!(b.bytes, 70);
+    }
+
+    #[test]
+    fn stale_entries_evict_by_commit_age_while_active_entries_stay_warm() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+        let mut b = Budget::new(1024);
+        // Below half budget (512 B): stale entries stay warm without sweeping.
+        assert!(!b.insert("stale", (), 300));
+        assert!(!b.insert("active", (), 200));
+        for step in 0..(STALE_COMMITS + SWEEP_INTERVAL) {
+            commit();
+            if step == STALE_COMMITS / 2 {
+                assert!(b.get("active").is_some(), "active entry touched mid-window stays warm");
+            }
+        }
+        assert!(!b.insert("bump", (), 100));
+        assert!(b.peek("stale").is_some(), "below half budget, stale entry is not swept");
+        assert_eq!(b.bytes(), 600);
+
+        // Once above half budget (600 > 512), the next insert sweeps entries older than STALE_COMMITS.
+        assert!(b.insert("fresh", (), 40));
+        assert!(b.peek("stale").is_none(), "entry older than STALE_COMMITS is reclaimed above half budget");
+        assert!(b.peek("active").is_some(), "recently touched entry stays cached");
+        assert!(b.peek("bump").is_some());
+        assert!(b.peek("fresh").is_some());
+        assert_eq!(b.bytes(), 340);
+    }
+
+    #[test]
+    fn budget_with_gauge_tracks_insert_remove_rest_and_drop() {
+        static TEST_G: procwatch::Gauge = procwatch::Gauge::heap("test.kit.budget");
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        rt.invalidate();
+        rt.frame(0.01);
+        let check_global = |expected: i64| {
+            if procwatch::gauges_enabled() {
+                assert_eq!(TEST_G.get(), expected);
+            }
+        };
+        {
+            let mut b = Budget::with_gauge(512, &TEST_G);
+            b.insert("a", (), 120);
+            b.insert("b", (), 80);
+            assert_eq!(b.gauge_bytes(), 200);
+            check_global(200);
+            assert!(b.remove("a"));
+            assert_eq!(b.gauge_bytes(), 80);
+            check_global(80);
+            rt.invalidate();
+            rt.frame(0.01);
+            b.rest();
+            assert_eq!(b.gauge_bytes(), 0);
+            check_global(0);
+            b.insert("c", (), 50);
+            assert_eq!(b.gauge_bytes(), 50);
+            check_global(50);
+        }
+        check_global(0);
+    }
+
+    #[test]
+    fn same_commit_overflow_skips_repeated_fruitless_evict_scans() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+
+        let mut b = Budget::new(1024);
+        // Insert 500 entries (50 KiB >> 1 KiB limit) in the same commit.
+        for i in 0..500u32 {
+            b.insert(i, (), 100);
+        }
+        assert_eq!(b.map.len(), 500, "entries used in the current commit stay live");
+        assert_eq!(b.evict_scans, 1, "fruitless same-commit evict scan must run at most once");
+
+        // Advance two commits so those 500 entries become evictable; next insert evicts cleanly.
+        commit();
+        commit();
+        assert!(b.insert(999, (), 100));
+        assert_eq!(b.evict_scans, 2, "eviction resumes on a later commit");
+        assert!(b.bytes() <= 1024, "stale entries evicted under budget: {}", b.bytes());
+    }
+
+    #[test]
+    fn budget_shrinks_sparse_capacity_with_hysteresis_on_evict_remove_trim_and_rest() {
+        let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
+        let mut commit = || {
+            rt.invalidate();
+            rt.frame(0.01);
+        };
+        commit();
+
+        // 1. Budget eviction shrinks map capacity after dropping cold entries.
+        let mut b = Budget::new(32 * 1024);
+        for i in 0..256u32 {
+            b.insert(i, (), 100);
+        }
+        let peak_cap = b.capacity();
+        assert!(peak_cap >= 256);
+        commit();
+        commit();
+        assert!(b.insert(999, (), 28 * 1024));
+        assert_eq!(b.map.len(), 1);
+        assert!(b.capacity() < peak_cap, "evict must shrink sparse map (peak={peak_cap}, now={})", b.capacity());
+
+        // 2. remove() respects 4x hysteresis and releases empty map capacity to 0.
+        let mut b2 = Budget::new(64 * 1024);
+        for i in 0..128u32 {
+            b2.insert(i, (), 16);
+        }
+        let cap_before = b2.capacity();
+        for i in 0..10u32 {
+            assert!(b2.remove(&i));
+        }
+        assert_eq!(b2.capacity(), cap_before, "small removals stay inside hysteresis band");
+        for i in 10..128u32 {
+            assert!(b2.remove(&i));
+        }
+        assert!(
+            b2.capacity() <= 16,
+            "emptying a large map shrinks to <= 16 floor (got {})",
+            b2.capacity()
+        );
+        b2.rest();
+        assert_eq!(b2.capacity(), 0, "rest() releases empty map capacity to 0");
+
+        // 3. trim_unused() sweeps entries older than STALE_COMMITS even below half budget and shrinks slack.
+        let mut b3 = Budget::new(64 * 1024);
+        for i in 0..128u32 {
+            b3.insert(i, (), 64);
+        }
+        let cap_b3 = b3.capacity();
+        for _ in 0..=STALE_COMMITS {
+            commit();
+        }
+        b3.insert(999, (), 64);
+        b3.trim_unused();
+        assert_eq!(b3.map.len(), 1, "stale entries evicted on trim_unused");
+        assert!(b3.peek(&999).is_some(), "fresh entry kept warm on trim_unused");
+        assert!(b3.capacity() < cap_b3, "trim_unused shrinks sparse map (before={cap_b3}, after={})", b3.capacity());
+
+        // 4. rest() releases empty map capacity to 0.
+        commit();
+        b3.rest();
+        assert!(b3.map.is_empty());
+        assert_eq!(b3.capacity(), 0, "rest() must shrink empty budget map to 0");
+    }
+}

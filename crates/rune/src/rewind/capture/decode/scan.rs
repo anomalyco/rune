@@ -190,15 +190,16 @@ impl<'a> JsonCursor<'a> {
                 return Ok(Some(Cow::Borrowed(s)));
             }
             if b == b'\\' {
-                let mut out = String::new();
-                let mut overflowed = false;
                 let prefix = std::str::from_utf8(&src[start..self.pos])
                     .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
-                if max_escaped_len.is_some_and(|lim| prefix.len() > lim) {
-                    overflowed = true;
+                let mut overflowed = max_escaped_len.is_some_and(|lim| prefix.len() > lim);
+                let mut out = if overflowed {
+                    String::new()
                 } else {
-                    out.push_str(prefix);
-                }
+                    let mut buf = String::with_capacity(prefix.len().saturating_add(16));
+                    buf.push_str(prefix);
+                    buf
+                };
                 loop {
                     let cur = *src
                         .get(self.pos)
@@ -270,11 +271,13 @@ impl<'a> JsonCursor<'a> {
         Err("unterminated JSON string".to_owned())
     }
 
+    pub(super) fn parse_str_cow(&mut self) -> Result<Cow<'a, str>, String> {
+        self.parse_string_cow(None)?
+            .ok_or_else(|| "expected JSON string".to_owned())
+    }
+
     pub(super) fn parse_string(&mut self) -> Result<String, String> {
-        let cow = self
-            .parse_string_cow(None)?
-            .ok_or_else(|| "expected JSON string".to_owned())?;
-        Ok(cow.into_owned())
+        Ok(self.parse_str_cow()?.into_owned())
     }
 
     pub(super) fn parse_opt_string(&mut self) -> Result<Option<String>, String> {

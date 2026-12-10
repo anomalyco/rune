@@ -119,7 +119,8 @@ pub(super) unsafe fn permission_on(
                 let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
                 super::permission_from_un_authorization_status(raw)
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -149,7 +150,8 @@ pub(super) unsafe fn request_permission_on(
             } else {
                 Permission::Denied
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });

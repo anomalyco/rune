@@ -22,6 +22,7 @@ members = [
     "crates/rune-i18n",
     "crates/rune-staging",
     "crates/rune-headless",
+    "crates/rune-kit-core",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -104,6 +105,7 @@ default-members = [
     "crates/rune-motion",
     "crates/rune-staging",
     "crates/rune-headless",
+    "crates/rune-kit-core",
     "crates/rune-kit",
     "crates/rune-highlights",
     "crates/rune-fx",
@@ -190,6 +192,7 @@ rune-gpu = { path = "crates/rune-gpu", default-features = false }
 rune-headless = { path = "crates/rune-headless" }
 rune-highlights = { path = "crates/rune-highlights" }
 rune-image = { path = "crates/rune-image", default-features = false }
+rune-kit-core = { path = "crates/rune-kit-core", default-features = false }
 rune-kit = { path = "crates/rune-kit", default-features = false }
 rune-knobs = { path = "crates/rune-knobs" }
 rune-light = { path = "crates/rune-light" }

@@ -416,13 +416,15 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn keep_copy_dot_cycles(
         &mut self, i: usize, o: usize, len: usize, was_inst0: u32, new_inst0: usize, shift_px: [f32; 2],
     ) {
-        if self.paint.keep.prev_dot_cycles.is_empty() { return; }
+        let prev_len = self.paint.keep.prev_dot_cycles.len();
+        if prev_len == 0 { return; }
         let end_o = o + len;
-        let matches: Vec<KeptDotCycle> = self.paint.keep.prev_dot_cycles.iter()
-            .filter(|kd| kd.node >= o && kd.node < end_o).cloned().collect();
-        for kd in matches {
+        for idx in 0..prev_len {
+            let kd = &self.paint.keep.prev_dot_cycles[idx];
+            if kd.node < o || kd.node >= end_o { continue; }
             let new_node = i + (kd.node - o);
-            match kd.kind {
+            let kind = kd.kind.clone();
+            match kind {
                 KeptDotKind::Gpu(mut g) => {
                     g.slot.node = new_node;
                     g.slot.first_inst = g.slot.first_inst - was_inst0 as usize + new_inst0;

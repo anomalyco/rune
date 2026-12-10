@@ -7,23 +7,43 @@ use super::*;
 /// etc.) stay out so gaps between children keep the cursor of what they sit in.
 const CONTROL_ROLES: [&str; 17] = [
     "button",
-    "link",
-    "tab",
     "checkbox",
-    "switch",
-    "radio",
     "combobox",
-    "option",
+    "gridcell",
+    "link",
     "menuitem",
     "menuitemcheckbox",
     "menuitemradio",
+    "option",
+    "radio",
+    "searchbox",
     "slider",
     "spinbutton",
+    "switch",
+    "tab",
     "textbox",
-    "searchbox",
     "treeitem",
-    "gridcell",
 ];
+
+const _: () = {
+    let mut i = 1;
+    while i < CONTROL_ROLES.len() {
+        let a = CONTROL_ROLES[i - 1].as_bytes();
+        let b = CONTROL_ROLES[i].as_bytes();
+        let len = if a.len() < b.len() { a.len() } else { b.len() };
+        let mut j = 0;
+        let mut ordered = a.len() < b.len();
+        while j < len {
+            if a[j] != b[j] {
+                ordered = a[j] < b[j];
+                break;
+            }
+            j += 1;
+        }
+        assert!(ordered);
+        i += 1;
+    }
+};
 
 impl RuntimeCore {
     pub(crate) fn pointer_move(&mut self, app: &dyn ViewDriver, x: f32, y: f32) { self.move_pointer(app, x, y, true, true); }
@@ -557,7 +577,7 @@ impl RuntimeCore {
     #[inline]
     pub(in crate::runtime) fn is_control(&self, i: usize) -> bool {
         let n = &self.tree.nodes[i];
-        CONTROL_ROLES.contains(&n.role())
+        CONTROL_ROLES.binary_search(&n.role()).is_ok()
             || n.input.is_some()
             || n.handlers.get().is_some_and(|h| {
                 h.on_press.is_some()

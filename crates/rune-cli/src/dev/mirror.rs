@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -80,20 +81,23 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
             continue;
         }
         let pkg_manifest = pkg.join("Cargo.toml");
-        if !pkg_manifest.is_file() {
-            return Err(CliError::new(format!(
-                "path dependency {} has no Cargo.toml",
-                pkg.display()
-            )));
-        }
+        let text = match fs::read_to_string(&pkg_manifest) {
+            Ok(text) => text,
+            Err(err) if is_missing_or_dir(&err, &pkg_manifest) => {
+                return Err(CliError::new(format!(
+                    "path dependency {} has no Cargo.toml",
+                    pkg.display()
+                )));
+            }
+            Err(err) => {
+                return Err(CliError::new(format!(
+                    "failed to read {}: {err}",
+                    pkg_manifest.display()
+                )));
+            }
+        };
         packages.push(pkg.clone());
 
-        let text = fs::read_to_string(&pkg_manifest).map_err(|err| {
-            CliError::new(format!(
-                "failed to read {}: {err}",
-                pkg_manifest.display()
-            ))
-        })?;
         let doc = parse_toml(&text, &pkg_manifest)?;
         for dep in path_dependencies(&doc, &pkg) {
             if !packages.contains(&dep) {
@@ -105,8 +109,7 @@ pub fn discover_layout(manifest_path: &Path) -> Result<ProjectLayout, CliError> 
         if !roots.contains(&ws_root) {
             roots.push(ws_root.clone());
             let ws_manifest = ws_root.join("Cargo.toml");
-            if ws_manifest.is_file()
-                && let Ok(ws_text) = fs::read_to_string(&ws_manifest)
+            if let Ok(ws_text) = fs::read_to_string(&ws_manifest)
                 && let Ok(ws_doc) = parse_toml(&ws_text, &ws_manifest)
             {
                 for dep in path_dependencies(&ws_doc, &ws_root) {
@@ -223,15 +226,16 @@ pub fn sync_generated_lockfile(
         format!("external/{ws_rel}/Cargo.lock")
     };
     let mirror_lock = join_posix(mirror_dir, &mirror_lock_key);
-    if !mirror_lock.is_file() {
-        return Ok(false);
-    }
-    let bytes = fs::read(&mirror_lock).map_err(|err| {
-        CliError::new(format!(
-            "failed to read generated {}: {err}",
-            mirror_lock.display()
-        ))
-    })?;
+    let bytes = match fs::read(&mirror_lock) {
+        Ok(bytes) => bytes,
+        Err(err) if is_missing_or_dir(&err, &mirror_lock) => return Ok(false),
+        Err(err) => {
+            return Err(CliError::new(format!(
+                "failed to read generated {}: {err}",
+                mirror_lock.display()
+            )));
+        }
+    };
     atomic_write(&host_lock, &bytes)?;
     Ok(true)
 }
@@ -501,18 +505,44 @@ pub fn touch_bin_entries(
     let mut touched = Vec::with_capacity(keys.len());
     for key in keys {
         let dest = join_posix(mirror_dir, &key);
-        if dest.is_file() {
-            touch_mirror_file(&dest)?;
+        if touch_mirror_file(&dest)? {
             touched.push(dest);
         }
     }
     Ok(touched)
 }
 
-fn touch_mirror_file(path: &Path) -> Result<(), CliError> {
-    let old_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
-    let bytes = fs::read(path)
+fn is_missing_or_dir(err: &io::Error, path: &Path) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || err.kind() == io::ErrorKind::IsADirectory
+        || (cfg!(windows) && err.kind() == io::ErrorKind::PermissionDenied && path.is_dir())
+}
+
+fn touch_mirror_file(path: &Path) -> Result<bool, CliError> {
+    let mut file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if is_missing_or_dir(&err, path) => return Ok(false),
+        Err(err) => {
+            return Err(CliError::new(format!(
+                "failed to read {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file.metadata().ok();
+    if meta.as_ref().is_some_and(|m| !m.is_file()) {
+        return Ok(false);
+    }
+    let old_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+    let mut bytes = Vec::with_capacity(
+        meta.as_ref()
+            .and_then(|m| usize::try_from(m.len()).ok())
+            .unwrap_or(0),
+    );
+    file.read_to_end(&mut bytes)
         .map_err(|err| CliError::new(format!("failed to read {}: {err}", path.display())))?;
+    // Close the read handle before replacing the file via rename on Windows.
+    drop(file);
     atomic_write(path, &bytes)?;
     let new_mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
     if let (Some(old), Some(new)) = (old_mtime, new_mtime)
@@ -522,7 +552,8 @@ fn touch_mirror_file(path: &Path) -> Result<(), CliError> {
             if let Some(target) = old.checked_add(bump)
                 && let Ok(file) = fs::OpenOptions::new().write(true).open(path)
                 && file.set_modified(target).is_ok()
-                && fs::metadata(path)
+                && file
+                    .metadata()
                     .ok()
                     .and_then(|m| m.modified().ok())
                     .is_some_and(|m| m > old)
@@ -531,7 +562,7 @@ fn touch_mirror_file(path: &Path) -> Result<(), CliError> {
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn manifest_package_name(snapshot: &Snapshot, manifest_key: &str) -> Option<String> {

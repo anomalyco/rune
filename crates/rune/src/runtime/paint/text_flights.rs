@@ -24,14 +24,13 @@ impl state::PaintState {
         flights.retain(|f| f.outline_generation == outlines_gen
             && nodes.iter().any(|n| f.lands(&n.path, n.key.as_deref())
                 && !matches!(scene.phase(n.id), Some(PresencePhase::Exiting { .. }))));
-        let mut done = Vec::new();
-        for (fi, f) in flights.iter_mut().enumerate() {
-            let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { continue };
-            let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { done.push(fi); continue };
+        flights.retain_mut(|f| {
+            let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { return true };
+            let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return false };
             // Both ends are measured by their laid-out text, so a destination box wider than its
             // text (a body stretched across a column) doesn't scale the flight.
             let (target, origin) = text_extent(n, spec, TextFlow::Single(layout), self.drawn[i], s);
-            if f.measure(target, now, reduced) { done.push(fi); }
+            let keep = !f.measure(target, now, reduced);
             // Land sub-quantum size residuals before snapping both edges. Otherwise a settled
             // height can alternate by one quantum while its still-moving top crosses the grid.
             let quantum = 1.0 / (64.0 * s);
@@ -63,7 +62,7 @@ impl state::PaintState {
                 if source_alpha > 0.0 || target_alpha > 0.0 {
                     self.snapshot_warn("text_flight", n.key.as_deref());
                 }
-                continue;
+                return keep;
             }
             if source_alpha > 0.0 {
                 let source_rect = if reduced { f.source } else { current };
@@ -86,8 +85,8 @@ impl state::PaintState {
                 instances.push(transformed(q, target, current, s, target_alpha,
                     if reduced { actual_clip } else { clip }, if reduced { final_fade } else { fade }));
             }
-        }
-        for i in done.into_iter().rev() { flights.remove(i); }
+            keep
+        });
         !flights.is_empty()
     }
 }

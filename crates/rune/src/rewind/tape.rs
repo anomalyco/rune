@@ -18,6 +18,16 @@ const MASK_BITS: u32 = 5;
 /// Elements known before the first compaction (`Tape::compact`).
 const COMPACT_AT: usize = 4096;
 
+fn retain_by_mask<T>(vec: &mut Vec<T>, keep: &[bool]) {
+    let mut i = 0usize;
+    vec.retain(|_| {
+        let kept = keep[i];
+        i += 1;
+        kept
+    });
+    vec.shrink_to_fit();
+}
+
 pub(crate) fn quantize(rect: [f32; 4], opacity: f32) -> Q {
     let q = |v: f32, k: f32| (v * k).round().clamp(i32::MIN as f32, i32::MAX as f32) as i32;
     [q(rect[0], 100.0), q(rect[1], 100.0), q(rect[2], 100.0), q(rect[3], 100.0), q(opacity, 1000.0)]
@@ -217,20 +227,22 @@ impl Tape {
         for &id in &self.present { keep[id as usize] = true; }
         for (k, b) in keep.iter_mut().zip(&self.base) { *k |= b.is_some(); }
         Tape::decode(self.words.make_contiguous(), |id, _, _| keep[id as usize] = true);
+        if keep.iter().all(|&k| k) {
+            self.next_present.clear();
+            return;
+        }
         let mut map = vec![u32::MAX; keep.len()];
         let mut next = 0u32;
         for (m, k) in map.iter_mut().zip(&keep) {
             if *k { *m = next; next += 1; }
         }
-        let kept = |i: &usize| keep[*i];
-        let names = std::mem::take(&mut self.names);
-        self.node_ids = self.node_ids.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, &n)| n).collect();
-        self.names = names.into_iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, n)| n).collect();
-        self.static_names = self.static_names.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, &s)| s).collect();
+        retain_by_mask(&mut self.node_ids, &keep);
+        retain_by_mask(&mut self.names, &keep);
+        retain_by_mask(&mut self.static_names, &keep);
         self.name_bytes = self.names.iter().map(String::len).sum();
-        self.last = self.last.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, q)| *q).collect();
-        self.seen = self.seen.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, s)| *s).collect();
-        self.base = self.base.iter().enumerate().filter(|(i, _)| kept(i)).map(|(_, b)| *b).collect();
+        retain_by_mask(&mut self.last, &keep);
+        retain_by_mask(&mut self.seen, &keep);
+        retain_by_mask(&mut self.base, &keep);
         self.ids.retain(|_, id| { *id = map[*id as usize]; *id != u32::MAX });
         for id in &mut self.present { *id = map[*id as usize]; }
         self.next_present.clear();

@@ -161,7 +161,8 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
     let context = options.context_lines();
     let ignore_ws = options.ignores_edge_whitespace();
     // Intern lines; a last line without its break differs from the same text with one.
-    let mut ids: HashMap<(&str, bool), u32> = HashMap::new();
+    let mut ids: HashMap<(&str, bool), u32> =
+        HashMap::with_capacity(old.len().max(new.len()) as usize);
     let a = intern(old, &mut ids, ignore_ws);
     let b = intern(new, &mut ids, ignore_ws);
     let ops = myers::diff(&a, &b);
@@ -214,7 +215,8 @@ pub(super) fn hunks(old: &Source, new: &Source, options: DiffOptions) -> Vec<Hun
             let shift = first.0.start - start;
             let (os, ns) = (start, first.1.start - shift);
             let end_old = last.0.end.saturating_add(context).min(old.len());
-            let mut lines = Vec::new();
+            let added_lines: usize = g.iter().map(|c| (c.1.end - c.1.start) as usize).sum();
+            let mut lines = Vec::with_capacity(end_old.saturating_sub(os) as usize + added_lines);
             let (mut i, mut j) = (os, ns);
             for c in &g {
                 while i < c.0.start {

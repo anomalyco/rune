@@ -53,25 +53,34 @@ pub(super) fn device() -> Result<Arc<Device>, String> {
         if device.d3d12.as_raw() == d3d12.as_raw() {
             // Only the count moved (another window noted the same device).
             let current = Arc::new(Device { device: device.device.clone(), context: device.context.clone(), device5: device.device5.clone(), d3d12, luid, generation });
-            *slot = Some(current.clone());
+            let prev = slot.replace(current.clone());
+            drop(slot);
+            drop(prev);
             return Ok(current);
         }
         // Rune replaced a lost device. Whatever lost it (a removed device, a driver update, a
         // TDR) leaves the decoders' D3D11 device unusable too, so everything is made again.
     }
     let device = Arc::new(make(d3d12, luid, generation)?);
-    *slot = Some(device.clone());
+    let prev = slot.replace(device.clone());
+    drop(slot);
+    drop(prev);
     Ok(device)
 }
 
 /// Drops the kept decoder device once Rune's device under it is removed: it holds that device.
 /// Decoders still holding their own reference let go as they see the loss (`lost_since`).
 pub(crate) fn release_removed_device() {
-    let mut slot = lock(&DEVICE);
-    // SAFETY: a plain query on a device this slot holds.
-    if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
-        *slot = None;
-    }
+    let removed = {
+        let mut slot = lock(&DEVICE);
+        // SAFETY: a plain query on a device this slot holds.
+        if slot.as_ref().is_some_and(|d| unsafe { d.d3d12.GetDeviceRemovedReason() }.is_err()) {
+            slot.take()
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 /// Rune's device was replaced since `generation`, or the one it presents with is removed.

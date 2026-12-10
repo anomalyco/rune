@@ -104,9 +104,20 @@ fn make_dictionary<'a, B: KeychainOps>(
     if pairs.iter().any(|(k, v)| k.is_null() || v.is_null()) {
         return Err(CredentialError::Failed("CFDictionaryCreate received null key or value".into()));
     }
-    let keys: Vec<CFTypeRef> = pairs.iter().map(|p| p.0).collect();
-    let values: Vec<CFTypeRef> = pairs.iter().map(|p| p.1).collect();
-    let ptr = ops.cf_dictionary_create(&keys, &values);
+    const STACK_CAP: usize = 8;
+    let ptr = if pairs.len() <= STACK_CAP {
+        let mut keys = [std::ptr::null(); STACK_CAP];
+        let mut values = [std::ptr::null(); STACK_CAP];
+        for (i, &(k, v)) in pairs.iter().enumerate() {
+            keys[i] = k;
+            values[i] = v;
+        }
+        ops.cf_dictionary_create(&keys[..pairs.len()], &values[..pairs.len()])
+    } else {
+        let keys: Vec<CFTypeRef> = pairs.iter().map(|p| p.0).collect();
+        let values: Vec<CFTypeRef> = pairs.iter().map(|p| p.1).collect();
+        ops.cf_dictionary_create(&keys, &values)
+    };
     if ptr.is_null() {
         return Err(CredentialError::Failed("CFDictionaryCreate returned null".into()));
     }
@@ -195,16 +206,23 @@ fn read_matching_with<B: KeychainOps>(
     let c = ops.constants();
     let service = make_string(ops, service)?;
     let account_cf = account.map(|a| make_string(ops, a)).transpose()?;
-    let mut pairs = Vec::with_capacity(6);
-    pairs.push((c.k_class, c.k_class_generic_password));
-    pairs.push((c.k_attr_service, service.ptr));
+    let mut pairs = [(std::ptr::null(), std::ptr::null()); 6];
+    let mut len = 0usize;
+    pairs[len] = (c.k_class, c.k_class_generic_password);
+    len += 1;
+    pairs[len] = (c.k_attr_service, service.ptr);
+    len += 1;
     if let Some(acct) = &account_cf {
-        pairs.push((c.k_attr_account, acct.ptr));
+        pairs[len] = (c.k_attr_account, acct.ptr);
+        len += 1;
     }
-    pairs.push((c.k_return_data, c.k_bool_true));
-    pairs.push((c.k_return_attributes, c.k_bool_true));
-    pairs.push((c.k_match_limit, c.k_match_limit_one));
-    let query = make_dictionary(ops, &pairs)?;
+    pairs[len] = (c.k_return_data, c.k_bool_true);
+    len += 1;
+    pairs[len] = (c.k_return_attributes, c.k_bool_true);
+    len += 1;
+    pairs[len] = (c.k_match_limit, c.k_match_limit_one);
+    len += 1;
+    let query = make_dictionary(ops, &pairs[..len])?;
     let (code, raw_result) = ops.sec_item_copy_matching(query.ptr);
     if code == ERR_SEC_ITEM_NOT_FOUND {
         return Ok(None);
@@ -236,11 +254,16 @@ pub(super) fn read_account_with<B: KeychainOps>(
 pub(super) fn delete_with<B: KeychainOps>(ops: &B, service: &str) -> Result<bool, CredentialError> {
     let c = ops.constants();
     let service = make_string(ops, service)?;
-    let mut pairs = vec![(c.k_class, c.k_class_generic_password), (c.k_attr_service, service.ptr)];
-    if let Some(limit_all) = c.k_match_limit_all {
-        pairs.push((c.k_match_limit, limit_all));
-    }
-    let query = make_dictionary(ops, &pairs)?;
+    let mut pairs = [(std::ptr::null(), std::ptr::null()); 3];
+    pairs[0] = (c.k_class, c.k_class_generic_password);
+    pairs[1] = (c.k_attr_service, service.ptr);
+    let len = if let Some(limit_all) = c.k_match_limit_all {
+        pairs[2] = (c.k_match_limit, limit_all);
+        3
+    } else {
+        2
+    };
+    let query = make_dictionary(ops, &pairs[..len])?;
     let code = ops.sec_item_delete(query.ptr);
     if code == ERR_SEC_ITEM_NOT_FOUND {
         return Ok(false);

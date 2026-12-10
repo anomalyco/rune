@@ -21,7 +21,8 @@ use super::bundle::{
 use super::diff::split_exported_html;
 use super::fs_safe::{
     ByteBudget, check_no_symlink_dir, check_no_symlink_within, is_symlink_or_reparse,
-    read_file_with_budget, read_string_bounded, read_string_with_budget,
+    read_file_with_budget, read_string_bounded, read_string_with_budget, try_read_file_with_budget,
+    try_read_string_with_budget,
 };
 use super::manifest::{
     ActionStep, FORMAT_ID, MAX_ASSET_DEPTH, MAX_ASSETS, MAX_MANIFEST_BYTES, MAX_SINGLE_ASSET_BYTES,
@@ -261,24 +262,19 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
         let entry = entry.map_err(|e| {
             CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
         })?;
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if is_symlink_or_reparse(&meta) || !meta.file_type().is_file() {
-            continue;
-        }
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if let Some(stem) = name_str.strip_suffix(".html") {
-            let digits = stem.strip_prefix('w').unwrap_or(stem);
-            if let Ok(w) = digits.parse::<u32>()
-                && w > 0
-            {
-                found.push(w);
-            }
+        let Some(stem) = name_str.strip_suffix(".html") else {
+            continue;
+        };
+        let digits = stem.strip_prefix('w').unwrap_or(stem);
+        let Ok(w) = digits.parse::<u32>() else {
+            continue;
+        };
+        if w > 0 && entry_is_regular_non_symlink(&entry) {
+            found.push(w);
         }
     }
     found.sort_unstable();
@@ -298,14 +294,8 @@ fn discover_widths_in_dir(dir: &Path) -> Result<Vec<u32>, CliError> {
 }
 
 fn is_existing_preview_bundle(dir: &Path) -> bool {
-    if check_no_symlink_dir(dir).is_err() {
-        return false;
-    }
-    let Ok(manifest_path) = check_no_symlink_within(dir, "manifest.json") else {
-        return false;
-    };
     let limit = u64::try_from(MAX_MANIFEST_BYTES).unwrap_or(u64::MAX);
-    read_string_bounded(&manifest_path, limit)
+    read_string_bounded(&dir.join("manifest.json"), limit)
         .ok()
         .is_some_and(|raw| raw.contains(FORMAT_ID))
 }
@@ -326,43 +316,24 @@ pub(super) fn load_side_from_dir(
 
     let mut viewports = BTreeMap::new();
     for &w in widths {
-        let per_width_html = find_regular_file(dir, &[&format!("w{w}.html"), &format!("{w}.html")]);
-        let (html, css) = if let Some(path) = per_width_html {
-            let raw = read_string_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
+        let per_width_names = [format!("w{w}.html"), format!("{w}.html")];
+        let per_width_refs = [per_width_names[0].as_str(), per_width_names[1].as_str()];
+        let (html, css) = if let Some(raw) = read_first_string(dir, &per_width_refs, budget)? {
             let (body, inline_css) = split_exported_html(&raw);
-            let sidecar_css = find_regular_file(dir, &[&format!("w{w}.css"), &format!("{w}.css")])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let css_names = [format!("w{w}.css"), format!("{w}.css")];
+            let css_refs = [css_names[0].as_str(), css_names[1].as_str()];
+            let sidecar_css = read_first_string(dir, &css_refs, budget)?.unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
-        } else if let Some(body_path) = find_regular_file(dir, &["body.html"]) {
-            let body = read_string_with_budget(&body_path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
-            let css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+        } else if let Some(body) = read_first_string(dir, &["body.html"], budget)? {
+            let css =
+                read_first_string(dir, &["page.css", "style.css"], budget)?.unwrap_or_default();
             (body, css)
-        } else if let Some(page_path) =
-            find_regular_file(dir, &["index.html", "page.html", "story.html"])
+        } else if let Some(raw) =
+            read_first_string(dir, &["index.html", "page.html", "story.html"], budget)?
         {
-            let raw = read_string_with_budget(&page_path, MAX_SINGLE_ASSET_BYTES, budget)
-                .map_err(CliError::new)?;
             let (body, inline_css) = split_exported_html(&raw);
-            let sidecar_css = find_regular_file(dir, &["page.css", "style.css"])
-                .map(|p| {
-                    read_string_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget)
-                        .map_err(CliError::new)
-                })
-                .transpose()?
-                .unwrap_or_default();
+            let sidecar_css =
+                read_first_string(dir, &["page.css", "style.css"], budget)?.unwrap_or_default();
             (body, join_css(&inline_css, &sidecar_css))
         } else {
             return Err(CliError::new(format!(
@@ -489,9 +460,9 @@ fn load_optional_still(
     ];
     for name in &candidates {
         let p = dir.join(name);
-        if is_regular_non_symlink(&p) {
-            let bytes =
-                read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?;
+        if let Some(bytes) =
+            try_read_file_with_budget(&p, MAX_SINGLE_ASSET_BYTES, budget).map_err(CliError::new)?
+        {
             return Ok(Some(NamedBytes {
                 name: name.clone(),
                 media_type: media_type_for_path(&p).to_owned(),
@@ -628,7 +599,7 @@ fn collect_interactive_files(
     }
     let entries = fs::read_dir(dir)
         .map_err(|e| CliError::new(format!("failed to read {}: {e}", dir.display())))?;
-    let mut children: Vec<(String, PathBuf)> = Vec::new();
+    let mut children: Vec<(String, PathBuf, io::Result<DirEntryKind>)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| {
             CliError::new(format!("failed to read entry in {}: {e}", dir.display()))
@@ -639,24 +610,25 @@ fn collect_interactive_files(
                 entry.path().display()
             )));
         };
-        children.push((name, entry.path()));
-    }
-    children.sort_by(|a, b| a.0.cmp(&b.0));
-
-    for (name, path) in children {
         if name.starts_with('.') {
             continue;
         }
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
-        if is_symlink_or_reparse(&meta) {
+        let kind = classify_dir_entry(&entry);
+        children.push((name, entry.path(), kind));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name, path, kind) in children {
+        let kind =
+            kind.map_err(|e| CliError::new(format!("failed to stat {}: {e}", path.display())))?;
+        if kind == DirEntryKind::SymlinkOrReparse {
             return Err(CliError::new(format!(
                 "refusing to bundle symlink or junction inside interactive dir: {}",
                 path.display()
             )));
         }
         let is_top = rel_prefix.is_empty();
-        if meta.file_type().is_file()
+        if kind == DirEntryKind::File
             && (name.ends_with(".map")
                 || name.ends_with(".d.ts")
                 || (is_top && (name == "index.html" || name == "manifest.json")))
@@ -674,9 +646,9 @@ fn collect_interactive_files(
         } else {
             format!("{rel_prefix}/{name}")
         };
-        if meta.file_type().is_dir() {
+        if kind == DirEntryKind::Dir {
             collect_interactive_files(&path, &rel, depth + 1, max_depth, out)?;
-        } else if meta.file_type().is_file() {
+        } else if kind == DirEntryKind::File {
             out.push((rel, path));
             if out.len() > MAX_ASSETS {
                 return Err(CliError::new(format!(
@@ -718,17 +690,61 @@ pub(super) fn ensure_safe_out_dir(out_dir: &Path, force: bool) -> Result<(), Cli
     )))
 }
 
-fn find_regular_file(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .map(|n| dir.join(n))
-        .find(|p| is_regular_non_symlink(p))
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirEntryKind {
+    File,
+    Dir,
+    SymlinkOrReparse,
+    Other,
 }
 
-fn is_regular_non_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .ok()
-        .is_some_and(|m| !is_symlink_or_reparse(&m) && m.file_type().is_file())
+fn classify_dir_entry(entry: &fs::DirEntry) -> io::Result<DirEntryKind> {
+    #[cfg(windows)]
+    {
+        let meta = entry.metadata()?;
+        if is_symlink_or_reparse(&meta) {
+            Ok(DirEntryKind::SymlinkOrReparse)
+        } else if meta.file_type().is_dir() {
+            Ok(DirEntryKind::Dir)
+        } else if meta.file_type().is_file() {
+            Ok(DirEntryKind::File)
+        } else {
+            Ok(DirEntryKind::Other)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            Ok(DirEntryKind::SymlinkOrReparse)
+        } else if ft.is_dir() {
+            Ok(DirEntryKind::Dir)
+        } else if ft.is_file() {
+            Ok(DirEntryKind::File)
+        } else {
+            Ok(DirEntryKind::Other)
+        }
+    }
+}
+
+fn entry_is_regular_non_symlink(entry: &fs::DirEntry) -> bool {
+    classify_dir_entry(entry).is_ok_and(|kind| kind == DirEntryKind::File)
+}
+
+fn read_first_string(
+    dir: &Path,
+    names: &[&str],
+    budget: &mut ByteBudget,
+) -> Result<Option<String>, CliError> {
+    for name in names {
+        let path = dir.join(name);
+        if let Some(text) = try_read_string_with_budget(&path, MAX_SINGLE_ASSET_BYTES, budget)
+            .map_err(CliError::new)?
+        {
+            return Ok(Some(text));
+        }
+    }
+    Ok(None)
 }
 
 fn join_css(a: &str, b: &str) -> String {

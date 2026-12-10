@@ -120,11 +120,18 @@ pub(super) fn apply_delta(state: &mut BTreeMap<u32, Q5>, id: u32, mask: u8, valu
         state.remove(&id);
         return;
     }
-    let existing = state.get(&id).copied();
-    if existing.is_none() && state.len() >= MAX_CAPTURE_ELEMENTS as usize {
+    if let Some(q) = state.get_mut(&id) {
+        for (bit, slot) in q.iter_mut().enumerate() {
+            if mask & (1 << bit) != 0 {
+                *slot = values[bit];
+            }
+        }
         return;
     }
-    let mut q = existing.unwrap_or([0; 5]);
+    if state.len() >= MAX_CAPTURE_ELEMENTS as usize {
+        return;
+    }
+    let mut q = [0; 5];
     for (bit, slot) in q.iter_mut().enumerate() {
         if mask & (1 << bit) != 0 {
             *slot = values[bit];
@@ -243,6 +250,7 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
     let mut frame_activity = Vec::with_capacity(n);
     let mut frame_has_jump = Vec::with_capacity(n);
     let mut jump_findings = Vec::new();
+    let mut jump_seen: HashSet<u32> = HashSet::default();
     let base_obs = runecap.coverage.dropped_oldest_frames;
 
     for (k, frame) in runecap.timeline_frames.iter().enumerate() {
@@ -262,7 +270,9 @@ pub(super) fn build_timeline_index(runecap: &Runecap) -> TimelineIndex {
         let mut topology_changed = false;
         let mut max_jump = 0.0f32;
         let mut jump_ids = Vec::new();
-        let mut jump_seen: HashSet<u32> = HashSet::default();
+        if !jump_seen.is_empty() {
+            jump_seen.clear();
+        }
 
         for d in &frame.deltas {
             let before = state.get(&d.id).copied();
@@ -366,6 +376,7 @@ pub(super) fn collect_suspicious_frames(
         }
     }
 
+    findings.reserve(runecap.perf_observations.len());
     for obs in &runecap.perf_observations {
         let obs_idx = u64::from(obs.frame_index);
         let (retained_frame, rel_ms) = map_local(obs_idx);
@@ -397,8 +408,7 @@ pub(super) fn collect_suspicious_frames(
             .position(|f| f.observed_frame == *frame_index && matches_bad_reason(&f.kind, reason))
         && pos > 0
     {
-        let first = findings.remove(pos);
-        findings.insert(0, first);
+        findings[..=pos].rotate_right(1);
     }
 
     findings

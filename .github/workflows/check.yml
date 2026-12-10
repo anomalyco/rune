@@ -31,6 +31,12 @@ jobs:
           shared-key: check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-headless -p rune-kit
+      - name: Check lean rune-kit-core (studio off) and no-default-features facade
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: |
           cargo check -p rune-perf-monitor --features ui --all-targets
@@ -56,5 +62,11 @@ jobs:
           shared-key: windows-check
           cache-on-failure: true
       - run: cargo check -p rune -p rune-headless -p rune-kit
+      - name: Check lean rune-kit-core (studio off) and no-default-features facade
+        run: |
+          cargo check -p rune-kit-core -p rune-theme-opencode
+          cargo check -p rune-kit-core --no-default-features --tests
+          cargo check -p rune-kit-core --features syntax,markdown,mermaid,math --tests
+          cargo check -p rune-kit --no-default-features --tests
       - name: Check rune-perf-monitor ui feature
         run: cargo check -p rune-perf-monitor --features ui --all-targets

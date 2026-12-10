@@ -7,12 +7,15 @@ use rustc_hash::FxHashMap;
 use super::query::HitRejectReason;
 use super::types::{HitRegion, ResourceFence, RetainedLayerId, TargetGeneration, TargetId};
 
-/// Deduplicates resource fence slices into a compact sorted `Vec`.
-pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Vec<ResourceFence> {
+/// Deduplicates resource fence slices into a compact sorted `Box<[ResourceFence]>`.
+pub(crate) fn dedup_fences(fences: &[ResourceFence]) -> Box<[ResourceFence]> {
+    if fences.is_empty() {
+        return Box::default();
+    }
     let mut out = fences.to_vec();
     out.sort_unstable();
     out.dedup();
-    out
+    out.into_boxed_slice()
 }
 
 /// Reference-counted resource lifetime tracker shared across committed layers and retained

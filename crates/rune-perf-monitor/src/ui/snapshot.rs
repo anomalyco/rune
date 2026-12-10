@@ -12,8 +12,8 @@ use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, Quantile};
 
 use crate::ui::ring::{BASE_CEIL_MS, DEFAULT_BUDGET_MS};
 use crate::{
-    Activity, Capture, FrameSample, MemorySample, ProcessHistory, Readiness, StageGroup,
-    StageTimes, WindowMonitor,
+    Activity, Capture, FrameSample, ProcessHistory, Readiness, StageGroup, StageTimes,
+    WindowMonitor,
 };
 
 /// Converts a [`Duration`] to milliseconds as `f64`.
@@ -333,16 +333,8 @@ impl ProcessMetrics {
                 ..Self::empty()
             };
         }
-        let raw: Vec<MemorySample> = history.samples().copied().collect();
-        if raw.is_empty() {
-            return Self {
-                revision,
-                status: ProcessStatus::Waiting,
-                ..Self::empty()
-            };
-        }
-        let samples = raw
-            .iter()
+        let samples: Vec<MemoryPoint> = history
+            .samples()
             .map(|s| MemoryPoint {
                 at_ms: dur_ms(s.at.saturating_duration_since(origin)),
                 footprint_bytes: s.usage.footprint,
@@ -356,6 +348,13 @@ impl ProcessMetrics {
                 cpu_secs: s.usage.cpu_time.map(|d| d.as_secs_f64()),
             })
             .collect();
+        if samples.is_empty() {
+            return Self {
+                revision,
+                status: ProcessStatus::Waiting,
+                ..Self::empty()
+            };
+        }
         let (last_rest_reclaim_at_ms, last_rest_drop_bytes) = match history.last_rest_reclaim() {
             Some(r) => {
                 let at_ms = if r.at >= origin {

@@ -570,23 +570,8 @@ pub(crate) fn mono_tab_stops(
     tab_columns: NonZeroU8,
 ) -> Vec<(usize, u32)> {
     let stop = u32::from(tab_columns.get());
-    let mut regions: Vec<(usize, usize)> = if mono_style {
-        vec![(0, text.len())]
-    } else {
-        let mut r: Vec<_> = spans.iter().filter(|s| s.mono && s.start < s.end).map(|s| (s.start as usize, (s.end as usize).min(text.len()))).collect();
-        r.sort_unstable();
-        r
-    };
-    regions.dedup_by(|next, prev| {
-        let joined = next.0 <= prev.1;
-        if joined {
-            prev.1 = prev.1.max(next.1);
-        }
-        joined
-    });
     let mut out = Vec::new();
-    for (start, end) in regions {
-        let Some(run) = text.get(start..end) else { continue };
+    let scan_run = |out: &mut Vec<(usize, u32)>, start: usize, run: &str| {
         let mut column = 0u32;
         for (i, ch) in run.char_indices() {
             match ch {
@@ -599,6 +584,27 @@ pub(crate) fn mono_tab_stops(
                 _ => column += 1,
             }
         }
+    };
+    if mono_style {
+        scan_run(&mut out, 0, text);
+        return out;
+    }
+    let mut regions: Vec<(usize, usize)> = spans
+        .iter()
+        .filter(|s| s.mono && s.start < s.end)
+        .map(|s| (s.start as usize, (s.end as usize).min(text.len())))
+        .collect();
+    regions.sort_unstable();
+    regions.dedup_by(|next, prev| {
+        let joined = next.0 <= prev.1;
+        if joined {
+            prev.1 = prev.1.max(next.1);
+        }
+        joined
+    });
+    for (start, end) in regions {
+        let Some(run) = text.get(start..end) else { continue };
+        scan_run(&mut out, start, run);
     }
     out
 }
@@ -617,7 +623,7 @@ impl TextSystem {
         let weights = super::span_map::SpanMap::new(spans.iter().filter_map(|s| s.weight.map(|v| (s.start as usize..s.end as usize, v))));
         let italics = super::span_map::SpanMap::new(spans.iter().filter_map(|s| s.italic.then_some((s.start as usize..s.end as usize, ()))));
         let mut last_probe: Option<((u32, u32, bool), f32)> = None;
-        let mut widen: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+        let mut widen: Vec<(std::ops::Range<usize>, f32)> = Vec::with_capacity(tabs.len());
         for &(at, columns) in tabs {
             if columns <= 1 {
                 continue;
@@ -649,6 +655,29 @@ impl TextSystem {
         }
         widen
     }
+}
+
+/// Replaces every ASCII tab with an ASCII space in a single pass starting at `first_tab`,
+/// bulk-copying clean UTF-8 spans into one exact-capacity `String`.
+pub(super) fn replace_tabs_with_spaces(text: &str, first_tab: usize) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    out.push_str(&text[..first_tab]);
+    let mut i = first_tab;
+    while i < bytes.len() {
+        if bytes[i] == b'\t' {
+            out.push(' ');
+            i += 1;
+        } else {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\t' {
+                i += 1;
+            }
+            out.push_str(&text[start..i]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]

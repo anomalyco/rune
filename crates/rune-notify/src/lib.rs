@@ -620,7 +620,8 @@ pub fn prepare() {
 /// - **Elsewhere:** stores the handler without starting a background observer.
 pub fn on_permission_change(f: impl Fn(Permission) + Send + Sync + 'static) {
     let f: PermissionHandler = Arc::new(f);
-    *permission_handler().lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+    let prev = permission_handler().lock().unwrap_or_else(|e| e.into_inner()).replace(f);
+    drop(prev);
     #[cfg(target_os = "linux")]
     linux::prepare();
 }
@@ -639,7 +640,7 @@ pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
     let queued_android;
     #[cfg(any(target_os = "ios", test))]
     let queued;
-    {
+    let prev = {
         let mut h = handler().lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(target_os = "android")]
         {
@@ -649,8 +650,9 @@ pub fn on_click(f: impl Fn(Click) + Send + Sync + 'static) {
         {
             queued = pending().lock().unwrap_or_else(|e| e.into_inner()).drain();
         }
-        *h = Some(f);
-    }
+        h.replace(f)
+    };
+    drop(prev);
     #[cfg(target_os = "ios")]
     if available() {
         ios::install_delegate();

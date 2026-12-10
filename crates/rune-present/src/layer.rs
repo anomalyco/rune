@@ -35,7 +35,7 @@ pub(crate) struct RetainedLayer {
     pub(crate) pinned_scroll: Vec2,
     pub(crate) scroll: Option<ScrollTrack>,
     pub(crate) hit_regions: Vec<HitRegion>,
-    pub(crate) resource_fences: Vec<ResourceFence>,
+    pub(crate) resource_fences: Box<[ResourceFence]>,
 }
 
 impl RetainedLayer {
@@ -220,21 +220,21 @@ impl RetainedLayer {
             pinned_for_composition: self.pinned_for_composition,
             scroll,
             hit_regions: self.hit_regions.clone(),
-            resource_fences: self.resource_fences.clone(),
+            resource_fences: self.resource_fences.to_vec(),
             traits: LayerTraits::SUPPORTED_2D,
         }
     }
 
     pub(crate) fn approx_heap_bytes(&self) -> usize {
         self.hit_regions.capacity() * core::mem::size_of::<HitRegion>()
-            + self.resource_fences.capacity() * core::mem::size_of::<ResourceFence>()
+            + self.resource_fences.len() * core::mem::size_of::<ResourceFence>()
     }
 }
 
 /// Previous-frame visual fingerprint used for exact old+new incremental damage rects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PrevLayerVisual {
-    pub(crate) order: usize,
+    pub(crate) order: u32,
     pub(crate) generation: TargetGeneration,
     pub(crate) content_rev: u64,
     pub(crate) screen_bounds: PresentRect,
@@ -243,6 +243,9 @@ pub(crate) struct PrevLayerVisual {
     pub(crate) opacity: f32,
     pub(crate) compositing: CompositingMode,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(core::mem::size_of::<PrevLayerVisual>() <= 72);
 
 /// Emits incremental dirty rectangles (uncovered previous ink + new ink) for one layer.
 pub(crate) fn push_layer_damage(
@@ -303,7 +306,8 @@ pub(crate) fn build_hit_order(
     samples: &[super::frame::LayerSample],
     viewport: PresentRect,
 ) -> Vec<super::frame::HitEntry> {
-    let mut hit_order = Vec::new();
+    let cap: usize = layers.iter().map(|l| l.hit_regions.len()).sum();
+    let mut hit_order = Vec::with_capacity(cap);
     for (idx, layer) in layers.iter().enumerate().rev() {
         let sample = &samples[idx];
         let Some(clip) = sample.visible_bounds.and_then(|c| c.intersect(viewport)) else {

@@ -12,11 +12,12 @@ pub(crate) const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
-fn mark_subtree(nodes: &[Node], root_idx: usize) -> Vec<bool> {
+fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
     let n = nodes.len();
     // 0 = unknown, 1 = outside, 2 = inside
     let mut state = vec![0u8; n];
     state[root_idx] = 2;
+    let mut inside_count = 1usize;
     let mut stack = Vec::new();
     for i in 0..n {
         if state[i] != 0 {
@@ -34,11 +35,14 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> Vec<bool> {
                 None => break 1,
             }
         };
+        if result == 2 {
+            inside_count += stack.len();
+        }
         for &idx in &stack {
             state[idx] = result;
         }
     }
-    state.into_iter().map(|s| s == 2).collect()
+    (state, inside_count)
 }
 
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
@@ -48,17 +52,17 @@ pub(super) fn collect_subtree_order(
     layer_paint_order: &[usize],
     root_idx: usize,
 ) -> Vec<usize> {
-    let in_subtree = mark_subtree(nodes, root_idx);
-    let mut order = Vec::new();
+    let (in_subtree, inside_count) = mark_subtree(nodes, root_idx);
+    let mut order = Vec::with_capacity(inside_count);
     if !layer_paint_order.is_empty() {
         for &i in layer_paint_order {
-            if in_subtree.get(i).copied().unwrap_or(false) {
+            if in_subtree.get(i).copied() == Some(2) {
                 order.push(i);
             }
         }
     } else {
         for (i, &inside) in in_subtree.iter().enumerate() {
-            if inside {
+            if inside == 2 {
                 order.push(i);
             }
         }

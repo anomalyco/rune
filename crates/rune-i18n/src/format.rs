@@ -132,7 +132,7 @@ impl Formats {
         });
         match formatter {
             Some(formatter) => formatter.format(items).write_to_string().into_owned(),
-            None => items.collect::<Vec<_>>().join(", "),
+            None => join_commas(items),
         }
     }
 
@@ -146,7 +146,7 @@ impl Formats {
         });
         match formatter {
             Some(formatter) => formatter.format(items).write_to_string().into_owned(),
-            None => items.collect::<Vec<_>>().join(", "),
+            None => join_commas(items),
         }
     }
 
@@ -165,6 +165,26 @@ impl Formats {
             None => value.to_string(),
         }
     }
+}
+
+fn join_commas<'a>(items: impl Iterator<Item = &'a str> + Clone) -> String {
+    let mut count = 0usize;
+    let mut bytes = 0usize;
+    for item in items.clone() {
+        count += 1;
+        bytes += item.len();
+    }
+    if count == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(bytes + (count - 1) * 2);
+    for (i, item) in items.enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(item);
+    }
+    out
 }
 
 /// CLDR plural selection, number formatting, and list formatting for one BCP 47 locale tag,

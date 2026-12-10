@@ -609,17 +609,16 @@ impl IosTreeState {
     }
 
     fn collect_descendant_text(&self, node: &Node) -> Option<String> {
-        let mut parts = Vec::new();
+        let mut out = String::new();
         let mut seen = rustc_hash::FxHashSet::default();
-        self.collect_descendant_text_inner(node, &mut parts, &mut seen);
-        let joined = parts.join(" ");
-        non_blank(&joined).then_some(joined)
+        self.collect_descendant_text_inner(node, &mut out, &mut seen);
+        non_blank(&out).then_some(out)
     }
 
     fn collect_descendant_text_inner(
         &self,
         node: &Node,
-        parts: &mut Vec<String>,
+        out: &mut String,
         seen: &mut rustc_hash::FxHashSet<u64>,
     ) {
         for &cid in node.children() {
@@ -638,14 +637,20 @@ impl IosTreeState {
                     .or_else(|| child.label())
                     .filter(|s| non_blank(s))
                 {
-                    parts.push(t.trim().to_owned());
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(t.trim());
                 } else {
-                    self.collect_descendant_text_inner(child, parts, seen);
+                    self.collect_descendant_text_inner(child, out, seen);
                 }
             } else if let Some(l) = child.label().filter(|s| non_blank(s)) {
-                parts.push(l.trim().to_owned());
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(l.trim());
             } else {
-                self.collect_descendant_text_inner(child, parts, seen);
+                self.collect_descendant_text_inner(child, out, seen);
             }
         }
     }

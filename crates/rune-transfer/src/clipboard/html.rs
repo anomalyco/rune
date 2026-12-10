@@ -28,6 +28,13 @@ const URL_ATTRIBUTES: &[&str] = &[
     "dynsrc", "data", "codebase", "ping", "srcset", "manifest", "icon", "profile", "classid", "archive",
 ];
 const DROP_ATTRIBUTES: &[&str] = &["srcdoc", "http-equiv", "action", "formaction"];
+const CSS_FORBIDDEN: &[&str] = &[
+    "expression(", "javascript:", "vbscript:", "data:", "@import", "url(", "image-set(",
+    "behavior:", "-moz-binding", "</", "\\", "<",
+];
+const RASTER_DATA_PREFIXES: &[&str] = &[
+    "data:image/png", "data:image/jpeg", "data:image/jpg", "data:image/gif", "data:image/webp",
+];
 
 /// HTML from outside the app with scripts, event handlers, frames, embeds, forms, raw-text
 /// elements, `javascript:` and other non-web URLs, and CSS that imports or loads anything
@@ -60,7 +67,7 @@ pub fn sanitize_html(raw: &str) -> String {
         } else if at(1) == b'/' {
             let Some(tag) = Tag::parse(&rest[2..]) else { return out };
             i = lt + 2 + tag.len;
-            if !dropped(&tag.name) && tag.name != "style" {
+            if !dropped(&tag.name) && tag.name.as_ref() != "style" {
                 out.push_str("</");
                 out.push_str(&tag.name);
                 out.push('>');
@@ -68,15 +75,18 @@ pub fn sanitize_html(raw: &str) -> String {
         } else if at(1).is_ascii_alphabetic() {
             let Some(tag) = Tag::parse(&rest[1..]) else { return out };
             i = lt + 1 + tag.len;
-            if DROP_WITH_CONTENT.contains(&tag.name.as_str()) || tag.name == "style" {
+            if DROP_WITH_CONTENT.contains(&tag.name.as_ref()) || tag.name.as_ref() == "style" {
                 let Some((inner, close)) = until_close(&html[i..], &tag.name) else { return out };
-                if tag.name == "style" && !tag.closed && css_is_inert(inner) && css_is_inert(&decode_entities(inner)) {
-                    tag.write(&mut out);
-                    out.push_str(inner);
-                    out.push_str("</style>");
+                if tag.name.as_ref() == "style" && !tag.closed && css_is_inert(inner) {
+                    let decoded = decode_entities(inner);
+                    if matches!(decoded, Cow::Borrowed(_)) || css_is_inert(&decoded) {
+                        tag.write(&mut out);
+                        out.push_str(inner);
+                        out.push_str("</style>");
+                    }
                 }
                 i += close;
-            } else if !DROP_TAG.contains(&tag.name.as_str()) {
+            } else if !DROP_TAG.contains(&tag.name.as_ref()) {
                 tag.write(&mut out);
             }
         } else {
@@ -138,20 +148,28 @@ fn until_close<'a>(html: &'a str, name: &str) -> Option<(&'a str, usize)> {
     None
 }
 
-struct Tag {
-    name: String,
-    attributes: Vec<(String, Option<String>)>,
+fn to_ascii_lowercase_cow(s: &str) -> Cow<'_, str> {
+    if s.bytes().any(|b| b.is_ascii_uppercase()) {
+        Cow::Owned(s.to_ascii_lowercase())
+    } else {
+        Cow::Borrowed(s)
+    }
+}
+
+struct Tag<'a> {
+    name: Cow<'a, str>,
+    attributes: Vec<(Cow<'a, str>, Option<&'a str>)>,
     closed: bool,
     /// Bytes from the tag name through `>`.
     len: usize,
 }
 
-impl Tag {
+impl<'a> Tag<'a> {
     /// A tag starting at its name; `None` when it never ends.
-    fn parse(s: &str) -> Option<Tag> {
+    fn parse(s: &'a str) -> Option<Tag<'a>> {
         let b = s.as_bytes();
         let name_len = b.iter().position(|c| !(c.is_ascii_alphanumeric() || matches!(c, b'-' | b':' | b'_'))).unwrap_or(b.len());
-        let name = s[..name_len].to_ascii_lowercase();
+        let name = to_ascii_lowercase_cow(&s[..name_len]);
         let (mut i, mut attributes, mut closed) = (name_len, Vec::new(), false);
         loop {
             while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
@@ -166,7 +184,7 @@ impl Tag {
             let start = i;
             while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'/' | b'>' | b'=') { i += 1; }
             if i == start { i += 1; } // A stray `=`.
-            let attr = s[start..i].to_ascii_lowercase();
+            let attr = to_ascii_lowercase_cow(&s[start..i]);
             while i < b.len() && b[i].is_ascii_whitespace() { i += 1; }
             let mut value = None;
             if b.get(i) == Some(&b'=') {
@@ -175,17 +193,17 @@ impl Tag {
                 match b.get(i) {
                     Some(&q) if q == b'"' || q == b'\'' => {
                         let end = s[i + 1..].find(q as char)? + i + 1;
-                        value = Some(s[i + 1..end].to_owned());
+                        value = Some(&s[i + 1..end]);
                         i = end + 1;
                     }
                     _ => {
                         let start = i;
                         while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' { i += 1; }
-                        value = Some(s[start..i].to_owned());
+                        value = Some(&s[start..i]);
                     }
                 }
             }
-            if keep_attribute(&attr, value.as_deref()) { attributes.push((attr, value)); }
+            if keep_attribute(&attr, value) { attributes.push((attr, value)); }
         }
     }
 
@@ -219,7 +237,13 @@ fn keep_attribute(name: &str, value: Option<&str>) -> bool {
     }
     if name.starts_with("on") || DROP_ATTRIBUTES.contains(&name) { return false; }
     let value = value.unwrap_or("");
-    if name == "style" { return css_is_inert(value) && css_is_inert(&decode_entities(value)); }
+    if name == "style" {
+        if !css_is_inert(value) {
+            return false;
+        }
+        let decoded = decode_entities(value);
+        return matches!(decoded, Cow::Borrowed(_)) || css_is_inert(&decoded);
+    }
     if name == "srcset" { return srcset_is_safe(value); }
     if URL_ATTRIBUTES.contains(&name) { return url_is_safe(value, name == "src"); }
     true
@@ -256,6 +280,9 @@ fn srcset_is_safe(raw: &str) -> bool {
 /// Checked both before and after stripping `/* … */` comments so neither `ex/**/pression(`
 /// nor a `"/*"` inside a CSS string literal can smuggle `@import` or `url(`.
 fn css_is_inert(css: &str) -> bool {
+    if !css.contains("/*") {
+        return css_tokens_clean(css);
+    }
     let mut stripped = String::with_capacity(css.len());
     let mut rest = css;
     while let Some(start) = rest.find("/*") {
@@ -268,16 +295,25 @@ fn css_is_inert(css: &str) -> bool {
 }
 
 fn css_tokens_clean(css: &str) -> bool {
-    let plain: String = css.chars().filter(|c| !c.is_whitespace() && !c.is_control()).collect::<String>().to_ascii_lowercase();
-    !["expression(", "javascript:", "vbscript:", "data:", "@import", "url(", "image-set(", "behavior:", "-moz-binding", "</", "\\", "<"]
-        .iter()
-        .any(|bad| plain.contains(bad))
+    let mut plain = String::with_capacity(css.len());
+    for c in css.chars() {
+        if !c.is_whitespace() && !c.is_control() {
+            plain.push(c.to_ascii_lowercase());
+        }
+    }
+    !CSS_FORBIDDEN.iter().any(|bad| plain.contains(bad))
 }
 
 /// A relative URL, or one whose scheme is web, mail, phone or an attachment; `image` also
 /// allows raster `data:` images.
 fn url_is_safe(raw: &str, image: bool) -> bool {
-    let url: String = decode_entities(raw).chars().filter(|c| !c.is_control() && !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    let decoded = decode_entities(raw);
+    let mut url = String::with_capacity(decoded.len());
+    for c in decoded.chars() {
+        if !c.is_control() && !c.is_whitespace() {
+            url.push(c.to_ascii_lowercase());
+        }
+    }
     let Some(colon) = url.find(':') else {
         // Reject un-decoded `&` entities that could hide a colon, or protocol-relative `//` / `\\`.
         return !url.starts_with("//") && !url.starts_with("\\\\") && !url.contains('&');
@@ -287,19 +323,41 @@ fn url_is_safe(raw: &str, image: bool) -> bool {
     }
     match &url[..colon] {
         "http" | "https" | "mailto" | "tel" | "cid" => true,
-        "data" => image && ["png", "jpeg", "jpg", "gif", "webp"].iter().any(|t| {
-            let prefix = format!("data:image/{t}");
-            url.starts_with(&prefix) && matches!(url.as_bytes().get(prefix.len()), Some(b';' | b','))
+        "data" => image && RASTER_DATA_PREFIXES.iter().any(|prefix| {
+            url.starts_with(prefix) && matches!(url.as_bytes().get(prefix.len()), Some(b';' | b','))
         }),
         _ => false,
     }
 }
 
+fn match_named_entity(body: &str) -> Option<char> {
+    let bytes = body.as_bytes();
+    if bytes.len() > 7 {
+        return None;
+    }
+    let mut buf = [0u8; 7];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &buf[..bytes.len()] {
+        b"colon" => Some(':'), b"tab" => Some('\t'), b"newline" => Some('\n'), b"lpar" => Some('('), b"rpar" => Some(')'),
+        b"sol" => Some('/'), b"bsol" => Some('\\'), b"amp" => Some('&'), b"lt" | b"nvlt" => Some('<'), b"gt" | b"nvgt" => Some('>'),
+        b"quot" => Some('"'), b"apos" => Some('\''), b"nbsp" => Some(' '), b"num" => Some('#'), b"period" => Some('.'),
+        b"commat" => Some('@'), b"semi" => Some(';'), b"equals" => Some('='), b"grave" => Some('`'),
+        b"plus" => Some('+'), b"comma" => Some(','), b"dollar" => Some('$'),
+        _ => None,
+    }
+}
+
 /// Numeric references (including arbitrarily many leading zeros) and the named ones that can
 /// hide a scheme, delimiter or CSS function.
-fn decode_entities(s: &str) -> String {
+fn decode_entities(s: &str) -> Cow<'_, str> {
+    let Some(first) = s.find('&') else {
+        return Cow::Borrowed(s);
+    };
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
+    out.push_str(&s[..first]);
+    let mut rest = &s[first..];
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
@@ -321,15 +379,7 @@ fn decode_entities(s: &str) -> String {
                 Some((ch, prefix_len + digit_len))
             }
         } else {
-            let named = match body.to_ascii_lowercase().as_str() {
-                "colon" => Some(':'), "tab" => Some('\t'), "newline" => Some('\n'), "lpar" => Some('('), "rpar" => Some(')'),
-                "sol" => Some('/'), "bsol" => Some('\\'), "amp" => Some('&'), "lt" | "nvlt" => Some('<'), "gt" | "nvgt" => Some('>'),
-                "quot" => Some('"'), "apos" => Some('\''), "nbsp" => Some(' '), "num" => Some('#'), "period" => Some('.'),
-                "commat" => Some('@'), "semi" => Some(';'), "equals" => Some('='), "grave" => Some('`'),
-                "plus" => Some('+'), "comma" => Some(','), "dollar" => Some('$'),
-                _ => None,
-            };
-            named.map(|c| (c, body.len()))
+            match_named_entity(body).map(|c| (c, body.len()))
         };
         match decoded {
             Some((c, used)) => {
@@ -344,7 +394,7 @@ fn decode_entities(s: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 /// Packs an HTML fragment into a Windows `CF_HTML` (`HTML Format`) payload whose header
@@ -353,15 +403,19 @@ fn decode_entities(s: &str) -> String {
 /// this builds payloads for [`unpack_cf_html`]'s tests.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn pack_cf_html(fragment: &str) -> String {
+    use std::fmt::Write as _;
     const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
     const START_HTML: usize = 105;
     let start_frag = START_HTML + PREFIX.len();
     let end_frag = start_frag + fragment.len();
     let end_html = end_frag + SUFFIX.len();
-    let out = format!(
+    let mut out = String::with_capacity(end_html);
+    write!(
+        out,
         "Version:0.9\r\nStartHTML:{START_HTML:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_frag:010}\r\nEndFragment:{end_frag:010}\r\n{PREFIX}{fragment}{SUFFIX}"
-    );
+    )
+    .ok();
     debug_assert_eq!(&out.as_bytes()[start_frag..end_frag], fragment.as_bytes());
     debug_assert_eq!(out.len(), end_html);
     out
@@ -425,7 +479,11 @@ pub(crate) fn declare_utf8(html: &str) -> Cow<'_, str> {
     if head.windows(7).any(|w| w.eq_ignore_ascii_case(b"charset")) {
         return Cow::Borrowed(html);
     }
-    Cow::Owned(format!("<meta charset=\"utf-8\">{html}"))
+    const META: &str = "<meta charset=\"utf-8\">";
+    let mut out = String::with_capacity(META.len() + html.len());
+    out.push_str(META);
+    out.push_str(html);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

@@ -22,7 +22,9 @@ pub mod tree_icons;
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
-use rune_kit::{Elevation, Glyphs, Kit, Motion, Palette, Radius, StateColors, Type, css, glyphs};
+use rune_kit_core::{
+    Elevation, Glyphs, Kit, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
+};
 use serde_json::Value;
 
 /// The theme as data: palette, light and dark tokens, computed shadows and numbers.
@@ -212,7 +214,8 @@ fn build(dark: bool) -> Kit {
     elevation.switch_on = sh("v2-elevation-switch-on");
     elevation.md = sh("shadow-md");
     // switch.css, standard appearance: rgba(19, 16, 16, .04/.06/.08).
-    elevation.knob = css::box_shadows("#1310100a 0px 1px 2px -1px, #1310100f 0px 1px 2px 0px, #13101014 0px 1px 3px 0px", solve);
+    elevation.knob =
+        css::box_shadows("#1310100a 0px 1px 2px -1px, #1310100f 0px 1px 2px 0px, #13101014 0px 1px 3px 0px", solve);
     // `line-height-large` is 150%; the older text styles derive their line from it.
     let ty = Type {
         ui: inter(13.0, 440.0, 20.0, -0.04),
@@ -248,8 +251,8 @@ fn build(dark: bool) -> Kit {
         segments_fit_labels: false,
         popover_escape: false,
         forced: None,
-        metrics: rune_kit::Metrics::default(),
-        roles: rune_kit::TextRoles::default(),
+        metrics: Metrics::default(),
+        roles: TextRoles::default(),
     }
 }
 
@@ -294,7 +297,8 @@ mod tests {
             assert!(std::ptr::eq(super::kit(dark), srgb), "windows blend in sRGB by default");
             // Shadows too: light's floating elevation is `#0000001f 0px 0px 0px 0.5px, #00000014 …`.
             if !dark {
-                let alphas: Vec<u8> = srgb.elevation.floating.iter().map(|s| (s.color.a * 255.0).round() as u8).collect();
+                let alphas: Vec<u8> =
+                    srgb.elevation.floating.iter().map(|s| (s.color.a * 255.0).round() as u8).collect();
                 assert_eq!(alphas[..3], [0x1f, 0x14, 0x0a], "sRGB blending paints the authored shadow alpha");
             }
         }
@@ -308,15 +312,32 @@ mod tests {
         for dark in [false, true] {
             let k = rune::theme::with_blend(true, || super::kit(dark));
             let e = &k.elevation;
-            let outer = [("raised", &e.raised), ("floating", &e.floating), ("overlay", &e.overlay), ("button_neutral", &e.button_neutral)];
+            let outer = [
+                ("raised", &e.raised),
+                ("floating", &e.floating),
+                ("overlay", &e.overlay),
+                ("button_neutral", &e.button_neutral),
+            ];
             for (name, layers) in outer {
-                let ring = layers.iter().position(|s| s.blur == 0.0 && s.spread == 0.5).unwrap_or_else(|| panic!("{name} has a ring"));
+                let ring = layers
+                    .iter()
+                    .position(|s| s.blur == 0.0 && s.spread == 0.5)
+                    .unwrap_or_else(|| panic!("{name} has a ring"));
                 let drops: Vec<usize> = (0..layers.len()).filter(|&i| layers[i].blur > 0.0).collect();
-                assert!(drops.iter().all(|&i| i > ring), "{name} (dark {dark}): the ring paints over the drops: {layers:?}");
+                assert!(
+                    drops.iter().all(|&i| i > ring),
+                    "{name} (dark {dark}): the ring paints over the drops: {layers:?}"
+                );
                 assert!(drops.windows(2).all(|w| layers[w[0]].blur <= layers[w[1]].blur), "{name}: nearest drop first");
                 if dark {
-                    assert!(layers[0].y == -0.5 && layers[0].color.r > 0.9, "{name}: the top light line is first: {layers:?}");
-                    assert!(layers[ring].color.r > 0.9 && layers[drops[0]].color.r < 0.1, "{name}: a light ring over dark drops");
+                    assert!(
+                        layers[0].y == -0.5 && layers[0].color.r > 0.9,
+                        "{name}: the top light line is first: {layers:?}"
+                    );
+                    assert!(
+                        layers[ring].color.r > 0.9 && layers[drops[0]].color.r < 0.1,
+                        "{name}: a light ring over dark drops"
+                    );
                 }
             }
             // The contrast button: the lower inset before the upper one, both before the ring, the drop last.

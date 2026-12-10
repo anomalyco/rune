@@ -166,7 +166,14 @@ impl TypeAhead {
             TypeAhead::Typing { prefix, .. } if !paused => std::mem::take(prefix),
             _ => String::new(),
         };
-        prefix.push_str(&text.to_lowercase());
+        if text.is_ascii() {
+            prefix.reserve(text.len());
+            for b in text.bytes() {
+                prefix.push(b.to_ascii_lowercase() as char);
+            }
+        } else {
+            prefix.push_str(&text.to_lowercase());
+        }
         *self = TypeAhead::Typing { prefix: prefix.clone(), at: now };
         prefix
     }

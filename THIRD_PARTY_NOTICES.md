@@ -4,18 +4,18 @@ Rune incorporates the third-party assets and libraries listed below. Original co
 
 ---
 
-## 1. KaTeX Math Fonts (`crates/rune-kit/assets/math/katex-fonts.pack.deflate`, feature `rune-kit/math`)
+## 1. KaTeX Math Fonts (`crates/rune-kit-core/assets/math/katex-fonts.pack.deflate`, feature `math` on `rune-kit-core` / `rune-kit`)
 
-Bundled from `ratex-katex-fonts 0.1.16` (origin: KaTeX, `https://github.com/KaTeX/KaTeX`). Verbatim notices and the full SIL Open Font License 1.1 text are shipped in `crates/rune-kit/assets/math/FONT_NOTICE.txt` and `crates/rune-kit/assets/math/OFL.txt`.
+Bundled from `ratex-katex-fonts 0.1.16` (origin: KaTeX, `https://github.com/KaTeX/KaTeX`). Verbatim notices and the full SIL Open Font License 1.1 text are shipped in `crates/rune-kit-core/assets/math/FONT_NOTICE.txt` and `crates/rune-kit-core/assets/math/OFL.txt`.
 
 - **KaTeX Fonts** (20 TrueType faces with Reserved Font Names `KaTeX_*`: `KaTeX_AMS-Regular`, `KaTeX_Caligraphic-Bold`, `KaTeX_Caligraphic-Regular`, `KaTeX_Fraktur-Bold`, `KaTeX_Fraktur-Regular`, `KaTeX_Main-Bold`, `KaTeX_Main-BoldItalic`, `KaTeX_Main-Italic`, `KaTeX_Main-Regular`, `KaTeX_Math-BoldItalic`, `KaTeX_Math-Italic`, `KaTeX_SansSerif-Bold`, `KaTeX_SansSerif-Italic`, `KaTeX_SansSerif-Regular`, `KaTeX_Script-Regular`, `KaTeX_Size1-Regular`, `KaTeX_Size2-Regular`, `KaTeX_Size3-Regular`, `KaTeX_Size4-Regular`, `KaTeX_Typewriter-Regular`)
-  - License: **SIL Open Font License, Version 1.1** (`crates/rune-kit/assets/math/OFL.txt`)
+  - License: **SIL Open Font License, Version 1.1** (`crates/rune-kit-core/assets/math/OFL.txt`)
   - Copyright (c) 2009–2010 Design Science, Inc.
   - Copyright (c) 2014–2018 Khan Academy (KaTeX)
 
 ---
 
-## 2. Sandboxed LaTeX Display-Math Typesetter (`crates/rune-kit/assets/math/ratex-math.wasm.deflate`, feature `rune-kit/math`)
+## 2. Sandboxed LaTeX Display-Math Typesetter (`crates/rune-kit-core/assets/math/ratex-math.wasm.deflate`, feature `math` on `rune-kit-core` / `rune-kit`)
 
 Built reproducibly from `tools/ratex-math-wasm/` (`scripts/build-math-wasm.sh`):
 

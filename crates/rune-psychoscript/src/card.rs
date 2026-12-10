@@ -259,7 +259,12 @@ fn caret_for_column(
             .iter()
             .map(|&ch| char_display_width(ch))
             .sum::<usize>();
-    format!("{}^", " ".repeat(cells))
+    let mut out = String::with_capacity(cells + 1);
+    for _ in 0..cells {
+        out.push(' ');
+    }
+    out.push('^');
+    out
 }
 
 fn window_line(raw_line: &str, col_1based: Option<usize>) -> (String, Option<String>) {

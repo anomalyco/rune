@@ -282,7 +282,8 @@ fn deco_line_cov(local: [f32; 2], size: [f32; 2], thickness: f32, uv: [f32; 4]) 
         let (f, fp) = (amp * (k * t).sin() - y, amp * k * (k * t).cos());
         t = (t - ((t - u) + f * fp) / (1.0 + fp * fp)).clamp(-quarter_p, quarter_p);
     }
-    let dist = ((t - u) * (t - u) + (amp * (k * t).sin() - y).powi(2)).sqrt();
+    let dy = amp * (k * t).sin() - y;
+    let dist = ((t - u) * (t - u) + dy * dy).sqrt();
     clamp01(0.5 - (dist - r)) * weight * hx
 }
 

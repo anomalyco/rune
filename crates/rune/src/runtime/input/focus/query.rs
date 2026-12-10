@@ -237,7 +237,7 @@ impl RuntimeCore {
                 .is_some_and(crate::NativeView::takes_tab_focus)
             || (self.commit.defaults.web_focus
                 && n.handlers.on_press.is_some()
-                && PRESSABLE_ROLES.contains(&n.role()))
+                && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
     }
 
     /// Whether a pointer press may focus non-textbox node `n`: false when marked

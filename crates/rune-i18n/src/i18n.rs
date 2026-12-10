@@ -270,13 +270,7 @@ impl I18n {
 }
 
 fn render_plural(template: &str, count: &dyn Display, args: &[(&str, &dyn Display)]) -> String {
-    if args.is_empty() {
-        return crate::render(template, &[("count", count)]);
-    }
-    let mut all: Vec<(&str, &dyn Display)> = Vec::with_capacity(args.len() + 1);
-    all.extend_from_slice(args);
-    all.push(("count", count));
-    crate::render(template, &all)
+    crate::template::render_with_fallback(template, args, Some(("count", count)))
 }
 
 #[cfg(test)]

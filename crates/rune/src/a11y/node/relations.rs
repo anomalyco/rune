@@ -82,13 +82,13 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 /// (`menu`, `listbox`, `tree`, `grid`, `treegrid`) also keep their anchor trigger subtree
 /// and any enclosing outer modal readable (inert to actions).
 pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
-    let modals = view.active_modals();
-    if modals.is_empty() { return None; }
+    let mut queue = view.active_modals();
+    if queue.is_empty() { return None; }
     let nodes = view.nodes();
     let n_nodes = nodes.len();
     let mut included = (0..n_nodes).map(|i| view.modal_member(i)).collect::<Vec<_>>();
     let mut outer_modal = vec![false; n_nodes];
-    let mut queue: Vec<usize> = modals.into_iter().filter(|&i| is_anchored_popup_modal(view, i)).collect();
+    queue.retain(|&i| is_anchored_popup_modal(view, i));
     if !queue.is_empty() {
         let mut followed = vec![false; n_nodes];
         let mut steps = 0usize;

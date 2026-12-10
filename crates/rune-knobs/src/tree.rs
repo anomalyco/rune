@@ -6,6 +6,7 @@
 //! it edits), Esc stops filtering, then clears the filter, then closes.
 #![cfg_attr(not(feature = "panel"), allow(dead_code))]
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use rune::{Key, KeyEvent};
@@ -90,16 +91,51 @@ fn pages(groups: &[Group]) -> Vec<&'static str> {
     out
 }
 
+/// Splits `query` into whitespace-separated lowercase search terms, borrowing lowercase ASCII
+/// terms directly without allocation.
+pub(crate) fn query_words(query: &str) -> Vec<Cow<'_, str>> {
+    query
+        .split_whitespace()
+        .map(|w| {
+            if w.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+                Cow::Borrowed(w)
+            } else {
+                Cow::Owned(w.to_lowercase())
+            }
+        })
+        .collect()
+}
+
+/// Case-insensitive substring match against a pre-lowercased `needle_lower`, scanning in place
+/// without allocation when both inputs are ASCII.
+pub(crate) fn contains_icase(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle_lower.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle_lower.as_bytes();
+        hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
 /// Knob `i` of `g` matches every word of `q` across its page, group, title and description.
-fn matches(g: &Group, i: usize, words: &[String]) -> bool {
+fn matches(g: &Group, i: usize, words: &[Cow<'_, str>]) -> bool {
     let d = &g.knobs[i];
-    let hay = format!("{} {} {} {} {}", g.under, g.name, d.title(), d.name, d.describe()).to_lowercase();
-    words.iter().all(|w| hay.contains(w.as_str()))
+    words.iter().all(|w| {
+        contains_icase(g.under, w)
+            || contains_icase(g.name, w)
+            || contains_icase(d.title(), w)
+            || contains_icase(d.name, w)
+            || contains_icase(d.describe(), w)
+    })
 }
 
 /// What the panel lists for `seen` (the groups whose part of the window is on screen).
 pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
-    let words: Vec<String> = k.query.split_whitespace().map(str::to_lowercase).collect();
+    let words = query_words(&k.query);
     // `lead`: open by default while on screen; otherwise folded until it's opened.
     let sub = |g: usize, full: bool, lead: bool| {
         let s = seen.contains(&g);
@@ -110,7 +146,7 @@ pub(crate) fn plan(k: &Knobs, groups: &[Group], seen: BTreeSet<usize>) -> Plan {
         let subs = (0..groups.len())
             .filter_map(|g| {
                 let knobs: Vec<usize> = (0..groups[g].knobs.len()).filter(|&i| matches(&groups[g], i, &words)).collect();
-                (!knobs.is_empty()).then(|| Sub { open: true, knobs, ..sub(g, true, true) })
+                (!knobs.is_empty()).then(|| Sub { g, open: true, seen: seen.contains(&g), knobs, full: true })
             })
             .collect();
         plan.sections.push(Section { head: Head::Bare, open: true, seen: false, subs });

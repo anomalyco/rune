@@ -91,8 +91,8 @@ struct CommittedLayerMeta {
     pinned_for_composition: bool,
     scroll: Option<ScrollConfig>,
     last_scroll_impulse_seq: Option<u64>,
-    resource_fences: Vec<ResourceFence>,
-    hit_regions: Vec<HitRegion>,
+    resource_fences: Box<[ResourceFence]>,
+    hit_regions: Box<[HitRegion]>,
 }
 
 /// Active per-frame paint capture opened when entering an `El::retained_layer` node (either

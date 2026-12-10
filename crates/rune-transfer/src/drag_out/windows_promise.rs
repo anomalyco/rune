@@ -168,7 +168,9 @@ impl PromiseDataObject {
     fn cleanup_staging(&self) {
         let dir = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(dir) = dir else { return };
-        if std::fs::remove_dir_all(&dir).is_err() && dir.exists() {
+        if let Err(err) = std::fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
             let mut guard = self.staging_dir.lock().unwrap_or_else(|e| e.into_inner());
             if guard.is_none() {
                 *guard = Some(dir);

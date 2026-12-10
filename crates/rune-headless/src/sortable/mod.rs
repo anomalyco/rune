@@ -548,7 +548,7 @@ impl SortableState {
                     return;
                 }
                 let origin_pt = *origin;
-                let origin_group = group.clone();
+                let origin_group = group.take();
                 let origin_index = *index;
                 let ids = std::mem::take(item_ids);
                 let out_of_bounds = self.is_out_of_bounds(origin_pt, pointer);
@@ -559,7 +559,7 @@ impl SortableState {
                     self.axis,
                     self.drop_onto_fraction,
                 )
-                .unwrap_or(SortableTarget {
+                .unwrap_or_else(|| SortableTarget {
                     group: origin_group.clone(),
                     index: origin_index,
                     drop_onto: None,

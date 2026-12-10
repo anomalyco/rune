@@ -154,10 +154,10 @@ pub struct CaptureExport {
     pub(crate) paint_cache: CacheCounts,
     pub(crate) app_cache: CacheCounts,
     pub(crate) ring: RingSummary,
-    pub(crate) top_host_spans: Vec<TopHostSpan>,
-    pub(crate) top_systems: Vec<TopSystem>,
+    pub(crate) top_host_spans: Box<[TopHostSpan]>,
+    pub(crate) top_systems: Box<[TopSystem]>,
     pub(crate) fast_paths: Option<Box<FastPathsReport>>,
-    pub(crate) spikes: Vec<ExportFrame>,
+    pub(crate) spikes: Box<[ExportFrame]>,
     pub(crate) process_status: &'static str,
     pub(crate) memory_primary: &'static str,
     pub(crate) slope_rss_bytes_per_sec: Option<f64>,
@@ -165,34 +165,35 @@ pub struct CaptureExport {
     pub(crate) memory_breakdown: Vec<(&'static str, u64)>,
     pub(crate) procwatch_keys: Vec<&'static str>,
     pub(crate) residency: Option<rune::render::WindowResidency>,
-    pub(crate) memory_rows: Vec<MemoryRow>,
-    pub(crate) frames: Vec<ExportFrame>,
+    pub(crate) memory_rows: Box<[MemoryRow]>,
+    pub(crate) frames: Box<[ExportFrame]>,
 }
 
 /// Snapshots every registered [`procwatch::Gauge`] with a positive byte count, summing multiple
 /// gauges that share the same static name, ordered largest first (ties broken ascending by key).
 /// Keys are compile-time `&'static str` identifiers.
 pub fn gauge_breakdown() -> Vec<(&'static str, u64)> {
-    let mut summed: Vec<(&'static str, i128)> = Vec::new();
-    for (name, bytes) in procwatch::gauges() {
+    let raw = procwatch::gauges();
+    let mut summed: Vec<(&'static str, i128)> = Vec::with_capacity(raw.len());
+    for (name, bytes) in raw {
         if let Some(existing) = summed.iter_mut().find(|(k, _)| *k == name) {
             existing.1 += i128::from(bytes);
         } else {
             summed.push((name, i128::from(bytes)));
         }
     }
-    let mut rows: Vec<(&'static str, u64)> = summed
-        .into_iter()
-        .filter_map(|(name, total)| {
-            (total > 0).then_some((name, u64::try_from(total).unwrap_or(u64::MAX)))
-        })
-        .collect();
+    let mut rows: Vec<(&'static str, u64)> = Vec::with_capacity(summed.len());
+    for (name, total) in summed {
+        if total > 0 {
+            rows.push((name, u64::try_from(total).unwrap_or(u64::MAX)));
+        }
+    }
     sort_breakdown(&mut rows);
     rows
 }
 
 fn sort_breakdown(rows: &mut [(&'static str, u64)]) {
-    rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
 }
 
 fn upsert_breakdown(target: &mut Vec<(&'static str, u64)>, name: &'static str, bytes: u64) {
@@ -300,7 +301,9 @@ impl CaptureExport {
         let prev = &self.procwatch_keys;
         self.memory_breakdown.retain(|(k, _)| !prev.contains(k));
         self.procwatch_keys.clear();
-        for (name, bytes) in gauge_breakdown() {
+        let gauges = gauge_breakdown();
+        self.procwatch_keys.reserve(gauges.len());
+        for (name, bytes) in gauges {
             upsert_breakdown(&mut self.memory_breakdown, name, bytes);
             self.procwatch_keys.push(name);
         }
@@ -423,7 +426,7 @@ pub(crate) fn build_export(
         procwatch_keys,
         residency: None,
         memory_rows,
-        frames,
+        frames: frames.into_boxed_slice(),
     }
 }
 
@@ -439,7 +442,7 @@ fn compute_span_us(frames: &[ExportFrame]) -> u64 {
     max_at.saturating_sub(min_at)
 }
 
-fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Vec<TopHostSpan> {
+fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Box<[TopHostSpan]> {
     let mut acc: Vec<TopHostSpan> = Vec::new();
     for f in frames {
         if !f.host_valid() {
@@ -469,18 +472,22 @@ fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Vec<TopHostSpan> {
             }
         }
     }
-    acc.sort_by(|a, b| {
+    let cmp = |a: &TopHostSpan, b: &TopHostSpan| {
         b.total_us
             .cmp(&a.total_us)
             .then_with(|| b.max_us.cmp(&a.max_us))
             .then_with(|| b.breach_total_us.cmp(&a.breach_total_us))
             .then_with(|| (a.stage_idx, a.span_id).cmp(&(b.stage_idx, b.span_id)))
-    });
-    acc.truncate(EXPORT_TOP_SPANS);
-    acc
+    };
+    if acc.len() > EXPORT_TOP_SPANS {
+        acc.select_nth_unstable_by(EXPORT_TOP_SPANS - 1, cmp);
+        acc.truncate(EXPORT_TOP_SPANS);
+    }
+    acc.sort_unstable_by(cmp);
+    acc.into_boxed_slice()
 }
 
-fn aggregate_top_systems(frames: &[ExportFrame]) -> Vec<TopSystem> {
+fn aggregate_top_systems(frames: &[ExportFrame]) -> Box<[TopSystem]> {
     let mut acc: Vec<TopSystem> = Vec::new();
     for f in frames {
         if !f.host_valid() {
@@ -500,14 +507,18 @@ fn aggregate_top_systems(frames: &[ExportFrame]) -> Vec<TopSystem> {
             });
         }
     }
-    acc.sort_by(|a, b| {
+    let cmp = |a: &TopSystem, b: &TopSystem| {
         b.max_us
             .cmp(&a.max_us)
             .then_with(|| b.total_us.cmp(&a.total_us))
             .then_with(|| a.name.cmp(b.name))
-    });
-    acc.truncate(TOP_SYSTEMS_LIMIT);
-    acc
+    };
+    if acc.len() > TOP_SYSTEMS_LIMIT {
+        acc.select_nth_unstable_by(TOP_SYSTEMS_LIMIT - 1, cmp);
+        acc.truncate(TOP_SYSTEMS_LIMIT);
+    }
+    acc.sort_unstable_by(cmp);
+    acc.into_boxed_slice()
 }
 
 fn export_frame_from_sample(
@@ -597,7 +608,7 @@ fn collect_spikes<'a>(
     held_peak_export: Option<ExportFrame>,
     epoch: Option<Instant>,
     budget: Duration,
-) -> Vec<ExportFrame> {
+) -> Box<[ExportFrame]> {
     let mut spikes = Vec::with_capacity(MAX_SPIKES);
     for f in frames.iter().rev() {
         if f.is_breach() {
@@ -638,7 +649,7 @@ fn collect_spikes<'a>(
             }
         }
     }
-    spikes
+    spikes.into_boxed_slice()
 }
 
 fn signed_relative_us(at: Instant, origin: Instant) -> i128 {
@@ -658,13 +669,13 @@ fn build_memory(
     monitor_epoch: Option<Instant>,
     frozen_at: Option<Instant>,
 ) -> (
-    Vec<MemoryRow>,
+    Box<[MemoryRow]>,
     &'static str,
     Option<f64>,
     Option<RestReclaimExport>,
 ) {
     let Some(hist) = process else {
-        return (Vec::new(), "rss", None, None);
+        return (Box::default(), "rss", None, None);
     };
     let mut rows = Vec::with_capacity(hist.export_sample_count());
     let mut first_sample_at: Option<Instant> = None;
@@ -706,5 +717,14 @@ fn build_memory(
             at_us_signed: reclaim_origin.map_or(0, |base| signed_relative_us(r.at, base)),
             delta_bytes: r.delta_bytes,
         });
-    (rows, primary, slope, last_rest)
+    (rows.into_boxed_slice(), primary, slope, last_rest)
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TopHostSpan>() <= 32);
+    assert!(std::mem::size_of::<TopSystem>() <= 32);
+    assert!(std::mem::size_of::<RestReclaimExport>() <= 32);
+    assert!(std::mem::size_of::<RingSummary>() <= 64);
+    assert!(std::mem::size_of::<MemoryRow>() <= 128);
+};

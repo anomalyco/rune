@@ -104,14 +104,14 @@ pub(crate) fn snapshot_semantic_core(
     )
 }
 
-fn collect_unsupported_features(
+fn collect_unsupported_features<'a>(
     rt: &RuntimeCore,
     ids: &CaptureIdTable,
-    extra: &[String],
+    extra: &'a [String],
 ) -> Vec<UnsupportedFeature> {
-    let mut counts: BTreeMap<String, (u32, Option<u32>)> = BTreeMap::new();
-    let mut bump = |feature: &str, capture_id: Option<u32>| {
-        let entry = counts.entry(feature.to_owned()).or_insert((0, None));
+    let mut counts: BTreeMap<&'a str, (u32, Option<u32>)> = BTreeMap::new();
+    let mut bump = |feature: &'a str, capture_id: Option<u32>| {
+        let entry = counts.entry(feature).or_insert((0, None));
         entry.0 = entry.0.saturating_add(1);
         if entry.1.is_none() {
             entry.1 = capture_id;
@@ -163,7 +163,7 @@ fn collect_unsupported_features(
         .into_iter()
         .take(MAX_UNSUPPORTED_FEATURES)
         .map(|(feature, (count, sample_capture_id))| UnsupportedFeature {
-            feature,
+            feature: feature.to_owned(),
             count,
             sample_capture_id,
         })
@@ -335,6 +335,7 @@ pub(crate) fn prepare_runecap_core(
 
         if recorder.is_none_or(|r| r.intervals.is_empty()) {
             let raw = clip.raw_times();
+            derived_intervals.reserve(raw.len().saturating_sub(1));
             for (k, pair) in raw.windows(2).enumerate() {
                 let dt_ms = (pair[1] - pair[0]) * 1000.0;
                 if dt_ms.is_finite() && dt_ms >= 0.0 {
@@ -394,25 +395,23 @@ pub(crate) fn prepare_runecap_core(
     };
 
     let mut unsupported_features = collect_unsupported_features(rt, &ids, &opts.extra_unsupported);
-    let fallback_count = semantic
-        .nodes
-        .iter()
-        .filter(|n| n.flags.material_fallback)
-        .count() as u32;
+    let mut fallback_count = 0u32;
+    let mut fallback_sample_id = None;
+    for n in &semantic.nodes {
+        if n.flags.material_fallback {
+            fallback_count += 1;
+            fallback_sample_id.get_or_insert(n.id);
+        }
+    }
     if fallback_count > 0
         && !unsupported_features
             .iter()
             .any(|u| u.feature == "system_material_fallback")
     {
-        let sample_id = semantic
-            .nodes
-            .iter()
-            .find(|n| n.flags.material_fallback)
-            .map(|n| n.id);
         unsupported_features.push(UnsupportedFeature {
             feature: "system_material_fallback".into(),
             count: fallback_count,
-            sample_capture_id: sample_id,
+            sample_capture_id: fallback_sample_id,
         });
     }
 

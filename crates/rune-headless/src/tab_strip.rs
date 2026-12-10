@@ -256,8 +256,11 @@ pub fn apply_tab_reorder<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool 
     if from == to || from >= items.len() || to >= items.len() {
         return false;
     }
-    let item = items.remove(from);
-    items.insert(to, item);
+    if from < to {
+        items[from..=to].rotate_left(1);
+    } else {
+        items[to..=from].rotate_right(1);
+    }
     true
 }
 
@@ -272,8 +275,12 @@ pub fn apply_group_reorder<T>(items: &mut Vec<T>, from: Range<usize>, to: usize)
     if dest == from.start {
         return false;
     }
-    let moved: Vec<T> = items.drain(from).collect();
-    items.splice(dest..dest, moved);
+    let len = from.len();
+    if dest < from.start {
+        items[dest..from.end].rotate_right(len);
+    } else {
+        items[from.start..dest + len].rotate_left(len);
+    }
     true
 }
 

@@ -57,11 +57,19 @@ fn ready_in(dir: Option<&OsStr>) {
 
 /// Removes the file, if this process wrote one. Runs as the event loop returns and at exit.
 pub(crate) fn clear() {
-    // At exit, another thread may hold the lock; leaving the file then is what a kill does.
-    let Ok(mut written) = WRITTEN.try_lock() else { return };
-    if let Written::At(path) = &*written {
+    let path = {
+        // At exit, another thread may hold the lock; leaving the file then is what a kill does.
+        let Ok(mut written) = WRITTEN.try_lock() else { return };
+        match std::mem::replace(&mut *written, Written::NoFile) {
+            Written::At(path) => Some(path),
+            other => {
+                *written = other;
+                None
+            }
+        }
+    };
+    if let Some(path) = path {
         std::fs::remove_file(path).ok();
-        *written = Written::NoFile;
     }
 }
 

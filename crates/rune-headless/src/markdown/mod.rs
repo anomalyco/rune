@@ -432,6 +432,22 @@ pub fn find_source_ranges(haystack: &str, query: &str, case_sensitive: bool) -> 
         return out;
     }
 
+    if haystack.is_ascii() && query.is_ascii() {
+        let h = haystack.as_bytes();
+        let q = query.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + q.len() <= h.len() {
+            if h[i..i + q.len()].eq_ignore_ascii_case(q) {
+                out.push(i..i + q.len());
+                i += q.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+
     let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
     if needle.is_empty() {
         return Vec::new();

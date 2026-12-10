@@ -40,6 +40,12 @@ pub fn system_fonts_enabled() -> bool {
 
 /// Whether a `RUNE_SYSTEM_FONTS` value turns system fonts off.
 pub(super) fn from_env(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false" | "no"))
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("off")
+            || v == "0"
+            || v.eq_ignore_ascii_case("false")
+            || v.eq_ignore_ascii_case("no")
+    })
 }
 

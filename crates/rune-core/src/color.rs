@@ -470,8 +470,21 @@ impl Color {
 
     /// `#rrggbbaa` in sRGB, for trees and traces.
     pub fn hex(self) -> String {
+        const HEX: [u8; 16] = *b"0123456789abcdef";
         let enc = |c: f32| (srgb_encode(c) * 255.0).round() as u8;
-        format!("#{:02x}{:02x}{:02x}{:02x}", enc(self.r), enc(self.g), enc(self.b), (self.a * 255.0).round() as u8)
+        let bytes = [
+            enc(self.r),
+            enc(self.g),
+            enc(self.b),
+            (self.a * 255.0).round() as u8,
+        ];
+        let mut out = String::with_capacity(9);
+        out.push('#');
+        for b in bytes {
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+        out
     }
 }
 
