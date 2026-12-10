@@ -216,6 +216,16 @@ fn registry_add_static_is_zero_copy_and_deduplicates() {
     assert!(!added_dup_owned);
     assert_eq!(reg.faces.len(), 1);
     assert!(std::ptr::eq(reg.faces[0].blob.data().as_ptr(), PLEX.as_ptr()));
+
+    // Reverse cross-dedup: owned `add_font` first, then `add_static_font` with identical bytes.
+    let mut rev = Registry::default();
+    let (owned_first, added_owned) = rev.add_with_limit(Arc::from(PLEX.to_vec()), MAX_FONT_BYTES);
+    assert_eq!(owned_first, vec!["IBM Plex Mono"]);
+    assert!(added_owned);
+    let (static_dup, added_static_dup) = rev.add_static_with_limit(PLEX, MAX_FONT_BYTES);
+    assert_eq!(static_dup, vec!["IBM Plex Mono"]);
+    assert!(!added_static_dup);
+    assert_eq!(rev.faces.len(), 1);
 }
 
 #[test]
@@ -290,6 +300,25 @@ fn swap_faces_preserves_face_weights_ranges_and_populates_own_families() {
     assert_eq!(
         overridden.font_cx.collection.family(inter_id).unwrap().fonts().len(),
         2,
-        "re-swapping an overridden face must unregister both raw and overridden weights",
+        "re-swapping an overridden face must replace only its effective weight",
+    );
+
+    // Probing in a temporary collection ensures swapping an overridden face (400 -> 599) does NOT
+    // remove an unrelated face already living at the native weight (400), and invalid blobs are
+    // ignored cleanly.
+    let mut collision = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER_REG])
+            .families("Inter", "Inter")
+            .system_fonts(false),
+    );
+    let cid = collision.font_cx.collection.family_id("Inter").expect("Inter at native 400");
+    assert_eq!(collision.font_cx.collection.family(cid).unwrap().fonts().len(), 1);
+    assert!(collision.swap_faces_with(&[Blob::new(Arc::new(&b"invalid"[..]))], &WEIGHTS).is_empty());
+    collision.swap_faces_with(&[Blob::new(Arc::new(INTER_REG))], &WEIGHTS);
+    assert_eq!(
+        collision.font_cx.collection.family(cid).unwrap().fonts().len(),
+        2,
+        "overridden effective weight (599) must not unregister an existing face at native weight (400)",
     );
 }

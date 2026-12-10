@@ -146,8 +146,8 @@ impl Tx {
     ///
     /// Identical to [`Self::add_font`], but wraps raw SFNT `&'static [u8]` slices directly
     /// without copying bytes into a heap `Arc<[u8]>`. WOFF2 slices are still decoded on demand
-    /// when WOFF2 support is enabled. Duplicate slices deduplicate in `O(1)` without invalidating
-    /// layouts or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
+    /// when WOFF2 support is enabled. Duplicate slices deduplicate without rehashing raw SFNT
+    /// bytes, invalidating layouts, or advancing [`rune::text::font_epoch`](crate::text::font_epoch).
     pub fn add_static_font(&mut self, bytes: &'static [u8]) -> Vec<String> {
         let (families, added) = crate::text::full_faces::add_static_font_checked(bytes);
         if added { self.cold_mut().fonts_added = true; }

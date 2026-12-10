@@ -603,6 +603,8 @@ pub struct TextSystem {
     isolated: bool,
     /// Optional per-instance deferred PUA font state (`FontConfig::lazy_pua_fonts`).
     local_lazy_pua: Option<Box<fonts::lazy_pua::LazyPuaState>>,
+    /// The `register_lazy_pua_fonts` epoch this text system last observed.
+    lazy_pua_reg_epoch: u64,
     /// Optional per-instance OS system-font discovery override (`None` inherits process switch).
     system_fonts: Option<bool>,
     /// Optional pluggable host text measurer (`None` on the default Parley path).

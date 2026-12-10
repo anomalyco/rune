@@ -84,7 +84,7 @@ impl TextSystem {
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
         self.follow_script_fonts();
-        self.ensure_lazy_pua_fonts(text);
+        self.follow_lazy_pua_registration();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
@@ -229,6 +229,7 @@ impl TextSystem {
         rune_core::marks::add("text.shaped", 1);
         let _shape_ns = rune_core::marks::Timed::start("text.shape_ns", true);
         let _shape_time = crate::profile::TextScope::enter();
+        self.ensure_lazy_pua_fonts(text);
         let mono_style = matches!(style.family, Family::Mono | Family::SystemMono);
         let first_tab = text.as_bytes().iter().position(|&b| b == b'\t');
         let tabs = if spec.mono_tab_columns.get() > 1 && first_tab.is_some() { mono_tab_stops(text, spans, mono_style, spec.mono_tab_columns) } else { Vec::new() };

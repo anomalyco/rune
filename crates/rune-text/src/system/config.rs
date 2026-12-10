@@ -120,8 +120,8 @@ impl FontConfig {
     }
 
     /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
-    /// until shaping first encounters a PUA codepoint (`U+E000..=U+F8FF` or
-    /// `U+F0000..=U+10FFFF`), keeping them unloaded and zero-copy until needed.
+    /// until shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`, `U+F0000..=U+FFFFD`, or
+    /// `U+100000..=U+10FFFD`), keeping them unloaded and zero-copy until needed.
     pub fn lazy_pua_fonts(mut self, fonts: &[&'static [u8]]) -> Self {
         self.lazy_pua_fonts.extend(fonts.iter().copied().filter(|b| !b.is_empty()));
         self

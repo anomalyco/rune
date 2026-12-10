@@ -489,8 +489,8 @@ impl<S: 'static> App<S> {
     }
 
     /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
-    /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF` or
-    /// `U+F0000..=U+10FFFF`).
+    /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
+    /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).
     ///
     /// Keeps deferred slices completely unloaded (zero fontique metadata and zero heap copies)
     /// while no PUA glyph is shaped, then materializes them synchronously via zero-copy

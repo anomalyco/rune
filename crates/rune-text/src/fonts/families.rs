@@ -274,6 +274,7 @@ impl TextSystem {
         CHOSEN.with_borrow(|chosen| chosen.epoch != self.chosen)
             || self.script_fonts_behind()
             || self.full_faces_behind()
+            || (self.lazy_pua_behind() && self.has_unresolved_fallback)
             || self.async_fallbacks_ready()
     }
 
@@ -299,6 +300,7 @@ impl TextSystem {
             c
         });
         changed |= self.follow_script_fonts();
+        changed |= self.follow_lazy_pua_registration();
         changed
     }
 

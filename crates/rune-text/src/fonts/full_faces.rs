@@ -19,10 +19,20 @@ use crate::TextSystem;
 /// Maximum byte length accepted for a single font blob registered at runtime (64 MiB).
 pub(crate) const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RegisterMode {
+    /// Replace any existing face with the same family, width, style, and effective weight.
+    Replace,
+    /// Append alongside earlier faces of the same family, width, style, and effective weight
+    /// (for multi-subset lazy PUA icon fonts).
+    Additive,
+}
+
 struct RegisteredFace {
     hash: u64,
     blob: Blob<u8>,
     families: Vec<String>,
+    mode: RegisterMode,
 }
 
 #[derive(Default)]
@@ -38,7 +48,8 @@ impl Registry {
             .map(|face| face.families.as_slice())
     }
 
-    /// O(1) pointer-and-length check for a repeat `&'static [u8]` registration without rehashing.
+    /// Pointer-and-length check for a repeat `&'static [u8]` registration without rehashing raw
+    /// SFNT bytes.
     fn find_by_ptr(&self, bytes: &'static [u8]) -> Option<&[String]> {
         self.faces
             .iter()
@@ -51,11 +62,17 @@ impl Registry {
 
     /// Inserts a pre-validated face if not already present. Returns its family names and whether
     /// it was newly added.
-    fn insert(&mut self, hash: u64, blob: Blob<u8>, families: Vec<String>) -> (Vec<String>, bool) {
+    fn insert(
+        &mut self,
+        hash: u64,
+        blob: Blob<u8>,
+        families: Vec<String>,
+        mode: RegisterMode,
+    ) -> (Vec<String>, bool) {
         if let Some(existing) = self.find(hash, blob.data()) {
             return (existing.to_vec(), false);
         }
-        self.faces.push(RegisteredFace { hash, blob, families: families.clone() });
+        self.faces.push(RegisteredFace { hash, blob, families: families.clone(), mode });
         (families, true)
     }
 
@@ -73,7 +90,7 @@ impl Registry {
         if families.is_empty() {
             return (Vec::new(), false);
         }
-        self.insert(hash, blob, families)
+        self.insert(hash, blob, families, RegisterMode::Replace)
     }
 
     #[cfg(test)]
@@ -99,7 +116,7 @@ impl Registry {
         if families.is_empty() {
             return (Vec::new(), false);
         }
-        self.insert(hash, blob, families)
+        self.insert(hash, blob, families, RegisterMode::Replace)
     }
 
     #[cfg(test)]
@@ -204,7 +221,7 @@ pub fn add_font(bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
 /// Unlike [`add_font`], raw SFNT `&'static [u8]` slices are wrapped directly in a
 /// `fontique::Blob` without copying the font bytes onto the heap. WOFF2 slices are still decoded
 /// on demand when WOFF2 support is enabled. Repeat calls with the same static slice deduplicate
-/// in `O(1)` by pointer and length without rehashing or advancing [`crate::font_epoch`].
+/// by pointer and length without rehashing raw SFNT bytes or advancing [`crate::font_epoch`].
 pub fn add_static_font(bytes: &'static [u8]) -> Vec<String> {
     add_static_font_checked(bytes).0
 }
@@ -213,6 +230,21 @@ pub fn add_static_font(bytes: &'static [u8]) -> Vec<String> {
 /// rejected or already present).
 #[doc(hidden)]
 pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
+    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace)
+}
+
+/// Like [`add_static_font_checked`], registering additively so multiple deferred lazy PUA
+/// subsets sharing a family, weight, and style coexist without replacing earlier subsets.
+pub(super) fn add_static_font_additive_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
+    add_static_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive)
+}
+
+fn add_static_font_into(
+    registry: &Mutex<Registry>,
+    count: &AtomicUsize,
+    bytes: &'static [u8],
+    mode: RegisterMode,
+) -> (Vec<String>, bool) {
     if bytes.is_empty() || bytes.len() > MAX_FONT_BYTES {
         return (Vec::new(), false);
     }
@@ -220,59 +252,79 @@ pub fn add_static_font_checked(bytes: &'static [u8]) -> (Vec<String>, bool) {
         let Some(decoded) = super::woff2::decode_woff2_for_registration(bytes, MAX_FONT_BYTES) else {
             return (Vec::new(), false);
         };
-        return add_sfnt_arc_checked(Arc::from(decoded));
+        return add_sfnt_arc_into(registry, count, Arc::from(decoded), mode);
     }
     let ptr_hit = {
-        let guard = ARRIVED.lock();
-        guard.ok().and_then(|arrived| arrived.find_by_ptr(bytes).map(<[String]>::to_vec))
+        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.find_by_ptr(bytes).map(<[String]>::to_vec)
     };
     if let Some(existing) = ptr_hit {
         return (existing, false);
     }
     let hash = content_hash(bytes);
     let existing = {
-        let guard = ARRIVED.lock();
-        guard.ok().and_then(|arrived| arrived.find(hash, bytes).map(<[String]>::to_vec))
+        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.find(hash, bytes).map(<[String]>::to_vec)
     };
     if let Some(existing) = existing {
         return (existing, false);
     }
     let blob = Blob::new(Arc::new(bytes));
-    commit_blob(hash, blob)
+    commit_blob_into(registry, count, hash, blob, mode)
 }
 
 /// Like [`add_font`], also returning whether the blob was newly registered (`false` when
 /// rejected or already present).
 #[doc(hidden)]
 pub fn add_font_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
+    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace)
+}
+
+fn add_font_into(
+    registry: &Mutex<Registry>,
+    count: &AtomicUsize,
+    bytes: Arc<[u8]>,
+    mode: RegisterMode,
+) -> (Vec<String>, bool) {
     let Some(bytes) = super::woff2::decode_if_woff2(bytes, MAX_FONT_BYTES) else {
         return (Vec::new(), false);
     };
-    add_sfnt_arc_checked(bytes)
+    add_sfnt_arc_into(registry, count, bytes, mode)
 }
 
-fn add_sfnt_arc_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
+fn add_sfnt_arc_into(
+    registry: &Mutex<Registry>,
+    count: &AtomicUsize,
+    bytes: Arc<[u8]>,
+    mode: RegisterMode,
+) -> (Vec<String>, bool) {
     let hash = content_hash(&bytes);
     let existing = {
-        let guard = ARRIVED.lock();
-        guard.ok().and_then(|arrived| arrived.find(hash, &bytes).map(<[String]>::to_vec))
+        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+        arrived.find(hash, &bytes).map(<[String]>::to_vec)
     };
     if let Some(existing) = existing {
         return (existing, false);
     }
     let blob = Blob::new(Arc::new(bytes));
-    commit_blob(hash, blob)
+    commit_blob_into(registry, count, hash, blob, mode)
 }
 
-fn commit_blob(hash: u64, blob: Blob<u8>) -> (Vec<String>, bool) {
+fn commit_blob_into(
+    registry: &Mutex<Registry>,
+    count: &AtomicUsize,
+    hash: u64,
+    blob: Blob<u8>,
+    mode: RegisterMode,
+) -> (Vec<String>, bool) {
     let families = extract_families(&blob);
     if families.is_empty() {
         return (Vec::new(), false);
     }
-    let Ok(mut arrived) = ARRIVED.lock() else { return (Vec::new(), false) };
-    let (families, added) = arrived.insert(hash, blob, families);
+    let mut arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let (families, added) = arrived.insert(hash, blob, families, mode);
     if added {
-        COUNT.store(arrived.faces.len(), Ordering::Release);
+        count.store(arrived.faces.len(), Ordering::Release);
     }
     (families, added)
 }
@@ -326,7 +378,7 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
     let Ok(mut arrived) = ARRIVED.lock() else { return Vec::new() };
     let mut any_added = false;
     for (hash, blob, families) in prepared {
-        let (_, added) = arrived.insert(hash, blob, families);
+        let (_, added) = arrived.insert(hash, blob, families, RegisterMode::Replace);
         any_added |= added;
     }
     if any_added {
@@ -335,21 +387,56 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
     names
 }
 
+/// Isolated runtime-face registry for parallel unit tests exercising multi-window
+/// `follow_full_faces` sharing without mutating process-wide `ARRIVED`.
+#[cfg(test)]
+pub(crate) struct TestFaceRegistry {
+    registry: Mutex<Registry>,
+    count: AtomicUsize,
+}
+
+#[cfg(test)]
+impl TestFaceRegistry {
+    pub(crate) fn new() -> Self {
+        Self { registry: Mutex::new(Registry::default()), count: AtomicUsize::new(0) }
+    }
+
+    pub(crate) fn add_font(&self, bytes: impl Into<Arc<[u8]>>) -> Vec<String> {
+        add_font_into(&self.registry, &self.count, bytes.into(), RegisterMode::Replace).0
+    }
+
+    pub(crate) fn behind(&self, ts: &TextSystem) -> bool {
+        ts.registry_behind(&self.count)
+    }
+
+    pub(crate) fn follow(&self, ts: &mut TextSystem) -> bool {
+        ts.follow_from_registry(&self.registry, &self.count)
+    }
+}
+
 impl TextSystem {
     /// Whether runtime-added faces (or browser `document.fonts` updates on `wasm32`) arrived
     /// since this text system last followed them.
     #[doc(hidden)]
     pub fn full_faces_behind(&self) -> bool {
+        self.registry_behind(&COUNT)
+    }
+
+    fn registry_behind(&self, count: &AtomicUsize) -> bool {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         if super::platform_face::generation() != self.platform_font_gen {
             return true;
         }
-        !self.isolated && COUNT.load(Ordering::Acquire) > self.faces_taken
+        !self.isolated && count.load(Ordering::Acquire) > self.faces_taken
     }
 
     /// Takes up the faces that arrived since it last looked; true when any did.
     #[doc(hidden)]
     pub fn follow_full_faces(&mut self) -> bool {
+        self.follow_from_registry(&ARRIVED, &COUNT)
+    }
+
+    fn follow_from_registry(&mut self, registry: &Mutex<Registry>, count: &AtomicUsize) -> bool {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
         let platform_changed = {
             let current = super::platform_face::generation();
@@ -363,7 +450,7 @@ impl TextSystem {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let platform_changed = false;
 
-        if self.isolated || COUNT.load(Ordering::Acquire) <= self.faces_taken {
+        if self.isolated || count.load(Ordering::Acquire) <= self.faces_taken {
             if platform_changed {
                 self.drop_shaped();
                 return true;
@@ -372,19 +459,22 @@ impl TextSystem {
         }
         if let Some(shared) = self.shared_fonts.clone() {
             let mut state = shared.faces_applied.lock().unwrap_or_else(|e| e.into_inner());
-            let Ok((total, to_swap)) = ARRIVED.lock().map(|a| {
-                let total = a.faces.len();
+            let (total, to_swap) = {
+                let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+                let total = arrived.faces.len();
                 let to_swap = if total > state.applied {
-                    a.faces[state.applied..total].iter().map(|f| f.blob.clone()).collect::<Vec<_>>()
+                    arrived.faces[state.applied..total]
+                        .iter()
+                        .map(|f| (f.blob.clone(), f.mode))
+                        .collect::<Vec<_>>()
                 } else {
                     Vec::new()
                 };
                 (total, to_swap)
-            }) else {
-                return false;
             };
             if !to_swap.is_empty() {
-                let added_ids = self.swap_faces(&to_swap);
+                let declared = super::face_weights::declared_snapshot();
+                let added_ids = self.apply_faces_with(&to_swap, declared);
                 for id in added_ids {
                     if !state.families.contains(&id) {
                         state.families.push(id);
@@ -417,12 +507,12 @@ impl TextSystem {
             self.sync_fonts_gauge();
             return true;
         }
-        let Some(faces) = ARRIVED
-            .lock()
-            .ok()
-            .map(|a| a.faces[self.faces_taken..].iter().map(|f| f.blob.clone()).collect::<Vec<_>>())
-        else {
-            return false;
+        let faces: Vec<(Blob<u8>, RegisterMode)> = {
+            let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
+            arrived.faces[self.faces_taken..]
+                .iter()
+                .map(|f| (f.blob.clone(), f.mode))
+                .collect()
         };
         if faces.is_empty() {
             if platform_changed {
@@ -432,35 +522,56 @@ impl TextSystem {
             return false;
         }
         self.faces_taken += faces.len();
-        let _added = self.swap_faces(&faces);
+        let declared = super::face_weights::declared_snapshot();
+        let _added = self.apply_faces_with(&faces, declared);
         self.sync_cjk_fallbacks();
         self.drop_shaped();
         self.sync_fonts_gauge();
         true
     }
 
-    /// Registers each face in place of those with its family, width, style and weight, applying
-    /// any declared [`crate::FaceWeights`] overrides and recording registered families in
+    /// Registers each face in place of those with its family, width, style and effective weight,
+    /// applying any declared [`crate::FaceWeights`] overrides and recording registered families in
     /// `fallbacks.own_families` to match boot-time registration.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn swap_faces(&mut self, faces: &[Blob<u8>]) -> Vec<FamilyId> {
         let declared = super::face_weights::declared_snapshot();
         self.swap_faces_with(faces, declared)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn swap_faces_with(
         &mut self,
         faces: &[Blob<u8>],
         declared: &[crate::FaceWeights],
     ) -> Vec<FamilyId> {
+        let entries: Vec<(Blob<u8>, RegisterMode)> =
+            faces.iter().map(|b| (b.clone(), RegisterMode::Replace)).collect();
+        self.apply_faces_with(&entries, declared)
+    }
+
+    fn apply_faces_with(
+        &mut self,
+        faces: &[(Blob<u8>, RegisterMode)],
+        declared: &[crate::FaceWeights],
+    ) -> Vec<FamilyId> {
         self.fallbacks.clear_color_family_cache();
         let mut added_families = Vec::new();
-        for blob in faces {
-            let mut ids = super::face_weights::replace_blob_with(
-                &mut self.font_cx.collection,
-                &mut self.family_aliases,
-                blob.clone(),
-                declared,
-            );
+        for (blob, mode) in faces {
+            let mut ids = match mode {
+                RegisterMode::Replace => super::face_weights::replace_blob_with(
+                    &mut self.font_cx.collection,
+                    &mut self.family_aliases,
+                    blob.clone(),
+                    declared,
+                ),
+                RegisterMode::Additive => super::face_weights::register_blob_with(
+                    &mut self.font_cx.collection,
+                    &mut self.family_aliases,
+                    blob.clone(),
+                    declared,
+                ),
+            };
             ids.sort_unstable();
             for id in ids {
                 if !self.fallbacks.own_families.contains(&id) {
