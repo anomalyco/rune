@@ -732,3 +732,41 @@ fn wide_gamut_and_extended_neutral_round_trip_and_size_invariants() {
         }
     }
 }
+
+#[test]
+fn hex_rejects_non_ascii_and_invalid_strings_without_panicking() {
+    for bad in [
+        "",
+        "#",
+        "ff0000",
+        "#12",
+        "#1234",
+        "#12345",
+        "#1234567",
+        "#123456789",
+        "#ggg",
+        "#+1+2+3",
+        "#+1+2+3+4",
+        "#é1",
+        "#1é",
+        "#€",
+        "#é12",
+        "#🦀",
+        "#é1234",
+        "#12é34",
+        "#é123456",
+        "#€€",
+    ] {
+        assert_eq!(hex(bad), None, "expected None for {bad:?}");
+    }
+
+    let orange = Color { r: srgb_decode(1.0), g: srgb_decode(136.0 / 255.0), b: 0.0, a: 1.0 };
+    assert_eq!(hex("#f80"), Some(orange));
+    assert_eq!(hex("#F80"), Some(orange));
+    assert_eq!(hex("#ff8800"), Some(orange));
+    assert_eq!(hex("#FF8800"), Some(orange));
+    assert_eq!(hex("#000"), Some(Color::BLACK));
+    assert_eq!(hex("#fff"), Some(Color::WHITE));
+    assert_eq!(hex("#ff880080"), Some(Color { a: 128.0 / 255.0, ..orange }));
+    assert_eq!(hex("#00000000"), Some(Color::TRANSPARENT));
+}
