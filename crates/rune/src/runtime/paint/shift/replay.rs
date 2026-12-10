@@ -1,0 +1,194 @@
+//! Replay a kept subtree's instances, drawn rects, inherited state, and sticky frames at a new scroll offset.
+
+use super::*;
+use crate::runtime::paint::retained::keep::copy_prev_slices;
+
+#[inline(always)]
+fn intern_inh_cold(nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, idx: usize, val: InhCold) -> u32 {
+    let parent_cold = nodes[idx].parent().map_or(0, |p| inh_scratch[p].cold);
+    if parent_cold != 0 && inh_cold.get(parent_cold as usize - 1) == Some(&val) {
+        parent_cold
+    } else {
+        let next_idx = inh_cold.len() as u32 + 1;
+        inh_cold.push(val);
+        next_idx
+    }
+}
+
+#[inline(always)]
+pub(in crate::runtime::paint::keep) fn remap_kept_inh_cold_one(
+    nodes: &[Node],
+    inh_scratch: &[Inh],
+    inh_cold: &mut Vec<InhCold>,
+    k: &PaintKeep,
+    (i, o, idx): (usize, usize, usize),
+    old: u32,
+    last: &mut (u32, u32),
+) -> u32 {
+    if old == last.0 {
+        last.1
+    } else if let Some(p) = nodes[idx].parent()
+        && p >= i
+        && k.inh[o + (p - i)].cold == old
+    {
+        inh_scratch[p].cold
+    } else {
+        let val = k.inh_cold[old as usize - 1];
+        let mapped = intern_inh_cold(nodes, inh_scratch, inh_cold, idx, val);
+        *last = (old, mapped);
+        mapped
+    }
+}
+
+/// Copies a kept subtree's emitted instances, marks, hits, atlas pages, held images, and glyph
+/// count from the previous frame, applying `plan`'s translation when scroll-shifting.
+pub(in crate::runtime::paint::keep) fn copy_kept_visible(rt: &mut RuntimeCore, r: PaintRec, b: KeepBases, glyph_count: &mut usize, plan: Option<&ShiftPlan>) {
+    copy_prev_slices(rt, r, b[0], b[1], plan.map(|p| [p.ddx, p.ddy]));
+    if let Some(plan) = plan { layers::shift_instances(&mut rt.instances[b[0]..], plan); }
+    let k = &mut rt.paint.keep;
+    let r_pages = r.pages(&k.prev_rec_extras);
+    if r_pages[1] > r_pages[0] {
+        let pages = r_pages[0] as usize..r_pages[1] as usize;
+        k.pages.extend_from_slice(&k.prev_pages[pages.clone()]);
+        for &(page, texels) in &k.prev_pages[pages] { rt.text.touch_quad(page, texels); }
+    }
+    let r_imgs = r.images(&k.prev_rec_extras);
+    if r_imgs[1] > r_imgs[0] {
+        k.images.extend_from_slice(&k.prev_images[r_imgs[0] as usize..r_imgs[1] as usize]);
+    }
+    *glyph_count += r.glyphs as usize;
+}
+
+/// Executes a scroll-translated subtree copy from `o..o+len` into `i..end`.
+pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize, plan: ShiftPlan, glyph_count: &mut usize) {
+    let s = rt.env.scale;
+    let pow2 = is_pow2_scale(s);
+    let len = end - i;
+    let (r, bases) = rt.begin_kept_copy(o);
+    if plan.mode == ShiftMode::Visible {
+        copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
+    }
+
+    rt.paint.copy_kept_drawn_scale(i, o, len);
+    rt.paint.copy_kept_seen(i, o, len);
+    let k = &rt.paint.keep;
+
+    let has_clip = (plan.flags & INNER_CLIP) != 0;
+    let has_layer = (plan.flags & HAS_LAYER) != 0;
+    let has_round = (plan.flags & INNER_ROUND) != 0;
+    let shift_round = has_round && plan.mode == ShiftMode::Visible;
+    let has_hover = (plan.flags & INNER_HOVER) != 0;
+    let has_sticky = rt.tree.has_sticky;
+    let (mut last_cold, mut layer_end) = ((0u32, 0u32), 0usize);
+    for d in 0..len {
+        if has_layer && (k.prev_shift[o + d].flags & SELF_LAYER) != 0 {
+            layer_end = layer_end.max((k.prev[o + d].end as usize).saturating_sub(o));
+        }
+        let idx = i + d;
+        let old_idx = o + d;
+        let mut h = k.inh[old_idx];
+        h.dx = shift_offset(h.dx, plan.ddx, s, pow2);
+        h.dy = shift_offset(h.dy, plan.ddy, s, pow2);
+        h.rigid[0] = shift_offset(h.rigid[0], plan.ddx, s, pow2);
+        h.rigid[1] = shift_offset(h.rigid[1], plan.ddy, s, pow2);
+        let unsnapped = if h.snap_off() {
+            rt.scene.exact_rect(rt.tree.nodes[idx].id).map(|rect| (rect, rt.paint.row_h_at(idx)))
+        } else {
+            None
+        };
+        let new_drawn = shift_drawn(k.drawn[old_idx], &h, &plan, s, pow2, unsnapped);
+        rt.paint.drawn[idx] = new_drawn;
+        let old_cold = h.cold;
+        if has_hover || shift_round || plan.group_rect_moved || plan.fade_origin_changed {
+            let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { k.inh_cold[old_cold as usize - 1] };
+            let n = &rt.tree.nodes[idx];
+            if has_hover || plan.group_rect_moved {
+                if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
+                    cold.group_rect = shift_hit(cold.group_rect, &plan);
+                } else if d == 0 {
+                    cold.group_rect = plan.outer_group_rect;
+                } else {
+                    let p_cold = rt.paint.inh_scratch[n.parent().unwrap()].cold;
+                    cold.group_rect = if p_cold == 0 { inh::DEFAULT_GROUP_RECT } else { rt.paint.inh_cold[p_cold as usize - 1].group_rect };
+                }
+            }
+            if plan.fade_origin_changed {
+                cold.fade_origin = plan.outer_fade_origin;
+                cold.paint_fade_origin = plan.outer_paint_fade_origin;
+            }
+            if shift_round {
+                layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y);
+            }
+            h.cold = if cold == InhCold::DEFAULT {
+                0
+            } else {
+                intern_inh_cold(&rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, idx, cold)
+            };
+        } else if old_cold != 0 {
+            h.cold = remap_kept_inh_cold_one(
+                &rt.tree.nodes, &rt.paint.inh_scratch, &mut rt.paint.inh_cold, k, (i, o, idx), old_cold, &mut last_cold,
+            );
+        }
+        if has_clip || has_layer || plan.clip_changed {
+            if plan.mode == ShiftMode::Visible {
+                layers::patch_visible_inh_clips(&mut h, &plan, has_clip, d < layer_end);
+            } else {
+                let n = &rt.tree.nodes[idx];
+                let mut pc = if d == 0 { plan.outer_paint_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].paint_clip };
+                let lc = if d == 0 { plan.outer_clip } else { rt.paint.inh_scratch[n.parent().unwrap()].clip };
+                let axes = if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() { Some(crate::el::ClipAxes::Both) } else { n.clip_axes() };
+                if let Some(axes) = axes {
+                    let nr = [new_drawn[0] * s, new_drawn[1] * s, (new_drawn[0] + new_drawn[2]) * s, (new_drawn[1] + new_drawn[3]) * s];
+                    pc = axes.intersect(pc, nr);
+                }
+                h.paint_clip = pc;
+                h.clip = intersect(lc, pc);
+            }
+        }
+        rt.paint.inh_scratch[idx] = h;
+
+        if has_sticky {
+            let sf = k.sticky_frame[old_idx];
+            rt.scroll.sticky_frame[idx] = [sf[0], sf[1], sf[2] + plan.ddy, sf[3] + plan.ddy, sf[4], sf[5], sf[6] + plan.ddx, sf[7] + plan.ddx];
+        }
+    }
+
+    let root_up = rt.tree.nodes[i].parent().map_or(0, |pr| (i - pr) as u32);
+    let k = &mut rt.paint.keep;
+    let root_starts = r.extra_starts(&k.prev_rec_extras);
+    for d in 0..len {
+        let idx = i + d;
+        let p = k.prev[o + d];
+        let mut ps = k.prev_shift[o + d];
+        ps.origin = [
+            shift_offset(ps.origin[0], plan.ddx, s, pow2),
+            shift_offset(ps.origin[1], plan.ddy, s, pow2),
+            shift_offset(ps.origin[2], plan.ddx, s, pow2),
+            shift_offset(ps.origin[3], plan.ddy, s, pow2),
+        ];
+        ps.bounds = [ps.bounds[0] + plan.ddx_px, ps.bounds[1] + plan.ddy_px, ps.bounds[2] + plan.ddx_px, ps.bounds[3] + plan.ddy_px];
+        ps.cull = [ps.cull[0] + plan.ddx_px, ps.cull[1] + plan.ddy_px, ps.cull[2] + plan.ddx_px, ps.cull[3] + plan.ddy_px];
+        let new_inh = if d == 0 {
+            ps.inh_base = plan.inh_base;
+            plan.inh_full
+        } else if !has_clip && !has_layer && !has_hover && !has_round && !plan.group_rect_moved && !plan.fade_origin_changed {
+            inh_key_from_base(ps.inh_base, ps.origin, plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
+        } else {
+            let parent_idx = rt.tree.nodes[idx].parent().unwrap();
+            let mut cpinh = rt.paint.inh_scratch[parent_idx];
+            let mut cp_cold = if cpinh.cold == 0 { InhCold::DEFAULT } else { rt.paint.inh_cold[cpinh.cold as usize - 1] };
+            cp_cold.first_fade = 1.0;
+            let is_default_cold = cp_cold == InhCold::DEFAULT;
+            let origin = crate::runtime::motion::growth_rows::virtual_growth_origin_in(&rt.tree.nodes, &rt.motion, &rt.commit.virtuals, idx);
+            let row_dy = (f64::from(rt.paint.row_dy.get(idx).copied().unwrap_or(0.0)) + origin) as f32;
+            cpinh.dy += row_dy;
+            cpinh.grow_rigid(row_dy);
+            let (full, base) = inh_keys_for(&rt.tree.nodes, has_sticky, &rt.scroll.sticky_frame, idx, &cpinh, &cp_cold, is_default_cold);
+            ps.inh_base = base;
+            full
+        };
+        k.shift[idx] = ps;
+        k.recs[idx] = p.rebase(r.inst[0], root_starts, bases, &k.prev_rec_extras, &mut k.rec_extras, o, i, if d == 0 { root_up } else { p.up }, new_inh);
+    }
+    rt.finish_kept_copy(i, o, len, r.inst[0], bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
+}
