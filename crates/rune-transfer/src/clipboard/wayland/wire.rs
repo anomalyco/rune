@@ -250,6 +250,8 @@ impl WlState {
         let mut sources =
             FxHashMap::with_capacity_and_hasher(self.table.seat_order.len(), Default::default());
         let mimes = offer.format_names();
+        // Loop-invariant: scan the formats for the password hint once, not once per seat.
+        let add_hint = secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT);
         for &seat_id in &self.table.seat_order {
             let Some(entry) = self.seats.get(&seat_id) else {
                 continue;
@@ -260,7 +262,7 @@ impl WlState {
             for mime in &mimes {
                 source.offer(mime.clone());
             }
-            if secret && !mimes.iter().any(|m| m == MIME_PASSWORD_HINT) {
+            if add_hint {
                 source.offer(MIME_PASSWORD_HINT.to_owned());
             }
             entry.device.set_selection(Some(&source));
