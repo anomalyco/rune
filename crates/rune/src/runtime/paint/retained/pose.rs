@@ -308,6 +308,7 @@ impl RuntimeCore {
         if !self.surfaces.is_empty()
             || !self.paint.element_shaders.is_empty()
             || !self.paint.layer_masks.is_empty()
+            || !self.paint.backdrop_filters.is_empty()
             || !self.paint.materials.is_empty()
             || !self.images.dirty_images().is_none()
         {

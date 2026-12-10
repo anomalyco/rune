@@ -129,6 +129,10 @@ pub struct Scene<'a> {
     atlas_resets: u64,
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`), matching `Globals::flags[2..4]`.
     fade_stops: [f32; 2],
+    /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
+    backdrop_filters: &'a [super::BackdropFilterDraw],
+    /// Instance-index offset added before looking up `backdrop_filters` (non-zero in `Scene::part`).
+    backdrop_filter_offset: u32,
     /// When true, degradable GPU-only features paint live without their GPU-only modifier while a
     /// mid-session GPU handover builds off the UI thread (`NeedsGpu::is_degradable`).
     degraded: bool,
@@ -177,13 +181,34 @@ impl<'a> Scene<'a> {
             };
             Image { width: p.width, data, dirty: p.dirty }
         }).collect();
-        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], degraded: false }
+        Scene { instances, glyph_pages, outlines: Some(&atlas.outlines), images, size, clear, lcd: atlas.lcd, srgb_blend: true, native_surfaces: false, compositor: false, smoothing: None, atlas_resets: atlas.resets(), fade_stops: [0.0; 2], backdrop_filters: &[], backdrop_filter_offset: 0, degraded: false }
     }
 
     /// Packed explicit scroll-fade stops (`Runtime::fade_stops`).
     pub fn fade_stops(mut self, stops: [f32; 2]) -> Self {
         self.fade_stops = stops;
         self
+    }
+
+    /// Non-identity 5×4 sRGB colour matrices attached to `Kind::BackdropBlur` records.
+    pub fn backdrop_filters(mut self, filters: &'a [super::BackdropFilterDraw]) -> Self {
+        self.backdrop_filters = filters;
+        self.backdrop_filter_offset = 0;
+        self
+    }
+
+    pub(super) fn backdrop_filter_at(&self, instance: u32) -> Option<crate::color_matrix::ColorMatrix> {
+        if self.backdrop_filters.is_empty() {
+            return None;
+        }
+        let target = self.backdrop_filter_offset.checked_add(instance)?;
+        let idx = self
+            .backdrop_filters
+            .binary_search_by_key(&target, |f| f.instance)
+            .ok()
+            .or_else(|| self.backdrop_filters.iter().position(|f| f.instance == target))?;
+        let m = self.backdrop_filters[idx].matrix;
+        (m.is_finite() && !m.is_identity()).then_some(m)
     }
 
     /// Whether the frame blends in sRGB encoding (`Runtime::srgb_blend`). Linear blending needs
@@ -240,9 +265,10 @@ impl<'a> Scene<'a> {
         self
     }
 
-    /// The same frame's `instances` in a `size` target cleared to nothing, with no subpixel text
-    /// (it blends by channel only over the window): a turned layer's contents (`raster::turn`).
-    fn part<'b>(&self, instances: &'b [Instance], size: (u32, u32)) -> Scene<'b>
+    /// The same frame's `instances` (starting at `index_offset` inside `self.instances`) in a
+    /// `size` target cleared to nothing, with no subpixel text (it blends by channel only over the
+    /// window): a turned or cached layer's contents (`raster::turn`, `cache`).
+    fn part<'b>(&self, instances: &'b [Instance], size: (u32, u32), index_offset: u32) -> Scene<'b>
     where
         'a: 'b,
     {
@@ -260,6 +286,8 @@ impl<'a> Scene<'a> {
             smoothing: self.smoothing,
             atlas_resets: self.atlas_resets,
             fade_stops: self.fade_stops,
+            backdrop_filters: self.backdrop_filters,
+            backdrop_filter_offset: self.backdrop_filter_offset.saturating_add(index_offset),
             degraded: self.degraded,
         }
     }

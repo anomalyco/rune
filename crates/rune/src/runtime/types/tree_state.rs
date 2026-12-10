@@ -278,6 +278,7 @@ fn visual_cold_retained_bytes(vc: &crate::el::VisualCold) -> usize {
         .saturating_add(opt_box_bytes(&vc.child_exit_motion))
         .saturating_add(opt_box_bytes(&vc.child_exit_opacity_motion))
         .saturating_add(opt_box_bytes(&vc.brightness_motion))
+        .saturating_add(opt_box_bytes(&vc.backdrop_color_matrix))
         .saturating_add(opt_box_bytes(&vc.color_matrix))
         .saturating_add(opt_box_bytes(&vc.affine))
         .saturating_add(opt_box_bytes(&vc.mask))

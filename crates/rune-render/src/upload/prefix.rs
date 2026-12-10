@@ -616,7 +616,8 @@ impl Renderer {
         let has_custom_layer_draws = !self.layers.pending_shaders.is_empty()
             || !self.layers.pending_masks.is_empty()
             || !self.layers.pending_motion_blurs.is_empty()
-            || !self.layers.pending_scroll_fade_blurs.is_empty();
+            || !self.layers.pending_scroll_fade_blurs.is_empty()
+            || !self.layers.pending_backdrop_filters.is_empty();
         let baseline_nonlayered = !self.uploads.has_layers
             && self.effects.is_empty()
             && self.layers.plan_is_empty()
@@ -667,7 +668,8 @@ impl Renderer {
             && self.layers.pending_shaders.is_empty()
             && self.layers.pending_masks.is_empty()
             && self.layers.pending_motion_blurs.is_empty()
-            && self.layers.pending_scroll_fade_blurs.is_empty();
+            && self.layers.pending_scroll_fade_blurs.is_empty()
+            && self.layers.pending_backdrop_filters.is_empty();
         self.uploads.shadow_stamp = Some(ShadowPrefixStamp {
             device_key: self.device_key,
             buffer_gen: self.uploads.buffer_gen,

@@ -558,6 +558,7 @@ impl RuntimeCore {
                 for lm in &mut self.paint.layer_masks { if lm.layer_instance as usize >= at { lm.layer_instance += count as u32; } }
                 for mb in &mut self.paint.layer_motion_blurs { if mb.layer_instance as usize >= at { mb.layer_instance += count as u32; } }
                 for sfb in &mut self.paint.layer_scroll_fade_blurs { sfb.shift_instances_from(at as u32, count as u32); }
+                for bf in &mut self.paint.backdrop_filters { if bf.instance as usize >= at { bf.instance += count as u32; } }
                 self.paint.keep.cycles.shift_after(at, count);
                 self.paint.keep.off_once = true;
                 self.paint.keep.recording = false;

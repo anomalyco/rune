@@ -16,6 +16,7 @@ use crate::tok::TextStyle;
 mod a11y;
 mod anchor;
 mod backdrop;
+pub use backdrop::BackdropBlur;
 mod child_exit;
 pub(crate) mod data;
 mod direction;

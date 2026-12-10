@@ -41,7 +41,7 @@ pub(crate) struct PaintState {
     pub(super) layer_masks: Vec<crate::render::LayerMaskDraw>,
     /// Shutter motion-blur draws emitted for this frame's `instances`.
     pub(super) layer_motion_blurs: Vec<crate::render::LayerMotionBlurDraw>,
-    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>,
+    pub(super) layer_scroll_fade_blurs: Vec<crate::render::LayerScrollFadeBlurDraw>, pub(super) backdrop_filters: Vec<crate::render::BackdropFilterDraw>,
     /// Open nested sticky subtrees inside an active scroll-fade-blur layer: `(sticky_node, draw_idx, inst_start, edge_mask)`.
     pub(super) open_sfb_exempt: Vec<(usize, usize, u32, u8)>,
     /// A drawn animated SVG icon is advancing right now: keep drawing frames.
@@ -218,7 +218,7 @@ impl PaintState {
             element_shaders: Vec::new(),
             layer_masks: Vec::new(),
             layer_motion_blurs: Vec::new(),
-            layer_scroll_fade_blurs: Vec::new(),
+            layer_scroll_fade_blurs: Vec::new(), backdrop_filters: Vec::new(),
             open_sfb_exempt: Vec::new(),
             animated_icons: false,
             animated_icons_shown: false,
@@ -318,7 +318,7 @@ impl PaintState {
         let unresolved_tbl = self.unresolved_anchor_warnings.capacity().saturating_mul(size_of::<(String, String)>() + 1);
         vb(&self.inh_scratch) + vb(&self.inh_cold) + vb(&self.drawn) + vb(&self.drawn_scale) + vb(&self.seen)
             + vb(&self.row_dy) + vb(&self.row_h) + vb(&self.row_mask)
-            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs)
+            + vb(&self.element_shaders) + vb(&self.layer_masks) + vb(&self.layer_motion_blurs) + vb(&self.backdrop_filters)
             + vb(&self.turn_scratch) + vb(&self.unturned_drawn) + vb(&self.self_origin_delta) + vb(&self.offset_snap_now) + vb(&self.row_lifts)
             + vb(&self.layer_paint_order) + vb(&self.lifted_anchors)
             + vb(&self.order_first) + vb(&self.order_next) + vb(&self.order_ranks) + vb(&self.order_lifted) + vb(&self.order_lifted_pos) + vb(&self.order_base_rank) + vb(&self.order_above)
@@ -354,7 +354,7 @@ impl PaintState {
         self.element_shaders = Vec::new();
         self.layer_masks = Vec::new();
         self.layer_motion_blurs = Vec::new();
-        self.layer_scroll_fade_blurs = Vec::new();
+        self.layer_scroll_fade_blurs = Vec::new(); self.backdrop_filters = Vec::new();
         self.open_sfb_exempt = Vec::new();
         self.row_dy = Vec::new();
         self.row_h = Vec::new();
@@ -590,13 +590,12 @@ impl PaintState {
     }
 
     #[inline]
-    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] {
-        &self.element_shaders
-    }
+    pub(crate) fn element_shaders(&self) -> &[crate::render::ElementShaderDraw] { &self.element_shaders }
     #[inline]
     pub(crate) fn layer_masks(&self) -> &[crate::render::LayerMaskDraw] { &self.layer_masks }
     pub(crate) fn layer_motion_blurs(&self) -> &[crate::render::LayerMotionBlurDraw] { &self.layer_motion_blurs }
     pub(crate) fn layer_scroll_fade_blurs(&self) -> &[crate::render::LayerScrollFadeBlurDraw] { &self.layer_scroll_fade_blurs }
+    pub(crate) fn backdrop_filters(&self) -> &[crate::render::BackdropFilterDraw] { &self.backdrop_filters }
 
     /// Whether the last painted frame emitted any `El::effect` slot or non-zero `El::mark`.
     #[inline]

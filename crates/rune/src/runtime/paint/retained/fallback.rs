@@ -258,6 +258,7 @@ impl RuntimeCore {
             self.paint
                 .layer_masks
                 .truncate(cap.mask_start.min(self.paint.layer_masks.len()));
+            self.paint.backdrop_filters.retain(|bf| (bf.instance as usize) < inst_start);
             self.paint
                 .materials
                 .truncate(cap.material_start.min(self.paint.materials.len()));
@@ -345,6 +346,9 @@ impl RuntimeCore {
                 }
                 for mask in &mut self.paint.layer_masks[mask_start..] {
                     mask.layer_instance = mask.layer_instance.saturating_add(1);
+                }
+                for bf in &mut self.paint.backdrop_filters {
+                    if bf.instance as usize >= inst_start { bf.instance = bf.instance.saturating_add(1); }
                 }
             }
             // Shift & re-clip all standard hit lists inside the fallback subtree.

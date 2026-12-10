@@ -45,6 +45,7 @@ impl Tool {
         let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, size, rt.clear_color())
             .srgb_blend(rt.srgb_blend())
             .fade_stops(rt.fade_stops())
+            .backdrop_filters(rt.backdrop_filters())
             .native_surfaces(!rt.surfaces.is_empty())
             .font_smoothing(rt.font_smoothing());
         // Outgrown, the bitmap is made again at the new size: every pixel paints.

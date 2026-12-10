@@ -192,6 +192,8 @@ impl Recording {
             smoothing: None,
             atlas_resets: 0,
             fade_stops: [0.0; 2],
+            backdrop_filters: &[],
+            backdrop_filter_offset: 0,
             degraded: false,
         }
     }
