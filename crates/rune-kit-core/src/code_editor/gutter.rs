@@ -60,7 +60,7 @@ impl GutterCaches {
         let at_cap = self.wrap_widths.len() >= MAX_WRAP_WIDTHS;
         match self.wrap_widths.entry(site) {
             std::collections::hash_map::Entry::Occupied(mut occ) => {
-                if (*occ.get() - width).abs() <= 0.5 {
+                if occ.get().to_bits() == width.to_bits() {
                     return false;
                 }
                 *occ.get_mut() = width;

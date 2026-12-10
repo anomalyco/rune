@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use rune::text::{RichLayoutOptions, measure_lines_with};
-use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, el};
+use rune::{Cx, El, Env, Runtime, TextEdit, TextStyle, col, el};
 
 use super::wrap_rows::take_measured_logical_lines;
 use super::{GutterOptions, GutterPlan, visual_rows_per_logical_line};
@@ -294,6 +294,105 @@ fn sub_half_point_width_straddling_word_break_never_shares_stale_bucket() {
         assert_eq!(&*rows_narrow_again, &*rows_narrow);
         assert!(rows_narrow[0] >= 2, "narrow width {lo} must wrap, got {rows_narrow:?}");
         assert_eq!(rows_wide[0], 1, "wide width {hi} must stay on 1 row, got {rows_wide:?}");
+
+        // GutterCaches::update_wrap_width tracks sub-0.5 pt changes without dirtying identical widths.
+        let mut caches = super::GutterCaches::new();
+        assert!(caches.update_wrap_width(7, hi));
+        assert!(!caches.update_wrap_width(7, hi), "identical width must not dirty");
+        assert!(
+            caches.update_wrap_width(7, lo),
+            "sub-0.5 pt width change straddling word break must update cached wrap width",
+        );
+        assert_eq!(caches.wrap_width(7), Some(lo));
+        assert!(!caches.update_wrap_width(7, lo), "repeated narrow width must not dirty");
+
+        // A mounted CodeEditor resized by < 0.5 pt across the word-break threshold must update its
+        // gutter row count instead of keeping stale pre-resize rows.
+        let lo_mount = (lo - 0.1).max(1.0);
+        let hi_mount = hi + 0.1;
+        assert!(hi_mount - lo_mount < 0.5, "mounted straddle must stay within 0.5 pt");
+
+        struct ResizeApp {
+            code: TextEdit,
+            container_w: f32,
+        }
+        fn resize_view(s: &ResizeApp, _: &mut Cx<ResizeApp>) -> El {
+            let k = Kit::neutral(true);
+            col().w(s.container_w).child(
+                CodeEditor::new(&s.code)
+                    .plain()
+                    .wrap(true)
+                    .rows(1)
+                    .on_edit(|s: &mut ResizeApp| &mut s.code)
+                    .build(&k),
+            )
+        }
+        fn settle<S: 'static>(rt: &mut Runtime<S>, t: &mut f64) {
+            for _ in 0..3 {
+                rt.frame(*t);
+                *t += 1.0 / 60.0;
+            }
+        }
+
+        let probe_w = hi + 120.0;
+        let mut rt = Runtime::new(
+            ResizeApp { code: TextEdit::new(&doc), container_w: probe_w },
+            resize_view,
+            (hi + 200.0, 260.0),
+            Env::new(true, 1.0),
+        );
+        let mut t = 0.0;
+        settle(&mut rt, &mut t);
+        let input_w0 = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("input"))
+            .expect("input")
+            .rect[2];
+        let chrome_w = probe_w - input_w0;
+
+        rt.update(|s, tx| {
+            s.container_w = chrome_w + hi_mount;
+            tx.instant();
+        });
+        settle(&mut rt, &mut t);
+        let els_wide = rt.elements();
+        let gutter_wide = els_wide.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
+        let input_wide = els_wide.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
+        assert_eq!(gutter_wide.text.as_deref(), Some("1\n2"));
+        assert!((gutter_wide.rect[3] - input_wide.rect[3]).abs() <= 2.0);
+
+        rt.update(|s, tx| {
+            s.container_w = chrome_w + lo_mount;
+            tx.instant();
+        });
+        settle(&mut rt, &mut t);
+        let els_narrow = rt.elements();
+        let gutter_narrow =
+            els_narrow.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
+        let input_narrow = els_narrow.iter().find(|e| e.key.as_deref() == Some("input")).expect("input");
+        assert!(
+            (input_wide.rect[2] - input_narrow.rect[2]).abs() < 0.5,
+            "mounted resize must be sub-0.5 pt: {} -> {}",
+            input_wide.rect[2],
+            input_narrow.rect[2],
+        );
+        let narrow_text = gutter_narrow.text.as_deref().unwrap_or("");
+        assert!(
+            narrow_text.starts_with("1\n\n") && narrow_text.ends_with("\n2"),
+            "sub-0.5 pt narrow resize must update gutter continuation rows, got {narrow_text:?}",
+        );
+        assert!((gutter_narrow.rect[3] - input_narrow.rect[3]).abs() <= 2.0);
+
+        rt.update(|s, tx| {
+            s.container_w = chrome_w + hi_mount;
+            tx.instant();
+        });
+        settle(&mut rt, &mut t);
+        let els_wide_again = rt.elements();
+        let gutter_wide_again =
+            els_wide_again.iter().find(|e| e.key.as_deref() == Some("gutter-numbers")).expect("gutter-numbers");
+        assert_eq!(gutter_wide_again.text.as_deref(), Some("1\n2"));
     })
     .join()
     .unwrap();
@@ -311,7 +410,8 @@ fn wrap_rows_cache_enforces_budget_across_configs_and_invalidates_on_font_epoch(
             let k = Kit::neutral(true);
             for i in 0..8usize {
                 let w = 120.0 + i as f32;
-                let _ = visual_rows_per_logical_line(&s.doc, 4000, k.ty.mono, w, false, None);
+                let rows = visual_rows_per_logical_line(&s.doc, 4000, k.ty.mono, w, false, None);
+                assert_eq!(rows.len(), 4000);
             }
             *s.slot.borrow_mut() = Some(super::gutter_caches_slot());
             el()
@@ -341,8 +441,9 @@ fn wrap_rows_cache_enforces_budget_across_configs_and_invalidates_on_font_epoch(
         let sample = build_fixture(12).join("\n");
         let r0 = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
         take_measured_logical_lines();
-        let _hit = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
+        let hit = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
         assert_eq!(take_measured_logical_lines(), 0, "same font_epoch hits cache");
+        assert_eq!(&*hit, &*r0);
 
         let _fonts = rune::text::with_families("Inter", "IBM Plex Mono");
         let r1 = visual_rows_per_logical_line(&sample, 12, style, 160.0, false, None);
