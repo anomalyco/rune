@@ -5,7 +5,7 @@
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::{Color, Cx, El, Env, Pixels, Runtime, el};
 
-fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
+pub(super) fn pixel_at(rgba: &[u8], w: u32, x: u32, y: u32) -> [u8; 4] {
     let i = ((y * w + x) * 4) as usize;
     [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
 }
@@ -485,7 +485,7 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn crop_straight_rgba(
+pub(super) fn crop_straight_rgba(
     full_premul: &[u8],
     full_w: u32,
     origin: (u32, u32),
@@ -506,7 +506,7 @@ fn crop_straight_rgba(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn assert_capture_matches_crop(pixels: &Pixels, expected: &[u8], size: (u32, u32), label: &str) {
+pub(super) fn assert_capture_matches_crop(pixels: &Pixels, expected: &[u8], size: (u32, u32), label: &str) {
     assert_eq!(pixels.size(), size, "{label}: size mismatch");
     let checked = pixels.with_rgba(|w, h, actual| {
         assert_eq!((w, h), size, "{label}: RGBA dimensions mismatch");
@@ -536,7 +536,7 @@ fn assert_capture_matches_crop(pixels: &Pixels, expected: &[u8], size: (u32, u32
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn redraw_live_without_resetting_layers<S: 'static>(
+pub(super) fn redraw_live_without_resetting_layers<S: 'static>(
     gpu: &crate::render::Gpu,
     renderer: &mut crate::render::Renderer,
     target: &crate::render::Offscreen,

@@ -177,14 +177,15 @@ impl IsolatedScaleMode {
         pinh: &Inh,
         raw_own_sc: f32,
     ) -> (crate::el::ScreenScale, f32, f32, ScaleMotion) {
-        if self.is_live() {
-            let units = n.vis.resolve_screen_units(inherited);
-            let (_, own_sc, sc, motion) =
-                pose::resolve_screen_text_scale(n, units, is_flight, pinh.scale, raw_own_sc, pinh.scale_motion);
-            (units, own_sc, sc, motion)
-        } else {
-            (inherited, raw_own_sc, pinh.scale * raw_own_sc, ScaleMotion::Still)
-        }
+        let units = n.vis.resolve_screen_units(inherited);
+        let (motion_in, target_ratio) = match self {
+            Self::LiveNative => (pinh.scale_motion, 1.0),
+            Self::Scaled { ratio, .. } => (ScaleMotion::Still, ratio),
+        };
+        let (_, own_sc, sc, motion) = pose::resolve_screen_text_scale_at(
+            n, units, is_flight, pinh.scale, raw_own_sc, motion_in, target_ratio,
+        );
+        (units, own_sc, sc, motion)
     }
 
     pub(super) fn validate_subtree_dims(self, w_f: f32, h_f: f32, key: &str) -> Result<(u32, u32), String> {
@@ -453,3 +454,7 @@ impl<S: 'static> Runtime<S> {
 #[cfg(test)]
 #[path = "scaled_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "scaled_screen_scale_tests.rs"]
+mod screen_scale_tests;

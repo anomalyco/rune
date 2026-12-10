@@ -27,7 +27,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
     pub(super) rigid: [f32; 2],
     pub(super) snaps: bool,
     pub(super) sc: f32,
-    pub(super) non_scaling_strokes: bool,
+    pub(super) stroke_sc: f32,
     pub(super) o: f32,
     pub(super) draw: f32,
     pub(super) clip: [f32; 4],
@@ -209,7 +209,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     let (w, h) = ((a.r[2] - a.r[0]).max(0.0), (a.r[3] - a.r[1]).max(0.0));
     let (w_exact, h_exact) = ((a.r_exact[2] - a.r_exact[0]).max(0.0), (a.r_exact[3] - a.r_exact[1]).max(0.0));
     let k_px = a.sc * s;
-    let stroke_k_px = if a.non_scaling_strokes && a.sc > 1e-6 { s } else { k_px };
+    let stroke_k_px = a.stroke_sc * s;
     let still = a.cover_is_none && a.scale_motion == ScaleMotion::Still && !a.gliding && (a.sc - 1.0).abs() < 1e-5;
     let settled_snap = still || (a.cover_is_none && a.moving_to_one && !a.pos_gliding && (a.sc - 1.0).abs() <= 1e-5);
     let at = if a.snaps && still {
@@ -269,7 +269,7 @@ impl Default for ShapeEmitArgs {
             rigid: [0.0; 2],
             snaps: false,
             sc: 1.0,
-            non_scaling_strokes: false,
+            stroke_sc: 1.0,
             o: 1.0,
             draw: 1.0,
             clip: [0.0; 4],
