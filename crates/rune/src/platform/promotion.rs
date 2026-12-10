@@ -6,11 +6,16 @@
 //! `duration` on the `CACurrentMediaTime` clock) AND ProMotion `preferredFrameRateRange` votes,
 //! eliminating the background `CVDisplayLink` thread and duplicate second link on 120 Hz panels.
 //!
-//! When an active unified link's effective rate drops to `<= 60.5 Hz` (60 Hz panels, Low Power
-//! Mode, thermal pressure, or ambient/unfocused caps), `preferredFrameRateRange` resets to
-//! `CAFrameRateRangeDefault` (`{0, 0, 0}`) while the link stays unpaused to pace frames; pausing
-//! (`paused = true`) stops ticks and votes at rest, and `invalidate()` detaches from the run loop
-//! and releases `CADisplayLink`'s strong retain on its target so no retain cycle can form.
+//! When an active unified link is uncapped at `<= 60.5 Hz` (60 Hz panels) or capped in the 60 Hz
+//! band (Low Power Mode, `ThermalState::Fair` unsteered, or `ThermalState::Serious` steered),
+//! `preferredFrameRateRange` resets to `CAFrameRateRangeDefault` (`{0, 0, 0}`) while the link stays
+//! unpaused to pace frames. When an explicit sub-60 Hz cap is active (`ambient_fps`,
+//! `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or `ThermalState::Critical` 30 Hz
+//! steered / 20 Hz ambient) — even on 60 Hz panels — `preferredFrameRateRange` votes a bounded
+//! sub-60 Hz range so QuartzCore delivers ticks at the capped cadence in hardware instead of waking
+//! `NSRunLoop.mainRunLoop` at 60/120 Hz. Pausing (`paused = true`) stops ticks and votes immediately
+//! on settle, and `invalidate()` detaches from the run loop and releases `CADisplayLink`'s strong
+//! retain on its target so no retain cycle forms.
 //!
 //! On macOS 12–13 (or headless views without `NSView`), `DisplayLink` falls back to
 //! `CVDisplayLink` paired with [`PromotionHint`].
@@ -26,6 +31,19 @@ use crate::time::Instant;
 /// clock drift, and nanosecond integer truncation from `LOW_POWER_FRAME`
 /// (`1_000_000_000 / 60 = 16_666_666 ns`, ~`60.0000024 Hz`) all evaluate to `None`.
 pub(crate) const HIGH_REFRESH_THRESHOLD_HZ: f64 = 60.5;
+
+/// Refresh-rate threshold below which an explicit rate cap votes a hardware sub-60 Hz
+/// `CAFrameRateRange` on `CaDisplayLink`.
+///
+/// Sits half a hertz below 60 Hz so 59.94 Hz NTSC outputs, 60 Hz panels, and 60 Hz Low Power Mode
+/// caps stay in the `CAFrameRateRangeDefault` band while explicit sub-60 Hz caps (`ambient_fps`,
+/// `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, and `ThermalState::Critical` 30 Hz
+/// steered / 20 Hz ambient) pace in hardware.
+pub(crate) const SUB_60_THRESHOLD_HZ: f64 = 59.5;
+
+/// Lower floor in Hz for bounded sub-60 Hz `CAFrameRateRange` votes so
+/// `1.0 <= minimum <= preferred <= maximum` always holds under QuartzCore's contract.
+pub(crate) const MIN_CAPPED_HZ: f32 = 1.0;
 
 /// Default minimum rate in `CAFrameRateRange` for active high-refresh motion on ProMotion panels.
 /// Clamped down to `maximum` for displays between 60.5 Hz and 80 Hz (e.g. 72 Hz / 75 Hz) so
@@ -50,10 +68,10 @@ impl FrameRateRange {
     pub(crate) const DEFAULT: Self = Self { minimum: 0.0, maximum: 0.0, preferred: 0.0 };
 }
 
-/// Resolves an optional high-refresh ProMotion vote into the concrete `CAFrameRateRange` applied
-/// to a unified `CADisplayLink`: `Some(range)` votes that ProMotion range, while `None` resets to
-/// [`FrameRateRange::DEFAULT`] so 60 Hz panels, Low Power Mode, thermal pressure, and ambient or
-/// unfocused caps release any prior high-refresh vote without pausing frame pacing.
+/// Resolves an optional `CAFrameRateRange` vote into the concrete range applied to a unified
+/// `CADisplayLink`: `Some(range)` applies either a high-refresh ProMotion vote (`> 60.5 Hz`) or a
+/// bounded hardware sub-60 Hz cap (`< 59.5 Hz`), while `None` resets to [`FrameRateRange::DEFAULT`]
+/// for uncapped 60 Hz panels and 60 Hz caps without pausing frame pacing.
 pub(crate) fn resolved_frame_rate_range(desired: Option<FrameRateRange>) -> FrameRateRange {
     desired.unwrap_or(FrameRateRange::DEFAULT)
 }
@@ -211,21 +229,68 @@ impl CaLinkState {
     pub(crate) const fn applied_range(&self) -> FrameRateRange { self.applied_range }
 }
 
-/// Computes the desired ProMotion `CAFrameRateRange` for an effective display refresh rate.
+/// Whether an active pacing cap itself targets a sub-60 Hz cadence (`< SUB_60_THRESHOLD_HZ`).
 ///
-/// Returns `None` when idle (`!active`), when `refresh_hz` is non-finite/zero/negative, or when
-/// the effective rate is at or below 60 Hz (including 60 Hz displays and Low Power Mode fallback).
-pub(crate) fn compute_promotion_range(refresh_hz: f64, active: bool) -> Option<FrameRateRange> {
-    if !active || !refresh_hz.is_finite() || refresh_hz <= HIGH_REFRESH_THRESHOLD_HZ {
+/// Checking `cap_period` directly (rather than only `cap_period.is_some()` alongside
+/// `effective_refresh_hz`) prevents lifting a 30 Hz cap to a 60 Hz cap from staying pinned at
+/// 30 Hz when `screen_max_hz` is `None` and `hw_period` briefly reflects the prior 33.3 ms tick,
+/// and avoids spurious sub-60 Hz votes on 48/50 Hz panels under a 60 Hz cap.
+pub(crate) fn is_sub_60_cap(cap_period: Option<Duration>) -> bool {
+    cap_period
+        .filter(|p| !p.is_zero())
+        .is_some_and(|p| (1.0 / p.as_secs_f64()) < SUB_60_THRESHOLD_HZ)
+}
+
+/// Filters a resolved `CAFrameRateRange` to high-refresh ProMotion votes (`> 60.5 Hz`) for the
+/// `CVDisplayLink` sidecar [`PromotionHint`], so sub-60 Hz hardware pacing ranges apply only to
+/// `CaDisplayLink` and never allocate a sidecar `CADisplayLink` on 60 Hz displays.
+pub(crate) fn promotion_hint_range(desired: Option<FrameRateRange>) -> Option<FrameRateRange> {
+    desired.filter(|r| f64::from(r.maximum) > HIGH_REFRESH_THRESHOLD_HZ)
+}
+
+/// Computes the desired QuartzCore `CAFrameRateRange` for an effective display refresh rate.
+///
+/// Returns `None` (`CAFrameRateRangeDefault`) when idle or coasting (`!active`), when
+/// `refresh_hz` is non-finite/zero/negative or below `MIN_CAPPED_HZ` (`1.0 Hz`), when no sub-60 Hz
+/// cap is active at or below `HIGH_REFRESH_THRESHOLD_HZ`, or when the effective rate sits in the
+/// 60 Hz band (`SUB_60_THRESHOLD_HZ..=HIGH_REFRESH_THRESHOLD_HZ`, including Low Power Mode and
+/// 59.94/60 Hz outputs).
+///
+/// Above `HIGH_REFRESH_THRESHOLD_HZ`, returns a ProMotion range (`80.0.min(max)..=max`). When
+/// `sub_60_cap` is true and `MIN_CAPPED_HZ <= refresh_hz < SUB_60_THRESHOLD_HZ` (e.g.
+/// `ambient_fps`, `unfocused_fps`, `ThermalState::Serious` 30 Hz ambient, or
+/// `ThermalState::Critical` 30 Hz steered / 20 Hz ambient — even on 60 Hz displays), returns a
+/// bounded sub-60 Hz range (`1.0 <= minimum <= preferred <= maximum <= refresh_hz as f32`) so
+/// QuartzCore paces `CADisplayLink` in hardware instead of waking the main run loop at 60/120 Hz.
+pub(crate) fn compute_promotion_range(
+    refresh_hz: f64,
+    active: bool,
+    sub_60_cap: bool,
+) -> Option<FrameRateRange> {
+    if !active || !refresh_hz.is_finite() || refresh_hz <= 0.0 {
         return None;
     }
-    let max_hz = refresh_hz.min(MAX_PROMOTION_HZ).round() as f32;
-    let min_hz = PROMOTION_MIN_HZ.min(max_hz);
-    Some(FrameRateRange {
-        minimum: min_hz,
-        maximum: max_hz,
-        preferred: max_hz,
-    })
+    if refresh_hz > HIGH_REFRESH_THRESHOLD_HZ {
+        let upper = refresh_hz.min(MAX_PROMOTION_HZ);
+        let max_hz = upper.round().min(upper) as f32;
+        let min_hz = PROMOTION_MIN_HZ.min(max_hz);
+        return Some(FrameRateRange {
+            minimum: min_hz,
+            maximum: max_hz,
+            preferred: max_hz,
+        });
+    }
+    if sub_60_cap && refresh_hz >= f64::from(MIN_CAPPED_HZ) && refresh_hz < SUB_60_THRESHOLD_HZ {
+        let upper = refresh_hz.min(MAX_PROMOTION_HZ);
+        let target_hz = upper.round().min(upper).max(f64::from(MIN_CAPPED_HZ)) as f32;
+        let min_hz = (target_hz * 0.5).floor().clamp(MIN_CAPPED_HZ, target_hz);
+        return Some(FrameRateRange {
+            minimum: min_hz,
+            maximum: target_hz,
+            preferred: target_hz,
+        });
+    }
+    None
 }
 
 /// Resolves the effective target refresh rate (in Hz) by starting from the display's hardware

@@ -235,6 +235,14 @@ impl DisplayLinkCore {
         )
     }
 
+    /// Pauses an active or coasting link immediately (`LinkEvent::CoastImmediate`) for backends
+    /// whose hardware link pauses and resumes synchronously on the main run loop (macOS 14+
+    /// `CADisplayLink`), preserving pacing history (`last_tick`, `precise_scroll_until`, `drain`,
+    /// `urgent`) without arming `KEEP_ALIVE` coasting ticks.
+    pub fn coast_immediate(&mut self) -> Effects<LinkEffect> {
+        step(&mut self.state, LinkEvent::CoastImmediate)
+    }
+
     #[doc(hidden)]
     pub fn coast_tick(&mut self) -> Effects<LinkEffect> {
         step(&mut self.state, LinkEvent::CoastTick)

@@ -8,9 +8,12 @@
 //! thread and a duplicate second link. On macOS 12–13 or views without an `NSView`, `CVDisplayLink`
 //! remains the runtime fallback.
 //!
-//! When a visible window settles idle after presenting, the link coasts briefly (`LinkState::Coasting`,
-//! ~150 ms) without waking the main thread, drawing, or presenting, so trackpad wheel deltas and
-//! steady `NativeSurface` pushes resume without cold start stalls. Low Power Mode caps frame pacing
+//! When a visible window settles idle after presenting, macOS 14+ `CADisplayLink` pauses
+//! immediately (`setPaused(true)`) with zero main-thread coasting wakeups and drops any ProMotion
+//! vote at once, while macOS 12–13 `CVDisplayLink` coasts briefly (`LinkState::Coasting`, ~150 ms)
+//! on its background thread without waking the main thread (and still drops ProMotion immediately,
+//! voting only in `LinkState::Active`) so trackpad wheel deltas and steady `NativeSurface` pushes
+//! resume without CoreVideo thread-restart stalls. Low Power Mode caps frame pacing
 //! at 60 Hz across both built-in ProMotion panels and high-refresh external displays; thermal
 //! pressure (`NSProcessInfo.thermalState`) steps pacing down automatically and active links re-poll
 //! both once a second.
@@ -43,7 +46,8 @@ use super::macos::display_link_recovery::{
     step_attachment,
 };
 use super::promotion::{
-    compute_promotion_range, effective_refresh_hz, hz_period_ns, screen_max_refresh_hz,
+    compute_promotion_range, effective_refresh_hz, hz_period_ns, is_sub_60_cap,
+    screen_max_refresh_hz,
 };
 use crate::time::Instant;
 
@@ -127,19 +131,19 @@ impl DisplayLink {
     }
 
     fn sync_promotion(&mut self, now: Instant) {
-        let running = self.core.hardware_running();
-        let desired = running
+        // Vote ProMotion and hardware sub-60 Hz `CAFrameRateRange`s strictly in `LinkState::Active`
+        // (never `Coasting` or `Stopped`) so ProMotion drops immediately when motion settles.
+        let active = self.core.paced();
+        let desired = active
             .then(|| {
-                let hz = effective_refresh_hz(
-                    self.core.hw_period(),
-                    self.core.cap_period_at(now),
-                    self.screen_max_hz,
-                );
-                compute_promotion_range(hz, true)
+                let cap_period = self.core.cap_period_at(now);
+                let hz =
+                    effective_refresh_hz(self.core.hw_period(), cap_period, self.screen_max_hz);
+                compute_promotion_range(hz, true, is_sub_60_cap(cap_period))
             })
             .flatten();
         if let Some(backend) = &mut self.backend {
-            backend.sync_promotion(running, desired);
+            backend.sync_promotion(active, desired);
         }
     }
 
@@ -364,8 +368,14 @@ impl DisplayLink {
                 LinkEffect::StartLink => match self.backend.as_ref().map(NativeBackend::is_ca) {
                     Some(true) => {
                         self.callback.arm_active();
-                        // Refresh power/thermal and sync CAFrameRateRange BEFORE unpausing.
-                        self.refresh_power_state(crate::time::now());
+                        // Refresh power/thermal (when due) and sync CAFrameRateRange BEFORE
+                        // unpausing so the very first tick fires at the right cadence.
+                        let now = crate::time::now();
+                        if power_poll_due(self.last_power_check, now) {
+                            self.refresh_power_state(now);
+                        } else {
+                            self.sync_promotion(now);
+                        }
                         if let Some(backend) = &mut self.backend {
                             backend.unpause_ca();
                         }
@@ -549,11 +559,29 @@ impl DisplayLink {
         self.core.reset_drain();
     }
 
-    /// Keeps an active link coasting briefly (~150 ms) with zero draws and zero presents after
-    /// a visible window settles idle. A stopped link stays stopped.
+    /// On macOS 14+ (`CADisplayLink` on `NSRunLoop.mainRunLoop`), pauses immediately so settling
+    /// idle produces zero main-thread coasting wakeups and drops any ProMotion vote at once
+    /// (`setPaused:` is an in-process run-loop toggle without `CVDisplayLink` thread-start latency).
+    ///
+    /// On macOS 12–13 (`CVDisplayLink`), keeps the background thread coasting briefly (~150 ms)
+    /// with zero draws and zero presents while dropping any ProMotion vote immediately. A stopped
+    /// link stays stopped.
     pub(crate) fn coast(&mut self) {
         self.last_claim = None;
         self.sync_period();
+        if self.backend.as_ref().is_some_and(NativeBackend::is_ca) {
+            // Step `LinkEvent::CoastImmediate` without clearing pacing history (`last_tick`,
+            // `precise_scroll_until`, `drain`, `urgent`) or any unclaimed fresh tick snapshot so
+            // resuming on the next input, scroll, or animation paces cleanly on frame 0.
+            for effect in self.core.coast_immediate() {
+                if effect == LinkEffect::StopLink {
+                    self.stop_backend();
+                    self.wake_signal.set_hw_running(false);
+                    self.callback.pause_stopped();
+                }
+            }
+            return;
+        }
         for effect in self.core.coast() {
             if let LinkEffect::ArmCoast { ticks_left } = effect {
                 self.callback.arm_coast(ticks_left);
