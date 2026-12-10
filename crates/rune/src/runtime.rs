@@ -99,7 +99,7 @@ pub(crate) use paint::build::drag_preview::PreparedDragPreview;
 #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(unused_imports))]
 pub(crate) use paint::HostDotCycleDraw;
 pub use paint::ScaledPaint;
-pub use paint::{FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
+pub use paint::{CaretKind, FrameSnapshot, PaintCluster, PaintCommand, PaintTextRun, RoundedBox, SnapshotFrame, UnsupportedPaint};
 mod paint_probe;
 pub(crate) mod panic_recovery;
 mod pick;

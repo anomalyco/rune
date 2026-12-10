@@ -181,6 +181,7 @@ impl RuntimeCore {
                 }
                 let identity = |_: usize, c: Option<Color>| c;
                 let no_deco = |_: usize, _: bool| RunDeco::default();
+                let no_link = |_: usize| None;
                 match &pl_layout {
                     PlaceholderLayout::Custom(c) => emit_custom_runs(
                         rec,
@@ -201,6 +202,7 @@ impl RuntimeCore {
                         true,
                         &identity,
                         &no_deco,
+                        &no_link,
                     ),
                     PlaceholderLayout::Parley(pl) => emit_layout_runs(
                         rec,
@@ -223,8 +225,10 @@ impl RuntimeCore {
                         o * pl_alpha,
                         false,
                         true,
+                        false,
                         &identity,
                         &no_deco,
+                        &no_link,
                     ),
                 }
                 if extra_clip {
@@ -400,14 +404,35 @@ impl RuntimeCore {
         clip: [f32; 4],
         caret: Option<[f32; 4]>,
     ) {
-        let Some((c, blink_alpha, _)) = self.resolve_caret_paint(i, color, clip, caret) else {
+        let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;
+        };
+        let resolved_style = style.unwrap_or(crate::CaretStyle::DEFAULT);
+        let primary_kind = if self.tree.nodes[i].input.is_some() {
+            CaretKind::Primary
+        } else {
+            CaretKind::Browse
         };
         let cc = scale_color_alpha(c, o * blink_alpha);
         if cc.a > 0.0005 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-            for rect in caret.into_iter().chain(self.paint.extra_carets_scratch.iter().copied()) {
+            if let Some(rect) = caret && Self::caret_rect_in_clip(rect, clip) {
+                rec.push(PaintCommand::Caret {
+                    element_index: Some(i),
+                    rect: xywh_pt(rect, inv_s),
+                    color: cc,
+                    style: resolved_style,
+                    kind: primary_kind,
+                });
+            }
+            for rect in self.paint.extra_carets_scratch.iter().copied() {
                 if Self::caret_rect_in_clip(rect, clip) {
-                    rec.push(PaintCommand::Caret { element_index: Some(i), rect: xywh_pt(rect, inv_s), color: cc });
+                    rec.push(PaintCommand::Caret {
+                        element_index: Some(i),
+                        rect: xywh_pt(rect, inv_s),
+                        color: cc,
+                        style: resolved_style,
+                        kind: CaretKind::Secondary,
+                    });
                 }
             }
         }

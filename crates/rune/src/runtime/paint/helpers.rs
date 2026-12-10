@@ -23,7 +23,7 @@ pub(in crate::runtime) struct TextPaint<'a> {
 }
 
 /// Formats a `u32` (with optional trailing `'.'`) into a stack buffer with zero heap allocation.
-fn fmt_u32_label(buf: &mut [u8; 12], mut n: u32, dot: bool) -> &str {
+pub(in crate::runtime::paint) fn fmt_u32_label(buf: &mut [u8; 12], mut n: u32, dot: bool) -> &str {
     let mut i = buf.len();
     if dot { i -= 1; buf[i] = b'.'; }
     loop { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; if n == 0 { break; } }
