@@ -78,11 +78,12 @@ impl MotionState {
         reduced_motion && self.loops.get(&id).is_none_or(|l| l.held(true))
     }
 
-    /// Whether node `id`'s loop is playing and reduced motion doesn't hold it: it changes what
-    /// paint draws from frame to frame.
+    /// Whether node `id`'s loop changes what paint draws from frame to frame: it plays and
+    /// reduced motion doesn't hold it, or reduced motion holds it and its held pose is still
+    /// easing to rest (`LoopTrack::held_still`: its element dropped the loop, or took it back).
     #[inline]
     pub(in crate::runtime) fn loop_runs(&self, id: NodeId, node_time: f64, reduced_motion: bool) -> bool {
-        self.loops.get(&id).is_some_and(|l| !l.held(reduced_motion) && l.active(node_time))
+        self.loops.get(&id).is_some_and(|l| if l.held(reduced_motion) { !l.held_still(node_time, reduced_motion) } else { l.active(node_time) })
     }
 
     #[inline]

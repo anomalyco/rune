@@ -581,10 +581,10 @@ fn counter_sliding_shimmer_keeps_loop_vis_consistent_across_sweep_bounds() {
         };
         let outer_clip = rt.paint.inh_scratch[label].paint_clip;
         let sheen_vis = paint::build::pose::loop_visible(
-            &rt.tree.nodes, &rt.scene, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+            &rt.tree.nodes, &rt.scene, &rt.motion, sheen, None, rect_px(sheen), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
         let lit_vis = paint::build::pose::loop_visible(
-            &rt.tree.nodes, &rt.scene, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
+            &rt.tree.nodes, &rt.scene, &rt.motion, lit, Some(sheen), rect_px(lit), outer_clip, outer_clip, vp, 0.0, 1.0, None, false,
         );
         assert!(sheen_vis, "step {step}: sheen must stay loop-visible across sweep bounds");
         assert_eq!(lit_vis, sheen_vis, "step {step}: lit loop_vis must match sheen across sweep bounds");

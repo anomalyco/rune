@@ -20,7 +20,7 @@ impl RuntimeCore {
     #[cfg(feature = "frame-profile")]
     pub(crate) fn fp_loops(&self) -> Vec<String> {
         self.tree.nodes.iter().enumerate()
-            .filter(|(i, n)| n.looping.is_some() && self.paint.was_seen(*i, false) && self.motion.has_loop(n.id) && !self.motion.loop_held(n.id, self.reduced_motion))
+            .filter(|(i, n)| n.looping.is_some() && self.paint.was_seen(*i, false) && self.motion.loop_track(n.id).is_some_and(|l| !l.held_still(self.scene.store().node_time(n.id), self.reduced_motion)))
             .map(|(_, n)| n.path.to_string()).collect()
     }
 

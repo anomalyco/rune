@@ -373,7 +373,7 @@ impl RuntimeCore {
                 continue;
             }
             let n = &self.tree.nodes[i];
-            if self.motion.loop_held(n.id, self.reduced_motion) { return "a held loop still cooling"; }
+            if self.motion.loop_held(n.id, self.reduced_motion) { return "a held loop still settling"; }
             match n.looping.as_ref().map(|l| l.kind) {
                 Some(rune_motion::LoopKind::OpacityCycle(_)) => {
                     let inh = self.paint.inh_scratch.get(i).copied().unwrap_or_default();

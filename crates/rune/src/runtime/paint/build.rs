@@ -164,9 +164,10 @@ impl RuntimeCore {
             let has_loop = track.is_some();
             let lnow = if has_loop { self.scene.store().node_time(n.id) } else { self.t };
             let loop_value = track.map(|l| l.sample_at(lnow, self.clock, self.reduced_motion));
-            // Reduced motion holds a loop that isn't essential (`LoopTrack::held`), and a held
-            // loop whose pose no longer changes is one a loop-only step needn't draw.
-            let (loop_held, loop_still) = track.map_or((false, false), |l| (l.held(self.reduced_motion), l.held_still(lnow, self.reduced_motion)));
+            // Reduced motion holds a loop that isn't essential (`LoopTrack::held`). A held loop
+            // whose pose no longer changes asks for no frames and is one a loop-only step needn't
+            // draw; one still easing to rest (dropped, or taken back) moves until it gets there.
+            let (loop_held, loop_still) = track.map_or((self.reduced_motion, self.reduced_motion), |l| (l.held(self.reduced_motion), l.held_still(lnow, self.reduced_motion)));
             if fades(n.looping.as_deref().copied()) && let Some(v) = loop_value {
                 own *= v;
                 hit_own *= v;
@@ -225,7 +226,7 @@ impl RuntimeCore {
             } else if tracked_scale != 1.0 || has_live_scale || self.paint.static_scales.contains_key(&n.id) {
                 pose::step_static_scale(&mut self.paint.static_scales, &mut self.paint.scale_frame, n.id, tracked_scale, self.t, self.settled, has_live_scale)
             } else { false };
-            let own_loop_scaling = loop_scale.is_some() && !loop_held && track.is_some_and(|l| l.active(lnow));
+            let own_loop_scaling = loop_scale.is_some() && !loop_still && track.is_some_and(|l| l.active(lnow));
             let own_scale_anim = state_scale_anim || p_scale_anim || own_loop_scaling;
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
@@ -624,9 +625,13 @@ impl RuntimeCore {
                 _ => (clip, pinh.clip),
             };
             // A loop at its brightest under one 8-bit step can't be seen: let it sleep.
-            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
-            if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && !loop_held && loop_vis {
-                self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
+            let loop_vis = pose::loop_visible(&self.tree.nodes, &self.scene, &self.motion, i, counter_slide_parent, r, loop_clip, loop_pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn.is_some());
+            if self.frame.live.visible() && base_opacity >= 1.0 / 255.0 && loop_vis {
+                if !loop_held {
+                    self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
+                } else if !loop_still {
+                    self.motion.wake_settling_loop(&self.scene, self.time_scale, node_id);
+                }
             }
 
             if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }

@@ -771,6 +771,11 @@ fn held_still_waits_for_the_cooling_envelope_on_kinds_that_use_it() {
         (LoopSpec::rotation(1.0), false),
         (LoopSpec::rotation(1.0).fps(30.0), false),
         (LoopSpec::opacity(1.0, 0.0, 0.2, 1.0), false),
+        // One-shots hold their end pose (or let go) whatever the envelope does.
+        (LoopSpec::sequence(Sequence::new(BEATS)), false),
+        (LoopSpec::sequence(Sequence::new(BEATS).release()), false),
+        (LoopSpec::shadow(ShadowSequence::new(SHADOWS)), false),
+        (LoopSpec::shadow(ShadowSequence::new(SHADOWS).release()), false),
         (LoopSpec::scale(1.0, 0.0, 0.9, 1.1), true),
         (LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]), true),
         (LoopSpec::sequence(Sequence::new(BEATS).repeating()), true),
@@ -780,10 +785,13 @@ fn held_still_waits_for_the_cooling_envelope_on_kinds_that_use_it() {
         assert!(track.held_still(1.0, true), "{:?}: settled", spec.kind);
         track.enabled(false, 1.0);
         assert_eq!(track.held_still(1.05, true), !enveloped, "{:?}: cooling", spec.kind);
+        let pose = |t: f64| (track.sample_at(t, t, true), track.scale(t, true), track.offset(t, true), track.pose(t, true), track.shadow_pose(t, true));
         if enveloped {
             // The held pose is what moves while it cools, so a step can't skip the node.
-            let pose = |t: f64| (track.scale(t, true), track.offset(t, true), track.pose(t, true), track.shadow_pose(t, true));
             assert_ne!(pose(1.02), pose(1.08), "{:?}: the held pose cools", spec.kind);
+        } else {
+            assert_eq!(pose(1.02), pose(1.08), "{:?}: the held pose ignores the envelope", spec.kind);
+            assert_eq!(pose(1.02), pose(9.0));
         }
         assert!(track.held_still(9.0, true), "{:?}: cooled", spec.kind);
         assert!(!track.held_still(9.0, false) && !LoopTrack::new(spec.essential(true), 0.0).held_still(9.0, true));

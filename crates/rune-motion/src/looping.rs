@@ -261,9 +261,10 @@ impl LoopTrack {
         self.spec.held(reduced_motion)
     }
     /// Whether the track is [`Self::held`] and its held pose no longer changes with time: its
-    /// kind ignores the cooling envelope (an opacity cycle, a rotation, an opacity pulse), or the
-    /// envelope has settled. A held scale, slide, sequence or shadow that is still cooling keeps
-    /// moving toward rest, so it still needs frames.
+    /// kind ignores the envelope [`Self::enabled`] eases when held (an opacity cycle, a rotation,
+    /// an opacity pulse, a one-shot sequence or shadow sequence), or the envelope has settled. A
+    /// held scale, slide, repeating sequence or repeating shadow whose envelope is still easing
+    /// (its element dropped the loop, or took it back) keeps moving, so it still needs frames.
     ///
     /// ```
     /// use rune_motion::{LoopSpec, LoopTrack};
@@ -276,11 +277,13 @@ impl LoopTrack {
     /// assert!(pulse.held_still(5.0, true));
     /// ```
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
-        self.held(reduced_motion)
-            && (matches!(
-                self.spec.kind,
-                LoopKind::OpacityCycle(_) | LoopKind::Rotation | LoopKind::RotationPaced { .. } | LoopKind::Opacity { .. }
-            ) || self.amplitude.is_settled(now))
+        let ignores_envelope = match self.spec.kind {
+            LoopKind::OpacityCycle(_) | LoopKind::Rotation | LoopKind::RotationPaced { .. } | LoopKind::Opacity { .. } => true,
+            LoopKind::Sequence(frames) => !frames.is_repeating(),
+            LoopKind::Shadow(frames) => !frames.is_repeating(),
+            _ => false,
+        };
+        self.held(reduced_motion) && (ignores_envelope || self.amplitude.is_settled(now))
     }
     /// The finite repetition count for a slide track, or `None` when the loop repeats forever.
     ///

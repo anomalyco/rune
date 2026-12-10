@@ -562,6 +562,18 @@ impl crate::runtime::tracks::MotionState {
     }
 }
 
+impl crate::runtime::tracks::MotionState {
+    /// A loop reduced motion holds is still easing to rest (its element dropped it, or took it
+    /// back), so its held pose moves: frames run until it gets there, whatever else is awake.
+    /// The envelope eases on the node's clock, so a stopped clock asks for none.
+    #[inline]
+    pub(super) fn wake_settling_loop(&mut self, scene: &Scene, time_scale: f32, node_id: NodeId) {
+        if time_scale > 0.0 && scene.store().node_time_scale(node_id) > 0.0 {
+            self.mark_loops_active(true);
+        }
+    }
+}
+
 /// Product of node `n`'s active element-state scales (`El::press_scale`, `El::hover_scale`, and
 /// `El::group_scale`). Returns `1.0` with zero store lookups when none are set.
 #[inline]
@@ -680,12 +692,14 @@ pub(super) fn resolve_screen_text_scale_at(
 /// Whether a looping node's resting box is visible under its clip and viewport (`loop_vis`).
 /// A slide may sweep wholly outside its clip, so visibility is judged at its resting place; a
 /// counter-sliding child's resting rect already cancels its parent's slide, so we remove only
-/// the net (self + parent) offset and test against the parent window's outer clip.
+/// the net (self + parent) offset and test against the parent window's outer clip. A node that
+/// dropped its slide keeps the cooling track's offset until it rests, so its kind is the track's.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn loop_visible(
     nodes: &[Node],
     scene: &Scene,
+    motion: &crate::runtime::tracks::MotionState,
     i: usize,
     counter_parent: Option<usize>,
     r: [f32; 4],
@@ -698,7 +712,7 @@ pub(in crate::runtime) fn loop_visible(
     direct_shape_turn: bool,
 ) -> bool {
     let n = &nodes[i];
-    let home = match n.looping.as_ref().map(|l| l.kind) {
+    let home = match n.looping.as_ref().map(|l| l.kind).or_else(|| motion.loop_track(n.id).map(|l| l.spec().kind)) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
             let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if let Some(p) = counter_parent {

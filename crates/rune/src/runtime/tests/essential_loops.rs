@@ -245,7 +245,7 @@ fn a_held_loop_cooling_beside_an_essential_spinner_takes_ordinary_frames_until_i
             poses.push(el_rect(&rt, key));
             assert!(cooling.len() < 120, "{label}: the cool-down never ended: {cooling:?}");
         }
-        assert_eq!(cooling.first(), Some(&"a held loop still cooling"), "{label}: {cooling:?}");
+        assert_eq!(cooling.first(), Some(&"a held loop still settling"), "{label}: {cooling:?}");
         assert!(cooling.len() >= 3, "{label}: the cool-down spans several ordinary frames: {cooling:?}");
         assert!(poses.windows(2).any(|w| w[0] != w[1]), "{label}: the held pose moved while it cooled: {poses:?}");
         assert_ne!(*poses.last().unwrap(), held, "{label}: it cooled to rest");
@@ -562,6 +562,116 @@ fn reduced_motion_without_an_essential_loop_refuses_steps_while_anything_else_mo
     assert!(refused.len() >= 3, "the fade spans several frames ({})", refused.len());
     assert!(refused.iter().all(|r| *r == Err("not live")), "a window that didn't opt in refuses as it always did: {refused:?}");
     assert_eq!(rt.core_mut().loop_step_checked(frame), Err("no loop"));
+}
+
+/// A loop reduced motion holds, in a clipped track, with or without an essential spinner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HeldKind {
+    Scale,
+    Slide,
+    /// Played out: reduced motion lands it at its end pose.
+    FiniteSlide,
+    /// Held at its sweep's midpoint, which is outside the track's clip; at rest it is inside.
+    ClippedSlide,
+}
+
+#[derive(Clone, Copy)]
+struct Settle {
+    kind: HeldKind,
+    looping: bool,
+    spinner: bool,
+    fade: bool,
+}
+
+fn settle_view(s: &Settle, cx: &mut Cx<Settle>) -> El {
+    cx.reduced_motion(true);
+    let mut held = el().key("held").size(20.0, 8.0).fill(Color::WHITE);
+    if s.looping {
+        held = match s.kind {
+            HeldKind::Scale => held.looping(LoopSpec::scale(1.0, 0.0, 0.5, 1.0)),
+            HeldKind::Slide => held.looping(LoopSpec::slide(1.4, [0.0, 0.0], [2.0, 0.0])),
+            HeldKind::FiniteSlide => held.looping(LoopSpec::slide(0.5, [0.0, 0.0], [3.0, 0.0])).loop_times(2),
+            HeldKind::ClippedSlide => held.looping(LoopSpec::slide(1.4, [2.0, 0.0], [10.0, 0.0])),
+        };
+    }
+    let mut root = col().size(200.0, 120.0).gap(8.0).padding(12.0).fill(Color::BLACK);
+    if s.spinner { root = root.child(spinner(true)); }
+    root.child(el().key("track").size(100.0, 8.0).clip_soft(0.0).child(held))
+        .child(el().key("fade").size(20.0, 20.0).fill(Color::WHITE).opacity(if s.fade { 1.0 } else { 0.3 }))
+}
+
+fn near(a: [f32; 4], b: [f32; 4]) -> bool {
+    a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 0.01)
+}
+
+#[test]
+fn a_held_loop_its_element_drops_eases_to_rest_on_frames_of_its_own() {
+    for kind in [HeldKind::Scale, HeldKind::Slide, HeldKind::FiniteSlide, HeldKind::ClippedSlide] {
+        // No spinner; a spinner Rune paints and wakes for; a spinner Core Animation draws, which
+        // arms no wake at all. The cool-down may lean on none of them.
+        for (spinner, native) in [(false, false), (true, false), (true, true)] {
+            let label = format!("{kind:?} spinner={spinner} native={native}");
+            let make = |looping: bool| {
+                let mut rt = Runtime::new(Settle { kind, looping, spinner, fade: false }, settle_view, (200.0, 120.0), Env::new(true, 1.0));
+                rt.core_mut().paint.set_native_dot_cycles(native);
+                rt
+            };
+            let mut rested = make(false);
+            rested.frame(0.0);
+            let rest = el_rect(&rested, "held");
+
+            let mut rt = make(true);
+            assert!(!rt.frame(0.0), "{label}: held, nothing asks for display frames");
+            if native { assert_eq!(rt.core().paint.host_dot_cycles().len(), 1, "{label}: the spinner is offloaded"); }
+            let quiet = !spinner || native;
+            if quiet { assert_eq!(rt.wake_deadline(), None, "{label}: nothing wakes the window"); }
+            let held = el_rect(&rt, "held");
+            assert!(!near(held, rest), "{label}: the held pose is not the resting one: {held:?}");
+
+            rt.update(|s, _| s.looping = false);
+            let mut poses = vec![held];
+            while rt.frame(1.0 / 60.0) {
+                poses.push(el_rect(&rt, "held"));
+                assert!(poses.len() < 120, "{label}: it never rested: {poses:?}");
+            }
+            poses.push(el_rect(&rt, "held"));
+            let moved = poses.windows(2).filter(|w| !near(w[0], w[1])).count();
+            assert!(moved >= 5, "{label}: it eases to rest over frames it asks for ({moved} moves): {poses:?}");
+            assert!(near(*poses.last().unwrap(), rest), "{label}: it rests where an element without the loop sits: {poses:?}");
+            assert!(rt.instances.iter().any(|q| q.params[1] == KIND_RECT && near(q.rect, rest)), "{label}: and is drawn there");
+            if quiet { assert_eq!(rt.wake_deadline(), None, "{label}: rested, nothing wakes the window"); }
+            assert!(!rt.frame(0.5));
+            assert!(near(el_rect(&rt, "held"), rest), "{label}: it stays at rest");
+        }
+    }
+}
+
+#[test]
+fn an_essential_spinner_waits_out_an_opacity_fade_under_reduced_motion() {
+    let start = Settle { kind: HeldKind::Scale, looping: false, spinner: true, fade: false };
+    let mut rt = Runtime::new(start, settle_view, (200.0, 120.0), Env::new(true, 1.0));
+    assert!(!rt.frame(0.0));
+    for step in 0..3 {
+        let dt = until_wake(&rt);
+        checked_step(&mut rt, dt, &format!("before the fade, step {step}"));
+    }
+    // Reduced motion keeps opacity's short fade. Its track records no slot under reduced motion,
+    // so the spinner's step refuses for as long as it runs, and ordinary frames draw both.
+    rt.update(|s, _| s.fade = true);
+    assert!(rt.frame(1.0 / 60.0), "the fade runs");
+    let mut refused = Vec::new();
+    while rt.animating {
+        refused.push(rt.core_mut().loop_step_checked(1.0 / 60.0));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.core_mut().loop_checked(), None, "a refused step is never compared");
+        assert!(refused.len() < 120, "the fade never ended");
+    }
+    assert!(refused.len() >= 3, "the fade spans several frames ({})", refused.len());
+    assert!(refused.iter().all(|r| *r == Err("motion: a track")), "{refused:?}");
+    for step in 0..6 {
+        let dt = until_wake(&rt);
+        checked_step(&mut rt, dt, &format!("after the fade, step {step}"));
+    }
 }
 
 /// The motion audit's cells (`scripts/motion-audit/scenarios/essential-loops.sh`): essential
