@@ -1,0 +1,283 @@
+//! [`HostRuntime`]: a host window's runtime, either owned outright or sharing `S` with its
+//! peer windows through a [`SharedRuntime`].
+
+use super::*;
+
+/// Host-side runtime storage: either an owned, boxed [`Runtime<S>`] or a
+/// [`SharedRuntime<S>`] borrowing a shared [`SharedState<S>`].
+// `Owned` is boxed so the launch moves a pointer, not a runtime holding the app's state;
+// `Shared` holds no state, so its size doesn't depend on the app.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum HostRuntime<S: 'static> {
+    /// Boxed, so hosts move it as a pointer (`tooling::runtime_for_configured`).
+    Owned(Box<Runtime<S>>),
+    Shared(SharedRuntime<S>),
+    #[doc(hidden)]
+    Transitioning,
+}
+
+impl<S: 'static> From<Runtime<S>> for HostRuntime<S> {
+    fn from(rt: Runtime<S>) -> Self {
+        Self::Owned(Box::new(rt))
+    }
+}
+
+impl<S: 'static> HostRuntime<S> {
+    /// Installs `rt.state` into a late-bound `shared` slot (created by [`App::shared_window`])
+    /// and returns a [`HostRuntime::Shared`] subscribed with `waker`.
+    // The host's boxed runtime (`HostRuntime::Owned`), passed on as a pointer.
+    #[allow(clippy::boxed_local)]
+    pub(crate) fn from_owned_with_shared(
+        rt: Box<Runtime<S>>,
+        shared: Rc<SharedState<S>>,
+        waker: Waker,
+        defaults: SharedWindowDefaults,
+    ) -> Self {
+        let (core, state, poll, on_key, hooks) = rt.into_parts();
+        shared.install(state);
+        shared.set_defaults(defaults);
+        shared.set_turn_scope(hooks.turn_scope);
+        let peer = shared.subscribe(waker);
+        Self::Shared(SharedRuntime::new(core, shared, peer, poll, on_key, hooks))
+    }
+
+    /// Promotes an owned runtime to shared on demand and returns its [`SharedState<S>`].
+    pub(crate) fn promote_to_shared(
+        &mut self,
+        waker: Waker,
+        defaults: Option<&SharedWindowDefaults>,
+    ) -> Rc<SharedState<S>> {
+        match self {
+            Self::Shared(s) => Rc::clone(&s.shared),
+            Self::Owned(_) => {
+                let Self::Owned(rt) = std::mem::replace(self, Self::Transitioning) else {
+                    unreachable!()
+                };
+                let (core, state, poll, on_key, hooks) = rt.into_parts();
+                let shared = SharedState::new(state);
+                if let Some(d) = defaults {
+                    shared.set_defaults(d.clone());
+                }
+                shared.set_turn_scope(hooks.turn_scope);
+                let peer = shared.subscribe(waker);
+                *self = Self::Shared(SharedRuntime::new(core, Rc::clone(&shared), peer, poll, on_key, hooks));
+                shared
+            }
+            Self::Transitioning => unreachable!("HostRuntime::Transitioning is transient"),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_turn_scope(&mut self) -> Option<crate::app::TurnScope<S>> {
+        match self {
+            Self::Owned(rt) => rt.hooks.turn_scope.take(),
+            Self::Shared(rt) => rt.take_turn_scope(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_shared_turn_scope(&mut self, scope: crate::app::TurnScope<S>) {
+        if let Self::Shared(rt) = self {
+            rt.shared.set_turn_scope(Some(scope));
+        }
+    }
+
+    pub(crate) fn core(&self) -> &RuntimeCore {
+        match self {
+            Self::Owned(rt) => rt.core(),
+            Self::Shared(rt) => rt.core(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
+        match self {
+            Self::Owned(rt) => rt.core_mut(),
+            Self::Shared(rt) => rt.core_mut(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn is_shared_stale(&self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            Self::Shared(rt) => rt.is_shared_stale(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn sync_shared_revision(&mut self) -> bool {
+        match self {
+            Self::Owned(_) => false,
+            Self::Shared(rt) => rt.sync_shared_revision(),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+    pub(crate) fn update_peer_waker(&mut self, waker: Waker) {
+        if let Self::Shared(rt) = self {
+            rt.shared.update_peer_waker(rt.peer.id(), waker);
+        }
+    }
+
+    pub(crate) fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver)) {
+        match self {
+            Self::Owned(rt) => rt.with_scoped_driver(|core, driver| f(core, driver)),
+            Self::Shared(rt) => rt.with_driver(f),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn update(&mut self, f: impl FnOnce(&mut S, &mut Tx)) {
+        match self {
+            Self::Owned(rt) => rt.update(f),
+            Self::Shared(rt) => rt.update(f),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn update_if(&mut self, f: impl FnOnce(&mut S, &mut Tx) -> bool) -> bool {
+        match self {
+            Self::Owned(rt) => rt.update_if(f),
+            Self::Shared(rt) => rt.update_if(f),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn update_if_ordered(
+        &mut self,
+        f: impl FnOnce(&mut S, &mut Tx) -> bool,
+    ) -> (bool, Option<NonZeroU64>) {
+        match self {
+            Self::Owned(rt) => rt.update_if_ordered(f),
+            Self::Shared(rt) => rt.update_if_ordered(f),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(test, all(debug_assertions, not(target_os = "android")))))]
+    pub(crate) fn with_state_ref<R>(&self, f: impl FnOnce(&S) -> R) -> R {
+        match self {
+            Self::Owned(rt) => f(&rt.state),
+            Self::Shared(rt) => {
+                let state = rt.shared.borrow();
+                f(&*state)
+            }
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    pub(crate) fn with_scoped_state_ref<R>(&mut self, f: impl FnOnce(&S) -> R) -> R {
+        match self {
+            Self::Owned(rt) => rt.in_turn_scope(|rt| f(&rt.state)),
+            Self::Shared(rt) => rt.in_turn_scope(|rt| f(&*rt.shared.borrow())),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn with_state_mut<R>(&mut self, f: impl FnOnce(&mut S) -> R) -> R {
+        match self {
+            Self::Owned(rt) => f(&mut rt.state),
+            Self::Shared(rt) => {
+                let mut state = rt.shared.borrow_mut();
+                f(&mut *state)
+            }
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn text_idle_owed(&self) -> bool {
+        Tx::prepare_owed::<S>()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn text_idle_turn(&mut self) -> bool {
+        if Tx::prepare_owed::<S>() {
+            self.with_runtime_mut(Runtime::text_idle_turn)
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn with_runtime_mut<R>(&mut self, f: impl FnOnce(&mut Runtime<S>) -> R) -> R {
+        match self {
+            Self::Owned(rt) => rt.in_turn_scope(f),
+            Self::Shared(rt) => rt.with_runtime_temporarily(f),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    /// Drains any pending shared window opens queued through [`Tx::open_shared_window`] or
+    /// [`AppHandle::open_shared_window`], promoting this host to shared state if needed.
+    pub(crate) fn take_pending_shared_windows(
+        &mut self,
+        waker: Waker,
+        defaults: Option<&SharedWindowDefaults>,
+        from_handle: Vec<(SharedWindowSpec<S>, crate::WindowHandle)>,
+    ) -> Vec<crate::AnyWindowSpec> {
+        let from_tx = std::mem::take(&mut self.core_mut().host.pending_shared_windows);
+        if from_tx.is_empty() && from_handle.is_empty() {
+            return Vec::new();
+        }
+        let mut specs: Vec<(SharedWindowSpec<S>, crate::WindowHandle)> = from_handle;
+        for req in from_tx {
+            let Some(boxed) = req.take() else { continue };
+            match boxed.downcast::<(SharedWindowSpec<S>, crate::WindowHandle)>() {
+                Ok(pair) => specs.push(*pair),
+                Err(_) => {
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "rune: Tx::open_shared_window state type mismatch (expected {})",
+                        std::any::type_name::<S>()
+                    );
+                }
+            }
+        }
+        if specs.is_empty() {
+            return Vec::new();
+        }
+        let shared = self.promote_to_shared(waker, defaults);
+        specs
+            .into_iter()
+            .map(|(spec, handle)| crate::AnyWindowSpec::shared_secondary(spec, Rc::clone(&shared), handle))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_owned(&self) -> &Runtime<S> {
+        match self {
+            Self::Owned(rt) => rt,
+            Self::Shared(_) => panic!("expected owned Runtime<S>, found SharedRuntime<S>"),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn as_owned_mut(&mut self) -> &mut Runtime<S> {
+        match self {
+            Self::Owned(rt) => rt,
+            Self::Shared(_) => panic!("expected owned Runtime<S>, found SharedRuntime<S>"),
+            Self::Transitioning => unreachable!(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<S: 'static> std::ops::Deref for HostRuntime<S> {
+    type Target = Runtime<S>;
+    fn deref(&self) -> &Runtime<S> {
+        self.as_owned()
+    }
+}
+
+#[cfg(test)]
+impl<S: 'static> std::ops::DerefMut for HostRuntime<S> {
+    fn deref_mut(&mut self) -> &mut Runtime<S> {
+        self.as_owned_mut()
+    }
+}
