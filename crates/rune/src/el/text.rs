@@ -6,6 +6,8 @@ use crate::el::layout::{el_cold_setters, el_setter_pairs};
 
 mod pills;
 pub use pills::InputPress;
+#[cfg(test)]
+mod pills_preedit_tests;
 mod secret;
 pub use secret::{secret_edit_access, secret_edit_access_opt, secret_input};
 #[cfg(test)]

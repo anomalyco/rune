@@ -16,7 +16,7 @@ impl TextEdit {
             self.soft_breaks.clear();
             self.concealed.clear();
             self.replacements.clear();
-            self.plain_map.forget();
+            self.forget_display_maps();
             self.typing = Typing::Inherited;
             return;
         }

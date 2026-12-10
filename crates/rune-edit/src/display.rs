@@ -232,6 +232,23 @@ impl TextEdit {
         (spans, strikes, links, display_blocks)
     }
 
+    /// Map a model byte range `start..end` (in `self.text`) onto `self.display().0` byte ranges
+    /// using a pre-fetched `map` from [`Self::display_map_cow`], emitting each merged segment
+    /// without rebuilding the map or allocating a temporary `Vec`.
+    #[doc(hidden)]
+    pub fn for_each_display_range_in(
+        &self,
+        map: &DisplayMap,
+        start: usize,
+        end: usize,
+        emit: impl FnMut(u32, u32),
+    ) {
+        if self.is_masked() {
+            return;
+        }
+        Self::for_each_display_range(&self.text, map, start, end, emit);
+    }
+
     fn for_each_display_range(
         text: &str,
         map: &DisplayMap,
@@ -250,9 +267,7 @@ impl TextEdit {
         if map.is_identity() {
             emit(s as u32, e as u32);
         } else {
-            for (ds, de) in map.map_range(s, e) {
-                emit(ds, de);
-            }
+            map.for_each_mapped_range(s, e, emit);
         }
     }
 

@@ -124,6 +124,7 @@ impl TextEdit {
             let to = self.out_of_rule(self.focus, forward);
             self.anchor = to;
             self.focus = to;
+            self.composition.forget_display_map_if_stale(self.text.len(), self.range());
         }
     }
 }
