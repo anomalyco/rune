@@ -579,3 +579,202 @@ fn evictable_and_keeping_self_cover_resume_seeks_and_scroll_dwell() {
     assert_eq!(released_onscreen.len(), 1);
     assert!(Arc::ptr_eq(&released_onscreen[0], &onscreen.shared));
 }
+
+#[test]
+fn poster_job_keeps_stream_delegate_alive_past_metadata_reads() {
+    use crate::video::{ByteStream, MediaStream};
+
+    const LEAD_PAD: usize = 4 * 1024 * 1024;
+    const TRAIL_PAD: usize = 1024 * 1024;
+
+    fn shift_stco_offsets(buf: &mut [u8], delta: u32) -> usize {
+        let mut shifted = 0;
+        let mut off = 0;
+        while off + 8 <= buf.len() {
+            let size = u32::from_be_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            assert!(size >= 8 && off + size <= buf.len(), "valid MP4 box at {off}");
+            let kind = &buf[off + 4..off + 8];
+            if kind == b"stco" {
+                let count = u32::from_be_bytes(buf[off + 12..off + 16].try_into().unwrap()) as usize;
+                for i in 0..count {
+                    let pos = off + 16 + i * 4;
+                    let cur = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap());
+                    buf[pos..pos + 4].copy_from_slice(&(cur + delta).to_be_bytes());
+                    shifted += 1;
+                }
+            } else if matches!(kind, b"moov" | b"trak" | b"mdia" | b"minf" | b"stbl") {
+                shifted += shift_stco_offsets(&mut buf[off + 8..off + size], delta);
+            }
+            off += size;
+        }
+        shifted
+    }
+
+    struct PaddedMp4Stream {
+        head: Vec<u8>,
+        lead_free_header: [u8; 8],
+        mdat: Vec<u8>,
+        trail_free_header: [u8; 8],
+        mdat_reads: AtomicUsize,
+    }
+
+    impl PaddedMp4Stream {
+        fn total_len(&self) -> usize {
+            self.head.len() + LEAD_PAD + self.mdat.len() + TRAIL_PAD
+        }
+    }
+
+    impl ByteStream for PaddedMp4Stream {
+        fn len(&self) -> u64 {
+            self.total_len() as u64
+        }
+
+        fn mime(&self) -> &str {
+            "video/mp4"
+        }
+
+        fn ext(&self) -> &str {
+            "mp4"
+        }
+
+        fn read_at(&self, offset: u64, dst: &mut [u8]) -> std::io::Result<usize> {
+            let total = self.total_len();
+            let start = usize::try_from(offset).unwrap_or(usize::MAX).min(total);
+            if start >= total || dst.is_empty() {
+                return Ok(0);
+            }
+            let len = dst.len().min(total - start);
+            let end = start + len;
+            let mdat_start = self.head.len() + LEAD_PAD;
+            let mdat_end = mdat_start + self.mdat.len();
+            if end > mdat_start && start < mdat_end {
+                self.mdat_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            dst[..len].fill(0);
+            let overlay = |out: &mut [u8], region_start: usize, src: &[u8]| {
+                let ov_start = start.max(region_start);
+                let ov_end = end.min(region_start + src.len());
+                if ov_start < ov_end {
+                    out[ov_start - start..ov_end - start]
+                        .copy_from_slice(&src[ov_start - region_start..ov_end - region_start]);
+                }
+            };
+            overlay(&mut dst[..len], 0, &self.head);
+            overlay(&mut dst[..len], self.head.len(), &self.lead_free_header);
+            overlay(&mut dst[..len], mdat_start, &self.mdat);
+            overlay(&mut dst[..len], mdat_end, &self.trail_free_header);
+            Ok(len)
+        }
+    }
+
+    // Build a valid faststart MP4 whose `mdat` sits 4 MiB past `moov` (and 1 MiB before EOF),
+    // so AVFoundation's metadata probe never prefetches the video samples and `asset::image`
+    // requires the resource-loader delegate to stay alive after `asset::open` returns.
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
+    let raw = std::fs::read(&path).expect("read rgbw.mp4");
+    let mut mdat_offset = None;
+    let mut off = 0;
+    while off + 8 <= raw.len() {
+        let size = u32::from_be_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        assert!(size >= 8 && off + size <= raw.len(), "valid top-level MP4 box at {off}");
+        if &raw[off + 4..off + 8] == b"mdat" {
+            mdat_offset = Some(off);
+            break;
+        }
+        off += size;
+    }
+    let mdat_offset = mdat_offset.expect("rgbw.mp4 contains an mdat box");
+    let mut head = raw[..mdat_offset].to_vec();
+    let mdat = raw[mdat_offset..].to_vec();
+    assert!(shift_stco_offsets(&mut head, LEAD_PAD as u32) > 0, "rgbw.mp4 must have stco offsets");
+
+    let mut lead_free_header = [0u8; 8];
+    lead_free_header[..4].copy_from_slice(&(LEAD_PAD as u32).to_be_bytes());
+    lead_free_header[4..8].copy_from_slice(b"free");
+    let mut trail_free_header = [0u8; 8];
+    trail_free_header[..4].copy_from_slice(&(TRAIL_PAD as u32).to_be_bytes());
+    trail_free_header[4..8].copy_from_slice(b"free");
+
+    let byte_stream = Arc::new(PaddedMp4Stream {
+        head,
+        lead_free_header,
+        mdat,
+        trail_free_header,
+        mdat_reads: AtomicUsize::new(0),
+    });
+    let stream_weak = Arc::downgrade(&byte_stream);
+    let mdat_reads_stream = Arc::clone(&byte_stream);
+    let v = Player::stream(MediaStream::new(byte_stream));
+
+    let (posters, decoded) = {
+        let native = v.shared.native.lock().unwrap();
+        let mut slot = native.posters.lock().unwrap();
+        slot.want = Some((0.0, Attempt(1)));
+        slot.busy = true;
+        (native.posters.clone(), native.decoded.clone())
+    };
+
+    // After the first poster lands, queue a second poster at 0.5 s while the same worker job
+    // is still running, proving the retained generator + delegate serve subsequent seeks too.
+    let first_result: Arc<Mutex<Option<(Attempt, PosterDone)>>> = Arc::new(Mutex::new(None));
+    let first_result_ref = Arc::clone(&first_result);
+    let posters_ref = Arc::clone(&posters);
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        let mut first = first_result_ref.lock().unwrap();
+        if first.is_none() {
+            let mut slot = posters_ref.lock().unwrap();
+            *first = slot.done.take();
+            slot.want = Some((0.5, Attempt(2)));
+        }
+    }));
+    v.shared.wakes.lock().unwrap().push(Arc::downgrade(&wake));
+
+    run_poster_job(PosterJob {
+        posters: Arc::clone(&posters),
+        clip: Arc::downgrade(&v.shared),
+        source: v.shared.source.clone(),
+        headers: v.shared.headers.clone(),
+        kind: v.shared.kind,
+        decoded,
+    });
+
+    let (attempt1, res1) = first_result.lock().unwrap().take().expect("first poster decode landed");
+    assert_eq!(attempt1, Attempt(1));
+    let (frame1, meta1) = res1.expect("first MediaSource::Stream poster decode must succeed");
+    let (bf1, pts1) = frame1.expect("video poster must carry a decoded frame");
+    assert!(bf1.width > 0 && bf1.height > 0, "first poster must be non-empty");
+    assert!(pts1.abs() < 0.05, "first poster PTS near 0.0, got {pts1}");
+    assert!(meta1.size.is_some(), "video metadata must report dimensions");
+
+    let (attempt2, res2) = {
+        let mut slot = posters.lock().unwrap();
+        assert!(!slot.busy, "poster worker must clear busy flag when drained");
+        slot.done.take().expect("second poster decode landed")
+    };
+    assert_eq!(attempt2, Attempt(2));
+    let (frame2, _) = res2.expect("second MediaSource::Stream poster decode must succeed");
+    let (bf2, pts2) = frame2.expect("second video poster must carry a decoded frame");
+    assert!(bf2.width > 0 && bf2.height > 0, "second poster must be non-empty");
+    assert!((pts2 - 0.5).abs() < 0.05, "second poster PTS near 0.5, got {pts2}");
+    assert_ne!(bf1.planes[0], bf2.planes[0], "second poster must decode a distinct frame");
+
+    assert!(
+        mdat_reads_stream.mdat_reads.load(Ordering::SeqCst) > 0,
+        "poster decode must read mdat bytes past metadata through the resource-loader delegate"
+    );
+
+    // Drop every Rust handle to the stream and verify the AVFoundation generator + loader
+    // delegate released their `Arc<dyn ByteStream>` with no retain cycle or leak.
+    drop(mdat_reads_stream);
+    drop(v);
+    drop(wake);
+    let start = rune_core::time::now();
+    while stream_weak.strong_count() > 0 && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        stream_weak.strong_count(),
+        0,
+        "poster job must release the stream loader delegate with no retain cycle or leak"
+    );
+}

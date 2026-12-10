@@ -389,7 +389,9 @@ static POSTER_POOL: PosterPool<PosterJob> = PosterPool::new(MAX_POSTER_WORKERS);
 
 fn run_poster_job(job: PosterJob) {
     let PosterJob { posters, clip, source, headers, kind, decoded } = job;
-    let mut opened: Option<(Option<Retained<AVAssetImageGenerator>>, Meta)> = None;
+    // Keep the stream's resource-loader delegate alive until after `generator` drops (tuple
+    // fields drop in order), because `AVAssetResourceLoader` holds its delegate weakly.
+    let mut opened: Option<(Option<Retained<AVAssetImageGenerator>>, Meta, Option<stream::StreamHandle>)> = None;
     while let Some((at, attempt)) = {
         let mut slot = lock(&posters);
         let want = slot.want.take();
@@ -405,10 +407,12 @@ fn run_poster_job(job: PosterJob) {
         // AVFoundation autoreleases; this thread has no pool of its own.
         let result = objc2::rc::autoreleasepool(|_| {
             if opened.is_none() {
-                let (asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
-                opened = Some(((kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX))), meta));
+                let (mut asset, meta) = asset::open(&source, &headers, kind, &decoded)?;
+                let generator = (kind == Kind::Video).then(|| asset::generator(&asset, Some(POSTER_MAX)));
+                let stream = if generator.is_some() { asset.take_handle() } else { None };
+                opened = Some((generator, meta, stream));
             }
-            let (generator, meta) = opened.as_ref().unwrap();
+            let (generator, meta, _) = opened.as_ref().unwrap();
             let frame = match generator {
                 Some(g) => Some(asset::image(g, meta.frame_time(meta.frame_index(at)))?),
                 None => None,
