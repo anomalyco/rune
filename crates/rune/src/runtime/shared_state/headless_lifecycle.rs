@@ -520,6 +520,3 @@ mod on_ready_tests;
 #[cfg(test)]
 #[path = "headless_quit_cleanup_tests.rs"]
 mod quit_cleanup_tests;
-#[cfg(test)]
-#[path = "headless_lifecycle_tests.rs"]
-mod tests;

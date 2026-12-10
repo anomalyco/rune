@@ -409,6 +409,9 @@ name = "integration"
 name = "pixel_stability"
 
 [[test]]
+name = "public_api"
+
+[[test]]
 name = "alloc"
 
 [[test]]

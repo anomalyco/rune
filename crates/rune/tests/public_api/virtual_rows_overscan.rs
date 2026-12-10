@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::cell::Cell;
 
-use crate::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, memo, row, text};
+use rune::{Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, TextStyle, col, memo, row, text};
 
 const ROW_H: f32 = 22.0;
 const VIEW_H: f32 = 600.0;
