@@ -3,9 +3,9 @@
 
 use super::DmabufBuffer;
 use crate::native_surface::dmabuf_barrier::{
-    AccessMask, BarrierSpec, ExternalQueueFamily, ImageLayout, PipelineStage, ReadTarget,
-    TransferPhase,
+    BarrierSpec, ExternalQueueFamily, ReadTarget, TransferPhase,
 };
+use crate::native_surface::vk_sync_fd;
 use crate::native_surface::dmabuf_format::{
     self, BarrierAspects, BindingPlan, ImportMode, ImportPlan, MAX_DMABUF_PLANES, ModifierProps,
     RawModifierCandidate, VkFormatTag,
@@ -35,38 +35,8 @@ fn vk_format(tag: VkFormatTag) -> vk::Format {
     }
 }
 
-fn vk_layout(layout: ImageLayout) -> vk::ImageLayout {
-    match layout {
-        ImageLayout::General => vk::ImageLayout::GENERAL,
-        ImageLayout::TransferSrcOptimal => vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-        ImageLayout::ShaderReadOnlyOptimal => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-    }
-}
-
-fn vk_stage(stage: PipelineStage) -> vk::PipelineStageFlags {
-    match stage {
-        PipelineStage::TopOfPipe => vk::PipelineStageFlags::TOP_OF_PIPE,
-        PipelineStage::Transfer => vk::PipelineStageFlags::TRANSFER,
-        PipelineStage::BottomOfPipe => vk::PipelineStageFlags::BOTTOM_OF_PIPE,
-        PipelineStage::AllCommands => vk::PipelineStageFlags::ALL_COMMANDS,
-    }
-}
-
-fn vk_access(access: AccessMask) -> vk::AccessFlags {
-    match access {
-        AccessMask::None => vk::AccessFlags::empty(),
-        AccessMask::TransferRead => vk::AccessFlags::TRANSFER_READ,
-        AccessMask::ShaderRead => vk::AccessFlags::SHADER_READ,
-        AccessMask::MemoryWrite => vk::AccessFlags::MEMORY_WRITE,
-        AccessMask::MemoryReadWrite => {
-            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-        }
-    }
-}
-
 /// Encodes one `vkCmdPipelineBarrier` command buffer acquiring or releasing `images` between the
 /// external producer (`FOREIGN`/`EXTERNAL`) and `queue_family_index`.
-#[allow(unsafe_code)]
 pub(super) fn encode_barrier_cb(
     device: &wgpu::Device,
     phase: TransferPhase,
@@ -79,32 +49,13 @@ pub(super) fn encode_barrier_cb(
         return None;
     }
     let spec = BarrierSpec::plan_for(phase, target, external, queue_family_index);
-    let make = |image: vk::Image, aspect_mask: vk::ImageAspectFlags| {
-        vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk_access(spec.src_access))
-            .dst_access_mask(vk_access(spec.dst_access))
-            .old_layout(vk_layout(spec.old_layout))
-            .new_layout(vk_layout(spec.new_layout))
-            .src_queue_family_index(spec.src_queue_family)
-            .dst_queue_family_index(spec.dst_queue_family)
-            .image(image)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask,
-                base_mip_level: 0,
-                level_count: 1,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
-    };
-    let mut image_barriers = Vec::with_capacity(images.len());
+    let mut entries = Vec::with_capacity(images.len());
     for &(image, aspects) in images {
         match aspects {
-            BarrierAspects::Color => {
-                image_barriers.push(make(image, vk::ImageAspectFlags::COLOR));
-            }
+            BarrierAspects::Color => entries.push((image, vk::ImageAspectFlags::COLOR)),
             BarrierAspects::Biplanar => {
-                image_barriers.push(make(image, vk::ImageAspectFlags::PLANE_0));
-                image_barriers.push(make(image, vk::ImageAspectFlags::PLANE_1));
+                entries.push((image, vk::ImageAspectFlags::PLANE_0));
+                entries.push((image, vk::ImageAspectFlags::PLANE_1));
             }
         }
     }
@@ -117,35 +68,14 @@ pub(super) fn encode_barrier_cb(
     let label = match (phase, target) {
         (TransferPhase::Acquire, ReadTarget::TransferSrc) => "dmabuf copy acquire barrier",
         (TransferPhase::Release, ReadTarget::TransferSrc) => "dmabuf copy release barrier",
-        (TransferPhase::Acquire, ReadTarget::DirectSample) => "dmabuf sample acquire barrier",
-        (TransferPhase::Release, ReadTarget::DirectSample) => "dmabuf sample release barrier",
+        (TransferPhase::Acquire, ReadTarget::DirectSample | ReadTarget::ShaderRead) => {
+            "dmabuf sample acquire barrier"
+        }
+        (TransferPhase::Release, ReadTarget::DirectSample | ReadTarget::ShaderRead) => {
+            "dmabuf sample release barrier"
+        }
     };
-    let mut encoder = device
-        .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
-    // SAFETY: borrows the raw Vulkan device only to record `vkCmdPipelineBarrier`.
-    let hal_device = unsafe { device.as_hal::<Vulkan>() }?;
-    let mut recorded = false;
-    // SAFETY: `encoder` is fresh and used exclusively via `as_hal_mut`; we neither end nor
-    // destroy its `VkCommandBuffer`. Every image in `image_barriers` is a live `VkImage` on
-    // `hal_device` with matching usage, single mip/layer, and spec-valid aspect mask(s).
-    unsafe {
-        encoder.as_hal_mut::<Vulkan, _, _>(|hal_enc| {
-            if let Some(hal_enc) = hal_enc {
-                hal_device.raw_device().cmd_pipeline_barrier(
-                    hal_enc.raw_handle(),
-                    vk_stage(spec.src_stage),
-                    vk_stage(spec.dst_stage),
-                    vk::DependencyFlags::empty(),
-                    memory_barriers,
-                    &[],
-                    &image_barriers,
-                );
-                recorded = true;
-            }
-        });
-    }
-    drop(hal_device);
-    recorded.then(|| encoder.finish())
+    vk_sync_fd::encode_barrier_cb(device, label, spec, &entries)
 }
 
 /// Cached explicit DRM format modifiers supported by one Vulkan physical device.

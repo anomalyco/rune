@@ -252,7 +252,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(ExternalQueueFamily::Foreign.raw(), VK_QUEUE_FAMILY_FOREIGN_EXT);
     assert_eq!(ExternalQueueFamily::ExternalFallback.raw(), VK_QUEUE_FAMILY_EXTERNAL);
 
-    let acq_copy = AhbBarrierSpec::plan(
+    let acq_copy = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::TransferSrc,
         ExternalQueueFamily::Foreign,
@@ -268,7 +268,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(acq_copy.dst_queue_family, qfi);
     assert!(acq_copy.memory_barrier.is_none());
 
-    let rel_copy = AhbBarrierSpec::plan(
+    let rel_copy = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::TransferSrc,
         ExternalQueueFamily::Foreign,
@@ -280,7 +280,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(rel_copy.dst_queue_family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     assert!(rel_copy.memory_barrier.is_none());
 
-    let acq_ycbcr = AhbBarrierSpec::plan(
+    let acq_ycbcr = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::ShaderRead,
         ExternalQueueFamily::ExternalFallback,
@@ -297,7 +297,7 @@ fn barrier_plan_covers_foreign_external_and_transfer_vs_shader_read() {
     assert_eq!(mb.src_access, AccessMask::MemoryWrite);
     assert_eq!(mb.dst_access, AccessMask::ShaderRead);
 
-    let rel_ycbcr = AhbBarrierSpec::plan(
+    let rel_ycbcr = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::ShaderRead,
         ExternalQueueFamily::ExternalFallback,
@@ -436,7 +436,7 @@ fn plan_import_mode_prefers_direct_sample_and_falls_back_cleanly() {
 #[test]
 fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
     let qfi = 2;
-    let acq_foreign = AhbBarrierSpec::plan(
+    let acq_foreign = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::DirectSample,
         ExternalQueueFamily::Foreign,
@@ -452,7 +452,7 @@ fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
     assert_eq!(acq_foreign.dst_queue_family, qfi);
     assert!(acq_foreign.memory_barrier.is_none());
 
-    let rel_foreign = AhbBarrierSpec::plan(
+    let rel_foreign = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::DirectSample,
         ExternalQueueFamily::Foreign,
@@ -468,7 +468,7 @@ fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
     assert_eq!(rel_foreign.dst_queue_family, VK_QUEUE_FAMILY_FOREIGN_EXT);
     assert!(rel_foreign.memory_barrier.is_none());
 
-    let acq_ext = AhbBarrierSpec::plan(
+    let acq_ext = AhbBarrierSpec::plan_for(
         TransferPhase::Acquire,
         ReadTarget::DirectSample,
         ExternalQueueFamily::ExternalFallback,
@@ -481,7 +481,7 @@ fn direct_sample_barrier_plan_covers_foreign_and_external_fallback() {
         AccessMask::MemoryWrite
     );
 
-    let rel_ext = AhbBarrierSpec::plan(
+    let rel_ext = AhbBarrierSpec::plan_for(
         TransferPhase::Release,
         ReadTarget::DirectSample,
         ExternalQueueFamily::ExternalFallback,

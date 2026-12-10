@@ -14,6 +14,8 @@ fn access_valid_for_stage(stage: PipelineStage, access: AccessMask) -> bool {
         (PipelineStage::TopOfPipe | PipelineStage::BottomOfPipe, _) => false,
         (PipelineStage::Transfer, AccessMask::TransferRead) => true,
         (PipelineStage::Transfer, _) => false,
+        (PipelineStage::FragmentShader, AccessMask::ShaderRead) => true,
+        (PipelineStage::FragmentShader, _) => false,
         (PipelineStage::AllCommands, _) => true,
     }
 }

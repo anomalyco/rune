@@ -12,7 +12,7 @@ mod android_abi;
 mod android_tests;
 #[cfg(test)]
 mod completion_tests;
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "android", test))]
 mod dmabuf_barrier;
 #[cfg(test)]
 mod dmabuf_barrier_tests;
@@ -57,6 +57,8 @@ mod surface_tests;
 #[cfg(test)]
 mod transfer_tests;
 mod types;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod vk_sync_fd;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "windows/format.rs"]
 mod win_format;
