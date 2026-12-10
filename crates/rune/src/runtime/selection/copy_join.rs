@@ -28,28 +28,34 @@ impl CopyJoin {
     /// Adds `piece`, what bytes `range` of `spec` copy as. `beside`: it sits beside the last
     /// piece, as a table row's next cell does. `true` when `cap` bytes cut it short.
     pub(crate) fn push(&mut self, spec: &TextSpec, range: Range<usize>, piece: &str, beside: bool, cap: usize) -> bool {
-        let mut lead = String::new();
-        if self.pieces > 0 {
+        let (sep_tab, newlines) = if self.pieces > 0 {
             if beside {
-                lead.push('\t');
+                (true, 0usize)
             } else {
                 let want = usize::from(self.after.max(spec.cold.copy_breaks[0]).max(1));
                 let have = self.out.bytes().rev().take_while(|&b| b == b'\n').count();
-                lead.extend(std::iter::repeat_n('\n', want.saturating_sub(have)));
+                (false, want.saturating_sub(have))
             }
-        }
+        } else {
+            (false, 0)
+        };
         let prefix = spec.cold.copy_prefix.as_deref().filter(|_| from_start(spec, &range)).unwrap_or("");
         if self.pieces == 0 {
             self.first_prefix = prefix.len();
             self.first_whole = is_whole_copied(spec, &range);
         }
-        lead.push_str(prefix);
+        let lead_len = usize::from(sep_tab) + newlines + prefix.len();
         self.pieces += 1;
         self.after = spec.cold.copy_breaks[1];
-        if self.out.len() + lead.len() > cap {
+        if self.out.len() + lead_len > cap {
             return true;
         }
-        self.out.push_str(&lead);
+        if sep_tab {
+            self.out.push('\t');
+        } else if newlines > 0 {
+            self.out.extend(std::iter::repeat_n('\n', newlines));
+        }
+        self.out.push_str(prefix);
         if self.out.len() + piece.len() <= cap {
             self.out.push_str(piece);
             return false;

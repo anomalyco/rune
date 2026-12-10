@@ -249,7 +249,7 @@ impl RuntimeCore {
         if boxes.is_empty() {
             return None;
         }
-        boxes.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
         let bands = group_bands(&boxes);
         if let Some(j) = pick_band_text(&boxes, &bands, None, x, y) {
             return Some((j, self.text_index_at(j, x, y)?));

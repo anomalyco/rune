@@ -198,6 +198,7 @@ impl CoreSlot {
 impl std::ops::Deref for CoreSlot {
     type Target = RuntimeCore;
     #[inline(always)]
+    #[track_caller]
     fn deref(&self) -> &RuntimeCore {
         self.0.as_ref().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
@@ -205,6 +206,7 @@ impl std::ops::Deref for CoreSlot {
 
 impl std::ops::DerefMut for CoreSlot {
     #[inline(always)]
+    #[track_caller]
     fn deref_mut(&mut self) -> &mut RuntimeCore {
         self.0.as_mut().expect("shared runtime core is lent to a temporary Runtime<S>")
     }
@@ -258,6 +260,7 @@ impl<S: 'static> SharedRuntime<S> {
 
     /// The tree, the shared state, and the hooks a driver needs, borrowed at once.
     #[inline(always)]
+    #[track_caller]
     fn parts_mut(&mut self) -> (&mut RuntimeCore, RefMut<'_, S>, &mut RuntimeHooks<S>) {
         let core = &mut *self.core;
         let hooks = self.hooks.as_mut().expect("shared runtime hooks are lent to a temporary Runtime<S>");

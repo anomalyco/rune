@@ -23,15 +23,15 @@ struct ResolvedVirtualEnds {
     inner_selection_copy: bool,
 }
 
-fn relative_path(path: &str, base: Option<&str>) -> String {
+fn relative_path(path: &str, base: Option<&str>) -> Box<str> {
     match base {
-        Some(b) if b == path => String::new(),
+        Some(b) if b == path => Box::<str>::from(""),
         Some(b) => path
             .strip_prefix(b)
             .and_then(|p| p.strip_prefix('/'))
             .unwrap_or(path)
-            .to_owned(),
-        None => path.to_owned(),
+            .into(),
+        None => path.into(),
     }
 }
 
@@ -78,14 +78,14 @@ impl RuntimeCore {
                     .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some()));
             let start = VirtualDocumentEndpoint {
                 row_index: va.row_index,
-                row_key: va.row_key.clone(),
-                child_path: va.rel_path.clone(),
+                row_key: va.row_key.as_str().into(),
+                child_path: va.rel_path.as_str().into(),
                 byte_offset: a,
             };
             let end = VirtualDocumentEndpoint {
                 row_index: va.row_index,
-                row_key: va.row_key,
-                child_path: va.rel_path,
+                row_key: va.row_key.into_boxed_str(),
+                child_path: va.rel_path.into_boxed_str(),
                 byte_offset: b,
             };
             return Some(ResolvedVirtualEnds {
@@ -122,14 +122,14 @@ impl RuntimeCore {
                 .any(|p| self.tree.nodes[p].handlers.selection_copy.is_some() && self.tree.is_descendant(i1, p)));
         let start = VirtualDocumentEndpoint {
             row_index: va.row_index,
-            row_key: va.row_key,
-            child_path: va.rel_path,
+            row_key: va.row_key.into_boxed_str(),
+            child_path: va.rel_path.into_boxed_str(),
             byte_offset: first_byte,
         };
         let end = VirtualDocumentEndpoint {
             row_index: vb.row_index,
-            row_key: vb.row_key,
-            child_path: vb.rel_path,
+            row_key: vb.row_key.into_boxed_str(),
+            child_path: vb.rel_path.into_boxed_str(),
             byte_offset: last_byte,
         };
         Some(ResolvedVirtualEnds {
@@ -334,7 +334,7 @@ impl RuntimeCore {
             start: resolved.start,
             end: resolved.end,
             backward: resolved.backward,
-            list_path: resolved.list_path,
+            list_path: resolved.list_path.into_boxed_str(),
         }))
     }
 }

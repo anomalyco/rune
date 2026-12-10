@@ -47,7 +47,7 @@ pub(crate) enum Seeded {
     No,
     /// Offered, for the first commit to take.
     #[cfg(not(target_arch = "wasm32"))]
-    Offered(LayoutSeed),
+    Offered(Box<LayoutSeed>),
     /// The first view is given its rects; layout hasn't checked them yet.
     #[cfg(not(target_arch = "wasm32"))]
     Given,
@@ -55,6 +55,9 @@ pub(crate) enum Seeded {
     #[cfg(not(target_arch = "wasm32"))]
     Checked,
 }
+
+#[cfg(all(not(target_arch = "wasm32"), target_pointer_width = "64"))]
+const _: () = assert!(std::mem::size_of::<Seeded>() <= 16);
 
 impl RuntimeCore {
     /// What the view's layout reads resolve to now, for [`Self::offer_layout_seed`] at the next
@@ -64,7 +67,7 @@ impl RuntimeCore {
         if seen.is_empty() { return None; }
         let mut rects: Vec<_> = seen.rects.iter().filter(|(k, _)| k.as_str() != SELECTION).map(|(k, r)| (k.clone(), *r)).collect();
         if rects.is_empty() { return None; }
-        rects.sort_by(|a, b| a.0.cmp(&b.0));
+        rects.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Some(LayoutSeed { viewport: [self.viewport.0, self.viewport.1], scale: self.env.scale, zoom: self.host.zoom(), rects })
     }
 
@@ -81,7 +84,7 @@ impl RuntimeCore {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn offer_layout_seed(&mut self, seed: LayoutSeed) {
         if self.commit.commits == 0 && matches!(self.commit.layout_seen.seeded, Seeded::No | Seeded::Offered(_)) {
-            self.commit.layout_seen.seeded = Seeded::Offered(seed);
+            self.commit.layout_seen.seeded = Seeded::Offered(Box::new(seed));
         }
     }
 

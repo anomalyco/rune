@@ -80,41 +80,47 @@ pub struct TouchSelectionSnapshot {
 pub(in crate::runtime) enum HandleDrag {
     #[default]
     Idle,
-    /// Dragging a handle on focused `text_input` at `path`.
-    Field {
-        path: String,
-        handle: Handle,
-        /// Fixed opposite byte offset (`End` when dragging `Start`, `Start` when dragging `End`).
-        fixed: usize,
-        /// Last drag point in view points (fed to `edge_scroll`).
-        pos: (f32, f32),
-    },
+    /// Dragging a handle on focused `text_input` at `(path, handle, fixed, pos)`.
+    Field(Box<(Box<str>, Handle, usize, (f32, f32))>),
     /// Dragging `Start` or `End` of an `El::selectable` selection.
     Selectable { handle: Handle, pos: (f32, f32) },
     /// Host-driven handle drag inside `group_path`: pumps `edge_scroll` without mutating selection.
-    Host { group_path: String, pos: (f32, f32) },
+    Host(Box<(Box<str>, (f32, f32))>),
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HandleDrag>() <= 16);
+
 impl HandleDrag {
+    #[inline]
+    fn field(path: &str, handle: Handle, fixed: usize, pos: (f32, f32)) -> Self {
+        Self::Field(Box::new((path.into(), handle, fixed, pos)))
+    }
+    #[inline]
+    pub(in crate::runtime) fn host(group_path: &str, pos: (f32, f32)) -> Self {
+        Self::Host(Box::new((group_path.into(), pos)))
+    }
     #[inline]
     pub(in crate::runtime) fn is_active(&self) -> bool { !matches!(self, Self::Idle) }
     #[inline]
     pub(in crate::runtime) fn pos(&self) -> Option<(f32, f32)> {
-        match *self {
+        match self {
             Self::Idle => None,
-            Self::Field { pos, .. } | Self::Selectable { pos, .. } | Self::Host { pos, .. } => Some(pos),
+            Self::Field(f) => Some(f.3),
+            Self::Selectable { pos, .. } => Some(*pos),
+            Self::Host(h) => Some(h.1),
         }
     }
     #[inline]
     pub(in crate::runtime) fn field_path(&self) -> Option<&str> {
-        match self { Self::Field { path, .. } => Some(path.as_str()), _ => None }
+        match self { Self::Field(f) => Some(f.0.as_ref()), _ => None }
     }
     #[inline]
     pub(in crate::runtime) fn host_group_path(&self) -> Option<&str> {
-        match self { Self::Host { group_path, .. } => Some(group_path.as_str()), _ => None }
+        match self { Self::Host(h) => Some(h.0.as_ref()), _ => None }
     }
     #[inline]
-    pub(in crate::runtime) fn is_host(&self) -> bool { matches!(self, Self::Host { .. }) }
+    pub(in crate::runtime) fn is_host(&self) -> bool { matches!(self, Self::Host(_)) }
     #[inline]
     pub(in crate::runtime) fn is_selectable(&self) -> bool { matches!(self, Self::Selectable { .. }) }
 }
@@ -448,15 +454,15 @@ impl RuntimeCore {
             let path = self.tree.nodes[i].path.clone();
             match handle {
                 Handle::Caret if !read_only => {
-                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Caret, fixed: 0, pos };
+                    self.edit.handle_drag = HandleDrag::field(path.as_str(), Handle::Caret, 0, pos);
                     return true;
                 }
                 Handle::Start if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::Start, fixed: b, pos };
+                    self.edit.handle_drag = HandleDrag::field(path.as_str(), Handle::Start, b, pos);
                     return true;
                 }
                 Handle::End if a < b => {
-                    self.edit.handle_drag = HandleDrag::Field { path: path.to_string(), handle: Handle::End, fixed: a, pos };
+                    self.edit.handle_drag = HandleDrag::field(path.as_str(), Handle::End, a, pos);
                     return true;
                 }
                 _ => {}
@@ -519,11 +525,12 @@ impl RuntimeCore {
         let zoom = self.host.zoom.k.max(1e-4);
         let (x, y) = (window_x / zoom, window_y / zoom);
         match &mut self.edit.handle_drag {
-            HandleDrag::Idle | HandleDrag::Host { .. } => return false,
-            HandleDrag::Field { pos, .. } | HandleDrag::Selectable { pos, .. } => *pos = (x, y),
+            HandleDrag::Idle | HandleDrag::Host(_) => return false,
+            HandleDrag::Field(f) => f.3 = (x, y),
+            HandleDrag::Selectable { pos, .. } => *pos = (x, y),
         }
         let changed = match &self.edit.handle_drag {
-            HandleDrag::Field { .. } => self.drag_field_handle_view(app, x, y),
+            HandleDrag::Field(_) => self.drag_field_handle_view(app, x, y),
             HandleDrag::Selectable { .. } => {
                 let changed = self.drag_selectable_handle_view(x, y);
                 if changed {
@@ -533,7 +540,7 @@ impl RuntimeCore {
                 }
                 changed
             }
-            HandleDrag::Idle | HandleDrag::Host { .. } => false,
+            HandleDrag::Idle | HandleDrag::Host(_) => false,
         };
         self.edge_scroll_moved(x, y);
         changed
@@ -541,7 +548,7 @@ impl RuntimeCore {
 
     /// Releases any grabbed selection handle and stops edge scroll.
     pub(crate) fn touch_handle_release(&mut self) {
-        if matches!(self.edit.handle_drag, HandleDrag::Field { handle: Handle::Caret, .. }) {
+        if matches!(&self.edit.handle_drag, HandleDrag::Field(f) if f.1 == Handle::Caret) {
             self.edit.bump_touch_selection_rev();
         }
         self.edit.handle_drag = HandleDrag::Idle;
@@ -555,14 +562,12 @@ impl RuntimeCore {
         x: f32,
         y: f32,
     ) -> bool {
-        let HandleDrag::Field { path, handle, fixed, .. } = self.edit.handle_drag.clone() else {
-            return false;
+        let (handle, fixed, live_i) = {
+            let HandleDrag::Field(f) = &self.edit.handle_drag else { return false };
+            let live_i = (self.kbd.focus.path() == Some(f.0.as_ref())).then(|| self.live(&f.0)).flatten();
+            (f.1, f.2, live_i)
         };
-        if self.kbd.focus.path() != Some(path.as_str()) {
-            self.touch_handle_release();
-            return false;
-        }
-        let Some(i) = self.live(&path) else {
+        let Some(i) = live_i else {
             self.touch_handle_release();
             return false;
         };

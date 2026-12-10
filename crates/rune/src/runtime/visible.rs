@@ -238,7 +238,7 @@ impl RuntimeCore {
             },
             None => (None, None),
         };
-        layout_read::reports::VisibleInput { drawn, clip, opaque, root_drawn, inter_clip }
+        layout_read::reports::VisibleInput::new(drawn, clip, opaque, root_drawn, inter_clip)
     }
 
     /// Queues `on_visible` and `on_intersection` for elements whose visibility state or crossed

@@ -291,6 +291,7 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
+    #[track_caller]
     pub(in crate::runtime) fn content_of(&self, i: usize) -> &str {
         self.tree.nodes[i].text().map_or("", |t| t.content_str())
     }
@@ -603,7 +604,7 @@ impl RuntimeCore {
     pub(in crate::runtime) fn group_point(&self, g: usize, anchor: virtual_selection::EndRef, x: f32, y: f32) -> Option<(usize, usize)> {
         use virtual_selection::EndRef;
         let mut boxes: Vec<_> = self.group_texts(g).into_iter().filter_map(|j| Some((j, self.shown_box(j)?))).collect();
-        boxes.sort_by(|a, b| a.1[1].total_cmp(&b.1[1]));
+        boxes.sort_unstable_by(|a, b| a.1[1].total_cmp(&b.1[1]).then_with(|| a.0.cmp(&b.0)));
         let bands = group_bands(&boxes);
         let anchor_node = match anchor { EndRef::Mounted(i) => Some(i), EndRef::Offscreen(..) => None };
         if let Some(j) = pick_band_text(&boxes, &bands, anchor_node, x, y) {

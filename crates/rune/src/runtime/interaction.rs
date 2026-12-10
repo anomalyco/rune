@@ -1,6 +1,5 @@
 //! The runtime's side of interaction timing (`tooling::interaction`): naming the route and
 //! control each input action reached, and finishing a timed frame once its host submits it.
-use std::cmp::Reverse;
 use std::sync::Arc;
 
 use super::*;
@@ -49,7 +48,7 @@ impl types::TreeState {
             }
         }
         let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
-        top.sort_by_key(|&i| Reverse(count[i]));
+        top.sort_unstable_by(|&a, &b| count[b].cmp(&count[a]).then_with(|| a.cmp(&b)));
         top.truncate(3);
         top.into_iter().map(|i| (label(&self.nodes[i].path), count[i])).collect()
     }
