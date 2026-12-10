@@ -356,7 +356,7 @@ impl Importer {
     }
 
     fn flush_batch(&mut self, queue: Option<&wgpu::Queue>) -> Vec<(usize, String)> {
-        let queue = queue.or(self.queue.as_ref());
+        let queue = queue.cloned().or_else(|| self.queue.clone());
         let encoder = self.pending_copy.take();
         let waits = std::mem::take(&mut self.pending_waits);
         let mut retired = std::mem::take(&mut self.pending_retire);
@@ -366,7 +366,7 @@ impl Importer {
         let mut errors = Vec::new();
         let mut submitted_retire = false;
         if let Some(encoder) = encoder {
-            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue, waits);
+            let (waited_named, wait_errs) = acquire::issue_queue_waits(queue.as_ref(), waits);
             errors.extend(wait_errs);
             for (s, n, f) in waited_named {
                 self.mark_fence_signaled(s, acquire::FenceRole::Acquire, &n, f, &mut retired);
@@ -379,7 +379,7 @@ impl Importer {
                 });
                 submitted_retire = true;
             }
-            if let Some(queue) = queue {
+            if let Some(queue) = queue.as_ref() {
                 queue.submit([encoder.finish()]);
                 #[cfg(test)]
                 {
@@ -389,7 +389,7 @@ impl Importer {
         } else {
             drop((waits, releases, leases));
             if !retired.is_empty() {
-                submitted_retire = retire_fences_on(&self.device, queue, retired);
+                submitted_retire = retire_fences_on(&self.device, queue.as_ref(), retired);
                 #[cfg(test)]
                 if submitted_retire {
                     self.submits += 1;
@@ -402,7 +402,7 @@ impl Importer {
         let mut post_signal_retire = Vec::new();
         if !signals.is_empty() {
             // SAFETY: the raw queue only gets Signal calls, ordered after work wgpu already submitted.
-            let raw_queue = queue.and_then(|q| unsafe { q.as_hal::<Dx12>() });
+            let raw_queue = queue.as_ref().and_then(|q| unsafe { q.as_hal::<Dx12>() });
             for sig in signals {
                 let Some(hal) = raw_queue.as_ref() else {
                     errors.push((sig.surface, "shared textures need wgpu's D3D12 backend".into()));
@@ -424,7 +424,9 @@ impl Importer {
                 );
             }
         }
-        if !post_signal_retire.is_empty() && retire_fences_on(&self.device, queue, post_signal_retire) {
+        if !post_signal_retire.is_empty()
+            && retire_fences_on(&self.device, queue.as_ref(), post_signal_retire)
+        {
             self.needs_poll = true;
             #[cfg(test)]
             {
@@ -437,8 +439,6 @@ impl Importer {
     fn forget_gone_planes(&mut self) {
         self.planes.retain(|(_, live, _)| live.strong_count() > 0);
     }
-
-
 
     fn next_import_gen(&mut self, surface: usize) -> u64 {
         if let Some((_, count)) = self.import_counts.iter_mut().find(|(s, _)| *s == surface) {
