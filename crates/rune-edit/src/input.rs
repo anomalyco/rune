@@ -6,6 +6,9 @@ use rune_text::{Flow, Ink, TextFlow};
 use super::*;
 use crate::display_map::{TransformShift, push_transform_shift};
 
+mod motion;
+mod paste;
+
 pub(super) fn str_line_edge(s: &str, at: usize, end: bool) -> usize {
     if end {
         s[at..].find('\n').map_or(s.len(), |i| at + i)
@@ -437,75 +440,6 @@ impl TextEdit {
         self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
     }
 
-    /// Where Left (Right when `right`) moves the caret, by a character or a `word`, when the
-    /// text moves visually (`CaretMotion`): across the line as it's drawn, and at the line's
-    /// edge on the way its paragraph runs, so Left leaves a right-to-left line forward. `None`
-    /// when it moves by the logical order.
-    fn visual_step_on(&self, layout: Option<TextFlow<'_>>, right: bool, word: bool, platform: KeyPlatform) -> Option<(usize, parley::Affinity)> {
-        use super::caret_motion::{Arrow, Landing, visual_in};
-        let arrow = match (right, word) {
-            (false, false) => Arrow::Left,
-            (true, false) => Arrow::Right,
-            (false, true) => Arrow::WordLeft,
-            (true, true) => Arrow::WordRight,
-        };
-        let l = layout?;
-        let hidden = self.is_masked();
-        let cur_disp = self.display_index(self.focus);
-        let (landing, flow) = visual_in(l, cur_disp, self.affinity, arrow, hidden)?;
-        Some(match landing {
-            // Off macOS a word forward goes on past the spaces after it, as Chromium's lands at the
-            // next word's start: to the right where the text runs left to right (Ctrl+Right), to
-            // the left where it runs right to left (Ctrl+Left).
-            Landing::At(mut j, mut side) if word && !platform.mac() => {
-                let step = if right { Arrow::Right } else { Arrow::Left };
-                while super::caret_motion::space_ahead(l, j, side, right)
-                    && let Some((Landing::At(k, s), _)) = visual_in(l, j, side, step, hidden)
-                {
-                    (j, side) = (k, s);
-                }
-                (self.model_index_stepping(j, j >= cur_disp), side)
-            }
-            Landing::At(j, side) => (self.model_index_stepping(j, j >= cur_disp), side),
-            Landing::Edge => {
-                let forward = right == (flow == Flow::Ltr);
-                let i = match (forward, word) {
-                    (true, false) => self.next_visible_char(self.focus),
-                    (true, true) => self.next_word_on(self.focus, platform),
-                    (false, false) => self.prev_visible_char(self.focus),
-                    (false, true) => self.prev_word(self.focus),
-                };
-                (i, parley::Affinity::Downstream)
-            }
-        })
-    }
-
-    /// Target byte offset for `Key::Home` (`!end`) or `Key::End` (`end`) with modifiers `m` on
-    /// `macos`: document start/end by default on macOS, or visual line start/end when
-    /// `line_home_end` is enabled and neither Cmd nor Ctrl is held.
-    pub(crate) fn home_end_target(&self, layout: Option<TextFlow<'_>>, end: bool, m: Mods, macos: bool) -> usize {
-        if super::caret_motion::home_end_is_doc(m, macos, self.line_home_end) {
-            if end { self.text.len() } else { 0 }
-        } else {
-            self.line_edge(layout, end)
-        }
-    }
-
-    pub(super) fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
-        if self.is_masked() {
-            return if end { self.text.len() } else { 0 };
-        }
-        if let Some(l) = layout {
-            return self.model_index(l.line_edge(self.display_index(self.focus), end));
-        }
-        if self.has_display_transforms() {
-            let disp = self.display_plain();
-            let d = self.transform_model_to_display(self.focus);
-            return self.transform_display_to_model(str_line_edge(&disp, d, end));
-        }
-        str_line_edge(&self.text, self.focus, end)
-    }
-
     pub fn ime(&mut self, ev: &Ime) -> EditOutcome {
         if self.secure { self.cancel_composition(); return EditOutcome::default(); }
         self.sync_invariants();
@@ -541,146 +475,6 @@ impl TextEdit {
     #[doc(hidden)]
     pub fn insert_user(&mut self, s: &str) {
         self.insert_with(s, EditKind::Other, EditOrigin::User);
-    }
-
-    pub fn paste(&mut self, s: &str) -> EditOutcome {
-        self.normalize_hidden_selection();
-        let s = self.sanitize(s);
-        if !self.secondary.is_empty() && !self.secure {
-            self.multi_paste(&s);
-        } else {
-            self.replace_with_origin(self.range(), &s, EditKind::Other, EditOrigin::User);
-        }
-        EditOutcome::default()
-    }
-
-    /// Paste rich HTML (`html`) with plain-text fallback (`plain`) into `self` at the current
-    /// selection, recorded as a single undo step. Does not touch the OS clipboard. A plain field,
-    /// or HTML with no marks or blocks this model keeps, pastes `plain` instead. Pills
-    /// (`<span data-pill="id">`) paste as their plain labels: a field restores them only from
-    /// its app's own copies, and an app's paste hook can with
-    /// [`paste_html_with_pills`](Self::paste_html_with_pills).
-    pub fn paste_html(&mut self, html_str: &str, plain: &str) -> EditOutcome {
-        self.paste_rich(html_str, plain, false)
-    }
-
-    /// [`paste_html`](Self::paste_html), keeping the HTML's [`Mark::Pill`]s.
-    pub fn paste_html_with_pills(&mut self, html_str: &str, plain: &str) -> EditOutcome {
-        self.paste_rich(html_str, plain, true)
-    }
-
-    fn paste_rich(&mut self, html_str: &str, plain: &str, pills: bool) -> EditOutcome {
-        // A field with a limit takes the plain text, cut to fit (`replace`).
-        if self.secure || html_str.trim().is_empty() || self.active_budget(EditOrigin::User).is_some() {
-            return self.paste(plain);
-        }
-        let mut frag = html::parse_html(html_str).rich();
-        if !pills {
-            frag.marks.retain(|m| !m.mark.is_pill());
-        }
-        // HTML with no formatting this field keeps (such as layout-only markup, or a code
-        // editor's copy on a field that has not opted into colour) would collapse plain
-        // whitespace for nothing.
-        let frag = self.keep_allowed(frag);
-        let has_rule = frag.blocks.contains(Block::Rule);
-        let unformatted = frag.marks.is_empty() && frag.blocks.is_empty();
-        if !plain.is_empty() && ((frag.text.is_empty() && !has_rule) || unformatted) {
-            return self.paste(plain);
-        }
-        let fallback = if plain.is_empty() { frag.text.as_str() } else { plain };
-        if !self.rich {
-            return self.paste(fallback);
-        }
-        self.sync_invariants();
-        // A code block takes the plain text, whose whitespace HTML would have collapsed.
-        if !self.is_single_line() {
-            let (a, _) = self.range();
-            if !self.blocks.is_empty() && self.blocks.get(self.line_of_byte(a)) == Block::Code {
-                return self.paste(fallback);
-            }
-        }
-        // The paste replaces one range at the primary caret: extra carets would be left
-        // pointing at text it never went into.
-        self.clear_extra_carets();
-        self.break_history_group();
-        let before = self.snapshot();
-        let (a, b) = self.range();
-
-        if self.is_single_line() {
-            // Single-line field: strip line breaks from `frag.text` while keeping inline marks.
-            // Offsets move only past dropped runs, so a paste with no marks or nothing dropped
-            // maps them without a table.
-            let mut clean = String::with_capacity(frag.text.len());
-            let mut runs = 0;
-            flatten_line(&frag.text, Some(&mut clean), |_, _| runs += 1);
-            let runs = if runs == 0 || frag.marks.is_empty() {
-                Vec::new()
-            } else {
-                flat_runs(&frag.text, runs)
-            };
-            self.apply_text_and_attr_replace((a, b), &clean, &[], None, false);
-            self.marks.extend_from_iter(frag.marks.iter().filter_map(|m| {
-                let s_idx = a + flat_offset(&frag.text, &runs, m.start);
-                let e_idx = a + flat_offset(&frag.text, &runs, m.end);
-                (s_idx < e_idx).then(|| MarkRange { start: s_idx, end: e_idx, mark: m.mark.clone() })
-            }));
-            self.typing = Typing::Inherited;
-            self.normalize_marks();
-            self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: a, del: b - a, ins: clean.len() }]);
-            return EditOutcome::default();
-        }
-
-        let mut shifts = Vec::with_capacity(3);
-        if a < b {
-            self.apply_text_and_attr_replace((a, b), "", &[], None, false);
-            shifts.push(TransformShift { at: a, del: b - a, ins: 0 });
-        }
-        let ins_at = a;
-        let line_idx = self.line_of_byte(ins_at);
-        let line_range = self.line_range(line_idx);
-        let line_was_empty = line_range.is_empty();
-        let orig_block = self.blocks.get(line_idx);
-
-        self.apply_text_and_attr_replace((ins_at, ins_at), &frag.text, &[], None, false);
-        push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: frag.text.len() });
-
-        // Apply `frag.blocks` and `frag.soft_breaks`.
-        let frag_lines = 1 + count_newlines(frag.text.as_bytes());
-        let first_frag_blk = frag.blocks.get(0);
-        if frag_lines == 1 {
-            if first_frag_blk == Block::Rule && !line_was_empty {
-                let (nl, rule_line, next_blk) = if ins_at == line_range.start {
-                    ("\n", line_idx, orig_block)
-                } else {
-                    ("\n\n", line_idx + 1, Block::Paragraph)
-                };
-                self.apply_text_and_attr_replace((ins_at, ins_at), nl, &[], Some(next_blk), false);
-                push_transform_shift(&mut shifts, TransformShift { at: ins_at, del: 0, ins: nl.len() });
-                self.blocks.set(rule_line, Block::Rule);
-            } else if line_was_empty && orig_block == Block::Paragraph && first_frag_blk != Block::Paragraph {
-                self.blocks.set(line_idx, first_frag_blk);
-            }
-        } else if frag_lines > 1 {
-            if (line_was_empty || ins_at == line_range.start) && orig_block == Block::Paragraph {
-                self.blocks.set(line_idx, first_frag_blk);
-            }
-            self.blocks.overlay_from(line_idx + 1, &frag.blocks, 1, frag_lines);
-            self.soft_breaks.extend_from_iter(frag.soft_breaks.iter().filter_map(|&sb| {
-                let target = line_idx + sb as usize;
-                (target > 0).then_some(target as u32)
-            }));
-        }
-
-        // Add `frag.marks` shifted by `ins_at`.
-        self.marks.extend_from_iter(frag.marks.iter().map(|m| MarkRange {
-            start: ins_at + m.start,
-            end: ins_at + m.end,
-            mark: m.mark.clone(),
-        }));
-        self.typing = Typing::Inherited;
-        self.sync_invariants();
-        self.record_change_with_shifts(before, EditKind::Other, &shifts);
-        EditOutcome::default()
     }
 
     fn enter_single_caret(&mut self, m: Mods, newline_in_paragraph: bool) -> bool {
