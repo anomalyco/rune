@@ -201,7 +201,7 @@ impl RuntimeCore {
         if self.tree.has_above { self.tree.prepare_key_index(self.commit.commit_gen(), 0); }
 
         let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order(&self.tree, &self.scene, flying);
+        let tree_order = self.paint.needs_tree_order();
         self.paint.fast.begin_build(tree_order);
         self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         let active_cache: Option<ActiveCache> = None;

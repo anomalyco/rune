@@ -95,6 +95,9 @@ pub(crate) struct TreeState {
     /// Compact per-commit input-routing node indices built during `refresh_node_flags`, so
     /// key/overlay/textbox/modal queries stay O(K) instead of scanning `0..nodes.len()`.
     pub(in crate::runtime) input_indices: InputIndices,
+    /// Sibling paint-order anchors (`exiting_id -> before_id`) for exiting roots that stood
+    /// before a surviving sibling of the same parent. Empty when no exiting node is anchored.
+    pub(in crate::runtime) exit_slots: HashMap<NodeId, NodeId>,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
 }
@@ -342,6 +345,7 @@ impl TreeState {
             lists: Default::default(),
             versioned_shape_nodes: Vec::new(),
             input_indices: InputIndices::default(),
+            exit_slots: HashMap::default(),
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
         }
     }
@@ -467,6 +471,7 @@ impl TreeState {
             .saturating_add(self.input_indices.retained_bytes())
             .saturating_add(self.node_index.retained_bytes())
             .saturating_add(map_cap_bytes(&self.path_ids))
+            .saturating_add(map_cap_bytes(&self.exit_slots))
             .saturating_add(self.key_index.retained_bytes())
     }
 
@@ -611,6 +616,36 @@ impl TreeState {
     #[inline]
     pub(in crate::runtime) fn selects_index(&self, selector: &str) -> Option<usize> {
         self.nodes.iter().position(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
+    }
+
+    /// Drops entries for pruned exiting nodes and forwards any entry whose anchor was pruned
+    /// to that anchor's own recorded slot, preserving sibling order across staggered exits.
+    pub(in crate::runtime) fn prune_exit_slots(&mut self) {
+        if self.exit_slots.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.exit_slots);
+        let limit = old.len();
+        for (&id, &first) in &old {
+            let Some(&ei) = self.node_index.get(&id) else { continue };
+            let mut target = first;
+            let mut steps = 0usize;
+            while !self.node_index.contains_key(&target) {
+                let Some(&next) = old.get(&target) else { break };
+                steps += 1;
+                if next == id || steps > limit {
+                    target = id;
+                    break;
+                }
+                target = next;
+            }
+            if target != id
+                && let Some(&ti) = self.node_index.get(&target)
+                && self.nodes[ti].parent() == self.nodes[ei].parent()
+            {
+                self.exit_slots.insert(id, target);
+            }
+        }
     }
 
     /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
