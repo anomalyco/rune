@@ -132,6 +132,26 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub fn set_paint_keep_strict(&mut self, strict: bool) { self.core_mut().paint.set_paint_keep_strict(strict); }
 
+    /// Debug builds: copy kept subtrees from the previous frame, matching release builds, instead
+    /// of repainting every kept node to run the self-check (the debug default).
+    ///
+    /// Intended for downstream headless test suites that want release-like paint cost and frames;
+    /// the self-check is skipped while enabled, so keep a separate pass with it off (optionally
+    /// with `RUNE_PAINT_KEEP_STRICT=1` or [`Self::set_paint_keep_strict`]). No-op in release
+    /// builds.
+    ///
+    /// ```
+    /// use rune::{Env, Runtime, el};
+    ///
+    /// let mut rt = Runtime::new((), |_: &(), _| el(), (200.0, 120.0), Env::new(true, 1.0));
+    /// rt.set_paint_keep_copies(true);
+    /// rt.frame(0.0);
+    /// rt.frame(1.0 / 60.0);
+    /// assert_eq!(rt.paint_keep_mismatches(), 0);
+    /// ```
+    #[inline(always)]
+    pub fn set_paint_keep_copies(&mut self, copies: bool) { self.core_mut().set_paint_keep_copies(copies); }
+
     /// Debug builds: total `PaintKeep` self-check mismatches observed on this runtime across both
     /// unshifted and scroll-shifted copies. Always `0` in release builds.
     #[inline(always)]

@@ -441,6 +441,17 @@ impl PaintState {
         self.keep.last_kept
     }
 
+    /// Debug builds: copy kept subtrees instead of repainting them for the self-check.
+    /// No-op in release builds.
+    #[inline]
+    #[cfg_attr(not(debug_assertions), allow(unused_variables))]
+    pub(in crate::runtime) fn set_paint_keep_copies(&mut self, copies: bool) {
+        #[cfg(debug_assertions)]
+        {
+            self.keep.force_copy = copies;
+        }
+    }
+
     /// Debug builds: opt into panicking on any `PaintKeep` self-check mismatch for this runtime.
     /// No-op in release builds.
     #[inline]

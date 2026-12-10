@@ -90,44 +90,68 @@ enum DescOwnership {
     OneShot(vk::DescriptorPool),
 }
 
+/// Reusable imported Vulkan source (`VkImage` + `VkDeviceMemory` + `VkImageView`) for a YCbCr or
+/// external-format `AHardwareBuffer`, cached across `ImageReader` ring cycles.
+///
+/// Destroyed automatically when the last `Arc` drops (either on cache eviction/clear when idle, or
+/// after an in-flight blit retires on `ReadWorker`). `Importer` drops `reads` and `blit_sources`
+/// before `ycbcr`, so any referenced `VkSamplerYcbcrConversion` always outlives `view`.
+pub(super) struct CachedBlitSource {
+    device: wgpu::Device,
+    pub(super) image: vk::Image,
+    memory: vk::DeviceMemory,
+    pub(super) view: vk::ImageView,
+    pub(super) key: BlitKey,
+}
+
+impl Drop for CachedBlitSource {
+    fn drop(&mut self) {
+        // SAFETY: borrows raw Vulkan device while `self.device` is kept alive; all GPU blits
+        // referencing this source have finished before the last `Arc<CachedBlitSource>` drops.
+        if let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() } {
+            let raw = hal.raw_device();
+            // SAFETY: destroys `VkImageView`, `VkImage`, then frees imported `VkDeviceMemory`
+            // (releasing Vulkan's internal `AHardwareBuffer` reference).
+            unsafe {
+                raw.destroy_image_view(self.view, None);
+                raw.destroy_image(self.image, None);
+                raw.free_memory(self.memory, None);
+            }
+        }
+    }
+}
+
 /// Per-frame temporary Vulkan objects owned by one in-flight YCbCr blit until its GPU submission
 /// finishes.
 pub(super) struct BlitInFlight {
-    src_image: vk::Image,
-    src_memory: vk::DeviceMemory,
-    src_view: vk::ImageView,
+    src: Arc<CachedBlitSource>,
     desc: DescOwnership,
 }
 
 impl BlitInFlight {
-    /// Destroys all temporary Vulkan objects for this completed (or unsubmitted) blit.
+    /// Releases the temporary descriptor set and drops this submission's reference to the cached
+    /// (or one-shot) AHB source strictly after GPU completion.
     pub(super) fn destroy(self, device: &wgpu::Device) {
         // SAFETY: borrows the raw Vulkan device while `device` is kept alive by the caller.
-        let Some(hal) = (unsafe { device.as_hal::<Vulkan>() }) else {
-            return;
-        };
-        let raw = hal.raw_device();
-        match self.desc {
-            DescOwnership::Shared { guard, set } => {
-                let pool = crate::lock::lock(&guard.pool);
-                if *pool != vk::DescriptorPool::null() {
-                    // SAFETY: `pool` was created with `FREE_DESCRIPTOR_SET`, serialized by
-                    // `guard.pool`, and the submission using `set` has finished.
-                    unsafe { raw.free_descriptor_sets(*pool, &[set]) }.ok();
+        if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
+            let raw = hal.raw_device();
+            match self.desc {
+                DescOwnership::Shared { guard, set } => {
+                    let pool = crate::lock::lock(&guard.pool);
+                    if *pool != vk::DescriptorPool::null() {
+                        // SAFETY: `pool` was created with `FREE_DESCRIPTOR_SET`, serialized by
+                        // `guard.pool`, and the submission using `set` has finished.
+                        unsafe { raw.free_descriptor_sets(*pool, &[set]) }.ok();
+                    }
+                }
+                DescOwnership::OneShot(pool) => {
+                    // SAFETY: one-shot pool owned exclusively by this `BlitInFlight`.
+                    unsafe { raw.destroy_descriptor_pool(pool, None) };
                 }
             }
-            DescOwnership::OneShot(pool) => {
-                // SAFETY: one-shot pool owned exclusively by this `BlitInFlight`.
-                unsafe { raw.destroy_descriptor_pool(pool, None) };
-            }
         }
-        // SAFETY: destroys `VkImageView`, `VkImage`, then frees imported `VkDeviceMemory` (which
-        // releases Vulkan's internal `AHardwareBuffer` reference) strictly after GPU completion.
-        unsafe {
-            raw.destroy_image_view(self.src_view, None);
-            raw.destroy_image(self.src_image, None);
-            raw.free_memory(self.src_memory, None);
-        }
+        // Drop the source `Arc` after freeing the descriptor set that referenced `src.view`.
+        drop(self.src);
     }
 }
 
@@ -189,20 +213,15 @@ impl YcbcrBlitCache {
         create_blit_target(&self.device, render_pass, size, format)
     }
 
-    /// Records the acquire barrier, YCbCr/sampled fullscreen blit render pass, and release barrier
-    /// onto a fresh `wgpu::CommandBuffer`, returning temporary in-flight source resources. Always
-    /// destroys `src_image` and `src_memory` if returning `Err`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn record_blit(
+    /// Creates a reusable `CachedBlitSource` (`VkImageView` paired with `src_image`/`src_memory`
+    /// and its cached `VkSamplerYcbcrConversion`). Always destroys `src_image` and `src_memory` on
+    /// `Err`.
+    pub(super) fn create_source(
         &mut self,
         src_image: vk::Image,
         src_memory: vk::DeviceMemory,
-        size: [u32; 2],
         key: BlitKey,
-        target: &BlitTarget,
-        external_queue_family: ExternalQueueFamily,
-        queue_family_index: u32,
-    ) -> Result<(wgpu::CommandBuffer, BlitInFlight), String> {
+    ) -> Result<Arc<CachedBlitSource>, String> {
         let destroy_src = |device: &wgpu::Device| {
             // SAFETY: borrows raw Vulkan device to free unsubmitted source handles on error.
             if let Some(hal) = unsafe { device.as_hal::<Vulkan>() } {
@@ -228,79 +247,85 @@ impl YcbcrBlitCache {
                 return Err(e);
             }
         };
-        let (conversion, set_layout, pipeline_layout, pipeline) = {
-            let p = &self.pipelines[pipe_idx];
-            (p.conversion, p.set_layout, p.pipeline_layout, p.pipeline)
+        let conversion = self.pipelines[pipe_idx].conversion;
+        // SAFETY: borrows raw Vulkan device to create view for `src_image`.
+        let Some(hal) = (unsafe { self.device.as_hal::<Vulkan>() }) else {
+            destroy_src(&self.device);
+            return Err("AHardwareBuffer blit needs wgpu's Vulkan backend".into());
         };
-
-        let (src_view, desc_ownership, desc_set) = {
-            // SAFETY: borrows raw Vulkan device to create view and descriptor set for `src_image`.
-            let Some(hal) = (unsafe { self.device.as_hal::<Vulkan>() }) else {
+        let raw = hal.raw_device();
+        // Per `VUID-VkImageViewCreateInfo-pNext-01970`, `VkImageViewCreateInfo::components`
+        // must be `IDENTITY` when `VkSamplerYcbcrConversionInfo` / `externalFormat` is active.
+        let mut ycbcr_info = vk::SamplerYcbcrConversionInfo::default();
+        let mut view_info = vk::ImageViewCreateInfo::default()
+            .image(src_image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(key.vk_format)
+            .components(vk::ComponentMapping::default())
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        if let Some(conv) = conversion {
+            ycbcr_info = ycbcr_info.conversion(conv);
+            view_info = view_info.push_next(&mut ycbcr_info);
+        }
+        // SAFETY: `src_image` is bound; `view_info` and `ycbcr_info` stay pinned on stack.
+        let view = match unsafe { raw.create_image_view(&view_info, None) } {
+            Ok(v) => v,
+            Err(e) => {
+                drop(hal);
                 destroy_src(&self.device);
-                return Err("AHardwareBuffer blit needs wgpu's Vulkan backend".into());
-            };
-            let raw = hal.raw_device();
-            // Per `VUID-VkImageViewCreateInfo-pNext-01970`, `VkImageViewCreateInfo::components`
-            // must be `IDENTITY` when `VkSamplerYcbcrConversionInfo` / `externalFormat` is active.
-            let mut ycbcr_info = vk::SamplerYcbcrConversionInfo::default();
-            let mut view_info = vk::ImageViewCreateInfo::default()
-                .image(src_image)
-                .view_type(vk::ImageViewType::TYPE_2D)
-                .format(key.vk_format)
-                .components(vk::ComponentMapping::default())
-                .subresource_range(vk::ImageSubresourceRange {
-                    aspect_mask: vk::ImageAspectFlags::COLOR,
-                    base_mip_level: 0,
-                    level_count: 1,
-                    base_array_layer: 0,
-                    layer_count: 1,
-                });
-            if let Some(conv) = conversion {
-                ycbcr_info = ycbcr_info.conversion(conv);
-                view_info = view_info.push_next(&mut ycbcr_info);
+                return Err(format!("create AHB source image view: {e}"));
             }
-            // SAFETY: `src_image` is bound; `view_info` and `ycbcr_info` stay pinned on stack.
-            let src_view = match unsafe { raw.create_image_view(&view_info, None) } {
-                Ok(v) => v,
-                Err(e) => {
-                    drop(hal);
-                    destroy_src(&self.device);
-                    return Err(format!("create AHB source image view: {e}"));
-                }
-            };
-            drop(hal);
-
-            let (desc_ownership, desc_set) = match self.allocate_descriptor_set(set_layout) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    // SAFETY: borrows raw Vulkan device to destroy unsubmitted `src_view`.
-                    if let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() } {
-                        // SAFETY: `src_view` was never submitted to any queue.
-                        unsafe { hal.raw_device().destroy_image_view(src_view, None) };
-                    }
-                    destroy_src(&self.device);
-                    return Err(e);
-                }
-            };
-
-            // SAFETY: borrows raw Vulkan device to write `src_view` into the immutable-sampler set.
-            if let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() } {
-                let img_info = [vk::DescriptorImageInfo::default()
-                    .image_view(src_view)
-                    .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-                let write = [vk::WriteDescriptorSet::default()
-                    .dst_set(desc_set)
-                    .dst_binding(0)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&img_info)];
-                // SAFETY: `desc_set` was allocated from `set_layout` with immutable sampler binding 0.
-                unsafe { hal.raw_device().update_descriptor_sets(&write, &[]) };
-            }
-            (src_view, desc_ownership, desc_set)
         };
+        drop(hal);
+        Ok(Arc::new(CachedBlitSource {
+            device: self.device.clone(),
+            image: src_image,
+            memory: src_memory,
+            view,
+            key,
+        }))
+    }
 
-        let in_flight =
-            BlitInFlight { src_image, src_memory, src_view, desc: desc_ownership };
+    /// Records the acquire barrier, YCbCr/sampled fullscreen blit render pass, and release barrier
+    /// onto a fresh `wgpu::CommandBuffer`, retaining `source` until GPU completion.
+    pub(super) fn record_blit(
+        &mut self,
+        source: Arc<CachedBlitSource>,
+        size: [u32; 2],
+        target: &BlitTarget,
+        external_queue_family: ExternalQueueFamily,
+        queue_family_index: u32,
+    ) -> Result<(wgpu::CommandBuffer, BlitInFlight), String> {
+        let render_pass = self.ensure_render_pass(source.key.target_format)?;
+        let pipe_idx = self.ensure_pipeline(source.key, render_pass)?;
+        let (set_layout, pipeline_layout, pipeline) = {
+            let p = &self.pipelines[pipe_idx];
+            (p.set_layout, p.pipeline_layout, p.pipeline)
+        };
+        let (desc_ownership, desc_set) = self.allocate_descriptor_set(set_layout)?;
+
+        // SAFETY: borrows raw Vulkan device to write `source.view` into the immutable-sampler set.
+        if let Some(hal) = unsafe { self.device.as_hal::<Vulkan>() } {
+            let img_info = [vk::DescriptorImageInfo::default()
+                .image_view(source.view)
+                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            let write = [vk::WriteDescriptorSet::default()
+                .dst_set(desc_set)
+                .dst_binding(0)
+                .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                .image_info(&img_info)];
+            // SAFETY: `desc_set` was allocated from `set_layout` with immutable sampler binding 0.
+            unsafe { hal.raw_device().update_descriptor_sets(&write, &[]) };
+        }
+
+        let src_image = source.image;
+        let in_flight = BlitInFlight { src: source, desc: desc_ownership };
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("ahb ycbcr blit"),
         });

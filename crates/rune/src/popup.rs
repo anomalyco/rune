@@ -21,9 +21,14 @@
 //!   updates, never exposes a raw `Copy` `RawWindowHandle`, and strictly drops (or abandons on
 //!   dead display) the `wgpu::Surface` before `xdg_popup.destroy` -> `xdg_surface.destroy` ->
 //!   `wl_surface.destroy`.
+//! - **Rune-owned macOS `NSPanel` + Metal surface:** On macOS, `PopupHost` creates a
+//!   borderless non-activating `NSPanel` attached to the parent window via `addChildWindow`,
+//!   flips/clamps into the active screen's `visibleFrame`, shares the parent's live Metal `Gpu`
+//!   device/queue, and strictly drops the `wgpu::Surface` before `removeChildWindow` /
+//!   `orderOut` / `close`.
 //! - **Honest fallback contract:** Unsupported fractional scales (without `wp_viewporter`),
-//!   missing/lost GPU devices, surface-creation failures, and non-Wayland platforms (macOS,
-//!   Windows, X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
+//!   missing/lost GPU devices, surface-creation failures, and platforms without a native backend
+//!   (Windows, X11, iOS, Android, and web) return [`PopupOutcome::FallbackInWindow`] with a typed
 //!   [`PopupFallbackReason`] so Rune never leaves an invisible unbuffered popup mapped or holding
 //!   a seat grab.
 //! - **Standalone builder API:** Configuration uses dedicated builder types ([`PopupSpec`],
@@ -39,13 +44,18 @@ mod types;
 
 pub use actions::{MAX_ACTIONS_PER_HOST, PopupAction, PopupActionSender, PopupContext};
 pub use host::PopupHost;
-#[cfg(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
+#[cfg(any(
+    target_os = "macos",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
 ))]
 pub(crate) use host::PresentOutcome;
+#[cfg(target_os = "macos")]
+pub(crate) use host::{BackendEvent, BackendOpenRequest, PopupBackend};
 pub use machine::{
     CommitOrigin, DismissPhase, PopupEffect, PopupEffects, PopupEvent, PopupState,
     PriorCommitOrigin, PriorReposition, RepositionPhase, SerialTracker, SerialValidation, step,

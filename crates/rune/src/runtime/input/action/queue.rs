@@ -197,6 +197,7 @@ impl Action {
             | Action::Touch(..)
             | Action::GestureArena(..)
             | Action::Ime(_)
+            | Action::EditCommands(_)
             | Action::FinishIme { reset_ime: false }
             | Action::KeyboardEdit { .. }
             | Action::Paste(..)
@@ -395,7 +396,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::VisibleRows(..) => "on_visible_rows",
         Action::Files(_) => "on_drop_files",
         Action::AppDrag(_) => "on_payload_drop",
-        Action::Ime(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => "a text input's edit",
+        Action::Ime(_) | Action::EditCommands(_) | Action::FinishIme { .. } | Action::KeyboardEdit { .. } | Action::KeyboardClosed(_) => "a text input's edit",
         Action::Paste(..) => "on_paste",
         Action::ClipboardRead(..) => "a `read_clipboard` callback",
         Action::PrimarySelectionRead(..) => "a `read_primary_selection` callback",

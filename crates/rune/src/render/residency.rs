@@ -17,6 +17,13 @@ use std::sync::{Mutex, OnceLock};
 use crate::pixels::ImageAtlas;
 use crate::text::Atlas;
 
+mod gpu_resources;
+#[cfg(test)]
+#[path = "residency/gpu_resources_tests.rs"]
+mod gpu_resources_tests;
+
+pub use gpu_resources::{GpuResourceBytes, GpuResourceClass, GpuResourceKind, GpuResourceUsage};
+
 use super::{Renderer, pass, variant};
 
 /// Memory domain separating logical GPU device resources from Rust CPU heap buffers.
@@ -585,29 +592,14 @@ pub(crate) fn runtime_cpu_residency(
 
 fn write_owner_line(out: &mut String, prefix: &str, o: ResourceOwner, r: OwnerResidency) {
     writeln!(
-        out,
-        "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
-        o.as_str(),
-        o.domain().as_str(),
-        r.allocated_bytes,
-        r.used_bytes,
-        r.pinned_bytes,
-        r.evictable_bytes,
-        r.in_flight_bytes,
-        r.allocations,
-    )
-    .ok();
+        out, "{prefix}{} domain={} alloc={} used={} pinned={} evictable={} in_flight={} count={}",
+        o.as_str(), o.domain().as_str(), r.allocated_bytes, r.used_bytes, r.pinned_bytes,
+        r.evictable_bytes, r.in_flight_bytes, r.allocations,
+    ).ok();
 }
 
 fn add_import(dst: &mut OwnerResidency, r: crate::native_surface::ImportResidency) {
-    dst.add_classified(
-        r.allocated_bytes,
-        r.used_bytes,
-        r.pinned_bytes,
-        r.evictable_bytes,
-        r.in_flight_bytes,
-        r.allocations,
-    );
+    dst.add_classified(r.allocated_bytes, r.used_bytes, r.pinned_bytes, r.evictable_bytes, r.in_flight_bytes, r.allocations);
 }
 
 impl Renderer {

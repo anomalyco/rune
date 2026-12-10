@@ -34,7 +34,19 @@ impl RuntimeCore {
     ) -> (bool, Option<std::num::NonZeroU64>) {
         stall.end_named("an `update` closure");
         let queued_before = self.frame.queue.len();
-        let mut stale = changed || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some() || cold.window_opacity.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
+        let dirty_before = self.commit.dirty;
+        let pending_picks_before = self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len());
+        let asked = ordered.then(|| one.cold().and_then(|cold| cold.minimize_order)).flatten();
+        self.run_pick_reads(app, &mut one);
+        let minimize = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked {
+            one.take_cold(|cold| &mut cold.minimize_order)
+        } else {
+            None
+        };
+        let mut stale = changed
+            || (!dirty_before && self.commit.dirty)
+            || self.frame.pending.cold().map_or(0, |cold| cold.pick_reads.len()) > pending_picks_before
+            || one.frame_work() || one.cold().is_some_and(|cold| cold.window_frame.is_some() || cold.window_opacity.is_some()) || one.cold().is_some_and(|cold| cold.srgb_blend.is_some_and(|b| b != self.paint.srgb_blend()) || cold.animated_images_paused.is_some_and(|p| p != self.images.animated_images_paused()) || cold.font_smoothing.is_some_and(|m| m != self.text.font_smoothing()) || (cold.wheel_glide == Some(false) && self.scroll.has_active_wheel_ease()) || (cold.trackpad_momentum == Some(false) && self.scroll.trackpad_momentum() && self.has_active_trackpad_scroll()))
             || self.changes_families(&one)
             || (one.blur && self.kbd.focus.path().is_some())
             || (one.cold().is_some_and(|cold| cold.cancel_pointer) && self.has_pointer_activity())
@@ -48,18 +60,9 @@ impl RuntimeCore {
                     let next = self.host.theme_override.unwrap_or_else(|| scheme.effective_for_window(app)).is_dark(self.env.system_dark);
                     next != self.caption_dark_with_app(app)
                 }));
-        let minimize = if ordered {
-            let asked = one.cold().and_then(|cold| cold.minimize_order);
-            self.run_pick_reads(app, &mut one);
-            let survived = if asked.is_some() && one.cold().and_then(|cold| cold.minimize_order) == asked { one.take_cold(|cold| &mut cold.minimize_order) } else { None };
-            self.latch_after_picks(app, &mut one);
-            survived
-        } else {
-            self.latch_requests(app, &mut one);
-            None
-        };
+        self.latch_after_picks(app, &mut one);
         let retained_pending = self.commit.retained.has_pending_live();
-        stale |= self.frame.queue.len() > queued_before || retained_pending;
+        stale |= (!dirty_before && self.commit.dirty) || self.frame.queue.len() > queued_before || retained_pending;
         if !changed && !self.needs_commit() && !one.frame_work() && self.frame.queue.len() == queued_before {
             let rechecks = one.take_cold(|cold| &mut cold.recheck_held_drag);
             stale |= self.arm_recheck_held_drags(rechecks);
@@ -318,6 +321,13 @@ impl RuntimeCore {
         }
         for request in tx.take_cold(|cold| &mut cold.subtree_captures) {
             self.request_subtree_capture(request);
+        }
+        if tx.take_cold(|cold| &mut cold.release_damage_copy) {
+            self.host.companion.request_release_damage_copy();
+        }
+        let gpu_reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
+        if !gpu_reads.is_empty() {
+            self.host.companion.push_gpu_resource_reads(gpu_reads);
         }
         if let Some(mode) = tx.take_cold(|cold| &mut cold.font_smoothing) { self.set_font_smoothing(mode); }
         if tx.take_cold(|cold| &mut cold.fonts_added) { self.follow_font_families(); }

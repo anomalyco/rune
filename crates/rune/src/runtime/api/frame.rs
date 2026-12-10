@@ -352,4 +352,22 @@ impl<S: 'static> Runtime<S> {
     pub fn residency_snapshot(&self) -> crate::render::WindowResidency {
         self.core().residency_snapshot()
     }
+
+    /// Latest per-kind GPU texture and buffer byte breakdown published by this window's renderer.
+    ///
+    /// Populated on demand via [`crate::Tx::read_gpu_resources`], on rest/trim, and on every drawn
+    /// frame when [`crate::render::set_residency_tracking`] is enabled. Returns `None` when no GPU
+    /// snapshot has been published yet (headless, `wasm32`, or after GPU loss).
+    #[inline]
+    pub fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.core().gpu_resource_usage()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_gpu_resource_reads_for_test(
+        &mut self,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        self.with_scoped_driver(|core, app| core.deliver_gpu_resource_reads(app, usage))
+    }
 }

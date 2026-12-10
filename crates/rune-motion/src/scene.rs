@@ -326,23 +326,36 @@ impl Node {
 /// renderer reads every frame stay the same size.
 #[derive(Clone, Copy)]
 struct Rest {
-    /// Root-space presented rect with every track at its target, and the origin children rest on.
-    rect: Rect,
-    origin: Vec2,
-    /// Unquantized root-space presented vertical origin accumulated in `f64` across ancestor
-    /// frames so deep/scrolled subtrees avoid `f32` binade rounding on small child insets.
+    /// Unquantized root-space presented origin accumulated in `f64` across ancestor frames so
+    /// counter-sliding offsets and deep/scrolled subtrees avoid `f32` binade rounding.
+    origin_x: f64,
     origin_y: f64,
-    /// Unquantized root-space resting vertical origin matching `rect.y`, accumulated in `f64`.
+    /// Unquantized root-space resting origin matching the target rect, accumulated in `f64`.
+    rest_x: f64,
     rest_y: f64,
-    /// `rect` differs from where the node is this frame.
+    /// Root-space resting width and height (points) with every track at its target.
+    w: f32,
+    h: f32,
+    /// Resting rect differs from where the node is this frame.
     moving: bool,
 }
 
+const _: () = assert!(core::mem::size_of::<Rest>() == 48);
+
+impl Rest {
+    #[inline]
+    fn rect(self) -> Rect {
+        Rect::new(self.rest_x as f32, self.rest_y as f32, self.w, self.h)
+    }
+}
+
 const REST_ZERO: Rest = Rest {
-    rect: Rect::ZERO,
-    origin: Vec2::ZERO,
+    origin_x: 0.0,
     origin_y: 0.0,
+    rest_x: 0.0,
     rest_y: 0.0,
+    w: 0.0,
+    h: 0.0,
     moving: false,
 };
 
@@ -593,7 +606,7 @@ impl Scene {
     /// node whose [`Presented::flags`] has `ANIMATED` or `ANCESTOR_ANIMATED` can be moving.
     pub fn rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
-        r.moving.then(|| snap_rect(r.rect, self.store.pixel_scale()))
+        r.moving.then(|| snap_rect(r.rect(), self.store.pixel_scale()))
     }
     /// Unquantized root-space presented vertical origin (points) accumulated in `f64`.
     pub fn exact_y_f64(&self, id: NodeId) -> Option<f64> {
@@ -603,7 +616,7 @@ impl Scene {
     /// Unquantized resting rect matching [`Self::rest`] (before 1/64 device-px snapping).
     pub fn exact_rest(&self, id: NodeId) -> Option<Rect> {
         let r = &self.rests[self.slot(id)?];
-        r.moving.then_some(r.rect)
+        r.moving.then(|| r.rect())
     }
     /// Unquantized root-space resting vertical origin (points) accumulated in `f64`.
     pub fn exact_rest_y_f64(&self, id: NodeId) -> Option<f64> {
@@ -740,6 +753,35 @@ impl Scene {
             self.dirty_slots.reserve(need - self.dirty_slots.capacity());
         }
         self.order_dirty = false;
+    }
+
+    /// Estimates heap bytes retained by this scene's node, rest, order, output, transition, and
+    /// animation-store tables.
+    pub fn estimated_bytes(&self) -> usize {
+        [
+            self.store.estimated_bytes(),
+            self.nodes.capacity().saturating_mul(size_of::<Node>()),
+            self.rests.capacity().saturating_mul(size_of::<Rest>()),
+            self.free.capacity().saturating_mul(size_of::<u32>()),
+            self.index.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.order.capacity().saturating_mul(size_of::<u32>()),
+            self.order_pos.capacity().saturating_mul(size_of::<u32>()),
+            self.dirty_slots.capacity().saturating_mul(size_of::<u32>()),
+            self.out.capacity().saturating_mul(size_of::<Presented>()),
+            self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
+            self.late.capacity().saturating_mul(size_of::<Presented>()),
+            self.exiting.capacity().saturating_mul(size_of::<NodeId>()),
+            self.exited.capacity().saturating_mul(size_of::<NodeId>()),
+            self.to_remove.capacity().saturating_mul(size_of::<u32>()),
+            self.travelling.capacity().saturating_mul(size_of::<u32>()),
+            self.intents.capacity().saturating_mul(size_of::<(NodeId, u32, f32)>()),
+            self.handovers.capacity().saturating_mul(size_of::<Handover>()),
+            self.transition_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.transition_opacity_motion.capacity().saturating_mul(size_of::<(u64, (Anim, Anim))>() + 1),
+            self.presence_opacity_tracks.capacity().saturating_mul(size_of::<(u64, TrackId)>() + 1),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
     }
 }
 

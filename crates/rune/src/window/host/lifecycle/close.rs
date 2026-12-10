@@ -227,7 +227,7 @@ impl Host {
         }
         self.app.set_live_visible(false);
         // While the window still shows its last frames.
-        if let Some(trace) = &mut self.trace { trace.settle_presents(crate::frame::present_time::SETTLE); }
+        self.settle_trace_presents();
         if self.keep_running {
             self.drain_frame_presented_with(false);
         } else {
@@ -553,11 +553,7 @@ impl Host {
                 #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
                 if can_park {
                     renderer.clear_for_park();
-                    let rt = self.app.rt();
-                    let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
-                    rt.set_gpu_residency(Some(snap));
-                    self.native_handle.set_residency(Some(snap));
-                    crate::render::residency::publish_window_residency(snap);
+                    super::super::gpu_loss::publish_gpu_snapshots(&renderer, self.app.rt(), &self.native_handle);
                     self.retire.retire_now(&gpu, crate::time::now());
                     self.parked_gpu = Some((gpu, renderer));
                 } else {
@@ -629,7 +625,7 @@ impl Host {
             // Preserve `Host` field drop order (`trace` -> `idle_inhibit` -> `win` -> `gpu`) so
             // tracing and Wayland idle inhibition settle before the surface drops, and surface,
             // compositor holds, and staging readbacks release before `strong_count` or polling.
-            self.trace = None;
+            self.clear_trace();
             self.idle_inhibit.release();
             if self.win.is_some() {
                 #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

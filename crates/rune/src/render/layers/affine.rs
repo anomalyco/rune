@@ -164,7 +164,7 @@ impl AffinePipelines {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("affine layer composite"),
             layout: Some(&self.layout),
@@ -188,7 +188,7 @@ impl AffinePipelines {
                 })],
             }),
             multiview_mask: None,
-            cache: pipeline_cache.as_ref(),
+            cache: pipeline_cache.as_deref(),
         });
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));

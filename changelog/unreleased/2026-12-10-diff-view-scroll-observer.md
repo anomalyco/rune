@@ -1,0 +1,1 @@
+- Add `DiffView::on_visible_rows(impl Fn(&mut S, Range<usize>) -> bool + 'static)` and `DiffView::on_scroll_offset(impl Fn(ScrollPos) + 'static)` in `rune-kit` so downstream overview rails and scroll-linked overlays can update `Live` values on every scroll and resize frame with zero view rebuilds while preserving built-in split-scroll, sticky-header, and scroll-bar observers.

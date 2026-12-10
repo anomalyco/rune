@@ -113,6 +113,11 @@ pub(crate) struct TextInputState {
     pub(in crate::runtime) pill_copy: Option<(zeroize::Zeroizing<String>, Vec<(std::ops::Range<usize>, String)>)>,
     pub(in crate::runtime) next_clipboard_read: u64,
     pub(crate) clear_secret_request: bool,
+    /// Per-runtime kill buffer populated by platform line/word kill commands (`Ctrl+K`, `Ctrl+W`,
+    /// `Option+D`, `deleteToEndOfLine:`, etc.) and inserted by `yank:` (`Ctrl+Y`). Yanking into a
+    /// secure field inserts the buffer (matching paste), while deletions in a secure field never
+    /// record into it; zeroized on drop.
+    pub(in crate::runtime) kill_buffer: zeroize::Zeroizing<String>,
     /// `Runtime::use_clipboard`: a test clipboard that replaces the OS one.
     clipboard: Option<crate::clipboard::MemoryClipboard>,
 }
@@ -166,6 +171,7 @@ impl TextInputState {
             pill_copy: None,
             next_clipboard_read: 0,
             clear_secret_request: false,
+            kill_buffer: zeroize::Zeroizing::new(String::new()),
             clipboard: None,
         }
     }

@@ -45,6 +45,12 @@ pub(crate) mod macos_display_link_recovery;
 #[cfg(all(test, not(target_os = "macos")))]
 #[path = "platform/macos/launch_policy.rs"]
 pub(crate) mod macos_launch_policy;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/geometry.rs"]
+pub(crate) mod macos_popup_geometry;
+#[cfg(all(test, not(target_os = "macos")))]
+#[path = "platform/macos/popup/lifecycle.rs"]
+pub(crate) mod macos_popup_lifecycle;
 #[cfg(target_vendor = "apple")]
 pub(crate) use rune_core::main_queue;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]

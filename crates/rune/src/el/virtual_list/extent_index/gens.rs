@@ -179,12 +179,11 @@ impl LeafGens {
         }
     }
 
-    #[cfg(test)]
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
             Self::Uniform(_) => 0,
-            Self::Mixed(v) => v.capacity() * std::mem::size_of::<u32>(),
+            Self::Mixed(v) => v.capacity().saturating_mul(std::mem::size_of::<u32>()),
         }
     }
 }

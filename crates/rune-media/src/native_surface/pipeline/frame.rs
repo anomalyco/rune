@@ -26,10 +26,12 @@ struct Uniforms {
     orient: [f32; 4],
     // [content_edr, target_edr, src_max_pq, dst_max_pq] for PQ/HLG BT.2390 EETF tone mapping.
     hdr: [f32; 4],
+    // Clean-aperture crop rectangle [x, y, width, height] in coded buffer pixels.
+    crop: [f32; 4],
 }
 
 const _: () = {
-    assert!(std::mem::size_of::<Uniforms>() == 160);
+    assert!(std::mem::size_of::<Uniforms>() == 176);
     assert!(std::mem::offset_of!(Uniforms, viewport) == 0);
     assert!(std::mem::offset_of!(Uniforms, node) == 16);
     assert!(std::mem::offset_of!(Uniforms, image) == 32);
@@ -40,6 +42,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Uniforms, sampling) == 112);
     assert!(std::mem::offset_of!(Uniforms, orient) == 128);
     assert!(std::mem::offset_of!(Uniforms, hdr) == 144);
+    assert!(std::mem::offset_of!(Uniforms, crop) == 160);
 };
 
 pub(super) const UNIFORM_BYTES: usize = std::mem::size_of::<Uniforms>();
@@ -177,21 +180,24 @@ impl SurfaceRenderer {
                 continue;
             };
             let f = &imported.frame;
-            let upright = f.orient.upright(f.size);
+            let display = f.meta.display;
+            let upright = display.display_size();
+            let crop = display.crop();
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
             let filter = d.filter;
             let sampler = match filter {
                 ImageFilter::Linear => &self.sampler,
                 ImageFilter::Nearest => &self.sampler_nearest,
             };
-            let exact = (image[2] - upright[0] as f32).abs() < 0.001
+            let exact = display.sample_aspect().is_square()
+                && (image[2] - upright[0] as f32).abs() < 0.001
                 && (image[3] - upright[1] as f32).abs() < 0.001
                 && (image[0] - image[0].round()).abs() < 0.001
                 && (image[1] - image[1].round()).abs() < 0.001;
             // Under Nearest, zero source dimensions keep `video.wgsl`'s tap count at 1x1 so
             // downscaling also point-samples once at mip level 0 instead of averaging taps.
             let sampling_dims = match filter {
-                ImageFilter::Linear => [f.size[0] as f32, f.size[1] as f32],
+                ImageFilter::Linear => [crop.width as f32, crop.height as f32],
                 ImageFilter::Nearest => [0.0, 0.0],
             };
             let u = Uniforms {
@@ -209,6 +215,7 @@ impl SurfaceRenderer {
                     f.hdr_peak_nits,
                     if !self.srgb_blend && is_float_target(self.format) { self.edr_headroom } else { 1.0 },
                 ),
+                crop: display.crop_pixel_rect(),
             };
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u);
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
@@ -513,9 +520,22 @@ impl SurfaceRenderer {
             surface.report(t.clone());
         }
         #[cfg(target_os = "macos")]
-        super::importer::stage_wgpu_waits(
+        super::imported::stage_wgpu_waits(
             queue,
             frames.iter().map(|(_, imp, _)| imp).chain(direct.iter()),
+        );
+        #[cfg(target_os = "android")]
+        let (android_barriers, android_sems) = android::prepare_direct_submit(
+            &self.device,
+            queue,
+            frames
+                .iter()
+                .map(|(_, imp, _)| imp)
+                .chain(direct.iter())
+                .filter_map(|imp| match &imp.frame.source {
+                    Source::HardwareBuffer(b) => Some(b),
+                    _ => None,
+                }),
         );
         // A caller may use Renderer::draw_timed with its own query set. Never resolve our
         // unwritten counters in that case; CPU submission/completion notifications still work.
@@ -537,6 +557,8 @@ impl SurfaceRenderer {
                 let completed_at = rune_core::time::now();
                 // The video render submission has finished on the GPU, so drop imported frame
                 // references now instead of holding pooled surfaces through timestamp readback.
+                #[cfg(target_os = "android")]
+                drop(android_sems);
                 drop(direct);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 // The renderer is gone (its device lost and replaced, or the app closing): nothing
@@ -594,6 +616,8 @@ impl SurfaceRenderer {
             });
         } else {
             encoder.on_submitted_work_done(move || {
+                #[cfg(target_os = "android")]
+                drop(android_sems);
                 drop(direct);
                 let timings: Vec<_> = frames.into_iter().map(|(s, _imported, t)| (s, t)).collect();
                 for (s, mut t) in timings {
@@ -602,6 +626,9 @@ impl SurfaceRenderer {
                 }
             });
         }
+        #[cfg(target_os = "android")]
+        let index = android::submit_with_barriers(queue, encoder, android_barriers);
+        #[cfg(not(target_os = "android"))]
         let index = queue.submit([encoder.finish()]);
         self.release_decoded(queue);
         #[cfg(target_os = "windows")]
@@ -676,6 +703,7 @@ mod abi_tests {
             ("sampling", std::mem::offset_of!(Uniforms, sampling)),
             ("orient", std::mem::offset_of!(Uniforms, orient)),
             ("hdr", std::mem::offset_of!(Uniforms, hdr)),
+            ("crop", std::mem::offset_of!(Uniforms, crop)),
         ];
         assert_eq!(members.len(), expected.len());
         for (member, &(field, offset)) in members.iter().zip(expected) {

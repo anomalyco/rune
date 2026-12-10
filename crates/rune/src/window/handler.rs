@@ -95,7 +95,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             let mut on_displays = Vec::new();
             this.hosts = start_all(specs, |slot, spec| {
                 let traced = trace_window.as_deref() == Some(spec.key());
-                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
+                spec.start(this.args.clone(), Start { proxy: this.proxy.clone(), slot, gpu: this.gpu.clone(), wayland, traced, dynamic: false, #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))] inspect_socket: this.inspect.is_some(), overlays: &mut overlays, on_display_close: &mut on_display_close, on_displays: &mut on_displays, #[cfg(all(debug_assertions, not(target_os = "android")))] dev_states: &mut pending_dev_states })
             }, |host| host.resumed(event_loop));
             for (slot, host) in this.hosts.iter().enumerate() {
                 if host.is_some() {
@@ -225,6 +225,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 }
                 #[cfg(all(debug_assertions, not(target_os = "android")))]
                 WakeEvent::SaveDevState(_) => return,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 WakeEvent::InspectSocket => {
                     if let Some(inspect) = this.inspect.as_mut() {
                         inspect.drain_requests(&mut this.hosts, crate::time::now());
@@ -426,6 +427,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
             {
@@ -474,6 +476,10 @@ impl ApplicationHandler<WakeEvent> for Windows {
             this.apply_wayland_wake(event_loop, effects);
             // Layer surfaces have no redraw events: keep turning while one animates (its vsync
             // paces the loop). Hosts whose only motion is an ambient loop sleep until its next step.
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            let inspect_deadline = this.inspect.as_ref().and_then(|i| i.next_deadline());
+            #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+            let inspect_deadline = None;
             let deadline = this
                 .hosts
                 .iter()
@@ -481,7 +487,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 .filter_map(|host| host.wake_deadline())
                 .chain((!event_loop.exiting()).then(|| this.retired_gpus.deadline()).flatten())
                 .chain(this.quit_cleanup.deadline())
-                .chain(this.inspect.as_ref().and_then(|i| i.next_deadline()))
+                .chain(inspect_deadline)
                 .min();
             event_loop.set_control_flow(if animating { ControlFlow::Poll }
                 else { deadline.map_or(ControlFlow::Wait, |at| ControlFlow::WaitUntil(crate::time::for_winit(at))) });
@@ -545,6 +551,7 @@ impl ApplicationHandler<WakeEvent> for Windows {
                 bridge.shutdown();
             }
         }
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         if let Some(inspect) = self.inspect.as_mut() {
             inspect.shutdown();
         }

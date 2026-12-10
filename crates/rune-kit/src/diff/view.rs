@@ -7,7 +7,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::rc::Rc;
 
-use rune::{Drag, El, GrowthSpec, Icon, ScrollSpec, TextHighlight, Tx, col, memo, row};
+use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, Tx, col, memo, row};
 
 use super::state::{Annotation, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
@@ -59,6 +59,7 @@ type CommentFn<S> = Rc<dyn Fn(&mut S, LineRange, &mut Tx)>;
 type CommentFilterFn = Rc<dyn Fn(usize, LineRef) -> bool>;
 type MarkedLineFn<S> = Rc<dyn Fn(&S, usize, Side, u32) -> bool>;
 type VisibleFileFn<S> = Rc<dyn Fn(&mut S, usize)>;
+type VisibleRowsFn<S> = Rc<dyn Fn(&mut S, Range<usize>) -> bool>;
 type FileToggleFn<S> = Rc<dyn Fn(&mut S, usize, bool, &mut Tx)>;
 
 trait DiffBind {
@@ -109,6 +110,7 @@ struct DiffHandlers<S> {
     comment_filter: Option<CommentFilterFn>,
     marked_line: Option<MarkedLineFn<S>>,
     on_visible_file: Option<VisibleFileFn<S>>,
+    on_visible_rows: Option<VisibleRowsFn<S>>,
     on_file_toggle: Option<FileToggleFn<S>>,
     on_edit: Option<edit::EditFn<S>>,
     marks: Option<marks::MarksFn<S>>,
@@ -176,16 +178,16 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
     }
 
     fn bind_list(&self, list: El, count: usize, view: Rc<View>) -> El {
-        let (get, row_get, vis_mut, on_file) =
-            (self.get.clone(), self.get.clone(), self.get_mut.clone(), self.on_visible_file.clone());
+        let (get, row_get, vis_mut) = (self.get.clone(), self.get.clone(), self.get_mut.clone());
+        let (on_file, on_rows) = (self.on_visible_file.clone(), self.on_visible_rows.clone());
         list.virtual_rows(count, view.look.line_h(), keys(get), move |s: &S, i| view.row(s, row_get(s), i))
             .on_visible_rows(move |s: &mut S, rows| {
-                let (reported, sticky_changed) = vis_mut(s).set_visible_rows(rows);
+                let (reported, mut rebuild) = vis_mut(s).set_visible_rows(rows.clone());
                 if let (Some(f), Some(cb)) = (reported, &on_file) {
                     cb(s, f);
-                    return true;
+                    rebuild = true;
                 }
-                sticky_changed
+                on_rows.as_ref().map_or(rebuild, |cb| cb(s, rows) || rebuild)
             })
     }
 
@@ -308,6 +310,7 @@ pub struct DiffView<S> {
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
+    scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     handlers: DiffHandlers<S>,
 }
 
@@ -328,6 +331,7 @@ impl<S: 'static> DiffView<S> {
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
+            scroll_offset: None,
             handlers: DiffHandlers {
                 get: Rc::new(get),
                 get_mut: Rc::new(get_mut),
@@ -343,6 +347,7 @@ impl<S: 'static> DiffView<S> {
                 comment_filter: None,
                 marked_line: None,
                 on_visible_file: None,
+                on_visible_rows: None,
                 on_file_toggle: None,
                 on_edit: None,
                 marks: None,
@@ -428,6 +433,7 @@ impl<S: 'static> DiffView<S> {
             labels: self.labels,
             labels_version,
             scroll_bar,
+            scroll_offset: self.scroll_offset,
             find_colors,
             bind: Box::new(self.handlers),
         });
@@ -475,6 +481,7 @@ struct View {
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
+    scroll_offset: Option<Rc<dyn Fn(ScrollPos)>>,
     find_colors: Option<FindHighlightColors>,
     bind: Box<dyn DiffBind>,
 }
@@ -537,7 +544,7 @@ impl View {
             }
             let list = self.bind.bind_list(list, count, self.clone()).virtual_rows_version(st.keys_rev);
             let scroll = col().key("scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false });
-            let scroll = if wrap {
+            let mut scroll = if wrap {
                 scroll
             } else if split_unwrapped {
                 let sx = st.split_scroll_x().clone();
@@ -547,6 +554,9 @@ impl View {
             } else {
                 scroll.scroll_xy()
             };
+            if let Some(f) = self.scroll_offset.clone() {
+                scroll = scroll.chain_scroll_offset(move |at| f(at));
+            }
             let scroll = scroll.child(list);
             let scroll = match self.scroll_bar {
                 None => scroll,

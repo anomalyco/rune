@@ -28,7 +28,7 @@ impl Host {
             return;
         }
         // A window replaying `--window-script` takes its pointer from the script alone.
-        if crate::window::host::window_script::drops(self.window_script.is_some(), &event) {
+        if self.drops_window_script_event(&event) {
             return;
         }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]

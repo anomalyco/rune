@@ -117,6 +117,8 @@ fn calayer_creation_animation_update_in_place_and_removal() {
         assert_eq!(z, HOST_Z_POSITION);
         let flipped: Bool = msg_send![host_layer, isGeometryFlipped];
         assert!(flipped.as_bool());
+        let contents_flipped: Bool = msg_send![host_layer, contentsAreFlipped];
+        assert!(contents_flipped.as_bool());
         let host_super: *mut AnyObject = msg_send![host_layer, superlayer];
         assert_eq!(host_super.cast_const(), Retained::as_ptr(&root));
 
@@ -190,5 +192,165 @@ fn calayer_creation_animation_update_in_place_and_removal() {
     unsafe {
         let sup: *mut AnyObject = msg_send![&*host_retained, superlayer];
         assert!(sup.is_null(), "Drop must detach host CALayer");
+    }
+}
+
+fn assert_approx(actual: f64, expected: f64, label: &str) {
+    assert!(
+        (actual - expected).abs() < 1e-6,
+        "{label}: expected {expected}, got {actual}"
+    );
+}
+
+/// Verifies `DotCycleLayers` produces top-down (`contentsAreFlipped == YES`) host and dot
+/// coordinates regardless of whether `root` is already flipped (like `WinitView.layer`) or
+/// unflipped (like a standalone `CALayer`).
+fn assert_top_down_spinner_in_root(
+    root: &AnyObject,
+    root_h: f64,
+    expected_root_flipped: bool,
+    case: &str,
+) {
+    let flag = Rc::new(Cell::new(PresentFlag::default()));
+    let mut host = DotCycleLayers::new(flag);
+    // At scale 2.0: clip/rect in points = [10, 10, 16, 16]; dot 0 = [1, 1, 2, 2], dot 2 = [13, 13, 2, 2].
+    let draw0 = sample_draw(1, [20.0, 20.0, 32.0, 32.0], [20.0, 20.0, 32.0, 32.0], Color::WHITE);
+    host.sync_into_root_layer_for_test(root, &[draw0], 2.0, 0.0, 1000.0);
+
+    let host_layer = host.host_layer_for_test().expect("host layer created");
+    let ptrs = host.slot_pointers_for_test();
+    assert_eq!(ptrs.len(), 1);
+    let (clip_ptr, body_ptr, dot_ptrs) = &ptrs[0];
+    assert_eq!(dot_ptrs.len(), 3);
+
+    let top_y = |r: CGRect| {
+        if expected_root_flipped { r.origin.y } else { root_h - (r.origin.y + r.size.height) }
+    };
+
+    // SAFETY: `root`, `host_layer`, `clip_ptr`, `body_ptr`, and `dot_ptrs` are live main-thread
+    // `CALayer`s owned by this test.
+    unsafe {
+        let root_flipped: Bool = msg_send![root, contentsAreFlipped];
+        assert_eq!(root_flipped.as_bool(), expected_root_flipped, "{case}: root contentsAreFlipped");
+
+        let host_geom_flipped: Bool = msg_send![host_layer, isGeometryFlipped];
+        assert_eq!(
+            host_geom_flipped.as_bool(),
+            !expected_root_flipped,
+            "{case}: host must only set geometryFlipped when root is unflipped"
+        );
+        let host_contents_flipped: Bool = msg_send![host_layer, contentsAreFlipped];
+        assert!(host_contents_flipped.as_bool(), "{case}: host.contentsAreFlipped must be true");
+
+        let clip_contents_flipped: Bool = msg_send![*clip_ptr, contentsAreFlipped];
+        let body_contents_flipped: Bool = msg_send![*body_ptr, contentsAreFlipped];
+        let dot0_contents_flipped: Bool = msg_send![dot_ptrs[0], contentsAreFlipped];
+        assert!(clip_contents_flipped.as_bool(), "{case}: clip.contentsAreFlipped must be true");
+        assert!(body_contents_flipped.as_bool(), "{case}: body.contentsAreFlipped must be true");
+        assert!(dot0_contents_flipped.as_bool(), "{case}: dot.contentsAreFlipped must be true");
+
+        let clip_bounds: CGRect = msg_send![*clip_ptr, bounds];
+        let clip_in_root: CGRect = msg_send![*clip_ptr, convertRect: clip_bounds, toLayer: root];
+        assert_approx(clip_in_root.origin.x, 10.0, &format!("{case}: clip x"));
+        assert_approx(top_y(clip_in_root), 10.0, &format!("{case}: clip top y"));
+        assert_approx(clip_in_root.size.width, 16.0, &format!("{case}: clip w"));
+        assert_approx(clip_in_root.size.height, 16.0, &format!("{case}: clip h"));
+
+        let d0_bounds: CGRect = msg_send![dot_ptrs[0], bounds];
+        let d0_in_root: CGRect = msg_send![dot_ptrs[0], convertRect: d0_bounds, toLayer: root];
+        assert_approx(d0_in_root.origin.x, 11.0, &format!("{case}: dot0 x"));
+        assert_approx(top_y(d0_in_root), 11.0, &format!("{case}: dot0 top y"));
+        assert_approx(d0_in_root.size.width, 2.0, &format!("{case}: dot0 w"));
+        assert_approx(d0_in_root.size.height, 2.0, &format!("{case}: dot0 h"));
+
+        let d2_bounds: CGRect = msg_send![dot_ptrs[2], bounds];
+        let d2_in_root: CGRect = msg_send![dot_ptrs[2], convertRect: d2_bounds, toLayer: root];
+        assert_approx(d2_in_root.origin.x, 23.0, &format!("{case}: dot2 x"));
+        assert_approx(top_y(d2_in_root), 23.0, &format!("{case}: dot2 top y"));
+        assert_approx(d2_in_root.size.width, 2.0, &format!("{case}: dot2 w"));
+        assert_approx(d2_in_root.size.height, 2.0, &format!("{case}: dot2 h"));
+    }
+}
+
+#[test]
+fn host_keeps_top_down_coordinates_for_flipped_and_unflipped_roots() {
+    if objc2::MainThreadMarker::new().is_none() {
+        return;
+    }
+    let layer_cls = AnyClass::get(c"CALayer").expect("QuartzCore CALayer");
+    let root_h = 100.0;
+    let bounds = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: 200.0, height: root_h },
+    };
+
+    // 1. Already-flipped root `CALayer` (matches `WinitView.layer` where `isFlipped == YES`).
+    // SAFETY: offscreen main-thread `CALayer` created and configured for this test.
+    let flipped_root: Retained<AnyObject> = unsafe {
+        let layer: Retained<AnyObject> = msg_send![layer_cls, new];
+        let _: () = msg_send![&*layer, setBounds: bounds];
+        let _: () = msg_send![&*layer, setGeometryFlipped: Bool::YES];
+        layer
+    };
+    assert_top_down_spinner_in_root(&flipped_root, root_h, true, "flipped root (WinitView.layer)");
+
+    // 2. Unflipped standalone `CALayer`.
+    // SAFETY: offscreen main-thread `CALayer` created and configured for this test.
+    let unflipped_root: Retained<AnyObject> = unsafe {
+        let layer: Retained<AnyObject> = msg_send![layer_cls, new];
+        let _: () = msg_send![&*layer, setBounds: bounds];
+        let _: () = msg_send![&*layer, setGeometryFlipped: Bool::NO];
+        layer
+    };
+    assert_top_down_spinner_in_root(&unflipped_root, root_h, false, "unflipped root");
+
+    // 3. Ancestor-flipped root (`root.isGeometryFlipped == NO`, `root.contentsAreFlipped == YES`).
+    // SAFETY: offscreen main-thread `CALayer` hierarchy created and configured for this test.
+    let (_grandparent, child_root): (Retained<AnyObject>, Retained<AnyObject>) = unsafe {
+        let grandparent: Retained<AnyObject> = msg_send![layer_cls, new];
+        let child: Retained<AnyObject> = msg_send![layer_cls, new];
+        let _: () = msg_send![&*grandparent, setBounds: bounds];
+        let _: () = msg_send![&*grandparent, setGeometryFlipped: Bool::YES];
+        let _: () = msg_send![&*child, setFrame: bounds];
+        let _: () = msg_send![&*grandparent, addSublayer: &*child];
+        (grandparent, child)
+    };
+    assert_top_down_spinner_in_root(&child_root, root_h, true, "ancestor-flipped root");
+
+    // 4. Root orientation toggling across syncs keeps `host.contentsAreFlipped == YES`.
+    let flag = Rc::new(Cell::new(PresentFlag::default()));
+    let mut host = DotCycleLayers::new(flag);
+    let draw0 = sample_draw(1, [20.0, 20.0, 32.0, 32.0], [20.0, 20.0, 32.0, 32.0], Color::WHITE);
+    host.sync_into_root_layer_for_test(&unflipped_root, &[draw0], 2.0, 0.0, 1000.0);
+    // SAFETY: live main-thread `CALayer`s owned by this test.
+    unsafe {
+        let host_layer = host.host_layer_for_test().expect("host layer created");
+        let geom_flipped: Bool = msg_send![host_layer, isGeometryFlipped];
+        let contents_flipped: Bool = msg_send![host_layer, contentsAreFlipped];
+        assert!(geom_flipped.as_bool());
+        assert!(contents_flipped.as_bool());
+
+        // Flip `unflipped_root` to top-down and sync a moved draw.
+        let _: () = msg_send![&*unflipped_root, setGeometryFlipped: Bool::YES];
+    }
+    let draw1 = sample_draw(1, [20.0, 24.0, 32.0, 32.0], [20.0, 24.0, 32.0, 32.0], Color::WHITE);
+    host.sync_into_root_layer_for_test(&unflipped_root, &[draw1], 2.0, 0.25, 1000.25);
+    let ptrs = host.slot_pointers_for_test();
+    assert_eq!(ptrs.len(), 1);
+    let (clip_ptr, _, dot_ptrs) = &ptrs[0];
+    // SAFETY: live main-thread `CALayer`s owned by this test.
+    unsafe {
+        let host_layer = host.host_layer_for_test().expect("host layer created");
+        let geom_flipped: Bool = msg_send![host_layer, isGeometryFlipped];
+        let contents_flipped: Bool = msg_send![host_layer, contentsAreFlipped];
+        assert!(!geom_flipped.as_bool(), "sync must clear geometryFlipped once root is flipped");
+        assert!(contents_flipped.as_bool(), "host.contentsAreFlipped must stay true after root flip");
+
+        let clip_bounds: CGRect = msg_send![*clip_ptr, bounds];
+        let clip_in_root: CGRect = msg_send![*clip_ptr, convertRect: clip_bounds, toLayer: &*unflipped_root];
+        assert_approx(clip_in_root.origin.y, 12.0, "post-flip clip top y");
+        let d0_bounds: CGRect = msg_send![dot_ptrs[0], bounds];
+        let d0_in_root: CGRect = msg_send![dot_ptrs[0], convertRect: d0_bounds, toLayer: &*unflipped_root];
+        assert_approx(d0_in_root.origin.y, 13.0, "post-flip dot0 top y");
     }
 }

@@ -386,7 +386,7 @@ impl IslandManager {
             let dev_state_key = pending.dev_state_key.take();
             let fit_height = pending.fit_height;
             let keep_awake = pending.keep_awake;
-            let (transparent, click_through_empty) = (pending.transparent, pending.click_through_empty);
+            let (transparent, click_through_empty, preserve_host_focus) = (pending.transparent, pending.click_through_empty, pending.preserve_host_focus);
             let gpu_loss_policy = pending.gpu_loss_policy;
             let spec_size = pending.size;
             let window_key = pending.window_key.clone();
@@ -474,7 +474,7 @@ impl IslandManager {
             let Some(canvas) = slot.window.canvas() else { failed_ids.push(slot.id); continue; };
             let input = input::Bridge::new(&canvas, Rc::downgrade(&slot.running), slot.window.clone(), input::Mode {
                 embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
-                automation: app.rt().host.web_automation, click_through_empty,
+                automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
             });
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);

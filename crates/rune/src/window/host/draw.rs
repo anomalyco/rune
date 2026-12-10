@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 
 use super::Host;
 use super::render::{
-    FrameProfile, PreparedWindowFrame, open_trace_if_needed, prepare_window_render,
-    record_trace_frame, render_window_frame, submit_and_present_window,
+    FrameProfile, PreparedWindowFrame, prepare_window_render,
+    render_window_frame, submit_and_present_window,
 };
 use crate::window::DriverBridge;
 use crate::frame::clock::FrameClock;
@@ -380,7 +380,7 @@ impl WindowFrame<'_> {
 
     #[cfg(target_os = "macos")]
     fn ensure_dot_cycles_for_capture(&mut self, info: &mut StepInfo) {
-        let tracing = self.host.trace.is_some() || self.host.args.trace.is_some();
+        let tracing = self.host.is_tracing();
         if !Self::wants_native_dot_cycles(self.state.hidden, self.host.app.rt(), tracing)
             && !self.host.app.rt().paint.host_dot_cycles().is_empty()
         {

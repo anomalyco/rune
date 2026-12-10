@@ -3,8 +3,10 @@
 //!
 //! Strictly avoids every glyph-atlas and image-atlas rasterization method on `TextSystem` and
 //! `ImageAtlas`, emitting UTF-8 [`PaintTextRun`]s and logical-point geometry directly from the
-//! shaped `parley::Layout<Ink>` runs and visual clusters.
+//! shaped `parley::Layout<Ink>` runs and visual clusters, or from provider-measured
+//! [`crate::text::CustomTextLayout`] lines and clusters.
 
+mod custom;
 mod deco;
 mod field;
 
@@ -530,51 +532,71 @@ impl RuntimeCore {
                     Some(c)
                 };
                 if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
-                    if laid.custom().is_some() {
-                        rec.warn("custom_text_layout", key.as_deref());
-                    }
-                    for piece in laid.view().pieces_in(rows.start, rows.end) {
-                        let piece_origin = [
-                            rest_origin[0] + piece.x * tk + glide[0],
-                            rest_origin[1] + piece.y * tk + glide[1],
-                        ];
-                        let band = if tk > 1e-4 {
-                            let pad = 2.0 * em * s + 2.0;
-                            (shown[0] - piece_origin[1]) / tk - pad..(shown[1] - piece_origin[1]) / tk + pad
-                        } else {
-                            f32::NEG_INFINITY..f32::INFINITY
-                        };
-                        let piece_lines = piece.line_range();
-                        let (lo, hi) = line_band(piece.layout, &band);
-                        let vis_lines = lo.max(piece_lines.start)..hi.min(piece_lines.end);
-                        if vis_lines.is_empty() {
-                            continue;
-                        }
-                        let spans_here = piece.spans(&spec.spans);
-                        let drawn_spans = elided.map(|e| e.spans(&spans_here));
-                        let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
-                        let display = build_piece_display(spec, spec.display_str(n.input.as_deref()), elided, &piece);
-                        emit_layout_runs(
+                    if let crate::text::TextFlow::Custom(custom) = laid.view() {
+                        let custom_origin = [rest_origin[0] + glide[0], rest_origin[1] + glide[1]];
+                        let display: Arc<str> = Arc::from(spec.display_str(n.input.as_deref()));
+                        custom::emit_custom_runs(
                             rec,
-                            piece.layout,
-                            vis_lines,
-                            piece_origin,
+                            custom,
+                            spec.max_lines as usize,
+                            custom_origin,
                             tk,
                             inv_s,
                             clip,
                             &key,
                             &display,
-                            Some(&piece),
                             base_style,
                             &base_family,
-                            &mono_family,
-                            spans,
                             color,
                             o,
                             redacted,
                             false,
                             &color_at,
                         );
+                    } else {
+                        for piece in laid.view().pieces_in(rows.start, rows.end) {
+                            let piece_origin = [
+                                rest_origin[0] + piece.x * tk + glide[0],
+                                rest_origin[1] + piece.y * tk + glide[1],
+                            ];
+                            let band = if tk > 1e-4 {
+                                let pad = 2.0 * em * s + 2.0;
+                                (shown[0] - piece_origin[1]) / tk - pad..(shown[1] - piece_origin[1]) / tk + pad
+                            } else {
+                                f32::NEG_INFINITY..f32::INFINITY
+                            };
+                            let piece_lines = piece.line_range();
+                            let (lo, hi) = line_band(piece.layout, &band);
+                            let vis_lines = lo.max(piece_lines.start)..hi.min(piece_lines.end);
+                            if vis_lines.is_empty() {
+                                continue;
+                            }
+                            let spans_here = piece.spans(&spec.spans);
+                            let drawn_spans = elided.map(|e| e.spans(&spans_here));
+                            let spans = drawn_spans.as_deref().unwrap_or(&spans_here);
+                            let display = build_piece_display(spec, spec.display_str(n.input.as_deref()), elided, &piece);
+                            emit_layout_runs(
+                                rec,
+                                piece.layout,
+                                vis_lines,
+                                piece_origin,
+                                tk,
+                                inv_s,
+                                clip,
+                                &key,
+                                &display,
+                                Some(&piece),
+                                base_style,
+                                &base_family,
+                                &mono_family,
+                                spans,
+                                color,
+                                o,
+                                redacted,
+                                false,
+                                &color_at,
+                            );
+                        }
                     }
                 }
             }

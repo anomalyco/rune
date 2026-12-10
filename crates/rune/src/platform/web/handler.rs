@@ -32,6 +32,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.embedded = app.embedded;
         self.transparent = app.transparent;
         self.click_through_empty = web_math::click_through::resolve_click_through_empty(app.click_through_empty, self.document);
+        self.preserve_host_focus = web_math::focus_policy::resolve_preserve_host_focus(app.preserve_host_focus, self.document);
         self.gpu_loss_policy = app.gpu_loss_policy;
         let existing = match &app.canvas_id {
             Some(id) => {

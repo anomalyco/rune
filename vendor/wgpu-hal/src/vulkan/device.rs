@@ -300,6 +300,33 @@ impl super::Device {
         drop_callback: Option<crate::DropCallback>,
         memory: super::TextureMemory,
     ) -> super::Texture {
+        unsafe {
+            self.texture_from_raw_with_components(
+                vk_image,
+                desc,
+                drop_callback,
+                memory,
+                vk::ComponentMapping::default(),
+            )
+        }
+    }
+
+    /// Rune: like [`Self::texture_from_raw`], attaching a `vk::ComponentMapping` applied to every
+    /// `VkImageView` created from the returned texture (for example, forcing alpha to `ONE` on
+    /// direct-sampled `SAMPLED`-only `R8G8B8X8_UNORM` Android `AHardwareBuffer`s).
+    ///
+    /// # Safety
+    /// Same preconditions as [`Self::texture_from_raw`], plus `view_components` must be legal
+    /// for every view usage allowed by `desc.usage` (non-identity swizzles require sampled-only
+    /// views, never `STORAGE_BINDING` or `RENDER_ATTACHMENT`).
+    pub unsafe fn texture_from_raw_with_components(
+        &self,
+        vk_image: vk::Image,
+        desc: &crate::TextureDescriptor,
+        drop_callback: Option<crate::DropCallback>,
+        memory: super::TextureMemory,
+        view_components: vk::ComponentMapping,
+    ) -> super::Texture {
         let identity = self.shared.texture_identity_factory.next();
         let drop_guard = crate::DropGuard::from_option(drop_callback);
 
@@ -314,6 +341,7 @@ impl super::Device {
             format: desc.format,
             copy_size: desc.copy_extent(),
             identity,
+            view_components,
         }
     }
 
@@ -1332,6 +1360,7 @@ impl crate::Device for super::Device {
             .image(texture.raw)
             .view_type(conv::map_view_dimension(desc.dimension))
             .format(raw_format)
+            .components(texture.view_components)
             .subresource_range(subresource_range);
         let layers =
             NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");

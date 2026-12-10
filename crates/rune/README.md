@@ -11,7 +11,7 @@ foundation crates beneath it (`rune-core`, `rune-motion`, `rune-gpu`, `rune-imag
   `hello`, `kit-gallery`, `overlay`, `video-tiles`, `live-values`, `shapes`, `web-hello`).
 - **Companion docs:** [`rune-kit`](../rune-kit/README.md) (themable components),
   [`rune-cli`](../rune-cli/README.md) (`rune new`, `rune dev`, `rune check`),
-  [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
+  [`REACT.md`](../../REACT.md) (migrating from React), [`WEB.md`](../../WEB.md), and [`ANDROID.md`](../../ANDROID.md).
 
 ![dark](../../demo/settings-dark.png)
 

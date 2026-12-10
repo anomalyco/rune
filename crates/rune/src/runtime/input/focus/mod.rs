@@ -199,11 +199,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
     }
     input.model_flags = crate::el::InputModelFlags::of(edit);
     if edit.is_secure() {
-        if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
-            // Detach the previously displayed string so the already-shaped layout stays valid
-            // until rebuild, mark redacted so drop zeroizes it, and never borrow from a secret.
-            spec.content = std::mem::take(&mut input.edit.text);
-            spec.set_input_plain_content(false);
+        if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content() || !t.redacted) {
+            if spec.is_input_plain_content() {
+                // Copy instead of moving so `input.edit`'s old buffer is wiped by `TextEdit::drop`
+                // below while keeping the shaped layout valid; `redacted = true` wipes this copy on drop.
+                spec.content = input.edit.text.clone();
+                spec.set_input_plain_content(false);
+            }
             spec.redacted = true;
             spec.clear_shape();
         }
@@ -220,8 +222,13 @@ fn sync_input_focus(input: &mut crate::el::InputSpec, text_spec: Option<&mut cra
         if text != edit.text {
             if let Some(spec) = text_spec.filter(|t| t.is_input_plain_content()) {
                 // Preserve the pre-sync bytes in `spec.content` so `text_layout` and `shape_key`
-                // remain aligned if the app mutated `edit.text` between commit and focus sync.
-                spec.content = std::mem::take(&mut text);
+                // remain aligned if the app mutated `edit.text` between commit and focus sync;
+                // keep `text`'s buffer for in-place reuse when `edit.text` fits in its capacity.
+                spec.content = if edit.text.len() <= text.capacity() {
+                    text.clone()
+                } else {
+                    std::mem::take(&mut text)
+                };
                 spec.set_input_plain_content(false);
             }
             text.clone_from(&edit.text);
@@ -244,7 +251,8 @@ fn is_landmark(nodes: &[Node], i: usize) -> bool {
 
 /// Node `j` is node `i` or inside it.
 pub(in crate::runtime) fn path_inside(nodes: &[Node], j: usize, i: usize) -> bool {
-    let (p, root) = (nodes[j].path.as_str(), nodes[i].path.as_str());
+    let (Some(nj), Some(ni)) = (nodes.get(j), nodes.get(i)) else { return false };
+    let (p, root) = (nj.path.as_str(), ni.path.as_str());
     p == root || root.is_empty() || (p.len() > root.len() && p.starts_with(root) && p.as_bytes()[root.len()] == b'/')
 }
 

@@ -18,6 +18,7 @@ pub(super) struct LayerScope {
     pub(super) hit_origin: [f32; 4],
     pub(super) primitive_start: usize,
     pub(super) surface_start: usize,
+    pub(super) layer_round: Option<([f32; 4], [f32; 4])>,
 }
 
 /// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
@@ -483,11 +484,17 @@ impl RuntimeCore {
             self.instances.push(marker);
             *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP;
         }
+        let had_outer_round = rounded.is_some();
         if let Some(mask) = own_round { *rounded = Some(mask); }
-        if let Some((mask, _)) = *rounded {
-            *clip = intersect(*clip, mask);
-        }
+        if let Some((mask, _)) = *rounded { *clip = intersect(*clip, mask); }
         let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
+        let mut layer_round = None;
+        let round_layer = |marker: &mut Instance, clip: [f32; 4], r: Option<([f32; 4], [f32; 4])>, slot: &mut Option<([f32; 4], [f32; 4])>| {
+            if let Some((_, radii)) = r {
+                marker.round_clip_corners(radii);
+                if marker.fade[3] != 0 { *slot = Some((clip, crate::render::unpack_clip_radii(marker.fade[3]))); }
+            }
+        };
         // `El::cutout_circle` / `El::cutout_circles`: the subtree draws in one layer per hole
         // whose composite cuts it. The outermost hole takes any clips from above; further holes
         // nest inside it with `NO_CLIP`, intersecting their alpha masks.
@@ -496,7 +503,7 @@ impl RuntimeCore {
             for &c in &n.vis.cutouts {
                 let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
                 marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
-                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                round_layer(&mut marker, *clip, *rounded, &mut layer_round);
                 marker.radii = [r[0] + c[0] * k, r[1] + c[1] * k, c[2] * k, c[3] * k];
                 layers.push((i, self.instances.len(), self.surfaces.len()));
                 self.instances.push(marker);
@@ -513,14 +520,14 @@ impl RuntimeCore {
                 let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip,
                     crate::render::LayerSpec { opacity: alpha, ..Default::default() });
                 marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
-                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                round_layer(&mut marker, *clip, *rounded, &mut layer_round);
                 layers.push((i, start_idx, self.surfaces.len()));
                 self.instances.push(marker);
             } else {
                 let draw = crate::render::LayerMaskDraw::new(start_idx as u32, [r[0], r[1], w, h], mask.angle, &mask.stops);
                 let mut marker = Instance::begin_layer([r[0], r[1], w, h], *clip, Default::default());
                 marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
-                if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+                round_layer(&mut marker, *clip, *rounded, &mut layer_round);
                 marker.params[3] = crate::render::LAYER_MASK_PARAM;
                 marker.uv = crate::render::pack_u64_f32(draw.state_hash);
                 layers.push((i, start_idx, self.surfaces.len()));
@@ -544,6 +551,7 @@ impl RuntimeCore {
                 self.instances.push(marker);
                 self.paint.layer_motion_blurs.push(draw);
                 *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
+                layer_round = None;
             }
         }
         // Live, truncated, or single-line text adds a glyph-only rectangle below when it overflows.
@@ -628,8 +636,14 @@ impl RuntimeCore {
                     blend: if dissolve { crate::render::Blend::PlusLighter } else { crate::render::Blend::SourceOver },
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
+            let keep_border_round_inside = !had_outer_round && p.blur == 0.0 && !dissolve && !additive_parent
+                && !rounded_isolate && !soft_fade_isolate && !shader_isolate && !blend_mode_isolate
+                && *fade == [0.0; 4] && n.vis.border_width() > 0.0 && radii != [0.0; 4]
+                && !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll)
+                && own_round.is_some_and(|(mr, _)| mr == r) && *rounded == own_round;
             marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
-            if let Some((_, radii)) = *rounded { marker.round_clip_corners(radii); }
+            if !keep_border_round_inside { round_layer(&mut marker, *clip, *rounded, &mut layer_round); }
+            if p.blur > 0.0 || shader_isolate { layer_round = None; }
             if shader_isolate && let Some(shader) = own_shader.as_ref() {
                 let eff_scale = (sc * s).max(1e-4);
                 let (params, param_count) = shader.uniform_data().resolve();
@@ -670,7 +684,8 @@ impl RuntimeCore {
                     || additive_parent || shader_isolate || blend_mode_isolate || is_flight,
             });
             // Clip the completed layer, never its inputs (including off-wall blur taps).
-            *clip = NO_CLIP; *fade = [0.0; 4]; *fade_origin = NO_CLIP; *rounded = None;
+            (*fade, *fade_origin) = ([0.0; 4], NO_CLIP);
+            if !keep_border_round_inside { (*clip, *rounded) = (NO_CLIP, None); }
             if open_cache {
                 in_cache = true;
                 let eff_scale = sc * s;
@@ -775,6 +790,7 @@ impl RuntimeCore {
             hit_origin,
             primitive_start,
             surface_start,
+            layer_round,
         }
     }
 }

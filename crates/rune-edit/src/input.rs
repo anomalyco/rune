@@ -24,7 +24,7 @@ impl TextEdit {
         self
     }
 
-    fn insert_newline(&mut self, block_for_new_line: Block, soft: bool) {
+    pub(super) fn insert_newline(&mut self, block_for_new_line: Block, soft: bool) {
         if self.secure || self.is_single_line() {
             return;
         }
@@ -68,7 +68,7 @@ impl TextEdit {
 
     /// Moves the caret to `i` (on `side` of it, from a visual step), or collapses a selection to
     /// the end the arrow points at (`right`).
-    fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
+    pub(super) fn move_h(&mut self, (i, side): (usize, parley::Affinity), extend: bool, right: bool, layout: Option<TextFlow<'_>>) {
         let (a, b) = self.range();
         if !extend && a != b {
             let to = self.collapse_to(layout, right);
@@ -490,7 +490,7 @@ impl TextEdit {
         }
     }
 
-    fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
+    pub(super) fn line_edge(&self, layout: Option<TextFlow<'_>>, end: bool) -> usize {
         if self.is_masked() {
             return if end { self.text.len() } else { 0 };
         }

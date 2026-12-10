@@ -704,6 +704,50 @@ impl AnimationStore {
         let token = if anims[1].token != 0 { anims[1].token } else { anims[0].token };
         self.commit_scheduled(t, end, token);
     }
+
+    /// Estimates heap bytes retained by this animation store's lane, track, pool, and map tables.
+    pub fn estimated_bytes(&self) -> usize {
+        let lane_free_inner = self
+            .lane_free
+            .iter()
+            .fold(0usize, |acc, v| acc.saturating_add(v.capacity().saturating_mul(size_of::<u32>())));
+        [
+            self.l_target.capacity().saturating_mul(size_of::<f32>()),
+            self.l_origin.capacity().saturating_mul(size_of::<f32>()),
+            self.l_value.capacity().saturating_mul(size_of::<f32>()),
+            self.l_vel.capacity().saturating_mul(size_of::<f32>()),
+            self.l_layer.capacity().saturating_mul(size_of::<Layer>()),
+            self.l_more.capacity().saturating_mul(size_of::<u32>()),
+            self.l_pending.capacity().saturating_mul(size_of::<u32>()),
+            self.l_curve.capacity().saturating_mul(size_of::<Curve>()),
+            self.lane_free.capacity().saturating_mul(size_of::<Vec<u32>>()),
+            lane_free_inner,
+            self.t_lane0.capacity().saturating_mul(size_of::<u32>()),
+            self.t_n.capacity().saturating_mul(size_of::<u8>()),
+            self.t_settle_at.capacity().saturating_mul(size_of::<f64>()),
+            self.t_next_due.capacity().saturating_mul(size_of::<f64>()),
+            self.t_slot.capacity().saturating_mul(size_of::<u32>()),
+            self.t_meta.capacity().saturating_mul(size_of::<Meta>()),
+            self.t_clock.capacity().saturating_mul(size_of::<u32>()),
+            self.t_held.capacity().saturating_mul(size_of::<bool>()),
+            self.track_free.capacity().saturating_mul(size_of::<u32>()),
+            self.clocks.capacity().saturating_mul(size_of::<SubClock>()),
+            self.clock_free.capacity().saturating_mul(size_of::<u32>()),
+            self.node_clock.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.active.capacity().saturating_mul(size_of::<u32>()),
+            self.touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.set_touched.capacity().saturating_mul(size_of::<TrackId>()),
+            self.starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.ticked_starts.capacity().saturating_mul(size_of::<TrackId>()),
+            self.extra.capacity().saturating_mul(size_of::<Extra>()),
+            self.pending.capacity().saturating_mul(size_of::<Pending>()),
+            self.index.capacity().saturating_mul(size_of::<((u64, u16), u32)>() + 1),
+            self.node_head.capacity().saturating_mul(size_of::<(u64, u32)>() + 1),
+            self.events.capacity().saturating_mul(size_of::<MotionEvent>()),
+        ]
+        .into_iter()
+        .fold(0usize, usize::saturating_add)
+    }
 }
 
 impl Meta {

@@ -252,7 +252,7 @@ impl Compositor<Lab> for LabGfx {
         let res = self.res.as_mut().unwrap();
         let gpu_ms = res.timer.as_mut().and_then(|t| t.begin(f.encoder));
         let rt = &mut *f.rt;
-        let scale = rt.env.scale;
+        let scale = rt.env().scale;
         let now = rt.t;
         let t = now as f32;
         let (w, h) = f.size;

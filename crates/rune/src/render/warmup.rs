@@ -192,6 +192,7 @@ impl Renderer {
         self.backdrops.clear();
         if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
         self.drop_shader_modules();
+        self.release_pipeline_cache();
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();
@@ -322,20 +323,13 @@ impl Renderer {
 /// A window's or overlay's surface draws with `gpu`, which `warm_gpu` then leaves alone.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn surface_gpu(gpu: &std::sync::Arc<super::Gpu>) {
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     super::prewarm::surface_gpu(gpu);
-    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
-    let _ = gpu;
 }
 
 /// The active non-lost `Gpu` currently backing a live window or overlay surface, if any.
-/// Returns `None` on macOS (where panels and windows prewarm/pool independently).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn live_surface_gpu() -> Option<std::sync::Arc<super::Gpu>> {
-    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
-    { super::prewarm::live() }
-    #[cfg(any(target_os = "macos", target_arch = "wasm32"))]
-    { None }
+    super::prewarm::live()
 }
 
 /// A hidden overlay's device and renderer, its surface dropped, for the next window's or

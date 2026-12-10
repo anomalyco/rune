@@ -1,5 +1,7 @@
 //! Layer pool memory reporting, rest/trim reclamation, backdrop sizing, and cache stats.
 
+mod residency;
+
 use super::plan::Disposition;
 use super::*;
 
@@ -387,44 +389,6 @@ impl Renderer {
         self.breakers.reset_all();
     }
 
-    /// Populates `LayerSurfaces` and `BlurSurfaces` residency across monolithic targets, tiled
-    /// `El::cache` layers, retained pools, and spares without double-counting blur scratches.
-    pub(in crate::render) fn collect_layer_and_blur_residency(
-        &self,
-        layers_out: &mut super::residency::OwnerResidency,
-        blur_out: &mut super::residency::OwnerResidency,
-    ) {
-        let base_bytes = |t: &Target| super::residency::texture_logical_bytes(&t.texture)
-            .saturating_add(t.projection.size()).saturating_add(t.quad.size());
-        for (index, slot) in self.layers.targets.iter().enumerate() {
-            let Some(t) = slot else { continue };
-            let b = base_bytes(t);
-            layers_out.add_pinned(b, b, 3);
-            let cached = matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Cached { .. }));
-            if let Some(s) = &t.shader {
-                if cached { layers_out.add_evictable(s.bytes(), 0, 1); } else { layers_out.add_pinned(s.bytes(), s.bytes(), 1); }
-            }
-            if let Some(bl) = &t.blur {
-                if cached { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); } else { blur_out.add_pinned(bl.bytes(), bl.bytes(), bl.allocations()); }
-            }
-        }
-        for t in self.layers.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|tile| &tile.target)) {
-            let b = base_bytes(t);
-            layers_out.add_pinned(b, b, 3);
-            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
-            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
-        }
-        let mut add_evictable = |t: &Target, used_base: bool| {
-            let b = base_bytes(t);
-            layers_out.add_evictable(b, if used_base { b } else { 0 }, 3);
-            if let Some(s) = &t.shader { layers_out.add_evictable(s.bytes(), 0, 1); }
-            if let Some(bl) = &t.blur { blur_out.add_evictable(bl.bytes(), 0, bl.allocations()); }
-        };
-        for t in self.layers.retained.iter().chain(self.layers.tiled.retained.iter().map(|rt| &rt.target)) {
-            add_evictable(t, true);
-        }
-        for t in &self.layers.spare { add_evictable(t, false); }
-    }
 
     /// With `alloc-sites` (a measuring build), the heap dump's `rune-gpu` section lists what this
     /// renderer's pools hold after its latest frame or rest, as `<pool> <count> <bytes>` followed
@@ -645,6 +609,7 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.drop_shader_modules();
+        self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -675,6 +640,16 @@ impl Renderer {
         #[cfg(target_os = "windows")]
         if let Some(handle) = self.gpu_handle() {
             handle.with(|device, _| Self::clear_dx12_shader_cache(device));
+        }
+    }
+
+    /// Releases (or flushes then releases) the persistent Vulkan `wgpu::PipelineCache` handle at
+    /// idle rest (`give_back`) or park (`clear_for_park`), never during active `trim_unused`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn release_pipeline_cache(&mut self) {
+        #[cfg(any(target_os = "android", target_os = "linux"))]
+        if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
+            cache.release_disk_cache();
         }
     }
 

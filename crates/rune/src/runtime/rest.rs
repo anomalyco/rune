@@ -62,6 +62,10 @@ pub(in crate::runtime) struct CompanionStore {
     runtime_id: u64,
     inner: std::rc::Rc<RefCell<CompanionInner>>,
     gpu_residency: std::cell::Cell<Option<crate::render::WindowResidency>>,
+    gpu_resources: std::cell::Cell<Option<crate::render::GpuResourceUsage>>,
+    gpu_resources_hosted: std::cell::Cell<bool>,
+    release_damage_copy: std::cell::Cell<bool>,
+    gpu_resource_reads: RefCell<Vec<crate::el::GpuResourcesRead>>,
 }
 
 impl CompanionStore {
@@ -70,6 +74,10 @@ impl CompanionStore {
             runtime_id,
             inner: std::rc::Rc::new(RefCell::new(CompanionInner::default())),
             gpu_residency: std::cell::Cell::new(None),
+            gpu_resources: std::cell::Cell::new(None),
+            gpu_resources_hosted: std::cell::Cell::new(false),
+            release_damage_copy: std::cell::Cell::new(false),
+            gpu_resource_reads: RefCell::new(Vec::new()),
         }
     }
 
@@ -87,6 +95,54 @@ impl CompanionStore {
     #[inline]
     pub(in crate::runtime) fn set_gpu_residency(&self, snapshot: Option<crate::render::WindowResidency>) {
         self.gpu_residency.set(snapshot);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_resources(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.gpu_resources.get()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_resources(&self, usage: Option<crate::render::GpuResourceUsage>) {
+        self.gpu_resources.set(usage);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn gpu_resources_hosted(&self) -> bool {
+        self.gpu_resources_hosted.get()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn set_gpu_resources_hosted(&self, hosted: bool) {
+        self.gpu_resources_hosted.set(hosted);
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn request_release_damage_copy(&self) {
+        self.release_damage_copy.set(true);
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn take_release_damage_copy(&self) -> bool {
+        self.release_damage_copy.replace(false)
+    }
+
+    pub(in crate::runtime) fn push_gpu_resource_reads(&self, reads: Vec<crate::el::GpuResourcesRead>) {
+        self.gpu_resource_reads.borrow_mut().extend(reads);
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(in crate::runtime) fn has_pending_gpu_resource_reads(&self) -> bool {
+        !self.gpu_resource_reads.borrow().is_empty()
+    }
+
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(in crate::runtime) fn take_gpu_resource_reads(&self) -> Vec<crate::el::GpuResourcesRead> {
+        std::mem::take(&mut *self.gpu_resource_reads.borrow_mut())
     }
 
     pub(in crate::runtime) fn note_commit(&self, global_commit: u64) {
@@ -488,6 +544,7 @@ impl RuntimeCore {
         self.commit.dirty = true;
         self.commit.relayout = true;
         self.tree.sync_nodes_gauge();
+        self.commit.sync_scene_gauge(&self.scene);
     }
 
     fn shrink_frame_tables(&mut self, idle_rest: bool) {
@@ -508,6 +565,7 @@ impl RuntimeCore {
         self.frame.rest();
         shrink_vec(&mut self.events, 32);
         self.scene.shrink_to_live();
+        self.commit.sync_scene_gauge(&self.scene);
         if let Some(a11y) = self.host.a11y_mut() {
             a11y.rest();
         }
@@ -594,6 +652,123 @@ impl RuntimeCore {
             snap.window_id = self.host.companion.runtime_id();
         }
         snap
+    }
+
+    /// Latest per-kind GPU texture and buffer byte breakdown published by this window's renderer,
+    /// or `None` when no GPU renderer snapshot has been published yet.
+    #[inline]
+    pub(crate) fn gpu_resource_usage(&self) -> Option<crate::render::GpuResourceUsage> {
+        self.host.companion.gpu_resources()
+    }
+
+    /// Stores the latest per-kind GPU resource snapshot published by this window's renderer (or
+    /// `None` after GPU teardown/loss).
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn set_gpu_resource_usage(&self, usage: Option<crate::render::GpuResourceUsage>) {
+        self.host.companion.set_gpu_resources(usage);
+    }
+
+    /// Marks whether a live window host fulfills queued [`Tx::read_gpu_resources`] requests directly
+    /// against its GPU renderer.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn set_gpu_resources_hosted(&self, hosted: bool) {
+        self.host.companion.set_gpu_resources_hosted(hosted);
+    }
+
+    /// Returns `true` and clears the flag when a handler requested [`Tx::release_damage_copy`].
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn take_release_damage_copy(&self) -> bool {
+        self.host.companion.take_release_damage_copy()
+    }
+
+    /// Whether any [`Tx::read_gpu_resources`] callback is queued for host fulfillment.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    #[inline]
+    pub(crate) fn has_pending_gpu_resource_reads(&self) -> bool {
+        self.host.companion.has_pending_gpu_resource_reads()
+    }
+
+    /// On headless/non-hosted runtimes, fulfills queued [`Tx::read_gpu_resources`] callbacks in
+    /// the current dispatch turn with the runtime's cached snapshot (or `None`).
+    pub(in crate::runtime) fn run_headless_gpu_resource_reads(
+        &mut self,
+        app: &mut dyn AppDriver,
+        tx: &mut Tx,
+        ran_shared: &mut bool,
+    ) {
+        if self.host.companion.gpu_resources_hosted() {
+            return;
+        }
+        let reads = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
+        if reads.is_empty() {
+            return;
+        }
+        let usage = self.gpu_resource_usage();
+        for read in reads {
+            let outer_live = std::mem::replace(&mut tx.live_only, false);
+            let outer_local = std::mem::replace(&mut tx.local_only, false);
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                if let Some(f) = read.take() {
+                    f(app.states(), usage, out);
+                    this.commit.dirty = true;
+                }
+            });
+            let stayed_local = tx.stays_local();
+            tx.live_only = outer_live;
+            tx.local_only = outer_local;
+            if !ok {
+                *ran_shared = true;
+                break;
+            }
+            if !stayed_local {
+                *ran_shared = true;
+            }
+        }
+        let again = tx.take_cold(|cold| &mut cold.gpu_resource_reads);
+        if !again.is_empty() {
+            self.frame.pending.cold_mut().gpu_resource_reads.extend(again);
+        }
+    }
+
+    /// Delivers queued [`Tx::read_gpu_resources`] callbacks on a live host with a freshly sampled
+    /// `usage` snapshot. Returns `true` when at least one callback ran.
+    #[cfg(any(test, not(target_arch = "wasm32")))]
+    pub(crate) fn deliver_gpu_resource_reads(
+        &mut self,
+        app: &mut dyn AppDriver,
+        usage: Option<crate::render::GpuResourceUsage>,
+    ) -> bool {
+        let reads = self.host.companion.take_gpu_resource_reads();
+        if reads.is_empty() {
+            return false;
+        }
+        let mut any = false;
+        for read in reads {
+            let Some(f) = read.take() else { continue };
+            let (mut one, stall) = self.begin_update(app);
+            if self.panic_recovery_enabled() {
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    f(app.states(), usage, &mut one);
+                })) {
+                    Ok(()) => {
+                        self.finish_update(app, stall, one, true, false);
+                    }
+                    Err(payload) => {
+                        drop(one);
+                        stall.end_named("a `read_gpu_resources` callback");
+                        self.handle_caught_panic(app, crate::PanicPhase::Update, payload);
+                    }
+                }
+            } else {
+                f(app.states(), usage, &mut one);
+                self.finish_update(app, stall, one, true, false);
+            }
+            any = true;
+        }
+        any
     }
 }
 

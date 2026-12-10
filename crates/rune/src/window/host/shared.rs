@@ -83,6 +83,7 @@ impl Host {
         let defaults = shared_state.defaults();
         let mut empty_overlays = Vec::new();
         let dynamic = cx.dynamic;
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
         let inspect_socket = cx.inspect_socket;
         let (prepared, native_handle, slot, gpu_pool, wayland) = HostWaker::prepare(
             &spec.key,
@@ -261,6 +262,7 @@ impl Host {
                 args,
                 keep_running,
                 dynamic,
+                #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
                 inspect_socket,
                 release_gpu: false,
                 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]

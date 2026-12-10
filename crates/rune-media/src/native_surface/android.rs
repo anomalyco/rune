@@ -6,15 +6,20 @@
 //! push it via [`NativeSurface::push_gpu_frame`] or [`NativeSurface::push_hardware_buffer`].
 //!
 //! Rune imports the buffer via `VK_ANDROID_external_memory_android_hardware_buffer`:
-//! - Known RGB formats with `TRANSFER_SRC` (`R8G8B8A8_UNORM`, `R8G8B8X8_UNORM`,
-//!   `R16G16B16A16_FLOAT`, `R10G10B10A2_UNORM`) copy directly into a 3-slot pooled `wgpu::Texture`.
+//! - Known RGB formats with linear-filterable `SAMPLED_IMAGE` (`R8G8B8A8_UNORM`,
+//!   `R8G8B8X8_UNORM`, `R16G16B16A16_FLOAT`, `R10G10B10A2_UNORM`) are sampled directly in place
+//!   as `TextureUses::RESOURCE` (`SHADER_READ_ONLY_OPTIMAL`) with zero intermediate copy or blit
+//!   (`R8G8B8X8_UNORM` forces alpha to `1.0` via `VkImageView` component swizzle) and cached by
+//!   AHB allocation identity across `ImageReader` cycles.
+//! - Known RGB formats advertising `TRANSFER_SRC` without linear-filterable `SAMPLED_IMAGE` fall
+//!   back to copying into a 3-slot pooled `wgpu::Texture`.
 //! - Opaque/vendor-tiled MediaCodec YUV buffers (`VK_FORMAT_UNDEFINED` + `VkExternalFormatANDROID`)
-//!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) blit via a raw
-//!   Vulkan `VkSamplerYcbcrConversion` pass into a 3-slot pooled `wgpu::Texture` with zero CPU
-//!   readback.
-//! - Once the copy/blit submission completes on the GPU (or immediately on drop, clear, skip, or
-//!   validation/import error), Rune releases its `AHardwareBuffer` reference and invokes
-//!   `on_release` once so fixed-size `AImageReader` pools recycle slots promptly.
+//!   and YCbCr formats (`Y8Cb8Cr8_420`, `YCbCr_P010`, `IMPLEMENTATION_DEFINED`) reuse cached
+//!   imported `VkImage`/`VkDeviceMemory`/`VkImageView` handles and blit via a raw Vulkan
+//!   `VkSamplerYcbcrConversion` pass into a 3-slot pooled `wgpu::Texture` with zero CPU readback.
+//! - Once the sampling or copy/blit submission completes on the GPU (or immediately on drop,
+//!   clear, skip, or validation/import error), Rune releases its `AHardwareBuffer` reference and
+//!   invokes `on_release` once so fixed-size `AImageReader` pools recycle slots promptly.
 
 pub(crate) mod abi;
 mod acquire;
@@ -47,16 +52,45 @@ const _: () = {
 
 type CopyEntry = (wgpu::Device, [wgpu::Texture; 2], Option<Arc<()>>);
 
+/// Live direct-sampled Vulkan AHB binding attached to a [`HardwareBufferState`].
+///
+/// Field order matters: `textures` and `lease` drop before `HardwareBufferState::ahb`
+/// (`AHardwareBuffer_release`) and `HardwareBufferState::release` (`on_release`). Any unsubmitted
+/// binary `wait_sem` is destroyed in `Drop`.
+pub(super) struct DirectSampleState {
+    pub(super) device: wgpu::Device,
+    pub(super) textures: [wgpu::Texture; 2],
+    pub(super) raw_image: ash::vk::Image,
+    pub(super) external_queue_family: abi::ExternalQueueFamily,
+    pub(super) queue_family_index: u32,
+    pub(super) lease: Option<Arc<()>>,
+    pub(super) wait_sem: Option<ash::vk::Semaphore>,
+}
+
+impl Drop for DirectSampleState {
+    fn drop(&mut self) {
+        if let Some(sem) = self.wait_sem.take() {
+            acquire::destroy_semaphores(&self.device, vec![sem]);
+        }
+    }
+}
+
 pub(super) struct HardwareBufferState {
-    // Field order matters: `copies` drop first, then `ahb` calls `AHardwareBuffer_release`, and
-    // finally `release` fires the producer's `on_release` callback strictly after AHB release.
+    // Field order matters: `copies` and `direct` drop first (releasing textures, cache leases,
+    // and any unsubmitted wait semaphore), then `ahb` calls `AHardwareBuffer_release`, and finally
+    // `release` fires the producer's `on_release` callback strictly after AHB release.
     pub(super) copies: Mutex<Vec<CopyEntry>>,
-    ahb: Mutex<Option<ndk::OwnedAhb>>,
+    pub(super) direct: Mutex<Option<DirectSampleState>>,
+    ahb: Mutex<Option<Arc<ndk::OwnedAhb>>>,
     release: Mutex<Option<Arc<release::ReleaseGuard>>>,
 }
 
 impl HardwareBufferState {
-    pub(super) fn take_ahb(&self) -> Option<ndk::OwnedAhb> {
+    pub(super) fn borrow_ahb(&self) -> Option<Arc<ndk::OwnedAhb>> {
+        crate::lock::lock(&self.ahb).clone()
+    }
+
+    pub(super) fn take_ahb(&self) -> Option<Arc<ndk::OwnedAhb>> {
         crate::lock::lock(&self.ahb).take()
     }
 
@@ -134,7 +168,8 @@ impl HardwareBuffer {
             validated,
             state: Arc::new(HardwareBufferState {
                 copies: Mutex::new(Vec::new()),
-                ahb: Mutex::new(Some(owned)),
+                direct: Mutex::new(None),
+                ahb: Mutex::new(Some(Arc::new(owned))),
                 release: Mutex::new(None),
             }),
             acquire: None,
@@ -254,15 +289,16 @@ impl NativeSurface {
         gpu_frame::validate_gpu_size(size)?;
         let hdr_peak_nits =
             gpu_frame::resolve_hdr_peak_nits(color.transfer, frame.hdr_peak_nits(), || None);
-        self.replace(Frame {
-            id: frame_id,
+        self.replace(Frame::from_source(
+            frame_id,
+            Source::HardwareBuffer(frame),
             size,
             format,
             color,
-            orient,
             hdr_peak_nits,
-            source: Source::HardwareBuffer(frame),
-        });
+            orient,
+            crate::frame::FrameStorageKind::Gpu,
+        ));
         Ok(())
     }
 }
@@ -310,10 +346,94 @@ pub(crate) fn import(
         }
         .and_then(|importer| importer.import(queue, surface, frame, batch))
     };
-    if result.is_err() {
-        // Release NDK AHB refcount before firing `on_release` on failure.
+    if result.is_err() && crate::lock::lock(&frame.state.direct).is_none() {
+        // Release NDK AHB refcount before firing `on_release` on failure, unless another device
+        // already holds a live direct-sampled import of this frame.
         drop(frame.state.take_ahb());
         drop(frame.state.take_release());
     }
     result
+}
+
+/// Acquire/release barrier command buffers bracketing a `SurfaceRenderer::submit` or
+/// `SurfaceImporter::submit` that samples one or more direct-imported Android `AHardwareBuffer`s.
+pub(crate) struct DirectBarriers {
+    acquire: Option<wgpu::CommandBuffer>,
+    release: Option<wgpu::CommandBuffer>,
+}
+
+/// Stages any pending `sync_file` wait semaphores on `queue` and records matching
+/// `FOREIGN/EXTERNAL <-> graphics_qfi` acquire and release barriers for all direct-sampled
+/// Android `AHardwareBuffer` frames in `buffers`.
+pub(crate) fn prepare_direct_submit<'a>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    buffers: impl IntoIterator<Item = &'a HardwareBuffer>,
+) -> (Option<DirectBarriers>, Option<acquire::WaitSemGuard>) {
+    let mut images: Vec<ash::vk::Image> = Vec::new();
+    let mut wait_sems: Vec<ash::vk::Semaphore> = Vec::new();
+    let mut barrier_params: Option<(abi::ExternalQueueFamily, u32)> = None;
+
+    for hb in buffers {
+        let mut guard = crate::lock::lock(&hb.state.direct);
+        let Some(ds) = guard.as_mut() else {
+            continue;
+        };
+        if ds.device != *device {
+            continue;
+        }
+        barrier_params.get_or_insert((ds.external_queue_family, ds.queue_family_index));
+        if !images.contains(&ds.raw_image) {
+            images.push(ds.raw_image);
+        }
+        if let Some(sem) = ds.wait_sem.take() {
+            wait_sems.push(sem);
+        }
+    }
+    let Some((external, qfi)) = barrier_params else {
+        return (None, None);
+    };
+    let acquire = vulkan::encode_barrier_cb(
+        device,
+        abi::TransferPhase::Acquire,
+        abi::ReadTarget::DirectSample,
+        external,
+        qfi,
+        &images,
+    );
+    let release = vulkan::encode_barrier_cb(
+        device,
+        abi::TransferPhase::Release,
+        abi::ReadTarget::DirectSample,
+        external,
+        qfi,
+        &images,
+    );
+    acquire::stage_wait_semaphores(queue, &wait_sems);
+    let sem_guard =
+        (!wait_sems.is_empty()).then(|| acquire::WaitSemGuard::new(device.clone(), wait_sems));
+    (Some(DirectBarriers { acquire, release }), sem_guard)
+}
+
+/// Submits `encoder` on `queue`, bracketing it with `barriers` when direct-sampled Android
+/// `AHardwareBuffer`s were sampled by `encoder`.
+pub(crate) fn submit_with_barriers(
+    queue: &wgpu::Queue,
+    encoder: wgpu::CommandEncoder,
+    barriers: Option<DirectBarriers>,
+) -> wgpu::SubmissionIndex {
+    match barriers {
+        Some(DirectBarriers { acquire, release }) => {
+            let mut cbs = Vec::with_capacity(3);
+            if let Some(acq) = acquire {
+                cbs.push(acq);
+            }
+            cbs.push(encoder.finish());
+            if let Some(rel) = release {
+                cbs.push(rel);
+            }
+            queue.submit(cbs)
+        }
+        None => queue.submit([encoder.finish()]),
+    }
 }

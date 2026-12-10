@@ -116,15 +116,17 @@ pub(crate) trait DriverBridge {
     }
 
     /// Delivers a key press or release; `unhandled` is the platform action (`Cmd+W`, a menu
-    /// item) it runs if nothing in the view takes it.
-    fn keyboard(
+    /// item) it runs if nothing in the view takes it, and `commands` carries any macOS AppKit
+    /// `doCommandBySelector:` text-editing commands resolved during `keyDown:`.
+    fn keyboard_with_commands(
         &mut self,
         event: &winit::event::KeyEvent,
         mods: winit::keyboard::ModifiersState,
         unhandled: Option<crate::runtime::Unhandled>,
         suppress_logical: bool,
+        commands: crate::edit::KeyCommands,
     ) -> bool {
-        self.driver(|rt, app| crate::input::host_events::keyboard(rt, app, event, mods, unhandled, suppress_logical))
+        self.driver(|rt, app| crate::input::host_events::keyboard_with_commands(rt, app, event, mods, unhandled, suppress_logical, commands))
     }
 
     #[cfg(target_os = "macos")]

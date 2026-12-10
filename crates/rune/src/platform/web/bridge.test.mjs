@@ -7924,3 +7924,229 @@ test('clickThroughEmpty stops propagation on consumed forwarded wheel and restor
     }
     assert.equal(unsetCanvas.style.pointerEvents, '', 'destroy restores empty original pointer-events');
 });
+test('preserveHostFocus never steals DOM focus on mount, background redraws, non-focusing clicks, or document copy', async () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const hostInput = doc.createElement('input');
+    body.append(hostInput);
+    hostInput.focus();
+    assert.equal(doc.activeElement, hostInput);
+
+    // Full-viewport canvas with preserveHostFocus=true (without clickThroughEmpty):
+    // must NOT auto-focus on mount even when activeElement is document.body.
+    const fullCanvas = doc.createElement('canvas');
+    let fullCanvasFocusCalls = 0;
+    const origFullFocus = fullCanvas.focus.bind(fullCanvas);
+    fullCanvas.focus = (...args) => { fullCanvasFocusCalls += 1; return origFullFocus(...args); };
+    body.append(fullCanvas);
+    doc.activeElement = body;
+    const fullH = bridge.mount(fullCanvas, () => {}, false, false, false, 'data-testid', false, false, true);
+    try {
+        await Promise.resolve();
+        assert.equal(doc.activeElement, body, 'full-viewport preserveHostFocus must not focus canvas on mount');
+        assert.equal(fullCanvasFocusCalls, 0);
+
+        // Background frames: sync, syncA11y, focusA11y, syncCopy, and non-focusing activate() must not steal focus.
+        bridge.sync(fullH, '', '', 0, 0, 0, false);
+        bridge.syncA11y(fullH, JSON.stringify([{ k: 'button', p: 'nav/home', t: 'Home', r: [0, 0, 80, 32] }]));
+        bridge.focusA11y(fullH, '');
+        bridge.syncCopy(fullH, 'rune selection');
+        bridge.activate(fullH);
+        assert.equal(doc.activeElement, body);
+        assert.equal(fullCanvasFocusCalls, 0);
+
+        // Document copy while document.body is active must not hijack host page copy.
+        let copied = '';
+        const copyEv = {
+            type: 'copy',
+            target: body,
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
+            clipboardData: { setData(_t, v) { copied = v; } },
+        };
+        doc.dispatchEvent(copyEv);
+        assert.equal(copyEv.defaultPrevented, false);
+        assert.equal(copied, '');
+    } finally {
+        bridge.destroy(fullH);
+    }
+
+    // Embedded canvas with focused host input: mount, background frames, and pointer clicks without Rune focus keep hostInput focused.
+    hostInput.focus();
+    assert.equal(doc.activeElement, hostInput);
+    const canvas = doc.createElement('canvas');
+    let canvasFocusCalls = 0;
+    const origFocus = canvas.focus.bind(canvas);
+    canvas.focus = (...args) => { canvasFocusCalls += 1; return origFocus(...args); };
+    body.append(canvas);
+
+    const h = bridge.mount(canvas, () => {}, true, false, false, 'data-testid', false, false, true);
+    try {
+        await Promise.resolve();
+        assert.equal(doc.activeElement, hostInput, 'embedded mount preserves host input focus');
+
+        // Pointerdown/mousedown prevent default so the browser does not auto-focus canvas,
+        // and activate() with no focused Rune control/field stays a no-op.
+        const pd = { type: 'pointerdown', target: canvas, pointerType: 'mouse', pointerId: 1, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        const md = { type: 'mousedown', target: canvas, button: 0, defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(pd);
+        canvas.dispatchEvent(md);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.syncRuneFocus(h, false);
+        bridge.activate(h);
+        assert.equal(pd.defaultPrevented, true);
+        assert.equal(md.defaultPrevented, true);
+        assert.equal(doc.activeElement, hostInput, 'non-focusing click keeps host input focused');
+        assert.equal(canvasFocusCalls, 0);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('preserveHostFocus allows explicit text input and control focus with a11y parity and releases back to host on Escape or blur', async () => {
+    const { doc, body } = installDom({ platform: 'Linux x86_64' });
+    const hostInput = doc.createElement('input');
+    const hostOther = doc.createElement('button');
+    body.append(hostInput, hostOther);
+
+    const canvas = doc.createElement('canvas');
+    let canvasFocusCalls = 0;
+    const origFocus = canvas.focus.bind(canvas);
+    canvas.focus = (...args) => { canvasFocusCalls += 1; return origFocus(...args); };
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, false, true);
+    try {
+        // 1. Explicit click into Rune text input: focuses hidden textarea and remembers hostInput.
+        hostInput.focus();
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'hi', 0, 2, 2, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'textbox', t: 'Search' }));
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea, 'clicking Rune text input focuses text proxy');
+        assert.equal(h.textarea.getAttribute('aria-label'), 'Search');
+        assert.equal(canvasFocusCalls, 0);
+
+        // Unhandled Escape in text field blurs Rune field and restores focus to hostInput (never canvas).
+        events.length = 0;
+        const escField = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        h.textarea.dispatchEvent(escField);
+        assert.ok(events.some(e => e.kind === 'field_blur' && e.key === 'search'));
+        assert.equal(doc.activeElement, hostInput, 'Escape in Rune text field returns focus to prior host element');
+        assert.equal(canvasFocusCalls, 0);
+
+        // Syncing cleared text field after blur also keeps focus on hostInput without focusing canvas.
+        bridge.syncRuneFocus(h, false);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        assert.equal(doc.activeElement, hostInput);
+        assert.equal(canvasFocusCalls, 0);
+
+        // 2. Programmatic/Rune-handled blur of a focused text field releases directly back to hostInput (never canvas).
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.syncRuneFocus(h, false);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        assert.equal(doc.activeElement, hostInput, 'clearing Rune text focus releases back to hostInput');
+        assert.equal(canvasFocusCalls, 0);
+
+        // 3. Moving focus from Rune text field to a focusable Rune button (Tab inside widget) moves DOM focus to canvas.
+        bridge.syncRuneFocus(h, true);
+        bridge.sync(h, 'search', 'abc', 0, 3, 3, false);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, h.textarea);
+        bridge.sync(h, '', '', 0, 0, 0, false);
+        bridge.focusA11y(h, JSON.stringify({ o: 'button', t: 'Submit' }));
+        assert.equal(doc.activeElement, canvas, 'Tab from Rune text input to Rune button moves focus to canvas');
+        assert.ok(canvas.getAttribute('aria-activedescendant'), 'a11y active-descendant parity preserved');
+
+        // Releasing Rune control focus via syncRuneFocus(false) returns focus to hostInput.
+        bridge.syncRuneFocus(h, false);
+        bridge.focusA11y(h, '');
+        assert.equal(doc.activeElement, hostInput, 'blurring Rune control returns focus to prior host element');
+        assert.equal(canvas.getAttribute('aria-activedescendant'), null);
+
+        // 4. Focusing a non-text Rune control then pressing unhandled Escape emits canvas_blur and restores hostInput.
+        events.length = 0;
+        bridge.syncRuneFocus(h, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, canvas);
+        const escCanvas = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escCanvas);
+        assert.ok(events.some(e => e.kind === 'canvas_blur'));
+        assert.equal(doc.activeElement, hostInput);
+
+        // 5. Clicking a different host element while canvas holds Rune focus emits canvas_blur and does NOT pull focus back.
+        events.length = 0;
+        bridge.syncRuneFocus(h, true);
+        bridge.activate(h);
+        assert.equal(doc.activeElement, canvas);
+        hostOther.focus();
+        doc.dispatchEvent({ type: 'focusin', target: hostOther });
+        await Promise.resolve();
+        assert.ok(events.some(e => e.kind === 'canvas_blur'));
+        bridge.syncRuneFocus(h, false);
+        assert.equal(doc.activeElement, hostOther, 'focus stays on newly focused host element');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('preserveHostFocus supports Tab entry without trapping Tab, popup menu focus handoff, and clickThroughEmpty composition', async () => {
+    const { doc, win, body } = installDom({ platform: 'Linux x86_64' });
+    globalThis.innerWidth = 800;
+    const hostInput = doc.createElement('input');
+    const hostButton = doc.createElement('button');
+    body.append(hostInput, hostButton);
+
+    const canvas = doc.createElement('canvas');
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 500, height: 400, right: 500, bottom: 400 });
+    body.append(canvas);
+
+    const events = [];
+    const h = bridge.mount(canvas, msg => events.push(JSON.parse(msg)), true, false, false, 'data-testid', false, true, true);
+    try {
+        await Promise.resolve();
+        assert.equal(canvas.style.pointerEvents, 'none', 'clickThroughEmpty composes with preserveHostFocus');
+
+        // Explicit Tab entry onto canvas remembers relatedTarget; unhandled Tab when no Rune control is focused is NOT prevented.
+        hostInput.focus();
+        canvas.focus();
+        canvas.dispatchEvent({ type: 'focus', target: canvas, relatedTarget: hostInput });
+        const tabEv = { type: 'keydown', key: 'Tab', code: 'Tab', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(tabEv);
+        assert.equal(tabEv.defaultPrevented, false, 'Tab on unfocused canvas passes through to host tab flow');
+
+        // Unhandled Escape on canvas returns focus to prior hostInput (relatedTarget from Tab).
+        const escEv = { type: 'keydown', key: 'Escape', code: 'Escape', defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+        canvas.dispatchEvent(escEv);
+        assert.equal(doc.activeElement, hostInput, 'Escape on Tab-focused canvas restores prior host focus');
+
+        // Opening a Rune popup menu focuses the menu, and Escape returns focus cleanly to hostInput (not canvas).
+        const spec = JSON.stringify({ items: [{ id: 'a', title: 'Action' }] });
+        bridge.showMenu(h, spec, 40, 40, 160, false);
+        const menu = body.children.find(el => el.getAttribute('data-rune-menu') !== null);
+        assert.ok(menu);
+        assert.equal(doc.activeElement, menu);
+        assert.equal(canvas.style.pointerEvents, 'auto', 'clickThroughEmpty pins pointer-events:auto while menu is open');
+        doc.dispatchEvent({ type: 'keydown', key: 'Escape', preventDefault() {}, stopPropagation() {} });
+        assert.equal(doc.activeElement, hostInput, 'Escape closing popup menu restores hostInput instead of canvas');
+        assert.equal(canvas.style.pointerEvents, 'none', 'clickThroughEmpty restores pointer-events:none after menu closes');
+
+        // Opening a popup menu then clicking an outside host button dismisses without stealing focus back to hostInput or canvas.
+        bridge.showMenu(h, spec, 40, 40, 160, false);
+        doc.dispatchEvent({ type: 'pointerdown', target: hostButton });
+        hostButton.focus();
+        assert.equal(doc.activeElement, hostButton, 'clicking external host element while menu is open keeps focus on clicked host element');
+
+        // Click-through hit rect hover/click over non-focusing surface does not steal focus from hostButton.
+        bridge.syncClickThrough(h, false, new Float32Array([100, 50, 220, 90]));
+        win.dispatchEvent({ type: 'pointermove', target: hostButton, clientX: 150, clientY: 70, pointerType: 'mouse', pointerId: 1 });
+        assert.equal(canvas.style.pointerEvents, 'auto');
+        bridge.activate(h);
+        assert.equal(doc.activeElement, hostButton, 'non-focusing hit-rect interaction preserves host focus');
+    } finally {
+        bridge.destroy(h);
+    }
+});

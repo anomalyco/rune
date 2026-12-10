@@ -122,7 +122,7 @@ fn radial_gradient_multi_stop_elliptical_quad_shrinking_and_validation() {
     }
 
     let mut rt = Runtime::new(false, multi_view, (140.0, 100.0), Env::new(true, 1.0));
-    rt.transparent = true;
+    rt.set_transparent(true);
     rt.frame(0.0);
 
     // Verify inner radial band's quad is shrunk to the bbox of centre ± t1*r (52×27 vs full 120×80).

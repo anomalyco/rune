@@ -95,14 +95,18 @@ pub fn triangulate_compound(
         return (Vec::new(), Vec::new());
     }
     let eps = scale_eps(&clean);
+    let eps2 = eps * eps;
     let loops = if !has_intersections_or_touches(&clean, eps) {
         // Fast path: single simple contour with no self-intersections.
         if clean.len() == 1 {
+            if signed_area2(&clean[0]).abs() <= eps2 {
+                return (Vec::new(), Vec::new());
+            }
             let pts: Vec<[f32; 2]> = clean[0].iter().map(|&[x, y]| [x as f32, y as f32]).collect();
             let tris = triangulate(&pts);
             return (pts, tris);
         }
-        classify_disjoint_contours(&clean, rule)
+        classify_disjoint_contours(&clean, rule, eps2)
     } else {
         extract_boundary_loops(&clean, rule, eps)
     };
@@ -173,7 +177,9 @@ pub fn triangulate_compound(
     (verts, triangles)
 }
 
-/// Removes non-finite points, consecutive duplicates, closing duplicates, and zero-area contours.
+/// Removes non-finite points, consecutive duplicates, closing duplicates, and geometrically
+/// degenerate (collinear or collapsed) contours while keeping self-intersecting zero-net-area
+/// contours such as bowties and figure-eights for planar splitting.
 fn sanitize_contours(contours: &[Vec<[f32; 2]>]) -> Vec<Vec<[f64; 2]>> {
     let mut raw: Vec<Vec<[f64; 2]>> = Vec::with_capacity(contours.len());
     for c in contours {
@@ -202,22 +208,49 @@ fn sanitize_contours(contours: &[Vec<[f32; 2]>]) -> Vec<Vec<[f64; 2]>> {
         while dedup.len() >= 2 && dist2(dedup[0], *dedup.last().unwrap()) <= eps2 {
             dedup.pop();
         }
-        if dedup.len() >= 3 && signed_area2(&dedup).abs() > eps2 {
+        if dedup.len() >= 3 && !is_collinear(&dedup, eps) {
             out.push(dedup);
         }
     }
     out
 }
 
+/// Returns true if every vertex lies within `eps` of a single line (including a collapsed point).
+fn is_collinear(pts: &[[f64; 2]], eps: f64) -> bool {
+    let a = pts[0];
+    let Some(&b) = pts
+        .iter()
+        .skip(1)
+        .max_by(|&&p, &&q| dist2(a, p).total_cmp(&dist2(a, q)))
+    else {
+        return true;
+    };
+    let Some(&c) = pts
+        .iter()
+        .max_by(|&&p, &&q| dist2(b, p).total_cmp(&dist2(b, q)))
+    else {
+        return true;
+    };
+    let len = (c[0] - b[0]).hypot(c[1] - b[1]);
+    if len <= eps {
+        return true;
+    }
+    let tol = eps * len;
+    pts.iter().all(|&p| cross2(b, c, p).abs() <= tol)
+}
+
 /// Classifies non-intersecting contours into positive-area outers and negative-area holes under
 /// `rule`, dropping contours that have filled (or unfilled) regions on both sides.
-fn classify_disjoint_contours(contours: &[Vec<[f64; 2]>], rule: FillRule) -> planar::Loops {
+fn classify_disjoint_contours(contours: &[Vec<[f64; 2]>], rule: FillRule, eps2: f64) -> planar::Loops {
     let areas: Vec<f64> = contours.iter().map(|c| signed_area2(c)).collect();
     let mut vertices = Vec::new();
     let mut outers = Vec::new();
     let mut holes = Vec::new();
 
     for (i, c) in contours.iter().enumerate() {
+        if areas[i].abs() <= eps2 {
+            continue;
+        }
         let probe = c[0];
         let w_out: i32 = contours
             .iter()

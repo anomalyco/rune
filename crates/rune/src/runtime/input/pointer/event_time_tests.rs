@@ -88,7 +88,7 @@ fn headless_mouse_drag_and_live_input_scope_keep_per_event_times() {
     rt.frame(0.016);
     rt.pointer_move(40.0, 20.0);
     rt.frame(0.024);
-    rt.pointer_up(60.0, 20.0);
+    rt.pointer_up(40.0, 20.0);
     rt.frame(0.0);
 
     assert_eq!(rt.state.events.len(), 3);
@@ -399,4 +399,54 @@ fn non_finite_touch_time_falls_back_to_runtime_clock_and_sizes_hold() {
     assert_eq!(rt.state.len(), 2);
     assert_time_near(rt.state[0], 0.25, "NaN touch Down falls back to virtual clock");
     assert_time_near(rt.state[1], 0.25, "infinite touch Up falls back to virtual clock");
+}
+
+#[test]
+fn touch_drag_lift_skips_zero_delta_move_and_reports_moved_lift() {
+    #[derive(Default)]
+    struct Log {
+        events: Vec<(Phase, f32, f64)>,
+    }
+
+    fn view(_: &Log, _: &mut Cx<Log>) -> El {
+        el().key("pad")
+            .size(300.0, 300.0)
+            .touch_drags_at_once()
+            .on_drag(|s: &mut Log, d: &mut Drag, _| {
+                s.events.push((d.phase, d.x, d.time()));
+            })
+    }
+
+    let mut rt = Runtime::new(Log::default(), view, (300.0, 300.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // 1. Stationary touch_drags_at_once tap lifts at origin without a zero-delta Move.
+    rt.touch(1, TouchPhase::Started, 100.0, 100.0, 1.000);
+    rt.touch(1, TouchPhase::Ended, 100.0, 100.0, 1.020);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.events.len(), 2);
+    assert_eq!((rt.state.events[0].0, rt.state.events[0].1), (Phase::Down, 100.0));
+    assert_time_near(rt.state.events[0].2, 1.000, "stationary Down");
+    assert_eq!((rt.state.events[1].0, rt.state.events[1].1), (Phase::Up, 100.0));
+    assert_time_near(rt.state.events[1].2, 1.020, "stationary Up");
+
+    // 2. Lifting a dragging finger at a new coordinate still reports Move before Up.
+    rt.update(|s, _| s.events.clear());
+    rt.touch(2, TouchPhase::Started, 100.0, 100.0, 2.000);
+    rt.touch(2, TouchPhase::Moved, 140.0, 100.0, 2.016);
+    rt.touch(2, TouchPhase::Ended, 160.0, 100.0, 2.032);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.events.len(), 4);
+    let expected = [
+        (Phase::Down, 100.0, 2.000),
+        (Phase::Move, 140.0, 2.016),
+        (Phase::Move, 160.0, 2.032),
+        (Phase::Up, 160.0, 2.032),
+    ];
+    for (idx, (&(phase, x, time), &(ep, ex, et))) in rt.state.events.iter().zip(&expected).enumerate() {
+        assert_eq!((phase, x), (ep, ex), "moved-lift event {idx} phase/x");
+        assert_time_near(time, et, &format!("moved-lift event {idx} Drag::time"));
+    }
 }

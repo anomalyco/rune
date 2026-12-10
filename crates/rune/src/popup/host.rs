@@ -14,15 +14,20 @@ mod content;
 mod effects;
 mod input;
 mod runtime;
-#[cfg(not(test))]
+#[cfg(not(any(test, target_os = "macos")))]
 use backend::BackendOpenRequest;
 use backend::HostBackend;
+#[cfg(target_os = "macos")]
+use backend::MacBackend;
 pub(crate) use backend::PresentOutcome;
-#[cfg(not(all(
-    unix,
-    not(target_os = "macos"),
-    not(target_os = "ios"),
-    not(target_os = "android")
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )
 )))]
 use backend::UnsupportedBackend;
 #[cfg(all(
@@ -32,7 +37,7 @@ use backend::UnsupportedBackend;
     not(target_os = "android")
 ))]
 use backend::WaylandBackend;
-#[cfg(test)]
+#[cfg(any(test, target_os = "macos"))]
 pub(crate) use backend::{BackendEvent, BackendOpenRequest, PopupBackend};
 use content::PopupContent;
 use input::HostPointerFocus;
@@ -174,6 +179,8 @@ impl PopupHost {
     /// Creates an unbound [`PopupHost`] (call [`Self::bind_window`] before opening native popups).
     pub fn new() -> Self {
         let _host_id = NEXT_HOST_ID.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "macos")]
+        let backend = HostBackend::Mac(MacBackend::new(_host_id));
         #[cfg(all(
             unix,
             not(target_os = "macos"),
@@ -181,11 +188,14 @@ impl PopupHost {
             not(target_os = "android")
         ))]
         let backend = HostBackend::Wayland(WaylandBackend::new(_host_id));
-        #[cfg(not(all(
-            unix,
-            not(target_os = "macos"),
-            not(target_os = "ios"),
-            not(target_os = "android")
+        #[cfg(not(any(
+            target_os = "macos",
+            all(
+                unix,
+                not(target_os = "macos"),
+                not(target_os = "ios"),
+                not(target_os = "android")
+            )
         )))]
         let backend = HostBackend::Unsupported(UnsupportedBackend);
         Self::from_backend(backend)
@@ -417,6 +427,8 @@ impl PopupHost {
                 scale_factor: self.scale_factor,
                 grab: grab_pair,
                 grab_required: spec.grab_policy() == PopupGrabPolicy::RequireGrab,
+                passive: spec.is_passive(),
+                dismiss_on_escape: spec.dismisses_on_escape(),
             },
         ) {
             Ok(attached) => attached,

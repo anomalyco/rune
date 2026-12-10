@@ -187,8 +187,10 @@ impl Retire<Weak<Gpu>> {
             self.retire_now(gpu, now);
             renderer.trim_uploads();
         }
-        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
         rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
         crate::render::residency::publish_window_residency(snap);
     }
 
@@ -202,8 +204,10 @@ impl Retire<Weak<Gpu>> {
             rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
         }
         renderer.trim_unused(&mut rt.text.atlas.resident_caches, &rt.images);
-        let snap = renderer.residency_snapshot(rt.residency_window_id(), Some(&rt.text.atlas), Some(&rt.images));
+        let wid = rt.residency_window_id();
+        let snap = renderer.residency_snapshot(wid, Some(&rt.text.atlas), Some(&rt.images));
         rt.set_gpu_residency(Some(snap));
+        rt.set_gpu_resource_usage(Some(renderer.gpu_resource_usage_for(wid)));
         crate::render::residency::publish_window_residency(snap);
     }
 

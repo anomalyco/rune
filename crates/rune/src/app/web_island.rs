@@ -149,6 +149,7 @@ pub struct WebIsland<S> {
     pub(crate) fit_content_height: bool,
     pub(crate) transparent: bool,
     pub(crate) click_through_empty: bool,
+    pub(crate) preserve_host_focus: bool,
     pub(crate) on_key: Option<fn(&mut S, &KeyEvent, &mut Tx) -> bool>,
     pub(crate) on_focus: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_ready: Option<OnIslandReady>,
@@ -165,6 +166,7 @@ impl<S: 'static> WebIsland<S> {
             fit_content_height: false,
             transparent: false,
             click_through_empty: false,
+            preserve_host_focus: false,
             on_key: None,
             on_focus: None,
             on_ready: None,
@@ -199,6 +201,14 @@ impl<S: 'static> WebIsland<S> {
     /// [`crate::App::click_through_empty`]). Defaults to `false`.
     pub fn click_through_empty(mut self, enabled: bool) -> Self {
         self.click_through_empty = enabled;
+        self
+    }
+
+    /// Prevent this island's canvas from forcibly claiming keyboard focus from the host page on
+    /// mount, redraws, or non-focusing pointer clicks (see [`crate::App::preserve_host_focus`]).
+    /// Defaults to `false`.
+    pub fn preserve_host_focus(mut self, enabled: bool) -> Self {
+        self.preserve_host_focus = enabled;
         self
     }
 

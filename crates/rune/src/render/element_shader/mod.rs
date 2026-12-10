@@ -551,6 +551,11 @@ impl Scratch {
             * u64::from(self.texture.format().block_copy_size(None).unwrap())
     }
 
+    #[inline]
+    pub(super) fn uniform_bytes(&self) -> u64 {
+        self.uniforms.size()
+    }
+
     pub(super) fn forget_uniforms(&mut self) {
         self.last_key = None;
     }
