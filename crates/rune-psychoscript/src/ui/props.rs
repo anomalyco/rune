@@ -5,8 +5,8 @@ use std::rc::Rc;
 use crate::bridge::{HostCtx, Val};
 use rune::{Align, Color, El, ScrollSpec, TextStyle};
 
+pub(crate) use super::atoms::Atom;
 pub use super::atoms::prop_names;
-pub(crate) use super::atoms::{Atom, NAMES, atom};
 use super::effects::{self, Gradient};
 use super::motion::{self, Presence};
 use super::values::{
@@ -302,7 +302,7 @@ impl Props {
         env: &Env,
         is_text: bool,
     ) -> Result<(), String> {
-        let pname = NAMES[atom as usize].0;
+        let pname = atom.as_str();
         let num = |v: Value<'_>| finite(pname, v);
         let flag = |v: Value<'_>| match v {
             Value::Bool(b) => Ok(b),
@@ -651,7 +651,7 @@ fn as_str(atom: Atom, v: Value<'_>) -> Result<&str, String> {
     match v {
         Value::Str(s) => Ok(s),
         other => expect_err(
-            &format!("{} must be a string", NAMES[atom as usize].0),
+            &format!("{} must be a string", atom.as_str()),
             other,
         ),
     }

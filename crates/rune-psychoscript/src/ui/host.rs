@@ -9,8 +9,9 @@ use crate::handle::PinGuard;
 use rune::{Color, El};
 use rustc_hash::FxHashMap;
 
+use super::atoms::PropName;
 use super::nodes::{is_props_obj, take_children};
-use super::props::{self, Atom, Props, Value};
+use super::props::{Atom, Props, Value};
 use super::{Callback, Env, Frame, TEMPLATES_CAP, top, unwrap_handle, wrap_handle};
 use crate::Data;
 
@@ -54,14 +55,13 @@ const MAX_CACHED_DATA_VALUES: usize = 256;
 const DATA_MAX_DEPTH: usize = 64;
 
 struct HostEntry {
-    name: String,
+    name: PropName,
     prop: Option<Prop>,
     raw: Val,
 }
 
 pub(super) struct CachedEntry {
-    pub(super) name: Box<str>,
-    pub(super) atom: Option<Atom>,
+    pub(super) name: PropName,
     pub(super) prop: Option<Prop>,
 }
 
@@ -155,7 +155,7 @@ impl HostEntries {
     #[inline]
     fn get(&self, idx: usize) -> (&str, Option<&Prop>) {
         match self {
-            HostEntries::Cached(s) => (s[idx].name.as_ref(), s[idx].prop.as_ref()),
+            HostEntries::Cached(s) => (s[idx].name.as_str(), s[idx].prop.as_ref()),
             HostEntries::Owned(v) => (v[idx].name.as_str(), v[idx].prop.as_ref()),
             HostEntries::Empty => ("", None),
         }
@@ -171,9 +171,16 @@ impl HostEntries {
 
     #[inline]
     fn find_key(&self) -> Option<Rc<str>> {
-        (0..self.len()).rev().find_map(|i| match self.get(i) {
-            ("key", Some(Prop::String(s))) => Some(s.as_str().into()),
-            _ => None,
+        (0..self.len()).rev().find_map(|i| match self {
+            HostEntries::Cached(s) => match (&s[i].name, &s[i].prop) {
+                (PropName::Atom(Atom::Key), Some(Prop::String(v))) => Some(v.as_str().into()),
+                _ => None,
+            },
+            HostEntries::Owned(v) => match (&v[i].name, &v[i].prop) {
+                (PropName::Atom(Atom::Key), Some(Prop::String(s))) => Some(s.as_str().into()),
+                _ => None,
+            },
+            HostEntries::Empty => None,
         })
     }
 
@@ -202,7 +209,7 @@ pub struct NodeArgs {
     over: HostEntries,
     pub children: Vec<El>,
     attach: &'static super::Attach,
-    env: Rc<Env>,
+    pub(super) env: Rc<Env>,
     used: Cell<u64>,
 }
 
@@ -532,8 +539,7 @@ fn resolve_host_props(
         let entries: Rc<[CachedEntry]> = owned
             .into_iter()
             .map(|e| CachedEntry {
-                atom: props::atom(&e.name),
-                name: e.name.into_boxed_str(),
+                name: e.name,
                 prop: e.prop,
             })
             .collect();
@@ -559,7 +565,7 @@ fn collect_host_props(
     let mut fn_entries: Vec<(usize, Val)> = Vec::new();
     let mut cacheable = want_cache;
     let cache_floor = (*budget).saturating_sub(MAX_CACHED_DATA_VALUES);
-    ctx.obj_for_each(obj, |k, v| {
+    ctx.obj_for_each_ui_prop(obj, |atom, k, v| {
         if cacheable && out.len() >= MAX_CACHED_ENTRIES {
             cacheable = false;
         }
@@ -576,7 +582,7 @@ fn collect_host_props(
             fn_entries.push((out.len(), v));
             None // populated below once ctx borrow ends
         } else {
-            if cacheable && props::atom(k).is_some_and(is_complex_atom) {
+            if cacheable && atom.is_some_and(is_complex_atom) {
                 cacheable = false;
             }
             let data = if cacheable {
@@ -587,7 +593,7 @@ fn collect_host_props(
             Some(Prop::Data(data))
         };
         out.push(HostEntry {
-            name: k.to_owned(),
+            name: PropName::from_entry(atom, k),
             prop,
             raw: v,
         });
@@ -744,14 +750,13 @@ impl Apply<'_> {
             HostEntries::Empty => Ok(()),
             HostEntries::Cached(slice) => {
                 for (i, e) in slice.iter().enumerate() {
-                    self.apply_one(ctx, offset + i, e.name.as_ref(), e.atom, e.prop.as_ref(), None)?;
+                    self.apply_one(ctx, offset + i, e.name.as_str(), e.name.atom(), e.prop.as_ref(), None)?;
                 }
                 Ok(())
             }
             HostEntries::Owned(vec) => {
                 for (i, e) in vec.iter().enumerate() {
-                    let name = e.name.as_str();
-                    self.apply_one(ctx, offset + i, name, props::atom(name), e.prop.as_ref(), Some(e.raw))?;
+                    self.apply_one(ctx, offset + i, e.name.as_str(), e.name.atom(), e.prop.as_ref(), Some(e.raw))?;
                 }
                 Ok(())
             }

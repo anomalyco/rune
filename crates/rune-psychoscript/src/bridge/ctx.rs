@@ -7,10 +7,11 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Weak;
 
-use super::raw::{ObjEntries, RawHost};
+use super::raw::{ObjEntries, RawHost, UiPropEntries, UiPropKey};
 
 thread_local! {
     static OBJ_ENTRIES_POOL: RefCell<Vec<ObjEntries>> = const { RefCell::new(Vec::new()) };
+    static UI_PROP_ENTRIES_POOL: RefCell<Vec<UiPropEntries>> = const { RefCell::new(Vec::new()) };
 }
 
 const POOL_MAX_BUFFERS: usize = 8;
@@ -19,6 +20,14 @@ const POOL_MAX_ENTRIES: usize = 128;
 
 pub(crate) fn clear_obj_entries_pool() {
     OBJ_ENTRIES_POOL
+        .try_with(|p| {
+            if let Ok(mut pool) = p.try_borrow_mut() {
+                pool.clear();
+                pool.shrink_to_fit();
+            }
+        })
+        .ok();
+    UI_PROP_ENTRIES_POOL
         .try_with(|p| {
             if let Ok(mut pool) = p.try_borrow_mut() {
                 pool.clear();
@@ -55,6 +64,43 @@ impl Drop for PooledEntries {
         }
         buf.clear();
         OBJ_ENTRIES_POOL
+            .try_with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.len() < POOL_MAX_BUFFERS {
+                    pool.push(buf);
+                }
+            })
+            .ok();
+    }
+}
+
+struct PooledUiProps(UiPropEntries);
+
+impl PooledUiProps {
+    #[inline]
+    fn take() -> Self {
+        let buf = UI_PROP_ENTRIES_POOL
+            .try_with(|p| p.borrow_mut().pop())
+            .ok()
+            .flatten()
+            .unwrap_or_else(UiPropEntries::new);
+        PooledUiProps(buf)
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut UiPropEntries {
+        &mut self.0
+    }
+}
+
+impl Drop for PooledUiProps {
+    fn drop(&mut self) {
+        let mut buf = std::mem::replace(&mut self.0, UiPropEntries::new());
+        if buf.names.capacity() > POOL_MAX_NAME_BYTES || buf.entries.capacity() > POOL_MAX_ENTRIES {
+            return;
+        }
+        buf.clear();
+        UI_PROP_ENTRIES_POOL
             .try_with(|p| {
                 let mut pool = p.borrow_mut();
                 if pool.len() < POOL_MAX_BUFFERS {
@@ -352,6 +398,28 @@ impl<'a> HostCtx<'a> {
         self.raw.borrow_mut().fill_obj_entries(o, entries);
         for &(start, end, val) in &entries.entries {
             f(&entries.names[start..end], val);
+        }
+    }
+
+    /// Iterates own enumerable properties of `o`, resolving standard `@rune/ui` prop names into
+    /// [`Atom`](crate::ui::atoms::Atom) during the VM walk with zero name copy for known props and
+    /// exact string parity for unknown or custom `HostNode` props.
+    pub(crate) fn obj_for_each_ui_prop(
+        &self,
+        o: Val,
+        mut f: impl FnMut(Option<crate::ui::atoms::Atom>, &str, Val),
+    ) {
+        if !o.is_obj_ref() {
+            return;
+        }
+        let mut guard = PooledUiProps::take();
+        let entries = guard.get_mut();
+        self.raw.borrow_mut().fill_ui_prop_entries(o, entries);
+        for &(key, val) in &entries.entries {
+            match key {
+                UiPropKey::Atom(atom) => f(Some(atom), atom.as_str(), val),
+                UiPropKey::Name(start, end) => f(None, &entries.names[start..end], val),
+            }
         }
     }
 

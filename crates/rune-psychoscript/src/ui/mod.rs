@@ -19,15 +19,18 @@ pub(crate) mod props;
 mod retained;
 pub(crate) mod rich;
 pub(crate) mod rows;
+mod templates;
 pub(crate) mod values;
 pub(crate) mod view;
+
+pub(crate) use templates::{Reuse, TEMPLATES_CAP, Templates};
 
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{FnHandle, HostCtx, Val};
 use rune::{Color, El, Tx};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use crate::handle::{PinGuard, Record};
 use crate::script::Inner;
@@ -114,115 +117,6 @@ pub(crate) struct Env {
     pub(crate) text_color: Cell<Option<Color>>,
     pub(crate) templates: Rc<RefCell<Templates>>,
     pub(crate) recording: RefCell<Option<Resolved>>,
-}
-
-/// Cache of nodes decoded from `Object.freeze(...)` style objects, keyed by `(obj_id, kind)`,
-/// alongside parsed frozen style entries for custom [`host::HostNode`]s.
-#[derive(Default)]
-pub(crate) struct Templates {
-    pub(super) nodes: FxHashMap<(u64, u8), Template>,
-    pub(crate) host: host::HostTemplates,
-}
-
-pub(crate) const TEMPLATES_CAP: usize = 1024;
-
-pub(crate) struct Template {
-    el: El,
-    under: El,
-    pub(super) props: props::Props,
-    dark: bool,
-    reduced_motion: bool,
-    pub(super) colors: Box<[(Box<str>, Color)]>,
-    checked: Cell<u64>,
-    pub(super) _pinned: Rc<PinGuard>,
-}
-
-#[allow(clippy::large_enum_variant)]
-pub(crate) enum Reuse {
-    Whole(El),
-    Under(El, props::Props),
-}
-
-impl Templates {
-    pub(crate) fn sync_salt(&mut self, salt: u64) {
-        self.host.sync_salt(salt);
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn clear(&mut self) {
-        self.nodes.clear();
-        self.host.clear();
-    }
-
-    /// Prunes cached templates built for another theme/motion mode and shrinks sparse tables with
-    /// 2× hysteresis (and to 0 when empty) while keeping every active frozen template warm.
-    pub(crate) fn trim(&mut self, dark: bool, reduced_motion: bool) {
-        self.nodes
-            .retain(|_, t| t.dark == dark && t.reduced_motion == reduced_motion);
-        if self.nodes.is_empty() {
-            if self.nodes.capacity() > 0 {
-                self.nodes.shrink_to_fit();
-            }
-        } else {
-            let cap = self.nodes.len().saturating_mul(2).max(16);
-            if self.nodes.capacity() > cap {
-                self.nodes.shrink_to(cap);
-            }
-        }
-        self.host.trim();
-    }
-
-    pub(crate) fn get(&self, key: (u64, u8), env: &Env, layered: bool) -> Option<Reuse> {
-        let t = self.nodes.get(&key)?;
-        if t.checked.get() != env.render {
-            let holds = t.dark == env.dark
-                && t.reduced_motion == env.reduced_motion
-                && t.colors
-                    .iter()
-                    .all(|(n, c)| env.resolve(n).ok() == Some(*c));
-            if !holds {
-                return None;
-            }
-            t.checked.set(env.render);
-        }
-        Some(if layered {
-            Reuse::Under(t.under.clone(), t.props.clone())
-        } else {
-            Reuse::Whole(t.el.clone())
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn put(
-        &mut self,
-        ctx: &mut HostCtx<'_>,
-        style_val: Val,
-        key: (u64, u8),
-        env: &Env,
-        el: El,
-        under: El,
-        props: props::Props,
-        colors: Vec<(Box<str>, Color)>,
-    ) {
-        if self.nodes.len() >= TEMPLATES_CAP && !self.nodes.contains_key(&key) {
-            self.nodes.clear();
-        }
-        let h = ctx.pin_val(style_val);
-        let pinned = PinGuard::new(h.root(), env.vm, ctx.garbage());
-        self.nodes.insert(
-            key,
-            Template {
-                el,
-                under,
-                props,
-                dark: env.dark,
-                reduced_motion: env.reduced_motion,
-                colors: colors.into_boxed_slice(),
-                checked: Cell::new(env.render),
-                _pinned: pinned,
-            },
-        );
-    }
 }
 
 /// Type-erased event attachment functions specialized for the window's state type `S`.

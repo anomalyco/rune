@@ -9,7 +9,7 @@ use crate::Data;
 use crate::handle::PinGuard;
 
 use super::host::{CachedEntry, HostTemplate, HostTemplates, Prop};
-use super::{Template, Templates};
+use super::templates::{Template, Templates};
 
 const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
 
@@ -81,7 +81,7 @@ impl HostTemplates {
                 );
                 for entry in t.entries.iter() {
                     bytes = bytes
-                        .saturating_add(entry.name.len())
+                        .saturating_add(entry.name.heap_bytes())
                         .saturating_add(prop_retained_bytes(&entry.prop));
                 }
             }
@@ -104,7 +104,7 @@ impl Templates {
             .saturating_mul(std::mem::size_of::<((u64, u8), Template)>() + 1);
         for t in self.nodes.values() {
             bytes = bytes
-                .saturating_add(t.props.retained_bytes())
+                .saturating_add(t.body.retained_bytes())
                 .saturating_add(
                     t.colors
                         .len()

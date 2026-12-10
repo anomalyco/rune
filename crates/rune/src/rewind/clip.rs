@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use super::tape::{FIELDS, Q, Tape};
+use super::tape::{FIELDS, Q, Tape, TapeName};
 
 /// Checkpoints every this many frames, so rebuilding a frame replays at most this many.
 const STRIDE: usize = 64;
@@ -97,7 +97,7 @@ impl Change {
 /// The last stretch of a window's frames, frozen by [`Rewind::freeze`](super::Rewind::freeze).
 pub struct Clip {
     pub(crate) node_ids: Vec<u64>,
-    pub(crate) names: Vec<String>,
+    pub(crate) names: Vec<TapeName>,
     pub(crate) static_names: Vec<bool>,
     pub(crate) evicted_frames: u64,
     pub(crate) omitted_dynamic_names: u64,
@@ -212,7 +212,7 @@ impl Clip {
     pub fn has_jump(&self, k: usize) -> bool { self.jumps.get(k).is_some_and(|j| !j.is_empty()) }
 
     /// An element's name: its trace name, key or path.
-    pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", String::as_str) }
+    pub fn name(&self, id: u32) -> &str { self.names.get(id as usize).map_or("", TapeName::as_str) }
 
     /// Runtime `NodeId.0` associated with clip element `id`, for unifying `.runecap` IDs.
     pub(crate) fn node_id(&self, id: u32) -> Option<u64> {
