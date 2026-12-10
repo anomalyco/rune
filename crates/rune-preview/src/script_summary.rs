@@ -79,33 +79,10 @@ fn infer_action_kind(obj: &serde_json::Map<String, Value>) -> &str {
             return val.trim();
         }
     }
-    for known in [
-        "mark",
-        "click",
-        "press",
-        "release",
-        "move",
-        "drag",
-        "scroll",
-        "wheel",
-        "text",
-        "paste",
-        "resize",
-        "prefer",
-        "wait",
-        "trigger",
-        "focus_key",
-        "shortcut",
-        "physical",
-        "modifier",
-        "hold",
-        "menu",
-        "power",
-        "open_url",
-    ] {
-        if obj.contains_key(known) {
-            return known;
-        }
+    let known = "mark click press release move drag scroll wheel text paste resize prefer wait \
+                 trigger focus_key shortcut physical modifier hold menu power open_url";
+    if let Some(known) = known.split(' ').find(|k| obj.contains_key(*k)) {
+        return known;
     }
     if obj.contains_key("focus") {
         return "focus";
@@ -136,28 +113,14 @@ fn summarize_action_detail(obj: &serde_json::Map<String, Value>) -> Option<Strin
     if let Some(text) = obj.get("text").and_then(Value::as_str) {
         return Some(format!("text: {text:?}"));
     }
-    if let (Some(x), Some(y)) = (
-        obj.get("x").and_then(Value::as_f64),
-        obj.get("y").and_then(Value::as_f64),
-    ) && x.is_finite()
-        && y.is_finite()
-    {
+    let finite = |key: &str| obj.get(key)?.as_f64().filter(|n| n.is_finite());
+    if let (Some(x), Some(y)) = (finite("x"), finite("y")) {
         return Some(format!("({x:.0}, {y:.0})"));
     }
-    if let (Some(dx), Some(dy)) = (
-        obj.get("dx").and_then(Value::as_f64),
-        obj.get("dy").and_then(Value::as_f64),
-    ) && dx.is_finite()
-        && dy.is_finite()
-    {
+    if let (Some(dx), Some(dy)) = (finite("dx"), finite("dy")) {
         return Some(format!("delta ({dx:.0}, {dy:.0})"));
     }
-    if let (Some(w), Some(h)) = (
-        obj.get("w").and_then(Value::as_f64),
-        obj.get("h").and_then(Value::as_f64),
-    ) && w.is_finite()
-        && h.is_finite()
-    {
+    if let (Some(w), Some(h)) = (finite("w"), finite("h")) {
         return Some(format!("{w:.0}x{h:.0}"));
     }
     if let Some(note) = obj.get("detail").and_then(Value::as_str) {
