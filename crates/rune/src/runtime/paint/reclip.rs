@@ -32,23 +32,84 @@ pub(super) fn blocked_by_sticky(rt: &RuntimeCore, i: usize) -> bool {
             || rt.scroll.sticky_bands.iter().any(|b| Some(b.0) == rt.tree.nodes[i].parent()))
 }
 
-/// True when visible outer-clip reuse is unsafe because `round_clip_corners` (`fade[3]`) or a
-/// moving faded edge in `pack_fade` (`fade[2]`) couples emitted instance metadata to the clip rect.
-/// `pack_fade` computes each edge independently from `clip[e]`, `width[e]`, and `origin[e]`, so an
-/// orthogonal fade (for example a vertical `scroll_fade` during a horizontal pane drag) stays reusable.
+/// Bitmask of axes whose inherited hit or paint fade origin changed: bit 0 = X, bit 1 = Y.
+#[inline(always)]
+pub(super) fn fade_origin_changed_axes(
+    old_fo: [f32; 4],
+    new_fo: [f32; 4],
+    old_pfo: [f32; 4],
+    new_pfo: [f32; 4],
+) -> u8 {
+    let x = old_fo[0].to_bits() != new_fo[0].to_bits()
+        || old_fo[2].to_bits() != new_fo[2].to_bits()
+        || old_pfo[0].to_bits() != new_pfo[0].to_bits()
+        || old_pfo[2].to_bits() != new_pfo[2].to_bits();
+    let y = old_fo[1].to_bits() != new_fo[1].to_bits()
+        || old_fo[3].to_bits() != new_fo[3].to_bits()
+        || old_pfo[1].to_bits() != new_pfo[1].to_bits()
+        || old_pfo[3].to_bits() != new_pfo[3].to_bits();
+    u8::from(x) | (u8::from(y) << 1)
+}
+
+/// Shrinks `safe` away from the soft-edge fade bands defined by `(fade, origin)`.
+#[inline(always)]
+pub(super) fn inset_fade_safe(mut safe: [f32; 4], fade: [f32; 4], origin: [f32; 4]) -> [f32; 4] {
+    let w = fade.map(crate::runtime::paint::soft_edges::fade_extent);
+    if w[0] > 0.0 { safe[0] = safe[0].max(origin[0] + w[0]); }
+    if w[1] > 0.0 { safe[1] = safe[1].max(origin[1] + w[1]); }
+    if w[2] > 0.0 { safe[2] = safe[2].min(origin[2] - w[2]); }
+    if w[3] > 0.0 { safe[3] = safe[3].min(origin[3] - w[3]); }
+    safe
+}
+
+/// True when visible outer-clip or fade-origin reuse is unsafe because `round_clip_corners`
+/// (`fade[3]`) or a moving faded edge in `pack_fade` (`fade[2]`) couples emitted instance metadata
+/// to the clip rect. `pack_fade` computes each edge independently from `clip[e]`, `width[e]`, and
+/// `origin[e]`, so an orthogonal fade stays reusable, and a moving faded edge stays bit-exact when
+/// the subtree has no inner clip or layer and `clip[e] == origin[e]` on both frames (`distance == 0`)
+/// while `shift::plan` keeps `sr.bounds` strictly clear of both old and new fade bands.
 #[inline(always)]
 pub(super) fn blocked_by_mask_or_fade(
     pcold: &InhCold,
-    old_c: [f32; 4],
-    new_c: [f32; 4],
-    old_pc: [f32; 4],
-    new_pc: [f32; 4],
+    (old_c, new_c): ([f32; 4], [f32; 4]),
+    (old_pc, new_pc): ([f32; 4], [f32; 4]),
+    (old_fo, old_pfo): ([f32; 4], [f32; 4]),
+    no_inner_clip_or_layer: bool,
 ) -> bool {
-    pcold.rounded.is_some()
-        || (0..4).any(|e| {
-            (old_pc[e].to_bits() != new_pc[e].to_bits() || old_c[e].to_bits() != new_c[e].to_bits())
-                && (pcold.fade[e] != 0.0 || pcold.paint_fade[e] != 0.0)
-        })
+    if pcold.rounded.is_some() {
+        return true;
+    }
+    (0..4).any(|e| {
+        let origin_changed = old_fo[e].to_bits() != pcold.fade_origin[e].to_bits()
+            || old_pfo[e].to_bits() != pcold.paint_fade_origin[e].to_bits();
+        let clip_edge_changed = old_pc[e].to_bits() != new_pc[e].to_bits()
+            || old_c[e].to_bits() != new_c[e].to_bits();
+        if !origin_changed && !clip_edge_changed {
+            return false;
+        }
+        if origin_changed && !no_inner_clip_or_layer {
+            return true;
+        }
+        let has_paint_fade = pcold.paint_fade[e] != 0.0;
+        let has_hit_fade = pcold.fade[e] != 0.0;
+        if !has_paint_fade && !has_hit_fade {
+            return false;
+        }
+        if !no_inner_clip_or_layer {
+            return true;
+        }
+        let paint_ok = !has_paint_fade
+            || (old_pc[e].is_finite()
+                && new_pc[e].is_finite()
+                && old_pc[e] == old_pfo[e]
+                && new_pc[e] == pcold.paint_fade_origin[e]);
+        let hit_ok = !has_hit_fade
+            || (old_c[e].is_finite()
+                && new_c[e].is_finite()
+                && old_c[e] == old_fo[e]
+                && new_c[e] == pcold.fade_origin[e]);
+        !(paint_ok && hit_ok)
+    })
 }
 
 /// Shrinks `safe` to also stay inside the previous outer clips when any outer clip edge moved.
