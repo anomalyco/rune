@@ -349,7 +349,7 @@ impl Workspace {
             if let Some(handle) = app_handle.clone()
                 && let Err(err) = rune::task::spawn("electron-port read file", move || {
                     let loaded = std::fs::read_to_string(&path);
-                    handle.update(move |s, _| {
+                    handle.update(move |s: &mut Workspace, _: &mut Tx| {
                         if let Some(target) = s.docs.iter_mut().find(|d| d.id == id) {
                             match loaded {
                                 Ok(contents) => {

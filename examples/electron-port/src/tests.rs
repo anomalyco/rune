@@ -1,4 +1,4 @@
-use rune::{CloseResponse, Env, QuitResponse, Runtime, WindowPlacement};
+use rune::{CloseResponse, Env, QuitResponse, Runtime, Tx, WindowPlacement};
 
 use crate::desktop::{on_close_request, on_quit_request};
 use crate::state::{
@@ -58,23 +58,23 @@ fn unsaved_close_and_quit_defer_until_saved() {
 
     // Close and quit requests must defer and open the confirmation dialog.
     let mut close_resp = CloseResponse::Close;
-    rt.update(|s, tx| close_resp = on_close_request(s, tx));
+    rt.update(|s: &mut Workspace, tx: &mut Tx| close_resp = on_close_request(s, tx));
     rt.frame(0.2);
     assert_eq!(close_resp, CloseResponse::Defer);
     assert_eq!(rt.state.prompt, UnsavedPrompt::Close(WindowSlot::Main));
     assert!(rt.find("unsaved-dialog").is_some());
 
     let mut quit_resp = QuitResponse::Quit;
-    rt.update(|s, tx| quit_resp = on_quit_request(s, tx));
+    rt.update(|s: &mut Workspace, tx: &mut Tx| quit_resp = on_quit_request(s, tx));
     rt.frame(0.3);
     assert_eq!(quit_resp, QuitResponse::Defer);
     assert_eq!(rt.state.prompt, UnsavedPrompt::Quit);
 
     // Saving clears dirty state so close and quit proceed cleanly.
-    rt.update(|s, tx| s.save_all(tx));
+    rt.update(|s: &mut Workspace, tx: &mut Tx| s.save_all(tx));
     rt.frame(0.4);
     assert_eq!(rt.state.unsaved_count(), 0);
-    rt.update(|s, tx| {
+    rt.update(|s: &mut Workspace, tx: &mut Tx| {
         close_resp = on_close_request(s, tx);
         quit_resp = on_quit_request(s, tx);
     });

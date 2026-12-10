@@ -3,7 +3,7 @@
 //! over one `Workspace` state.
 
 use rune::tok::{self, radius, space, type_};
-use rune::{Color, Cx, El, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
+use rune::{Color, Cx, El, PointerPress, ScrollSpec, Tx, col, el, row, spacer, text, text_input};
 
 use crate::desktop::{
     open_files_dialog, open_row_context_menu, request_close_from_ui, save_file_dialog,
@@ -96,25 +96,35 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
                 ),
         )
         .child(spacer())
-        .child(action_button("btn-new", "New", None, t, move |s, tx| s.new_doc(slot, tx)))
-        .child(action_button("btn-open", "Open", None, t, |_, tx| open_files_dialog(tx)))
+        .child(action_button("btn-new", "New", None, t, move |s: &mut Workspace, tx: &mut Tx| {
+            s.new_doc(slot, tx);
+        }))
+        .child(action_button("btn-open", "Open", None, t, |_: &mut Workspace, tx: &mut Tx| {
+            open_files_dialog(tx);
+        }))
         .child(action_button(
             "btn-save",
             "Save",
             doc.dirty.then_some(accent),
             t,
-            move |s, tx| s.save_active(slot, tx),
+            move |s: &mut Workspace, tx: &mut Tx| s.save_active(slot, tx),
         ))
-        .child(action_button("btn-save-as", "Save As", None, t, |s, tx| {
+        .child(action_button("btn-save-as", "Save As", None, t, |s: &mut Workspace, tx: &mut Tx| {
             save_file_dialog(s, tx);
         }))
-        .child(action_button("btn-notify", "Notify", None, t, move |s, _| {
+        .child(action_button("btn-notify", "Notify", None, t, move |s: &mut Workspace, _: &mut Tx| {
             trigger_background_notification(s, slot);
         }))
-        .child(action_button("btn-other-window", other_label, None, t, move |s, tx| {
-            s.focus_slot(slot.other(), None, tx);
-        }))
-        .child(action_button("btn-close", "Close", None, t, move |s, tx| {
+        .child(action_button(
+            "btn-other-window",
+            other_label,
+            None,
+            t,
+            move |s: &mut Workspace, tx: &mut Tx| {
+                s.focus_slot(slot.other(), None, tx);
+            },
+        ))
+        .child(action_button("btn-close", "Close", None, t, move |s: &mut Workspace, tx: &mut Tx| {
             request_close_from_ui(s, slot, tx);
         }));
 
@@ -146,7 +156,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             .fill(if selected { accent.alpha(0.85) } else { Color::TRANSPARENT })
             .hover(if selected { Color::TRANSPARENT } else { t.hover })
             .on_press(move |s: &mut Workspace, tx: &mut Tx| s.select_doc(slot, i, tx))
-            .on_secondary_press(move |_: &mut Workspace, press, tx| {
+            .on_secondary_press(move |_: &mut Workspace, press: PointerPress, tx: &mut Tx| {
                 open_row_context_menu(i, slot, press, is_dirty, can_delete, doc_id.clone(), tx);
             })
             .child(
@@ -204,7 +214,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         if doc.dirty { "Unsaved (Mark Saved)" } else { "Mark Unsaved" },
         doc.dirty.then_some(accent),
         t,
-        move |s, tx| s.toggle_dirty(active_idx, slot, tx),
+        move |s: &mut Workspace, tx: &mut Tx| s.toggle_dirty(active_idx, slot, tx),
     );
 
     let editor = text_input(&doc.body, type_::BODY.lh(20.0))
@@ -300,15 +310,21 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
         } else {
             format!("\"{}\" has unsaved changes. Save before closing?", doc.title)
         };
-        let cancel = action_button("prompt-cancel", "Cancel", None, t, |s, _| {
-            s.prompt = UnsavedPrompt::None;
-        });
+        let cancel = action_button(
+            "prompt-cancel",
+            "Cancel",
+            None,
+            t,
+            |s: &mut Workspace, _: &mut Tx| {
+                s.prompt = UnsavedPrompt::None;
+            },
+        );
         let discard = action_button(
             "prompt-discard",
             if is_quit { "Discard & Quit" } else { "Discard & Close" },
             None,
             t,
-            move |s, tx| {
+            move |s: &mut Workspace, tx: &mut Tx| {
                 if is_quit {
                     s.discard_all(tx);
                     tx.quit();
@@ -325,7 +341,7 @@ pub(crate) fn view(s: &Workspace, cx: &mut Cx<Workspace>) -> El {
             if is_quit { "Save & Quit" } else { "Save & Close" },
             Some(accent),
             t,
-            move |s, tx| {
+            move |s: &mut Workspace, tx: &mut Tx| {
                 if is_quit {
                     s.save_all(tx);
                     tx.quit();

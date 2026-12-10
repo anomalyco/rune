@@ -10,7 +10,7 @@ use rune::{
     PopupMenu, QuitResponse, Shortcut, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx,
     WindowHandle, WindowPlacement,
 };
-use rune_notify::{Identity, Notification};
+use rune_notify::{Click, Identity, Notification};
 
 use crate::state::{APP_ID, URL_SCHEME, UnsavedPrompt, WindowSlot, Workspace};
 
@@ -26,7 +26,7 @@ fn with_shortcut(item: MenuItem<Workspace>, accel: &str) -> MenuItem<Workspace> 
 pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
     vec![
         with_shortcut(
-            MenuItem::new("New Document", |s, tx| {
+            MenuItem::new("New Document", |s: &mut Workspace, tx: &mut Tx| {
                 s.new_doc(WindowSlot::from_key(tx.window_key()), tx);
             })
             .id("file-new")
@@ -34,25 +34,25 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
             "mod+n",
         ),
         with_shortcut(
-            MenuItem::new("Open…", |_, tx| open_files_dialog(tx))
+            MenuItem::new("Open…", |_: &mut Workspace, tx: &mut Tx| open_files_dialog(tx))
                 .id("file-open")
                 .menu("File"),
             "mod+o",
         ),
         with_shortcut(
-            MenuItem::new("Save", |s, tx| {
+            MenuItem::new("Save", |s: &mut Workspace, tx: &mut Tx| {
                 s.save_active(WindowSlot::from_key(tx.window_key()), tx);
             })
             .id("file-save")
             .menu("File"),
             "mod+s",
         ),
-        MenuItem::new("Save As…", |s, tx| save_file_dialog(s, tx))
+        MenuItem::new("Save As…", |s: &mut Workspace, tx: &mut Tx| save_file_dialog(s, tx))
             .id("file-save-as")
             .menu("File"),
         MenuItem::separator().menu("File"),
         with_shortcut(
-            MenuItem::new("Close Window", |s, tx| {
+            MenuItem::new("Close Window", |s: &mut Workspace, tx: &mut Tx| {
                 request_close_from_ui(s, WindowSlot::from_key(tx.window_key()), tx);
             })
             .id("file-close")
@@ -60,19 +60,19 @@ pub(crate) fn native_menu_items() -> Vec<MenuItem<Workspace>> {
             "mod+w",
         ),
         with_shortcut(
-            MenuItem::new("Quit Electron Port", |s, tx| {
+            MenuItem::new("Quit Electron Port", |s: &mut Workspace, tx: &mut Tx| {
                 request_quit_from_ui(s, tx);
             })
             .id("file-quit")
             .menu("File"),
             "mod+q",
         ),
-        MenuItem::new("Focus Secondary Window", |s, tx| {
+        MenuItem::new("Focus Secondary Window", |s: &mut Workspace, tx: &mut Tx| {
             s.focus_slot(WindowSlot::Secondary, None, tx);
         })
         .id("window-secondary")
         .menu("Window"),
-        MenuItem::new("Post Background Notification", |s, tx| {
+        MenuItem::new("Post Background Notification", |s: &mut Workspace, tx: &mut Tx| {
             trigger_background_notification(s, WindowSlot::from_key(tx.window_key()));
         })
         .id("window-notify")
@@ -154,7 +154,7 @@ pub(crate) fn open_files_dialog(tx: &mut Tx) {
         ..FileDialogOptions::default()
     }
     .filter("Markdown & Text", &["md", "txt"]);
-    tx.open_files(options, |s: &mut Workspace, result, tx| match result {
+    tx.open_files(options, |s: &mut Workspace, result, tx: &mut Tx| match result {
         Ok(Some(paths)) => s.open_from_paths(WindowSlot::from_key(tx.window_key()), paths, tx),
         Ok(None) => s.status = "Open dialog cancelled".into(),
         Err(err) => s.status = format!("Open dialog unavailable: {err}"),
@@ -171,7 +171,7 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
         ..FileDialogOptions::default()
     }
     .filter("Markdown", &["md"]);
-    tx.save_file(options, |s: &mut Workspace, result, tx| {
+    tx.save_file(options, |s: &mut Workspace, result, tx: &mut Tx| {
         let slot = WindowSlot::from_key(tx.window_key());
         match result {
             Ok(Some(path)) => {
@@ -184,7 +184,7 @@ pub(crate) fn save_file_dialog(s: &Workspace, tx: &mut Tx) {
                 let Some(handle) = s.app_handle.clone() else { return };
                 if let Err(err) = rune::task::spawn("electron-port save file", move || {
                     let outcome = std::fs::write(&path, contents);
-                    handle.update(move |s, _| match outcome {
+                    handle.update(move |s: &mut Workspace, _: &mut Tx| match outcome {
                         Ok(()) => s.status = format!("Saved \"{title}\" to {}", path.display()),
                         Err(write_err) => s.status = format!("Save failed: {write_err}"),
                     });
@@ -218,7 +218,7 @@ pub(crate) fn open_row_context_menu(
         .item(PopupItem::new("copy-link", "Copy Deep Link"))
         .separator()
         .item(PopupItem::new("delete", "Delete").enabled(can_delete));
-    tx.popup_menu(menu, press, move |s: &mut Workspace, picked, tx| match picked {
+    tx.popup_menu(menu, press, move |s: &mut Workspace, picked, tx: &mut Tx| match picked {
         Some("open-other") => {
             s.select_doc(slot.other(), idx, tx);
             s.focus_slot(slot.other(), None, tx);
@@ -252,7 +252,7 @@ pub(crate) fn trigger_background_notification(s: &mut Workspace, slot: WindowSlo
             .info("doc", doc_id.as_str())
             .sound(!quiet);
         let posted = rune_notify::post(&note);
-        handle.update(move |s, _| {
+        handle.update(move |s: &mut Workspace, _: &mut Tx| {
             s.status = if posted {
                 format!("Posted OS notification for \"{doc_title}\"")
             } else {
@@ -274,10 +274,10 @@ pub(crate) fn register_notifications() {
 }
 
 pub(crate) fn install_notification_click_handler(handle: AppHandle<Workspace>) {
-    rune_notify::on_click(move |click| {
+    rune_notify::on_click(move |click: Click| {
         let doc_id = click.get("doc").unwrap_or("welcome").to_owned();
         let token = click.activation_token().map(str::to_owned);
-        handle.update(move |s, tx| {
+        handle.update(move |s: &mut Workspace, tx: &mut Tx| {
             s.focus_document_from_notification(&doc_id, token.as_deref(), tx);
         });
     });
@@ -295,7 +295,7 @@ pub(crate) fn install_tray(
     let spec = TraySpec::new(APP_ID, "Electron Port", tray_icon(false))
         .tooltip("Electron Port — click to open main window")
         .menu(tray_menu(false));
-    match Tray::new(spec, move |event| match event {
+    match Tray::new(spec, move |event: TrayEvent| match event {
         TrayEvent::Activate { token } => {
             if let Some(tok) = token {
                 handle.activate(tok);
@@ -316,7 +316,7 @@ pub(crate) fn install_tray(
                     }
                     tray.set_menu(tray_menu(next));
                 }
-                handle.update(move |s, _| {
+                handle.update(move |s: &mut Workspace, _: &mut Tx| {
                     s.quiet_mode = next;
                     s.status = if next {
                         "Quiet mode enabled from tray".into()
@@ -326,7 +326,7 @@ pub(crate) fn install_tray(
                 });
             }
             "notify" => {
-                handle.update(|s, tx| {
+                handle.update(|s: &mut Workspace, tx: &mut Tx| {
                     trigger_background_notification(s, WindowSlot::from_key(tx.window_key()));
                 });
             }

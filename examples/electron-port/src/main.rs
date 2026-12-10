@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rune::prefs::Prefs;
-use rune::{App, AppSpec, SharedWindowSpec, Tray};
+use rune::{App, AppSpec, SharedWindowSpec, Tray, Tx, WindowHandle};
 
 use state::{
     APP_ID, SECONDARY_WINDOW_KEY, URL_SCHEME, UnsavedPrompt, WindowSlot, Workspace, load_placement,
@@ -46,19 +46,19 @@ fn main() {
         min_size: Some((560.0, 380.0)),
         on_key: Some(desktop::on_key),
         scenes: &[
-            ("default", |_| {}),
-            ("unsaved-close", |s| {
+            ("default", |_: &mut Workspace| {}),
+            ("unsaved-close", |s: &mut Workspace| {
                 s.docs[0].dirty = true;
                 s.prompt = UnsavedPrompt::Close(WindowSlot::Main);
                 s.status = "Unsaved changes in Migration checklist".into();
             }),
-            ("unsaved-quit", |s| {
+            ("unsaved-quit", |s: &mut Workspace| {
                 s.docs[0].dirty = true;
                 s.docs[1].dirty = true;
                 s.prompt = UnsavedPrompt::Quit;
                 s.status = "2 unsaved documents before quit".into();
             }),
-            ("deep-link", |s| {
+            ("deep-link", |s: &mut Workspace| {
                 s.open_deep_link_state("architecture");
             }),
         ],
@@ -119,14 +119,14 @@ fn main() {
         ws.secondary_window = Some(init_secondary);
         ws
     })
-    .on_window(move |window| {
+    .on_window(move |window: &WindowHandle| {
         let win = window.clone();
-        win_handle.update(move |s, tx| {
+        win_handle.update(move |s: &mut Workspace, tx: &mut Tx| {
             s.main_window = Some(win);
             s.sync_window_chrome(WindowSlot::Main, tx);
         });
     })
-    .on_ready(move |_| {
+    .on_ready(move |_: &WindowHandle| {
         if !headless && !tray_installed.swap(true, Ordering::AcqRel) {
             desktop::install_tray(
                 ready_handle.clone(),
