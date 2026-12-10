@@ -29,6 +29,7 @@ pub mod line_selection;
 pub mod markdown;
 #[cfg(feature = "math")]
 pub mod math;
+pub mod media_viewer;
 #[cfg(feature = "mermaid")]
 pub mod mermaid;
 pub mod node_graph;
@@ -206,6 +207,21 @@ pub use markdown::{
     Case, CodeFrame, DiffFrame, Highlight, ImageFrame, InlineBlockKind, InlineBoxItem,
     InlineBoxPlacement, InlineDecorations, InlineTextCtx, InputEdit, InputTransform, Markdown,
     MarkdownStyle, MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
+};
+pub use media_viewer::{
+    AnnotationId, AnnotationKind, AnnotationStroke, AnnotationTool, AspectRatio,
+    DEFAULT_ERASER_RADIUS, DEFAULT_GHOST_MAX_OPACITY, DEFAULT_GHOST_MIN_OPACITY, DEFAULT_MAX_ZOOM,
+    DEFAULT_MIN_ZOOM, DEFAULT_STROKE_WIDTH, DEFAULT_TWO_UP_GAP, DEFAULT_WIPE_HIT_SLOP,
+    DEFAULT_WIPE_POSITION, EraseMode, GhostConfig, GhostFrameLayer, GhostKind, GhostVisibility,
+    MediaRect, MediaSlot, MediaViewer, MediaViewerEffect, MediaViewerEvent, MediaViewerKeyAction,
+    MediaViewerPhase, MediaViewerState, NormPoint, PaneLayout, ViewerCamera, ViewerLayout,
+    ViewerMode, WipeOrientation, aspect_distance, clamp_camera, compute_viewer_layout,
+    decode_media_viewer_key, displayed_media_rect, distance_to_segment_aspect,
+    erase_annotations_along_segment, evaluate_ghost_visibility, export_px_to_media,
+    fit_aspect_rect, hit_test_wipe_handle, letterbox_bars, max_camera_pan, media_to_export_px,
+    media_to_screen, pan_camera_by, pane_at_point, screen_to_media, screen_to_media_clamped,
+    screen_to_wipe_position, slot_matches, step_media_viewer_phase, visible_annotations_for_frame,
+    zoom_camera_at,
 };
 pub use node_graph::COARSE_NUDGE_MULTIPLIER;
 pub use node_graph::ChangePhase;
