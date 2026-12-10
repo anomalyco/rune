@@ -1,5 +1,6 @@
 //! Seek coalescing and bounded sequential lookahead planning for HTTP `Range` media streams.
 
+use super::cache::invalid_config;
 use super::{ByteRange, RemoteError};
 
 /// Hard ceiling on lookahead or coalesced chunks per range request.
@@ -30,13 +31,13 @@ impl PrefetchConfig {
     /// Validates prefetch and coalescing bounds.
     pub fn validate(&self) -> Result<(), RemoteError> {
         if self.lookahead_chunks > MAX_COALESCE_CHUNKS_CAP {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "lookahead_chunks {} exceeds ceiling {MAX_COALESCE_CHUNKS_CAP}",
                 self.lookahead_chunks
             )));
         }
         if !(1..=MAX_COALESCE_CHUNKS_CAP).contains(&self.max_coalesce_chunks) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_coalesce_chunks {} must be within [1, {MAX_COALESCE_CHUNKS_CAP}]",
                 self.max_coalesce_chunks
             )));

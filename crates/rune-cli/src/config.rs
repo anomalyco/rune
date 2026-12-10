@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use toml_edit::{DocumentMut, Item, TableLike};
 
 use crate::CliError;
-use crate::args::{DevArgs, DevMode};
+use crate::args::{DevArgs, DevMode, error_fmt};
 
 pub const DEFAULT_PORT: u16 = 18745;
 
@@ -78,7 +78,7 @@ pub fn find_manifest(explicit: Option<&Path>, start_dir: &Path) -> Result<PathBu
             start_dir.join(path)
         };
         if !resolved.is_file() {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "manifest not found: {}",
                 resolved.display()
             )));
@@ -93,7 +93,7 @@ pub fn find_manifest(explicit: Option<&Path>, start_dir: &Path) -> Result<PathBu
             return canonical_or_self(&candidate);
         }
         if !dir.pop() {
-            return Err(CliError::new(format!(
+            return Err(error_fmt(format_args!(
                 "could not find Cargo.toml in {} or any parent directory (pass --manifest-path)",
                 start_dir.display()
             )));
@@ -105,7 +105,7 @@ pub fn find_manifest(explicit: Option<&Path>, start_dir: &Path) -> Result<PathBu
 pub fn find_workspace_root(crate_dir: &Path) -> Result<PathBuf, CliError> {
     let manifest_path = crate_dir.join("Cargo.toml");
     let text = fs::read_to_string(&manifest_path).map_err(|err| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to read {}: {err}",
             manifest_path.display()
         ))
@@ -147,7 +147,7 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
         .to_path_buf();
 
     let text = fs::read_to_string(&manifest_path).map_err(|err| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "failed to read {}: {err}",
             manifest_path.display()
         ))
@@ -158,7 +158,7 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
         .get("package")
         .and_then(Item::as_table_like)
         .ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "{} has no [package] table (pass --manifest-path to an app crate's Cargo.toml)",
                 manifest_path.display()
             ))
@@ -168,7 +168,7 @@ pub fn load_crate_meta(manifest_path: &Path) -> Result<CrateMeta, CliError> {
         .get("name")
         .and_then(Item::as_str)
         .ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "{} is missing [package].name",
                 manifest_path.display()
             ))
@@ -233,7 +233,7 @@ fn read_optional_toml_file(path: &Path) -> Result<Option<String>, CliError> {
         {
             Ok(None)
         }
-        Err(err) => Err(CliError::new(format!(
+        Err(err) => Err(error_fmt(format_args!(
             "failed to read {}: {err}",
             path.display()
         ))),
@@ -430,7 +430,7 @@ fn parse_dev_table(table: &dyn TableLike, path: &Path) -> Result<FileDevConfig, 
 #[cold]
 #[inline(never)]
 fn invalid_field(path: &Path, key: &str, rule: &str) -> CliError {
-    CliError::new(format!("{}: `{key}` {rule}", path.display()))
+    error_fmt(format_args!("{}: `{key}` {rule}", path.display()))
 }
 
 fn parse_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>, CliError> {
@@ -440,7 +440,7 @@ fn parse_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>
     let mut values = Vec::with_capacity(arr.len());
     for elem in arr.iter() {
         let s = elem.as_str().ok_or_else(|| {
-            CliError::new(format!(
+            error_fmt(format_args!(
                 "{}: every entry in `{key}` must be a string",
                 path.display()
             ))
@@ -452,7 +452,7 @@ fn parse_string_array(item: &Item, key: &str, path: &Path) -> Result<Vec<String>
 
 pub(crate) fn parse_toml(text: &str, path: &Path) -> Result<DocumentMut, CliError> {
     text.parse::<DocumentMut>()
-        .map_err(|err| CliError::new(format!("invalid TOML in {}: {err}", path.display())))
+        .map_err(|err| error_fmt(format_args!("invalid TOML in {}: {err}", path.display())))
 }
 
 pub(crate) fn canonical_or_self(path: &Path) -> Result<PathBuf, CliError> {

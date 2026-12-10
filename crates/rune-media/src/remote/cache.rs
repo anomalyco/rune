@@ -69,29 +69,35 @@ impl Default for ChunkCacheConfig {
     }
 }
 
+#[cold]
+#[inline(never)]
+pub(super) fn invalid_config(args: std::fmt::Arguments<'_>) -> RemoteError {
+    RemoteError::InvalidConfig(std::fmt::format(args))
+}
+
 impl ChunkCacheConfig {
     /// Validates all chunk and budget bounds.
     pub fn validate(&self) -> Result<(), RemoteError> {
         if !(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&self.chunk_size) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "chunk_size {} must be within [{MIN_CHUNK_SIZE}, {MAX_CHUNK_SIZE}]",
                 self.chunk_size
             )));
         }
         if !(self.chunk_size..=HARD_MAX_MEMORY_BYTES).contains(&self.max_memory_bytes) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_memory_bytes {} must be within [{}, {HARD_MAX_MEMORY_BYTES}]",
                 self.max_memory_bytes, self.chunk_size
             )));
         }
         if !(1..=HARD_MAX_CHUNKS).contains(&self.max_chunks) {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_chunks {} must be within [1, {HARD_MAX_CHUNKS}]",
                 self.max_chunks
             )));
         }
         if self.disk_cache_dir.is_some() && self.max_disk_bytes < self.chunk_size as u64 {
-            return Err(RemoteError::InvalidConfig(format!(
+            return Err(invalid_config(format_args!(
                 "max_disk_bytes {} must be at least chunk_size {}",
                 self.max_disk_bytes, self.chunk_size
             )));

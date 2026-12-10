@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use super::{
     CheckArgs, Command, DevArgs, DevMode, DoctorArgs, NewArgs, ReplayArgs, SyncArgs,
-    parse_bool_flag, split_flag, value_or_next,
+    parse_bool_flag, split_flag, usage_fmt, value_or_next,
 };
 use crate::CliError;
 
@@ -36,13 +36,13 @@ pub(super) fn parse_new(args: &[String]) -> Result<Command, CliError> {
             "--no-git" => no_git = true,
             "--no-lockfile" => no_lockfile = true,
             other if other.starts_with('-') => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown flag for `rune new`: {other}"
                 )));
             }
             positional => {
                 if target.is_some() {
-                    return Err(CliError::usage(format!(
+                    return Err(usage_fmt(format_args!(
                         "unexpected extra argument for `rune new`: {positional}"
                     )));
                 }
@@ -125,7 +125,7 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
             "--port" => {
                 let v = value_or_next(args, &mut i, "--port", inline)?;
                 let port = v.parse::<u16>().map_err(|_| {
-                    CliError::usage(format!("invalid --port '{v}': expected 1..=65535"))
+                    usage_fmt(format_args!("invalid --port '{v}': expected 1..=65535"))
                 })?;
                 if port == 0 {
                     return Err(CliError::usage("invalid --port '0': expected 1..=65535"));
@@ -157,7 +157,9 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
             "-j" | "--jobs" => {
                 let v = value_or_next(args, &mut i, "--jobs", inline)?;
                 let jobs = v.parse::<usize>().map_err(|_| {
-                    CliError::usage(format!("invalid --jobs '{v}': expected positive integer"))
+                    usage_fmt(format_args!(
+                        "invalid --jobs '{v}': expected positive integer"
+                    ))
                 })?;
                 if jobs == 0 {
                     return Err(CliError::usage(
@@ -171,7 +173,7 @@ pub(super) fn parse_dev(args: &[String]) -> Result<Command, CliError> {
                 opts.target_dir = Some(PathBuf::from(v));
             }
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune dev`: {other} (pass app arguments after `--`)"
                 )));
             }
@@ -220,7 +222,7 @@ pub(super) fn parse_check(args: &[String]) -> Result<Command, CliError> {
             }
             "--pins-only" => opts.pins_only = true,
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune check`: {other} (pass extra cargo flags after `--`)"
                 )));
             }
@@ -245,7 +247,7 @@ pub(super) fn parse_pins(args: &[String]) -> Result<Command, CliError> {
             }
             other => Ok(other),
         },
-        other => Err(CliError::usage(format!(
+        other => Err(usage_fmt(format_args!(
             "unknown `rune pins` subcommand '{other}'; expected `sync` or `check`"
         ))),
     }
@@ -291,7 +293,7 @@ fn parse_sync(args: &[String]) -> Result<Command, CliError> {
             "--dry-run" => opts.dry_run = true,
             "--no-lock" => opts.no_lock = true,
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune pins sync`: {other}"
                 )));
             }
@@ -334,7 +336,7 @@ pub(super) fn parse_doctor(args: &[String]) -> Result<Command, CliError> {
                 opts.rune_manifest = Some(PathBuf::from(v));
             }
             other => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown argument for `rune doctor`: {other}"
                 )));
             }
@@ -366,13 +368,13 @@ pub(super) fn parse_replay(args: &[String]) -> Result<Command, CliError> {
             "--validate-only" => validate_only = true,
             "--json" => json = true,
             other if other.starts_with('-') => {
-                return Err(CliError::usage(format!(
+                return Err(usage_fmt(format_args!(
                     "unknown flag for `rune replay`: {other}"
                 )));
             }
             pos => {
                 if plan.is_some() {
-                    return Err(CliError::usage(format!(
+                    return Err(usage_fmt(format_args!(
                         "unexpected extra argument for `rune replay`: {pos}"
                     )));
                 }

@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{manifest_at, read_text, short_rev};
-use crate::args::SyncArgs;
+use crate::args::{SyncArgs, error_fmt};
 use crate::config::{canonical_or_self, parse_toml};
 use crate::git_rev;
 use crate::pins::{collect_dep_entries, required_patches_from_manifest};
@@ -49,7 +49,7 @@ pub(super) fn resolve_target(
 /// otherwise the newest upstream commit beneath it, so unpushed work is never pinned.
 fn checkout_rev(dir: &Path) -> Result<String, CliError> {
     let head = git_rev::git_head_rev(dir).ok_or_else(|| {
-        CliError::new(format!(
+        error_fmt(format_args!(
             "could not read HEAD from {}; pass --rev",
             dir.display()
         ))
@@ -92,7 +92,7 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
                 .and_then(|name| name.to_str())
                 .unwrap_or("Cargo.toml");
             run_git(dir, &["show", &format!("{rev}:./{file}")]).map_err(|err| {
-                CliError::new(format!(
+                error_fmt(format_args!(
                     "cannot read {file} at {rev} in {}: {}; run `git fetch` there or pass \
                      --rune-manifest for a checkout that has it",
                     dir.display(),
@@ -103,7 +103,7 @@ pub(super) fn required_patches_at(manifest: &Path, rev: &str) -> Result<Vec<Stri
         _ => read_text(manifest)?,
     };
     required_patches_from_manifest(&text)
-        .map_err(|err| CliError::new(format!("{}: {err}", manifest.display())))
+        .map_err(|err| error_fmt(format_args!("{}: {err}", manifest.display())))
 }
 
 /// Reads the single Rune rev pinned by a peer workspace's manifest (dependencies and patches).
@@ -134,12 +134,12 @@ pub fn peer_rune_rev(peer_manifest: &Path) -> Result<String, CliError> {
 #[inline(never)]
 fn peer_rev_error(peer_manifest: &Path, revs: &[String]) -> CliError {
     if revs.is_empty() {
-        return CliError::new(format!(
+        return error_fmt(format_args!(
             "{} has no anomalyco/rune git dependency with a `rev`; pin the peer first",
             peer_manifest.display()
         ));
     }
-    CliError::new(format!(
+    error_fmt(format_args!(
         "{} pins more than one Rune rev ({}); make the peer agree first",
         peer_manifest.display(),
         revs.join(", ")
@@ -181,7 +181,7 @@ pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
     }
     let text = run_git(dir, &["show", "FETCH_HEAD:Cargo.toml"])?;
     if text.trim().is_empty() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "fetched an empty Cargo.toml at {rev} from {url}"
         )));
     }
@@ -192,7 +192,7 @@ pub fn fetch_manifest_at(url: &str, rev: &str) -> Result<String, CliError> {
 fn resolve_peer_manifest(path: &Path, cwd: &Path) -> Result<PathBuf, CliError> {
     let manifest = manifest_at(path, cwd);
     if !manifest.is_file() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "peer manifest not found: {}",
             manifest.display()
         )));
@@ -207,16 +207,16 @@ pub(super) fn peer_origin_url(dir: &Path) -> Result<String, CliError> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| CliError::new(format!("failed to run git in {}: {err}", dir.display())))?;
+        .map_err(|err| error_fmt(format_args!("failed to run git in {}: {err}", dir.display())))?;
     if !output.status.success() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "could not read the peer repository's `origin` in {}; --peer-rev needs a git checkout",
             dir.display()
         )));
     }
     let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if url.is_empty() {
-        return Err(CliError::new(format!(
+        return Err(error_fmt(format_args!(
             "peer repository {} has no `origin` URL",
             dir.display()
         )));
@@ -232,7 +232,7 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<String, CliError> {
         .current_dir(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()
-        .map_err(|err| CliError::new(format!("failed to run git: {err}")))?;
+        .map_err(|err| error_fmt(format_args!("failed to run git: {err}")))?;
     if !output.status.success() {
         return Err(git_failure(args, &output.stderr));
     }
@@ -245,7 +245,7 @@ fn git_failure(args: &[&str], stderr: &[u8]) -> CliError {
     let stderr = String::from_utf8_lossy(stderr);
     let mut tail: Vec<_> = stderr.lines().rev().take(3).collect();
     tail.reverse();
-    CliError::new(format!("git {} failed: {}", args.join(" "), tail.join("\n")))
+    error_fmt(format_args!("git {} failed: {}", args.join(" "), tail.join("\n")))
 }
 
 /// Takes `bytes` as a `String` without a copy when they are valid UTF-8 (git's usual output),
@@ -276,7 +276,7 @@ impl FetchScratch {
                 Ok(()) => return Ok(Self { path }),
                 Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
                 Err(err) => {
-                    return Err(CliError::new(format!(
+                    return Err(error_fmt(format_args!(
                         "failed to create {}: {err}",
                         path.display()
                     )));
