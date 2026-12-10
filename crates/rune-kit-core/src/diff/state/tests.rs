@@ -580,7 +580,7 @@ fn languages_come_from_the_extension() {
 
 #[test]
 fn compact_diff_key_size_and_exact_string_parity() {
-    assert_eq!(std::mem::size_of::<CompactDiffKey>(), 12);
+    assert_eq!(std::mem::size_of::<CompactDiffKey>(), 16);
 
     let cases = [
         (CompactDiffKey::new(0, DiffKeyKind::File, 0, 0), "df0"),
@@ -600,8 +600,14 @@ fn compact_diff_key_size_and_exact_string_parity() {
         assert_eq!(format!("{key}"), expected);
     }
     assert_eq!(edit::edit_row_key(7), "df7.edit");
-    let max_key = CompactDiffKey::new(u32::MAX, DiffKeyKind::New, u32::MAX, 99);
-    assert_eq!(max_key.to_key_string(), format!("df{}.n{}#99", u32::MAX, u32::MAX));
+    // Lossless full u32 dup parity across and past the 28-bit boundary (268435455 vs 268435456).
+    let dup_lo = CompactDiffKey::new(0, DiffKeyKind::Context, 1, 268_435_455);
+    let dup_hi = CompactDiffKey::new(0, DiffKeyKind::Context, 1, 268_435_456);
+    assert_ne!(dup_lo, dup_hi);
+    assert_eq!(dup_lo.to_key_string(), "df0.c1#268435455");
+    assert_eq!(dup_hi.to_key_string(), "df0.c1#268435456");
+    let max_key = CompactDiffKey::new(u32::MAX, DiffKeyKind::New, u32::MAX, u32::MAX);
+    assert_eq!(max_key.to_key_string(), format!("df{}.n{}#{}", u32::MAX, u32::MAX, u32::MAX));
 
     // End-to-end parity across duplicate hunks, binary note, gaps, context/old/new, and edit row.
     let dup_patch = concat!(
@@ -669,16 +675,20 @@ fn chunk_cache_trim_to_visible_and_rest_shrinks_backing_storage() {
     assert!(s.chunks.borrow().len() >= 128);
     assert!(map_cap_before >= 128 && order_cap_before >= 128);
 
-    // Line 500 sits in chunk 3 ((500 - 1) / 128 == 3); keep only chunks overlapping visible_rows.
+    // Line 500 sits in chunk 3 ((500 - 1) / 128 == 3); keep visible chunks plus ±1 chunk overscan.
     let r500 = s.row_of_line(0, Side::New, 500).expect("row for line 500");
     s.set_visible_rows(r500.saturating_sub(2)..(r500 + 3).min(s.row_count()));
     s.trim_chunks_to_visible();
 
     {
         let cache = s.chunks.borrow();
-        assert_eq!(cache.len(), 2, "only old/new chunks overlapping visible_rows remain");
+        assert_eq!(cache.len(), 4, "visible old/new chunks plus ±1 chunk overscan remain");
+        assert!(cache.contains(&(0, Side::New, 2)));
         assert!(cache.contains(&(0, Side::New, 3)));
+        assert!(cache.contains(&(0, Side::New, 4)));
         assert!(cache.contains(&(0, Side::Old, 3)));
+        assert!(!cache.contains(&(0, Side::New, 1)));
+        assert!(!cache.contains(&(0, Side::New, 5)));
         assert!(!cache.contains(&(0, Side::New, 0)));
         assert!(!cache.contains(&(0, Side::New, 100)));
         let (map_cap_after, order_cap_after) = cache.capacities();
@@ -693,12 +703,11 @@ fn chunk_cache_trim_to_visible_and_rest_shrinks_backing_storage() {
     assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
     assert_eq!(s.chunks.borrow().capacities(), (0, 0));
 
-    // Empty visible_rows on trim_chunks_to_visible() also clears and shrinks cleanly.
+    // Empty visible_rows (e.g. whole mode or before first viewport report) must not evict chunks.
     for c in 0..32 {
         touch_chunk(&s, c);
     }
     s.set_visible_rows(0..0);
     s.trim_chunks_to_visible();
-    assert_eq!((s.chunks.borrow().len(), s.chunks.borrow().bytes()), (0, 0));
-    assert_eq!(s.chunks.borrow().capacities(), (0, 0));
+    assert_eq!(s.chunks.borrow().len(), 32);
 }

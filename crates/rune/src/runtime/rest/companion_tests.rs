@@ -148,3 +148,73 @@ fn runtime_slot_with_trim_and_thread_trim_hooks_isolate_and_soft_trim() {
     .join()
     .unwrap();
 }
+
+#[test]
+fn thread_trim_hooks_guard_reentrancy_so_each_hook_runs_once() {
+    thread_local! {
+        static FIRST_COUNT: Cell<usize> = const { Cell::new(0) };
+        static REENTRANT_COUNT: Cell<usize> = const { Cell::new(0) };
+        static LAST_COUNT: Cell<usize> = const { Cell::new(0) };
+        static NESTED_RT: RefCell<Option<Runtime<()>>> = const { RefCell::new(None) };
+    }
+
+    fn hook_first() {
+        FIRST_COUNT.set(FIRST_COUNT.get() + 1);
+    }
+
+    fn hook_reentrant() {
+        REENTRANT_COUNT.set(REENTRANT_COUNT.get() + 1);
+        NESTED_RT.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(rt) = guard.as_mut()
+            {
+                // Resting a sibling while rt_a stays active attempts to re-enter run_thread_trim_hooks.
+                rt.rest();
+            }
+        });
+    }
+
+    fn hook_last() {
+        LAST_COUNT.set(LAST_COUNT.get() + 1);
+    }
+
+    std::thread::spawn(|| {
+        FIRST_COUNT.set(0);
+        REENTRANT_COUNT.set(0);
+        LAST_COUNT.set(0);
+
+        crate::register_thread_trim_hook(hook_first);
+        crate::register_thread_trim_hook(hook_reentrant);
+        crate::register_thread_trim_hook(hook_last);
+
+        let mut rt_a = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::new(true, 1.0));
+        let mut rt_b = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::new(true, 1.0));
+        let mut rt_c = Runtime::new((), |_: &(), _: &mut Cx<()>| el(), (100.0, 100.0), Env::new(true, 1.0));
+
+        rt_a.frame(0.0);
+        rt_b.frame(0.0);
+        rt_c.frame(0.0);
+        NESTED_RT.with(|cell| *cell.borrow_mut() = Some(rt_c));
+
+        // Resting rt_b while rt_a is active triggers run_thread_trim_hooks; hook_reentrant nests
+        // rt_c.rest(), which must be ignored by the re-entrancy guard so every hook runs once.
+        rt_b.rest();
+        assert_eq!(FIRST_COUNT.get(), 1, "first hook must not re-run on nested rest");
+        assert_eq!(REENTRANT_COUNT.get(), 1);
+        assert_eq!(LAST_COUNT.get(), 1, "remaining hooks after guarded re-entry must still run");
+
+        // After the outer pass finishes, the guard resets so subsequent trim passes run normally.
+        rt_b.invalidate();
+        rt_b.frame(0.0);
+        rt_b.rest();
+        assert_eq!(FIRST_COUNT.get(), 2);
+        assert_eq!(REENTRANT_COUNT.get(), 2);
+        assert_eq!(LAST_COUNT.get(), 2);
+
+        NESTED_RT.with(|cell| *cell.borrow_mut() = None);
+        drop(rt_b);
+        drop(rt_a);
+    })
+    .join()
+    .unwrap();
+}

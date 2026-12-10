@@ -59,7 +59,7 @@ fn rest_span_cache() {
 
 /// Soft-trims the resolved code-editor syntax span cache on this thread, sweeping stale entries
 /// and shrinking sparse backing capacity while preserving live sibling windows.
-pub(crate) fn trim_span_cache() {
+fn trim_span_cache() {
     SPAN_CACHE.try_with(|c| {
         if let Ok(mut c) = c.try_borrow_mut() {
             c.trim_unused();

@@ -32,6 +32,9 @@ thread_local! {
     /// Thread-shared font-independent soft-trim callbacks; fired on active `trim_unused` and
     /// when a resting runtime leaves another sibling runtime active on this thread.
     static TRIM_HOOKS: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
+    /// Re-entrancy guard preventing nested `run_thread_trim_hooks` calls from re-invoking
+    /// earlier hooks from index 0.
+    static IN_TRIM_HOOKS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Scoped handle to the currently building runtime's per-runtime companion store.
     static ACTIVE_COMPANION: RefCell<Option<std::rc::Rc<RefCell<CompanionInner>>>> = const { RefCell::new(None) };
     /// Detached fallback store for standalone helper/unit-test calls outside any `Runtime` build.
@@ -265,6 +268,10 @@ pub fn runtime_slot<T: 'static>(
 /// Returns the active runtime's per-runtime slot of type `T`, creating it with `init` on first
 /// access and registering optional per-runtime `rest(slot, runtime_commit_gen)` and periodic
 /// active `trim(slot, runtime_commit_gen)` callbacks.
+///
+/// The `rest` and `trim` callbacks are bound once when the slot is first created for `T` in a
+/// runtime; subsequent lookups return the existing slot without replacing its callbacks, so each
+/// slot type should be accessed through a single canonical helper.
 #[doc(hidden)]
 pub fn runtime_slot_with_trim<T: 'static>(
     init: impl FnOnce() -> T,
@@ -372,6 +379,26 @@ pub fn register_thread_trim_hook(hook: fn()) {
 }
 
 pub(super) fn run_thread_trim_hooks() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IN_TRIM_HOOKS.try_with(|flag| flag.set(false)).ok();
+        }
+    }
+    let entered = IN_TRIM_HOOKS
+        .try_with(|flag| {
+            if flag.get() {
+                false
+            } else {
+                flag.set(true);
+                true
+            }
+        })
+        .unwrap_or(false);
+    if !entered {
+        return;
+    }
+    let _reset = Reset;
     let mut i = 0;
     loop {
         let hook = TRIM_HOOKS

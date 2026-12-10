@@ -9,10 +9,7 @@ use super::{DiffMode, DiffState, FileUi, Gap, Row};
 use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
 use crate::syntax::Highlight;
 
-const KIND_SHIFT: u32 = 28;
-const DUP_MASK: u32 = (1u32 << KIND_SHIFT) - 1;
-
-/// Row-key category packed into the top 4 bits of [`CompactDiffKey`].
+/// Row-key category stored inline in [`CompactDiffKey`].
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum DiffKeyKind {
@@ -25,20 +22,20 @@ pub(crate) enum DiffKeyKind {
     Edit = 6,
 }
 
-/// Packed 12-byte inline representation of a diff virtual-row key (`df{f}`, `df{f}.note`,
-/// `df{f}.g{n}`, `df{f}.c{n}`, `df{f}.o{n}`, `df{f}.n{n}`, `df{f}.edit`, plus optional `#dup`).
+/// Lossless 16-byte inline representation of a diff virtual-row key (`df{f}`, `df{f}.note`,
+/// `df{f}.g{n}`, `df{f}.c{n}`, `df{f}.o{n}`, `df{f}.n{n}`, `df{f}.edit`, plus full `u32` `#dup`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct CompactDiffKey {
     file: u32,
     n: u32,
-    kind_dup: u32,
+    dup: u32,
+    kind: DiffKeyKind,
 }
 
 impl CompactDiffKey {
     #[inline]
     pub(crate) const fn new(file: u32, kind: DiffKeyKind, n: u32, dup: u32) -> Self {
-        let clamped_dup = if dup > DUP_MASK { DUP_MASK } else { dup };
-        Self { file, n, kind_dup: ((kind as u32) << KIND_SHIFT) | clamped_dup }
+        Self { file, n, dup, kind }
     }
 
     #[inline]
@@ -48,20 +45,12 @@ impl CompactDiffKey {
 
     #[inline]
     pub(crate) const fn kind(self) -> DiffKeyKind {
-        match (self.kind_dup >> KIND_SHIFT) as u8 {
-            0 => DiffKeyKind::File,
-            1 => DiffKeyKind::Note,
-            2 => DiffKeyKind::Gap,
-            3 => DiffKeyKind::Context,
-            4 => DiffKeyKind::Old,
-            5 => DiffKeyKind::New,
-            _ => DiffKeyKind::Edit,
-        }
+        self.kind
     }
 
     #[inline]
     pub(crate) const fn dup(self) -> u32 {
-        self.kind_dup & DUP_MASK
+        self.dup
     }
 
     /// Formats this key into a stack-allocated UTF-8 buffer with zero heap allocations.
@@ -110,7 +99,7 @@ impl std::fmt::Display for CompactDiffKey {
     }
 }
 
-/// Stack-allocated UTF-8 buffer large enough for any formatted [`CompactDiffKey`] (max 34 B).
+/// Stack-allocated UTF-8 buffer large enough for any formatted [`CompactDiffKey`] (max 35 B).
 pub(crate) struct KeyBuf {
     buf: [u8; 40],
     len: u8,
@@ -312,27 +301,42 @@ impl DiffState {
         row_line_in(&self.files, r, side)
     }
 
-    /// Retains only cached syntax-highlight chunks overlapping [`Self::visible_rows`] and shrinks
-    /// backing storage on the chunk cache.
+    /// Retains cached syntax-highlight chunks overlapping [`Self::visible_rows`] plus a `±1` chunk
+    /// overscan around each visible `(file, side, chunk)` (so scrolling across a 128-line chunk
+    /// boundary stays warm) and shrinks sparse backing storage on the chunk cache.
     ///
-    /// When [`Self::visible_rows`] is empty (or contains no code lines), clears all cached chunks
-    /// and releases backing capacity.
+    /// Returns without clearing when [`Self::visible_rows`] is empty (for example in
+    /// [`DiffView::whole`](super::super::DiffView::whole) mode or before the virtual list reports
+    /// its first visible range). Hosts should invoke this from `App::on_active_trim` during
+    /// sustained scrolling and invoke [`Self::rest`] from `App::on_rest` when the window goes idle.
     pub fn trim_chunks_to_visible(&self) {
+        if self.visible_rows.is_empty() {
+            return;
+        }
         let Ok(mut cache) = self.chunks.try_borrow_mut() else { return };
-        let end = self.visible_rows.end.min(self.rows.len());
-        let start = self.visible_rows.start.min(end);
-        if start >= end || cache.is_empty() {
+        if cache.is_empty() {
             cache.clear();
             return;
         }
+        let end = self.visible_rows.end.min(self.rows.len());
+        let start = self.visible_rows.start.min(end);
+        if start >= end {
+            return;
+        }
         let mut keep: HashSet<super::chunks::ChunkKey, BuildHasherDefault<rune_motion::Fx>> = HashSet::default();
+        let mut mark = |f: u32, side: Side, line: u32| {
+            let chunk = (line - 1) / CHUNK;
+            for c in chunk.saturating_sub(1)..=chunk.saturating_add(1) {
+                keep.insert((f, side, c));
+            }
+        };
         for &r in &self.rows[start..end] {
             let f = r.file() as u32;
             if let Some(old) = self.row_line(r, Side::Old).filter(|&n| n > 0) {
-                keep.insert((f, Side::Old, (old - 1) / CHUNK));
+                mark(f, Side::Old, old);
             }
             if let Some(new) = self.row_line(r, Side::New).filter(|&n| n > 0) {
-                keep.insert((f, Side::New, (new - 1) / CHUNK));
+                mark(f, Side::New, new);
             }
         }
         if keep.is_empty() {
@@ -342,7 +346,10 @@ impl DiffState {
         }
     }
 
-    /// Clears cached syntax-highlight chunks and releases backing storage when the diff rests.
+    /// Clears all cached syntax-highlight chunks and releases backing storage.
+    ///
+    /// Hosts should invoke this from `App::on_rest` when a window or diff view becomes idle; for
+    /// periodic active soft trims while scrolling, prefer [`Self::trim_chunks_to_visible`].
     pub fn rest(&self) {
         if let Ok(mut cache) = self.chunks.try_borrow_mut() {
             cache.clear();
@@ -459,7 +466,11 @@ pub(super) fn build_layout(
             let (kind, n) = key_kind_n(files, file_slice[0]);
             keys.push(CompactDiffKey::new(fu, kind, n, 0));
         } else {
-            seen.clear();
+            if seen.capacity() > file_slice.len().saturating_mul(4).max(64) {
+                seen = HashMap::default();
+            } else {
+                seen.clear();
+            }
             for &r in file_slice {
                 let (kind, n) = key_kind_n(files, r);
                 let dup = seen.entry((kind as u8, n)).or_insert(0);
