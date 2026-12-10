@@ -46,7 +46,7 @@ pub(in crate::runtime) fn expand_text_line_layout_x(n: &Node, r_px: [f32; 4], sc
 fn text_overflow_x(
     n: &Node,
     spec: &TextSpec,
-    layout: &parley::Layout<crate::text::Ink>,
+    laid: &TextLayout,
     (r, r_exact): ([f32; 4], [f32; 4]),
     ins: [f32; 4],
     sc: f32,
@@ -56,19 +56,26 @@ fn text_overflow_x(
     let exact = r_exact[2] - r_exact[0] - ins[0] - ins[2];
     let laid_out = (n.local.w - n.inset[0] - n.inset[2]).max(0.0) * s;
     let has_neg = spec.cold.text_indent < 0.0 || spec.cold.has_negative_line_layout();
-    let content_width = if has_neg {
-        layout
-            .lines()
-            .map(|l| l.metrics().inline_min_coord + l.metrics().indent + l.metrics().advance)
-            .fold(0.0f32, f32::max)
-    } else {
-        layout.full_width()
+    let (content_width, is_rtl) = match laid {
+        TextLayout::Single(layout) => {
+            let cw = if has_neg {
+                layout
+                    .lines()
+                    .map(|l| l.metrics().inline_min_coord + l.metrics().indent + l.metrics().advance)
+                    .fold(0.0f32, f32::max)
+            } else {
+                layout.full_width()
+            };
+            (cw, layout.is_rtl())
+        }
+        TextLayout::Custom(custom) => (custom.full_width, false),
+        _ => return None,
     };
     let overflows = (laid_out <= 0.0 && content_width > 0.0)
         || (content_width > laid_out + 0.5 && content_width * sc > (x1 - x0).max(exact) + 0.5 * sc);
     overflows.then(|| {
         if has_neg {
-            if layout.is_rtl() { (x0, r[2]) } else { (r[0], x1) }
+            if is_rtl { (x0, r[2]) } else { (r[0], x1) }
         } else {
             (x0, x1)
         }
@@ -82,10 +89,11 @@ impl RuntimeCore {
     pub(in crate::runtime) fn truncate_clip(&self, i: usize, (r, r_exact): ([f32; 4], [f32; 4]), sc: f32, clip: [f32; 4]) -> Option<[f32; 4]> {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
-        let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return None };
+        let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
+        if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         if !(spec.truncate || n.elided.is_some()) { return None; }
         let ins = n.inset.map(|v| v * sc * s);
-        text_overflow_x(n, spec, layout, (r, r_exact), ins, sc, s)
+        text_overflow_x(n, spec, laid, (r, r_exact), ins, sc, s)
             .map(|(cx0, cx1)| [clip[0].max(cx0), clip[1], clip[2].min(cx1), clip[3]])
     }
 
@@ -105,17 +113,23 @@ impl RuntimeCore {
         let s = self.env.scale;
         let n = &self.tree.nodes[i];
         if n.input.is_some() { return None; }
-        let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return None };
+        let (Some(spec), Some(laid)) = (&n.text(), n.text_layout()) else { return None };
+        if !matches!(laid, TextLayout::Single(_) | TextLayout::Custom(_)) { return None; }
         let is_live = spec.cold.live.is_some();
         if !(spec.truncate_fade || is_live) { return None; }
         let ins = n.inset.map(|v| v * sc * s);
-        let x_cut = text_overflow_x(n, spec, layout, (r, r_exact), ins, sc, s);
+        let x_cut = text_overflow_x(n, spec, laid, (r, r_exact), ins, sc, s);
         let (y0, y1) = (r[1] + ins[1], r[3] - ins[3]);
         let laid_out_h = (n.local.h - n.inset[1] - n.inset[3]).max(0.0) * s;
+        let line_count = match laid {
+            TextLayout::Single(l) => l.len(),
+            TextLayout::Custom(c) => c.measured.lines.len(),
+            _ => 0,
+        };
         let overflows_y = if laid_out_h <= 0.0 {
-            text_height(spec, TextFlow::Single(layout), s) > 0.0
-        } else if is_live && layout.len() > 1 {
-            let content_h = text_height(spec, TextFlow::Single(layout), s);
+            text_height(spec, laid.view(), s) > 0.0
+        } else if is_live && line_count > 1 {
+            let content_h = text_height(spec, laid.view(), s);
             let exact_h = r_exact[3] - r_exact[1] - ins[1] - ins[3];
             content_h > laid_out_h + 0.5 && content_h * sc > (y1 - y0).max(exact_h) + 0.5 * sc
         } else {
