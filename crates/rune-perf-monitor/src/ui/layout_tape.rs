@@ -8,7 +8,7 @@ use rune::{Direction, El, Side, col, el, row, text};
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::dock::PerfLayout;
 use crate::ui::donut::tape_stage_summary;
-use crate::ui::format::{format_activity, format_bin_short, format_bytes_mb, format_signed_rate};
+use crate::ui::format::{format_activity, format_bin_short, format_bytes_mb, write_signed_rate};
 use crate::ui::memory_section::format_memory_tooltip;
 use crate::ui::ring::DEFAULT_BUDGET_MS;
 use crate::ui::snapshot::{PrimaryMemoryKind, ProcessStatus, primary_memory};
@@ -84,7 +84,8 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let show_tray = show_mem || (inner_w - left_est - action_reserve - 20.0) >= 48.0;
     let tape_h = 26.0f32;
 
-    let p995_str = format!("{} ms", format_bin_short(l.p995, budget));
+    let mut p995_str = format_bin_short(l.p995, budget);
+    p995_str.push_str(" ms");
     let mut left = row()
         .key("bt-left")
         .gap(6.0)
@@ -182,7 +183,9 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             } else {
                 ""
             };
-            let slope_str = format!("{prefix}{}", format_signed_rate(slope_mb, false));
+            let mut slope_str = String::with_capacity(prefix.len() + 16);
+            slope_str.push_str(prefix);
+            write_signed_rate(&mut slope_str, slope_mb, false);
             mem_row = mem_row.child(
                 text(slope_str)
                     .font(typo::MICRO_MED)
@@ -312,7 +315,8 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let pm = p
         .latest()
         .map(|s| primary_memory(s, cfg!(target_os = "windows")));
-    let climbing = mem_supported && p.slope_mb_per_sec().is_some_and(|s| s >= 0.25);
+    let slope_mb = p.slope_mb_per_sec();
+    let climbing = mem_supported && slope_mb.is_some_and(|s| s >= 0.25);
 
     let head = col()
         .key("rt-head")
@@ -449,11 +453,7 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             );
         if let Some(m) = pm {
             mem_col = mem_col
-                .help(format_memory_tooltip(
-                    &m,
-                    p.slope_mb_per_sec(),
-                    p.rest_drop_mb(),
-                ))
+                .help(format_memory_tooltip(&m, slope_mb, p.rest_drop_mb()))
                 .help_side(Side::Left);
         }
         if show_mini_spark {

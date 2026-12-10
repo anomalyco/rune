@@ -119,9 +119,9 @@ fn write_summary_text(
                 let heap_u64 = latest.heap_live_bytes.and_then(|b| u64::try_from(b).ok());
                 let non_rss = pm.kind != PrimaryMemoryKind::Rss;
                 out.push_str("process: ");
-                for ch in pm.label.chars() {
-                    out.push(ch.to_ascii_lowercase());
-                }
+                let start = out.len();
+                out.push_str(pm.label);
+                out[start..].make_ascii_lowercase();
                 out.push(' ');
                 write_bytes_mb(out, pm.bytes, false);
                 if pm.kind == PrimaryMemoryKind::PrivateWs {
@@ -145,9 +145,9 @@ fn write_summary_text(
                         write_bytes_mb(out, pm.peak_bytes, false);
                     }
                     out.push_str(" | ");
-                    for ch in pm.secondary_label.chars() {
-                        out.push(ch.to_ascii_lowercase());
-                    }
+                    let start = out.len();
+                    out.push_str(pm.secondary_label);
+                    out[start..].make_ascii_lowercase();
                     out.push(' ');
                     write_bytes_mb(out, pm.secondary_bytes, false);
                 }

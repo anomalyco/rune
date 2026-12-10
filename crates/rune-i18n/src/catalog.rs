@@ -109,6 +109,13 @@ impl Messages {
     }
 }
 
+/// The error for a locale index the catalog doesn't have (a cold path of the loaders).
+#[cold]
+#[inline(never)]
+fn no_locale(locale: usize) -> String {
+    format!("no locale {locale}")
+}
+
 /// Normalizes a BCP 47 tag to lowercase `-`-separated subtags, treating `_` as `-` and
 /// skipping surrounding whitespace or empty segments.
 pub(crate) fn normalize_tag(tag: &str) -> String {
@@ -118,15 +125,10 @@ pub(crate) fn normalize_tag(tag: &str) -> String {
         if !out.is_empty() {
             out.push('-');
         }
-        if segment.is_ascii() {
-            for b in segment.bytes() {
-                out.push(b.to_ascii_lowercase() as char);
-            }
-        } else {
-            for c in segment.chars() {
-                out.push(c.to_ascii_lowercase());
-            }
-        }
+        // ASCII-only lowercasing in place: non-ASCII bytes stay as they are.
+        let start = out.len();
+        out.push_str(segment);
+        out[start..].make_ascii_lowercase();
     }
     out
 }
@@ -385,7 +387,7 @@ impl Catalog {
     /// the program doesn't have are skipped, and a key the object lacks falls back through its
     /// BCP 47 parent locales to the source locale. A locale that's here already is left as it is.
     pub fn load_json(&self, locale: usize, json: &str) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(format!("no locale {locale}")) };
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
         if messages.present() { return Ok(()); }
         let (text, spans) = self.parse_json(locale, json)?;
         messages.publish_owned(text, spans);
@@ -422,7 +424,7 @@ impl Catalog {
     /// entry per key, and one of another length is refused. A locale that's here already is left
     /// as it is.
     pub fn load_blob(&self, locale: usize, text: &'static str, spans: &'static [u8]) -> Result<(), String> {
-        let Some(messages) = self.messages.get(locale) else { return Err(format!("no locale {locale}")) };
+        let Some(messages) = self.messages.get(locale) else { return Err(no_locale(locale)) };
         if messages.present() { return Ok(()); }
         if spans.len() != self.keys.len() * 8 {
             return Err(format!("the span table has {} bytes, the catalog has {} keys", spans.len(), self.keys.len()));

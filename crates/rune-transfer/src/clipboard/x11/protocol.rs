@@ -251,12 +251,13 @@ impl X11State {
             let Some(owned) = &self.owned else { return false };
             let formats = owned.offer.formats();
             let names = x11_offered_target_names(&formats, owned.secret);
-            let mut atoms = vec![
+            let mut atoms = Vec::with_capacity(4 + names.len());
+            atoms.extend_from_slice(&[
                 self.atoms.targets,
                 self.atoms.timestamp,
                 self.atoms.multiple,
                 self.atoms.save_targets,
-            ];
+            ]);
             for name in names {
                 if let Some(a) = self.intern(&name) && !atoms.contains(&a) {
                     atoms.push(a);
@@ -533,8 +534,8 @@ impl X11State {
             }
             return self.read_selection_target(selection, mime, max_bytes);
         }
-        let target_name = match_mime(&offered, mime)?.to_owned();
-        self.read_selection_target(selection, &target_name, max_bytes)
+        let target_name = match_mime(&offered, mime)?;
+        self.read_selection_target(selection, target_name, max_bytes)
     }
 
     /// Hands every form of a non-secret owned offer to `CLIPBOARD_MANAGER` via `SAVE_TARGETS`

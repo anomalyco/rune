@@ -128,7 +128,7 @@ fn panel<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&m
         top = top.child(tabs(st, lens, &plan));
     }
     let scroll = col().key("knobs-scroll").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(24.0).child(list(cx, groups, &plan));
-    let keys = plan.clone();
+    let keys = plan;
     col()
         .key("knobs-panel")
         .absolute(0.0, 0.0)
@@ -225,14 +225,14 @@ fn filter<S: 'static>(k: &Knobs, groups: &'static [Group], st: Style, lens: fn(&
                 k.kbd = true;
                 k.start_filter();
             })
-            .child(text(if typed { k.query.clone() } else { "Press / to filter".to_owned() }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
+            .child(text(if typed { k.query.as_str() } else { "Press / to filter" }).font(LABEL).color(if typed { st.fg } else { st.fg3 }).truncate_fade().shrink());
     }
     if typed {
         let n: usize = plan.sections.iter().flat_map(|s| &s.subs).map(|s| s.knobs.len()).sum();
         if !k.filtering {
             r = r.child(spacer());
         }
-        r = r.child(text(if n == 1 { "1 knob".to_owned() } else { format!("{n} knobs") }).font(VALUE).color(st.fg3));
+        r = r.child(text(if n == 1 { std::borrow::Cow::Borrowed("1 knob") } else { std::borrow::Cow::Owned(format!("{n} knobs")) }).font(VALUE).color(st.fg3));
     }
     r
 }

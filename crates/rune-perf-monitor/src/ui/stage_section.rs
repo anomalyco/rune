@@ -276,7 +276,11 @@ pub(crate) fn render_stage_section<S: 'static>(
                             .child(right_cell(
                                 val_w,
                                 nowrap_ltr(
-                                    format!("{} ms", format_2(Some(sl.ms))),
+                                    {
+                                        let mut ms = format_2(Some(sl.ms));
+                                        ms.push_str(" ms");
+                                        ms
+                                    },
                                     val_font,
                                     theme.text_chrome,
                                 ),
