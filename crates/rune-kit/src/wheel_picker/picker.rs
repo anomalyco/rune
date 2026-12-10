@@ -2,15 +2,13 @@
 
 use std::rc::Rc;
 
-use rune::{Color, Cursor, El, Haptic, Orientation, StateAccess, TextStyle, Tx, TxHandler, el, text};
+use rune::{Cursor, El, Haptic, Orientation, StateAccess, TextStyle, Tx, TxHandler, el, text};
 
-use super::handlers::{
-    HandlerSpec, HorizontalKeyFn, SharedItems, StateLens, ValueCallback, attach_handlers,
-};
+use super::handlers::{HandlerSpec, HorizontalKeyFn, SharedItems, StateLens, ValueCallback, attach_handlers};
 use super::math::{compute_row_look, edge_enabled_index, snap_nearest_index, wrap_offset};
 use super::{
-    DEFAULT_ITEM_HEIGHT, DEFAULT_VISIBLE_COUNT, RowLook, WheelIndicatorStyle, WheelOption,
-    WheelPhase, WheelPickerState, WheelRole, sanitize_item_height, sanitize_visible_count, tabular,
+    RowLook, WheelChrome, WheelOption, WheelPhase, WheelPickerState, WheelRole, tabular, wheel_callback_setters,
+    wheel_chrome_setters,
 };
 use crate::{Kit, State, legible, nonblank, over};
 
@@ -51,25 +49,15 @@ pub struct WheelPicker<'a, T: Clone + PartialEq + 'static> {
     on_change: Option<ValueCallback<T>>,
     on_live_change: Option<ValueCallback<T>>,
     on_horizontal_key: Option<HorizontalKeyFn>,
-    item_height: f32,
-    visible_count: usize,
+    pub(super) chrome: WheelChrome,
     width: Option<f32>,
     looping: bool,
-    haptics: bool,
-    tilt: bool,
-    fade: bool,
-    fade_surface: Option<Color>,
     min_opacity: f32,
     min_scale: f32,
-    indicator: WheelIndicatorStyle,
-    momentum_poll: bool,
-    reduced_motion: bool,
     text_style: Option<TextStyle>,
     tabular_nums: bool,
-    role: WheelRole,
     label: Option<String>,
     description: Option<String>,
-    visual_state: State,
     render_item: Option<RowRenderer<'a, T>>,
 }
 
@@ -85,25 +73,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             on_change: None,
             on_live_change: None,
             on_horizontal_key: None,
-            item_height: DEFAULT_ITEM_HEIGHT,
-            visible_count: DEFAULT_VISIBLE_COUNT,
+            chrome: WheelChrome::default(),
             width: None,
             looping: false,
-            haptics: true,
-            tilt: false,
-            fade: true,
-            fade_surface: None,
             min_opacity: DEFAULT_MIN_OPACITY,
             min_scale: DEFAULT_MIN_SCALE,
-            indicator: WheelIndicatorStyle::default(),
-            momentum_poll: false,
-            reduced_motion: false,
             text_style: None,
             tabular_nums: false,
-            role: WheelRole::SpinButton,
             label: None,
             description: None,
-            visual_state: State::Rest,
             render_item: None,
         }
     }
@@ -123,33 +101,20 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
-    /// Binds this wheel to its app-owned [`WheelPickerState`].
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'s> Fn(&'s mut S) -> &'s mut WheelPickerState + 'static,
-    ) -> Self {
-        self.lens = Some(Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&f)));
-        self
-    }
+    wheel_callback_setters!(
+        state: WheelPickerState,
+        value: T;
+        edit_doc:
+            /// Binds this wheel to its app-owned [`WheelPickerState`].
+        ;
+        change_doc:
+            /// Called when a row is committed (on settle/release, tap, keyboard step, typeahead, or
+            /// mouse wheel notch).
+        ;
+    );
 
     pub(crate) fn on_edit_erased(mut self, lens: StateLens) -> Self {
         self.lens = Some(lens);
-        self
-    }
-
-    /// Called when a row is committed (on settle/release, tap, keyboard step, typeahead, or
-    /// mouse wheel notch).
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, T) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
-    /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(mut self, f: impl Fn(&mut S, T, &mut Tx) + 'static) -> Self {
-        self.on_change = Some(Rc::new(move |s: StateAccess<'_>, v: T, tx: &mut Tx| {
-            if let Some(app) = s.cast::<S>() {
-                f(app, v, tx);
-            }
-        }));
         self
     }
 
@@ -174,18 +139,12 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
-    /// Height of each row in logical points (default `44.0`, clamped to `16.0..=200.0`).
-    pub fn item_height(mut self, height: f32) -> Self {
-        self.item_height = sanitize_item_height(height);
-        self
-    }
-
-    /// Number of visible rows (default `5`; even values are rounded up to the next odd count in
-    /// `1..=15` so one row sits cleanly centered in the band).
-    pub fn visible_count(mut self, count: usize) -> Self {
-        self.visible_count = sanitize_visible_count(count);
-        self
-    }
+    wheel_chrome_setters!(
+        chrome;
+        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
+        ;
+        /// Disables the wheel, dimming it and removing interaction handlers.
+    );
 
     /// Explicit column width in logical points. When unset, the wheel fills available row width
     /// with a `64.0` pt floor.
@@ -200,34 +159,6 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
     /// Default `false`.
     pub fn looping(mut self, looping: bool) -> Self {
         self.looping = looping;
-        self
-    }
-
-    /// Enables `Haptic::Selection` ticks when crossing rows (default `true`).
-    pub fn haptics(mut self, enabled: bool) -> Self {
-        self.haptics = enabled;
-        self
-    }
-
-    /// Enables a 2D cylinder tilt approximation (cosine vertical foreshortening and curved spacing)
-    /// for an iOS drum feel without requiring 3D shaders. Default `false`.
-    pub fn tilt(mut self, enabled: bool) -> Self {
-        self.tilt = enabled;
-        self
-    }
-
-    /// Enables top and bottom edge fade masks (default `true`, alpha `clip_fade_linear` unless
-    /// [`Self::fade_surface`] is set).
-    pub fn fade(mut self, enabled: bool) -> Self {
-        self.fade = enabled;
-        self
-    }
-
-    /// Draws top and bottom opaque-to-transparent fade gradients in `surface` colour instead of
-    /// the default alpha `clip_fade_linear` mask.
-    pub fn fade_surface(mut self, surface: Color) -> Self {
-        self.fade_surface = Some(surface);
-        self.fade = true;
         self
     }
 
@@ -248,26 +179,6 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
-    /// Customizes the center selection indicator band (radius, fill, border, optional glass blur).
-    pub fn indicator(mut self, style: WheelIndicatorStyle) -> Self {
-        self.indicator = style;
-        self
-    }
-
-    /// When `true`, drag releases and trackpad ends leave `state` in [`WheelPhase::Settling`] and
-    /// schedule [`Tx::wake_at`] for the app to step via [`WheelPickerState::poll`]. When `false`
-    /// (default), releases snap directly to the projected fling row and fire `on_change` at once.
-    pub fn momentum_poll(mut self, enabled: bool) -> Self {
-        self.momentum_poll = enabled;
-        self
-    }
-
-    /// Disables settling animations (snapping directly even when `momentum_poll` is `true`).
-    pub fn reduced_motion(mut self, reduced: bool) -> Self {
-        self.reduced_motion = reduced;
-        self
-    }
-
     /// Overrides the text style used by default row labels.
     pub fn text_style(mut self, style: TextStyle) -> Self {
         self.text_style = Some(style);
@@ -278,12 +189,6 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
     /// not jitter horizontally while spinning.
     pub fn tabular_nums(mut self, enabled: bool) -> Self {
         self.tabular_nums = enabled;
-        self
-    }
-
-    /// Sets the AccessKit role (`SpinButton` by default, or `ListBox`).
-    pub fn role(mut self, role: WheelRole) -> Self {
-        self.role = role;
         self
     }
 
@@ -299,13 +204,6 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         self
     }
 
-    crate::controls::state_setters!(
-        visual_state;
-        /// Forces a visual state for galleries and stories (`State::Rest` uses live interaction).
-        ;
-        /// Disables the wheel, dimming it and removing interaction handlers.
-    );
-
     /// Supplies a custom row builder receiving the option and its [`RowLook`].
     pub fn render_item(mut self, f: impl Fn(&WheelOption<T>, RowLook) -> El + 'a) -> Self {
         self.render_item = Some(Box::new(f));
@@ -317,10 +215,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         if len == 0 {
             return (None, 0.0);
         }
-        let value_idx = self
-            .value
-            .as_ref()
-            .and_then(|v| self.items.iter().position(|o| o.value == *v));
+        let value_idx = self.value.as_ref().and_then(|v| self.items.iter().position(|o| o.value == *v));
 
         if self.state.phase() != WheelPhase::Idle {
             let offset = self.state.offset();
@@ -332,8 +227,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             let raw_offset = self.state.offset();
             let is_mid_scroll = (raw_offset - raw_offset.round()).abs() > 1e-4;
             if is_mid_scroll {
-                let nearest =
-                    snap_nearest_index(raw_offset, len, self.looping, |i| self.items[i].disabled);
+                let nearest = snap_nearest_index(raw_offset, len, self.looping, |i| self.items[i].disabled);
                 return (nearest, raw_offset);
             }
             if let Some(v_idx) = value_idx
@@ -341,11 +235,8 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
             {
                 return (Some(v_idx), v_idx as f64);
             }
-            let norm = if self.looping {
-                wrap_offset(raw_offset, len)
-            } else {
-                raw_offset.clamp(0.0, (len - 1) as f64)
-            };
+            let norm =
+                if self.looping { wrap_offset(raw_offset, len) } else { raw_offset.clamp(0.0, (len - 1) as f64) };
             let idx = self
                 .state
                 .selected_index()
@@ -363,39 +254,29 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
 
     /// Builds the styled wheel element using semantic tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
-        let item_h = self.item_height;
-        let visible = self.visible_count;
+        let item_h = self.chrome.item_height;
+        let visible = self.chrome.visible_count;
         let half = visible / 2;
         let viewport_h = item_h * visible as f32;
         let center_top = item_h * half as f32;
-        let disabled = self.visual_state == State::Disabled;
-        let forced_focus = self.visual_state == State::Focus;
+        let disabled = self.chrome.visual_state == State::Disabled;
+        let forced_focus = self.chrome.visual_state == State::Focus;
         let high_contrast = k.is_increased_contrast();
         let forced_colors = k.forced.is_some();
-        let animate_poll = self.momentum_poll && !self.reduced_motion;
+        let animate_poll = self.chrome.momentum_poll && !self.chrome.reduced_motion;
         let looping = self.looping && self.items.len() > 1;
-        let haptics = self.haptics;
+        let haptics = self.chrome.haptics;
         let key_prefix = self.key.clone();
 
-        let controlled_idx = self
-            .value
-            .as_ref()
-            .and_then(|v| self.items.iter().position(|o| o.value == *v));
+        let controlled_idx = self.value.as_ref().and_then(|v| self.items.iter().position(|o| o.value == *v));
         let (active_idx, offset) = self.resolve_selection_and_offset();
-        let active_label = active_idx
-            .and_then(|i| self.items.get(i))
-            .map(|o| o.label.clone())
-            .unwrap_or_default();
+        let active_label = active_idx.and_then(|i| self.items.get(i)).map(|o| o.label.clone()).unwrap_or_default();
 
         // Center selection indicator band (behind rows so labels remain sharp).
-        let band_fill = if forced_colors {
-            k.c.bg_base
-        } else {
-            self.indicator.fill.unwrap_or(k.c.layer_02)
-        };
+        let band_fill = if forced_colors { k.c.bg_base } else { self.chrome.indicator.fill.unwrap_or(k.c.layer_02) };
         let band_border = if let Some(hi) = k.forced {
             hi
-        } else if let Some(custom) = self.indicator.border {
+        } else if let Some(custom) = self.chrome.indicator.border {
             custom
         } else if high_contrast {
             k.c.border_strong
@@ -405,12 +286,12 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         let band_border_w = if forced_colors {
             2.0
         } else if high_contrast {
-            self.indicator.border_width.max(1.5)
+            self.chrome.indicator.border_width.max(1.5)
         } else {
-            self.indicator.border_width
+            self.chrome.indicator.border_width
         };
-        let band_radius = self.indicator.radius.unwrap_or(k.radius.md);
-        let inset_x = self.indicator.inset_x;
+        let band_radius = self.chrome.indicator.radius.unwrap_or(k.radius.md);
+        let inset_x = self.chrome.indicator.inset_x;
 
         let mut indicator_el = el()
             .pin(Some(inset_x), Some(center_top), Some(inset_x), None)
@@ -421,18 +302,15 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         if band_border_w > 0.0 {
             indicator_el = indicator_el.border(band_border_w, band_border);
         }
-        if self.indicator.backdrop_blur > 0.0 && !forced_colors {
-            indicator_el = indicator_el.backdrop_blur(self.indicator.backdrop_blur);
+        if self.chrome.indicator.backdrop_blur > 0.0 && !forced_colors {
+            indicator_el = indicator_el.backdrop_blur(self.chrome.indicator.backdrop_blur);
         }
 
         // Resolve text tokens with contrast guarantees on the indicator band surface.
         let band_surface = over(band_fill, k.c.bg_base);
         let contrast_floor = if high_contrast { 7.0 } else { 4.5 };
-        let selected_ink = if forced_colors {
-            k.c.text_base
-        } else {
-            legible(k.c.text_accent, band_surface, contrast_floor)
-        };
+        let selected_ink =
+            if forced_colors { k.c.text_base } else { legible(k.c.text_accent, band_surface, contrast_floor) };
         let unselected_ink = k.c.text_muted;
         let disabled_ink = k.c.text_faint;
 
@@ -472,7 +350,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     item.disabled,
                     self.min_opacity,
                     self.min_scale,
-                    self.tilt,
+                    self.chrome.tilt,
                     high_contrast,
                     forced_colors,
                 );
@@ -491,13 +369,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                         unselected_ink
                     };
                     let font = if look.selected { selected_font } else { base_font };
-                    text(item.label.clone())
-                        .font(font)
-                        .color(fg)
-                        .single_line()
-                        .truncate()
-                        .unselectable()
-                        .a11y_hidden()
+                    text(item.label.clone()).font(font).color(fg).single_line().truncate().unselectable().a11y_hidden()
                 };
 
                 let mut row_el = el()
@@ -523,7 +395,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     row_el = row_el.key(rk);
                 }
 
-                match self.role {
+                match self.chrome.role {
                     WheelRole::SpinButton => {
                         row_el = row_el.a11y_hidden();
                     }
@@ -543,33 +415,29 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     let val = item.value.clone();
                     let len = self.items.len();
                     let focus_key = key_prefix.clone();
-                    row_el = row_el.on_press(TxHandler::from_erased(
-                        move |mut s: StateAccess<'_>, tx: &mut Tx| {
-                            if let Some(fk) = &focus_key {
-                                tx.focus(fk.clone(), false);
+                    row_el = row_el.on_press(TxHandler::from_erased(move |mut s: StateAccess<'_>, tx: &mut Tx| {
+                        if let Some(fk) = &focus_key {
+                            tx.focus(fk.clone(), false);
+                        }
+                        let changed = active_idx != Some(item_idx);
+                        if let Some(l) = &lens
+                            && let Some(st) = l(s.reborrow())
+                        {
+                            st.sync_context(len, looping, haptics);
+                            if animate_poll && changed {
+                                st.start_glide(item_idx, len, looping, tx.clock());
+                                WheelPickerState::schedule_wake(tx.clock(), tx);
+                            } else {
+                                st.snap_to_index(item_idx);
                             }
-                            let changed = active_idx != Some(item_idx);
-                            if let Some(l) = &lens
-                                && let Some(st) = l(s.reborrow())
-                            {
-                                st.sync_context(len, looping, haptics);
-                                if animate_poll && changed {
-                                    st.start_glide(item_idx, len, looping, tx.clock());
-                                    WheelPickerState::schedule_wake(tx.clock(), tx);
-                                } else {
-                                    st.snap_to_index(item_idx);
-                                }
-                            }
-                            if changed && haptics {
-                                tx.haptic(Haptic::Selection);
-                            }
-                            if changed
-                                && let Some(cb) = &on_change
-                            {
-                                cb(s, val.clone(), tx);
-                            }
-                        },
-                    ));
+                        }
+                        if changed && haptics {
+                            tx.haptic(Haptic::Selection);
+                        }
+                        if changed && let Some(cb) = &on_change {
+                            cb(s, val.clone(), tx);
+                        }
+                    }));
                 }
 
                 rows.push(row_el);
@@ -577,7 +445,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         }
 
         // Viewport wraps indicator + rows and clips cleanly so scaled rows never spill over siblings.
-        let fade_h = if self.fade && visible >= 3 && !forced_colors {
+        let fade_h = if self.chrome.fade && visible >= 3 && !forced_colors {
             let factor = if high_contrast { 0.45 } else { 0.9 };
             (item_h * half as f32 * factor).min(viewport_h * 0.45)
         } else {
@@ -586,7 +454,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
 
         let mut viewport = el().w_full().h(viewport_h).child(indicator_el).children(rows);
 
-        if let Some(surface) = self.fade_surface
+        if let Some(surface) = self.chrome.fade_surface
             && fade_h > 0.0
         {
             let clear = surface.alpha(0.0);
@@ -621,15 +489,12 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         }
 
         let a11y_label = self.label.unwrap_or_else(|| DEFAULT_WHEEL_LABEL.to_owned());
-        root = root
-            .label(a11y_label)
-            .orientation(Orientation::Vertical)
-            .a11y_value(active_label);
+        root = root.label(a11y_label).orientation(Orientation::Vertical).a11y_value(active_label);
         if let Some(desc) = self.description {
             root = root.description(desc);
         }
 
-        match self.role {
+        match self.chrome.role {
             WheelRole::SpinButton => {
                 root = root.role("spinbutton");
                 if !self.items.is_empty() {
@@ -682,7 +547,7 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
                     initial_offset: offset,
                     initial_idx: active_idx,
                     controlled_idx,
-                    role: self.role,
+                    role: self.chrome.role,
                 },
             );
         }
@@ -690,4 +555,3 @@ impl<'a, T: Clone + PartialEq + 'static> WheelPicker<'a, T> {
         root
     }
 }
-

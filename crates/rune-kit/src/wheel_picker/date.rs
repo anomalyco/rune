@@ -1,16 +1,15 @@
 //! Multi-column calendar [`DateWheel`] composite built on [`WheelPicker`] and [`DateValue`].
 
-use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{Color, El, StateAccess, Tx, row};
+use rune::{El, StateAccess, Tx, row};
 
+use super::handlers::{HorizontalKeyFn, wire_adjacent_column_focus};
 use super::{
-    DEFAULT_ITEM_HEIGHT, DEFAULT_MAX_YEAR, DEFAULT_MIN_YEAR, DEFAULT_VISIBLE_COUNT,
-    WheelIndicatorStyle, WheelOption, WheelPicker, WheelPickerState, WheelRole,
-    sanitize_item_height, sanitize_visible_count,
+    DEFAULT_MAX_YEAR, DEFAULT_MIN_YEAR, WheelChrome, WheelOption, WheelPicker, WheelPickerState,
+    wheel_callback_setters, wheel_chrome_setters, wheel_composite_setters,
 };
-use crate::{DateOrder, DateValue, Kit, State, nonblank};
+use crate::{DateOrder, DateValue, Kit};
 
 type DateLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut DateWheelState>>;
 type DateCallback = Rc<dyn Fn(StateAccess<'_>, DateValue, &mut Tx)>;
@@ -44,11 +43,7 @@ fn default_date() -> DateValue {
 
 /// Clamps `date` within the optional inclusive `[min, max]` bounds (swapping nothing if callers
 /// pass inverted bounds; `min` takes priority over `max` only when `min > max`).
-pub fn clamp_date_to_range(
-    date: DateValue,
-    min: Option<DateValue>,
-    max: Option<DateValue>,
-) -> DateValue {
+pub fn clamp_date_to_range(date: DateValue, min: Option<DateValue>, max: Option<DateValue>) -> DateValue {
     let mut out = date;
     if let Some(hi) = max
         && out > hi
@@ -110,13 +105,7 @@ impl DateWheelState {
 
     /// Updates the date programmatically (for "Today" or "Reset" buttons), clamping to `[min, max]`
     /// and syncing all three column wheels.
-    pub fn set_value(
-        &mut self,
-        date: DateValue,
-        min: DateValue,
-        max: DateValue,
-        animated: bool,
-    ) -> DateValue {
+    pub fn set_value(&mut self, date: DateValue, min: DateValue, max: DateValue, animated: bool) -> DateValue {
         let (lo, hi) = if min <= max { (min, max) } else { (max, min) };
         let clamped = clamp_date_to_range(date, Some(lo), Some(hi));
         self.value = clamped;
@@ -148,21 +137,14 @@ impl DateWheelState {
     pub fn set_day(&mut self, day: u8, min: DateValue, max: DateValue) -> DateValue {
         let max_day = DateValue::days_in_month(self.value.year(), self.value.month());
         let clamped_day = day.clamp(1, max_day);
-        let next = DateValue::new(self.value.year(), self.value.month(), clamped_day)
-            .unwrap_or(self.value);
+        let next = DateValue::new(self.value.year(), self.value.month(), clamped_day).unwrap_or(self.value);
         self.set_value(next, min, max, false)
     }
 
     /// Polls any active momentum/snap glides across `year`, `month`, and `day` when
     /// `momentum_poll(true)` is used, returning `Some(new_date)` if any column settled on a new
     /// clamped date.
-    pub fn poll(
-        &mut self,
-        now: f64,
-        min: Option<DateValue>,
-        max: Option<DateValue>,
-        tx: &mut Tx,
-    ) -> Option<DateValue> {
+    pub fn poll(&mut self, now: f64, min: Option<DateValue>, max: Option<DateValue>, tx: &mut Tx) -> Option<DateValue> {
         let (lo, hi) = resolve_bounds(min, max);
         let prev = self.value;
         if let Some(y_idx) = self.year.poll(now, tx) {
@@ -176,8 +158,7 @@ impl DateWheelState {
         if let Some(d_idx) = self.day.poll(now, tx) {
             let max_day = DateValue::days_in_month(self.value.year(), self.value.month());
             let d = ((d_idx as u8).saturating_add(1)).clamp(1, max_day);
-            let candidate = DateValue::new(self.value.year(), self.value.month(), d)
-                .unwrap_or(self.value);
+            let candidate = DateValue::new(self.value.year(), self.value.month(), d).unwrap_or(self.value);
             self.value = clamp_date_to_range(candidate, Some(lo), Some(hi));
         }
         if self.value != prev {
@@ -238,17 +219,11 @@ pub(crate) fn build_month_options(
 
 /// Builds the day-of-month options (`1..=days_in_month(year, month)`), marking days outside
 /// `[min, max]` disabled.
-pub(crate) fn build_day_options(
-    year: i32,
-    month: u8,
-    min: DateValue,
-    max: DateValue,
-) -> Vec<WheelOption<u8>> {
+pub(crate) fn build_day_options(year: i32, month: u8, min: DateValue, max: DateValue) -> Vec<WheelOption<u8>> {
     let count = DateValue::days_in_month(year, month);
     (1u8..=count)
         .map(|d| {
-            let out_of_range =
-                DateValue::new(year, month, d).is_none_or(|dt| dt < min || dt > max);
+            let out_of_range = DateValue::new(year, month, d).is_none_or(|dt| dt < min || dt > max);
             WheelOption::new(d, format!("{d:02}")).disabled(out_of_range)
         })
         .collect()
@@ -271,22 +246,12 @@ pub struct DateWheel<'a> {
     loop_years: bool,
     loop_months: bool,
     loop_days: bool,
-    item_height: f32,
-    visible_count: usize,
     gap: f32,
-    haptics: bool,
-    tilt: bool,
-    fade: bool,
-    fade_surface: Option<Color>,
-    indicator: WheelIndicatorStyle,
-    momentum_poll: bool,
-    reduced_motion: bool,
-    role: WheelRole,
+    chrome: WheelChrome,
     label: String,
     year_label: String,
     month_label: String,
     day_label: String,
-    visual_state: State,
     lens: Option<DateLens>,
     on_change: Option<DateCallback>,
 }
@@ -305,57 +270,20 @@ impl<'a> DateWheel<'a> {
             loop_years: false,
             loop_months: true,
             loop_days: true,
-            item_height: DEFAULT_ITEM_HEIGHT,
-            visible_count: DEFAULT_VISIBLE_COUNT,
             gap: 8.0,
-            haptics: true,
-            tilt: false,
-            fade: true,
-            fade_surface: None,
-            indicator: WheelIndicatorStyle::default(),
-            momentum_poll: false,
-            reduced_motion: false,
-            role: WheelRole::SpinButton,
+            chrome: WheelChrome::default(),
             label: "Date".to_owned(),
             year_label: "Year".to_owned(),
             month_label: "Month".to_owned(),
             day_label: "Day".to_owned(),
-            visual_state: State::Rest,
             lens: None,
             on_change: None,
         }
     }
 
-    /// Sets the key prefix (`"{key}-year"`, `"{key}-month"`, `"{key}-day"`).
-    pub fn key(mut self, key: impl Into<String>) -> Self {
-        if let Some(k) = nonblank(key) {
-            self.key = k;
-        }
-        self
-    }
-
     /// Sets the column display order (`Ymd`, `Mdy`, or `Dmy`). Default [`DateOrder::Ymd`].
     pub fn order(mut self, order: DateOrder) -> Self {
         self.order = order;
-        self
-    }
-
-    /// Sets the inclusive minimum selectable date (default `1900-01-01`).
-    pub fn min(mut self, min: DateValue) -> Self {
-        self.min = Some(min);
-        self
-    }
-
-    /// Sets the inclusive maximum selectable date (default `2100-12-31`).
-    pub fn max(mut self, max: DateValue) -> Self {
-        self.max = Some(max);
-        self
-    }
-
-    /// Sets both inclusive minimum and maximum selectable dates.
-    pub fn range(mut self, range: RangeInclusive<DateValue>) -> Self {
-        self.min = Some(*range.start());
-        self.max = Some(*range.end());
         self
     }
 
@@ -389,125 +317,89 @@ impl<'a> DateWheel<'a> {
         self
     }
 
-    pub fn item_height(mut self, height: f32) -> Self {
-        self.item_height = sanitize_item_height(height);
-        self
-    }
-
-    pub fn visible_count(mut self, count: usize) -> Self {
-        self.visible_count = sanitize_visible_count(count);
-        self
-    }
-
-    pub fn gap(mut self, gap: f32) -> Self {
-        if gap.is_finite() {
-            self.gap = gap.max(0.0);
-        }
-        self
-    }
-
-    pub fn haptics(mut self, enabled: bool) -> Self {
-        self.haptics = enabled;
-        self
-    }
-
-    pub fn tilt(mut self, enabled: bool) -> Self {
-        self.tilt = enabled;
-        self
-    }
-
-    pub fn fade(mut self, enabled: bool) -> Self {
-        self.fade = enabled;
-        self
-    }
-
-    pub fn fade_surface(mut self, surface: Color) -> Self {
-        self.fade_surface = Some(surface);
-        self.fade = true;
-        self
-    }
-
-    pub fn indicator(mut self, style: WheelIndicatorStyle) -> Self {
-        self.indicator = style;
-        self
-    }
-
-    pub fn momentum_poll(mut self, enabled: bool) -> Self {
-        self.momentum_poll = enabled;
-        self
-    }
-
-    pub fn reduced_motion(mut self, reduced: bool) -> Self {
-        self.reduced_motion = reduced;
-        self
-    }
-
-    pub fn role(mut self, role: WheelRole) -> Self {
-        self.role = role;
-        self
-    }
-
-    /// Accessible name for the outer `role="group"` container (default `"Date"`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.label = l;
-        }
-        self
-    }
-
-    pub fn year_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.year_label = l;
-        }
-        self
-    }
-
-    pub fn month_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.month_label = l;
-        }
-        self
-    }
-
-    pub fn day_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(l) = nonblank(label) {
-            self.day_label = l;
-        }
-        self
-    }
-
-    crate::controls::state_setters!(
-        visual_state;
+    wheel_chrome_setters!(
+        chrome;
         /// Forces a visual state for galleries and stories.
         ;
         /// Disables all three date wheel columns.
     );
 
-    /// Binds this date wheel to its app-owned [`DateWheelState`].
-    pub fn on_edit<S: 'static>(
-        mut self,
-        f: impl for<'s> Fn(&'s mut S) -> &'s mut DateWheelState + 'static,
-    ) -> Self {
-        self.lens = Some(Rc::new(move |s: StateAccess<'_>| s.cast::<S>().map(&f)));
-        self
-    }
+    wheel_composite_setters!(
+        value: DateValue;
+        min_doc:
+            /// Sets the inclusive minimum selectable date (default `1900-01-01`).
+        ;
+        max_doc:
+            /// Sets the inclusive maximum selectable date (default `2100-12-31`).
+        ;
+        range_doc:
+            /// Sets both inclusive minimum and maximum selectable dates.
+        ;
+        nonblank: [
+            /// Sets the key prefix (`"{key}-year"`, `"{key}-month"`, `"{key}-day"`).
+            key,
+            /// Accessible name for the outer `role="group"` container (default `"Date"`).
+            label,
+            year_label,
+            month_label,
+            day_label,
+        ]
+    );
 
-    /// Called when the validated [`DateValue`] changes.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, DateValue) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, d, _| f(s, d))
-    }
+    wheel_callback_setters!(
+        state: DateWheelState,
+        value: DateValue;
+        edit_doc:
+            /// Binds this date wheel to its app-owned [`DateWheelState`].
+        ;
+        change_doc:
+            /// Called when the validated [`DateValue`] changes.
+        ;
+    );
 
-    /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, DateValue, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change = Some(Rc::new(move |s: StateAccess<'_>, d: DateValue, tx: &mut Tx| {
-            if let Some(app) = s.cast::<S>() {
-                f(app, d, tx);
+    #[allow(clippy::too_many_arguments)]
+    fn build_column<T: Clone + PartialEq + 'static>(
+        &self,
+        k: &Kit,
+        col_state: &WheelPickerState,
+        items: &[WheelOption<T>],
+        key: String,
+        value: T,
+        label: String,
+        looping: bool,
+        tabular_nums: bool,
+        horiz: HorizontalKeyFn,
+        project: impl for<'s> Fn(&'s mut DateWheelState) -> &'s mut WheelPickerState + 'static,
+        apply_state: impl Fn(&mut DateWheelState, T) -> DateValue + 'static,
+        fallback: impl Fn(T) -> DateValue + 'static,
+    ) -> El {
+        let mut w = self
+            .chrome
+            .apply_to_picker(WheelPicker::new(col_state, items))
+            .key(key)
+            .value(Some(value))
+            .label(label)
+            .looping(looping)
+            .tabular_nums(tabular_nums)
+            .on_horizontal_key(horiz);
+        if let Some(lens) = &self.lens {
+            let l = Rc::clone(lens);
+            w = w.on_edit_erased(Rc::new(move |s| l(s).map(&project)));
+        }
+        let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
+        w = w.on_change_erased(Rc::new(move |mut s, v: T, tx| {
+            let next = if let Some(l) = &lens_cb
+                && let Some(st) = l(s.reborrow())
+            {
+                apply_state(st, v)
+            } else {
+                fallback(v)
+            };
+            if let Some(cb) = &on_ch {
+                cb(s, next, tx);
             }
         }));
-        self
+        w.build(k)
     }
 
     /// Builds the three-column date wheel element.
@@ -515,16 +407,9 @@ impl<'a> DateWheel<'a> {
         let (min_d, max_d) = resolve_bounds(self.min, self.max);
         let cur = clamp_date_to_range(self.state.value(), Some(min_d), Some(max_d));
 
-        let years: Vec<WheelOption<i32>> = (min_d.year()..=max_d.year())
-            .map(|y| WheelOption::new(y, format!("{y:04}")))
-            .collect();
-        let months = build_month_options(
-            cur.year(),
-            min_d,
-            max_d,
-            self.month_names.as_ref(),
-            self.short_months,
-        );
+        let years: Vec<WheelOption<i32>> =
+            (min_d.year()..=max_d.year()).map(|y| WheelOption::new(y, format!("{y:04}"))).collect();
+        let months = build_month_options(cur.year(), min_d, max_d, self.month_names.as_ref(), self.short_months);
         let days = build_day_options(cur.year(), cur.month(), min_d, max_d);
 
         let cols = order_columns(self.order);
@@ -536,149 +421,58 @@ impl<'a> DateWheel<'a> {
 
         let mut children = Vec::with_capacity(3);
         for (pos, col_kind) in cols.into_iter().enumerate() {
-            let prev_key = pos.checked_sub(1).map(|i| col_keys[i].clone());
-            let next_key = col_keys.get(pos + 1).cloned();
-            let horiz: super::handlers::HorizontalKeyFn = Rc::new(move |dir, tx| {
-                let target = if dir < 0 { &prev_key } else { &next_key };
-                if let Some(k_str) = target {
-                    tx.focus(k_str.clone(), true);
-                    true
-                } else {
-                    false
-                }
-            });
-
+            let horiz = wire_adjacent_column_focus(&col_keys, pos);
+            let key = col_keys[pos].clone();
             let child = match col_kind {
-                DateCol::Year => {
-                    let mut w = WheelPicker::new(&self.state.year, &years)
-                        .key(col_keys[pos].clone())
-                        .value(Some(cur.year()))
-                        .label(self.year_label.clone())
-                        .looping(self.loop_years)
-                        .tabular_nums(true)
-                        .item_height(self.item_height)
-                        .visible_count(self.visible_count)
-                        .haptics(self.haptics)
-                        .tilt(self.tilt)
-                        .fade(self.fade)
-                        .indicator(self.indicator)
-                        .momentum_poll(self.momentum_poll)
-                        .reduced_motion(self.reduced_motion)
-                        .role(self.role)
-                        .state(self.visual_state)
-                        .on_horizontal_key(horiz);
-                    if let Some(surf) = self.fade_surface {
-                        w = w.fade_surface(surf);
-                    }
-                    if let Some(lens) = &self.lens {
-                        let l = Rc::clone(lens);
-                        w = w.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.year)));
-                    }
-                    let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
-                    w = w.on_change_erased(Rc::new(move |mut s, y: i32, tx| {
-                        let next = if let Some(l) = &lens_cb
-                            && let Some(st) = l(s.reborrow())
-                        {
-                            st.set_year(y, min_d, max_d)
-                        } else {
-                            clamp_date_to_range(cur.with_year_clamped(y), Some(min_d), Some(max_d))
-                        };
-                        if let Some(cb) = &on_ch {
-                            cb(s, next, tx);
-                        }
-                    }));
-                    w.build(k)
-                }
-                DateCol::Month => {
-                    let mut w = WheelPicker::new(&self.state.month, &months)
-                        .key(col_keys[pos].clone())
-                        .value(Some(cur.month()))
-                        .label(self.month_label.clone())
-                        .looping(self.loop_months)
-                        .item_height(self.item_height)
-                        .visible_count(self.visible_count)
-                        .haptics(self.haptics)
-                        .tilt(self.tilt)
-                        .fade(self.fade)
-                        .indicator(self.indicator)
-                        .momentum_poll(self.momentum_poll)
-                        .reduced_motion(self.reduced_motion)
-                        .role(self.role)
-                        .state(self.visual_state)
-                        .on_horizontal_key(horiz);
-                    if let Some(surf) = self.fade_surface {
-                        w = w.fade_surface(surf);
-                    }
-                    if let Some(lens) = &self.lens {
-                        let l = Rc::clone(lens);
-                        w = w.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.month)));
-                    }
-                    let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
-                    w = w.on_change_erased(Rc::new(move |mut s, m: u8, tx| {
-                        let next = if let Some(l) = &lens_cb
-                            && let Some(st) = l(s.reborrow())
-                        {
-                            st.set_month(m, min_d, max_d)
-                        } else {
-                            clamp_date_to_range(cur.with_month_clamped(m), Some(min_d), Some(max_d))
-                        };
-                        if let Some(cb) = &on_ch {
-                            cb(s, next, tx);
-                        }
-                    }));
-                    w.build(k)
-                }
-                DateCol::Day => {
-                    let mut w = WheelPicker::new(&self.state.day, &days)
-                        .key(col_keys[pos].clone())
-                        .value(Some(cur.day()))
-                        .label(self.day_label.clone())
-                        .looping(self.loop_days)
-                        .tabular_nums(true)
-                        .item_height(self.item_height)
-                        .visible_count(self.visible_count)
-                        .haptics(self.haptics)
-                        .tilt(self.tilt)
-                        .fade(self.fade)
-                        .indicator(self.indicator)
-                        .momentum_poll(self.momentum_poll)
-                        .reduced_motion(self.reduced_motion)
-                        .role(self.role)
-                        .state(self.visual_state)
-                        .on_horizontal_key(horiz);
-                    if let Some(surf) = self.fade_surface {
-                        w = w.fade_surface(surf);
-                    }
-                    if let Some(lens) = &self.lens {
-                        let l = Rc::clone(lens);
-                        w = w.on_edit_erased(Rc::new(move |s| l(s).map(|st| &mut st.day)));
-                    }
-                    let (lens_cb, on_ch) = (self.lens.clone(), self.on_change.clone());
-                    w = w.on_change_erased(Rc::new(move |mut s, d: u8, tx| {
-                        let next = if let Some(l) = &lens_cb
-                            && let Some(st) = l(s.reborrow())
-                        {
-                            st.set_day(d, min_d, max_d)
-                        } else {
-                            let c = DateValue::new(cur.year(), cur.month(), d).unwrap_or(cur);
-                            clamp_date_to_range(c, Some(min_d), Some(max_d))
-                        };
-                        if let Some(cb) = &on_ch {
-                            cb(s, next, tx);
-                        }
-                    }));
-                    w.build(k)
-                }
+                DateCol::Year => self.build_column(
+                    k,
+                    &self.state.year,
+                    &years,
+                    key,
+                    cur.year(),
+                    self.year_label.clone(),
+                    self.loop_years,
+                    true,
+                    horiz,
+                    |st| &mut st.year,
+                    move |st, y| st.set_year(y, min_d, max_d),
+                    move |y| clamp_date_to_range(cur.with_year_clamped(y), Some(min_d), Some(max_d)),
+                ),
+                DateCol::Month => self.build_column(
+                    k,
+                    &self.state.month,
+                    &months,
+                    key,
+                    cur.month(),
+                    self.month_label.clone(),
+                    self.loop_months,
+                    false,
+                    horiz,
+                    |st| &mut st.month,
+                    move |st, m| st.set_month(m, min_d, max_d),
+                    move |m| clamp_date_to_range(cur.with_month_clamped(m), Some(min_d), Some(max_d)),
+                ),
+                DateCol::Day => self.build_column(
+                    k,
+                    &self.state.day,
+                    &days,
+                    key,
+                    cur.day(),
+                    self.day_label.clone(),
+                    self.loop_days,
+                    true,
+                    horiz,
+                    |st| &mut st.day,
+                    move |st, d| st.set_day(d, min_d, max_d),
+                    move |d| {
+                        let c = DateValue::new(cur.year(), cur.month(), d).unwrap_or(cur);
+                        clamp_date_to_range(c, Some(min_d), Some(max_d))
+                    },
+                ),
             };
             children.push(child);
         }
 
-        row()
-            .key(self.key)
-            .role("group")
-            .label(self.label)
-            .gap(self.gap)
-            .items_center()
-            .children(children)
+        row().key(self.key).role("group").label(self.label).gap(self.gap).items_center().children(children)
     }
 }
