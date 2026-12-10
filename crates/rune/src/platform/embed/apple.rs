@@ -1,0 +1,255 @@
+//! Apple `CAMetalLayer` surface attachment and shared Metal GPU prewarming for [`LayerHost`].
+
+#![allow(unsafe_code)]
+
+use std::ffi::c_void;
+use std::sync::{Arc, OnceLock};
+
+use crate::render::{Gpu, Renderer};
+use crate::runtime::{Env, RuntimeCore, Waker};
+use crate::time::Instant;
+use crate::tooling::{AppSpec, runtime_for, runtime_for_configured};
+
+use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
+
+static SHARED_GPU: OnceLock<Result<Arc<Gpu>, String>> = OnceLock::new();
+
+fn shared_gpu() -> Result<Arc<Gpu>, String> {
+    SHARED_GPU
+        .get_or_init(|| Gpu::try_for_display(Gpu::instance(), wgpu::Features::empty()).map(Arc::new))
+        .clone()
+}
+
+/// Warms the shared Metal device and compiles the default `Bgra8Unorm` uber pipeline on a
+/// background thread so the first embedded `LayerHost` opens without shader-compile latency.
+///
+/// Safe and cheap to call multiple times (only the first call starts background work). On iOS,
+/// `App::run` calls this automatically before `UIApplicationMain` unless skipped by
+/// `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or `App::with_gpu`.
+pub fn prewarm() {
+    static STARTED: OnceLock<()> = OnceLock::new();
+    STARTED.get_or_init(|| {
+        std::thread::Builder::new().name("rune-embed-prewarm".into()).spawn(|| {
+            if let Ok(gpu) = shared_gpu() {
+                Renderer::try_new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm).ok();
+            }
+        }).ok();
+    });
+}
+
+impl LayerHostCore {
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) unsafe fn from_core_animation_layer(
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        // SAFETY: caller upholds `from_core_animation_layer_with`'s safety contract.
+        unsafe { Self::from_core_animation_layer_with(layer, viewport, scale, false, crate::WideColorBlend::Linear, false) }
+            .map_err(String::from)
+    }
+
+    unsafe fn from_core_animation_layer_with(
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+        transparent: bool,
+    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
+        if layer.is_null() {
+            return Err(EmbedError::Surface("null CAMetalLayer pointer".into()));
+        }
+        let gpu = shared_gpu().map_err(EmbedError::Surface)?;
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface on an allowed thread.
+        let surface = unsafe {
+            gpu.instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
+        };
+        Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color, wide_color_blend, transparent)
+    }
+
+    unsafe fn attach_core_animation_layer(
+        &mut self,
+        rt: &mut RuntimeCore,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        if layer.is_null() {
+            return Err("null CAMetalLayer pointer".into());
+        }
+        // Drop any previous swapchain before creating a new surface.
+        self.detach_surface();
+        // SAFETY: caller guarantees non-null `layer` is a valid `CAMetalLayer` outliving this surface.
+        let surface = unsafe {
+            self.gpu
+                .instance
+                .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
+                .map_err(|e| format!("create_surface_unsafe: {e}"))?
+        };
+        self.attach_surface(rt, surface, viewport, scale, "CAMetalLayer has no supported wgpu surface configuration")
+    }
+}
+
+impl<S: 'static> LayerHost<S> {
+    /// Attaches a new Rune runtime and opaque Metal surface to `layer` (`CAMetalLayer *`),
+    /// blending in sRGB space (`srgb_blend = true`, matching Apple's native text compositing).
+    ///
+    /// Use [`Self::from_core_animation_layer_with_options`] to configure an opt-in transparent
+    /// `CAMetalLayer`.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives this `LayerHost` (until
+    /// [`Self::detach_surface`] or drop), and surface creation / presentation must run on a
+    /// thread allowed to touch that layer (the UI thread).
+    pub unsafe fn from_core_animation_layer(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `from_core_animation_layer`'s safety contract.
+        unsafe {
+            Self::from_core_animation_layer_with_options(
+                layer, spec, state, viewport, scale, dark, wake, LayerHostOptions::default(),
+            )
+        }
+        .map_err(String::from)
+    }
+
+    /// Attaches a new Rune runtime and Metal surface to `layer` (`CAMetalLayer *`) configured
+    /// with `options` (for example `LayerHostOptions::default().transparent(true)`).
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives this `LayerHost` (until
+    /// [`Self::detach_surface`] or drop), and surface creation / presentation must run on a
+    /// thread allowed to touch that layer (the UI thread).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_core_animation_layer_with_options(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        options: LayerHostOptions,
+    ) -> Result<Self, EmbedError> {
+        // SAFETY: caller upholds `from_core_animation_layer_with_options`'s safety contract.
+        unsafe {
+            Self::from_core_animation_layer_inner(
+                layer, spec, state, viewport, scale, dark, wake, None, false, crate::WideColorBlend::Linear, options,
+            )
+        }
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_core_animation_layer_configured(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `from_core_animation_layer_inner`'s safety contract.
+        unsafe {
+            Self::from_core_animation_layer_inner(
+                layer, spec, state, viewport, scale, dark, wake, config, false, crate::WideColorBlend::Linear, LayerHostOptions::default(),
+            )
+        }
+        .map_err(String::from)
+    }
+
+    #[cfg(target_os = "ios")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn from_core_animation_layer_configured_with(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+    ) -> Result<Self, String> {
+        // SAFETY: caller upholds `from_core_animation_layer_inner`'s safety contract.
+        unsafe {
+            Self::from_core_animation_layer_inner(
+                layer, spec, state, viewport, scale, dark, wake, config, wide_color, wide_color_blend, LayerHostOptions::default(),
+            )
+        }
+        .map_err(String::from)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_core_animation_layer_inner(
+        layer: *mut c_void,
+        spec: &AppSpec<S>,
+        state: S,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+        options: LayerHostOptions,
+    ) -> Result<Self, EmbedError> {
+        // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
+        let (mut core, size, scale, now) = unsafe {
+            LayerHostCore::from_core_animation_layer_with(
+                layer, viewport, scale, wide_color, wide_color_blend, options.is_transparent(),
+            )
+        }?;
+        let host_wake = wake.clone();
+        #[cfg(target_os = "ios")]
+        let text_scale_wake = wake.clone();
+        let mut rt = match config {
+            None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
+            Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
+        };
+        #[cfg(target_os = "ios")]
+        {
+            rt.set_touch_controls(true);
+            rt.core_mut().host.open_urls_natively = true;
+            rt.core_mut().host.text_menus = true;
+            let text_scale = crate::platform::text_scale::current();
+            core.last_system_text_scale = text_scale;
+            rt.set_system_text_scale(text_scale);
+            rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
+            rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
+            rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+            rt.set_system_accent(crate::system_accent());
+            crate::platform::text_scale::follow_waker(text_scale_wake);
+        }
+        core.configure_runtime(rt.core_mut(), now);
+        Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
+    }
+
+    /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing
+    /// [`Runtime`](crate::Runtime), app state, and configured transparency option intact.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives the attached surface until
+    /// the next [`Self::detach_surface`] or drop.
+    pub unsafe fn attach_core_animation_layer(
+        &mut self,
+        layer: *mut c_void,
+        viewport: (f32, f32),
+        scale: f32,
+    ) -> Result<(), String> {
+        // SAFETY: caller upholds `attach_core_animation_layer`'s safety contract.
+        unsafe { self.core.attach_core_animation_layer(self.rt.core_mut(), layer, viewport, scale) }
+    }
+}
