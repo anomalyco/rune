@@ -212,11 +212,7 @@ impl<T: 'static> Drop for AfterPresentedSlot<T> {
     }
 }
 
-pub(self) fn run_setup_hook<T: 'static>(
-    rt: &mut Runtime<T>,
-    setup: fn(&mut T, Waker),
-    waker: Waker,
-) {
+fn run_setup_hook<T: 'static>(rt: &mut Runtime<T>, setup: fn(&mut T, Waker), waker: Waker) {
     #[cfg(feature = "hot")]
     {
         rt.hooks.setup = Some((setup, waker.clone()));
@@ -231,7 +227,7 @@ pub(self) fn run_setup_hook<T: 'static>(
     });
 }
 
-pub(self) fn notify_callback<T: 'static, A: Copy + 'static>(
+fn notify_callback<T: 'static, A: Copy + 'static>(
     rt: &mut Runtime<T>,
     cb: Option<fn(&mut T, A, &mut Tx)>,
     arg: A,
@@ -246,10 +242,7 @@ pub(self) fn notify_callback<T: 'static, A: Copy + 'static>(
     true
 }
 
-pub(self) fn drain_shared_updates<T: 'static>(
-    rt: &mut Runtime<T>,
-    shared: &Shared<T>,
-) -> (bool, bool) {
+fn drain_shared_updates<T: 'static>(rt: &mut Runtime<T>, shared: &Shared<T>) -> (bool, bool) {
     let updates = crate::sync::lock_unpoisoned(&shared.updates).take();
     let queued = !updates.is_empty();
     let mut updated = false;
@@ -259,7 +252,7 @@ pub(self) fn drain_shared_updates<T: 'static>(
     (queued, updated)
 }
 
-pub(self) fn close_shared_updates<T: 'static>(shared: &Shared<T>) {
+fn close_shared_updates<T: 'static>(shared: &Shared<T>) {
     drop(crate::sync::lock_unpoisoned(&shared.updates).close());
 }
 

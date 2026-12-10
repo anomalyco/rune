@@ -339,11 +339,11 @@ impl OverlayCore {
             unix,
             not(any(target_os = "macos", target_os = "ios", target_os = "android"))
         ))]
-        if layer_changed
-            && !recreate_layer
-            && let Some(layer) = self.active_layer_mut()
-        {
-            layer.set_layer_config(self.wayland_layer);
+        if layer_changed && !recreate_layer {
+            let config = self.wayland_layer;
+            if let Some(layer) = self.active_layer_mut() {
+                layer.set_layer_config(config);
+            }
         }
         if let Some(placement) = requests.placement {
             self.options.placement = placement;
