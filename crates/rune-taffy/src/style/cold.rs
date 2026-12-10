@@ -395,6 +395,16 @@ const _: () = assert!(core::mem::size_of::<BoxModelStyle>() <= 128);
 const _: () = assert!(core::mem::size_of::<ColdStyle>() <= 160);
 
 impl ColdStyle {
+    /// Wraps `self` in an `Arc`. `taffy::Style` carries `CompactLength`'s tagged raw pointer
+    /// (`*const ()`) without `Send`/`Sync` impls; `Arc` keeps `CompactStyle` ready for
+    /// cross-thread sharing once upstream `taffy::Style` is `Send + Sync` while sharing cold
+    /// styles across `El`, `Node`, and `LayoutStore` clones.
+    #[inline(always)]
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(super) fn into_arc(self) -> Arc<Self> {
+        Arc::new(self)
+    }
+
     /// Heap bytes owned by one `Arc<ColdStyle>` allocation (including the `Arc` strong/weak
     /// counters and any nested `Box<Style>` / CSS Grid track vectors).
     pub(super) fn heap_bytes(&self) -> usize {

@@ -154,8 +154,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(&s);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(Arc::new(ColdStyle::BoxModel(bm))),
-            ColdTier::Full => Some(Arc::new(ColdStyle::Full(Box::new(s)))),
+            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
+            ColdTier::Full => Some(ColdStyle::Full(Box::new(s)).into_arc()),
         };
         out
     }
@@ -166,8 +166,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(s);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(Arc::new(ColdStyle::BoxModel(bm))),
-            ColdTier::Full => Some(Arc::new(ColdStyle::Full(Box::new(s.clone())))),
+            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
+            ColdTier::Full => Some(ColdStyle::Full(Box::new(s.clone())).into_arc()),
         };
         out
     }
@@ -178,8 +178,8 @@ impl CompactStyle {
         let (mut out, tier) = Self::pack_inline(&b);
         out.extra = match tier {
             ColdTier::Inline => None,
-            ColdTier::BoxModel(bm) => Some(Arc::new(ColdStyle::BoxModel(bm))),
-            ColdTier::Full => Some(Arc::new(ColdStyle::Full(b))),
+            ColdTier::BoxModel(bm) => Some(ColdStyle::BoxModel(bm).into_arc()),
+            ColdTier::Full => Some(ColdStyle::Full(b).into_arc()),
         };
         out
     }

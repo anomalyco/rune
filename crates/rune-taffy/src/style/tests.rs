@@ -10,7 +10,7 @@ use taffy::style::{
     FlexDirection, FlexboxContainerStyle, FlexboxItemStyle, GridAutoFlow, GridContainerStyle,
     GridItemStyle, GridPlacement, Overflow, Position, Style, TextAlign,
 };
-use taffy::style_helpers::{auto, fr, length, line, percent, span};
+use taffy::style_helpers::{TaffyZero, auto, fr, length, line, percent, span};
 
 use super::cold::{BoxModelStyle, ColdStyle};
 use super::CompactStyle;

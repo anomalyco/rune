@@ -465,12 +465,12 @@ impl CompactStyle {
     }
 
     #[inline(always)]
-    pub(super) fn is_full(&self) -> bool {
+    fn is_full(&self) -> bool {
         matches!(self.extra.as_deref(), Some(ColdStyle::Full(_)))
     }
 
     #[inline(always)]
-    pub(super) fn full_style(&self) -> Option<&Style> {
+    fn full_style(&self) -> Option<&Style> {
         match self.extra.as_deref() {
             Some(ColdStyle::Full(s)) => Some(s),
             _ => None,
@@ -511,7 +511,7 @@ impl CompactStyle {
     /// return to their inline-representable values.
     #[cold]
     #[inline(never)]
-    pub(super) fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
+    fn modify_box_model(&mut self, f: impl FnOnce(&mut BoxModelStyle)) {
         debug_assert!(!self.is_full());
         if let Some(arc) = &mut self.extra {
             let outcome = {
@@ -543,7 +543,7 @@ impl CompactStyle {
             }
             let pos_code = encode_position(bm.position).unwrap_or(0b11);
             self.mode_flags = (self.mode_flags & !MODE_POS_MASK) | (pos_code << MODE_POS_SHIFT);
-            self.extra = Some(Arc::new(ColdStyle::BoxModel(bm)));
+            self.extra = Some(ColdStyle::BoxModel(bm).into_arc());
         }
     }
 
@@ -570,7 +570,7 @@ impl CompactStyle {
                     next.extra = self.extra.take();
                 }
                 ColdTier::BoxModel(bm) => {
-                    next.extra = Some(Arc::new(ColdStyle::BoxModel(bm)));
+                    next.extra = Some(ColdStyle::BoxModel(bm).into_arc());
                 }
                 ColdTier::Inline => {}
             }
