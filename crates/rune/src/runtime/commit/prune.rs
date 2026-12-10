@@ -554,6 +554,8 @@ impl RuntimeCore {
         self.motion.prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT, tracing);
         if !self.scroll.scrolls.is_empty() {
             self.scroll.scrolls.retain(|id, _| self.scene.contains(*id));
+            let scrolls = &self.scroll.scrolls;
+            self.scroll.requests.prune_missing_viewport(|id| scrolls.contains_key(&id));
         }
         if !self.commit.virtuals.is_empty() {
             let mut detached = Vec::new();

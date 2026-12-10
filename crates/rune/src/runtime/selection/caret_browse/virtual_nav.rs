@@ -546,6 +546,7 @@ impl RuntimeCore {
             return;
         };
         let id = self.tree.nodes[s_idx].id;
+        self.cancel_glide_reveal_for(id);
         let margin = f64::from(self.tree.nodes[s_idx].scroll_edges.margin);
         let stick = self.tree.nodes[s_idx].scroll.is_some_and(|s| s.stick_bottom);
         let actual_vp = f64::from(self.tree.nodes[s_idx].local.h).max(viewport);

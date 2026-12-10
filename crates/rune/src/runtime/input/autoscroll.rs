@@ -416,6 +416,7 @@ impl RuntimeCore {
                 }
             }
             if moved_y {
+                self.cancel_glide_reveal_for(id);
                 self.note_continuous_scroll_snap(id, false);
             }
         }

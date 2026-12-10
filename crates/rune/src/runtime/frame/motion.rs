@@ -171,8 +171,9 @@ impl RuntimeCore {
         }
         let mut source = |on: bool, bit: u16| { if on { sources |= bit; } on };
         let growth_anim = self.step_growth(step as f32);
-        let scroll_anim = self.step_scroll(step as f32);
+        let mut scroll_anim = self.step_scroll(step as f32);
         self.settle_stick_bottom_stops(app);
+        scroll_anim |= self.step_glide_reveal(app);
         let (snap_anim, snap_moved) = self.settle_scroll_snaps();
         animating |= source(growth_anim, AnimSource::GROWTH);
         animating |= source(scroll_anim || snap_anim, AnimSource::SCROLL);

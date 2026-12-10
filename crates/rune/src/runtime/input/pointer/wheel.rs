@@ -182,9 +182,11 @@ impl RuntimeCore {
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         self.wheel_input_begins();
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if let Some(id) = self.scroll_at_axis_from(x, y, false, start) { self.cancel_and_halt_glide_reveal_for(id); }
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             return;
         };
+        self.cancel_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         let track_hand = self.tracks_hand_scroll_hover();
         let Some(st) = self.scroll.scrolls.get_mut(&id) else { return };
@@ -300,10 +302,12 @@ impl RuntimeCore {
             return;
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
+            if let Some(id) = self.scroll_at_axis_from(x, y, false, start) { self.cancel_and_halt_glide_reveal_for(id); }
             if dy < 0.0 { self.rearm_stick_bottom_on_wheel_down(x, y, start); }
             self.wheel_input_begins();
             return;
         };
+        self.cancel_and_halt_glide_reveal_for(id);
         self.interrupt_scroll_coast(Some((id, false)));
         // The ease's time follows the distance in device pixels, as Chromium measures it.
         let scale = f64::from(self.env.scale * self.zoom());
@@ -351,6 +355,7 @@ impl RuntimeCore {
     pub fn fling(&mut self, x: f32, y: f32, velocity: f32) {
         self.wheel_input_begins();
         let Some(id) = self.scroll_at(x, y) else { return };
+        self.cancel_glide_reveal_for(id);
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
         } else {
