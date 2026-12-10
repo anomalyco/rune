@@ -15,17 +15,8 @@ use crate::view::{embed_view, flush_tx_cmds};
 const DEFAULT_SIZE: (f32, f32) = (640.0, 480.0);
 
 pub(crate) fn sanitize_size((w, h): (f32, f32)) -> (f32, f32) {
-    let w = if w.is_finite() && w > 0.0 {
-        w
-    } else {
-        DEFAULT_SIZE.0
-    };
-    let h = if h.is_finite() && h > 0.0 {
-        h
-    } else {
-        DEFAULT_SIZE.1
-    };
-    (w, h)
+    let pick = |v: f32, d: f32| if v.is_finite() && v > 0.0 { v } else { d };
+    (pick(w, DEFAULT_SIZE.0), pick(h, DEFAULT_SIZE.1))
 }
 
 /// Configuration for creating an embedded Rune host via [`build_app`], [`embed_spec`], or
@@ -346,19 +337,7 @@ impl EmbedHandle {
     /// Validation errors are reported asynchronously as [`EmbedEvent::Error`], leaving the
     /// previous valid tree intact.
     pub fn replace_tree(&self, tree: TreeSpec) {
-        if !self.is_mounted() {
-            return;
-        }
-        self.app
-            .update_if(move |state, _tx| match state.replace_tree(tree) {
-                Ok(()) => true,
-                Err(err) => {
-                    state.emit(EmbedEvent::Error {
-                        message: err.to_string(),
-                    });
-                    false
-                }
-            });
+        self.update(move |state, _| state.replace_tree(tree).map(|()| true));
     }
 
     /// Applies an incremental [`Patch`] on the UI thread.
@@ -366,100 +345,68 @@ impl EmbedHandle {
     /// No-op patches (including stale `SetValue` echoes where `ack_seq < seq`) skip view rebuilds.
     /// Validation errors are emitted as [`EmbedEvent::Error`].
     pub fn apply_patch(&self, patch: Patch) {
-        if !self.is_mounted() {
-            return;
-        }
-        self.app
-            .update_if(move |state, tx| match state.apply_patch(&patch, tx) {
-                Ok(changed) => changed,
-                Err(err) => {
-                    state.emit(EmbedEvent::Error {
-                        message: err.to_string(),
-                    });
-                    false
-                }
-            });
+        self.update(move |state, tx| state.apply_patch(&patch, tx));
     }
 
     /// Replaces the set of nodes watched for [`EmbedEvent::LayoutRect`] events.
     pub fn want_rects(&self, ids: impl IntoIterator<Item = NodeId>) {
-        if !self.is_mounted() {
-            return;
+        if self.is_mounted() {
+            let ids: Vec<NodeId> = ids.into_iter().collect();
+            self.update(move |state, _| state.want_rects(ids));
         }
-        let ids: Vec<NodeId> = ids.into_iter().collect();
-        self.app
-            .update_if(move |state, _tx| match state.want_rects(ids) {
-                Ok(changed) => changed,
-                Err(err) => {
-                    state.emit(EmbedEvent::Error {
-                        message: err.to_string(),
-                    });
-                    false
-                }
-            });
     }
 
     /// Requests keyboard focus on node `id`.
     pub fn focus(&self, id: NodeId, ring: bool) {
-        if !self.is_mounted() {
-            return;
-        }
-        self.app.update_if(move |state, tx| {
-            if state.store.contains(id) {
-                flush_tx_cmds([TxCmd::Focus { id, ring }], tx);
-            } else {
-                state.emit(EmbedEvent::Error {
-                    message: PatchError::UnknownNode(id).to_string(),
-                });
-            }
-            false
-        });
+        self.node_cmd(id, TxCmd::Focus { id, ring });
     }
 
     /// Clears keyboard focus.
     pub fn blur(&self) {
-        if !self.is_mounted() {
-            return;
-        }
-        self.app.update_if(move |_state, tx| {
+        self.update(|_, tx| {
             tx.blur();
-            false
+            Ok(false)
         });
     }
 
     /// Scrolls container `id` to `(x, y)` in logical points.
     pub fn scroll_to(&self, id: NodeId, x: f32, y: f32, instant: bool) {
-        if !self.is_mounted() {
-            return;
-        }
         let x = if x.is_finite() { x } else { 0.0 };
         let y = if y.is_finite() { y } else { 0.0 };
-        self.app.update_if(move |state, tx| {
-            if state.store.contains(id) {
-                flush_tx_cmds([TxCmd::ScrollTo { id, x, y, instant }], tx);
-            } else {
-                state.emit(EmbedEvent::Error {
-                    message: PatchError::UnknownNode(id).to_string(),
-                });
-            }
-            false
-        });
+        self.node_cmd(id, TxCmd::ScrollTo { id, x, y, instant });
     }
 
     /// Scrolls enclosing scroll viewports to reveal `id`.
     pub fn scroll_into_view(&self, id: NodeId) {
-        if !self.is_mounted() {
-            return;
+        self.node_cmd(id, TxCmd::ScrollIntoView { id });
+    }
+
+    /// Runs `f` on the UI thread while mounted, reporting an error as [`EmbedEvent::Error`]
+    /// and rebuilding the view only when `f` returns `Ok(true)`.
+    fn update(
+        &self,
+        f: impl FnOnce(&mut EmbedState, &mut Tx) -> Result<bool, PatchError> + Send + 'static,
+    ) {
+        if self.is_mounted() {
+            self.app.update_if(move |state, tx| {
+                f(state, tx).unwrap_or_else(|err| {
+                    state.emit(EmbedEvent::Error {
+                        message: err.to_string(),
+                    });
+                    false
+                })
+            });
         }
-        self.app.update_if(move |state, tx| {
-            if state.store.contains(id) {
-                flush_tx_cmds([TxCmd::ScrollIntoView { id }], tx);
-            } else {
-                state.emit(EmbedEvent::Error {
-                    message: PatchError::UnknownNode(id).to_string(),
-                });
+    }
+
+    /// Flushes `cmd` when node `id` exists, otherwise reports [`PatchError::UnknownNode`].
+    fn node_cmd(&self, id: NodeId, cmd: TxCmd) {
+        self.update(move |state, tx| {
+            if !state.store.contains(id) {
+                return Err(PatchError::UnknownNode(id));
             }
-            false
+            flush_tx_cmds([cmd], tx);
+            Ok(false)
         });
     }
 
@@ -467,39 +414,19 @@ impl EmbedHandle {
     /// [`HostCommand::Unmount`].
     pub fn dispatch(&self, cmd: HostCommand) -> bool {
         match cmd {
-            HostCommand::ReplaceTree { tree } => {
-                self.replace_tree(tree);
-                true
-            }
-            HostCommand::Patch { ops } => {
-                self.apply_patch(Patch { ops });
-                true
-            }
-            HostCommand::WantRects { ids } => {
-                self.want_rects(ids);
-                true
-            }
-            HostCommand::Focus { id, ring } => {
-                self.focus(id, ring);
-                true
-            }
-            HostCommand::Blur => {
-                self.blur();
-                true
-            }
-            HostCommand::ScrollTo { id, x, y, instant } => {
-                self.scroll_to(id, x, y, instant);
-                true
-            }
-            HostCommand::ScrollIntoView { id } => {
-                self.scroll_into_view(id);
-                true
-            }
+            HostCommand::ReplaceTree { tree } => self.replace_tree(tree),
+            HostCommand::Patch { ops } => self.apply_patch(Patch { ops }),
+            HostCommand::WantRects { ids } => self.want_rects(ids),
+            HostCommand::Focus { id, ring } => self.focus(id, ring),
+            HostCommand::Blur => self.blur(),
+            HostCommand::ScrollTo { id, x, y, instant } => self.scroll_to(id, x, y, instant),
+            HostCommand::ScrollIntoView { id } => self.scroll_into_view(id),
             HostCommand::Unmount => {
                 self.unmount();
-                false
+                return false;
             }
         }
+        true
     }
 
     /// Drains all buffered [`EmbedEvent`]s in FIFO order.
