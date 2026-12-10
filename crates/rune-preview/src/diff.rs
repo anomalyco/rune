@@ -356,12 +356,31 @@ fn decode_basic_entities(s: String) -> String {
     if !s.contains('&') {
         return s;
     }
-    s.replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&apos;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+    // One left-to-right pass into one buffer. Same result as the old chain of six `.replace()`
+    // passes: every entity starts with its only `&`, so two can never overlap, and no decoded
+    // char is part of an entity, so a decode can't make a new one (`&amp;lt;` stays `&lt;`).
+    const ENTITIES: [(&str, char); 6] = [
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&apos;", '\''),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&amp;", '&'),
+    ];
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (len, ch) = ENTITIES
+            .iter()
+            .find(|(entity, _)| rest.starts_with(entity))
+            .map_or((1, '&'), |&(entity, ch)| (entity.len(), ch));
+        out.push(ch);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_body_inner(html: &str) -> Option<String> {

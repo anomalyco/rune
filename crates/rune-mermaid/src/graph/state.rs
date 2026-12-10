@@ -98,8 +98,8 @@ struct Parser {
 #[derive(Debug)]
 enum Mode {
     Reading,
-    /// A multi-line note being read: its state, side and lines so far.
-    InNote { target: String, side: Side, lines: Vec<String> },
+    /// A multi-line note being read: its state, side and text so far, each line after a `\n`.
+    InNote { target: String, side: Side, text: String },
 }
 
 /// One thing the parser steps through: a source line, or the end of the input.
@@ -152,22 +152,23 @@ impl Parser {
                 }
                 Ok(())
             }
-            (Mode::InNote { target, side, mut lines }, Event::Line(line)) => {
-                let text = line.text.trim();
-                if !text.eq_ignore_ascii_case("end note") {
-                    lines.push(text.to_owned());
-                    self.mode = Mode::InNote { target, side, lines };
+            (Mode::InNote { target, side, mut text }, Event::Line(line)) => {
+                let line = line.text.trim();
+                if !line.eq_ignore_ascii_case("end note") {
+                    text.push('\n');
+                    text.push_str(line);
+                    self.mode = Mode::InNote { target, side, text };
                     return Ok(());
                 }
-                if self.add_note(&target, side, &lines.join("\n")).is_none()
+                if self.add_note(&target, side, note_text(&text)).is_none()
                     && let Some(fail) = self.limit.clone()
                 {
                     return Err(fail);
                 }
                 Ok(())
             }
-            (Mode::InNote { target, side, lines }, Event::End) => {
-                if self.add_note(&target, side, &lines.join("\n")).is_none()
+            (Mode::InNote { target, side, text }, Event::End) => {
+                if self.add_note(&target, side, note_text(&text)).is_none()
                     && let Some(fail) = self.limit.clone()
                 {
                     return Err(fail);
@@ -479,7 +480,7 @@ impl Parser {
         match text {
             Some(t) => self.add_note(target, side, &clean_quoted(t)),
             None => {
-                self.mode = Mode::InNote { target: target.to_owned(), side, lines: Vec::new() };
+                self.mode = Mode::InNote { target: target.to_owned(), side, text: String::new() };
                 Some(())
             }
         }
@@ -546,6 +547,12 @@ fn name_and_label(core: &str) -> Option<(&str, String)> {
 
 fn valid_state_id(s: &str) -> bool {
     !s.is_empty() && s.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))
+}
+
+/// A multi-line note's text: every line is stored after a `\n`, so dropping the first one gives
+/// the lines joined by `\n` (an empty first line still keeps its own `\n`).
+fn note_text(text: &str) -> &str {
+    text.strip_prefix('\n').unwrap_or(text)
 }
 
 const SPACING: Spacing = Spacing { node: 34.0, rank: 42.0, cluster: 14.0 };
