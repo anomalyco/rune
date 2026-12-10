@@ -123,7 +123,7 @@ impl DockDropPreview {
         };
 
         let mut highlight = el()
-            .key(format!("{key}-fill"))
+            .key([key.as_str(), "-fill"].concat())
             .w_full()
             .h_full()
             .fill(fill)
@@ -480,7 +480,7 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
         };
         let preview = match active_hover {
             Some(t @ DockDropTarget::Leaf { pane, .. }) if pane == id => {
-                Some(self.build_preview(t, format!("{container_key}-preview"), k))
+                Some(self.build_preview(t, [container_key, "-preview"].concat(), k))
             }
             _ => None,
         };
@@ -540,12 +540,12 @@ impl<'a, Id: Clone + PartialEq + 'static> Dock<'a, Id> {
         } else {
             self.empty.take()
                 .map(|e| e.w_full().h_full().min_w(0.0).min_h(0.0))
-                .unwrap_or_else(|| el().key(format!("{container_key}-empty")).w_full().h_full())
+                .unwrap_or_else(|| el().key([container_key.as_str(), "-empty"].concat()).w_full().h_full())
         };
 
         let root_preview = match active_hover.as_ref() {
             Some(t @ (DockDropTarget::Outer(_) | DockDropTarget::Empty)) => {
-                Some(self.build_preview(t, format!("{container_key}-preview"), k))
+                Some(self.build_preview(t, [container_key.as_str(), "-preview"].concat(), k))
             }
             _ => None,
         };

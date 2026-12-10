@@ -133,7 +133,7 @@ impl ScrollOverflow {
             let edges = kept(area);
             patch.on_scroll_offset(move |at| edges.follow(at));
         });
-        row().key(format!("{key}-overflow")).items_stretch().child(viewport).bind_path(move |area, patch| {
+        row().key([key.as_str(), "-overflow"].concat()).items_stretch().child(viewport).bind_path(move |area, patch| {
             let edges = kept(area);
             let target = rune::child_path(area, &key);
             for end in [false, true] {

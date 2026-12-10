@@ -1,5 +1,6 @@
 //! Localisable visible and accessible strings for [`DiffView`](super::DiffView).
 
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
@@ -168,7 +169,11 @@ pub(super) fn english(label: DiffLabel<'_>) -> String {
                 LineKind::Removed => "removed",
                 LineKind::Context => "unchanged",
             };
-            format!("{kind} line {number}: {text}")
+            // Presized: `format!` guesses from the literal pieces alone and regrows for long lines.
+            // The 18 bytes are " line " + ": " + up to 10 digits of `number`.
+            let mut out = String::with_capacity(kind.len() + text.len() + 18);
+            write!(out, "{kind} line {number}: {text}").ok();
+            out
         }
         DiffLabel::CommentLine => "Comment on this line".into(),
         DiffLabel::NoNewlineAtEndOfFile => "No newline at end of file".into(),

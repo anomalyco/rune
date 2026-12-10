@@ -120,7 +120,7 @@ fn build_control_visual(k: &Kit, state: &ShortcutRecorderState, width: f32) -> E
 }
 
 fn wrap_field(k: &Kit, key: &str, width: f32, state: &ShortcutRecorderState, message: Message, control: El) -> El {
-    let mut root = col().key(format!("{key}-field")).w(width).gap(4.0).child(control);
+    let mut root = col().key([key, "-field"].concat()).w(width).gap(4.0).child(control);
     if let Some(rejection) = state.rejection() {
         let copy = match rejection {
             ShortcutRejection::Error(error) => message(error, state.refused()),

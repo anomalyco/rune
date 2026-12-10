@@ -29,7 +29,7 @@ type TabStripRenderFn = Rc<dyn Fn(TabStripItemState<'_>) -> El>;
 pub fn aria_tab_close(button: El, tab_label: &str, tab_stop: bool) -> El {
     button
         .role("button")
-        .label(format!("Close {tab_label}"))
+        .label(["Close ", tab_label].concat())
         .focusable(tab_stop)
 }
 
