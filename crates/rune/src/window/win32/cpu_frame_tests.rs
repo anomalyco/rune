@@ -233,18 +233,19 @@ fn copy_last_emits_rest_drew_only_on_successful_visible_blit() {
         sight: Sight::Seen.step(Cover::Windows, true),
     };
 
-    // Failed blit, minimized, concealed, hidden, or occluded windows never emit `RestEvent::Drew`.
-    assert!(!note_copy_last_rest(&mut rest, visible, false, false, false, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, visible, true, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, visible, false, true, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Hidden { at: 1 }, false, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Unopened, false, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, Life::Finished, false, false, true, t0, false));
-    assert!(!note_copy_last_rest(&mut rest, occluded, false, false, true, t0, false));
+    // Failed blit, minimized, concealed, cloaked, hidden, or occluded windows never emit `RestEvent::Drew`.
+    assert!(!note_copy_last_rest(&mut rest, visible, false, false, false, false, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, true, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, false, true, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, visible, false, false, true, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Hidden { at: 1 }, false, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Unopened, false, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, Life::Finished, false, false, false, true, t0, false));
+    assert!(!note_copy_last_rest(&mut rest, occluded, false, false, false, true, t0, false));
     assert_eq!(rest, Rest::Rested);
 
     // Successful visible `copy_last` blit before `Gate::Skip` arms `Rest::Drawing`.
-    assert!(note_copy_last_rest(&mut rest, visible, false, false, true, t0, false));
+    assert!(note_copy_last_rest(&mut rest, visible, false, false, false, true, t0, false));
     assert_eq!(
         rest,
         Rest::Drawing {
@@ -264,20 +265,44 @@ fn win32_cpu_rest_visible_gates_hidden_minimized_and_occluded() {
         sight: Sight::Seen.step(Cover::System, true),
     };
 
-    assert!(win32_cpu_rest_visible(seen, false, false, false));
-    assert!(!win32_cpu_rest_visible(seen, true, false, false));
-    assert!(!win32_cpu_rest_visible(seen, false, true, false));
-    assert!(!win32_cpu_rest_visible(covered_win, false, false, false));
-    assert!(!win32_cpu_rest_visible(covered_sys, false, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Hidden { at: 1 }, false, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Unopened, false, false, false));
-    assert!(!win32_cpu_rest_visible(Life::Finished, false, false, false));
+    assert!(win32_cpu_rest_visible(seen, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(seen, true, false, false, false));
+    assert!(!win32_cpu_rest_visible(seen, false, true, false, false));
+    assert!(!win32_cpu_rest_visible(covered_win, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(covered_sys, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Hidden { at: 1 }, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Unopened, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(Life::Finished, false, false, false, false));
 }
 
 #[test]
 fn win32_cpu_rest_visible_rejects_concealed_window() {
     let seen = Life::Shown { sight: Sight::Seen };
 
-    assert!(win32_cpu_rest_visible(seen, false, false, false));
-    assert!(!win32_cpu_rest_visible(seen, false, false, true));
+    assert!(win32_cpu_rest_visible(seen, false, false, false, false));
+    assert!(!win32_cpu_rest_visible(seen, false, false, true, false));
+}
+
+#[test]
+fn win32_cpu_rest_visible_and_copy_last_reject_held_transition_cloak() {
+    let seen = Life::Shown { sight: Sight::Seen };
+    let mut rest = Rest::default();
+    let t0 = crate::time::now();
+
+    // While a fullscreen-transition (or first-frame) DWM cloak is still held, neither a regular
+    // CPU frame nor a handover `copy_last` blit counts as visible or emits `RestEvent::Drew`.
+    assert!(!win32_cpu_rest_visible(seen, false, false, false, true));
+    assert!(!note_copy_last_rest(&mut rest, seen, false, false, true, true, t0, false));
+    assert_eq!(rest, Rest::Rested);
+
+    // Once the cloak lifts, a visible `copy_last` blit arms `Rest::Drawing`.
+    assert!(win32_cpu_rest_visible(seen, false, false, false, false));
+    assert!(note_copy_last_rest(&mut rest, seen, false, false, false, true, t0, false));
+    assert_eq!(
+        rest,
+        Rest::Drawing {
+            due: t0 + REST_AFTER,
+            soft_due: t0 + SUSTAINED_TRIM_AFTER,
+        }
+    );
 }

@@ -221,29 +221,33 @@ impl Cpu {
 
 /// Whether a presented Win32 CPU frame counts as a visible draw for `RestEvent::Drew`.
 /// Excludes hidden launcher ticks, hidden/unopened/finished life states, occluded (`Covered`)
-/// windows (such as `CoveredDraw` or covered handover frames), minimized windows, and
-/// DWM-cloaked (`concealed`) windows.
+/// windows (such as `CoveredDraw` or covered handover frames), minimized windows, DWM-concealed
+/// (`concealed`) windows, and windows whose first-frame or fullscreen-transition `Cloak` is still
+/// held (`cloak_held`).
 pub(super) fn win32_cpu_rest_visible(
     life: Life,
     minimized: bool,
     hidden: bool,
     concealed: bool,
+    cloak_held: bool,
 ) -> bool {
-    !hidden && !minimized && !concealed && life.uncovered()
+    !hidden && !minimized && !concealed && !cloak_held && life.uncovered()
 }
 
 /// Notifies `rest_state` with `RestEvent::Drew` when a `copy_last` blit succeeded on a visible
 /// window before `Win32CpuFrame::gate` short-circuits with `Gate::Skip`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn note_copy_last_rest(
     rest_state: &mut Rest,
     life: Life,
     minimized: bool,
     concealed: bool,
+    cloak_held: bool,
     blitted: bool,
     now: Instant,
     low: bool,
 ) -> bool {
-    let visible = win32_cpu_rest_visible(life, minimized, false, concealed);
+    let visible = win32_cpu_rest_visible(life, minimized, false, concealed, cloak_held);
     note_cpu_frame_rest(rest_state, !visible, blitted, now, low)
 }
 
@@ -502,6 +506,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                             host.life,
                             minimized,
                             host.native_handle.is_concealed(),
+                            w.native.cloak.held(),
                             true,
                             crate::time::now(),
                             rest::low_memory(),
@@ -808,6 +813,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                 minimized,
                 state.hidden,
                 host.native_handle.is_concealed(),
+                l.native.cloak.held(),
             );
         false
     }
