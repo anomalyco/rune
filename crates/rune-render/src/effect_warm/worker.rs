@@ -515,13 +515,14 @@ impl Renderer {
     /// # Example
     ///
     /// ```no_run
-    /// use rune::PrewarmEffects;
-    /// use rune::render::{Gpu, OFFSCREEN_FORMAT, Renderer};
+    /// use rune_render::{OFFSCREEN_FORMAT, PrewarmEffects, Renderer};
     ///
-    /// let gpu = Gpu::headless();
-    /// let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
-    /// renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
-    /// assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);
+    /// fn renderer_with_blur(device: &wgpu::Device) -> Renderer {
+    ///     let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    ///     renderer.set_prewarm_effects(PrewarmEffects::BACKDROP_BLUR);
+    ///     assert_eq!(renderer.prewarm_effects(), PrewarmEffects::BACKDROP_BLUR);
+    ///     renderer
+    /// }
     /// ```
     pub fn set_prewarm_effects(&mut self, effects: impl Into<PrewarmEffects>) {
         self.effect_warm.set_wanted(effects.into());
