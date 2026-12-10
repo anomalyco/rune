@@ -108,3 +108,50 @@ fn give_back_visible_rest_drops_ui_shadow_and_wake_uploads_only_changed_blocks()
     assert_eq!(renderer.uploads.shadow_capacity(), 0);
     assert_eq!(renderer.uploads.hash_block_capacity(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn trim_unused_shadow_keeps_recent_shadow_and_demotes_after_quiet_threshold() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut atlas = Atlas::new();
+    let mut instances: Vec<Instance> = (0..4 * BLOCK).map(|i| square((i % 16) as f32 * 4.0, (i / 16) as f32 * 4.0)).collect();
+
+    let before_upload = crate::time::now();
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+    let runs_after_init = renderer.uploads.batch_runs;
+
+    // Active streaming/animating (< SHADOW_QUIET_AFTER): shadow stays resident.
+    assert!(!renderer.uploads.trim_unused_shadow(before_upload + std::time::Duration::from_secs(1)));
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
+    assert_eq!(renderer.uploads.hash_block_capacity(), 0);
+    assert!(renderer.last_instances().is_some());
+
+    // A follow-up UI upload refreshes `last_used` and delays quiet demotion.
+    instances[0].rect[0] += 1.0;
+    let before_second = crate::time::now();
+    renderer.next_instances(2, None, &instances);
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+    let after_second = crate::time::now();
+    assert!(!renderer.uploads.trim_unused_shadow(before_second + std::time::Duration::from_secs(1)));
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
+
+    // Quiet active period (>= SHADOW_QUIET_AFTER): demotes Shadow -> Hashes once and drops shadow.
+    assert!(renderer.uploads.trim_unused_shadow(after_second + SHADOW_QUIET_AFTER));
+    assert_eq!(renderer.uploads.shadow_capacity(), 0, "quiet active trim must drop UI shadow");
+    assert!(renderer.last_instances().is_none());
+    assert_eq!(renderer.uploads.hash_block_count(), 4);
+    assert!(!renderer.uploads.trim_unused_shadow(after_second + SHADOW_QUIET_AFTER * 2), "already demoted");
+
+    // Next UI update with 1 changed instance uploads only that block with zero rebatch.
+    instances[BLOCK + 3].rect[0] += 2.0;
+    let before = renderer.uploads.stats();
+    renderer.prepare_ui(device, queue, &mut atlas, &instances, SIZE);
+    let after = renderer.uploads.stats();
+    assert_eq!(after.writes - before.writes, 1, "post-demotion upload writes only the single changed block");
+    assert_eq!(after.bytes - before.bytes, (BLOCK * size_of::<Instance>()) as u64);
+    assert_eq!(renderer.uploads.batch_runs, runs_after_init, "position-only update must not rebatch");
+    assert_eq!(renderer.uploads.shadow_len(), 4 * BLOCK);
+}

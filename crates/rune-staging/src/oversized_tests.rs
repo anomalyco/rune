@@ -3,6 +3,7 @@ use super::*;
 #[test]
 fn oversized_state_machine_transition_table() {
     let last = OVERSIZED_IDLE_FLUSHES - 1;
+    let mid = OVERSIZED_IDLE_FLUSHES / 2;
     let cases = [
         // Cold
         (State::Cold, Event::OversizedWrite { poolable: true }, State::SeenOnce { idle_flushes: 0 }, Some(Effect::Chunk(Disposition::OneShot))),
@@ -13,11 +14,11 @@ fn oversized_state_machine_transition_table() {
         // SeenOnce
         (State::SeenOnce { idle_flushes: 0 }, Event::OversizedWrite { poolable: true }, State::Pooled, Some(Effect::Chunk(Disposition::Recycle))),
         (State::SeenOnce { idle_flushes: last }, Event::OversizedWrite { poolable: true }, State::Pooled, Some(Effect::Chunk(Disposition::Recycle))),
-        (State::SeenOnce { idle_flushes: 5 }, Event::OversizedWrite { poolable: false }, State::SeenOnce { idle_flushes: 5 }, Some(Effect::Chunk(Disposition::OneShot))),
-        (State::SeenOnce { idle_flushes: 5 }, Event::Flush { had_oversized: true }, State::SeenOnce { idle_flushes: 0 }, None),
+        (State::SeenOnce { idle_flushes: mid }, Event::OversizedWrite { poolable: false }, State::SeenOnce { idle_flushes: mid }, Some(Effect::Chunk(Disposition::OneShot))),
+        (State::SeenOnce { idle_flushes: mid }, Event::Flush { had_oversized: true }, State::SeenOnce { idle_flushes: 0 }, None),
         (State::SeenOnce { idle_flushes: 0 }, Event::Flush { had_oversized: false }, State::SeenOnce { idle_flushes: 1 }, None),
         (State::SeenOnce { idle_flushes: last }, Event::Flush { had_oversized: false }, State::Cold, None),
-        (State::SeenOnce { idle_flushes: 3 }, Event::Trim, State::Cold, Some(Effect::Evict)),
+        (State::SeenOnce { idle_flushes: mid }, Event::Trim, State::Cold, Some(Effect::Evict)),
         // Pooled
         (State::Pooled, Event::OversizedWrite { poolable: true }, State::Pooled, Some(Effect::Chunk(Disposition::Recycle))),
         (State::Pooled, Event::OversizedWrite { poolable: false }, State::Pooled, Some(Effect::Chunk(Disposition::OneShot))),
@@ -25,12 +26,12 @@ fn oversized_state_machine_transition_table() {
         (State::Pooled, Event::Flush { had_oversized: false }, State::IdleCounting { idle_flushes: 1 }, None),
         (State::Pooled, Event::Trim, State::Cold, Some(Effect::Evict)),
         // IdleCounting
-        (State::IdleCounting { idle_flushes: 10 }, Event::OversizedWrite { poolable: true }, State::Pooled, Some(Effect::Chunk(Disposition::Recycle))),
-        (State::IdleCounting { idle_flushes: 10 }, Event::OversizedWrite { poolable: false }, State::IdleCounting { idle_flushes: 10 }, Some(Effect::Chunk(Disposition::OneShot))),
-        (State::IdleCounting { idle_flushes: 10 }, Event::Flush { had_oversized: true }, State::Pooled, None),
-        (State::IdleCounting { idle_flushes: 10 }, Event::Flush { had_oversized: false }, State::IdleCounting { idle_flushes: 11 }, None),
+        (State::IdleCounting { idle_flushes: mid }, Event::OversizedWrite { poolable: true }, State::Pooled, Some(Effect::Chunk(Disposition::Recycle))),
+        (State::IdleCounting { idle_flushes: mid }, Event::OversizedWrite { poolable: false }, State::IdleCounting { idle_flushes: mid }, Some(Effect::Chunk(Disposition::OneShot))),
+        (State::IdleCounting { idle_flushes: mid }, Event::Flush { had_oversized: true }, State::Pooled, None),
+        (State::IdleCounting { idle_flushes: mid }, Event::Flush { had_oversized: false }, State::IdleCounting { idle_flushes: mid + 1 }, None),
         (State::IdleCounting { idle_flushes: last }, Event::Flush { had_oversized: false }, State::Cold, Some(Effect::Evict)),
-        (State::IdleCounting { idle_flushes: 10 }, Event::Trim, State::Cold, Some(Effect::Evict)),
+        (State::IdleCounting { idle_flushes: mid }, Event::Trim, State::Cold, Some(Effect::Evict)),
     ];
     for (start, event, want_state, want_effect) in cases {
         let mut st = start;

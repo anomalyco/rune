@@ -15,56 +15,15 @@ use super::*;
 mod block_hash;
 mod image_fast;
 mod occlude;
-use block_hash::{BlockDigest, DiffOutcome, diff_with_hashes, diff_with_shadow, digest_all, write_patched_slots};
+use block_hash::{Baseline, DiffOutcome, diff_with_hashes, diff_with_shadow, write_patched_slots};
 #[cfg(test)]
 use bytemuck::Zeroable;
 #[cfg(test)]
 use block_hash::{BLOCK, hash_block_batch, hash_block_bytes, same};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+use block_hash::SHADOW_QUIET_AFTER;
 pub(crate) use image_fast::is_unit_aligned_image;
 pub(crate) use occlude::occluder_opaque_box_max_area;
-
-/// Explicit CPU tracking state for what the GPU instance buffer currently holds.
-///
-/// Active UI frames stay in [`Baseline::Shadow`] (zero block hashing per frame; exact per-instance
-/// spans and `Damage` / `arm_loop` baselines). Visible idle rest (`give_back(false)`), UI baseline
-/// invalidation, and non-UI uploads transition once to [`Baseline::Hashes`] (`24 B` per 64
-/// instances, `0 B` `Vec<Instance>`) so subsequent frames still skip unchanged GPU blocks.
-#[derive(Default)]
-enum Baseline {
-    /// GPU instance buffer contents are unknown (initial, forgotten, or hidden rest).
-    #[default]
-    Empty,
-    /// Active UI frame: exact last-uploaded instances for `Damage` / `arm_loop`, zero hashing.
-    Shadow {
-        instances: Vec<Instance>,
-        held_paint: Option<u64>,
-    },
-    /// Compact per-64-instance digests of what the GPU instance buffer holds (`0 B` shadow).
-    Hashes {
-        digests: Vec<BlockDigest>,
-        gpu_len: usize,
-    },
-}
-
-impl Baseline {
-    fn heap_bytes(&self) -> usize {
-        match self {
-            Self::Empty => 0,
-            Self::Shadow { instances, .. } => instances.capacity() * std::mem::size_of::<Instance>(),
-            Self::Hashes { digests, .. } => digests.capacity() * std::mem::size_of::<BlockDigest>(),
-        }
-    }
-
-    /// Transitions `Shadow` -> `Hashes` lazily (computing per-64-instance digests once and freeing
-    /// the `Vec<Instance>` shadow); leaves `Empty` and `Hashes` intact.
-    fn demote_to_hashes(&mut self) {
-        if let Self::Shadow { instances, .. } = self {
-            let gpu_len = instances.len();
-            let digests = digest_all(instances);
-            *self = Self::Hashes { digests, gpu_len };
-        }
-    }
-}
 
 /// Upload state: the staging, and what the instance and globals buffers hold.
 pub(super) struct Uploads {
@@ -136,19 +95,13 @@ impl Uploads {
     }
 
     #[inline]
-    pub(super) fn shadow_instances(&self) -> Option<&[Instance]> {
-        match &self.baseline {
-            Baseline::Shadow { instances, .. } => Some(&instances[..]),
-            Baseline::Empty | Baseline::Hashes { .. } => None,
-        }
-    }
+    pub(super) fn shadow_instances(&self) -> Option<&[Instance]> { self.baseline.shadow_instances() }
 
     pub(super) fn staging(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Staging {
         self.staging.get_or_insert_with(|| Staging::new(device, queue)).clone()
     }
 
-    /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained CPU
-    /// capacities (`atlas_rect` is excluded).
+    /// Syncs `rune.render.uploads` for `baseline`, `lists`, and `promoted` retained capacities.
     #[inline]
     fn sync_gauge(&mut self) {
         if procwatch::gauges_enabled() {
@@ -166,22 +119,28 @@ impl Uploads {
         self.occlusion.give_back();
         self.sync_gauge();
     }
-    /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest
-    /// (`give_back(false)`), keeping compact per-64-instance digests so waking skips unchanged GPU
-    /// blocks, and releases `atlas_rect` plus empty `lists`/`promoted` scratch.
+
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) fn shrink_idle(&mut self) {
-        self.baseline.demote_to_hashes();
-        if let Baseline::Hashes { digests, .. } = &mut self.baseline {
-            let blocks_target = digests.len().max(16);
-            if digests.capacity() > blocks_target.saturating_mul(2) {
-                digests.shrink_to(blocks_target);
-            }
-        }
+    fn shrink_hashes_and_scratch(&mut self) {
+        self.baseline.shrink_digests();
         self.atlas_rect = Vec::new();
         if self.lists.is_empty() { self.lists = Vec::new(); }
         if self.promoted.is_empty() { self.promoted = Vec::new(); }
         self.sync_gauge();
+    }
+    /// Lazily hashes and drops the `Vec<Instance>` UI shadow at visible idle rest (`give_back(false)`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn shrink_idle(&mut self) {
+        self.baseline.demote_to_hashes();
+        self.shrink_hashes_and_scratch();
+    }
+    /// Active soft-trim shadow demotion (`Renderer::trim_unused`): demotes `Shadow` -> `Hashes`
+    /// after `SHADOW_QUIET_AFTER` without a UI upload; returns true when demoted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn trim_unused_shadow(&mut self, now: crate::time::Instant) -> bool {
+        if !self.baseline.demote_if_quiet(now) { return false; }
+        self.shrink_hashes_and_scratch();
+        true
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn give_back_instances(&mut self) {
@@ -213,7 +172,7 @@ impl Uploads {
         if let Some(frame_writes) = &self.frame_writes { frame_writes.trim(); }
     }
 
-    /// Frees only oversized (> 4 MiB) staging chunks at idle rest, keeping <= 4 MiB chunks.
+    /// Frees retained oversized staging chunks and trims idle normal chunks to the warm floor.
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn trim_oversized(&self) {
         if let Some(staging) = &self.staging { staging.trim_oversized(); }
@@ -882,10 +841,17 @@ impl Renderer {
         let (occ_valid, was_batched) = (self.uploads.occlusion.is_valid(), self.uploads.batched);
         let layer_scopes = self.layers.top_scopes_for(instances.len());
         if let Some((paint, Some(patched), _)) = &next
-            && let Baseline::Shadow { instances: held, held_paint } = &mut self.uploads.baseline
+            && let Baseline::Shadow {
+                instances: held,
+                held_paint,
+                #[cfg(not(target_arch = "wasm32"))]
+                last_used,
+            } = &mut self.uploads.baseline
             && *held_paint == Some(*paint)
             && instances.len() == held.len()
         {
+            #[cfg(not(target_arch = "wasm32"))]
+            { *last_used = crate::time::now(); }
             self.uploads.patched = true;
             let prev_promoted_cap = self.uploads.promoted.capacity();
             let diff = write_patched_slots(
@@ -903,8 +869,10 @@ impl Renderer {
         let prev_bytes = (self.uploads.baseline.heap_bytes(), self.uploads.promoted.capacity());
         let mut same_shadow_len = false;
         let diff = match (&mut self.uploads.baseline, keep_ui_shadow) {
-            (Baseline::Shadow { instances: held, held_paint }, true) => {
+            (Baseline::Shadow { instances: held, held_paint, #[cfg(not(target_arch = "wasm32"))] last_used }, true) => {
                 *held_paint = next_paint;
+                #[cfg(not(target_arch = "wasm32"))]
+                { *last_used = crate::time::now(); }
                 same_shadow_len = instances.len() == held.len();
                 diff_with_shadow(self.instances.buffer(), held, &mut self.uploads.promoted, staging, instances, occ_valid, layer_scopes)
             }
@@ -915,28 +883,17 @@ impl Renderer {
                 if non_empty {
                     image_fast::write_promoted(self.instances.buffer(), staging, &mut self.uploads.promoted, 0, instances);
                 }
-                self.uploads.baseline = Baseline::Shadow { instances: held, held_paint: next_paint };
+                self.uploads.baseline = Baseline::shadow(held, next_paint);
                 DiffOutcome::full(non_empty, true, u64::from(non_empty), instances.len() as u64)
             }
             (Baseline::Hashes { digests, gpu_len }, true) => {
                 let res = diff_with_hashes(self.instances.buffer(), digests, &mut self.uploads.promoted, staging, instances, *gpu_len);
-                self.uploads.baseline = Baseline::Shadow { instances: instances.to_vec(), held_paint: next_paint };
+                self.uploads.baseline = Baseline::shadow(instances.to_vec(), next_paint);
                 res
             }
-            (baseline, false) => {
-                baseline.demote_to_hashes();
-                let (mut digests, prev_len) = match std::mem::take(baseline) {
-                    Baseline::Hashes { digests, gpu_len } => (digests, gpu_len),
-                    Baseline::Empty => (Vec::new(), 0),
-                    Baseline::Shadow { .. } => unreachable!(),
-                };
-                let mut res = diff_with_hashes(
-                    self.instances.buffer(), &mut digests, &mut self.uploads.promoted, staging, instances, prev_len,
-                );
-                if !self.uploads.batched { res.rebatch = true; }
-                *baseline = Baseline::Hashes { digests, gpu_len: instances.len() };
-                res
-            }
+            (baseline, false) => baseline.diff_non_ui(
+                self.instances.buffer(), &mut self.uploads.promoted, staging, instances, self.uploads.batched,
+            ),
         };
         self.uploads.batched &= !diff.rebatch;
         if diff.invalidate_occlusion { self.uploads.occlusion.invalidate(); }
@@ -953,7 +910,7 @@ impl Renderer {
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn held_instances(&self, paint: u64, len: usize) -> Option<&[Instance]> {
         match &self.uploads.baseline {
-            Baseline::Shadow { instances, held_paint } if *held_paint == Some(paint) && instances.len() == len => Some(&instances[..]),
+            Baseline::Shadow { instances, held_paint, .. } if *held_paint == Some(paint) && instances.len() == len => Some(&instances[..]),
             _ => None,
         }
     }

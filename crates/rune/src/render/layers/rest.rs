@@ -663,15 +663,12 @@ impl Renderer {
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer and its device pipeline cache
-    /// (so one window resting releases device-cached shader modules while keeping all compiled
-    /// `RenderPipeline`s and layouts warm; any uncached pipeline recreates its module lazily).
+    /// (keeping compiled `RenderPipeline`s and layouts warm; uncached pipelines rebuild lazily).
     /// On Windows DX12, also clears `wgpu-hal`'s internal `shader_cache` via the attached GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn drop_shader_modules(&mut self) {
         self.shader = None;
-        if let Some(blur) = &mut self.backdrop_blur {
-            blur.drop_shader_module();
-        }
+        if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
         if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
             cache.drop_shader_modules();
         }
@@ -682,12 +679,9 @@ impl Renderer {
     }
 
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
-    /// unshown `El::cache` textures untouched for at least [`RETAINED_TRIM_GRACE_FRAMES`] frames
-    /// (removing evicted nodes from `resident`), releases dead blur/shader scratches on retained,
-    /// cached-hit, and parked targets, trims spare layer targets down to [`WARM_SPARE_BYTES`]
-    /// (4 MiB instead of draining to 0 mid-animation), prunes GPU textures for image atlas pages
-    /// emptied by `ImageAtlas::trim_unused`, clears inactive backdrop copies and any unused blur
-    /// pyramid, and trims oversized staging chunks.
+    /// expired `El::cache` textures, trims spares to [`WARM_SPARE_BYTES`], prunes emptied image
+    /// atlas textures and unused backdrops, trims staging chunks, demotes quiet UI upload shadows
+    /// to compact block hashes, and releases retained `ShaderModule`s and DX12 shader caches.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
@@ -715,6 +709,8 @@ impl Renderer {
             self.drop_inactive_backdrops();
         }
         self.uploads.trim_oversized();
+        if self.uploads.trim_unused_shadow(crate::time::now()) { self.clear_damage_loop_units(); }
+        self.drop_shader_modules();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }
@@ -726,7 +722,7 @@ impl Renderer {
         self.uploads.trim();
     }
 
-    /// Whether any recyclable oversized (> 4 MiB) upload chunks are in flight on the GPU.
+    /// Whether any recyclable oversized upload chunks are in flight on the GPU.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_oversized_uploads_in_flight(&self) -> bool {
         self.uploads.has_oversized_in_flight()
