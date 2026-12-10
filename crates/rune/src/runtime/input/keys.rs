@@ -1,17 +1,99 @@
 //! Keyboard, IME, focused-field editing and clipboard paste routing.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CommandDispatch {
+    NormalKey,
+    RunCommands,
+    SuppressText,
+}
+
+fn classify_command_dispatch(ev: &KeyEvent, commands: &crate::edit::KeyCommands) -> CommandDispatch {
+    use crate::edit::{EditCmd, Key};
+    if !commands.from_selector {
+        return CommandDispatch::NormalKey;
+    }
+    match &ev.key {
+        Key::Text(_) => {
+            if commands.cmds.is_empty() { CommandDispatch::SuppressText } else { CommandDispatch::RunCommands }
+        }
+        Key::Enter => match commands.cmds.as_slice() {
+            [] | [EditCmd::InsertNewline] | [EditCmd::InsertNewlineIgnoringFieldEditor] | [EditCmd::InsertLineBreak] => {
+                CommandDispatch::NormalKey
+            }
+            _ => CommandDispatch::RunCommands,
+        },
+        Key::Tab => match commands.cmds.as_slice() {
+            [] | [EditCmd::InsertTab] | [EditCmd::InsertBacktab] => CommandDispatch::NormalKey,
+            _ => CommandDispatch::RunCommands,
+        },
+        Key::Home | Key::End => match commands.cmds.as_slice() {
+            [] | [EditCmd::MoveToBeginningOfDocument { .. }] | [EditCmd::MoveToEndOfDocument { .. }] => {
+                CommandDispatch::NormalKey
+            }
+            _ => CommandDispatch::RunCommands,
+        },
+        _ => if commands.cmds.is_empty() { CommandDispatch::NormalKey } else { CommandDispatch::RunCommands },
+    }
+}
+
 impl RuntimeCore {
     /// Offer a logical key that already passed `held_gate` to the app, the focused
     /// input's handler, focus traversal and the focused editor, in that order.
     pub(in crate::runtime) fn route_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
+        self.route_key_with_commands(app, ev, repeat, &crate::edit::KeyCommands::default(), one)
+    }
+
+    /// [`Self::route_key`] carrying platform text-editing selector commands (macOS AppKit
+    /// `doCommandBySelector:`).
+    pub(in crate::runtime) fn route_key_with_commands(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        commands: &crate::edit::KeyCommands,
+        one: &mut Tx,
+    ) -> input::KeyOutcome {
         let prev_visual = one.replace_input_visual(self.focused_input_visual_for(None));
-        let outcome = self.route_key_inner(app, ev, repeat, one);
+        let outcome = self.route_key_inner(app, ev, repeat, commands, one);
         one.replace_input_visual(prev_visual);
         outcome
     }
 
-    fn route_key_inner(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, repeat: bool, one: &mut Tx) -> input::KeyOutcome {
+    /// Queues follow-up platform selector commands (such as `("insertText:", "()", "moveBackward:")`)
+    /// behind a preceding `Ime::Commit` so they execute in strict FIFO order.
+    pub(crate) fn queue_edit_commands(&mut self, commands: crate::edit::KeyCommands) {
+        if !commands.cmds.is_empty() {
+            self.frame.queue.push(Action::EditCommands(commands));
+        }
+    }
+
+    /// Dispatches platform selector commands when a key press had no logical `KeyEvent` (for
+    /// example a dead key rebound to a selector in macOS `DefaultKeyBinding.dict`).
+    pub(in crate::runtime) fn route_commands_only(
+        &mut self,
+        app: &mut dyn AppDriver,
+        commands: &crate::edit::KeyCommands,
+        one: &mut Tx,
+    ) -> input::KeyOutcome {
+        use input::KeyOutcome::{Handled, Ignored};
+        one.by_keys = true;
+        self.refresh_tx_focus(one);
+        if self.composing(app) || self.focused_input().is_none() || commands.cmds.is_empty() {
+            return Ignored;
+        }
+        let read_only = self.focused_input_read_only();
+        if self.run_focused_edit_commands(app, &commands.cmds, read_only, one) { Handled } else { Ignored }
+    }
+
+    fn route_key_inner(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        commands: &crate::edit::KeyCommands,
+        one: &mut Tx,
+    ) -> input::KeyOutcome {
         use input::KeyOutcome::{Handled, Ignored};
         one.by_keys = true;
         self.refresh_tx_focus(one);
@@ -44,16 +126,34 @@ impl RuntimeCore {
         if !composing && !app.playground_typing() && let Some(outcome) = self.route_keymap_key(app, ev, repeat, one, layer_scope) {
             return outcome;
         }
-        self.route_key_after_keymap(app, ev, repeat, one, layer_scope, shown, app_first)
+        self.route_key_after_keymap_with_commands(app, ev, repeat, commands, one, layer_scope, shown, app_first)
     }
 
     /// Remainder of `route_key_inner` after the opt-in [`crate::Keymap`] engine, also called when
     /// replaying buffered multi-keystroke prefix keys on mismatch or timeout (skipping keymap).
+    #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn route_key_after_keymap(
         &mut self,
         app: &mut dyn AppDriver,
         ev: &KeyEvent,
         repeat: bool,
+        one: &mut Tx,
+        layer_scope: Option<usize>,
+        shown: bool,
+        app_first: bool,
+    ) -> input::KeyOutcome {
+        self.route_key_after_keymap_with_commands(
+            app, ev, repeat, &crate::edit::KeyCommands::default(), one, layer_scope, shown, app_first,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route_key_after_keymap_with_commands(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        repeat: bool,
+        commands: &crate::edit::KeyCommands,
         one: &mut Tx,
         layer_scope: Option<usize>,
         shown: bool,
@@ -115,22 +215,32 @@ impl RuntimeCore {
             if cmd == 'c' { one.local_only = true; }
             return Handled;
         }
-        let input_handles = match &ev.key {
-            crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
-            | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
-            | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
-            crate::edit::Key::Command(_) => match ev.edit_command() {
-                Some('a') => true,
-                Some('z') => !read_only,
-                Some('y') => !read_only && !cfg!(any(target_os = "macos", target_os = "ios")),
-                Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
-                _ => false,
-            },
-            // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
-            crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
-            // Alt+Space is the window menu's, so a field leaves it to the shell.
-            _ if ev.is_window_menu_chord() => false,
-            _ => !ev.is_command_chord() || ev.control_binding().is_some(),
+        let cmd_dispatch = classify_command_dispatch(ev, commands);
+        if cmd_dispatch == CommandDispatch::RunCommands
+            && self.run_focused_edit_commands(app, &commands.cmds, read_only, one)
+        {
+            return Handled;
+        }
+        let input_handles = if cmd_dispatch == CommandDispatch::SuppressText {
+            false
+        } else {
+            match &ev.key {
+                crate::edit::Key::Function(_) | crate::edit::Key::ContextMenu | crate::edit::Key::Tab | crate::edit::Key::PageUp | crate::edit::Key::PageDown
+                | crate::edit::Key::Insert | crate::edit::Key::PrintScreen | crate::edit::Key::CapsLock | crate::edit::Key::NumLock | crate::edit::Key::ScrollLock | crate::edit::Key::ModeChange | crate::edit::Key::GroupNext | crate::edit::Key::Pause
+                | crate::edit::Key::Media(_) | crate::edit::Key::BrowserBack | crate::edit::Key::BrowserForward => false,
+                crate::edit::Key::Command(_) => match ev.edit_command() {
+                    Some('a') => true,
+                    Some('z') => !read_only,
+                    Some('y') => !read_only && !cfg!(any(target_os = "macos", target_os = "ios")),
+                    Some('b' | 'i' | 'u') => !read_only && self.focused_input().is_some_and(|i| i.edit.format_chord(ev).is_some()),
+                    _ => false,
+                },
+                // Hyper / distinct XKB Meta chords never insert text and reach app key handlers.
+                crate::edit::Key::Text(_) if one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta() => false,
+                // Alt+Space is the window menu's, so a field leaves it to the shell.
+                _ if ev.is_window_menu_chord() => false,
+                _ => !ev.is_command_chord() || ev.control_binding().is_some(),
+            }
         };
         if input_handles {
             if read_only {
@@ -403,6 +513,63 @@ impl RuntimeCore {
         if (st.offset - before).abs() > 1e-6 { st.note_source(source); }
         st.land(stick);
         true
+    }
+
+    fn focused_page_lines(&self, layout: Option<&TextLayout>) -> usize {
+        const DEFAULT_PAGE_LINES: usize = 10;
+        let Some(i) = self.focused_index() else { return DEFAULT_PAGE_LINES };
+        let view_h = std::iter::successors(Some(i), |&p| self.tree.nodes[p].parent())
+            .find(|&k| self.tree.nodes[k].scroll.is_some())
+            .map(|k| self.tree.nodes[k].local.h)
+            .unwrap_or_else(|| self.tree.nodes[i].local.h);
+        if !view_h.is_finite() || view_h <= 1.0 {
+            return DEFAULT_PAGE_LINES;
+        }
+        let line_h = layout
+            .and_then(|l| {
+                let flow = l.view();
+                let (_, total) = flow.visual_line(0, crate::text::parley::Affinity::Downstream);
+                let h = flow.height() / self.env.scale.max(1.0);
+                (total > 0 && h.is_finite() && h > 0.0).then_some(h / total as f32)
+            })
+            .unwrap_or(20.0)
+            .max(1.0);
+        ((view_h * 0.9 / line_h).floor() as usize).clamp(1, 200)
+    }
+
+    fn run_focused_edit_commands(
+        &mut self,
+        app: &mut dyn AppDriver,
+        cmds: &[crate::edit::EditCmd],
+        read_only: bool,
+        one: &mut Tx,
+    ) -> bool {
+        if cmds.is_empty() || self.focused_input().is_none() {
+            return false;
+        }
+        if read_only {
+            if !self.focused_input().is_some_and(|i| i.access.is_some()) {
+                return false;
+            }
+            if !cmds.iter().any(|c| c.is_read_only_safe()) {
+                one.live_only();
+                return true;
+            }
+        }
+        let layout = self.focused_layout();
+        let page_lines = self.focused_page_lines(layout.as_ref());
+        let mut kill = std::mem::take(&mut self.edit.kill_buffer);
+        let ok = self.with_focused(
+            app,
+            |e| e.apply_commands(cmds, layout.as_ref().map(TextLayout::view), read_only, Some(&mut kill), page_lines),
+            one,
+        );
+        self.edit.kill_buffer = kill;
+        #[cfg(any(target_os = "linux", test))]
+        if ok && cmds.contains(&crate::edit::EditCmd::SelectAll) {
+            self.primary_selection_changed();
+        }
+        ok
     }
 
     pub(in crate::runtime) fn focused_layout(&mut self) -> Option<TextLayout> {

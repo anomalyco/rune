@@ -115,6 +115,9 @@ pub struct ViewState {
     input_context: Cell<LazyInputContext>,
 
     marked_text: RefCell<Retained<NSMutableAttributedString>>,
+    /// Rune: non-`noop:` selector names AppKit sent to `doCommandBySelector:` during the
+    /// active `keyDown:`'s `interpretKeyEvents:` pass.
+    key_commands: RefCell<Vec<String>>,
     accepts_first_mouse: bool,
 
     // Weak reference because the window keeps a strong reference to the view
@@ -491,7 +494,9 @@ declare_class!(
         fn do_command_by_selector(&self, command: Sel) {
             trace_scope!("doCommandBySelector:");
             let has_marked_text = unsafe { self.hasMarkedText() };
-            self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:)));
+            if self.with_ime(|ime| ime.do_command_by_selector(has_marked_text, command == sel!(noop:))) {
+                self.ivars().key_commands.borrow_mut().push(command.name().to_owned());
+            }
         }
     }
 
@@ -516,6 +521,8 @@ declare_class!(
 
             // Get the characters from the event.
             let old_ime_state = self.with_ime(MacosIme::begin_key_down);
+            self.ivars().key_commands.borrow_mut().clear();
+            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
             let event = replace_event(event, self.option_as_alt());
 
             // The `interpretKeyEvents` function might call
@@ -537,7 +544,13 @@ declare_class!(
 
             self.update_modifiers(&event, false);
 
+            let key_commands = std::mem::take(&mut *self.ivars().key_commands.borrow_mut());
             if self.with_ime(|ime| ime.finish_key_down(old_ime_state)) {
+                if !key_commands.is_empty() {
+                    let id = self.window().id();
+                    super::ime_text::KEY_COMMANDS
+                        .with_borrow_mut(|slot| *slot = Some((id, key_commands)));
+                }
                 let key_event = create_key_event(&event, true, unsafe { event.isARepeat() });
                 self.queue_event(WindowEvent::KeyboardInput {
                     device_id: DEVICE_ID,
@@ -568,6 +581,7 @@ declare_class!(
         fn flags_changed(&self, event: &NSEvent) {
             trace_scope!("flagsChanged:");
 
+            super::ime_text::KEY_COMMANDS.with_borrow_mut(|slot| *slot = None);
             self.update_modifiers(event, true);
         }
 
@@ -923,6 +937,7 @@ impl WinitView {
             ime_allowed: Default::default(),
             input_context: Default::default(),
             marked_text: Default::default(),
+            key_commands: Default::default(),
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),
