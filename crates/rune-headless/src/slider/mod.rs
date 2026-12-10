@@ -38,6 +38,231 @@ pub fn normalize_range(range: RangeInclusive<f32>) -> (f32, f32) {
     }
 }
 
+pub(super) fn positive_step(step: f32) -> Option<f64> {
+    (step > 0.0 && step.is_finite()).then(|| f64::from(step))
+}
+
+pub(super) fn default_kbd_step(span: f64) -> f64 {
+    if span > 0.0 { span / 20.0 } else { 0.0 }
+}
+
+pub(super) fn value_to_fraction(min: f32, max: f32, v: f32) -> f32 {
+    let span = f64::from(max) - f64::from(min);
+    if span > 0.0 && span.is_finite() && !v.is_nan() {
+        ((f64::from(v) - f64::from(min)) / span).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn pointer_frac(lx: f32, knob: f32, travel: f32) -> f32 {
+    if travel > 0.0 {
+        ((lx - knob * 0.5) / travel).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+pub(super) fn knob_grab_offset(lx: f32, frac: f32, knob: f32, travel: f32) -> Option<f32> {
+    let delta = lx - (knob * 0.5 + frac * travel);
+    (delta.abs() <= knob * 0.5 + KNOB_GRAB_SLOP).then_some(delta)
+}
+
+pub(super) struct DragGeometry {
+    pub(super) knob: f32,
+    pub(super) travel: f32,
+    pub(super) start_lx: f32,
+    pub(super) cur_lx: f32,
+    pub(super) knobless: bool,
+    pub(super) mixed: bool,
+    pub(super) fallback_value: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_slider_drag(
+    g: DragGeometry,
+    live: &Cell<f32>,
+    s: StateAccess<'_>,
+    d: &mut Drag,
+    tx: &mut Tx,
+    frac_of: impl Fn(f32) -> f32,
+    to_value: impl Fn(f32) -> f32,
+    emit_change: impl Fn(StateAccess<'_>, f32, bool, &mut Tx),
+    on_cancel: Option<&TxHandler>,
+) {
+    let grab_offset = |pre_value: f32| {
+        if g.knobless || pre_value.is_nan() {
+            return 0.0;
+        }
+        knob_grab_offset(g.start_lx, frac_of(pre_value), g.knob, g.travel).unwrap_or(0.0)
+    };
+    match d.phase {
+        Phase::Down => {
+            let jump = if g.mixed {
+                // No visible knob: jump directly to the pointer's value with no grab offset
+                // and mark the gesture so subsequent Move/Up phases keep zero grab offset
+                // even after the app rebuilds with `mixed(false)`.
+                d.data = f32::NAN;
+                true
+            } else {
+                let pre = live.get();
+                d.data = pre;
+                g.knobless || knob_grab_offset(g.start_lx, frac_of(pre), g.knob, g.travel).is_none()
+            };
+            if jump {
+                let next = to_value(g.cur_lx);
+                live.set(next);
+                emit_change(s, next, false, tx);
+            }
+        }
+        Phase::Move => {
+            let next = to_value(g.cur_lx - grab_offset(d.data));
+            live.set(next);
+            tx.instant();
+            emit_change(s, next, false, tx);
+        }
+        Phase::Up => {
+            if d.cancelled() {
+                let started_mixed = d.data.is_nan();
+                live.set(if started_mixed {
+                    g.fallback_value
+                } else {
+                    d.data
+                });
+                if let Some(cancel) = on_cancel {
+                    cancel.call(s, tx);
+                } else if !started_mixed {
+                    emit_change(s, d.data, true, tx);
+                }
+            } else {
+                let next = to_value(g.cur_lx - grab_offset(d.data));
+                live.set(next);
+                emit_change(s, next, true, tx);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn wire_slider_semantics(
+    mut control: El,
+    value: f64,
+    min: f64,
+    max: f64,
+    kbd_step: f64,
+    label: Option<String>,
+    value_text: Option<String>,
+    disabled: bool,
+) -> El {
+    control = control.role("slider").range_value(value, min, max);
+    if kbd_step > 0.0 {
+        control = control.range_step(kbd_step);
+    }
+    if let Some(l) = label {
+        control = control.label(l);
+    }
+    if let Some(vt) = value_text {
+        control = control.a11y_value(vt);
+    }
+    control.focusable(!disabled).disabled(disabled)
+}
+
+pub(super) fn wire_slider_actions(
+    el: El,
+    on_step: impl Fn(StateAccess<'_>, i32, &mut Tx) + 'static,
+    on_limit: impl Fn(StateAccess<'_>, bool, &mut Tx) + 'static,
+    on_set: impl Fn(StateAccess<'_>, f64, &mut Tx) + 'static,
+) -> El {
+    el.on_step_handler(StepHandler::from_erased(on_step))
+        .on_step_limit_handler(BoolHandler::from_erased(on_limit))
+        .on_set_value_handler(ValueHandler::from_erased(on_set))
+}
+
+macro_rules! slider_spec_range_methods {
+    () => {
+        /// Minimum bound widened to `f64`.
+        pub fn min64(self) -> f64 {
+            f64::from(self.min)
+        }
+        /// Maximum bound widened to `f64`.
+        pub fn max64(self) -> f64 {
+            f64::from(self.max)
+        }
+        /// Range span (`max - min`) widened to `f64`.
+        pub fn span64(self) -> f64 {
+            self.max64() - self.min64()
+        }
+        /// Normalized position of `v` in `0.0..=1.0` (`0.0` for collapsed ranges or `NaN`).
+        pub fn frac(self, v: f32) -> f32 {
+            crate::slider::value_to_fraction(self.min, self.max, v)
+        }
+    };
+}
+pub(super) use slider_spec_range_methods;
+
+macro_rules! slider_field_setters {
+    (@value $($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: $ty) -> Self {
+            self.$name = $arg;
+            self
+        }
+    )* };
+    (@some $($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: $ty) -> Self {
+            self.$name = Some($arg);
+            self
+        }
+    )* };
+    (@string $($(#[$doc:meta])* $name:ident($arg:ident);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: impl Into<String>) -> Self {
+            self.$name = Some($arg.into());
+            self
+        }
+    )* };
+    (@common) => {
+        /// Returns the element key configured on this slider builder.
+        pub fn key(&self) -> &str {
+            &self.key
+        }
+        slider_field_setters!(@value
+            /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
+            range(range: std::ops::RangeInclusive<f32>);
+            /// Sets the quantization step increment for pointer drags and assistive `SetValue`.
+            step(step: f32);
+            /// Sets the knob diameter in points used for travel inset and grab-offset hit testing.
+            knob_size(diameter: f32);
+            /// Disables the slider, removing it from Tab order and stripping all input handlers.
+            disabled(disabled: bool);
+        );
+        slider_field_setters!(@string
+            /// Sets the accessible label (`aria-label`).
+            label(label);
+        );
+        /// Called when an active pointer drag is cancelled (Escape or lost pointer), replacing the
+        /// default cancelled-drag restore callback.
+        pub fn on_cancel<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
+            self.on_cancel_tx(move |s: &mut S, _| f(s))
+        }
+        /// [`Self::on_cancel`] with access to the commit transaction [`Tx`].
+        pub fn on_cancel_tx<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, &mut rune::Tx) + 'static,
+        ) -> Self {
+            self.on_cancel = Some(rune::TxHandler::new(f));
+            self
+        }
+        /// Installs a pre-erased [`TxHandler`] for drag cancellation.
+        pub fn on_cancel_handler(mut self, handler: rune::TxHandler) -> Self {
+            self.on_cancel = Some(handler);
+            self
+        }
+    };
+}
+pub(super) use slider_field_setters;
+
 /// Normalized range, step, and geometry specification shared by [`Slider`]'s layout and input
 /// handlers.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,14 +302,21 @@ impl SliderSpec {
     ) -> SliderSpec {
         let (min, max) = normalize_range(range);
         let span = f64::from(max) - f64::from(min);
-        let current = if value.is_nan() { min } else { value.clamp(min, max) };
-        let explicit_step = (step > 0.0 && step.is_finite()).then(|| f64::from(step));
-        let explicit_kbd_step =
-            (keyboard_step > 0.0 && keyboard_step.is_finite()).then(|| f64::from(keyboard_step));
+        let current = if value.is_nan() {
+            min
+        } else {
+            value.clamp(min, max)
+        };
+        let explicit_step = positive_step(step);
+        let explicit_kbd_step = positive_step(keyboard_step);
         let kbd_step = explicit_kbd_step
             .or(explicit_step)
-            .unwrap_or_else(|| if span > 0.0 { span / 20.0 } else { 0.0 });
-        let knob = if knobless || !knob.is_finite() || knob < 0.0 { 0.0 } else { knob };
+            .unwrap_or_else(|| default_kbd_step(span));
+        let knob = if knobless || !knob.is_finite() || knob < 0.0 {
+            0.0
+        } else {
+            knob
+        };
         SliderSpec {
             value: current,
             min,
@@ -98,30 +330,7 @@ impl SliderSpec {
         }
     }
 
-    /// Minimum bound widened to `f64`.
-    pub fn min64(self) -> f64 {
-        f64::from(self.min)
-    }
-
-    /// Maximum bound widened to `f64`.
-    pub fn max64(self) -> f64 {
-        f64::from(self.max)
-    }
-
-    /// Range span (`max - min`) widened to `f64`.
-    pub fn span64(self) -> f64 {
-        self.max64() - self.min64()
-    }
-
-    /// Normalized position of `v` in `0.0..=1.0` (`0.0` for collapsed ranges or `NaN`).
-    pub fn frac(self, v: f32) -> f32 {
-        let span = self.span64();
-        if span > 0.0 && span.is_finite() && !v.is_nan() {
-            ((f64::from(v) - self.min64()) / span).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
-    }
+    slider_spec_range_methods!();
 
     /// Clamps `target` to `[min, max]` and snaps it to `explicit_step` when set.
     pub fn snap(self, target: f64) -> f32 {
@@ -174,7 +383,11 @@ impl SliderSpec {
 
     /// Numeric value exposed to assistive technology (`NaN` when `mixed` is `true`).
     pub fn a11y_value(self) -> f64 {
-        if self.mixed { f64::NAN } else { f64::from(self.value) }
+        if self.mixed {
+            f64::NAN
+        } else {
+            f64::from(self.value)
+        }
     }
 }
 
@@ -189,90 +402,31 @@ fn handle_drag(
 ) {
     let rtl = d.direction() == Direction::Rtl;
     let logical = |x: f32| if rtl { d.w - x } else { x };
-    let w = d.w.max(b.knob);
-    let travel = (w - b.knob).max(0.0);
-    let to_value = |lx: f32| {
-        let frac = if travel > 0.0 { ((lx - b.knob * 0.5) / travel).clamp(0.0, 1.0) } else { 0.0 };
-        b.value_from_frac(frac)
+    let travel = (d.w.max(b.knob) - b.knob).max(0.0);
+    let g = DragGeometry {
+        knob: b.knob,
+        travel,
+        start_lx: logical(d.start_x),
+        cur_lx: logical(d.x),
+        knobless: b.knobless,
+        mixed: b.mixed,
+        fallback_value: b.value,
     };
-    let grab_offset = |pre_value: f32| {
-        if b.knobless || pre_value.is_nan() {
-            return 0.0;
-        }
-        let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
-        let start_lx = logical(d.start_x);
-        if (start_lx - knob_center).abs() <= b.knob * 0.5 + KNOB_GRAB_SLOP {
-            start_lx - knob_center
-        } else {
-            0.0
-        }
-    };
-    match d.phase {
-        Phase::Down => {
-            let lx = logical(d.x);
-            if b.mixed {
-                // No visible knob: jump directly to the pointer's value with no grab offset
-                // and mark the gesture so subsequent Move/Up phases keep zero grab offset
-                // even after the app rebuilds with `mixed(false)`.
-                d.data = f32::NAN;
-                let next = to_value(lx);
-                live.set(next);
-                if let Some(f) = on_change {
-                    f(s, next, false, tx);
-                }
-            } else if b.knobless {
-                // Linear bar with no knob: record pre-drag value for cancel restore and jump
-                // directly to the pointer's linear track position with zero grab offset.
-                d.data = live.get();
-                let next = to_value(lx);
-                live.set(next);
-                if let Some(f) = on_change {
-                    f(s, next, false, tx);
-                }
-            } else {
-                let pre = live.get();
-                d.data = pre;
-                let knob_center = b.knob * 0.5 + b.frac(pre) * travel;
-                if (lx - knob_center).abs() > b.knob * 0.5 + KNOB_GRAB_SLOP {
-                    // Clicked the track: jump to the press point and let the knob spring there.
-                    let next = to_value(lx);
-                    live.set(next);
-                    if let Some(f) = on_change {
-                        f(s, next, false, tx);
-                    }
-                }
-            }
-        }
-        Phase::Move => {
-            let grab = grab_offset(d.data);
-            let next = to_value(logical(d.x) - grab);
-            live.set(next);
-            tx.instant();
+    step_slider_drag(
+        g,
+        live,
+        s,
+        d,
+        tx,
+        |v| b.frac(v),
+        |lx| b.value_from_frac(pointer_frac(lx, b.knob, travel)),
+        |s, v, done, tx| {
             if let Some(f) = on_change {
-                f(s, next, false, tx);
+                f(s, v, done, tx);
             }
-        }
-        Phase::Up => {
-            if d.cancelled() {
-                let started_mixed = d.data.is_nan();
-                live.set(if started_mixed { b.value } else { d.data });
-                if let Some(cancel) = on_cancel {
-                    cancel.call(s, tx);
-                } else if !started_mixed
-                    && let Some(f) = on_change
-                {
-                    f(s, d.data, true, tx);
-                }
-            } else {
-                let grab = grab_offset(d.data);
-                let next = to_value(logical(d.x) - grab);
-                live.set(next);
-                if let Some(f) = on_change {
-                    f(s, next, true, tx);
-                }
-            }
-        }
-    }
+        },
+        on_cancel,
+    );
 }
 
 /// Composable headless slider primitive (`role="slider"`) wrapping a caller-supplied visual [`El`]
@@ -318,69 +472,37 @@ impl Slider {
         }
     }
 
-    /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
-    pub fn range(mut self, range: RangeInclusive<f32>) -> Self {
-        self.range = range;
-        self
+    slider_field_setters!(@common);
+
+    /// Returns whether knobless linear scrub-bar mode is enabled.
+    pub fn is_knobless(&self) -> bool {
+        self.knobless
     }
 
-    /// Sets the quantization step increment for pointer drags and assistive `SetValue`.
-    pub fn step(mut self, step: f32) -> Self {
-        self.step = step;
-        self
+    /// Returns whether mixed / multi-value mode is enabled.
+    pub fn is_mixed(&self) -> bool {
+        self.mixed
     }
 
-    /// Sets an independent step increment for keyboard stepping and assistive
-    /// `Increment`/`Decrement` without quantizing pointer drags or assistive `SetValue`.
-    pub fn keyboard_step(mut self, step: f32) -> Self {
-        self.keyboard_step = step;
-        self
-    }
-
-    /// Sets the knob diameter in points used for travel inset and grab-offset hit testing
-    /// (default `0.0`). Ignored when [`Self::knobless`] is `true`.
-    pub fn knob_size(mut self, diameter: f32) -> Self {
-        self.knob_size = diameter;
-        self
-    }
-
-    /// Enables or disables knobless linear scrub-bar drag mapping (zero grab offset, full track
-    /// travel).
-    pub fn knobless(mut self, knobless: bool) -> Self {
-        self.knobless = knobless;
-        self
-    }
-
-    /// Marks the slider as representing mixed / multiple values (`aria-valuenow` omitted; drag
-    /// jumps immediately with zero grab offset).
-    pub fn mixed(mut self, mixed: bool) -> Self {
-        self.mixed = mixed;
-        self
-    }
-
-    /// Sets the accessible label (`aria-label`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Sets the human-readable value text exposed to assistive technology (`aria-valuetext`).
-    pub fn value_text(mut self, text: impl Into<String>) -> Self {
-        self.value_text = Some(text.into());
-        self
-    }
-
-    /// Disables the slider, removing it from Tab order and stripping all input handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Supplies the custom visual [`El`] decorated by [`Self::build`].
-    pub fn content(mut self, content: El) -> Self {
-        self.content = Some(content);
-        self
-    }
+    slider_field_setters!(@value
+        /// Sets an independent step increment for keyboard stepping and assistive
+        /// `Increment`/`Decrement` without quantizing pointer drags or assistive `SetValue`.
+        keyboard_step(step: f32);
+        /// Enables or disables knobless linear scrub-bar drag mapping (zero grab offset, full track
+        /// travel).
+        knobless(knobless: bool);
+        /// Marks the slider as representing mixed / multiple values (`aria-valuenow` omitted; drag
+        /// jumps immediately with zero grab offset).
+        mixed(mixed: bool);
+    );
+    slider_field_setters!(@string
+        /// Sets the human-readable value text exposed to assistive technology (`aria-valuetext`).
+        value_text(text);
+    );
+    slider_field_setters!(@some
+        /// Supplies the custom visual [`El`] decorated by [`Self::build`].
+        content(content: El);
+    );
 
     /// Called when the slider's value changes (`done` is `false` during live pointer drags and
     /// `true` on release, cancel restore without `on_cancel`, keyboard step, or a11y action).
@@ -405,24 +527,6 @@ impl Slider {
         self
     }
 
-    /// Called when an active pointer drag is cancelled (Escape or lost pointer), replacing the
-    /// default cancelled-drag `on_change(pre, true)` restore callback.
-    pub fn on_cancel<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_cancel_tx(move |s: &mut S, _| f(s))
-    }
-
-    /// [`Self::on_cancel`] with access to the commit transaction [`Tx`].
-    pub fn on_cancel_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_cancel = Some(TxHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] for drag cancellation.
-    pub fn on_cancel_handler(mut self, handler: TxHandler) -> Self {
-        self.on_cancel = Some(handler);
-        self
-    }
-
     /// Computes the normalized [`SliderSpec`] for the builder's current configuration.
     pub fn spec(&self) -> SliderSpec {
         SliderSpec::new(
@@ -444,27 +548,23 @@ impl Slider {
         if !self.key.is_empty() || control.key_ref().is_none() {
             control = control.key(self.key);
         }
-        control = control
-            .role("slider")
-            .range_value(b.a11y_value(), b.min64(), b.max64());
-        if b.kbd_step > 0.0 {
-            control = control.range_step(b.kbd_step);
-        }
-        if let Some(l) = self.label {
-            control = control.label(l);
-        }
-        if let Some(vt) = self.value_text {
-            control = control.a11y_value(vt);
-        }
+        control = wire_slider_semantics(
+            control,
+            b.a11y_value(),
+            b.min64(),
+            b.max64(),
+            b.kbd_step,
+            self.label,
+            self.value_text,
+            self.disabled,
+        );
         if self.disabled {
-            return control.focusable(false).disabled(true);
+            return control;
         }
-        control = control.focusable(true).disabled(false);
         let live = Rc::new(Cell::new(b.value));
         let (change, cancel) = (self.on_change, self.on_cancel);
         if change.is_some() || cancel.is_some() {
-            let (change_drag, cancel_drag, live_drag) =
-                (change.clone(), cancel, Rc::clone(&live));
+            let (change_drag, cancel_drag, live_drag) = (change.clone(), cancel, Rc::clone(&live));
             control = control.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
                 handle_drag(
                     b,
@@ -479,27 +579,25 @@ impl Slider {
         }
         if let Some(change) = change {
             let (f_step, live_step) = (Rc::clone(&change), Rc::clone(&live));
-            control = control.on_step_handler(StepHandler::from_erased(move |s, delta, tx| {
-                let next = b.step_by(live_step.get(), delta);
-                live_step.set(next);
-                f_step(s, next, true, tx);
-            }));
             let (f_limit, live_limit) = (Rc::clone(&change), Rc::clone(&live));
-            control = control.on_step_limit_handler(BoolHandler::from_erased(
+            control = wire_slider_actions(
+                control,
+                move |s, delta, tx| {
+                    let next = b.step_by(live_step.get(), delta);
+                    live_step.set(next);
+                    f_step(s, next, true, tx);
+                },
                 move |s, to_max, tx| {
                     let next = b.limit(to_max);
                     live_limit.set(next);
                     f_limit(s, next, true, tx);
                 },
-            ));
-            let (f_set, live_set) = (change, live);
-            control = control.on_set_value_handler(ValueHandler::from_erased(
                 move |s, target, tx| {
-                    let next = b.value_from_a11y(live_set.get(), target);
-                    live_set.set(next);
-                    f_set(s, next, true, tx);
+                    let next = b.value_from_a11y(live.get(), target);
+                    live.set(next);
+                    change(s, next, true, tx);
                 },
-            ));
+            );
         }
         control
     }
