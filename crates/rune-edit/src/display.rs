@@ -54,7 +54,8 @@ impl TextEdit {
         } else if s >= b {
             vec![((s - del_len + ins_len) as u32, (e - del_len + ins_len) as u32)]
         } else {
-            let mut out = Vec::new();
+            // At most the part before the preedit and the part after it.
+            let mut out = Vec::with_capacity(2);
             if s < a {
                 out.push((s as u32, a as u32));
             }

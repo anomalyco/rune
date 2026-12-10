@@ -588,8 +588,15 @@ pub(crate) fn dxgi_format_for(format: wgpu::TextureFormat) -> Result<DXGI_FORMAT
         wgpu::TextureFormat::Bgra8UnormSrgb => Ok(DXGI_FORMAT_B8G8R8A8_UNORM_SRGB),
         wgpu::TextureFormat::Rgba8Unorm => Ok(DXGI_FORMAT_R8G8B8A8_UNORM),
         wgpu::TextureFormat::Rgba8UnormSrgb => Ok(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB),
-        other => Err(format!("drag resize sync does not support surface format {other:?}")),
+        other => Err(unsupported_format(other)),
     }
+}
+
+/// [`dxgi_format_for`]'s refusal, outlined so the format match stays a small jump table.
+#[cold]
+#[inline(never)]
+fn unsupported_format(format: wgpu::TextureFormat) -> String {
+    format!("drag resize sync does not support surface format {format:?}")
 }
 
 /// `what: e` for a failed D3D call, outlined so the fence and copy paths stay small.

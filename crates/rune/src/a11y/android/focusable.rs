@@ -16,6 +16,8 @@
 //! - The root `Window` node is never screen-reader focusable (it is made passive on the host).
 #![cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 
+use std::borrow::Cow;
+
 use accesskit::{Action, Affine, Node, NodeId, Rect, Role, TreeUpdate};
 
 use crate::a11y::roles;
@@ -315,8 +317,9 @@ impl AndroidTreeIndex {
             node.supports_action(Action::Increment) || node.supports_action(Action::Decrement);
         let actionable = focusable || clickable || range_control || is_text_input(role);
 
-        let content_description = self.android_content_description(&node);
-        let text = self.android_text(&node);
+        // Owned here: `IndexedNode` keeps them, and `self` is mutated below.
+        let content_description = self.android_content_description(&node).map(Cow::into_owned);
+        let text = self.android_text(&node).map(Cow::into_owned);
         let has_own_spoken = content_description.as_deref().is_some_and(non_blank)
             || text.as_deref().is_some_and(non_blank);
 
@@ -395,7 +398,7 @@ impl AndroidTreeIndex {
     }
 
     fn filtered_children(&self, node: &Node) -> Vec<NodeId> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(node.children().len());
         for &child in node.children() {
             self.collect_filtered(child, &mut out);
         }
@@ -524,9 +527,10 @@ impl AndroidTreeIndex {
         }
     }
 
-    fn node_label(&self, node: &Node) -> Option<String> {
+    /// Borrows a node's own label; joins `labelled_by` words only when it has none.
+    fn node_label<'a>(&'a self, node: &'a Node) -> Option<Cow<'a, str>> {
         if let Some(label) = node.label() {
-            return Some(label.to_owned());
+            return Some(Cow::Borrowed(label));
         }
         let mut out = String::new();
         for &ref_id in node.labelled_by() {
@@ -545,7 +549,7 @@ impl AndroidTreeIndex {
                 out.push_str(p);
             }
         }
-        (!out.is_empty()).then_some(out)
+        (!out.is_empty()).then_some(Cow::Owned(out))
     }
 
     fn text_runs_text(&self, node: &Node) -> Option<String> {
@@ -564,21 +568,23 @@ impl AndroidTreeIndex {
         any.then_some(out)
     }
 
-    fn android_content_description(&self, node: &Node) -> Option<String> {
+    /// Borrowed when the node carries the words itself, so the descendant scans that only test
+    /// or trim them allocate nothing.
+    fn android_content_description<'a>(&'a self, node: &'a Node) -> Option<Cow<'a, str>> {
         if node.role() == Role::Label {
-            node.value().map(str::to_owned).or_else(|| self.text_runs_text(node))
+            node.value().map(Cow::Borrowed).or_else(|| self.text_runs_text(node).map(Cow::Owned))
         } else {
             self.node_label(node)
         }
     }
 
-    fn android_text(&self, node: &Node) -> Option<String> {
+    fn android_text<'a>(&'a self, node: &'a Node) -> Option<Cow<'a, str>> {
         if node.role() != Role::Label
             && let Some(value) = node.value()
         {
-            return Some(value.to_owned());
+            return Some(Cow::Borrowed(value));
         }
-        self.text_runs_text(node)
+        self.text_runs_text(node).map(Cow::Owned)
     }
 
     #[cfg(test)]

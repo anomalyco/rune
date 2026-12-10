@@ -171,6 +171,8 @@ pub(crate) fn generation(surface: &wgpu::Surface) -> u64 {
 
 /// A configuration that never reached the surface because its device is gone.
 #[cfg(not(target_arch = "wasm32"))]
+#[cold]
+#[inline(never)]
 fn lost_device(config: &wgpu::SurfaceConfiguration) -> String {
     format!("the GPU device was lost ({}x{}, {:?}, {:?}, {:?})", config.width, config.height, config.format, config.alpha_mode, config.present_mode)
 }

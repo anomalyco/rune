@@ -357,7 +357,8 @@ impl SparseBlocks {
         let end = last.saturating_add(1);
         let runs = self.0.as_slice();
         if runs.is_empty() {
-            let mut out = Vec::new();
+            // `push_run` adds at most one run.
+            let mut out = Vec::with_capacity(1);
             push_run(&mut out, first, end, f(Block::Paragraph).normalize());
             return self.0.replace_if_changed(out);
         }

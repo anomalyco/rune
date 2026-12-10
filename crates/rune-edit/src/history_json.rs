@@ -91,7 +91,7 @@ impl TextEdit {
             Some(1) => read_v1,
             _ => return false,
         };
-        let Some((doc, undo_parsed, redo_parsed)) = read(v) else {
+        let Some((mut doc, undo_parsed, redo_parsed)) = read(v) else {
             return false;
         };
         if !chain_holds(&doc, &undo_parsed, &redo_parsed) {
@@ -116,7 +116,9 @@ impl TextEdit {
                 return false;
             }
             redo.clear();
-            let stored = Snapshot::from_text_and_meta(Arc::new(Wiped(doc.to_string())), last);
+            // `doc` is not read again: move its buffer instead of copying the document. `Wiped`
+            // wipes it on drop as `Zeroizing` would have.
+            let stored = Snapshot::from_text_and_meta(Arc::new(Wiped(std::mem::take(&mut *doc))), last);
             undo.push(Change::between(&stored, &now));
         }
         let mut h = History::default();

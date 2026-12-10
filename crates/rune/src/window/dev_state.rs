@@ -117,10 +117,8 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "dev-state".to_owned());
+    // Borrowed: the name is only formatted into the temporary file's name below.
+    let name = path.file_name().map_or(std::borrow::Cow::Borrowed("dev-state"), |n| n.to_string_lossy());
     let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
     let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let write_res = (|| -> std::io::Result<()> {
