@@ -134,7 +134,8 @@ unsafe fn permission_on(center: *mut AnyObject, cb: impl FnOnce(Permission) + Se
                 let raw: isize = unsafe { msg_send![settings, authorizationStatus] };
                 super::permission_from_un_authorization_status(raw)
             };
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });
@@ -164,7 +165,8 @@ unsafe fn request_permission_on(
     let done = RcBlock::new(move |granted: Bool, _error: *mut AnyObject| {
         super::caught("a notification permission callback", (), || {
             let status = ios_format::permission_from_grant(granted.as_bool());
-            if let Some(cb) = cb.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let taken = cb.lock().unwrap_or_else(|e| e.into_inner()).take();
+            if let Some(cb) = taken {
                 cb(status);
             }
         });

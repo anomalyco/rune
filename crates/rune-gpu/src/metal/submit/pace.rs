@@ -112,29 +112,37 @@ impl PaceWaiter {
     }
 
     fn arm(&self, surface_id: u64, value: u64, wake: Option<ArmedPaceWake>) {
-        let mut inner = self.inner.lock();
-        if inner.closed {
-            return;
-        }
-        if let Some(existing) = inner
-            .waiters
-            .iter_mut()
-            .find(|w| w.surface_id == surface_id)
-        {
-            if value < existing.value {
-                existing.value = value;
+        let displaced = {
+            let mut inner = self.inner.lock();
+            if inner.closed {
+                wake
+            } else {
+                let old = if let Some(existing) = inner
+                    .waiters
+                    .iter_mut()
+                    .find(|w| w.surface_id == surface_id)
+                {
+                    if value < existing.value {
+                        existing.value = value;
+                    }
+                    if wake.is_some() {
+                        std::mem::replace(&mut existing.wake, wake)
+                    } else {
+                        None
+                    }
+                } else {
+                    inner.waiters.push(PaceWaitTarget {
+                        surface_id,
+                        value,
+                        wake,
+                    });
+                    None
+                };
+                self.ready.notify_one();
+                old
             }
-            if wake.is_some() {
-                existing.wake = wake;
-            }
-        } else {
-            inner.waiters.push(PaceWaitTarget {
-                surface_id,
-                value,
-                wake,
-            });
-        }
-        self.ready.notify_one();
+        };
+        drop(displaced);
     }
 
     /// Moves every waiter whose target satisfies `cleared` into `ready`; returns `false` if closed.
@@ -158,15 +166,30 @@ impl PaceWaiter {
     }
 
     fn cancel(&self, surface_id: u64) {
-        let mut inner = self.inner.lock();
-        inner.waiters.retain(|w| w.surface_id != surface_id);
+        let mut removed = Vec::new();
+        {
+            let mut inner = self.inner.lock();
+            let mut i = 0;
+            while i < inner.waiters.len() {
+                if inner.waiters[i].surface_id == surface_id {
+                    removed.push(inner.waiters.swap_remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        drop(removed);
     }
 
     pub(super) fn close(&self) {
-        let mut inner = self.inner.lock();
-        inner.closed = true;
-        inner.waiters.clear();
-        self.ready.notify_all();
+        let removed = {
+            let mut inner = self.inner.lock();
+            inner.closed = true;
+            let waiters = std::mem::take(&mut inner.waiters);
+            self.ready.notify_all();
+            waiters
+        };
+        drop(removed);
     }
 }
 

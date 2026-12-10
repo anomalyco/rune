@@ -399,7 +399,8 @@ mod dbus {
     /// answers, and `keep` gets every answer that differs from what it last had, on the worker.
     pub(crate) fn last(last: Option<Appearance>, keep: Box<dyn FnMut(Appearance) + Send>) {
         if left_to_app() { return; }
-        *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some((keep, last));
+        let prev = KEEP.lock().unwrap_or_else(|e| e.into_inner()).replace((keep, last));
+        drop(prev);
         let Some(last) = last else { return };
         if let Some(dark) = last.dark { seed_scheme(&SCHEME, dark); }
         seed_reduced_motion(&MOTION, last.reduced_motion);
@@ -555,7 +556,12 @@ mod dbus {
     }
 
     fn redraw_windows() {
-        for window in WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter_map(Weak::upgrade) {
+        let live: Vec<_> = {
+            let mut windows = WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+            windows.retain(|w| w.strong_count() > 0);
+            windows.iter().filter_map(Weak::upgrade).collect()
+        };
+        for window in live {
             window.request_redraw();
         }
     }

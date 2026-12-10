@@ -228,7 +228,8 @@ pub(super) fn run_poster_job(job: PosterJob) {
             };
             Ok((frame, *meta))
         });
-        lock(&posters).done = Some((attempt, result));
+        let prev = lock(&posters).done.replace((attempt, result));
+        drop(prev);
         let Some(clip) = clip.upgrade() else {
             lock(&posters).busy = false;
             break;

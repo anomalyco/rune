@@ -116,7 +116,8 @@ pub(super) fn invoke_permission_callback(
     callback: &Mutex<Option<PermissionCallback>>,
     granted: bool,
 ) {
-    if let Some(callback) = lock(callback).take() {
+    let taken = lock(callback).take();
+    if let Some(callback) = taken {
         let perm = if granted { MicPermission::Granted } else { MicPermission::Denied };
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || callback(perm))).ok();
     }
