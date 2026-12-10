@@ -59,6 +59,13 @@ pub(crate) const MAX_VIEWS: u32 = 16_384;
 /// parallel GPU tests on lavapipe), so Rune creates them one at a time.
 pub(super) static GPU_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// [`Gpu::new`]'s failure, outlined so the panic formatting stays off its inlined path.
+#[cold]
+#[inline(never)]
+fn gpu_init_panic(error: String) -> ! {
+    panic!("{error}")
+}
+
 impl Gpu {
     /// Adopts an app-owned wgpu `instance`, `adapter`, `device`, and `queue` after validating
     /// adapter/device consistency and Rune's minimum renderer limits. Installs Rune's device-lost
@@ -76,7 +83,7 @@ impl Gpu {
 
     /// Panics without a usable adapter or device; windows use `try_new`.
     pub fn new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Gpu {
-        Self::try_new(instance, surface).unwrap_or_else(|error| panic!("{error}"))
+        Self::try_new(instance, surface).unwrap_or_else(|error| gpu_init_panic(error))
     }
 
     pub fn try_new(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Gpu, String> {

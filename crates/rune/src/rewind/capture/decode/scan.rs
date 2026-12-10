@@ -13,6 +13,27 @@ pub(in super::super) const MAX_JSON_DEPTH: usize = 64;
 /// syntax-checked and treated as unknown keys without allocating unbounded memory.
 const MAX_ESCAPED_KEY_BYTES: usize = 128;
 
+/// A positioned syntax error, outlined so the parser's hot loops carry only a call.
+#[cold]
+#[inline(never)]
+fn at_byte(what: &str, pos: usize) -> String {
+    format!("{what} at byte {pos}")
+}
+
+/// [`JsonCursor::expect_byte`]'s miss, outlined off the per-token path.
+#[cold]
+#[inline(never)]
+fn expected_byte(expected: u8, ctx: &str, pos: usize) -> String {
+    format!("expected '{}' in {ctx} at byte {pos}", expected as char)
+}
+
+/// An invalid-UTF-8 error for `what`, outlined off the string and number scanners.
+#[cold]
+#[inline(never)]
+fn bad_utf8(what: &str, e: std::str::Utf8Error) -> String {
+    format!("invalid UTF-8 in {what}: {e}")
+}
+
 /// Streaming RFC 8259 JSON parser over a validated UTF-8 byte slice.
 pub(super) struct JsonCursor<'a> {
     src: &'a [u8],
@@ -22,7 +43,7 @@ pub(super) struct JsonCursor<'a> {
 
 impl<'a> JsonCursor<'a> {
     pub(super) fn new(bytes: &'a [u8]) -> Result<Self, String> {
-        std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8 in JSON payload: {e}"))?;
+        std::str::from_utf8(bytes).map_err(|e| bad_utf8("JSON payload", e))?;
         Ok(Self {
             src: bytes,
             pos: 0,
@@ -53,10 +74,7 @@ impl<'a> JsonCursor<'a> {
                 self.pos += 1;
                 Ok(())
             }
-            _ => Err(format!(
-                "expected '{}' in {ctx} at byte {}",
-                expected as char, self.pos
-            )),
+            _ => Err(expected_byte(expected, ctx, self.pos)),
         }
     }
 
@@ -79,10 +97,7 @@ impl<'a> JsonCursor<'a> {
     pub(super) fn finish(&mut self) -> Result<(), String> {
         self.skip_ws();
         if self.pos != self.src.len() {
-            return Err(format!(
-                "trailing characters after JSON payload at byte {}",
-                self.pos
-            ));
+            return Err(at_byte("trailing characters after JSON payload", self.pos));
         }
         Ok(())
     }
@@ -96,7 +111,7 @@ impl<'a> JsonCursor<'a> {
             self.pos += 4;
             Ok(true)
         } else {
-            Err(format!("invalid literal at byte {}", self.pos))
+            Err(at_byte("invalid literal", self.pos))
         }
     }
 
@@ -110,7 +125,7 @@ impl<'a> JsonCursor<'a> {
                 self.pos += 5;
                 Ok(false)
             }
-            _ => Err(format!("expected boolean at byte {}", self.pos)),
+            _ => Err(at_byte("expected boolean", self.pos)),
         }
     }
 
@@ -129,7 +144,7 @@ impl<'a> JsonCursor<'a> {
                 b'0'..=b'9' => u16::from(b - b'0'),
                 b'a'..=b'f' => u16::from(b - b'a' + 10),
                 b'A'..=b'F' => u16::from(b - b'A' + 10),
-                _ => return Err(format!("invalid hex digit in \\u escape at byte {}", self.pos)),
+                _ => return Err(at_byte("invalid hex digit in \\u escape", self.pos)),
             };
             val = (val << 4) | d;
         }
@@ -174,7 +189,7 @@ impl<'a> JsonCursor<'a> {
                         .ok_or_else(|| "invalid Unicode scalar in JSON string".to_owned())
                 }
             }
-            _ => Err(format!("invalid JSON string escape at byte {}", self.pos)),
+            _ => Err(at_byte("invalid JSON string escape", self.pos)),
         }
     }
 
@@ -185,13 +200,13 @@ impl<'a> JsonCursor<'a> {
         while let Some(&b) = src.get(self.pos) {
             if b == b'"' {
                 let s = std::str::from_utf8(&src[start..self.pos])
-                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+                    .map_err(|e| bad_utf8("JSON string", e))?;
                 self.pos += 1;
                 return Ok(Some(Cow::Borrowed(s)));
             }
             if b == b'\\' {
                 let prefix = std::str::from_utf8(&src[start..self.pos])
-                    .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+                    .map_err(|e| bad_utf8("JSON string", e))?;
                 let mut overflowed = max_escaped_len.is_some_and(|lim| prefix.len() > lim);
                 let mut out = if overflowed {
                     String::new()
@@ -234,7 +249,7 @@ impl<'a> JsonCursor<'a> {
                     }
                     if !overflowed {
                         let chunk = std::str::from_utf8(&src[chunk_start..self.pos])
-                            .map_err(|e| format!("invalid UTF-8 in JSON string: {e}"))?;
+                            .map_err(|e| bad_utf8("JSON string", e))?;
                         if max_escaped_len.is_some_and(|lim| out.len() + chunk.len() > lim) {
                             overflowed = true;
                         } else {
@@ -298,7 +313,7 @@ impl<'a> JsonCursor<'a> {
             Some(b'0') => {
                 self.pos += 1;
                 if matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                    return Err(format!("leading zero in JSON number at byte {start}"));
+                    return Err(at_byte("leading zero in JSON number", start));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -307,12 +322,12 @@ impl<'a> JsonCursor<'a> {
                     self.pos += 1;
                 }
             }
-            _ => return Err(format!("expected JSON number at byte {start}")),
+            _ => return Err(at_byte("expected JSON number", start)),
         }
         if src.get(self.pos) == Some(&b'.') {
             self.pos += 1;
             if !matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                return Err(format!("invalid fraction in JSON number at byte {start}"));
+                return Err(at_byte("invalid fraction in JSON number", start));
             }
             while matches!(src.get(self.pos), Some(b'0'..=b'9')) {
                 self.pos += 1;
@@ -324,14 +339,14 @@ impl<'a> JsonCursor<'a> {
                 self.pos += 1;
             }
             if !matches!(src.get(self.pos), Some(b'0'..=b'9')) {
-                return Err(format!("invalid exponent in JSON number at byte {start}"));
+                return Err(at_byte("invalid exponent in JSON number", start));
             }
             while matches!(src.get(self.pos), Some(b'0'..=b'9')) {
                 self.pos += 1;
             }
         }
         std::str::from_utf8(&src[start..self.pos])
-            .map_err(|e| format!("invalid UTF-8 in JSON number: {e}"))
+            .map_err(|e| bad_utf8("JSON number", e))
     }
 
     pub(super) fn parse_u64(&mut self) -> Result<u64, String> {
@@ -498,30 +513,44 @@ impl<'a> JsonCursor<'a> {
                 if self.parse_null()? {
                     Ok(())
                 } else {
-                    Err(format!("invalid literal at byte {}", self.pos))
+                    Err(at_byte("invalid literal", self.pos))
                 }
             }
             Some(b'-' | b'0'..=b'9') => self.scan_number_slice().map(|_| ()),
-            _ => Err(format!("unexpected token in JSON at byte {}", self.pos)),
+            _ => Err(at_byte("unexpected token in JSON", self.pos)),
         }
     }
 }
 
+/// The non-generic error body every `ensure_unset` / `set_once` instantiation shares.
+#[cold]
+#[inline(never)]
+fn duplicate_field(field: &str) -> String {
+    format!("duplicate field {field:?}")
+}
+
+/// The non-generic error body every `req` instantiation shares.
+#[cold]
+#[inline(never)]
+fn missing_field(field: &str) -> String {
+    format!("missing field {field:?}")
+}
+
 pub(super) fn ensure_unset<T>(slot: &Option<T>, field: &str) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!("duplicate field {field:?}"));
+        return Err(duplicate_field(field));
     }
     Ok(())
 }
 
 pub(super) fn set_once<T>(slot: &mut Option<T>, val: T, field: &str) -> Result<(), String> {
     if slot.is_some() {
-        return Err(format!("duplicate field {field:?}"));
+        return Err(duplicate_field(field));
     }
     *slot = Some(val);
     Ok(())
 }
 
 pub(super) fn req<T>(slot: Option<T>, field: &str) -> Result<T, String> {
-    slot.ok_or_else(|| format!("missing field {field:?}"))
+    slot.ok_or_else(|| missing_field(field))
 }

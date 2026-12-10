@@ -148,12 +148,14 @@ impl AppearancePatch {
     }
 }
 
+/// `path` is `suffix` or ends in `/{suffix}`, checked without formatting a probe string.
 fn path_matches_suffix(path: &str, suffix: &str) -> bool {
-    path == suffix || path.ends_with(&format!("/{suffix}"))
+    path == suffix || path.strip_suffix(suffix).is_some_and(|head| head.ends_with('/'))
 }
 
+/// `path` is `ancestor` or starts with `{ancestor}/`, checked without formatting a probe string.
 fn path_within_ancestor(path: &str, ancestor: &str) -> bool {
-    path == ancestor || path.starts_with(&format!("{ancestor}/"))
+    path == ancestor || path.strip_prefix(ancestor).is_some_and(|tail| tail.starts_with('/'))
 }
 
 fn r2(v: f32) -> f64 {
