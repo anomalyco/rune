@@ -156,11 +156,24 @@ fn along(c: &[[f32; 2]], p: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f]
 }
 
+/// `pl-` and `name` lowercased, built in one allocation (ASCII fast path, Unicode fallback).
+fn step_key(name: &str) -> String {
+    let mut key = String::with_capacity(3 + name.len());
+    key.push_str("pl-");
+    if name.is_ascii() {
+        key.push_str(name);
+        key[3..].make_ascii_lowercase();
+    } else {
+        key.push_str(&name.to_lowercase());
+    }
+    key
+}
+
 fn step(i: usize, heat: f32, stacked: bool) -> El {
     let (name, note) = STEPS[i];
     let body = if stacked { row().justify_between().gap(16.0) } else { col().gap(4.0).min_h(96.0).w(0.0).grow(1.0) };
     let glow = ink().alpha(0.35);
-    body.key(format!("pl-{}", name.to_lowercase())).role("listitem").padding(12.0).radius(R2).fill(rune::oklch(0.15, 0.004, 265.0)).border(1.0, line())
+    body.key(step_key(name)).role("listitem").padding(12.0).radius(R2).fill(rune::oklch(0.15, 0.004, 265.0)).border(1.0, line())
         .child(el().key("heat").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(R2)
             .fill(ink().alpha(0.18)).border(1.0, ink().alpha(0.7)).shadow(0.0, 24.0, glow)
             .opacity(heat).a11y_hidden())

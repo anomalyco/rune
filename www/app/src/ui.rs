@@ -49,7 +49,7 @@ pub fn button(key: &str, label: &str, href: &str, kind: Button) -> El {
     if !primary {
         b = b.border(1.0, line());
     }
-    b.child(text(label.to_owned()).font(TEXT_14_MEDIUM).color(ink))
+    b.child(text(label).font(TEXT_14_MEDIUM).color(ink))
 }
 
 /// `s` with `[label](url)` links in it, the links at full strength.
@@ -80,7 +80,7 @@ pub fn linked(key: &str, s: &str, style: TextStyle, color: Color) -> El {
 /// A text link in a row of them: quiet until hovered.
 pub fn nav_link(key: &str, label: &str, href: &str, style: TextStyle) -> El {
     row().key(key).href(href).hover_group()
-        .child(text(label.to_owned()).font(style).color(fg2()).group_color(fg()))
+        .child(text(label).font(style).color(fg2()).group_color(fg()))
 }
 
 /// GitHub's mark, 16 points.
@@ -129,15 +129,16 @@ pub fn svg_path(d: &str) -> Path {
     let mut at = [0.0f32; 2];
     let mut start = at;
     let mut ctrl = at;
+    // Borrowed command slices: a new one starts at each letter after a non-empty run.
     let mut cmds = Vec::new();
-    let mut piece = String::new();
-    for c in d.chars() {
-        if c.is_ascii_alphabetic() && !piece.is_empty() {
-            cmds.push(std::mem::take(&mut piece));
+    let mut from = 0;
+    for (i, c) in d.char_indices() {
+        if c.is_ascii_alphabetic() && i > from {
+            cmds.push(&d[from..i]);
+            from = i;
         }
-        piece.push(c);
     }
-    cmds.push(piece);
+    cmds.push(&d[from..]);
     for cmd in cmds {
         let mut chars = cmd.chars();
         let Some(op) = chars.next() else { continue };
@@ -204,8 +205,8 @@ pub fn svg_path(d: &str) -> Path {
 pub fn shape_dot(center: [f32; 2], r: f32, color: Color, shape: Shape) -> Shape {
     let pts: Vec<[f32; 2]> = (0..12)
         .map(|i| {
-            let a = i as f32 / 12.0 * std::f32::consts::TAU;
-            [center[0] + r * a.cos(), center[1] + r * a.sin()]
+            let (sin, cos) = (i as f32 / 12.0 * std::f32::consts::TAU).sin_cos();
+            [center[0] + r * cos, center[1] + r * sin]
         })
         .collect();
     shape.fill(pts, color)

@@ -96,7 +96,7 @@ fn rect(r: [f32; 4]) -> Vec<[f32; 2]> {
 fn carve_order(rows: &[&str]) -> Vec<(i32, i32, f32)> {
     let path: [[[f32; 2]; 2]; 4] =
         [[[1.0, 0.5], [1.0, 10.5]], [[1.5, 0.5], [5.0, 3.5]], [[5.0, 3.5], [1.5, 6.5]], [[2.5, 6.5], [6.0, 10.5]]];
-    let lens: Vec<f32> = path.iter().map(|[a, b]| (b[0] - a[0]).hypot(b[1] - a[1])).collect();
+    let lens: [f32; 4] = path.map(|[a, b]| (b[0] - a[0]).hypot(b[1] - a[1]));
     let total: f32 = lens.iter().sum();
     ink_cells(rows)
         .into_iter()
@@ -119,7 +119,12 @@ fn carve_order(rows: &[&str]) -> Vec<(i32, i32, f32)> {
 }
 
 fn ease_in_out(p: f64) -> f64 {
-    if p < 0.5 { 2.0 * p * p } else { 1.0 - (-2.0 * p + 2.0).powi(2) / 2.0 }
+    if p < 0.5 {
+        2.0 * p * p
+    } else {
+        let q = -2.0 * p + 2.0;
+        1.0 - q * q / 2.0
+    }
 }
 
 /// When the head passes `order` (0 to 1) along the carve, in seconds after the start.

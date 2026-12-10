@@ -7,7 +7,9 @@ use rune::{Color, TextStyle, oklch};
 pub const BG: Color = Color::BLACK;
 
 pub fn fg() -> Color {
-    rune::color::hex("#ededed").unwrap_or(Color::WHITE)
+    // Parsed and sRGB-decoded once: views read `fg()` many times per frame.
+    static FG: std::sync::OnceLock<Color> = std::sync::OnceLock::new();
+    *FG.get_or_init(|| rune::color::hex("#ededed").unwrap_or(Color::WHITE))
 }
 pub fn fg2() -> Color {
     Color::WHITE.alpha(0.62)

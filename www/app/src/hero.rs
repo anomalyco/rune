@@ -117,7 +117,7 @@ fn track(c: &Card, track_w: f32) -> El {
 fn line_of(key: &str, label: &str, control: El) -> El {
     let t = tok::theme(true);
     row().key(key).w_full().h(36.0).center_y()
-        .child(text(label.to_owned()).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary).grow(1.0))
+        .child(text(label).font(TextStyle::new(14.0, 400.0)).color(t.text_secondary).grow(1.0))
         .child(control)
 }
 
