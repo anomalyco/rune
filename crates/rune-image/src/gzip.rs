@@ -8,6 +8,9 @@ use rune_core::deflate::{DeflateError, crc32, inflate_raw_stream};
 
 use crate::ImageError;
 
+const MAX_EMPTY_MEMBERS: usize = 64;
+const MAX_MEMBERS: usize = 4_096;
+
 fn malformed() -> ImageError { ImageError("SVG: provided data has a malformed GZip content".into()) }
 fn too_large() -> ImageError { ImageError("SVG is too large".into()) }
 
@@ -16,8 +19,21 @@ pub(crate) fn decompress(bytes: &[u8], max_bytes: usize) -> Result<Vec<u8>, Imag
     let init_cap = bytes.len().saturating_mul(2).min(max_bytes).min(64 * 1024);
     let mut out = Vec::with_capacity(init_cap);
     let mut pos = 0usize;
+    let mut members = 0usize;
+    let mut empty_members = 0usize;
     loop {
+        let before = out.len();
         pos = decompress_member(bytes, pos, &mut out, max_bytes)?;
+        members += 1;
+        if members > MAX_MEMBERS {
+            return Err(malformed());
+        }
+        if out.len() == before {
+            empty_members += 1;
+            if empty_members > MAX_EMPTY_MEMBERS {
+                return Err(malformed());
+            }
+        }
         if pos >= bytes.len() || !bytes[pos..].starts_with(&[0x1f, 0x8b]) {
             break;
         }

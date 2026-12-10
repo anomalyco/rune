@@ -61,12 +61,6 @@ pub(crate) fn rgba_with_limits(_: &[u8], _: ImageLimits) -> Result<(u32, u32, Ve
     Err(ImageError("JPEG XL images need rune's `jxl` feature".into()))
 }
 
-/// Validates a JPEG XL codestream or container header against `limits`.
-#[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]
-pub(crate) fn check_limits_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    dimensions_with_limits(bytes, limits).map(|_| ())
-}
-
 /// Parses and validates the declared `(width, height)` from a JPEG XL codestream or ISO-BMFF
 /// container against `limits` without allocating decoded buffers.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg", feature = "jxl")), allow(dead_code))]

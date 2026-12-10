@@ -47,6 +47,24 @@ pub(crate) fn select_mip_level(mips: &[Mip], drawn: [f32; 2]) -> Option<usize> {
     Some(level)
 }
 
+/// Exact CPU byte length of an RGBA8 mip chain from `w × h` down to `1 × 1`.
+pub(crate) fn mip_chain_bytes(mut w: u32, mut h: u32) -> usize {
+    if w == 0 || h == 0 {
+        return 0;
+    }
+    let mut total = 0usize;
+    loop {
+        let level = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+        total = total.saturating_add(level);
+        if w == 1 && h == 1 {
+            break;
+        }
+        w = (w / 2).max(1);
+        h = (h / 2).max(1);
+    }
+    total
+}
+
 /// Target dimensions fitting `(w, h)` inside `max_px` square while preserving aspect ratio.
 /// Never upscales and never rounds either side below 1.
 pub fn scaled_dimensions(w: u32, h: u32, max_px: u32) -> (u32, u32) {

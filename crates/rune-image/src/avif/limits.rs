@@ -18,12 +18,22 @@ fn check_dimensions(w: u32, h: u32, bytes_per_pixel: u64, limits: ImageLimits) -
 #[cfg(test)]
 pub(super) fn check(bytes: &[u8]) -> Result<(), ImageError> { check_with(bytes, ImageLimits::new()) }
 
-pub(super) fn check_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> { inspect_with(bytes, limits).map(|_| ()) }
+#[cfg(test)]
+pub(super) fn check_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> { inspect_with_dims(bytes, limits).map(|_| ()) }
+
+pub(super) fn dimensions_with(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+    inspect_with_dims(bytes, limits).map(|(_, dims)| dims)
+}
 
 #[cfg(test)]
 pub(super) fn inspect(bytes: &[u8]) -> Result<Option<&[u8]>, ImageError> { inspect_with(bytes, ImageLimits::new()) }
 
+#[cfg_attr(not(any(test, all(feature = "avif", not(all(target_arch = "wasm32", target_os = "unknown"))))), allow(dead_code))]
 pub(super) fn inspect_with(bytes: &[u8], limits: ImageLimits) -> Result<Option<&[u8]>, ImageError> {
+    inspect_with_dims(bytes, limits).map(|(icc, _)| icc)
+}
+
+fn inspect_with_dims(bytes: &[u8], limits: ImageLimits) -> Result<(Option<&[u8]>, (u32, u32)), ImageError> {
     let mut top = BoxIter::new(bytes, 0);
     let first = top.next_box()?.ok_or_else(|| invalid("empty file"))?;
     if first.kind != *b"ftyp" { return Err(invalid("ftyp box must occur first")); }
@@ -51,10 +61,16 @@ pub(super) fn inspect_with(bytes: &[u8], limits: ImageLimits) -> Result<Option<&
         .find(|&id| meta.has_alpha_aux(id));
 
     let mut icc = None;
+    let mut primary_dims: Option<(u32, u32)> = None;
     for &(item_id, prop_idx) in &meta.associations {
         if item_id != primary_id && Some(item_id) != alpha_id { continue; }
         match meta.properties.get(prop_idx) {
-            Some(&Property::Ispe(w, h)) => check_dimensions(w, h, 4, limits)?,
+            Some(&Property::Ispe(w, h)) => {
+                check_dimensions(w, h, 4, limits)?;
+                if item_id == primary_id {
+                    primary_dims = Some((w, h));
+                }
+            }
             Some(&Property::ColrIcc(p)) if item_id == primary_id && icc.is_none() => icc = Some(p),
             _ => {}
         }
@@ -70,7 +86,12 @@ pub(super) fn inspect_with(bytes: &[u8], limits: ImageLimits) -> Result<Option<&
     if let Some(alpha) = &alpha {
         check_av1_bitstream(alpha, true, false, limits)?;
     }
-    Ok(icc)
+    let dims = primary_dims.unwrap_or_else(|| {
+        let side = (limits.effective_max_pixels() as f64).sqrt().floor().max(1.0) as u32;
+        let s = side.min(limits.max_side()).max(1);
+        (s, s)
+    });
+    Ok((icc, dims))
 }
 
 struct BmffBox<'a> {

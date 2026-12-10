@@ -48,7 +48,16 @@ fn native_urls_name_files_and_refuse_the_network() {
         assert_eq!(file_path("FILE://localhost/tmp/x.png").unwrap(), std::path::PathBuf::from("/tmp/x.png"));
     }
     assert_eq!(file_path(r"C:\art\x.png").unwrap(), std::path::PathBuf::from(r"C:\art\x.png"), "a drive letter isn't a scheme");
-    for url in ["https://example.com/a.png", "data:image/png;base64,AAAA", "file:relative.png", "file:///bad%zz.png"] {
+    for url in [
+        "https://example.com/a.png",
+        "data:image/png;base64,AAAA",
+        "file:relative.png",
+        "file:///bad%zz.png",
+        r"\\host\share\a.png",
+        "file:////host/share/a.png",
+        r"\\.\NUL",
+        r"\\?\C:\a.png",
+    ] {
         assert!(file_path(url).is_err(), "{url}");
     }
 }

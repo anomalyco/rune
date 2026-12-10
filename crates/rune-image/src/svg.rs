@@ -596,6 +596,26 @@ mod imp {
             .collect()
     }
 
+    pub(super) fn svg_preflight_dimensions(
+        bytes: &[u8],
+        limits: ImageLimits,
+    ) -> Result<(u32, u32), ImageError> {
+        let tree = svg_tree(bytes)?;
+        let size = tree.size();
+        let px = (size.width().max(size.height()) * 2.0)
+            .ceil()
+            .clamp(1.0, MAX_SVG_SIDE as f32) as u32;
+        let k = px as f32 / size.width().max(size.height());
+        let (w, h) = (
+            ((size.width() * k).round() as u32).clamp(1, px),
+            ((size.height() * k).round() as u32).clamp(1, px),
+        );
+        if !limits.fits(w, h, 4) {
+            return Err(ImageError("SVG exceeds decoded pixel budget".into()));
+        }
+        Ok((w, h))
+    }
+
     pub(super) fn svg_rgba_with_size(bytes: &[u8], px: u32) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
         svg_rgba_with_size_and_limits(bytes, px, ImageLimits::new())
     }
@@ -678,6 +698,24 @@ pub(crate) fn svg_rgba_with_size(bytes: &[u8], px: u32) -> Result<(u32, u32, [f3
 
 #[cfg(not(feature = "svg"))]
 pub(crate) fn svg_rgba_with_size(_: &[u8], _: u32) -> Result<(u32, u32, [f32; 2], Vec<u8>), ImageError> {
+    Err(ImageError("SVG images need rune's `svg` feature".into()))
+}
+
+/// Pre-flights an SVG or SVGZ document's default rasterized pixel dimensions `(w, h)` against
+/// `limits` without allocating a pixmap or rasterizing.
+#[cfg(feature = "svg")]
+pub(crate) fn svg_preflight_dimensions(
+    bytes: &[u8],
+    limits: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    imp::svg_preflight_dimensions(bytes, limits)
+}
+
+#[cfg(not(feature = "svg"))]
+pub(crate) fn svg_preflight_dimensions(
+    _: &[u8],
+    _: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
     Err(ImageError("SVG images need rune's `svg` feature".into()))
 }
 

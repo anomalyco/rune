@@ -106,10 +106,10 @@ pub(super) fn checked_rgba_bytes(w: usize, h: usize) -> Result<(u32, u32, usize)
     checked_rgba_bytes_with(w, h, ImageLimits::new())
 }
 
-/// Validates an AVIF container and its AV1 headers against `limits`.
+/// Validates an AVIF container and returns its declared primary `(width, height)`.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "avif")), allow(dead_code))]
-pub(super) fn check_limits_with(bytes: &[u8], limits: ImageLimits) -> Result<(), ImageError> {
-    limits::check_with(bytes, limits)
+pub(super) fn dimensions_with_limits(bytes: &[u8], limits: ImageLimits) -> Result<(u32, u32), ImageError> {
+    limits::dimensions_with(bytes, limits)
 }
 
 #[cfg(test)]

@@ -35,3 +35,11 @@ mod tests;
 #[cfg(test)]
 #[path = "lottie/dotlottie_tests.rs"]
 mod dotlottie_tests;
+
+#[cfg(test)]
+#[path = "lottie/deflate_tests.rs"]
+mod deflate_tests;
+
+#[cfg(test)]
+#[path = "lottie/budget_tests.rs"]
+mod budget_tests;

@@ -375,11 +375,13 @@ impl DotLottieArchive {
         let json_bytes = self.animation_json(id)?;
         let max_assets = self.limits.max_image_assets;
         let max_img_bytes = self.limits.max_image_bytes;
+        let max_total_img_bytes = self.limits.max_total_decompressed_bytes;
         parse_lottie_slice_with_resolver(
             json_bytes,
             limits,
             max_assets,
             max_img_bytes,
+            max_total_img_bytes,
             |asset| {
                 if let Some(rel) = asset.relative_path()
                     && let Ok(Some(bytes)) = self.image_bytes(&rel)
@@ -730,6 +732,7 @@ impl LottieAnimation {
                 &limits.lottie,
                 limits.max_image_assets,
                 limits.max_image_bytes,
+                limits.max_total_decompressed_bytes,
                 resolver,
             )
         }
@@ -778,6 +781,7 @@ impl LottieAnimation {
             limits,
             defaults.max_image_assets,
             defaults.max_image_bytes,
+            defaults.max_total_decompressed_bytes,
             resolver,
         )
     }
