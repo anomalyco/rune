@@ -252,12 +252,18 @@ impl RuntimeCore {
                 && sb.is_active()
             {
                 sh.write_u64(n.id.0);
-                let rev = if painted {
-                    self.slot_painted_rev(n.id, n.epoch, sb).unwrap_or(0)
+                if painted {
+                    match self.shape_painted_rev(n.id, n.epoch) {
+                        Some(rev) => {
+                            sh.write_u8(1);
+                            sh.write_u64(rev);
+                        }
+                        None => sh.write_u8(0),
+                    }
                 } else {
-                    sb.current_rev()
-                };
-                sh.write_u64(rev);
+                    sh.write_u8(1);
+                    sh.write_u64(sb.current_rev());
+                }
             }
         }
         sh.finish()

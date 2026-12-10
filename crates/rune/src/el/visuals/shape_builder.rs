@@ -135,11 +135,6 @@ impl ShapeBuilder {
     }
 
     #[inline]
-    pub(crate) fn last_painted_rev(&self) -> Option<u64> {
-        self.last_painted_rev.get()
-    }
-
-    #[inline]
     pub(crate) fn frame_rev(&self) -> Option<u64> {
         self.frame_rev.get()
     }
