@@ -72,7 +72,7 @@ fn table_view(s: &TableState, _: &mut Cx<TableState>) -> El {
     )
 }
 
-fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>, label: &str) {
+pub(super) fn assert_matches_fresh<S: 'static>(rt: &mut Runtime<S>, fresh: &mut Runtime<S>, label: &str) {
     let a = bytemuck::cast_slice::<Instance, u8>(&rt.instances);
     let b = bytemuck::cast_slice::<Instance, u8>(&fresh.instances);
     assert_eq!(a.len(), b.len(), "{label}: instance byte count differs");

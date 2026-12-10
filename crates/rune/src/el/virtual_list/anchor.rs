@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use super::places::Places;
-use super::{VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
+use super::{SCENE_ORIGIN_SPAN, VIRTUAL_REBASE_THRESHOLD, VirtualList, extent_index::ExtentBuilder};
 #[cfg(test)]
 use crate::runtime::HashSet;
 
@@ -357,6 +357,32 @@ impl VirtualList {
     #[inline]
     pub(crate) fn taffy_before(&self) -> f32 {
         (self.before_f64 - self.layout_origin) as f32
+    }
+
+    /// Where a growth-row list's scene `y` coordinates are counted from, in list content points:
+    /// the leading extent rounded down to a multiple of [`SCENE_ORIGIN_SPAN`]. Paint restores this
+    /// offset via `virtual_growth_origin`. Because it steps only once per span of scroll, shifting
+    /// the mounted window leaves every surviving row's scene rect and paint-keep record intact.
+    #[inline]
+    pub(crate) fn scene_origin(&self) -> f64 {
+        if self.before_f64 > 0.0 && self.before_f64.is_finite() {
+            (self.before_f64 / SCENE_ORIGIN_SPAN).floor() * SCENE_ORIGIN_SPAN
+        } else {
+            0.0
+        }
+    }
+
+    /// Offset subtracted from a growth row's Taffy layout `y` to obtain its scene `y`: the Taffy
+    /// leading spacer less how far the mounted window starts past [`Self::scene_origin`].
+    #[inline]
+    pub(crate) fn scene_before(&self) -> f64 {
+        f64::from(self.taffy_before()) - (self.before_f64 - self.scene_origin())
+    }
+
+    /// Converts a growth row's Taffy layout `y` into its scene `y` (see [`Self::scene_before`]).
+    #[inline]
+    pub(crate) fn scene_y(&self, local_y: f32) -> f32 {
+        (f64::from(local_y) - self.scene_before()) as f32
     }
 
     /// Trailing spacer handed to Taffy (`0.0` when rebased, else `self.after`).
