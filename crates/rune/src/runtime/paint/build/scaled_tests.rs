@@ -672,9 +672,9 @@ fn paint_at_scale_propagates_screen_scale_inheritance_and_overrides() {
             )
     }
 
-    let marked = |insts: &[Instance], marks: &[u32], m: u32| -> Vec<&Instance> {
+    fn marked<'a>(insts: &'a [Instance], marks: &[u32], m: u32) -> Vec<&'a Instance> {
         insts.iter().zip(marks).filter(|(_, mk)| **mk == m).map(|(i, _)| i).collect()
-    };
+    }
     let max_glyph_h = |insts: &[&Instance]| -> f32 {
         insts
             .iter()
