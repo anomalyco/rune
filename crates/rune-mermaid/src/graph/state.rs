@@ -584,8 +584,19 @@ pub(crate) fn draw(d: &StateDiagram, paint: &DiagramStyle, hover: Option<(Hover,
                 DrawNode::Shape { shape: NodeShape::Note, size: node_size(NodeShape::Note, label.size), label, cluster: s.cluster, style: s.style }
             }
             StateKind::Normal => {
-                let full = if s.desc.is_empty() { s.label.clone() } else { format!("{}\n{}", s.label, s.desc.join("\n")) };
-                let label = measure_balanced(&full, paint.font);
+                let label = if s.desc.is_empty() {
+                    measure_balanced(&s.label, paint.font)
+                } else {
+                    // One exact-size buffer instead of a joined temporary copied again by `format!`.
+                    let len = s.label.len() + s.desc.iter().map(|d| d.len() + 1).sum::<usize>();
+                    let mut full = String::with_capacity(len);
+                    full.push_str(&s.label);
+                    for d in &s.desc {
+                        full.push('\n');
+                        full.push_str(d);
+                    }
+                    measure_balanced(&full, paint.font)
+                };
                 DrawNode::Shape { shape: NodeShape::Round, size: node_size(NodeShape::Round, label.size), label, cluster: s.cluster, style: s.style }
             }
         })

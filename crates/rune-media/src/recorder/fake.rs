@@ -1,6 +1,6 @@
 //! The fake microphone headless runs record from, and the WAV files it reads and writes.
 use super::MicPermission;
-use std::io::{BufWriter, Read, Write};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -190,8 +190,8 @@ fn wav_header(rate: u32, data: u32) -> [u8; 44] {
 
 /// Reads a PCM or float WAV, mixed to mono: (sample rate, samples).
 pub(crate) fn read_wav(path: &Path) -> Result<(u32, Vec<f32>), String> {
-    let mut bytes = Vec::new();
-    std::fs::File::open(path).and_then(|mut f| f.read_to_end(&mut bytes)).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+    // `fs::read` sizes the buffer from the file's metadata, so the WAV lands in one allocation.
+    let bytes = std::fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
     parse_wav(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 

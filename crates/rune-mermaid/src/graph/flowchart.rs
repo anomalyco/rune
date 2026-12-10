@@ -435,7 +435,12 @@ fn find_close(s: &str, open: &str, close: &str) -> Option<usize> {
 }
 
 fn find_quote_end(s: &str) -> Option<(String, usize)> {
-    let mut out = String::new();
+    // Fast path: a quote with no backslash before its close is one exact-size copy.
+    let stop = s.find(['"', '\\'])?;
+    if s.as_bytes()[stop] == b'"' {
+        return Some((s[..stop].to_owned(), stop + 1));
+    }
+    let mut out = String::with_capacity(stop);
     let mut escaped = false;
     for (i, ch) in s.char_indices() {
         if escaped {

@@ -59,6 +59,9 @@ fn basename(path: &str) -> &str {
 fn lower_name(raw: &str) -> Cow<'_, str> {
     if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
         Cow::Borrowed(raw)
+    } else if raw.is_ascii() {
+        // Same result as `to_lowercase` on ASCII, without the per-char Unicode case table walk.
+        Cow::Owned(raw.to_ascii_lowercase())
     } else {
         Cow::Owned(raw.to_lowercase())
     }

@@ -127,6 +127,7 @@ impl Readout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
 
     #[test]
     fn a_replay_counts_the_refreshes_slow_frames_miss() {
@@ -134,7 +135,7 @@ mod tests {
         let mut csv = String::from("show_s,load,build_ms,work_ms,start_s\n");
         for i in 0..240 {
             // Half the frames take two refreshes.
-            csv.push_str(&format!("{},16,{},0,0\n", i as f32 / 120.0, if i % 2 == 0 { 4.0 } else { 12.0 }));
+            writeln!(csv, "{},16,{},0,0", i as f32 / 120.0, if i % 2 == 0 { 4.0 } else { 12.0 }).ok();
         }
         std::fs::write(&dir, csv).unwrap();
         let r = Replay::load(&dir).unwrap();

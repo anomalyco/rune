@@ -226,7 +226,7 @@ pub(super) fn build_loaded_for_drawable_ids(
         let mut to_decode: Vec<(String, Arc<[u8]>)> = Vec::new();
 
         for asset in anim.image_assets() {
-            if !drawable_ids.iter().any(|id| *id == asset.id) {
+            if !drawable_ids.contains(&asset.id.as_str()) {
                 continue;
             }
             let Some(raw) = &asset.bytes else {
