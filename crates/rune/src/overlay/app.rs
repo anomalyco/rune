@@ -256,21 +256,6 @@ fn close_shared_updates<T: 'static>(shared: &Shared<T>) {
     drop(crate::sync::lock_unpoisoned(&shared.updates).close());
 }
 
-#[cfg_attr(not(any(feature = "tooling", debug_assertions)), allow(dead_code))]
-struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
-
-impl<S> std::fmt::Display for SceneList<'_, S> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        for (i, (name, _)) in self.0.iter().enumerate() {
-            if i > 0 {
-                f.write_str(", ")?;
-            }
-            f.write_str(name)?;
-        }
-        Ok(())
-    }
-}
-
 macro_rules! impl_overlay_app {
     ($ty:ty $(, $deref:tt)?) => {
         impl<T: 'static> OverlayApp for $ty {
@@ -379,6 +364,18 @@ macro_rules! impl_overlay_app {
                     .find(|(n, _)| *n == name)
                     .map(|(_, f)| *f)
                     .ok_or_else(|| {
+                        struct SceneList<'a, S>(&'a [(&'static str, fn(&mut S))]);
+                        impl<S> std::fmt::Display for SceneList<'_, S> {
+                            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                                for (i, (scene, _)) in self.0.iter().enumerate() {
+                                    if i > 0 {
+                                        f.write_str(", ")?;
+                                    }
+                                    f.write_str(scene)?;
+                                }
+                                Ok(())
+                            }
+                        }
                         format!("no scene {name:?}; scenes: {}", SceneList(self.scenes))
                     })?;
                 f(&mut self.rt.state);
