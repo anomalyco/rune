@@ -1,4 +1,4 @@
-use super::control::{Phase, Source};
+use super::control::Phase;
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
@@ -350,7 +350,7 @@ fn a_second_stop_while_the_device_finishes_changes_nothing() {
     {
         let mut c = rec.shared.ctl.lock().unwrap();
         let attempt = c.seq.next();
-        c.phase = Phase::Recording { attempt, source: Source::Device(session), anchor: None };
+        c.phase = Phase::Recording { attempt, source: super::control::Source::Device(session), anchor: None };
     }
     let first = std::thread::spawn({
         let rec = rec.clone();
