@@ -174,17 +174,18 @@ pub fn load_system_dll(name: &str) -> Option<HMODULE> {
             // search path to System32.
             unsafe { LoadLibraryExW(&HSTRING::from(dll), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
                 .ok()
-                .map(|h| h.0 as usize)
+                .map(|h| h.0.addr())
         },
         |dup| {
             // SAFETY: `dup` is a redundant `HMODULE` reference from a racing `LoadLibraryExW`
             // above; freeing it outside the cache mutex keeps one process-wide loader reference.
+            // `HMODULE` is an opaque OS loader handle never dereferenced by Rust.
             unsafe {
-                FreeLibrary(HMODULE(dup as *mut core::ffi::c_void)).ok();
+                FreeLibrary(HMODULE(ptr::without_provenance_mut(dup))).ok();
             }
         },
     )?;
-    Some(HMODULE(raw as *mut core::ffi::c_void))
+    Some(HMODULE(ptr::without_provenance_mut(raw)))
 }
 
 /// Looks up `name` in `module` and casts it to function pointer type `F`.

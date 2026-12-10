@@ -287,7 +287,7 @@ impl Shared {
 
     /// Stable per-logical-device identity (matching `metal::device_identity`).
     pub(super) fn device_id(&self) -> usize {
-        std::ptr::from_ref(self) as usize
+        std::ptr::from_ref(self).addr()
     }
 
     /// Identity `NagaExternalTextureParams` uniform buffer used when a `TextureView` is bound

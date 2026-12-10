@@ -65,7 +65,7 @@ impl DeferredWaiter {
         frame: &Arc<Frame>,
         step: WaitStep,
     ) {
-        let frame_ptr = Arc::as_ptr(frame) as usize;
+        let frame_ptr = Arc::as_ptr(frame).addr();
         if let Some(shared) = &self.shared {
             let mut st = shared.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             if st.stopped {

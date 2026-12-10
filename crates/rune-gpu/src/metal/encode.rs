@@ -371,11 +371,15 @@ pub(super) fn zero_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, zer
 pub(super) fn zero_shared_texture(texture: &TextureRaw) {
     static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
+    let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
+        .expect("static slice pointer is non-null")
+        .cast::<core::ffi::c_void>();
     for_each_zero_strip(texture, |raw, mip, slice, z, y, w, rows, row, bh, three| {
         let region = MTLRegion { origin: MTLOrigin { x: 0, y, z }, size: MTLSize { width: w, height: rows, depth: 1 } };
         let (bpr, bpi) = (if one_d { 0 } else { row }, if three { row * rows.div_ceil(bh) } else { 0 });
-        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
-        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip, slice, NonNull::from(&ZERO_BYTES[0]).cast(), bpr, bpi); }
+        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes; `zero_ptr` carries
+        // shared read provenance over the entire `ZERO_BYTES` slice.
+        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip, slice, zero_ptr, bpr, bpi); }
     });
 }
 
@@ -399,10 +403,14 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
         size: MTLSize { width: width as usize, height: height as usize, depth: 1 },
     };
     let bpr = if texture.dimension == wgpu::TextureDimension::D1 { 0 } else { row };
-    // SAFETY: `data` holds `width * height` tightly packed texels within mip 0, checked above.
+    let bytes_ptr = NonNull::new(data.as_ptr().cast_mut())
+        .expect("slice pointer is non-null")
+        .cast::<core::ffi::c_void>();
+    // SAFETY: `data` holds `width * height` tightly packed texels within mip 0, checked above,
+    // and `bytes_ptr` carries shared read provenance over the entire `data` slice.
     unsafe {
         raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
-            region, 0, 0, NonNull::from(&data[0]).cast(), bpr, 0,
+            region, 0, 0, bytes_ptr, bpr, 0,
         );
     }
     true
@@ -417,9 +425,13 @@ pub(super) fn replace_texture(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d
     for (slice, z, depth, i) in layers(texture, at, size) {
         let region = MTLRegion { origin: origin(at, z), size: extent(size.width, size.height, depth) };
         let (bpr, bpi) = (if one_d { 0 } else { span.row() }, if depth > 1 { span.image() } else { 0 });
-        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and the bytes the
-        // region reads at `span`'s strides by `data`, sliced to `span` above.
-        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, slice, NonNull::from(&data[span.image() * i]).cast(), bpr, bpi); }
+        let layer_bytes = &data[span.image() * i..];
+        let bytes_ptr = NonNull::new(layer_bytes.as_ptr().cast_mut())
+            .expect("slice pointer is non-null")
+            .cast::<core::ffi::c_void>();
+        // SAFETY: `check_write` bounded `at`, `size`, and `mip` by `texture`, and `layer_bytes`
+        // carries shared read provenance over the entire slice tail read at `span`'s strides.
+        unsafe { raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(region, mip as usize, slice, bytes_ptr, bpr, bpi); }
     }
 }
 

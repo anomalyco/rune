@@ -103,10 +103,11 @@ unsafe extern "C" fn output_callback(
         if pool.stopping.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: AudioToolbox returned ownership of `in_buffer` to this callback.
+        // SAFETY: AudioToolbox returned ownership of `in_buffer` to this callback; raw field
+        // projections read and clear `user_data` without forming `&mut AudioQueueBuffer`.
         let played_frames = unsafe {
-            let frames = (*in_buffer).user_data as usize as u64;
-            (*in_buffer).user_data = std::ptr::null_mut();
+            let frames = (&raw const (*in_buffer).user_data).read().addr() as u64;
+            (&raw mut (*in_buffer).user_data).write(std::ptr::null_mut());
             frames
         };
         let mut g = pool.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -261,17 +262,20 @@ impl SinkDevice for CoreAudioSink {
         let to_write = want_frames.min(self.frames_per_buf);
         let byte_len = to_write * self.frame_bytes;
         // SAFETY: `send_buf.0` was popped exclusively from `pool.free` and has capacity for at
-        // least `self.frames_per_buf * self.frame_bytes` bytes.
+        // least `self.frames_per_buf * self.frame_bytes` bytes; raw field projections avoid
+        // forming `&mut AudioQueueBuffer` over AudioToolbox's C allocation, and `user_data`
+        // stores an integer frame count via `without_provenance_mut` (never dereferenced).
         unsafe {
-            let aq_buf = &mut *send_buf.0;
-            if aq_buf.audio_data.is_null() || (aq_buf.audio_data_bytes_capacity as usize) < byte_len {
+            let audio_data = (&raw const (*send_buf.0).audio_data).read();
+            let capacity = (&raw const (*send_buf.0).audio_data_bytes_capacity).read() as usize;
+            if audio_data.is_null() || capacity < byte_len {
                 let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
                 g.push_unique(send_buf);
                 return Err(SinkError::Lost("AudioQueue buffer capacity too small".to_owned()));
             }
-            std::ptr::copy_nonoverlapping(pcm.as_ptr(), aq_buf.audio_data.cast::<u8>(), byte_len);
-            aq_buf.audio_data_byte_size = byte_len as u32;
-            aq_buf.user_data = to_write as *mut c_void;
+            std::ptr::copy_nonoverlapping(pcm.as_ptr(), audio_data.cast::<u8>(), byte_len);
+            (&raw mut (*send_buf.0).audio_data_byte_size).write(byte_len as u32);
+            (&raw mut (*send_buf.0).user_data).write(std::ptr::without_provenance_mut(to_write));
         }
         {
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -285,7 +289,7 @@ impl SinkDevice for CoreAudioSink {
             let mut g = self.pool.state.lock().unwrap_or_else(PoisonError::into_inner);
             g.in_flight_frames = g.in_flight_frames.saturating_sub(to_write as u64);
             // SAFETY: Enqueue failed so we still retain exclusive ownership of `send_buf.0`.
-            unsafe { (*send_buf.0).user_data = std::ptr::null_mut() };
+            unsafe { (&raw mut (*send_buf.0).user_data).write(std::ptr::null_mut()) };
             g.push_unique(send_buf);
             return Err(classify_osstatus(enq_status, "AudioQueueEnqueueBuffer"));
         }
@@ -424,7 +428,7 @@ pub(super) fn open(spec: &ReopenSpec) -> Result<OpenedSink, AudioOutputError> {
             )));
         }
         // SAFETY: `buf` is freshly allocated and exclusively owned by `sink`.
-        unsafe { (*buf).user_data = std::ptr::null_mut() };
+        unsafe { (&raw mut (*buf).user_data).write(std::ptr::null_mut()) };
         sink.pool
             .state
             .lock()

@@ -113,7 +113,7 @@ pub(in super::super) fn mark_built<'a>(
                 );
                 return;
             }
-            if seen.insert(Arc::as_ptr(&ib.raw) as usize) {
+            if seen.insert(Arc::as_ptr(&ib.raw).addr()) {
                 deps.push(ib.raw.clone());
             }
         }
@@ -352,7 +352,7 @@ fn prepare_tlas_entry(
         if br.device_id != device_id || !br.is_valid() {
             return Err(format!("{}: TLAS references an invalid or foreign-device BLAS ({})", raw.label, br.label));
         }
-        let ptr = Arc::as_ptr(br) as usize;
+        let ptr = Arc::as_ptr(br).addr();
         if !building_blases.contains(&ptr) && !br.state.lock().built {
             return Err(format!("{}: TLAS references unbuilt BLAS {}", raw.label, br.label));
         }
@@ -425,7 +425,7 @@ pub(in super::super) fn encode_build<'a>(
         for entry in &blas_list {
             match prepare_blas_entry(entry, device_id, &mut scratch_cursor) {
                 Ok(plan) => {
-                    building_blases.insert(Arc::as_ptr(&plan.blas) as usize);
+                    building_blases.insert(Arc::as_ptr(&plan.blas).addr());
                     blas_plans.push(plan);
                 }
                 Err(msg) => return Some((wgpu::ErrorFilter::Validation, msg)),
