@@ -13,7 +13,7 @@ use super::{
 /// `EmitCtx::emit_range` replaces moved `self.nodes` entries with `moved_stub`s and re-validated
 /// against the new tree before publishing.
 #[derive(Clone, Debug)]
-pub(super) struct ExteriorOverlayTarget {
+pub(in crate::runtime::commit::remount) struct ExteriorOverlayTarget {
     pub(super) old_idx: usize,
     pub(super) new_idx: Option<usize>,
     pub(super) id: NodeId,
