@@ -218,6 +218,45 @@ fn prose_keeps_its_prefixes_suffixes_and_runs() {
     assert_eq!(kept("e\u{301}x", "e\u{301}y"), "e\u{301}_");
 }
 
+fn kept_in(old: &str, new: &str, trailing: bool) -> String {
+    let (o, n): (Vec<&str>, Vec<&str>) = (old.graphemes(true).collect(), new.graphemes(true).collect());
+    diff(&o, &n, trailing).iter().zip(&n).map(|(m, c)| if m.is_some() { *c } else { "_" }).collect()
+}
+
+/// The literal segment before a number is diffed on its own: "Copy password" against
+/// "Copied, clears in ", whose "a" and "s" sit the same distance from the end as in "password".
+#[test]
+fn a_leading_label_holds_lone_letters_in_place_from_its_start() {
+    let seg = |t: &str| split(t).segments[0].iter().map(|(_, g)| g.clone()).collect::<String>();
+    assert_eq!(seg("Copied, clears in 0:30"), "Copied, clears in ");
+    assert_eq!(kept_in("Copy password", "Copied, clears in ", false), "Cop_______________");
+    assert_eq!(kept_in("ab:x", "cd:y", false), "__:_", "a lone match in the same place from the start holds");
+    assert_eq!(kept_in("ab:x", "c:y", false), "___", "one that only lines up from the end changes");
+    assert_eq!(kept_in("ab:x", "c:y", true), "_:_", "a trailing label counts places from its end");
+    assert_eq!(kept_in("hello world", "hi world", false), "h_ world");
+    assert_eq!(kept_in("hello world", "hi world", true), "h_ world");
+}
+
+/// "Copy password" → "Copied, clears in 0:30" keeps "Cop" where it was; nothing else in the old
+/// label slides across to a new place.
+#[test]
+fn copy_password_keeps_only_its_prefix_and_glides_nothing_across() {
+    let before = plan("copy-password", "Copy password");
+    let after = plan("copy-password", "Copied, clears in 0:30");
+    let old: std::collections::HashMap<&str, &memory::Col> = before.cols.iter().map(|c| (c.token.as_str(), c)).collect();
+    let stayed: Vec<(&memory::Col, &memory::Col)> = after.cols.iter().filter_map(|c| old.get(c.token.as_str()).map(|o| (*o, c))).collect();
+    assert_eq!(stayed.iter().map(|(_, c)| c.text.as_str()).collect::<String>(), "Cop");
+    for (o, c) in &stayed {
+        assert!(!c.enters && (c.x - o.x).abs() < 0.01, "{:?} moved from {} to {}", c.text, o.x, c.x);
+    }
+    let a = after.cols.iter().find(|c| c.text == "a").unwrap();
+    let s = after.cols.iter().find(|c| c.text == "s").unwrap();
+    assert!(a.enters && s.enters, "the a and s of \"clears\" are new, not \"password\"'s gliding over");
+    let password_a = before.cols.iter().find(|c| c.text == "a").unwrap();
+    assert!(after.cols.iter().all(|c| c.id != password_a.id), "the old a leaves");
+    assert!(after.cols.iter().filter(|c| c.replaces).all(|c| c.dx.abs() < 20.0), "replacements crossfade near where they land");
+}
+
 #[test]
 fn replaced_prose_pairs_within_each_changed_run() {
     let m = [Some(0), None, None, Some(2)];
