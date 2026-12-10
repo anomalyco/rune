@@ -213,3 +213,106 @@ fn off_thread_waveform_job_streams_chunks_wakes_and_supports_cancellation() {
     let cancelled = build_pyramid_streaming(&slow_src, WaveformConfig::new(), Some(&cancel_flag), |_, _| {});
     assert_eq!(cancelled.unwrap_err(), WaveformError::Cancelled);
 }
+
+#[test]
+fn waveform_job_clone_keeps_worker_alive_and_dropping_last_handle_cancels_worker() {
+    // Dropping a clone while another handle remains alive must not cancel the job.
+    let fast_src = Arc::new(
+        CallbackPcmSource::new(48_000, 1, 8_192, |_s, d| {
+            d.fill(0.5);
+            Ok(d.len())
+        })
+        .unwrap(),
+    );
+    let job = WaveformBuilder::new(fast_src)
+        .config(WaveformConfig::new().chunk_frames(1_024))
+        .start()
+        .expect("start job");
+    let clone = job.clone();
+    drop(clone);
+    let mipmap = job.wait().expect("remaining handle completes");
+    assert_eq!(mipmap.total_frames(), 8_192);
+
+    // On native targets, dropping the last WaveformJob handle cancels the in-flight worker before
+    // it processes subsequent chunks.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        let chunks_read = Arc::new(AtomicU64::new(0));
+        let chunks_cb = chunks_read.clone();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_cb = entered.clone();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_cb = release.clone();
+        let wakes = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let wakes_cb = wakes.clone();
+
+        let gated_src = Arc::new(
+            CallbackPcmSource::new(48_000, 1, 48_000 * 60, move |start, d| {
+                chunks_cb.fetch_add(1, Ordering::AcqRel);
+                if start == 0 {
+                    {
+                        let mut flag = entered_cb.0.lock().unwrap();
+                        *flag = true;
+                        entered_cb.1.notify_all();
+                    }
+                    let mut go = release_cb.0.lock().unwrap();
+                    while !*go {
+                        let (guard, timeout) = release_cb
+                            .1
+                            .wait_timeout(go, Duration::from_secs(2))
+                            .unwrap();
+                        go = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }
+                d.fill(0.25);
+                Ok(d.len())
+            })
+            .unwrap(),
+        );
+
+        let waker: rune_core::Waker = Arc::new(move || {
+            let mut count = wakes_cb.0.lock().unwrap();
+            *count += 1;
+            wakes_cb.1.notify_all();
+        });
+
+        let job = WaveformBuilder::new(gated_src)
+            .config(WaveformConfig::new().chunk_frames(1_024))
+            .waker(waker)
+            .start()
+            .expect("start gated job");
+
+        // Wait until worker is inside chunk 0, then drop the only handle and release chunk 0.
+        {
+            let mut flag = entered.0.lock().unwrap();
+            while !*flag {
+                let (guard, timeout) = entered.1.wait_timeout(flag, Duration::from_secs(2)).unwrap();
+                flag = guard;
+                assert!(!timeout.timed_out(), "worker never entered first chunk");
+            }
+        }
+        drop(job);
+        {
+            let mut go = release.0.lock().unwrap();
+            *go = true;
+            release.1.notify_all();
+        }
+
+        // Wait for progress + cancellation completion wakes and verify the worker stopped after chunk 0.
+        {
+            let mut count = wakes.0.lock().unwrap();
+            while *count < 2 {
+                let (guard, timeout) = wakes.1.wait_timeout(count, Duration::from_secs(2)).unwrap();
+                count = guard;
+                assert!(!timeout.timed_out(), "worker did not exit after drop cancellation");
+            }
+        }
+        assert_eq!(chunks_read.load(Ordering::Acquire), 1);
+    }
+}

@@ -145,7 +145,15 @@ fn pcm_window_streamer_fetches_bounded_windows_without_full_file_decode() {
     );
 
     let mut frame = [0.0f32; 2];
-    assert!(streamer.read_frame(target, &mut frame));
+    let mut got_target = false;
+    for _ in 0..64 {
+        if streamer.read_frame(target, &mut frame) {
+            got_target = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(got_target);
     let expected = (target % 1_000) as f32 * 0.001;
     assert!((frame[0] - expected).abs() < 1e-6);
     assert!((frame[1] + expected).abs() < 1e-6);
@@ -154,7 +162,60 @@ fn pcm_window_streamer_fetches_bounded_windows_without_full_file_decode() {
     let jump = 48_000u64 * 450;
     streamer.set_cursor(jump, true);
     assert!(streamer.wait_until_buffered(jump - 256..jump, Duration::from_secs(2)));
-    assert!(streamer.read_frame(jump - 1, &mut frame));
+    let mut got_jump = false;
+    for _ in 0..64 {
+        if streamer.read_frame(jump - 1, &mut frame) {
+            got_jump = true;
+            break;
+        }
+        std::thread::yield_now();
+    }
+    assert!(got_jump);
+}
+
+#[test]
+fn pcm_window_streamer_audio_reads_and_cursor_never_block_under_contention() {
+    let source = CallbackPcmSource::new(48_000, 2, 48_000, |start, dst| {
+        let frames = dst.len() / 2;
+        for i in 0..frames {
+            let v = ((start + i as u64) as f32) * 0.0001;
+            dst[i * 2] = v;
+            dst[i * 2 + 1] = -v;
+        }
+        Ok(frames)
+    })
+    .expect("valid source");
+
+    let streamer = PcmWindowStreamer::new(
+        Arc::new(source),
+        WindowStreamConfig::new()
+            .ring_frames(2_048)
+            .chunk_frames(512)
+            .prefetch_behind_frames(256),
+    )
+    .expect("streamer starts");
+    streamer.fill_sync(0, false).expect("fill_sync");
+
+    // Hold the internal mutex on this thread: any blocking lock call would deadlock immediately.
+    let guard = streamer.hold_lock_for_test();
+    let mut range_dst = [1.0f32; 16];
+    assert_eq!(streamer.read_range(0, &mut range_dst), 0);
+    assert!(range_dst.iter().all(|&s| s == 0.0));
+
+    let mut frame_dst = [1.0f32; 2];
+    assert!(!streamer.read_frame(0, &mut frame_dst));
+    assert_eq!(frame_dst, [0.0, 0.0]);
+
+    let mut interp_dst = [1.0f32; 2];
+    assert!(!streamer.read_interpolated(0.5, &mut interp_dst));
+    assert_eq!(interp_dst, [0.0, 0.0]);
+
+    // Cursor updates remain lock-free under contention and take effect once the lock releases.
+    let jump = 20_000u64;
+    streamer.set_cursor(jump, false);
+    drop(guard);
+
+    assert!(streamer.wait_until_buffered(jump..jump + 256, Duration::from_secs(2)));
 }
 
 #[test]

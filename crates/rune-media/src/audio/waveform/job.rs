@@ -6,7 +6,7 @@ use crate::audio::scrub::{PcmWindowSource, validate_pcm_format};
 use crate::lock::lock;
 use crate::video::WakerSlot;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,7 @@ struct JobShared {
     total_frames: u64,
     processed_frames: AtomicU64,
     cancelled: AtomicBool,
+    handles: AtomicUsize,
     wake_generation: AtomicU64,
     waker: WakerSlot,
     outcome: Mutex<JobOutcome>,
@@ -118,6 +119,7 @@ impl WaveformBuilder {
             total_frames: self.source.total_frames(),
             processed_frames: AtomicU64::new(0),
             cancelled: AtomicBool::new(false),
+            handles: AtomicUsize::new(1),
             wake_generation: AtomicU64::new(0),
             waker: WakerSlot::default(),
             outcome: Mutex::new(JobOutcome::Pending),
@@ -189,9 +191,28 @@ fn run_job(source: &Arc<dyn PcmWindowSource>, config: WaveformConfig, shared: &J
 }
 
 /// Cheap, cloneable handle to an off-UI-thread waveform mipmap build.
-#[derive(Clone)]
+///
+/// Dropping the last handle cleanly cancels the background worker at the next chunk boundary
+/// without blocking.
 pub struct WaveformJob {
     shared: Arc<JobShared>,
+}
+
+impl Clone for WaveformJob {
+    fn clone(&self) -> Self {
+        self.shared.handles.fetch_add(1, Ordering::Relaxed);
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl Drop for WaveformJob {
+    fn drop(&mut self) {
+        if self.shared.handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.shared.cancelled.store(true, Ordering::Release);
+        }
+    }
 }
 
 impl fmt::Debug for WaveformJob {

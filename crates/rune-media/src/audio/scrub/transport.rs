@@ -158,7 +158,14 @@ impl ShuttleTransport {
                     self.apply_declick_in_place(slice);
                     total_out_frames - written
                 }
-                ShuttleState::Shuttling { rate, .. } if rate.is_muted_shuttle() => {
+                ShuttleState::Shuttling {
+                    rate:
+                        rate @ (ShuttleRate::Fwd4x
+                        | ShuttleRate::Rev4x
+                        | ShuttleRate::Fwd8x
+                        | ShuttleRate::Rev8x),
+                    ..
+                } => {
                     let rem = total_out_frames - written;
                     self.advance_muted_shuttle(rate, rem);
                     slice.fill(0.0);

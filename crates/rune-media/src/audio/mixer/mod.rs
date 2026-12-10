@@ -13,7 +13,7 @@ pub use track::TrackRole;
 
 use super::scrub::{PcmWindowSource, ScrubError, sanitize_sample, validate_pcm_format};
 use super::{AudioOutput, AudioOutputError, AudioOutputSpec, MAX_CHANNELS};
-use crate::lock::lock;
+use crate::lock::{lock, try_lock};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -680,7 +680,8 @@ fn accumulate_frame(src: &[f32], dst: &mut [f32], gain: f32, pan_l: f32, pan_r: 
 /// [`AudioOutputSpec::on_render`].
 ///
 /// Per-track [`TrackHandle`] controls remain completely lock-free on the UI thread while playback
-/// renders sample-exact audio on the audio worker.
+/// renders sample-exact audio on the audio worker. The real-time render callback acquires the mixer
+/// strictly via non-blocking `try_lock` and emits silence on brief contention rather than blocking.
 #[derive(Clone)]
 pub struct AudioMixerOutput {
     mixer: Arc<Mutex<MultiTrackMixer>>,
@@ -726,12 +727,16 @@ impl AudioMixerOutput {
             let timeline_frame = cb_base
                 .load(Ordering::Acquire)
                 .saturating_add(info.frame_index());
-            let mut m = lock(&cb_mixer);
+            let frames = dst.len() / usize::from(info.channels()).max(1);
+            let Some(mut m) = try_lock(&cb_mixer) else {
+                dst.fill(0.0);
+                return frames;
+            };
             match m.mix_block(timeline_frame, dst) {
-                Ok(frames) => frames,
+                Ok(mixed) => mixed,
                 Err(_) => {
                     dst.fill(0.0);
-                    dst.len() / usize::from(info.channels()).max(1)
+                    frames
                 }
             }
         });
