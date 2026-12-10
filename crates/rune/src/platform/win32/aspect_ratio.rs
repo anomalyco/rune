@@ -117,6 +117,21 @@ pub(crate) fn adjust_sizing_rect(
     }
 }
 
+/// The edge and ratio the aspect-ratio subclass applies to one `WM_SIZING` message, or `None` to
+/// forward it unchanged: no active `ratio`, a `wmsz` (`wParam`) outside `WMSZ_*`, a null rect
+/// pointer (`lparam`), or a maximized window. `is_zoomed` runs last, only when every other check
+/// passes.
+pub(crate) fn sizing_target(
+    ratio: Option<(f32, f32)>,
+    wmsz: usize,
+    lparam: isize,
+    is_zoomed: impl FnOnce() -> bool,
+) -> Option<(SizingEdge, (f32, f32))> {
+    let ratio = ratio?;
+    let edge = SizingEdge::from_wmsz(u32::try_from(wmsz).ok()?)?;
+    (lparam != 0 && !is_zoomed()).then_some((edge, ratio))
+}
+
 #[cfg(target_os = "windows")]
 mod native {
     #![allow(unsafe_code)]
@@ -131,9 +146,38 @@ mod native {
         WM_SIZING,
     };
 
-    use super::{SizingEdge, adjust_sizing_rect};
+    use super::{adjust_sizing_rect, sizing_target};
 
     const SUBCLASS: usize = 0x5255_4e41;
+
+    /// Rewrites the proposed window rect of one `WM_SIZING` message with `adjust`. The rect is
+    /// copied out by one raw read, adjusted as a local value and stored by one raw write, so no
+    /// Rust reference to the OS buffer exists at any point.
+    ///
+    /// # Safety
+    ///
+    /// `lparam` must be the non-null `lParam` of a `WM_SIZING` message that this thread is
+    /// dispatching, so it addresses a live, aligned, readable and writable `RECT`.
+    pub(super) unsafe fn adjust_sizing_lparam(
+        lparam: LPARAM,
+        adjust: impl FnOnce([i32; 4]) -> [i32; 4],
+    ) {
+        let rect = std::ptr::with_exposed_provenance_mut::<RECT>(lparam as usize);
+        // SAFETY: the caller's contract keeps `rect` valid and aligned for reads during this
+        // dispatch; the copy ends the access before `adjust` runs.
+        let old = unsafe { rect.read() };
+        let [left, top, right, bottom] = adjust([old.left, old.top, old.right, old.bottom]);
+        // SAFETY: the caller's contract keeps `rect` valid and aligned for writes during this
+        // dispatch; the write ends the access before this returns.
+        unsafe {
+            rect.write(RECT {
+                left,
+                top,
+                right,
+                bottom,
+            })
+        };
+    }
 
     /// Per-window `WM_SIZING` aspect-ratio subclass guard. Installed lazily when a window has a
     /// content aspect ratio, and removed automatically on `Drop` or `WM_NCDESTROY`.
@@ -204,44 +248,47 @@ mod native {
             Rc::from_raw(ptr)
         };
         if message == WM_SIZING
-            && let Some(ratio) = state.get()
-            && let Some(edge) = SizingEdge::from_wmsz(wparam as u32)
+            && let Some((edge, ratio)) = sizing_target(state.get(), wparam, lparam, || {
+                // SAFETY: `hwnd` is the live window this subclass procedure is dispatching for.
+                unsafe { IsZoomed(hwnd) != 0 }
+            })
         {
-            // SAFETY: Win32 calls on a live window owned by this thread; `lparam` is `*mut RECT`
-            // for `WM_SIZING`.
+            // SAFETY: Win32 calls on a live window owned by this thread. `sizing_target` passed,
+            // so `lparam` is the non-null `*mut RECT` of this `WM_SIZING` dispatch; the nested
+            // `WM_GETMINMAXINFO` forward gets a different, local buffer, and the OS rect is only
+            // touched afterwards through raw reads and writes.
             unsafe {
-                if IsZoomed(hwnd) == 0 && lparam != 0 {
-                    let (mut wr, mut cr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
-                    if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
-                        let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
-                        let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
-                        let mut mmi: MINMAXINFO = std::mem::zeroed();
-                        DefSubclassProc(hwnd, WM_GETMINMAXINFO, 0, (&raw mut mmi) as LPARAM);
-                        let min_content = (mmi.ptMinTrackSize.x > 0 && mmi.ptMinTrackSize.y > 0)
-                            .then(|| (
+                let (mut wr, mut cr): (RECT, RECT) = (std::mem::zeroed(), std::mem::zeroed());
+                if GetWindowRect(hwnd, &mut wr) != 0 && GetClientRect(hwnd, &mut cr) != 0 {
+                    let chrome_w = ((wr.right - wr.left) - (cr.right - cr.left)).max(0);
+                    let chrome_h = ((wr.bottom - wr.top) - (cr.bottom - cr.top)).max(0);
+                    let mut mmi: MINMAXINFO = std::mem::zeroed();
+                    DefSubclassProc(hwnd, WM_GETMINMAXINFO, 0, (&raw mut mmi) as LPARAM);
+                    let min_content =
+                        (mmi.ptMinTrackSize.x > 0 && mmi.ptMinTrackSize.y > 0).then(|| {
+                            (
                                 (mmi.ptMinTrackSize.x - chrome_w).max(1),
                                 (mmi.ptMinTrackSize.y - chrome_h).max(1),
-                            ));
-                        let max_content = (mmi.ptMaxTrackSize.x > 0 && mmi.ptMaxTrackSize.y > 0)
-                            .then(|| (
+                            )
+                        });
+                    let max_content =
+                        (mmi.ptMaxTrackSize.x > 0 && mmi.ptMaxTrackSize.y > 0).then(|| {
+                            (
                                 (mmi.ptMaxTrackSize.x - chrome_w).max(1),
                                 (mmi.ptMaxTrackSize.y - chrome_h).max(1),
-                            ));
-                        let rect = &mut *(lparam as *mut RECT);
-                        let next = adjust_sizing_rect(
-                            [rect.left, rect.top, rect.right, rect.bottom],
+                            )
+                        });
+                    adjust_sizing_lparam(lparam, |rect| {
+                        adjust_sizing_rect(
+                            rect,
                             edge,
                             (chrome_w, chrome_h),
                             ratio,
                             min_content,
                             max_content,
-                        );
-                        rect.left = next[0];
-                        rect.top = next[1];
-                        rect.right = next[2];
-                        rect.bottom = next[3];
-                        return 1;
-                    }
+                        )
+                    });
+                    return 1;
                 }
             }
         }
