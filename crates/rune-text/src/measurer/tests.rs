@@ -509,3 +509,146 @@ fn custom_range_boxes_hard_break_newline_selection_has_positive_width() {
     assert_eq!(blank_boxes[0].0.x0, 0.0);
     assert!(blank_boxes[0].0.x1 > 0.0);
 }
+
+#[test]
+fn custom_range_boxes_mixed_bidi_keeps_disjoint_visual_runs_separate() {
+    for scale in [1.0f32, 2.0f32] {
+        // Logical bytes 0..4 ("abXY") split visually around unlinked/unselected 4..6 ("cd"):
+        // [0..1 @ 0..10, 1..2 @ 10..20, 4..5 @ 20..30, 5..6 @ 30..40, 3..4 @ 40..50, 2..3 @ 50..60].
+        let layout = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..6,
+                    end: LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 60.0,
+                    full_advance: 60.0,
+                    clusters: vec![
+                        VisualCluster { bytes: 0..1, x: 0.0..10.0 },
+                        VisualCluster { bytes: 1..2, x: 10.0..20.0 },
+                        VisualCluster { bytes: 4..5, x: 20.0..30.0 },
+                        VisualCluster { bytes: 5..6, x: 30.0..40.0 },
+                        VisualCluster { bytes: 3..4, x: 40.0..50.0 },
+                        VisualCluster { bytes: 2..3, x: 50.0..60.0 },
+                    ],
+                    carets: Vec::new(),
+                }],
+            },
+            scale,
+        );
+
+        let boxes = layout.range_boxes_with_lines(0, 4);
+        assert_eq!(
+            boxes.len(),
+            2,
+            "scale={scale}: disjoint bidi selection must emit 2 boxes, got {boxes:?}"
+        );
+        assert_eq!((boxes[0].0.x0, boxes[0].0.x1, boxes[0].2), (0.0, f64::from(20.0 * scale), 0));
+        assert_eq!(
+            (boxes[1].0.x0, boxes[1].0.x1, boxes[1].2),
+            (f64::from(40.0 * scale), f64::from(60.0 * scale), 0)
+        );
+
+        let mid = layout.range_boxes_with_lines(4, 6);
+        assert_eq!(mid.len(), 1);
+        assert_eq!(
+            (mid[0].0.x0, mid[0].0.x1, mid[0].2),
+            (f64::from(20.0 * scale), f64::from(40.0 * scale), 0)
+        );
+    }
+}
+
+#[test]
+fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
+    for scale in [1.0f32, 2.0f32] {
+        // Right-aligned RTL line "אב\nג": logical bytes 0..2 at x=90..100, 2..4 at x=80..90,
+        // HardBreak at byte 4 with logical end caret at x=80.0.
+        let layout = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![
+                    MeasuredLine {
+                        bytes: 0..4,
+                        end: LineEnd::HardBreak,
+                        top: 0.0,
+                        height: 20.0,
+                        baseline: 16.0,
+                        advance: 20.0,
+                        full_advance: 20.0,
+                        clusters: vec![
+                            VisualCluster { bytes: 2..4, x: 80.0..90.0 },
+                            VisualCluster { bytes: 0..2, x: 90.0..100.0 },
+                        ],
+                        carets: vec![
+                            CaretStop { byte: 0, side: CaretSide::Downstream, x: 100.0 },
+                            CaretStop { byte: 2, side: CaretSide::Downstream, x: 90.0 },
+                            CaretStop { byte: 4, side: CaretSide::Downstream, x: 80.0 },
+                        ],
+                    },
+                    MeasuredLine {
+                        bytes: 5..7,
+                        end: LineEnd::EndOfText,
+                        top: 20.0,
+                        height: 20.0,
+                        baseline: 36.0,
+                        advance: 10.0,
+                        full_advance: 10.0,
+                        clusters: vec![VisualCluster { bytes: 5..7, x: 90.0..100.0 }],
+                        carets: vec![
+                            CaretStop { byte: 5, side: CaretSide::Downstream, x: 100.0 },
+                            CaretStop { byte: 7, side: CaretSide::Downstream, x: 90.0 },
+                        ],
+                    },
+                ],
+            },
+            scale,
+        );
+
+        let end_caret = layout.caret(4, Affinity::Downstream, 1.0);
+        assert_eq!(end_caret.x0, f64::from(80.0 * scale));
+
+        // Newline-only selection 4..5 extends leftward from the RTL logical end caret at x=80.
+        let nl_only = layout.range_boxes_with_lines(4, 5);
+        assert_eq!(nl_only.len(), 1);
+        let (bb, _, line_idx) = nl_only[0];
+        assert_eq!(line_idx, 0);
+        assert_eq!(bb.x1, end_caret.x0);
+        assert_eq!(bb.x0, f64::from(75.0 * scale));
+
+        // Selecting the full RTL line + HardBreak (0..5) extends left past x=80, not right past x=100.
+        let full_line = layout.range_boxes_with_lines(0, 5);
+        assert_eq!(full_line.len(), 1);
+        assert_eq!(
+            (full_line[0].0.x0, full_line[0].0.x1, full_line[0].2),
+            (f64::from(75.0 * scale), f64::from(100.0 * scale), 0)
+        );
+
+        // Single-cluster RTL line with caret-directed progression also places HardBreak on the left.
+        let single_rtl = CustomTextLayout::new(
+            MeasuredText {
+                lines: vec![MeasuredLine {
+                    bytes: 0..2,
+                    end: LineEnd::HardBreak,
+                    top: 0.0,
+                    height: 20.0,
+                    baseline: 16.0,
+                    advance: 10.0,
+                    full_advance: 10.0,
+                    clusters: vec![VisualCluster { bytes: 0..2, x: 90.0..100.0 }],
+                    carets: vec![
+                        CaretStop { byte: 0, side: CaretSide::Downstream, x: 100.0 },
+                        CaretStop { byte: 2, side: CaretSide::Downstream, x: 90.0 },
+                    ],
+                }],
+            },
+            scale,
+        );
+        let single_nl = single_rtl.range_boxes_with_lines(2, 3);
+        assert_eq!(single_nl.len(), 1);
+        assert_eq!(
+            (single_nl[0].0.x0, single_nl[0].0.x1, single_nl[0].2),
+            (f64::from(85.0 * scale), f64::from(90.0 * scale), 0)
+        );
+    }
+}

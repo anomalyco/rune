@@ -137,6 +137,8 @@ fn build_whole_display(spec: &TextSpec, content: &str, elided: Option<Elision>) 
     if let Some(e) = elided {
         let ellipsis = if e.ellipsis_len == 0 {
             ""
+        } else if e.ascii_ellipsis {
+            Elision::ASCII_ELLIPSIS
         } else if spec.elide() == crate::el::Elide::Middle
             && let Some(mt) = spec.cold.get().and_then(|c| c.middle_truncate.as_ref())
         {

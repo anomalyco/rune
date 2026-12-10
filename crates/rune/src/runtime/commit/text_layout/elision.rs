@@ -15,15 +15,25 @@ pub(crate) struct Elision {
     pub(crate) head: usize,
     pub(crate) tail: usize,
     pub(crate) ellipsis_len: usize,
+    /// Set when a custom `TextMeasurer` declined the primary ellipsis and fell back to `"..."`.
+    pub(crate) ascii_ellipsis: bool,
 }
 
 impl Elision {
     pub(in crate::runtime) const ELLIPSIS: &str = "…";
+    pub(in crate::runtime) const ASCII_ELLIPSIS: &str = "...";
 
     /// Creates an elision record for a cut inserting an ellipsis `ellipsis_len` UTF-8 bytes long.
     #[inline]
     pub(in crate::runtime) const fn new(head: usize, tail: usize, ellipsis_len: usize) -> Self {
-        Self { head, tail, ellipsis_len }
+        Self { head, tail, ellipsis_len, ascii_ellipsis: false }
+    }
+
+    /// Marks whether this cut used the ASCII `"..."` ellipsis fallback.
+    #[inline]
+    pub(in crate::runtime) const fn with_ascii_ellipsis(mut self, ascii_ellipsis: bool) -> Self {
+        self.ascii_ellipsis = ascii_ellipsis;
+        self
     }
 
     /// The drawn byte just past the ellipsis.
