@@ -421,6 +421,17 @@ impl Requests {
             || self.glide_reveal.viewport() == Some(path)
     }
 
+    /// Whether a `Keep` (`keep_on_screen`, `scroll_anchor`, fold anchor) or an active
+    /// `GlideReveal` owns `path`'s scroll offset, so virtual-list `anchor_delta()` shifting must
+    /// stand aside. A placed `Reveal` (`scroll_into_view` / `scroll_center`) still allows
+    /// `anchor_delta()` so offscreen overscan rows measuring above the viewport during the reveal
+    /// or a same-frame `on_visible_rows` follow-up commit do not push the revealed row downward
+    /// out of alignment.
+    pub fn owns_anchor(&self, path: &str) -> bool {
+        self.keeps.iter().any(|k| k.viewport == path)
+            || self.glide_reveal.viewport() == Some(path)
+    }
+
     /// Lifts the keeps out for the nested commit that remounts virtual rows, which sees no
     /// holds and leaves the reveals in place. No allocation, as no buffer moves.
     pub fn take_keeps(&mut self) -> Vec<Keep> {

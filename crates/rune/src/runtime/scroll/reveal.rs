@@ -211,22 +211,44 @@ impl RuntimeCore {
             if !window { break; }
             window = self.reveal_row_once(app, r, false, instant || glide, released).0;
         }
-        if glide && let Some(Was { id, offset: start, glide: v, viewport }) = was
-            && let Some(st) = self.scroll.scrolls.get_mut(&id)
-            && (st.offset - start).abs() > 0.5
-        {
-            // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
-            let end = st.offset;
-            let reach = scroll_bottom::GLIDE_REACH * viewport;
-            let before = st.offset;
-            st.offset = start.clamp(end - reach, end + reach);
-            let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
-            st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
-            st.spring = None;
-            st.moved();
-            if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
-            if self.virtual_window_changed() {
-                self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+        if glide {
+            if let Some(Was { id, offset: start, glide: v, viewport }) = was
+                && let Some(st) = self.scroll.scrolls.get_mut(&id)
+                && (st.offset - start).abs() > 0.5
+            {
+                // A long trip cuts to a couple of viewports out first, as `Tx::scroll_to` does.
+                let end = st.offset.clamp(0.0, st.max);
+                let reach = scroll_bottom::GLIDE_REACH * viewport;
+                let before = st.offset;
+                st.offset = start.clamp(end - reach, end + reach);
+                let aim = if released.contains(&id) { GlideTo::OffsetDetached(end) } else { GlideTo::Offset(end) };
+                st.mode = st.mode.to_glide(scroll_offset::retarget_v(crate::tok::motion::GLIDE, st.offset, v.unwrap_or(0.0), end), aim);
+                st.spring = None;
+                st.moved();
+                if (st.offset - before).abs() > 1e-6 { st.note_source(crate::ScrollSource::Programmatic); }
+                if self.virtual_window_changed() {
+                    self.commit_virtual_scroll(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+                }
+            }
+        } else if let Some(Was { id, .. }) = was {
+            let clamped = self.scroll.scrolls.get_mut(&id).is_some_and(|st| {
+                let to = st.offset.clamp(0.0, st.max);
+                let moved = (to - st.offset).abs() > 1e-6;
+                if moved {
+                    st.offset = to;
+                    st.note_source(crate::ScrollSource::Programmatic);
+                }
+                moved
+            });
+            if clamped && self.virtual_viewport_uncovered() {
+                self.commit_virtual_scroll(app, &Tx { commit: if instant { Commit::Instant } else { Commit::Animate }, ..Tx::default() });
+                if let Some(i) = self.tree.nodes.iter().position(|n| n.id == id) {
+                    let max = self.scroll_overflow(i).max(0.0);
+                    if let Some(st) = self.scroll.scrolls.get_mut(&id) {
+                        st.max = max;
+                        st.offset = st.offset.clamp(0.0, max);
+                    }
+                }
             }
         }
         self.reveal_row_x(app, scope, key, highlight, instant || glide);

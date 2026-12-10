@@ -82,15 +82,24 @@ impl RuntimeCore {
     /// Scans live, non-exiting virtual lists with `on_visible_rows` whose visible range changed
     /// since last reported, updating `reported_visible` and dropping stale queued reports. When
     /// `quiet`, updates `reported_visible` without returning actions to run or queue.
-    fn take_visible_row_reports(&mut self, quiet: bool) -> Vec<(String, std::ops::Range<usize>)> {
-        if self.commit.virtuals.is_empty() { return Vec::new(); }
+    ///
+    /// Lists whose viewport still reaches unmounted/estimated rows (`viewport_uncovered`) are
+    /// deferred until their window mounts and measures; returns whether any eager (non-indexed)
+    /// list was deferred and needs a follow-up frame to mount its viewport.
+    fn take_visible_row_reports(&mut self, quiet: bool) -> (Vec<(String, std::ops::Range<usize>)>, bool) {
+        if self.commit.virtuals.is_empty() { return (Vec::new(), false); }
         let mut reports = Vec::new();
+        let mut uncovered_eager = false;
         let lists = self.node_lists();
         for &i in &lists.on_visible_rows {
             if self.tree.nodes[i].hidden() || self.subtree_exiting(i) { continue; }
             let path = &self.tree.nodes[i].path;
             let Some(v) = self.commit.virtuals.get_mut(path.as_str()) else { continue };
             let (offset, pinned) = self.tree.virtual_window_offset(&self.scroll.scrolls, v);
+            if v.viewport_uncovered(offset, pinned) {
+                uncovered_eager |= !v.indexed;
+                continue;
+            }
             let range = v.visible_range(offset, pinned);
             if v.reported_visible.as_ref() != Some(&range) {
                 v.reported_visible = Some(range.clone());
@@ -101,17 +110,17 @@ impl RuntimeCore {
                 }
             }
         }
-        reports
+        (reports, uncovered_eager)
     }
 
     pub(in crate::runtime) fn report_visible_rows(&mut self) -> bool {
         let quiet = !self.layout_feedback_open() && !self.scrolling();
-        let reports = self.take_visible_row_reports(quiet);
+        let (reports, uncovered_eager) = self.take_visible_row_reports(quiet);
         let queued = !reports.is_empty();
         for (path, range) in reports {
             self.frame.queue.push(Action::VisibleRows(path, range));
         }
-        queued
+        queued || (!quiet && uncovered_eager)
     }
 
     /// Queues scroll reveals for virtual lists whose `reveal_selected` row changed on a commit.
@@ -140,7 +149,7 @@ impl RuntimeCore {
         if self.scrolling() { self.commit.step_feedback(layout_read::FeedbackEvent::Reopened); }
         let mut scratch_tx = Tx::default();
         for _ in 0..layout_read::PASSES {
-            let reports = self.take_visible_row_reports(false);
+            let (reports, _) = self.take_visible_row_reports(false);
             if reports.is_empty() { break; }
             let mut changed = false;
             for (path, range) in reports {
