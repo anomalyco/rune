@@ -104,6 +104,156 @@ pub const fn power_rank(device: wgpu::DeviceType) -> u8 {
     }
 }
 
+/// Known software rasterizer substrings that can appear in OpenGL/GLES renderer strings even when
+/// `wgpu-hal` leaves `DeviceType::Other` (such as Mesa `softpipe` or `swrast`).
+const SOFTWARE_GL_TOKENS: &[&str] = &[
+    "llvmpipe",
+    "lavapipe",
+    "softpipe",
+    "swrast",
+    "swiftshader",
+    "mesa offscreen",
+    "software rasterizer",
+];
+
+/// Whether an adapter described by `(backend, device_type, name)` is a software/CPU rasterizer.
+pub fn is_software_adapter_fields(
+    backend: wgpu::Backend,
+    device_type: wgpu::DeviceType,
+    name: &str,
+) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    if backend == wgpu::Backend::Gl {
+        let lower = name.to_ascii_lowercase();
+        return SOFTWARE_GL_TOKENS.iter().any(|token| lower.contains(token));
+    }
+    false
+}
+
+/// Whether `info` describes a software/CPU rasterizer (`DeviceType::Cpu`, or a GL/GLES renderer
+/// string naming a known Mesa/SwiftShader software rasterizer).
+pub fn is_software_adapter(info: &wgpu::AdapterInfo) -> bool {
+    is_software_adapter_fields(info.backend, info.device_type, &info.name)
+}
+
+/// Backend preference order: primary native GPU APIs (`Vulkan`, `Metal`, `Dx12`,
+/// `BrowserWebGpu`) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last.
+pub const fn backend_rank(backend: wgpu::Backend) -> u8 {
+    match backend {
+        wgpu::Backend::Vulkan
+        | wgpu::Backend::Metal
+        | wgpu::Backend::Dx12
+        | wgpu::Backend::BrowserWebGpu => 0,
+        wgpu::Backend::Gl => 1,
+        wgpu::Backend::Noop => 2,
+    }
+}
+
+/// Priority tuple for picking among usable adapters when multiple backends (such as Vulkan and
+/// OpenGL/GLES on Linux) coexist on one `wgpu::Instance`:
+/// 1. Hardware adapters strictly ahead of software/CPU rasterizers.
+/// 2. Primary GPU backends (e.g. Vulkan) strictly ahead of OpenGL/GLES (`Gl`), and `Noop` last:
+///    hardware Vulkan > hardware GL/GLES > software Vulkan (`lavapipe`) > software GL (`llvmpipe`).
+/// 3. Device type order matching `power`, then enumeration order.
+pub fn adapter_rank_key(
+    info: &wgpu::AdapterInfo,
+    power: wgpu::PowerPreference,
+    index: usize,
+) -> (bool, u8, u8, usize) {
+    let is_software = is_software_adapter(info);
+    let backend = backend_rank(info.backend);
+    let device = match power {
+        wgpu::PowerPreference::LowPower => power_rank(info.device_type),
+        wgpu::PowerPreference::HighPerformance => match info.device_type {
+            wgpu::DeviceType::DiscreteGpu => 0,
+            wgpu::DeviceType::IntegratedGpu => 1,
+            wgpu::DeviceType::VirtualGpu => 2,
+            wgpu::DeviceType::Other => 3,
+            wgpu::DeviceType::Cpu => 4,
+        },
+        wgpu::PowerPreference::None => 0,
+    };
+    (is_software, backend, device, index)
+}
+
+/// Picks the highest-ranked usable adapter in `adapters` according to [`adapter_rank_key`].
+pub fn pick_best_adapter(
+    power: wgpu::PowerPreference,
+    adapters: &[(wgpu::AdapterInfo, bool)],
+) -> Option<usize> {
+    adapters
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, usable))| *usable)
+        .min_by_key(|(index, (info, _))| adapter_rank_key(info, power, *index))
+        .map(|(index, _)| index)
+}
+
+/// Result of a Vulkan-first adapter probe with lazy Linux GL/GLES fallback ([`pick_with_lazy_gl`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LazyGlChoice<T> {
+    /// Kept the primary (Vulkan-only) pick without needing GL, or GL was not ranked higher.
+    Primary(T),
+    /// Switched to the lazily probed GL/GLES pick (hardware GL beat software/missing Vulkan, or
+    /// software GL rescued a Vulkan-less host).
+    Gl(T),
+}
+
+/// Pure lazy-GL selection combinator for Linux: keeps the primary Vulkan-only pick immediately
+/// whenever it is hardware or explicitly pinned (`probe_gl` is never called, so healthy Vulkan
+/// machines never load `libEGL`). Only when the primary pass yields software Vulkan or an error
+/// (and `allow_gl` is true) does it invoke `probe_gl`, enforcing:
+/// `hardware Vulkan > hardware GL/GLES > software Vulkan > software GL > CPU`.
+pub fn pick_with_lazy_gl<T, E>(
+    primary: Result<T, E>,
+    allow_gl: bool,
+    is_pinned: impl Fn(&T) -> bool,
+    is_software: impl Fn(&T) -> bool,
+    probe_gl: impl FnOnce() -> Result<T, E>,
+) -> Result<LazyGlChoice<T>, E> {
+    match primary {
+        Ok(vk) if is_pinned(&vk) || !is_software(&vk) => Ok(LazyGlChoice::Primary(vk)),
+        Ok(sw_vk) => {
+            if !allow_gl {
+                return Ok(LazyGlChoice::Primary(sw_vk));
+            }
+            match probe_gl() {
+                Ok(gl) if !is_software(&gl) => Ok(LazyGlChoice::Gl(gl)),
+                _ => Ok(LazyGlChoice::Primary(sw_vk)),
+            }
+        }
+        Err(vk_err) => {
+            if !allow_gl {
+                return Err(vk_err);
+            }
+            match probe_gl() {
+                Ok(gl) => Ok(LazyGlChoice::Gl(gl)),
+                Err(_) => Err(vk_err),
+            }
+        }
+    }
+}
+
+/// On Linux, ranks usable adapters on `instance` explicitly so hardware Vulkan stays #1,
+/// hardware GL/GLES beats software Vulkan (`lavapipe`), and software Vulkan beats software GL
+/// (`llvmpipe`/`softpipe`/`swrast`). `enumerate_adapters(Backends::all())` queries only the HAL
+/// backends already initialized on `instance` (never loading `libEGL` on a Vulkan-only instance).
+#[cfg(target_os = "linux")]
+pub(crate) fn pick_linux_ranked(
+    instance: &wgpu::Instance,
+    surface: Option<&wgpu::Surface<'_>>,
+    power_preference: wgpu::PowerPreference,
+) -> Option<wgpu::Adapter> {
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+    let infos: Vec<_> = adapters
+        .iter()
+        .map(|a| (a.get_info(), surface.is_none_or(|s| a.is_surface_supported(s))))
+        .collect();
+    pick_best_adapter(power_preference, &infos).map(|index| adapters.swap_remove(index))
+}
+
 /// Plain-data description of an enumerated adapter for pure deduplication and fallback ordering.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
@@ -147,6 +297,12 @@ impl Candidate {
             && self.name == other.name
             && self.pci.eq_ignore_ascii_case(&other.pci)
     }
+
+    /// Whether this candidate is a software/CPU rasterizer (`DeviceType::Cpu` or Mesa/SwiftShader
+    /// software GL).
+    pub fn is_software(&self) -> bool {
+        is_software_adapter_fields(self.backend, self.device_type, &self.name)
+    }
 }
 
 pub(crate) fn same_pci(a: &str, b: &str) -> bool {
@@ -162,7 +318,8 @@ pub(crate) fn same_pci(a: &str, b: &str) -> bool {
 /// 3. Hardware adapters driving a desktop display (in `displays` order, primary first).
 /// 4. Translucent-capable adapters first when `want_translucent` is true (without dropping
 ///    opaque-only adapters so a window can still degrade to opaque if needed).
-/// 5. [`power_rank`] (integrated -> discrete -> virtual -> other -> cpu), then enumeration order.
+/// 5. [`backend_rank`] (primary native APIs such as Vulkan before OpenGL/GLES, `Noop` last).
+/// 6. [`power_rank`] (integrated -> discrete -> virtual -> other -> cpu), then enumeration order.
 pub fn order_fallbacks(
     tried: &[Candidate],
     candidates: &[Candidate],
@@ -177,7 +334,7 @@ pub fn order_fallbacks(
         })
         .collect();
     usable.sort_by_key(|candidate| {
-        let is_cpu = candidate.device_type == wgpu::DeviceType::Cpu;
+        let is_cpu = candidate.is_software();
         let not_compositor = compositor_pci.is_some_and(|pci| !same_pci(pci, &candidate.pci));
         let display_rank = if is_cpu {
             usize::MAX
@@ -193,6 +350,7 @@ pub fn order_fallbacks(
             not_compositor,
             display_rank,
             lacks_translucent,
+            backend_rank(candidate.backend),
             power_rank(candidate.device_type),
             candidate.index,
         )

@@ -56,7 +56,7 @@ libc = { workspace = true }
 wgpu = { workspace = true, features = ["dx12"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Threading"] }
 
-[target.'cfg(target_os = "android")'.dependencies]
+[target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 wgpu = { workspace = true, features = ["gles"] }
 
 [target.'cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))'.dependencies]

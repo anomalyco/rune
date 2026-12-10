@@ -59,7 +59,11 @@ pub(crate) fn prefer(instance: &wgpu::Instance, surface: &wgpu::Surface<'_>, pic
         .collect();
     able.sort_by_key(|candidate| {
         let info = candidate.get_info();
-        (!pick.on_compositor_device(&info), crate::gpu::pick::power_rank(info.device_type))
+        (
+            !pick.on_compositor_device(&info),
+            crate::gpu::fallback::backend_rank(info.backend),
+            crate::gpu::pick::power_rank(info.device_type),
+        )
     });
     able.into_iter().next().unwrap_or_else(|| pick.adapter.clone())
 }
