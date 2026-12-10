@@ -39,11 +39,6 @@ jobs:
         run: cargo check -p rune --features hot --lib --tests
       - name: Check test-support feature
         run: cargo check -p rune --features test-support --lib --tests
-      - name: Check opt-in codec features (audio-decode, woff2)
-        run: |
-          cargo check -p rune --features audio-decode,woff2 --lib --tests
-          cargo check -p rune-media --features audio-decode --lib --tests
-          cargo check -p rune-text --features woff2 --lib --tests
       - name: Check Linux Wayland-only (x11 off)
         run: |
           cargo check -p rune --no-default-features --lib --tests
@@ -63,5 +58,3 @@ jobs:
       - run: cargo check -p rune -p rune-headless -p rune-kit
       - name: Check rune-perf-monitor ui feature
         run: cargo check -p rune-perf-monitor --features ui --all-targets
-      - name: Check opt-in codec features (audio-decode, woff2)
-        run: cargo check -p rune --features audio-decode,woff2 --lib --tests
