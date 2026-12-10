@@ -63,9 +63,17 @@ fn pinned_triangle_routing_fallback_and_mixed_run_order() {
         assert_eq!(RunKind::Triangle.pipeline(off, false), RunPipeline::General);
     }
     let tri_other = [RunKind::Triangle, RunKind::Triangle, RunKind::Other, RunKind::Triangle];
+    let tri_lcd = [RunKind::Triangle, RunKind::LcdGlyph, RunKind::Other, RunKind::Triangle];
     assert_eq!(collect_draws(&tri_other, 0..4, Some(MASK_DX12), false, false), (true, vec![(0..4, RunPipeline::General)]));
-    assert_eq!(collect_draws(&tri_other, 0..4, Some(layer_only), false, false), (false, vec![(0..4, RunPipeline::General)]));
-    assert_eq!(collect_draws(&tri_other, 0..4, Some(layer_only), true, false), (false, vec![(0..4, RunPipeline::Lcd)]));
+    // Cold start (no draw-pinned pipelines ready): glyph-free spans stay on single-source `General`
+    // even in an LCD pass, while spans containing `LcdGlyph` still emit `Lcd`.
+    for cold in [None, Some(MASK_NONE), Some(layer_only)] {
+        for lcd in [false, true] {
+            assert_eq!(collect_draws(&tri_other, 0..4, cold, lcd, false), (false, vec![(0..4, RunPipeline::General)]));
+        }
+        assert_eq!(collect_draws(&tri_lcd, 0..4, cold, false, false), (false, vec![(0..4, RunPipeline::General)]));
+        assert_eq!(collect_draws(&tri_lcd, 0..4, cold, true, false), (false, vec![(0..4, RunPipeline::Lcd)]));
+    }
 
     // Threshold: runs shorter than `MIN_TRIANGLE_PINNED_RUN` stay `General`, while `>= MIN_TRIANGLE_PINNED_RUN`
     // dispatch `PinnedTriangle` on both plain and LCD passes.
@@ -327,7 +335,11 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
     let mut tri_only = MASK_NONE;
     tri_only[super::variant::PINNED_SLOT_TRIANGLE] = true;
 
-    for format in [super::OFFSCREEN_FORMAT, super::OFFSCREEN_FORMAT_LINEAR] {
+    for format in [
+        super::OFFSCREEN_FORMAT,
+        super::OFFSCREEN_FORMAT_LINEAR,
+        wgpu::TextureFormat::Rgba16Float,
+    ] {
         let mut atlas = crate::text::Atlas::new();
         let mut renderer = super::Renderer::try_create(device, format, false).expect("windfoil renderer");
         let target = super::Offscreen::with_format(device, w, h, format);
@@ -397,17 +409,46 @@ fn pinned_triangle_pipeline_matches_uber_shader_pixels() {
         renderer.submit(queue, enc);
         let specialized = target.read(device);
 
-        assert!(
-            reference.chunks_exact(4).any(|px| px[0] > 180),
-            "{format:?}: expected rendered triangles to be visibly non-blank",
-        );
-        let mut max_diff = 0u8;
-        for (&a, &b) in reference.iter().zip(&specialized) {
-            max_diff = max_diff.max(a.abs_diff(b));
+        assert_eq!(reference.len(), specialized.len());
+        if format == wgpu::TextureFormat::Rgba16Float {
+            assert_eq!(reference.len(), (w * h * 8) as usize);
+            assert!(
+                reference
+                    .chunks_exact(8)
+                    .any(|px| super::f16_bits_to_f32(u16::from_le_bytes([px[0], px[1]])) > 0.7),
+                "{format:?}: expected rendered triangles to be visibly non-blank",
+            );
+            // Constant-folded pinned shaders and the monolithic uber shader can differ in compiler
+            // FMA contraction/instruction scheduling across backends, so allow up to 2 f16 ULPs
+            // near 1.0 (2/1024).
+            let mut max_diff = 0.0f32;
+            for (a, b) in reference.chunks_exact(2).zip(specialized.chunks_exact(2)) {
+                let fa = super::f16_bits_to_f32(u16::from_le_bytes([a[0], a[1]]));
+                let fb = super::f16_bits_to_f32(u16::from_le_bytes([b[0], b[1]]));
+                assert!(fa.is_finite() && fb.is_finite(), "{format:?}: non-finite pixel ({fa}, {fb})");
+                max_diff = max_diff.max((fa - fb).abs());
+            }
+            assert!(
+                max_diff <= 2.0 / 1024.0,
+                "{format:?}: pinned triangle pipeline drifted from uber shader by {max_diff} (expected <= 2/1024)",
+            );
+        } else {
+            assert_eq!(reference.len(), (w * h * 4) as usize);
+            assert!(
+                reference.chunks_exact(4).any(|px| px[0] > 180),
+                "{format:?}: expected rendered triangles to be visibly non-blank",
+            );
+            // Constant-folded pinned shaders and the monolithic uber shader can differ in compiler
+            // FMA contraction/instruction scheduling across backends, which may cross an 8-bit
+            // quantization boundary by 1 LSB on fractional AA edges.
+            let mut max_diff = 0u8;
+            for (&a, &b) in reference.iter().zip(&specialized) {
+                max_diff = max_diff.max(a.abs_diff(b));
+            }
+            assert!(
+                max_diff <= 1,
+                "{format:?}: pinned triangle pipeline drifted from uber shader by {max_diff} LSB (expected <= 1)",
+            );
         }
-        assert!(
-            max_diff <= 1,
-            "{format:?}: pinned triangle pipeline drifted from uber shader by {max_diff} LSB (expected <= 1)",
-        );
     }
 }

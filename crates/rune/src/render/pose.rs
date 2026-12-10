@@ -685,6 +685,7 @@ impl Renderer {
                 false,
                 |run, slot| {
                     let pipeline = match (pinned_slice, slot) {
+                        (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                         (None, _) => frame_pipeline,
                         (Some(p), RunPipeline::PinnedRect) => p
                             .get(variant::PINNED_SLOT_RECT)

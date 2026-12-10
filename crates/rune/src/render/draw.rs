@@ -342,6 +342,7 @@ impl Renderer {
                 // per run cost more than the smaller shader saves.
                 let is_split = emit_span_draws(&self.kinds, vis, pinned_ready, is_lcd_pass, force_split, |run, slot| {
                     let pipeline = match (pinned_slice, slot) {
+                        (None, RunPipeline::General) if is_lcd_pass => &self.pipeline,
                         (None, _) => frame_pipeline,
                         (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&self.pipeline),
                         (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&self.pipeline),

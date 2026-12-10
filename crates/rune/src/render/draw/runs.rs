@@ -397,14 +397,15 @@ fn for_each_hybrid_run(
 
 /// Visits the exact `(instance_range, pipeline_slot)` draws for `span` in painter order.
 /// Returns `true` when `span` was split into per-pipeline runs, `false` when drawn unsplit on
-/// the pass's fallback pipeline (or when `span` is empty).
+/// the span's fallback pipeline (or when `span` is empty).
 pub(in crate::render) fn emit_span_draws(
     kinds: &[RunKind], span: std::ops::Range<u32>, pinned: Option<[bool; variant::PINNED_SLOTS]>,
     lcd_pass: bool, force_split: bool, mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) -> bool {
     if span.is_empty() { return false; }
     let Some(ready) = pinned.filter(|&r| has_draw_pinned(r)) else {
-        emit(span, fallback_pipeline(lcd_pass));
+        let fallback = span_fallback(kinds, span.clone(), lcd_pass);
+        emit(span, fallback);
         return false;
     };
     if force_split {
