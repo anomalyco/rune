@@ -221,7 +221,7 @@ impl TextSystem {
             self.layout_ids.build(&l);
             let adv = super::cache::single_line_advance(&l, text, plain_single);
             self.layouts.insert(key, Entry::rebroken(l.clone(), g, text.len(), shape_key, adv, max_width, if moves { old_prepared } else { 0 }));
-            self.shapes.insert(shape_key, key);
+            if moves || max_width.is_some() { self.shapes.insert(shape_key, key); }
             return l;
         }
         self.shaped += 1;

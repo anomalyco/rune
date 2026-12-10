@@ -378,17 +378,20 @@ impl RuntimeCore {
         let mut above_fit_styles = prev_above_fit;
         let mut needs_virtual_commit = false;
 
+        let reuse_text = scratch.reuse_text_layouts();
+        let mut any_kept = false;
+        scratch.released_text.clear();
         for attempt in 0..2 {
             let nodes = &mut all_nodes[..present_len];
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
             let mut trailing_sizes = if !use_indices || scratch.has_trailing {
-                inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale)
+                indices::measure_trailing(&mut taffy, nodes, &mut self.text, scale, &mut scratch.released_text, reuse_text)
             } else {
                 Vec::new()
             };
             {
                 let _layout_time = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Layout);
-                text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 for _ in 0..2 {
                     let now_epoch = self.text.text_epoch();
                     if now_epoch == text_epoch {
@@ -401,11 +404,11 @@ impl RuntimeCore {
                         use_indices.then_some(scratch.text_nodes.as_slice()),
                     );
                     trailing_sizes = if !use_indices || scratch.has_trailing {
-                        inline::measure_trailing_children(&mut taffy, nodes, &mut self.text, scale)
+                        indices::measure_trailing(&mut taffy, nodes, &mut self.text, scale, &mut scratch.released_text, reuse_text)
                     } else {
                         Vec::new()
                     };
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if fits_w
                     && let Some((max_w, _)) = content_limits.1
@@ -417,14 +420,14 @@ impl RuntimeCore {
                     style.set_width(length(max_w));
                     taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
                     let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, wrapped_room, nodes, &mut self.text, scale, &trailing_sizes);
+                    indices::compute_layout(&mut taffy, root_id, wrapped_room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
                 if indices::fit_aspect_fit_nodes(
                     &mut taffy,
                     nodes,
                     use_indices.then_some(scratch.aspect_fit_nodes.as_slice()),
                 ) {
-                    text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
+                    indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 }
             }
             self.stats.layout_nodes = taffy.last_computed_nodes();
@@ -438,7 +441,7 @@ impl RuntimeCore {
                 m.fit_anchored(&mut taffy, nodes, &mut above_fit_styles)
             };
             if refit_above {
-                text_layout::compute_layout_with_trailing(&mut taffy, root_id, room, nodes, &mut self.text, scale, &trailing_sizes);
+                indices::compute_layout(&mut taffy, root_id, room, false, nodes, &mut self.text, scale, &trailing_sizes, &mut scratch.released_text, reuse_text);
                 let mut m = self.light_measurement(app, content_sizing, content_limits);
                 m.place(&taffy, nodes);
             }
@@ -451,12 +454,13 @@ impl RuntimeCore {
             let nodes = &mut all_nodes[..present_len];
             let cur_epoch = self.text.text_epoch();
             let use_indices = scratch.can_use_indices(nodes, self.commit.commit_gen());
-            indices::relayout_text_nodes(
+            any_kept = indices::relayout_text_nodes(
                 &mut taffy,
                 &mut self.text,
                 nodes,
                 &scratch.prev,
                 use_indices.then_some(scratch.text_nodes.as_slice()),
+                reuse_text.then_some(&mut scratch.released_text),
                 cur_epoch,
                 scale,
             );
@@ -643,6 +647,9 @@ impl RuntimeCore {
 
         if content_sizing.fits_any() {
             self.fit_window(root_size, &Tx::default(), false);
+        }
+        if any_kept {
+            self.text.touch_kept_layouts();
         }
         // Advance text cache generation so consecutive 1 px drag frames can re-break wrapped text
         // in place and stay within the stale cache byte budget.

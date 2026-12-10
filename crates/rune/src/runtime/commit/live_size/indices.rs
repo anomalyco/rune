@@ -39,10 +39,13 @@ pub(in crate::runtime) struct LiveSizeScratch {
     pub(in crate::runtime) prev: Vec<(MRect, [f32; 4])>,
     pub(in crate::runtime) text_nodes: Vec<usize>,
     pub(in crate::runtime) aspect_fit_nodes: Vec<usize>,
+    pub(in crate::runtime) released_text: text_layout::ReleasedTextMap,
     pub(in crate::runtime) has_trailing: bool,
     stamp: Option<IndexStamp>,
     #[cfg(test)]
     pub(in crate::runtime) force_full_scan: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) disable_text_layout_reuse: bool,
     #[cfg(test)]
     pub(in crate::runtime) bump_epoch_once_in_relayout: bool,
     #[cfg(test)]
@@ -56,8 +59,21 @@ impl LiveSizeScratch {
         self.prev.clear();
         self.text_nodes.clear();
         self.aspect_fit_nodes.clear();
+        self.released_text.clear();
         self.has_trailing = false;
         self.stamp = None;
+    }
+
+    #[inline]
+    pub(super) fn reuse_text_layouts(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.disable_text_layout_reuse
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     #[inline]
@@ -149,6 +165,10 @@ impl LiveSizeScratch {
         crate::runtime::rest::shrink_clear(&mut self.prev, 64);
         crate::runtime::rest::shrink_clear(&mut self.text_nodes, 64);
         crate::runtime::rest::shrink_clear(&mut self.aspect_fit_nodes, 16);
+        self.released_text.clear();
+        if self.released_text.capacity() > 64 {
+            self.released_text.shrink_to(64);
+        }
     }
 }
 
@@ -264,6 +284,51 @@ pub(super) fn fit_aspect_fit_nodes(
     refit
 }
 
+#[inline]
+pub(super) fn measure_trailing(
+    taffy: &mut LayoutEngine,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+    released: &mut text_layout::ReleasedTextMap,
+    reuse_text: bool,
+) -> Vec<(usize, [f32; 2])> {
+    if reuse_text {
+        inline::measure_trailing_children_recording(taffy, nodes, text, scale, released)
+    } else {
+        inline::measure_trailing_children(taffy, nodes, text, scale)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn compute_layout(
+    taffy: &mut LayoutEngine,
+    root: SlotId,
+    room: Size<AvailableSpace>,
+    subtree: bool,
+    nodes: &mut [Node],
+    text: &mut TextSystem,
+    scale: f32,
+    trailing_sizes: &[(usize, [f32; 2])],
+    released: &mut text_layout::ReleasedTextMap,
+    reuse_text: bool,
+) {
+    if reuse_text {
+        text_layout::compute_layout_with_trailing_live(
+            taffy, root, room, subtree, nodes, text, scale, trailing_sizes, released,
+        );
+    } else if subtree {
+        text_layout::compute_subtree_layout_with_trailing(
+            taffy, root, room, nodes, text, scale, trailing_sizes,
+        );
+    } else {
+        text_layout::compute_layout_with_trailing(
+            taffy, root, room, nodes, text, scale, trailing_sizes,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn relayout_text_nodes(
     taffy: &mut LayoutEngine,
@@ -271,24 +336,31 @@ pub(super) fn relayout_text_nodes(
     nodes: &mut [Node],
     prev: &[(MRect, [f32; 4])],
     text_nodes: Option<&[usize]>,
+    mut released_text: Option<&mut text_layout::ReleasedTextMap>,
     cur_epoch: u64,
     scale: f32,
-) {
+) -> bool {
+    let mut any_kept = false;
     if let Some(indices) = text_nodes {
         for &i in indices {
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
-                super::reflow::relayout_text_node(taffy, text, nodes, i, old_local, old_inset, cur_epoch, scale);
+                any_kept |= super::reflow::relayout_text_node(
+                    taffy, text, nodes, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                );
             }
         }
     } else {
         for i in 0..nodes.len() {
             if nodes[i].has_text() {
                 let (old_local, old_inset) = prev.get(i).copied().unwrap_or((MRect::ZERO, [0.0; 4]));
-                super::reflow::relayout_text_node(taffy, text, nodes, i, old_local, old_inset, cur_epoch, scale);
+                any_kept |= super::reflow::relayout_text_node(
+                    taffy, text, nodes, i, old_local, old_inset, released_text.as_deref_mut(), cur_epoch, scale,
+                );
             }
         }
     }
+    any_kept
 }
 
 /// Resets `aspect_fit` nodes and marks text nodes dirty for a font-epoch retry pass, merging the
@@ -335,3 +407,7 @@ pub(super) fn reset_aspect_fit_and_mark_text_dirty(
 #[cfg(test)]
 #[path = "indices_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "text_reuse_tests.rs"]
+mod text_reuse_tests;
