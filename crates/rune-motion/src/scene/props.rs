@@ -53,6 +53,16 @@ impl Scene {
         }
     }
 
+    /// Sets a property immediately, cancelling any in-flight motion even when it is already
+    /// heading toward `value` (unlike [`Self::set`], which lets an in-flight track finish).
+    pub fn snap<T: Animatable>(&mut self, id: NodeId, prop: Prop<T>, value: T) {
+        if let Some(i) = self.slot(id)
+            && !self.at_base(i, prop, value)
+        {
+            self.track_set(i, prop, value);
+        }
+    }
+
     /// The property's presented value (last frame), falling back to the node's base value.
     pub fn get<T: Animatable>(&self, id: NodeId, prop: Prop<T>) -> Option<T> {
         let i = self.slot(id)?;

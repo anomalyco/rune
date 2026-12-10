@@ -513,6 +513,7 @@ impl RuntimeCore {
                     self.set_or_anim(id, prop::OPACITY, nodes[i].vis.opacity, spring_l, quiet);
                 }
             }
+            if old.is_some_and(|o| !self.tree.nodes[o].is_moved_stub() && self.tree.nodes[o].vis.origin != nodes[i].vis.origin) { exits::cancel_origin_springs(&mut self.scene, id); }
             let rest_base_quiet = (lands && !riding) || hidden_snap || !was_present || was_exiting;
             let rest_quiet = rest_base_quiet || self.reduced_motion;
             let shift = nodes[i].vis.offset;

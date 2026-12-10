@@ -1,0 +1,1 @@
+- Removing a `Live` binding (`live_offset`, `live_scale`, `live_opacity`, `live_rotation`, `live_rotate_y`, `live_blur`), calling `Live::snap`, or changing `El::origin` mid-flight now snaps and cancels any in-flight spring track on that property rather than leaving an orphaned spring running toward its default.
