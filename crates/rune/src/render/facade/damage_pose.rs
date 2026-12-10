@@ -95,6 +95,10 @@ impl Renderer {
         self.core.effects_unchanged();
     }
 
+    #[cfg_attr(
+        not(any(test, all(unix, not(target_vendor = "apple"), not(target_os = "android")))),
+        allow(dead_code)
+    )]
     #[inline]
     pub(crate) fn redraws_in_place(&self, slots: bool) -> Result<(), &'static str> {
         self.core.redraws_in_place(slots)
