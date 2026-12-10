@@ -119,7 +119,7 @@ pub(crate) fn slow_spans(s: &Slow) -> Vec<Value> {
         kv("rune.route", s.route.as_ref().into()),
         kv("rune.control", s.control.as_ref().into()),
         kv("rune.action", s.action.into()),
-        kv("rune.signature", format!("{} {} {}", s.route, s.control, s.action).into()),
+        kv("rune.signature", [&*s.route, " ", &*s.control, " ", s.action].concat().into()),
         kv("rune.input_to_present_ms", ms(s.arrived, s.present).into()),
         kv("rune.work_ms", ms(s.frame_start, s.submitted).into()),
         kv("rune.nodes", (s.nodes as u64).into()),

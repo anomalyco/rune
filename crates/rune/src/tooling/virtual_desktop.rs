@@ -553,14 +553,14 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             if e.kind.is_down() { drag_target = None; }
             let (x, y) = match &e.pos {
                 Pos::Xy(x, y) => (*x, *y),
-                Pos::Key(key) => desk.find(key).ok_or_else(|| StartError::Headless(format!("script: no element with key {key:?} in a visible window")))?,
+                Pos::Key(key) => desk.find(key).ok_or_else(|| no_element(key))?,
                 Pos::Rel(_, _) if e.kind.at_pointer() => desk.pointer().unwrap_or((0.0, 0.0)),
                 Pos::Rel(dx, dy) => (last_down.0 + dx, last_down.1 + dy),
                 Pos::Toward(key, f) => {
                     let target = match drag_target {
                         Some(pt) => pt,
                         None => {
-                            let pt = desk.find(key).ok_or_else(|| StartError::Headless(format!("script: no element with key {key:?} in a visible window")))?;
+                            let pt = desk.find(key).ok_or_else(|| no_element(key))?;
                             *drag_target.insert(pt)
                         }
                     };
@@ -740,9 +740,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             let at_snap = k == snap_frame;
             let has_extra = tree_frames.iter().any(|&(f, _)| f == k);
             if at_snap || has_extra {
-                let Some(sel) = selected else {
-                    return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
-                };
+                let Some(sel) = selected else { return Err(no_window(args.window.as_deref())) };
                 let mut tree = desk.members[sel].tree(real_t);
                 tree["windows"] = (0..desk.members.len()).map(|i| {
                     let f = desk.snapshot(i, real_t);
@@ -762,9 +760,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
             }
         }
     }
-    if args.window.is_some() && selected.is_none() {
-        return Err(StartError::Headless(format!("no window {:?}; use --list-windows", args.window.as_deref().unwrap_or(""))));
-    }
+    if args.window.is_some() && selected.is_none() { return Err(no_window(args.window.as_deref())); }
     for (shot, px) in readback.try_finish(&gpu.device).map_err(StartError::Headless)? { deliver(shot, px)?; }
     for m in &mut desk.members { m.flush_interaction(); }
     drop(deliver);
@@ -783,6 +779,9 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     }
     Ok(())
 }
+
+#[cold] #[inline(never)] fn no_element(key: &str) -> StartError { StartError::Headless(format!("script: no element with key {key:?} in a visible window")) }
+#[cold] #[inline(never)] fn no_window(window: Option<&str>) -> StartError { StartError::Headless(format!("no window {:?}; use --list-windows", window.unwrap_or(""))) }
 
 /// Sends a shortcut or menu pick to the key window's app, else the first other app that knows it.
 fn fire<E>(desk: &Desk, f: impl Fn(&dyn Member) -> Result<(), E>) -> Result<(), E> {

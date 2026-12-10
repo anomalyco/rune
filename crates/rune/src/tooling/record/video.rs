@@ -54,7 +54,7 @@ pub(crate) fn parse_video_codec(v: &str) -> Result<VideoCodec, String> {
     } else if s.eq_ignore_ascii_case("hevc") || s.eq_ignore_ascii_case("h265") {
         Ok(VideoCodec::Hevc)
     } else {
-        Err(format!("--codec is h264 or hevc: {v}"))
+        Err(["--codec is h264 or hevc: ", v].concat())
     }
 }
 
@@ -68,7 +68,7 @@ pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
     } else if s.eq_ignore_ascii_case("4444xq") || s.eq_ignore_ascii_case("4444-xq") {
         Ok(ProResProfile::ProRes4444Xq)
     } else {
-        Err(format!("--prores is 4444, 4444xq or 422hq: {v}"))
+        Err(["--prores is 4444, 4444xq or 422hq: ", v].concat())
     }
 }
 
@@ -77,14 +77,26 @@ pub(crate) fn parse_prores_profile(v: &str) -> Result<ProResProfile, String> {
 pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
     let s = v.trim();
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("--crf must be an integer in 0..=63: {v}"));
+        return Err(bad_crf(v));
     }
     let n = s
         .parse::<u8>()
         .ok()
         .filter(|&n| n <= 63)
-        .ok_or_else(|| format!("--crf must be an integer in 0..=63: {v}"))?;
+        .ok_or_else(|| bad_crf(v))?;
     Ok(n)
+}
+
+#[cold]
+#[inline(never)]
+fn bad_crf(v: &str) -> String {
+    ["--crf must be an integer in 0..=63: ", v].concat()
+}
+
+#[cold]
+#[inline(never)]
+fn bad_bitrate(v: &str) -> String {
+    ["--bitrate must be a positive rate such as 20M or 8000k: ", v].concat()
 }
 
 /// Parses and canonicalizes `--bitrate RATE` (`<number>[k|K|m|M|g|G]`, strictly positive and
@@ -95,7 +107,7 @@ pub(crate) fn parse_crf(v: &str) -> Result<u8, String> {
 pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
     let s = v.trim();
     if s.is_empty() || s.len() > 32 || !s.is_ascii() {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     let bytes = s.as_bytes();
     let (num, unit) = match *bytes.last().unwrap() {
@@ -110,13 +122,19 @@ pub(crate) fn parse_bitrate(v: &str) -> Result<String, String> {
         || num.bytes().filter(|&b| b == b'.').count() > 1
         || !num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
     {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     if !num.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) {
-        return Err(format!("--bitrate must be a positive rate such as 20M or 8000k: {v}"));
+        return Err(bad_bitrate(v));
     }
     Ok(match unit {
-        Some(u) => format!("{num}{u}"),
+        Some(u) => {
+            // `u` is one ASCII byte (`k`, `M` or `G`).
+            let mut rate = String::with_capacity(num.len() + 1);
+            rate.push_str(num);
+            rate.push(u);
+            rate
+        }
         None => num.to_owned(),
     })
 }

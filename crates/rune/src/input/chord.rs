@@ -289,6 +289,14 @@ impl FromStr for Chord {
     }
 }
 
+/// Panics, at the app's line, on a keybind literal that doesn't parse.
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn bad_literal(e: &ChordError) -> ! {
+    panic!("{e}")
+}
+
 /// A command's chords: any of several alternatives ("mod+t, mod+n"), with other chords on
 /// some platforms. `Keybind::new("mod+b").on(KeyPlatform::Windows, "alt+home")` is ⌘B on
 /// macOS, Ctrl+B on Linux and Alt+Home on Windows. "" and "none" bind nothing.
@@ -303,13 +311,22 @@ impl Keybind {
     /// input (a settings file) with `str::parse` instead.
     #[track_caller]
     pub fn new(spec: &str) -> Self {
-        spec.parse().unwrap_or_else(|e| panic!("{e}"))
+        // A `match`, not `unwrap_or_else`: a closure would drop `#[track_caller]` and report
+        // this line instead of the caller's.
+        match spec.parse::<Self>() {
+            Ok(keybind) => keybind,
+            Err(e) => bad_literal(&e),
+        }
     }
 
     /// These chords instead on `platform`. Panics if `spec` doesn't parse, as `new` does.
     #[track_caller]
     pub fn on(self, platform: KeyPlatform, spec: &str) -> Self {
-        self.on_chords(platform, &parse_list(spec).unwrap_or_else(|e| panic!("{e}")))
+        let chords = match parse_list(spec) {
+            Ok(chords) => chords,
+            Err(e) => bad_literal(&e),
+        };
+        self.on_chords(platform, &chords)
     }
 
     /// `chords` instead on `platform`: `on` for chords built as data.

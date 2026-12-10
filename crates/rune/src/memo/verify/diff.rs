@@ -53,7 +53,7 @@ fn opt_rc_eq<T: ?Sized>(a: &Option<Rc<T>>, b: &Option<Rc<T>>) -> bool {
 fn snippet(s: &str) -> String {
     const MAX: usize = 48;
     match s.char_indices().nth(MAX) {
-        Some((at, _)) => format!("{:?}", format!("{}…", &s[..at])),
+        Some((at, _)) => format!("{:?}", [&s[..at], "…"].concat()),
         None => format!("{s:?}"),
     }
 }
@@ -64,7 +64,7 @@ fn diff(path: &str, kind: &'static str, detail: Option<String>) -> MemoDiff {
 
 pub(super) fn diff_el(reused: &El, fresh: &El) -> Option<MemoDiff> {
     let root_path = match reused.key.as_deref().or_else(|| fresh.key.as_deref()) {
-        Some(k) => format!("/{k}"),
+        Some(k) => ["/", k].concat(),
         None => "/#0".to_owned(),
     };
     diff_el_at(reused, fresh, &root_path)
@@ -118,7 +118,7 @@ fn diff_el_at(a: &El, b: &El, path: &str) -> Option<MemoDiff> {
             (None, None) => return None,
             (Some(ea), Some(eb)) => {
                 let child_path = match ea.key.as_deref().or_else(|| eb.key.as_deref()) {
-                    Some(k) => format!("{path}/{k}"),
+                    Some(k) => [path, "/", k].concat(),
                     None => format!("{path}/#{idx}"),
                 };
                 if let Some(d) = diff_el_at(ea, eb, &child_path) {
