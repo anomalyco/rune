@@ -557,7 +557,8 @@ pub(crate) fn with_pill_colors(spans: &[Span], pills: &[PillChip]) -> Vec<Span> 
     if pills.iter().all(|p| p.fg.is_none()) {
         return crate::text::flatten_spans(spans);
     }
-    let mut all = spans.to_vec();
+    let mut all = Vec::with_capacity(spans.len() + pills.len());
+    all.extend_from_slice(spans);
     all.extend(pills.iter().filter_map(|p| Some(Span { start: p.start, end: p.end, color: Some(p.fg?), ..Span::default() })));
     crate::text::flatten_spans(&all)
 }

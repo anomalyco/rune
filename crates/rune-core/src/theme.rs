@@ -118,13 +118,13 @@ impl Theme {
     pub fn from_value(v: &Value, dark: bool) -> Result<Theme, String> {
         let palette = v.get("palette").and_then(Value::as_object);
         let mode = if dark { "dark" } else { "light" };
-        let tokens = v.get(mode).and_then(Value::as_object).ok_or(format!("theme: no \"{mode}\" section"))?;
+        let tokens = v.get(mode).and_then(Value::as_object).ok_or_else(|| format!("theme: no \"{mode}\" section"))?;
         let resolve = |val: &str| -> Result<Color, String> {
             if let Some(c) = hex(val) {
                 return Ok(c);
             }
-            let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or(format!("theme: unknown colour {val:?}"))?;
-            hex(p).ok_or(format!("theme: bad hex {p:?} for {val:?}"))
+            let p = palette.and_then(|p| p.get(val)).and_then(Value::as_str).ok_or_else(|| format!("theme: unknown colour {val:?}"))?;
+            hex(p).ok_or_else(|| format!("theme: bad hex {p:?} for {val:?}"))
         };
         let mut colors = HashMap::with_capacity_and_hasher(
             tokens.len() + palette.map_or(0, serde_json::Map::len),

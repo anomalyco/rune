@@ -164,9 +164,10 @@ pub(in crate::a11y) fn in_tree(view: SemanticView<'_>, j: usize) -> bool {
 /// `RUNE_A11Y_WARN=0` silences it.
 #[cfg(debug_assertions)]
 pub(crate) fn warn_nameless(view: SemanticView<'_>) {
-    use std::{collections::HashSet, sync::{Mutex, OnceLock}};
+    use std::sync::{Mutex, OnceLock};
     static ON: OnceLock<bool> = OnceLock::new();
-    static WARNED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+    // Fx-hashed: keys are the app's own element paths (trusted), not external input.
+    static WARNED: Mutex<Option<rustc_hash::FxHashSet<String>>> = Mutex::new(None);
     if !*ON.get_or_init(|| std::env::var_os("RUNE_A11Y_WARN").is_none_or(|v| v != "0")) { return; }
     let rels = Relations::lazy();
     let nodes = view.nodes();
