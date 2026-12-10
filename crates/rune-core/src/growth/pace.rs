@@ -56,13 +56,13 @@ pub(crate) enum Pace {
     /// Climbing on the arrival rate: from a row's first streaming frame until it rests off the
     /// stream. `ended` counts the seconds since the stream stopped feeding it, and `restart`
     /// says this climb is the first word after a pause (see [`pace::RESTART_AFTER`]).
-    Climbing { ended: f32, restart: f32, active: f32 },
+    Climbing { ended: f32, restart: f32, active: f32, superseded: bool },
 }
 
 impl GrowTrack {
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
-    pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, carrying_tail: bool) {
-        let Pace::Climbing { ended, restart, active } = &mut self.pace else { return };
+    pub(super) fn climb(&mut self, dt: f32, edge: &StreamEdge, superseded: bool) {
+        let Pace::Climbing { ended, restart, active, superseded: sup } = &mut self.pace else { return };
         // 1. Startup-unbiased 2-pole arrival rate filter (unit DC gain, 0 pt/s step on retarget).
         if self.streaming {
             *active = (*active + dt).min(10.0);
@@ -71,12 +71,13 @@ impl GrowTrack {
         self.raw_rate *= (-dt / pace::TAU_RATE).exp();
         let unbiased_raw = self.raw_rate / bias.max(0.24);
         self.rate += (unbiased_raw - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
-        // 2. C^1 smoothstep landing blend once streaming finishes; hand off faster when a new row
-        // has already mounted below this one (`!carrying_tail`).
+        // 2. C^1 smoothstep landing blend once streaming finishes; hand off faster when a newly
+        // mounted zero-height successor row is waiting below this one (`superseded`).
         *ended = if self.streaming { 0.0 } else { *ended + dt };
         let boost = (*restart / pace::RESTART_DECAY).clamp(0.0, 1.0);
         *restart = (*restart - dt).max(0.0);
-        let superseded = !self.streaming && !carrying_tail;
+        let superseded = !self.streaming && superseded;
+        *sup = superseded;
         let ramp = if superseded { 0.016 } else { pace::LAND_RAMP };
         let u = (*ended / ramp).clamp(0.0, 1.0);
         let lambda = u * u * (3.0 - 2.0 * u);
@@ -112,10 +113,12 @@ impl GrowTrack {
         let beta = (a_stop * a_stop) / j_brake;
         let rc = self.rate.min(pace::V_MAX);
         let s_env = (rc * rc) / (2.0 * a_stop) + (rc * a_stop) / (2.0 * j_brake);
-        // 4. Rate-adaptive cushion C_eff(r, lambda); honors `edge_trail`, with C_0(0) = 0.
+        // 4. Rate-adaptive cushion C_eff(r, lambda); honors `edge_trail`, with C_0(0) = 0, and
+        // caps trailing lag on short 1-line blocks (`< 24 pt`) while preserving `18–24 pt` on 2+ lines.
         let c_base = if edge_trail > 0.0 { edge_trail } else { pace::C_BASE };
         let c_cap = pace::C_CAP.max(c_base * 1.6);
-        let c0 = (c_base * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(c_cap);
+        let short_cap = (self.target - 16.0).max(self.target * 0.25);
+        let c0 = (c_base * (rc / (rc + pace::R_0)) + pace::K_ENV * s_env).min(c_cap).min(short_cap);
         let c_eff = c0 * (1.0 - lambda);
         let v_ff = rc * (1.0 - lambda);
         // 5. Lookahead zero-overshoot velocity reference with overdamped terminal approach.
@@ -140,15 +143,17 @@ impl GrowTrack {
         } else {
             v_parab
         };
+        let short_pull = 1.0 - ((self.target - 22.0) / 18.0).clamp(0.0, 1.0);
         let k_p_max = if edge_trail > 0.0 { pace::K_P_TRAIL } else { pace::K_P_STREAM };
-        let k_floor = 2.0 + (k_p_max - 2.0) * boost;
+        let k_floor = 2.0 + (k_p_max - 2.0) * boost.max(short_pull);
         let idle_pull = 1.0 - (rc / 18.0).clamp(0.0, 1.0);
-        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull;
+        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull + 3.0 * short_pull;
+        let creep_ceil = creep_floor.max(4.0 + 8.0 * short_pull);
         let k_stream = (rc / 5.0).clamp(k_floor, k_p_max);
         let v_stream = if rem >= c_eff {
             v_ff + k_stream * (rem - c_eff)
         } else {
-            let creep = (v_ff / c_eff.max(1e-3)).clamp(creep_floor, creep_floor.max(4.0));
+            let creep = (v_ff / c_eff.max(1e-3)).clamp(creep_floor, creep_ceil);
             creep * rem
         };
         let v_land = if superseded {

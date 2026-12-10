@@ -65,13 +65,15 @@ impl LinkFx {
             for (bb, line) in bs {
                 let (bx0, bx1) = (bb.x0 as f32, bb.x1 as f32);
                 let (x0, w) = (origin[0] + bx0, (bb.x1 - bb.x0) as f32);
+                let l = layout.get(line);
+                let byte = l.as_ref().map_or(b, |l| (l.text_range().end as u32).min(b)).saturating_sub(1);
                 if p.bg.is_some() || p.ring.is_some() {
                     let pad = bg_pad * s;
                     let (mut y0, mut y1) = ((origin[1] + bb.y0 as f32).round(), (origin[1] + bb.y1 as f32).round());
-                    if let Some(l) = layout.get(line) {
+                    if let Some(l) = &l {
                         let span_y = match line_metrics.as_mut() {
-                            Some(cache) => cache.metrics(&l, line, a, b, (bx0, bx1)),
-                            None => scan_line_metrics(&l, a, b, (bx0, bx1)),
+                            Some(cache) => cache.metrics(l, line, a, b, (bx0, bx1)),
+                            None => scan_line_metrics(l, a, b, (bx0, bx1)),
                         };
                         if let Some((ry0, ry1)) = span_y {
                             y0 = (origin[1] + ry0 - 1.0 * s).round();
@@ -80,7 +82,6 @@ impl LinkFx {
                     }
                     let rect = [x0 - pad, y0, w + 2.0 * pad, y1 - y0];
                     let ring = p.ring.map(|(c, rw)| (c, rw * s));
-                    let byte = b.saturating_sub(1);
                     if total_bg > 1 {
                         let idx = bg_index.get_or_insert_with(|| BgIndex::build(out, (y1 - y0).max(24.0 * s)));
                         idx.apply(out, rect, p, ring, has_rings, s, byte);
@@ -88,15 +89,15 @@ impl LinkFx {
                         apply_bg_single(out, rect, p, ring, has_rings, s, byte);
                     }
                 }
-                if let (Some(c), Some(l)) = (p.underline, layout.get(line)) {
+                if let (Some(c), Some(l)) = (p.underline, &l) {
                     let line_base = l.metrics().baseline;
-                    let shifted = shifted_baselines.entry(line).or_insert_with(|| collect_shifted_baselines(&l, line_base));
+                    let shifted = shifted_baselines.entry(line).or_insert_with(|| collect_shifted_baselines(l, line_base));
                     let run_base = dominant_baseline(shifted, line_base, bx0, bx1);
                     let y = (origin[1] + run_base + 2.0 * s).round();
                     let end = *line_ends.entry(line).or_insert_with(|| {
                         #[cfg(test)]
-                        count_link_line_end_visits(&l);
-                        crate::text::line_end(&l)
+                        count_link_line_end_visits(l);
+                        crate::text::line_end(l)
                     });
                     let (x0, x1) = crate::text::underline_edges_with_end(end, origin[0], bb.x0 as f32, bb.x1 as f32);
                     let w = x1 - x0;
@@ -115,7 +116,7 @@ impl LinkFx {
                         out[idx].color = c;
                     } else {
                         let idx = out.len();
-                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, corners: None, pattern: None, byte: b.saturating_sub(1) });
+                        out.push(PaintedDeco { deco: Deco { rect: [x0, y, w, s.max(1.0)], color: c, radius: 0.0 }, ring: None, corners: None, pattern: None, byte });
                         if let Some(index) = ul_index.as_mut() {
                             index.insert(idx, &out[idx]);
                         }

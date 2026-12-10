@@ -75,7 +75,7 @@ impl GrowthRun {
     fn step(&mut self, steps: crate::growth::Substeps, spring: rune_motion::Spring, edge: &crate::growth::StreamEdge, grows: &mut HashMap<NodeId, GrowTrack>) -> f32 {
         let GrowthRun::Formed { rows, extents, track, .. } = self else { return 0.0 };
         for dt in steps {
-            track.step_by(dt, spring, edge, false);
+            track.step_by(dt, spring, edge, false, false);
         }
         let (mut left, mut grown) = (track.h, 0.0);
         for (id, &extent) in rows.iter().zip(&*extents) {

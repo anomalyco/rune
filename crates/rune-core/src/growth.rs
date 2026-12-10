@@ -492,6 +492,19 @@ impl GrowTrack {
         matches!(self.pace, Pace::Climbing { .. })
     }
 
+    /// Whether a finished streaming climb is handing off to a waiting zero-height row below it.
+    #[doc(hidden)]
+    pub fn superseded(&self) -> bool {
+        matches!(self.pace, Pace::Climbing { superseded: true, .. })
+    }
+
+    #[doc(hidden)]
+    pub fn set_superseded(&mut self, superseded: bool) {
+        if let Pace::Climbing { superseded: s, .. } = &mut self.pace {
+            *s = !self.streaming && superseded;
+        }
+    }
+
     /// What a shut fold held has left: let go of its lift and of the shut flag that kept it.
     #[doc(hidden)]
     pub fn forget_folded(&mut self) {
@@ -556,9 +569,12 @@ impl GrowTrack {
         self.whole = whole;
         if streaming {
             // `paced |= streaming`: a row already off its stream climbs again from where it was.
-            if self.pace == Pace::Rest {
-                let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0 };
+            match &mut self.pace {
+                Pace::Rest => {
+                    let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
+                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, superseded: false };
+                }
+                Pace::Climbing { superseded, .. } => *superseded = false,
             }
         }
         let glide = glide.filter(|_| !streaming);
@@ -576,13 +592,14 @@ impl GrowTrack {
 
     /// Advance one fixed substep.
     pub fn step(&mut self, spring: Spring, edge: &StreamEdge, carrying_tail: bool) {
-        self.step_by(SUBSTEP, spring, edge, carrying_tail);
+        self.step_by(SUBSTEP, spring, edge, carrying_tail, false);
     }
 
     /// [`Self::step`] for `dt` seconds, at most a `SUBSTEP`.
     #[doc(hidden)]
-    pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool) {
+    pub fn step_by(&mut self, dt: f32, spring: Spring, edge: &StreamEdge, carrying_tail: bool, superseded: bool) {
         let prev_h = self.h;
+        self.set_superseded(superseded);
         let spring = spring.with_duration(spring.duration.max(self.duration) * edge.duration.max(0.05));
         let aim = self.stage.aim(self.target);
         let rem = aim - self.h;
@@ -615,7 +632,7 @@ impl GrowTrack {
             // pause from a steady stream's next word; a retarget at rest clears it.
             if self.paced() { self.age += dt; }
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
-            self.climb(dt, edge, carrying_tail);
+            self.climb(dt, edge, superseded);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
             // Window-wider rewrap shrank target below h: reset streaming acceleration and fall through.
             self.a = 0.0;
@@ -722,11 +739,14 @@ impl GrowTrack {
             self.rate += (self.raw_rate - self.rate) * (1.0 - (-dt / pace::TAU_SMOOTH).exp());
         }
         if !self.moving() {
-            if !self.stage.is_set() {
-                self.h = self.target;
-                self.v = 0.0;
-                self.a = 0.0;
+            if self.stage.is_set() {
+                self.restore += self.lift();
+                self.lift = Lift::None;
+                self.stage = Stage::Free;
             }
+            self.h = self.target;
+            self.v = 0.0;
+            self.a = 0.0;
             // A glide that shut keeps its contents lifted until what it folded away has left.
             if !self.shut() { self.lift = Lift::None; }
             if !self.streaming {

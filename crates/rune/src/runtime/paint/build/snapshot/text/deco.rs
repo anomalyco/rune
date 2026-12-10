@@ -196,6 +196,7 @@ impl RuntimeCore {
             let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
             let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             let from = self.paint.deco_scratch.len();
+            let icons_from = self.paint.pill_icons_scratch.len();
             crate::text::pill_chips_with_images_in_lines(
                 layout, lines.clone(), pills, spec.style.size, s, d_origin, pill_bg,
                 &mut self.paint.deco_scratch, &mut self.paint.pill_icons_scratch, &mut self.paint.pill_images_scratch,
@@ -222,6 +223,9 @@ impl RuntimeCore {
             if !piece.is_whole() {
                 for d in &mut self.paint.deco_scratch[from..] {
                     d.byte = piece.content(d.byte as usize) as u32;
+                }
+                for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
+                    pi.start = piece.content(pi.start as usize) as u32;
                 }
             }
             if !pills.is_empty() {
@@ -382,7 +386,11 @@ impl RuntimeCore {
             let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pi.start, node_time));
             if icon_o <= 0.0005 { continue; }
             let tint = (kind != crate::text::IconKind::Color).then(|| scale_color_alpha(fg, icon_o));
+            let wrap_a = tint.is_none() && icon_o < 0.9999;
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if wrap_a {
+                    rec.push(PaintCommand::PushOpacityGroup(icon_o.clamp(0.0, 1.0)));
+                }
                 rec.push(PaintCommand::Icon {
                     rect: xywh_pt([at[0], at[1], drawn, drawn], inv_s),
                     name: std::borrow::Cow::Borrowed(pi.icon.name),
@@ -391,6 +399,9 @@ impl RuntimeCore {
                     tint,
                     rotation: 0.0,
                 });
+                if wrap_a {
+                    rec.push(PaintCommand::Pop);
+                }
             }
         }
         self.paint.pill_icons_scratch.clear();
@@ -455,8 +466,14 @@ impl RuntimeCore {
             let fg = pill.fg.unwrap_or(color);
             if drawn[0] <= 1e-4 { continue; }
             let kind = self.text.icon_kind(icon);
-            let tint = (kind != crate::text::IconKind::Color).then(|| scale_color_alpha(fg, o));
+            let icon_o = o * reveal.map_or(1.0, |fade_rev| fade_rev.alpha(pill.start, node_time));
+            if icon_o <= 0.0005 { continue; }
+            let tint = (kind != crate::text::IconKind::Color).then(|| scale_color_alpha(fg, icon_o));
+            let wrap_a = tint.is_none() && icon_o < 0.9999;
             if let Some(rec) = self.paint.fast.snapshot.as_deref_mut() {
+                if wrap_a {
+                    rec.push(PaintCommand::PushOpacityGroup(icon_o.clamp(0.0, 1.0)));
+                }
                 rec.push(PaintCommand::Icon {
                     rect: xywh_pt([at[0], at[1], drawn[0], drawn[0]], inv_s),
                     name: std::borrow::Cow::Borrowed(icon.name),
@@ -465,6 +482,9 @@ impl RuntimeCore {
                     tint,
                     rotation: 0.0,
                 });
+                if wrap_a {
+                    rec.push(PaintCommand::Pop);
+                }
             }
         }
         self.paint.bare_all_scratch.clear();

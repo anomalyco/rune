@@ -84,6 +84,7 @@ impl RuntimeCore {
             let drawn_pills = n.elided.map(|e| e.pills(&pills_here));
             let pills = drawn_pills.as_deref().unwrap_or(&pills_here);
             let from = self.paint.deco_scratch.len();
+            let icons_from = self.paint.pill_icons_scratch.len();
             crate::text::pill_chips_with_images_in_lines(
                 layout,
                 lines.clone(),
@@ -114,6 +115,9 @@ impl RuntimeCore {
             if !piece.is_whole() {
                 for d in &mut self.paint.deco_scratch[from..] {
                     d.byte = piece.content(d.byte as usize) as u32;
+                }
+                for pi in &mut self.paint.pill_icons_scratch[icons_from..] {
+                    pi.start = piece.content(pi.start as usize) as u32;
                 }
             }
             if !pills.is_empty() {
