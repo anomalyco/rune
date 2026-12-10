@@ -396,3 +396,396 @@ fn by_id_lookahead_and_suffix_population_match_full_map_lookup() {
     );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn retained_capture_root_isolation_fold_unmarks_single_child() {
+    struct IsoState {
+        alpha: f32,
+        tick: u32,
+    }
+    fn view(s: &IsoState, _: &mut Cx<IsoState>) -> El {
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                el().key("iso-root")
+                    .size(140.0, 60.0)
+                    .layer_opacity(s.alpha)
+                    .child(el().key("lone-child").size(100.0, 40.0).fill(ACCENT))
+                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(51))),
+            )
+            .child(text(format!("t={}", s.tick)).key("iso-tick").color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        IsoState { alpha: 0.5, tick: 0 },
+        view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+
+    let _ = rt.frame(0.0);
+    let child_idx = rt
+        .core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("lone-child"))
+        .expect("lone-child");
+    let content0 = rt
+        .present_layer_content(RetainedLayerId(51))
+        .expect("retained iso layer");
+    assert_eq!(
+        content0.instances.len(),
+        1,
+        "isolation layer on capture root must fold into its single child primitive"
+    );
+    assert!(
+        !rt.core().paint.keep.recs[child_idx].keep,
+        "folding capture root isolation layer must unmark and invalidate its single child"
+    );
+
+    rt.set_paint_keep_copies(true);
+    rt.update(|s, _| {
+        s.alpha = 0.25;
+        s.tick += 1;
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let kept_inst = instances_bytes(&rt.core().instances);
+    let kept_retained = instances_bytes(
+        &rt.present_layer_content(RetainedLayerId(51))
+            .expect("retained iso layer frame 1")
+            .instances,
+    );
+    rt.core_mut().build();
+    assert_eq!(kept_inst, instances_bytes(&rt.core().instances));
+    assert_eq!(
+        kept_retained,
+        instances_bytes(
+            &rt.present_layer_content(RetainedLayerId(51))
+                .expect("fresh iso layer")
+                .instances
+        )
+    );
+}
+
+#[test]
+fn moving_keyed_subtree_into_out_of_and_between_retained_layers_stays_strict_exact() {
+    struct MoveState {
+        mode: u8,
+        tick: u32,
+    }
+    fn view(s: &MoveState, _: &mut Cx<MoveState>) -> El {
+        let mover = || {
+            row()
+                .key("mover")
+                .size(120.0, 28.0)
+                .fill(CARD)
+                .on_press(|st: &mut MoveState| st.tick += 1)
+                .help("Moved tooltip")
+                .hit()
+                .child(text("Moving payload").key("mover-txt").color(Color::WHITE))
+        };
+        let mut layer_a = col().key("layer-a").size(140.0, 48.0).fill(BG);
+        let mut layer_b = col().key("layer-b").size(140.0, 48.0).fill(BG);
+        if s.mode == 1 {
+            layer_a = layer_a.child(mover());
+        } else if s.mode == 2 {
+            layer_b = layer_b.child(mover());
+        }
+        let mut root = col()
+            .w_full()
+            .h_full()
+            .gap(6.0)
+            .fill(BG)
+            .child(text(format!("tick-{}", s.tick)).key("ticker").color(Color::WHITE))
+            .child(layer_a.retained_layer(RetainedLayerSpec::new(RetainedLayerId(10))))
+            .child(layer_b.retained_layer(RetainedLayerSpec::new(RetainedLayerId(20))));
+        if s.mode == 0 || s.mode == 3 {
+            root = root.child(mover());
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        MoveState { mode: 0, tick: 0 },
+        view,
+        (220.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    let _ = rt.frame(0.0);
+
+    let sequence = [0u8, 1, 1, 2, 2, 3, 3];
+    for (step, &next_mode) in sequence.iter().enumerate() {
+        let same_container = step == 0 || sequence[step - 1] == next_mode;
+        let copy_mode = step % 2 == 1;
+        rt.set_paint_keep_copies(copy_mode);
+        rt.update(|s, _| {
+            s.mode = next_mode;
+            s.tick += 1;
+        });
+        let _ = rt.frame((step + 1) as f64 / 60.0);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "step {step} mode {next_mode}");
+        if same_container {
+            assert!(
+                rt.paint_keep_last_kept() >= 2,
+                "step {step} staying in mode {next_mode} must keep mover subtree (kept={})",
+                rt.paint_keep_last_kept()
+            );
+        }
+        let kept_inst = instances_bytes(&rt.core().instances);
+        let kept_hits = rt.core().hit.hits.clone();
+        let kept_helps = rt.core().hit.help_hits.clone();
+        let kept_overlays = rt.core().hit.overlay_hits.clone();
+        rt.core_mut().build();
+        assert_eq!(kept_inst, instances_bytes(&rt.core().instances), "step {step} instances");
+        assert_eq!(kept_hits, rt.core().hit.hits, "step {step} hits");
+        assert_eq!(kept_helps, rt.core().hit.help_hits, "step {step} helps");
+        assert_eq!(kept_overlays, rt.core().hit.overlay_hits, "step {step} overlays");
+    }
+}
+
+#[test]
+fn retained_scroll_shift_and_unseen_nowrap_text_stay_strict_exact() {
+    struct ScrollShiftState {
+        pop_max_y: f32,
+        tick: u32,
+    }
+    fn view(s: &ScrollShiftState, _: &mut Cx<ScrollShiftState>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(61)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, s.pop_max_y), 0.0),
+        );
+        let mut list = col().key("shift-list").w_full().gap(4.0).padding(4.0);
+        for i in 0..10u32 {
+            list = list.child(
+                row()
+                    .key(format!("srow-{i}"))
+                    .size(200.0, 26.0)
+                    .fill(CARD)
+                    .on_press(|st: &mut ScrollShiftState| st.tick += 1)
+                    .child(
+                        text(format!("Scroll row #{i}"))
+                            .key(format!("stxt-{i}"))
+                            .font(TextStyle::new(12.0, 400.0))
+                            .color(Color::WHITE),
+                    ),
+            );
+        }
+        list = list.child(
+            el().key("nowrap-box")
+                .size(12.0, 22.0)
+                .child(
+                    text("Very long nowrap text that overflows horizontally beyond its tiny box")
+                        .key("nowrap-txt")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(Color::WHITE)
+                        .line_layouts(vec![crate::text::LineLayout {
+                            first_line_x: 0.0,
+                            wrap_x: 0.0,
+                            nowrap: true,
+                        }]),
+                ),
+        );
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("shift-scroller")
+                    .absolute(8.0, 8.0)
+                    .size(220.0, 120.0)
+                    .fill(BG)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(list)
+                    .retained_layer(spec),
+            )
+            .child(text(format!("t={}", s.tick)).key("shift-tick").color(Color::WHITE))
+    }
+
+    let mut rt = Runtime::new(
+        ScrollShiftState {
+            pop_max_y: 260.0,
+            tick: 0,
+        },
+        view,
+        (260.0, 180.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    let _ = rt.frame(0.0);
+
+    // Frame 1 (strict verify mode): scroll and grow populated range (`cull_rect_px` changes).
+    rt.update(|s, tx| {
+        s.pop_max_y = 600.0;
+        s.tick += 1;
+        tx.scroll_to_y("shift-scroller", 40.0);
+    });
+    let _ = rt.frame(1.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0, "scroll shift strict verify must pass");
+    assert!(rt.paint_keep_last_kept() > 0, "scroll shift inside retained layer must keep rows");
+
+    // Frame 2 (real copy mode): scroll further and expand cull window again, verify bit-exact parity.
+    rt.set_paint_keep_copies(true);
+    rt.update(|s, tx| {
+        s.pop_max_y = 900.0;
+        s.tick += 1;
+        tx.scroll_to_y("shift-scroller", 80.0);
+    });
+    let _ = rt.frame(2.0 / 60.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(rt.paint_keep_last_kept() > 0);
+    let kept_inst = instances_bytes(&rt.core().instances);
+    let kept_content = rt
+        .present_layer_content(RetainedLayerId(61))
+        .expect("retained scroll content")
+        .clone();
+    rt.core_mut().build();
+    let fresh_content = rt
+        .present_layer_content(RetainedLayerId(61))
+        .expect("fresh scroll content");
+    assert_eq!(kept_inst, instances_bytes(&rt.core().instances));
+    assert_eq!(
+        instances_bytes(&kept_content.instances),
+        instances_bytes(&fresh_content.instances)
+    );
+    assert_eq!(kept_content.targets, fresh_content.targets);
+}
+
+#[test]
+fn retained_layer_keeps_gpu_dot_cycle_descendant_and_repaints_on_scroll_shift() {
+    use crate::{Cycle, DotCycle, DotCycleDot};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.2), (1.0, 1.0)];
+    static DOTS: [DotCycleDot; 4] = [
+        DotCycleDot {
+            x: 2.0,
+            y: 2.0,
+            size: 3.0,
+            radius: 0.5,
+            still: 0.5,
+            cycle: Some(Cycle { period: 1.0, phase: 0.0, stops: STOPS, still: 0.5, fps: 30.0 }),
+        },
+        DotCycleDot {
+            x: 10.0,
+            y: 2.0,
+            size: 3.0,
+            radius: 0.5,
+            still: 0.5,
+            cycle: Some(Cycle { period: 1.0, phase: 0.25, stops: STOPS, still: 0.5, fps: 30.0 }),
+        },
+        DotCycleDot {
+            x: 2.0,
+            y: 10.0,
+            size: 3.0,
+            radius: 0.5,
+            still: 0.5,
+            cycle: Some(Cycle { period: 1.0, phase: 0.5, stops: STOPS, still: 0.5, fps: 30.0 }),
+        },
+        DotCycleDot {
+            x: 10.0,
+            y: 10.0,
+            size: 3.0,
+            radius: 0.5,
+            still: 0.5,
+            cycle: None,
+        },
+    ];
+
+    struct DotState {
+        label: String,
+    }
+    fn view(s: &DotState, _: &mut Cx<DotState>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(71)).with_scroll(
+            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 600.0), 0.0),
+        );
+        let dot_row = row()
+            .key("dot-row")
+            .size(200.0, 28.0)
+            .fill(CARD)
+            .child(
+                el().key("dot-spinner")
+                    .size(16.0, 16.0)
+                    .pixel_snap(false)
+                    .dot_cycle(DotCycle {
+                        view: 16.0,
+                        color: ACCENT,
+                        fps: 30.0,
+                        dots: &DOTS,
+                    }),
+            );
+        let list = col()
+            .key("dot-list")
+            .w_full()
+            .gap(6.0)
+            .padding(6.0)
+            .child(dot_row)
+            .child(
+                row()
+                    .key("dot-label-row")
+                    .size(200.0, 28.0)
+                    .fill(CARD)
+                    .child(text(s.label.clone()).key("dot-label").color(Color::WHITE)),
+            )
+            .child(el().key("dot-spacer").size(200.0, 260.0).fill(BG));
+        el().w_full().h_full().fill(BG).child(
+            col()
+                .key("dot-scroller")
+                .absolute(8.0, 8.0)
+                .size(240.0, 120.0)
+                .fill(BG)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list)
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        DotState {
+            label: "frame-0".to_owned(),
+        },
+        view,
+        (280.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_paint_keep_strict(true);
+    let _ = rt.frame(0.0);
+
+    // Frame 1: unshifted keep copies `dot-row` and resamples its GPU dots at the new clock.
+    rt.set_paint_keep_copies(true);
+    rt.update(|s, _| s.label = "frame-1".to_owned());
+    let _ = rt.frame(1.0 / 30.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    assert!(
+        rt.paint_keep_last_kept() >= 2,
+        "unshifted dot-row inside retained layer must copy & resample GPU dots (kept={})",
+        rt.paint_keep_last_kept()
+    );
+    let kept_inst = instances_bytes(&rt.core().instances);
+    let kept_retained = instances_bytes(
+        &rt.present_layer_content(RetainedLayerId(71))
+            .expect("retained dot content")
+            .instances,
+    );
+    rt.core_mut().build();
+    assert_eq!(kept_inst, instances_bytes(&rt.core().instances));
+    assert_eq!(
+        kept_retained,
+        instances_bytes(
+            &rt.present_layer_content(RetainedLayerId(71))
+                .expect("fresh dot content")
+                .instances
+        )
+    );
+
+    // Frame 2: scroll shifts the retained viewport; `dot-row` must repaint fresh so viewport-edge
+    // wake visibility stays exact while matching a full repaint bit-for-bit.
+    rt.update(|_, tx| tx.scroll_to_y("dot-scroller", 30.0));
+    let _ = rt.frame(2.0 / 30.0);
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let shifted_inst = instances_bytes(&rt.core().instances);
+    rt.core_mut().build();
+    assert_eq!(shifted_inst, instances_bytes(&rt.core().instances));
+}

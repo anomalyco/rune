@@ -544,7 +544,7 @@ impl RuntimeCore {
         if r.capture_slot != 0 {
             let sr = self.paint.keep.prev_shift[o];
             let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
-            if !self.retained_keep_can_copy(r, (sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px) { return None; }
+            if !self.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) { return None; }
         }
         let needs_images = plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible);
         let imgs = r.images[0] as usize..r.images[1] as usize;
@@ -679,7 +679,8 @@ impl RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
-                    scan::unmark_after(&mut self.paint.keep, owner, start);
+                    let owner_slot = self.retained_unmark_owner_slot(owner);
+                    scan::unmark_after(&mut self.paint.keep, owner, start, owner_slot);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     self.paint.keep.recs[owner].keep = false;

@@ -230,3 +230,63 @@ fn pool_is_bounded_and_prev_content_hits_live_contents_on_second_frame() {
     assert!(bridge.rest(true));
     assert_eq!(bridge.pooled_instance_arc_count(), 0);
 }
+
+#[test]
+fn pool_enforces_byte_cap_zero_min_cap_and_rejects_oversized_buffers_for_tiny_layers() {
+    let epoch = rune_core::time::now();
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
+    let mut bridge = PresentBridge::new(vp, 1.0, true, false, epoch);
+    let big_id = RetainedLayerId(10);
+
+    // Retire one large 10,000-instance (~1.28 MiB) buffer into the pool.
+    push_pooled_capture(&mut bridge, big_id, 0, 10_000, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.0);
+    push_pooled_capture(&mut bridge, big_id, 1, 10_000, 4, false);
+    let _ = bridge.commit_captures(vp, 1.0, 0.016);
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+
+    // Exact-size `min_cap == 0` must short-circuit without consuming warm pooled capacity.
+    let empty_arc = bridge.take_pooled_instance_arc(0);
+    assert_eq!(empty_arc.capacity(), 0);
+    assert_eq!(bridge.pooled_instance_arc_count(), 1);
+
+    // A tiny 2-instance layer must NOT pin the retired 10,000-instance buffer.
+    let tiny_arc = bridge.take_pooled_instance_arc(2);
+    assert!(
+        tiny_arc.capacity() <= 64,
+        "tiny layer must not pin a 10,000-instance buffer (got cap={})",
+        tiny_arc.capacity()
+    );
+    assert_eq!(
+        bridge.pooled_instance_arc_count(),
+        1,
+        "declined large buffer stays pooled for large sibling layers"
+    );
+
+    // Retiring 6 x 10,000-instance (~7.68 MiB) layers must stay strictly within MAX_POOL_BYTES (4 MiB).
+    for i in 1..=6u64 {
+        push_pooled_capture(&mut bridge, RetainedLayerId(i), i as usize, 10_000, 1, false);
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.032);
+    for i in 1..=6u64 {
+        push_pooled_capture(
+            &mut bridge,
+            RetainedLayerId(i),
+            100 + i as usize,
+            10_000,
+            1,
+            false,
+        );
+    }
+    let _ = bridge.commit_captures(vp, 1.0, 0.048);
+    assert!(
+        bridge.capture_pool.approx_heap_bytes() <= (4 << 20) + 4096,
+        "pool retained bytes ({}) must stay bounded by MAX_POOL_BYTES",
+        bridge.capture_pool.approx_heap_bytes()
+    );
+    assert!(
+        bridge.pooled_instance_arc_count() <= 3,
+        "at most three 1.28 MiB instance buffers fit inside the 4 MiB pool cap (got {})",
+        bridge.pooled_instance_arc_count()
+    );
+}

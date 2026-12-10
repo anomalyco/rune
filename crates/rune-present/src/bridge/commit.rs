@@ -8,9 +8,7 @@ use rune_motion::Vec2;
 use rustc_hash::FxHashMap;
 
 use super::{CapturedLayer, CommittedLayerMeta, Executor, FallbackPose, PresentBridge};
-use crate::content::{
-    LayerContentKey, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
-};
+use crate::content::{LayerContentKey, RetainedLayerContent, RetainedLayerSpec};
 use crate::feedback::{MAX_FEEDBACK_QUEUE, PresenterFeedback, push_feedback_bounded};
 use crate::frame::PresentedFrame;
 use crate::geom::PresentRect;
@@ -184,16 +182,6 @@ impl PresentBridge {
         }
     }
 
-    fn fill_hit_regions(targets: &[RetainedTargetBinding], out: &mut Vec<HitRegion>) {
-        out.clear();
-        out.reserve(targets.len());
-        out.extend(
-            targets
-                .iter()
-                .map(|t| HitRegion::new(t.target, t.generation, t.local_rect)),
-        );
-    }
-
     fn make_layer_desc(
         spec: &RetainedLayerSpec,
         content: &RetainedLayerContent,
@@ -243,7 +231,7 @@ impl PresentBridge {
                         Vec::with_capacity(content.targets.len()),
                     ),
                 };
-            Self::fill_hit_regions(&content.targets, &mut hit_regions);
+            super::pool::fill_hit_regions(&content.targets, &mut hit_regions);
             let desc = Self::make_layer_desc(&spec, &content, generation, hit_regions.clone());
             descs.push(desc);
             if let Some((seq, vel)) = spec.scroll_impulse

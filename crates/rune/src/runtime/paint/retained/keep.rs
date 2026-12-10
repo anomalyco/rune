@@ -13,7 +13,7 @@ use rune_motion::NodeId;
 use rune_paint::Instance;
 use rune_present::POSE_MAX_RETAINED_INSTANCES;
 
-use crate::present::{OpenRetainedCapture, RetainedLayerId};
+use crate::present::{LayerContentKey, OpenRetainedCapture, RetainedLayerId};
 
 use super::super::keep::PaintRec;
 use super::super::state::PaintState;
@@ -31,6 +31,7 @@ const MAX_RETAINED_KEEP_SLOTS: usize = (u8::MAX - 1) as usize;
 struct RetainedKeepSlot {
     layer_id: RetainedLayerId,
     content_idx: usize,
+    content_key: LayerContentKey,
     cull_rect_px: [f32; 4],
     budget_exceeded: bool,
     hits_base: usize,
@@ -150,6 +151,12 @@ fn offset_range(a: [u32; 2], base: usize) -> Range<usize> {
 
 /// Resolves the previous-frame output slices for `was` from either `PaintKeep` (base stream) or
 /// `PresentBridge::contents` + `RetainedKeepState` (retained capture descendant).
+///
+/// # Invariants
+/// For retained records (`was.capture_slot != BASE_CAPTURE_SLOT`), callers must have already
+/// validated `was` via `retained_keep_slot_matches` and `retained_keep_can_copy` in the same
+/// frame so `prev_slots`, `bridge.contents`, and all recorded slice ranges are guaranteed in-bounds.
+#[track_caller]
 pub(in crate::runtime::paint) fn prev_paint_slices<'a>(
     paint: &'a PaintState,
     was: PaintRec,
@@ -295,6 +302,27 @@ impl RuntimeCore {
         (keep, ACTIVE_CAPTURE_SLOT)
     }
 
+    /// Effective `PaintRec::capture_slot` for descendants under a folding layer owned by `owner`.
+    ///
+    /// Capture root `owner` itself stays tagged `BASE_CAPTURE_SLOT` while its children carry
+    /// `ACTIVE_CAPTURE_SLOT`; when `owner`'s own isolation layer folds onto a single child, pass
+    /// `ACTIVE_CAPTURE_SLOT` so `unmark_after` and `unmark_dot_cycles_after` update that child.
+    #[inline]
+    pub(in crate::runtime::paint) fn retained_unmark_owner_slot(&self, owner: usize) -> u8 {
+        if let Some(cap) = self
+            .paint
+            .present
+            .as_deref()
+            .and_then(|p| p.open_capture.as_ref())
+            && cap.node_index == owner
+            && cap.children_active
+            && cap.early_fallback.is_none()
+        {
+            return ACTIVE_CAPTURE_SLOT;
+        }
+        self.paint.keep.recs[owner].capture_slot
+    }
+
     /// Returns `true` when `was_slot` matches the active capture context (both base stream, or both
     /// descendants of the same eligible retained layer with intact `PresentBridge::contents`).
     #[inline]
@@ -328,19 +356,20 @@ impl RuntimeCore {
             && bridge
                 .contents
                 .get(slot.content_idx)
-                .is_some_and(|c| c.layer_id == slot.layer_id)
+                .is_some_and(|c| c.layer_id == slot.layer_id && c.key == slot.content_key)
     }
 
-    /// Verifies slice bounds, instance budget headroom, and cull-window compatibility before
-    /// copying a kept retained descendant `r`.
+    /// Verifies content key, slice bounds, instance budget headroom, `DotCycle` viewport wake
+    /// safety, unseen nowrap-text bounds, and cull-window compatibility before copying retained
+    /// descendant `r` spanning `span = (i, o, end)`.
     pub(in crate::runtime::paint) fn retained_keep_can_copy(
         &self,
         r: PaintRec,
-        any_seen: bool,
-        bounds: [f32; 4],
-        cull: [f32; 4],
-        shift_px: [f32; 2],
+        span: (usize, usize, usize),
+        geom: (bool, [f32; 4], [f32; 4], [f32; 2]),
     ) -> bool {
+        let (i, o, end) = span;
+        let (any_seen, bounds, cull, shift_px) = geom;
         let Some(slot) = self
             .paint
             .keep
@@ -356,7 +385,11 @@ impl RuntimeCore {
         let Some(cap) = bridge.open_capture.as_ref() else {
             return false;
         };
-        let Some(content) = bridge.contents.get(slot.content_idx) else {
+        let Some(content) = bridge
+            .contents
+            .get(slot.content_idx)
+            .filter(|c| c.layer_id == slot.layer_id && c.key == slot.content_key)
+        else {
             return false;
         };
         if r.inst[1] < r.inst[0]
@@ -393,7 +426,33 @@ impl RuntimeCore {
                 return false;
             }
         }
-        if slot.cull_rect_px.map(f32::to_bits) == cap.cull_rect_px.map(f32::to_bits) {
+        let shifted_move = shift_px != [0.0, 0.0];
+        // Inside a scrollable retained capture, `shift::plan` validates against the overscan
+        // `cull_rect_px` (wider than window `vp`), so shifting a `DotCycle` could cross the window
+        // viewport edge without recomputing `loop_vis`/`wakes`; repaint the `DotCycle` row fresh.
+        if shifted_move && !self.paint.keep.prev_dot_cycles.is_empty() {
+            let o_end = o + (end - i);
+            if self
+                .paint
+                .keep
+                .prev_dot_cycles
+                .iter()
+                .any(|kd| kd.node >= o && kd.node < o_end)
+            {
+                return false;
+            }
+        }
+        let cull_same = slot.cull_rect_px.map(f32::to_bits) == cap.cull_rect_px.map(f32::to_bits);
+        // Fresh paint (`build.rs:593`) expands visibility bounds for nowrap/outdented text beyond
+        // `ShiftRec::cull`, so never reuse an unseen text leaf when the cull window or scroll pose
+        // moved.
+        if !any_seen
+            && (!cull_same || shifted_move)
+            && self.tree.nodes[i..end].iter().any(|n| n.text().is_some())
+        {
+            return false;
+        }
+        if cull_same {
             return true;
         }
         let shifted = |b: [f32; 4]| [b[0] + shift_px[0], b[1] + shift_px[1], b[2] + shift_px[0], b[3] + shift_px[1]];
@@ -411,6 +470,7 @@ impl RuntimeCore {
         &mut self,
         cap: &OpenRetainedCapture,
         content_idx: usize,
+        content_key: LayerContentKey,
         starts: [usize; 5],
     ) {
         if !self.paint.keep.recording || self.paint.keep.in_lifted {
@@ -446,6 +506,7 @@ impl RuntimeCore {
         ret.cur_slots.push(RetainedKeepSlot {
             layer_id: cap.spec.id,
             content_idx,
+            content_key,
             cull_rect_px: cap.cull_rect_px,
             budget_exceeded: cap.budget_exceeded,
             hits_base,

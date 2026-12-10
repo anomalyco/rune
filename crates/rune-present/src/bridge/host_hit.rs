@@ -158,7 +158,7 @@ impl PresentBridge {
         self.update_gauge();
     }
 
-    /// Re-composites `frame` straight from the saved `base_instances` and retained `Arc<[Instance]>`
+    /// Re-composites `frame` straight from the saved `base_instances` and retained `Arc<Vec<Instance>>`
     /// slices without running `view()`, layout, or `build()`.
     pub fn recomposite_from_base(
         &mut self,

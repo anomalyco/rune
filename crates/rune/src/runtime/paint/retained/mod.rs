@@ -555,47 +555,52 @@ impl RuntimeCore {
         let help_start = cap.help_start.min(self.hit.help_hits.len());
         let overlay_start = cap.overlay_start.min(self.hit.overlay_hits.len());
         let content_idx = self.paint.eligible_retained_capture_count();
+        let (key, instances, marks) = {
+            let Some(bridge) = self.paint.present.as_deref_mut() else {
+                return;
+            };
+            let inst_len = self.instances.len() - inst_start;
+            let marks_slice = (self.track_marks && self.marks.len() >= inst_start)
+                .then(|| &self.marks[inst_start..]);
+            let reused = bridge
+                .prev_content(cap.spec.id)
+                .filter(|prev| {
+                    prev.content_hash == content_hash
+                        && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
+                        && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
+                })
+                .map(|prev| (prev.key, Arc::clone(&prev.instances), prev.marks.clone()));
+            if let Some(hit) = reused {
+                self.instances.truncate(inst_start);
+                if self.track_marks && self.marks.len() > inst_start {
+                    self.marks.truncate(inst_start);
+                }
+                hit
+            } else {
+                let key = bridge.alloc_content_key();
+                let mut inst_arc = bridge.take_pooled_instance_arc(inst_len);
+                Arc::make_mut(&mut inst_arc).extend(self.instances.drain(inst_start..));
+                let marks = if self.track_marks && self.marks.len() >= inst_start {
+                    let mark_len = self.marks.len() - inst_start;
+                    let mut mark_arc = bridge.take_pooled_mark_arc(mark_len);
+                    Arc::make_mut(&mut mark_arc).extend(self.marks.drain(inst_start..));
+                    Some(mark_arc)
+                } else {
+                    None
+                };
+                (key, inst_arc, marks)
+            }
+        };
         self.record_and_rebase_retained_keep(
             &cap,
             content_idx,
+            key,
             [inst_start, hit_start, wheel_start, help_start, overlay_start],
         );
 
         let Some(bridge) = self.paint.present.as_deref_mut() else {
             return;
         };
-        let inst_len = self.instances.len() - inst_start;
-        let marks_slice = (self.track_marks && self.marks.len() >= inst_start)
-            .then(|| &self.marks[inst_start..]);
-        let reused = bridge
-            .prev_content(cap.spec.id)
-            .filter(|prev| {
-                prev.content_hash == content_hash
-                    && instances_bytes_eq(&prev.instances, &self.instances[inst_start..])
-                    && prev.marks.as_deref().map(Vec::as_slice) == marks_slice
-            })
-            .map(|prev| (prev.key, Arc::clone(&prev.instances), prev.marks.clone()));
-        let (key, instances, marks) = if let Some(hit) = reused {
-            self.instances.truncate(inst_start);
-            if self.track_marks && self.marks.len() > inst_start {
-                self.marks.truncate(inst_start);
-            }
-            hit
-        } else {
-            let key = bridge.alloc_content_key();
-            let mut inst_arc = bridge.take_pooled_instance_arc(inst_len);
-            Arc::make_mut(&mut inst_arc).extend(self.instances.drain(inst_start..));
-            let marks = if self.track_marks && self.marks.len() >= inst_start {
-                let mark_len = self.marks.len() - inst_start;
-                let mut mark_arc = bridge.take_pooled_mark_arc(mark_len);
-                Arc::make_mut(&mut mark_arc).extend(self.marks.drain(inst_start..));
-                Some(mark_arc)
-            } else {
-                None
-            };
-            (key, inst_arc, marks)
-        };
-
         let mut targets = bridge.take_pooled_targets(self.hit.hits.len() - hit_start);
         for (node_id, rect) in self.hit.hits.drain(hit_start..) {
             let target = TargetId(node_id.0);
