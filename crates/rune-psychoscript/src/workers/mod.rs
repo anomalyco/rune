@@ -392,7 +392,7 @@ impl Shared {
     /// Drains all queued completions for `generation`, dropping any stale entries outside the lock
     /// and resetting the backing `Vec` capacity.
     pub(crate) fn take_completions_for(&self, generation: u64) -> Vec<QueuedCompletion> {
-        let taken = {
+        let mut taken = {
             let mut q = self
                 .completions
                 .lock()
@@ -403,16 +403,8 @@ impl Shared {
             }
             std::mem::take(&mut q.items)
         };
-        if taken.iter().all(|item| item.generation == generation) {
-            return taken;
-        }
-        let mut live = Vec::with_capacity(taken.len());
-        for item in taken {
-            if item.generation == generation {
-                live.push(item);
-            }
-        }
-        live
+        taken.retain(|item| item.generation == generation);
+        taken
     }
 
     #[cfg(test)]
@@ -701,8 +693,9 @@ static WORKERS: Mutex<(VecDeque<Job>, usize)> = Mutex::new((VecDeque::new(), 0))
 /// cleanly when idle, with panics isolated per job).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn spawn_blocking(job: impl FnOnce() + Send + 'static) {
+    let job: Job = Box::new(job);
     let mut q = WORKERS.lock().unwrap_or_else(PoisonError::into_inner);
-    q.0.push_back(Box::new(job));
+    q.0.push_back(job);
     if q.1 >= MAX_WORKERS {
         return;
     }

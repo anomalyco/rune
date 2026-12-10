@@ -115,7 +115,13 @@ impl FileDiff {
     /// modes, rename/copy and binary lines when present, then each hunk. `git apply` takes it,
     /// and [`parse`] round-trips it cleanly (including paths requiring C-escape quoting).
     pub fn patch(&self) -> String {
-        let mut out = String::new();
+        let cap: usize = 128
+            + self
+                .hunks
+                .iter()
+                .map(|h| 32 + h.lines.iter().map(|l| l.text.len() + 2).sum::<usize>())
+                .sum::<usize>();
+        let mut out = String::with_capacity(cap);
         if self.write_patch(&mut out).is_err() {
             return out;
         }

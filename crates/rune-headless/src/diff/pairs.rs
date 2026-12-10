@@ -70,12 +70,16 @@ pub fn pair_lines(hunks: &mut [Hunk]) {
 /// lines (`iterateOverDiff` pairs a change block's lines by index; `renderDiffWithHighlighter`
 /// marks the word changes of each pair).
 fn push_run(lines: &mut Vec<Line>, run: &mut (Vec<Line>, Vec<Line>)) {
+    if run.0.is_empty() && run.1.is_empty() {
+        return;
+    }
     let blocks = blocks(&run.0, &run.1);
-    let (mut removed, mut added) = (
-        std::mem::take(&mut run.0).into_iter(),
-        std::mem::take(&mut run.1).into_iter(),
-    );
+    let mut removed = run.0.drain(..);
+    let mut added = run.1.drain(..);
     for (d, a) in blocks {
+        if d + a == 0 {
+            continue;
+        }
         let start = lines.len();
         lines.extend(removed.by_ref().take(d));
         lines.extend(added.by_ref().take(a));
@@ -93,14 +97,14 @@ fn push_run(lines: &mut Vec<Line>, run: &mut (Vec<Line>, Vec<Line>)) {
 /// The blocks a run of `removed` and `added` lines splits into, as `(removed, added)` counts:
 /// the whole run, unless it has more lines on one side and pairing its lines shifted past some
 /// of the longer side's matches better than pairing them in order (`realignChangeBlock`).
-fn blocks(removed: &[Line], added: &[Line]) -> Vec<(usize, usize)> {
+fn blocks(removed: &[Line], added: &[Line]) -> [(usize, usize); 3] {
     let (d, a) = (removed.len(), added.len());
     let (pairs, surplus) = (d.min(a), d.abs_diff(a));
     if pairs == 0
         || surplus == 0
         || pairs.saturating_mul(surplus.saturating_add(1)) > MAX_COMPARISONS
     {
-        return vec![(d, a)];
+        return [(d, a), (0, 0), (0, 0)];
     }
     let (removed, added): (Vec<Vec<u16>>, Vec<Vec<u16>>) = (
         removed.iter().map(stripped).collect(),
@@ -125,14 +129,13 @@ fn blocks(removed: &[Line], added: &[Line]) -> Vec<(usize, usize)> {
     }
     let offset = best.0;
     if offset == 0 {
-        return vec![(d, a)];
+        return [(d, a), (0, 0), (0, 0)];
     }
-    let blocks = if longer_added {
+    if longer_added {
         [(0, offset), (pairs, pairs), (0, a - pairs - offset)]
     } else {
         [(offset, 0), (pairs, pairs), (d - pairs - offset, 0)]
-    };
-    blocks.into_iter().filter(|&(d, a)| d + a > 0).collect()
+    }
 }
 
 /// A line's text without whitespace, in UTF-16 code units, as Pierre compares lines

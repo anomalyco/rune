@@ -30,7 +30,7 @@ type RenderOptionFn = Box<dyn Fn(ComboboxOptionState<'_>) -> El>;
 pub struct ErasedCombobox {
     key: String,
     state: ComboboxState,
-    options: Rc<Vec<ComboboxOption>>,
+    options: Rc<[ComboboxOption]>,
     filter: ComboboxFilter,
     current: Option<String>,
     current_label: Option<String>,
@@ -78,7 +78,7 @@ impl ErasedCombobox {
         Self {
             key,
             state: state.clone(),
-            options: Rc::new(options.to_vec()),
+            options: Rc::from(options),
             filter: ComboboxFilter::BuiltIn,
             current: None,
             current_label: None,

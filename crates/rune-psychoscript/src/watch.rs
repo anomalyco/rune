@@ -43,23 +43,23 @@ enum WatchEffect {
 }
 
 impl WatchSlot {
-    fn step(&mut self, event: WatchEvent) -> WatchEffect {
+    fn step(&mut self, event: WatchEvent) -> (WatchEffect, WatchSlot) {
         match event {
-            WatchEvent::BeginSave => {
-                *self = WatchSlot::Saving;
-                WatchEffect::None
-            }
-            WatchEvent::FinishSave(result) => {
-                *self = WatchSlot::Ready(result);
-                WatchEffect::None
-            }
+            WatchEvent::BeginSave => (
+                WatchEffect::None,
+                std::mem::replace(self, WatchSlot::Saving),
+            ),
+            WatchEvent::FinishSave(result) => (
+                WatchEffect::None,
+                std::mem::replace(self, WatchSlot::Ready(result)),
+            ),
             WatchEvent::Poll => match std::mem::take(self) {
-                WatchSlot::Idle => WatchEffect::None,
+                WatchSlot::Idle => (WatchEffect::None, WatchSlot::Idle),
                 WatchSlot::Saving => {
                     *self = WatchSlot::Saving;
-                    WatchEffect::Prewarm
+                    (WatchEffect::Prewarm, WatchSlot::Idle)
                 }
-                WatchSlot::Ready(result) => WatchEffect::Apply(result),
+                WatchSlot::Ready(result) => (WatchEffect::Apply(result), WatchSlot::Idle),
             },
         }
     }
@@ -133,9 +133,11 @@ impl Script {
                     {
                         continue;
                     }
-                    if let Ok(mut slot) = slot.lock() {
-                        slot.step(WatchEvent::BeginSave);
-                    }
+                    let prev = slot
+                        .lock()
+                        .ok()
+                        .map(|mut s| s.step(WatchEvent::BeginSave).1);
+                    drop(prev);
                     shared.mark();
                     shared.wake();
                     let start = rune::time::now();
@@ -147,9 +149,11 @@ impl Script {
                         last = Some((sources.clone(), Some(compiled.clone())));
                         Ok((sources, compiled, start.elapsed()))
                     });
-                    if let Ok(mut slot) = slot.lock() {
-                        slot.step(WatchEvent::FinishSave(result));
-                    }
+                    let prev = slot
+                        .lock()
+                        .ok()
+                        .map(|mut s| s.step(WatchEvent::FinishSave(result)).1);
+                    drop(prev);
                     shared.mark();
                     shared.wake();
                 }
@@ -198,7 +202,7 @@ pub(crate) fn apply(inner: &Inner) -> bool {
         .watch
         .borrow()
         .as_ref()
-        .and_then(|w| w.ready.lock().ok().map(|mut s| s.step(WatchEvent::Poll)))
+        .and_then(|w| w.ready.lock().ok().map(|mut s| s.step(WatchEvent::Poll).0))
         .unwrap_or(WatchEffect::None);
     match effect {
         WatchEffect::None => false,

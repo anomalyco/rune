@@ -214,17 +214,18 @@ pub fn target_column_slot(widths: &[f32], from: usize, dx: f32) -> usize {
     if widths.is_empty() || from >= widths.len() {
         return from;
     }
+    let from_x: f32 = widths[..from].iter().sum();
+    let dropped = from_x + widths[from] / 2.0 + dx;
     let mut x = 0.0;
-    let middles: Vec<f32> = widths
-        .iter()
-        .map(|w| {
-            let m = x + w / 2.0;
-            x += w;
-            m
-        })
-        .collect();
-    let dropped = middles[from] + dx;
-    middles.iter().enumerate().filter(|&(i, &m)| i != from && m < dropped).count()
+    let mut count = 0;
+    for (i, &w) in widths.iter().enumerate() {
+        let m = x + w / 2.0;
+        x += w;
+        if i != from && m < dropped {
+            count += 1;
+        }
+    }
+    count
 }
 
 /// Returns indices into `declared_ids` ordered by `order` (skipping unknown or duplicate IDs),

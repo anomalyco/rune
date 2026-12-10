@@ -1,5 +1,6 @@
 //! Bounded per-viewport `onScroll` deduplication/coalescing and `virtualList` `scrollToIndex` tracking.
 
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use rune::ScrollPos;
@@ -43,7 +44,7 @@ pub(crate) struct PendingScrollTo {
 pub(crate) struct ScrollState {
     last: FxHashMap<Box<str>, (ScrollSnapshot, u64)>,
     pending: FxHashMap<Box<str>, PendingScroll>,
-    order: Vec<Box<str>>,
+    order: VecDeque<Box<str>>,
     seq: u64,
     last_scroll_to: FxHashMap<String, usize>,
     pending_scroll_to: Vec<PendingScrollTo>,
@@ -84,9 +85,21 @@ impl ScrollState {
                 }
             }
         }
+        fn shrink_deque<T>(deque: &mut VecDeque<T>, min_cap: usize) {
+            if deque.is_empty() {
+                if deque.capacity() > 0 {
+                    deque.shrink_to_fit();
+                }
+            } else {
+                let cap = deque.len().saturating_mul(2).max(min_cap);
+                if deque.capacity() > cap {
+                    deque.shrink_to(cap);
+                }
+            }
+        }
         shrink_map(&mut self.last, 16);
         shrink_map(&mut self.pending, 8);
-        shrink_vec(&mut self.order, 8);
+        shrink_deque(&mut self.order, 8);
         shrink_map(&mut self.last_scroll_to, 8);
         shrink_vec(&mut self.pending_scroll_to, 4);
     }
@@ -164,13 +177,12 @@ impl ScrollState {
             return !unchanged;
         }
         if self.pending.len() >= TRACK_CAP
-            && let Some(oldest) = self.order.first().cloned()
+            && let Some(oldest) = self.order.pop_front()
         {
-            self.order.remove(0);
             self.pending.remove(&oldest);
         }
         let owned: Box<str> = path.into();
-        self.order.push(owned.clone());
+        self.order.push_back(owned.clone());
         self.pending.insert(
             owned,
             PendingScroll {
@@ -189,10 +201,13 @@ impl ScrollState {
         }
         let order = std::mem::take(&mut self.order);
         let mut pending = std::mem::take(&mut self.pending);
-        order
-            .into_iter()
-            .filter_map(|path| pending.remove(&path).map(|item| (path, item)))
-            .collect()
+        let mut out = Vec::with_capacity(order.len().min(pending.len()));
+        for path in order {
+            if let Some(item) = pending.remove(&path) {
+                out.push((path, item));
+            }
+        }
+        out
     }
 
     pub(crate) fn record_last(&mut self, path: Box<str>, snap: ScrollSnapshot) {
