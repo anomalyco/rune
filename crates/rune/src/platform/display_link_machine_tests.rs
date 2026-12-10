@@ -859,3 +859,132 @@ fn stale_coasting_ticks_are_rejected_while_fresh_and_active_ticks_pass() {
     assert!(tick_is_fresh(Duration::from_millis(3), p120, false));
     assert!(!tick_is_fresh(Duration::from_millis(5), p120, false));
 }
+
+#[test]
+fn sustained_60hz_and_120hz_frames_avoid_submit_gap_cliff_while_bursts_and_skips_attribute() {
+    let t0 = crate::time::now();
+    let p60 = Duration::from_nanos(1_000_000_000 / 60); // 16.667 ms
+    let p120 = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms
+
+    // Sustained 14 ms and 15 ms frames on 60 Hz (leaving 2.67 ms and 1.67 ms before next tick)
+    // must hold 60/60 fps without halving to a 30 fps cliff.
+    for work_ms in [14u64, 15] {
+        let mut core = DisplayLinkCore::new(p60);
+        let (draws, waits) = drive_stream(&mut core, t0, p60, Duration::from_millis(work_ms), 60, 0..60, |_, _, _| {});
+        assert_eq!((draws, waits), (60, 0), "{work_ms} ms 60 Hz frames must stay at 60 fps");
+    }
+
+    // Sustained 7 ms frames on 120 Hz (leaving 1.33 ms before next tick) hold 120/120 fps.
+    let mut core120 = DisplayLinkCore::new(p120);
+    let (draws, waits) = drive_stream(&mut core120, t0, p120, Duration::from_millis(7), 120, 0..120, |_, _, _| {});
+    assert_eq!((draws, waits), (120, 0), "7 ms 120 Hz frames must stay at 120 fps");
+
+    // True same-target bursts, stale ticks, and post-idle/overrun bursts still skip with exact attribution.
+    let mut core = DisplayLinkCore::new(p60);
+    assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(core.claim_with_skip(Some(t0 + p60), false, t0), (Opportunity::Tick(t0 + p60), None));
+    core.presented(t0 + Duration::from_millis(2));
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + p60), false, t0 + Duration::from_millis(5)),
+        (Opportunity::Wait, Some(PacingSkip::TargetGap)),
+        "same-target burst must skip as TargetGap"
+    );
+    assert_eq!(
+        core.claim_with_skip(None, true, t0 + Duration::from_millis(6)),
+        (Opportunity::Wait, Some(PacingSkip::Stale)),
+        "stale coasting/active tick must attribute Stale"
+    );
+    assert_eq!(
+        core.claim_with_skip(Some(t0 + Duration::from_millis(5)), false, t0 + Duration::from_millis(6)),
+        (Opportunity::Wait, Some(PacingSkip::Stale)),
+        "past target must attribute Stale"
+    );
+
+    // Burst right after an unpaced idle restart (`Opportunity::Now`) skips as SubmitGap.
+    let mut idle_core = DisplayLinkCore::new(p60);
+    assert_eq!(idle_core.start(), Effects::one(LinkEffect::StartLink));
+    assert_eq!(idle_core.claim_with_skip(None, false, t0), (Opportunity::Now, None));
+    idle_core.presented(t0 + Duration::from_millis(1));
+    assert_eq!(
+        idle_core.claim_with_skip(Some(t0 + p60 * 2), false, t0 + Duration::from_millis(2)),
+        (Opportunity::Wait, Some(PacingSkip::SubmitGap)),
+        "burst <= 2 ms after Opportunity::Now must skip as SubmitGap"
+    );
+
+    // Slot-wake retry re-admits the granted future target once without waiting for the next tick.
+    let mut retry_core = DisplayLinkCore::new(p60);
+    assert_eq!(retry_core.start(), Effects::one(LinkEffect::StartLink));
+    let target1 = t0 + Duration::from_millis(24);
+    assert_eq!(retry_core.claim_with_skip(Some(target1), false, t0), (Opportunity::Tick(target1), None));
+    // Contended `SlotBusy`: no `presented()` call; wake fires 1 ms later before `target1`.
+    assert_eq!(
+        retry_core.claim_slot_retry(None, false, t0 + Duration::from_millis(1), Some(target1), false),
+        (Opportunity::Tick(target1), None),
+        "slot wake before target must re-admit the granted refresh slot"
+    );
+    // Once target has passed, slot retry waits for the next tick instead of submitting stale.
+    assert_eq!(
+        retry_core.claim_slot_retry(None, false, target1 + Duration::from_millis(1), Some(target1), false),
+        (Opportunity::Wait, None)
+    );
+}
+
+#[test]
+fn active_precise_trackpad_scroll_avoids_coasting_cutoff_and_returns_to_idle_rest() {
+    let t0 = crate::time::now();
+    let p120 = Duration::from_nanos(1_000_000_000 / 120); // 8.333 ms (hw/4 = 2.08 ms, hw/2 = 4.17 ms)
+    let p60 = Duration::from_nanos(1_000_000_000 / 60); // 16.667 ms (hw/4 = 4.17 ms, hw/2 = 8.33 ms)
+
+    // Active precise scroll widens Coasting -> Active freshness from hw/4 to hw/2 while still
+    // rejecting genuinely stale ticks (> hw/2).
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(3), p120, true, false));
+    assert!(tick_is_fresh_for_scroll(Duration::from_millis(3), p120, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(5), p120, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(6), p60, true, false));
+    assert!(tick_is_fresh_for_scroll(Duration::from_millis(6), p60, true, true));
+    assert!(!tick_is_fresh_for_scroll(Duration::from_millis(10), p60, true, true));
+
+    // Simulate 120 Hz and 60 Hz continuous precise trackpad scrolling where each delta lands past
+    // hw/4 (3 ms at 120 Hz, 6 ms at 60 Hz) after a coasting tick: zero stalls, zero restarts, and
+    // clean zero-CPU coasting to Stopped once scrolling ends.
+    for (period, phase_offset, count) in [
+        (p120, Duration::from_millis(3), 120u32),
+        (p60, Duration::from_millis(6), 60u32),
+    ] {
+        let mut core = DisplayLinkCore::new(period);
+        assert_eq!(core.start(), Effects::one(LinkEffect::StartLink));
+        let mut draws = 0u32;
+        let mut last_t = t0;
+        let expected_ticks = keep_alive_ticks(period);
+        for i in 0..count {
+            let tick_at = t0 + period * i;
+            let now = tick_at + phase_offset;
+            last_t = now;
+            let was_coasting = !core.paced();
+            let start_eff = core.start();
+            assert_eq!(start_eff, if i == 0 { Effects::none() } else { Effects::one(LinkEffect::ResumeActive) });
+            core.note_precise_scroll(now, true);
+            let age = now.saturating_duration_since(tick_at);
+            assert!(
+                tick_is_fresh_for_scroll(age, period, was_coasting, core.is_precise_scrolling(now)),
+                "active precise scroll delta at +{age:?} must stay fresh on Coasting -> Active"
+            );
+            let target = tick_at + period * 2;
+            assert_eq!(core.claim(Some(target), now), Opportunity::Tick(target));
+            core.presented(now + Duration::from_millis(1));
+            assert_eq!(core.coast(), Effects::one(LinkEffect::ArmCoast { ticks_left: expected_ticks }));
+            draws += 1;
+        }
+        assert_eq!(draws, count);
+        // Scrolling stops: precise-scroll state clears immediately and coasting drains to Stopped.
+        core.note_precise_scroll(last_t + Duration::from_millis(2), false);
+        assert!(!core.is_precise_scrolling(last_t + Duration::from_millis(2)));
+        let ticks = keep_alive_ticks(period);
+        for k in 0..ticks {
+            let eff = core.coast_tick();
+            assert_eq!(eff.is_empty(), k + 1 < ticks);
+        }
+        assert_eq!(core.stop_if_expired(true), Effects::one(LinkEffect::StopLink));
+        assert_eq!(core.state(), LinkState::Stopped);
+    }
+}

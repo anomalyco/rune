@@ -170,7 +170,30 @@ impl Host {
                     w.request_redraw();
                 }
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(target_os = "macos")]
+            WakeEvent::FrameSlot(_) => {
+                // An off-thread Metal completion wake fired once a contended in-flight frame
+                // retired its drawable. Retry only when the surface generation still matches and
+                // no fallback display-link tick already satisfied the contended slot.
+                let Some(retry) = self.win.as_mut().and_then(|w| w.native.slot_wake.take_wake()) else {
+                    return;
+                };
+                if self.life.finished() || event_loop.exiting() || !self.life.uncovered() {
+                    return;
+                }
+                if let Some(w) = self.win.as_mut() {
+                    if !w.paced() && w.backoff.deadline().is_some() {
+                        w.backoff_step(BackoffEvent::Lapsed);
+                    }
+                    w.native.slot_wake.stage_active_retry(retry);
+                }
+                self.redraw();
+                if let Some(w) = self.win.as_mut() {
+                    w.native.slot_wake.clear_active_retry();
+                }
+                self.shell(event_loop);
+            }
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             WakeEvent::FrameSlot(_) => {}
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             WakeEvent::GpuReady(_) => {

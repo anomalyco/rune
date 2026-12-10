@@ -89,6 +89,8 @@ impl FrameHost for WindowFrame<'_> {
         #[cfg(not(target_os = "macos"))]
         let deferred = false;
         #[cfg(target_os = "macos")]
+        let slot_retry = l.native.slot_wake.take_active_retry();
+        #[cfg(target_os = "macos")]
         let (target, urgent_admitted) = if hidden || deferred {
             (None, false)
         } else if self.resizing {
@@ -101,9 +103,14 @@ impl FrameHost for WindowFrame<'_> {
             } else {
                 let opp = {
                     let _dl = StageGuard::enter(FrameStage::DisplayLink);
-                    crate::platform::display_link::DisplayLink::next_frame_slot(&mut l.native.pacing, &l.window, |p| {
-                        if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| p.note_presented(seq, at)); }
-                    })
+                    crate::platform::display_link::DisplayLink::next_frame_slot_with_retry(
+                        &mut l.native.pacing,
+                        &l.window,
+                        slot_retry.map(|r| (r.target, r.urgent)),
+                        |p| {
+                            if let Some(log) = l.native.present_log.as_ref() { log.poll_pacing(|seq, at| p.note_presented(seq, at)); }
+                        },
+                    )
                 };
                 let Some(target) = opp.target() else { return Gate::Skip };
                 (target, opp.urgent_admitted())
@@ -346,8 +353,22 @@ impl FrameHost for WindowFrame<'_> {
         let Some(surface) = l.surface.as_ref() else { return Acquire::Missed(Missed::Unconfigured) };
         let frame = {
             let _acquire = StageGuard::enter(FrameStage::Acquire);
-            match acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.host.meter) {
+            #[cfg(target_os = "macos")]
+            let acquired = acquire_with_cause(
+                surface,
+                gpu,
+                &l.config,
+                l.surface_ok,
+                1,
+                &mut self.host.meter,
+                &mut self.state.timeout_cause,
+            );
+            #[cfg(not(target_os = "macos"))]
+            let acquired = acquire(surface, gpu, &l.config, l.surface_ok, 1, &mut self.host.meter);
+            match acquired {
                 Ok(frame) => {
+                    #[cfg(target_os = "macos")]
+                    l.native.slot_wake.note_acquired();
                     self.host.terminal_loss.note_frame_texture_acquired_direct();
                     frame
                 }
@@ -572,6 +593,34 @@ impl FrameHost for WindowFrame<'_> {
             self.host.frame_reports.skipped(crate::frame::encoded::skip_from_missed(missed));
             return;
         }
+        #[cfg(target_os = "macos")]
+        if missed == Missed::Timeout {
+            match self.state.timeout_cause.take() {
+                Some(TimeoutCause::SlotBusy) => {
+                    #[cfg(feature = "frame-profile")]
+                    crate::frame::live_log::slot_busy();
+                    self.host.handle_macos_slot_pressure(
+                        self.state.target,
+                        self.state.urgent_admitted,
+                        stepped,
+                    );
+                    return;
+                }
+                Some(TimeoutCause::NextDrawableNil) => {
+                    #[cfg(feature = "frame-profile")]
+                    crate::frame::live_log::next_drawable_nil();
+                    if let Some(l) = self.host.win.as_mut() {
+                        l.native.slot_wake.note_slot_busy(
+                            self.state.target,
+                            self.state.urgent_admitted,
+                        );
+                    }
+                    self.host.missed_frame_with_log(missed, stepped, false);
+                    return;
+                }
+                Some(TimeoutCause::Other) | None => {}
+            }
+        }
         self.host.missed_frame(missed, stepped);
     }
 
@@ -625,6 +674,8 @@ impl FrameHost for WindowFrame<'_> {
             let outcome = if let Some(l) = self.host.win.as_mut() {
                 #[cfg(target_os = "windows")]
                 l.native.slot.reset();
+                #[cfg(target_os = "macos")]
+                l.native.slot_wake.detach_surface(l.surface.as_ref());
                 l.stop_pacing();
                 self.host.meter.set_pacing(l.pacing_state(false));
                 apply_lost_present_core(

@@ -76,6 +76,9 @@ pub use super::frame_cap::{Steering, SteeringEvent, step_steering};
 /// Matches Chromium's `ExternalBeginFrameSourceMac` (`kMaxKeepAliveCount = 20`) and
 /// `ImageTransportSurfaceOverlayMacEGL` (`kMaxKeepAliveCounter = 8`).
 pub const KEEP_ALIVE: Duration = Duration::from_millis(150);
+/// How long an active precise trackpad scroll (`PixelDelta` direct/momentum deltas) keeps the
+/// `Coasting -> Active` tick-freshness window at `hw_period / 2` if no `Ended` phase arrives.
+pub const PRECISE_SCROLL_WINDOW: Duration = Duration::from_millis(100);
 pub const KEEP_ALIVE_MIN_TICKS: u8 = 8;
 pub const KEEP_ALIVE_MAX_TICKS: u8 = 30;
 
@@ -246,6 +249,19 @@ pub fn step_urgent(state: &mut UrgentAdmission, event: UrgentEvent) -> Effects<U
     }
 }
 
+/// Why a display-link tick was not admitted on [`DisplayLinkCore::claim_with_skip`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacingSkip {
+    /// Tick fired too long ago (`tick_is_fresh` false) or its target is already in the past.
+    Stale,
+    /// Tick arrived too soon after an unpaced/late submission (`<= min_present_gap`).
+    SubmitGap,
+    /// Tick's target did not advance by `min_gap` past `last_target` (duplicate tick or rate cap).
+    TargetGap,
+    /// Closed-loop presentation-queue drain skipped this tick once to clear queued latency.
+    Drain,
+}
+
 /// When a surface's next frame draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Opportunity {
@@ -328,6 +344,61 @@ pub fn tick_is_fresh(tick_age: Duration, hw_period: Duration, was_coasting: bool
     tick_age <= limit
 }
 
+/// Like [`tick_is_fresh`], using the active `hw_period / 2` freshness window during active
+/// precise trackpad scrolling (`PixelDelta` direct/momentum deltas) so `Coasting -> Active`
+/// transitions between continuous scroll reports do not stall on the tighter `hw_period / 4`
+/// idle coasting cutoff (2.08 ms at 120 Hz, 4.17 ms at 60 Hz) while still rejecting genuinely
+/// stale late-refresh ticks and preserving zero-CPU idle coasting once scrolling ends.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub fn tick_is_fresh_for_scroll(
+    tick_age: Duration,
+    hw_period: Duration,
+    was_coasting: bool,
+    precise_scroll: bool,
+) -> bool {
+    tick_is_fresh(tick_age, hw_period, was_coasting && !precise_scroll)
+}
+
+fn permits_paced_with_reason(
+    last: Option<Instant>,
+    last_target: Option<Instant>,
+    last_tick_at: Option<Instant>,
+    target: Instant,
+    now: Instant,
+    period: Duration,
+    hw_period: Duration,
+) -> Result<(), PacingSkip> {
+    // Reject back-to-back burst submissions right after a very late present or idle restart
+    // without halving 60 Hz to a 30 Hz cliff (or 120 Hz to 60 Hz) when a paced frame finishes
+    // within its refresh budget (e.g. 15 ms at 60 Hz leaving 1.67 ms before the next tick).
+    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
+    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
+    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
+    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards against duplicate or
+    // burst fires immediately after an unpaced/urgent/overrun present.
+    const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
+    let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
+    let min_gap = if period == hw_period {
+        period * 3 / 4
+    } else {
+        period.saturating_sub(hw_period.min(period) / 4)
+    };
+    if now >= target {
+        return Err(PacingSkip::Stale);
+    }
+    if !last_target.is_none_or(|last| target >= last + min_gap) {
+        return Err(PacingSkip::TargetGap);
+    }
+    let tick_advancing = last_tick_at
+        .is_some_and(|claimed_at| now.saturating_duration_since(claimed_at) >= min_gap);
+    if !last.is_none_or(|last| {
+        now.saturating_duration_since(last) > min_present_gap || (tick_advancing && now > last)
+    }) {
+        return Err(PacingSkip::SubmitGap);
+    }
+    Ok(())
+}
+
 fn permits_paced(
     last: Option<Instant>,
     last_target: Option<Instant>,
@@ -336,40 +407,7 @@ fn permits_paced(
     period: Duration,
     hw_period: Duration,
 ) -> bool {
-    // Reject back-to-back burst submissions right after a very late present or idle restart
-    // without halving 60 Hz to a 30 Hz cliff when a frame takes 13-14.5 ms (> 75% of 16.67 ms).
-    // CoreVideo's `output.hostTime` is ~1.4-2 refreshes ahead of `now`, so an on-time tick for
-    // the next refresh arrives while `last_target` is still in the future. `min_gap` on `target`
-    // enforces the refresh-rate cadence (including ambient/thermal caps), while `min_present_gap`
-    // (capped at 2 ms, scaling down as `period / 4` above 125 Hz) guards only against duplicate
-    // or burst fires immediately after a present.
-    const MAX_MIN_PRESENT_GAP: Duration = Duration::from_millis(2);
-    let min_present_gap = (period / 4).min(MAX_MIN_PRESENT_GAP);
-    let min_gap = if period == hw_period {
-        period * 3 / 4
-    } else {
-        period.saturating_sub(hw_period.min(period) / 4)
-    };
-    now < target
-        && last_target.is_none_or(|last| target >= last + min_gap)
-        && last.is_none_or(|last| now.saturating_duration_since(last) > min_present_gap)
-}
-
-fn opportunity_paced(
-    tick: Option<Instant>,
-    last: Option<Instant>,
-    last_target: Option<Instant>,
-    now: Instant,
-    period: Duration,
-    hw_period: Duration,
-) -> Opportunity {
-    match tick {
-        Some(target) if permits_paced(last, last_target, target, now, period, hw_period) => {
-            Opportunity::Tick(target)
-        }
-        _ if rested(last, last_target, now, period) => Opportunity::Now,
-        _ => Opportunity::Wait,
-    }
+    permits_paced_with_reason(last, last_target, None, target, now, period, hw_period).is_ok()
 }
 
 /// Whether the last frame has surely reached the display: its target has passed, and a whole
@@ -413,6 +451,12 @@ pub struct DisplayLinkCore {
     state: LinkState,
     last_present: Option<Instant>,
     last_target: Option<Instant>,
+    /// `(claimed_at, orig_target)` of the most recent paced `Opportunity::Tick` claim that has
+    /// not overrun its refresh budget; cleared on `Now`, `UrgentNow`, overrun `presented`, and
+    /// hard `stop`, and preserved across `Coasting`.
+    last_tick: Option<(Instant, Instant)>,
+    /// Active precise trackpad scroll window (`PixelDelta` direct/momentum deltas).
+    precise_scroll_until: Option<Instant>,
     period: Duration,
     capped: bool,
     thermal: ThermalState,
@@ -430,6 +474,8 @@ impl DisplayLinkCore {
             state: LinkState::Stopped,
             last_present: None,
             last_target: None,
+            last_tick: None,
+            precise_scroll_until: None,
             period,
             capped: false,
             thermal: ThermalState::Nominal,
@@ -559,6 +605,22 @@ impl DisplayLinkCore {
         let _ = step_steering(&mut self.steering, SteeringEvent::Input { at });
     }
 
+    /// Updates active precise trackpad scroll state (`PixelDelta` direct/momentum deltas) at `at`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn note_precise_scroll(&mut self, at: Instant, active: bool) {
+        self.precise_scroll_until = if active {
+            Some(at + PRECISE_SCROLL_WINDOW)
+        } else {
+            None
+        };
+    }
+
+    /// Whether a precise trackpad scroll gesture/momentum stream is active at `now`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn is_precise_scrolling(&self, now: Instant) -> bool {
+        self.precise_scroll_until.is_some_and(|until| now <= until)
+    }
+
     #[doc(hidden)]
     pub fn steering(&self) -> Steering {
         self.steering
@@ -613,7 +675,9 @@ impl DisplayLinkCore {
     }
 
     pub fn stop(&mut self) -> Effects<LinkEffect> {
-        let _ = self.take_urgent();
+        drop(self.take_urgent());
+        self.last_tick = None;
+        self.precise_scroll_until = None;
         self.drain.reset_queue();
         step(&mut self.state, LinkEvent::Stop)
     }
@@ -646,16 +710,42 @@ impl DisplayLinkCore {
     }
 
     pub fn claim(&mut self, tick: Option<Instant>, now: Instant) -> Opportunity {
+        self.claim_with_skip(tick, false, now).0
+    }
+
+    /// Claims one display opportunity and attributes any rejected tick to a [`PacingSkip`] reason
+    /// without allocating.
+    pub fn claim_with_skip(
+        &mut self,
+        tick: Option<Instant>,
+        stale_tick: bool,
+        now: Instant,
+    ) -> (Opportunity, Option<PacingSkip>) {
         let period = self.frame_period_at(now);
         let urgent = self.take_urgent();
-        let next = match opportunity_paced(
-            tick,
-            self.last_present,
-            self.last_target,
-            now,
-            period,
-            self.period,
-        ) {
+        let last_tick_at = self.last_tick.map(|(claimed_at, _)| claimed_at);
+        let (candidate, rejected_reason) = match tick {
+            Some(target) => match permits_paced_with_reason(
+                self.last_present,
+                self.last_target,
+                last_tick_at,
+                target,
+                now,
+                period,
+                self.period,
+            ) {
+                Ok(()) => (Opportunity::Tick(target), None),
+                Err(reason) if rested(self.last_present, self.last_target, now, period) => {
+                    (Opportunity::Now, Some(reason))
+                }
+                Err(reason) => (Opportunity::Wait, Some(reason)),
+            },
+            None if rested(self.last_present, self.last_target, now, period) => {
+                (Opportunity::Now, None)
+            }
+            None => (Opportunity::Wait, stale_tick.then_some(PacingSkip::Stale)),
+        };
+        let (next, skip) = match candidate {
             Opportunity::Tick(target) => {
                 let was_rested = rested(self.last_present, self.last_target, now, self.period);
                 match self.drain.on_tick_opportunity(
@@ -665,29 +755,70 @@ impl DisplayLinkCore {
                     was_rested,
                     urgent,
                 ) {
-                    TickDecision::Draw => Opportunity::Tick(target),
+                    TickDecision::Draw => (Opportunity::Tick(target), None),
                     TickDecision::Skip => {
                         // Reserve this skipped vsync slot for the queued drawable draining out of
                         // CAMetalLayer's FIFO so a mid-refresh wake cannot slip Opportunity::Now
                         // into the gap before the next tick.
                         self.last_target = Some(target);
-                        return Opportunity::Wait;
+                        self.last_tick = None;
+                        return (Opportunity::Wait, Some(PacingSkip::Drain));
                     }
                 }
             }
             Opportunity::Now => {
                 self.drain.on_gap();
-                Opportunity::Now
+                (Opportunity::Now, None)
             }
-            Opportunity::Wait if urgent => Opportunity::UrgentNow,
-            other => other,
+            Opportunity::Wait if urgent => (Opportunity::UrgentNow, None),
+            Opportunity::Wait => (Opportunity::Wait, rejected_reason),
+            Opportunity::UrgentNow => (Opportunity::UrgentNow, None),
         };
         match next {
-            Opportunity::Tick(target) => self.last_target = Some(target),
-            Opportunity::Now | Opportunity::UrgentNow => self.last_target = Some(now),
+            Opportunity::Tick(target) => {
+                self.last_target = Some(target);
+                self.last_tick = Some((now, target));
+            }
+            Opportunity::Now | Opportunity::UrgentNow => {
+                self.last_target = Some(now);
+                self.last_tick = None;
+            }
             Opportunity::Wait => {}
         }
-        next
+        (next, skip)
+    }
+
+    /// Re-admits a frame woken by a Metal GPU-slot completion before the next display-link tick.
+    ///
+    /// If a newer fresh tick has already arrived, normal [`Self::claim_with_skip`] runs on it.
+    /// Otherwise, if the originally granted `retry_target` is still ahead and no intervening frame
+    /// has advanced `last_target`, reuses that target without allowing duplicate submissions for
+    /// the same refresh. If the contended attempt was immediate (`Now` / `UrgentNow`), re-admits
+    /// once when `retry_urgent` or still `rested`.
+    #[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+    pub fn claim_slot_retry(
+        &mut self,
+        tick: Option<Instant>,
+        stale_tick: bool,
+        now: Instant,
+        retry_target: Option<Instant>,
+        retry_urgent: bool,
+    ) -> (Opportunity, Option<PacingSkip>) {
+        if tick.is_some() {
+            let (opp, skip) = self.claim_with_skip(tick, stale_tick, now);
+            if opp != Opportunity::Wait {
+                return (opp, skip);
+            }
+        }
+        if let Some(orig_target) = retry_target {
+            if now < orig_target && self.last_target == Some(orig_target) {
+                drop(self.take_urgent());
+                return (Opportunity::Tick(orig_target), None);
+            }
+        } else if retry_urgent && !self.is_urgent() {
+            self.admit_once();
+        }
+        self.claim_with_skip(None, stale_tick, now)
     }
 
     pub fn defers_start(&self, now: Instant) -> bool {
@@ -706,6 +837,12 @@ impl DisplayLinkCore {
     }
 
     pub fn presented(&mut self, at: Instant) {
+        let period = self.frame_period_at(at);
+        if let Some((claimed_at, orig_target)) = self.last_tick
+            && (at > orig_target || at.saturating_duration_since(claimed_at) >= period)
+        {
+            self.last_tick = None;
+        }
         self.last_present = Some(at);
         // A frame submitted after its target cannot scan out before `at`; advance `last_target`
         // so a stale tick cannot immediately stack a second drawable behind a late frame.

@@ -33,6 +33,8 @@ pub(in crate::window) mod redraw;
 pub(in crate::window) mod retries;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod setup;
+#[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "macos")))]
+pub(in crate::window) mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod usage;
 #[cfg(not(target_arch = "wasm32"))]
@@ -64,6 +66,10 @@ pub(crate) use pacing::{
     HiddenPace, TimerFrame, acquire, acquire_checked, poll_timer_deadline_core,
     timer_deadline_core, timer_wants_frame_core,
 };
+#[cfg(target_os = "macos")]
+pub(crate) use pacing::{TimeoutCause, acquire_with_cause};
+#[cfg(target_os = "macos")]
+pub(in crate::window) use slot_wake::MetalSlotWake;
 pub(crate) use pacing::{Missed, TIMER_FRAME};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use pacing::{motion_wake_wall_core, poll_wake_wall_core};

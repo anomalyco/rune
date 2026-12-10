@@ -295,6 +295,8 @@ pub fn set_edr_metadata(surface: &wgpu::Surface<'_>, metadata: Option<EdrMetadat
     surface::set_edr_metadata(surface, metadata.as_ref())
 }
 
+pub use crate::MetalTimeoutReason;
+
 /// Registers or clears a wake callback invoked off the main thread once a contended in-flight
 /// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
 ///
@@ -308,6 +310,14 @@ pub fn set_frame_slot_wake(
     };
     metal.set_pace_wake(wake.map(submit::PaceWake::new));
     true
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by `surface`'s
+/// `get_current_texture()`, returning `None` for non-native surfaces or non-timeout calls.
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    surface
+        .as_custom::<surface::MetalSurface>()
+        .and_then(surface::MetalSurface::take_last_timeout_reason)
 }
 
 /// The CAMetalLayer a surface of this backend presents into.

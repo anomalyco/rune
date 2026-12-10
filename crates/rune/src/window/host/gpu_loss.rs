@@ -396,6 +396,8 @@ impl Host {
         {
             w.native.slot.reset();
         }
+        #[cfg(target_os = "macos")]
+        w.native.slot_wake.detach_surface(w.surface.as_ref());
         drop(w.surface.take());
         #[cfg(target_os = "windows")]
         let visual = w.native.mode.visual();

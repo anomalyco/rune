@@ -72,6 +72,15 @@ pub(in crate::window) struct Win {
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
 }
 
+#[cfg(target_os = "macos")]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Cancel any pending off-thread Metal completion wake and invalidate the surface
+        // generation before native views/observers and the surface drop.
+        self.native.slot_wake.detach_surface(self.surface.as_ref());
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {
@@ -290,7 +299,10 @@ impl Win {
 
     #[cfg(target_os = "macos")]
     pub(in crate::window) fn note_surface_configured(&mut self) {
-        let _ = self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured);
+        drop(self.native.hidden_drawable.step(super::HiddenDrawableEvent::Configured));
+        if let Some(surface) = self.surface.as_ref() {
+            self.native.slot_wake.reconfigure_surface(surface);
+        }
     }
 
     pub(in crate::window) fn show(&mut self, focus: bool) {
@@ -496,6 +508,8 @@ impl Win {
     pub(in crate::window) fn stop_pacing(&mut self) {
         #[cfg(target_os = "macos")]
         if let Some(pacing) = &mut self.native.pacing { pacing.stop(); }
+        #[cfg(target_os = "macos")]
+        self.native.slot_wake.clear_retry();
         #[cfg(target_os = "macos")]
         self.present_with_transaction(false);
         #[cfg(any(target_os = "windows", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]

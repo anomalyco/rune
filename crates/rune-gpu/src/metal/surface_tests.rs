@@ -864,6 +864,12 @@ fn metal_surface_nonblocking_pace_returns_timeout_wakes_and_recovers() {
         is_timeout
     });
     assert!(timed_out, "contended non-transactional acquire must return Timeout");
+    assert_eq!(
+        super::take_frame_timeout_reason(&surface),
+        Some(super::MetalTimeoutReason::SlotBusy),
+        "contended non-transactional pace must attribute Timeout to SlotBusy"
+    );
+    assert_eq!(super::take_frame_timeout_reason(&surface), None, "timeout reason clears on read");
     assert!(wake_rx.try_recv().is_err(), "wake must not fire while frame is still parked on GPU");
 
     // Releasing the parked GPU frame retires it off-thread and fires the wake callback.
@@ -874,6 +880,9 @@ fn metal_surface_nonblocking_pace_returns_timeout_wakes_and_recovers() {
 
     // Recovery succeeds immediately without requiring an explicit device poll.
     present_frame(&surface, &device, &queue, None);
+    assert_eq!(super::take_frame_timeout_reason(&surface), None);
+    // Clearing the wake cancels any armed waiter cleanly on reconfigure/detach.
+    assert!(super::set_frame_slot_wake(&surface, None));
     device.poll(wgpu::PollType::wait_indefinitely()).expect("poll to idle");
     drop(surface);
 }

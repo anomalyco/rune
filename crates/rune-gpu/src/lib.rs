@@ -115,6 +115,17 @@ pub fn with_layer<R>(surface: &wgpu::Surface<'_>, f: impl FnOnce(&AnyObject) -> 
     None
 }
 
+/// Why a non-transactional native Metal `get_current_texture` returned `Timeout`.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MetalTimeoutReason {
+    /// Per-surface in-flight GPU frame slot budget was full (`try_pace_surface`); an off-thread
+    /// completion wake was armed for the oldest in-flight frame.
+    SlotBusy,
+    /// `CAMetalLayer::nextDrawable()` timed out and returned `nil`.
+    NextDrawableNil,
+}
+
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -125,5 +136,37 @@ pub fn native(queue: &wgpu::Queue) -> bool {
     {
         let _ = queue;
         false
+    }
+}
+
+/// Registers or clears a wake callback invoked off the main thread once a contended in-flight
+/// frame on `surface` finishes and retires its drawable back to `CAMetalLayer`.
+///
+/// Returns `true` when `surface` belongs to Rune's native Metal backend, and `false` otherwise.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn set_frame_slot_wake(
+    surface: &wgpu::Surface<'_>,
+    wake: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+) -> bool {
+    #[cfg(feature = "metal-backend")]
+    return metal::set_frame_slot_wake(surface, wake);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = (surface, wake);
+        false
+    }
+}
+
+/// Takes and clears the reason behind the most recent `Timeout` returned by a native Metal
+/// `surface.get_current_texture()` call, distinguishing per-surface GPU-slot backpressure
+/// (`SlotBusy`) from `CAMetalLayer::nextDrawable()` returning `nil` (`NextDrawableNil`).
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+pub fn take_frame_timeout_reason(surface: &wgpu::Surface<'_>) -> Option<MetalTimeoutReason> {
+    #[cfg(feature = "metal-backend")]
+    return metal::take_frame_timeout_reason(surface);
+    #[cfg(not(feature = "metal-backend"))]
+    {
+        let _ = surface;
+        None
     }
 }

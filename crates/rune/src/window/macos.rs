@@ -252,6 +252,10 @@ mod live {
                 nv
             };
             let dot_cycles = crate::platform::macos::dot_cycle::DotCycleLayers::new(materials.present_flag());
+            let slot_wake = {
+                let handle = self.native_handle.clone();
+                crate::window::surface::MetalSlotWake::new(Arc::new(move || handle.send(WakeEvent::FrameSlot)))
+            };
             let native = Native {
                 // CPU windows pace animations with timer backoff rather than CVDisplayLink.
                 pacing: None,
@@ -274,6 +278,7 @@ mod live {
                 launch_drawables: LaunchDrawables::Steady,
                 hidden_drawable: HiddenDrawable::Full,
                 copy_src: crate::window::MetalCopySrc::FramebufferOnly,
+                slot_wake,
                 mode: SurfaceMode::Cpu(cpu),
                 _spot: crate::platform::macos::traffic_lights::Spot::new(&window),
                 _drop: drop_target,

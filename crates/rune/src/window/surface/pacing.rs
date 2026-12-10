@@ -354,6 +354,20 @@ impl Missed {
     }
 }
 
+/// Attribution for a `Missed::Timeout` returned by native Metal `acquire`.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeoutCause {
+    /// Expected per-surface in-flight GPU-slot backpressure (`try_pace_surface` full); a
+    /// completion wake was armed for the oldest in-flight frame.
+    SlotBusy,
+    /// `CAMetalLayer::nextDrawable()` timed out and returned `nil`.
+    NextDrawableNil,
+    /// Other timeout or validation miss.
+    Other,
+}
+
 /// The next drawable. An outdated or lost surface is reconfigured and tried again, up to
 /// `reconfigures` times, synchronously; every other miss returns at once. On macOS a surface
 /// wgpu would call occluded is never asked: each failed `get_current_texture` leaks a texture
@@ -364,25 +378,66 @@ pub(crate) fn acquire(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::Surface
     acquire_checked(surface, gpu, config, configured, reconfigures, meter, true)
 }
 
+/// Like [`acquire`], also returning the attributed [`TimeoutCause`] on macOS so the window host
+/// can distinguish expected Metal GPU-slot backpressure (`SlotBusy`) from `nextDrawable` nil.
+#[cfg(target_os = "macos")]
+pub(crate) fn acquire_with_cause(
+    surface: &wgpu::Surface,
+    gpu: &Gpu,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    timeout_cause: &mut Option<TimeoutCause>,
+) -> Result<wgpu::SurfaceTexture, Missed> {
+    *timeout_cause = None;
+    acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, true, Some(timeout_cause))
+}
+
 /// `acquire`, skipping the occlusion check when the caller has just read the window hosting
 /// the surface as visible (`check_occlusion` false). `configured` is whether the surface's last
 /// configuration took: one that didn't has no presentation, and wgpu panics on its next
 /// drawable (`Missed::Unconfigured`), so it is never asked.
 #[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
 pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu::SurfaceConfiguration, configured: bool, reconfigures: u32,
     meter: &mut SurfaceMeter, check_occlusion: bool) -> Result<wgpu::SurfaceTexture, Missed> {
+    #[cfg(target_os = "macos")]
+    return acquire_checked_inner(surface, gpu, config, configured, reconfigures, meter, check_occlusion, None);
+    #[cfg(not(target_os = "macos"))]
+    acquire_checked_with_timeout_cause(
+        gpu.is_lost(),
+        config,
+        configured,
+        reconfigures,
+        meter,
+        false,
+        false,
+        None,
+        || Missed::of(surface.get_current_texture()),
+        || TimeoutCause::Other,
+        || super::configure(surface, gpu, config),
+    )
+}
+
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+fn acquire_checked_inner(
+    surface: &wgpu::Surface,
+    gpu: &Gpu,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    check_occlusion: bool,
+    timeout_cause: Option<&mut Option<TimeoutCause>>,
+) -> Result<wgpu::SurfaceTexture, Missed> {
     // Native Metal checks `occluded(&self.layer)` inside `MetalSurface::get_current_texture`
     // without touching wgpu-core's texture ID table, so a pre-check superlayer walk is redundant.
-    #[cfg(target_os = "macos")]
     let native_metal = crate::gpu::native(&gpu.queue);
-    #[cfg(not(target_os = "macos"))]
-    let native_metal = false;
-    #[cfg(target_os = "macos")]
     let occluded = check_occlusion && !native_metal && crate::platform::macos::surface_occluded(surface);
-    #[cfg(not(target_os = "macos"))]
-    let occluded = false;
     let skip_occluded_failure = check_occlusion && native_metal;
-    acquire_checked_with(
+    acquire_checked_with_timeout_cause(
         gpu.is_lost(),
         config,
         configured,
@@ -390,14 +445,53 @@ pub(crate) fn acquire_checked(surface: &wgpu::Surface, gpu: &Gpu, config: &wgpu:
         meter,
         occluded,
         skip_occluded_failure,
+        timeout_cause,
         || Missed::of(surface.get_current_texture()),
+        || {
+            if !native_metal {
+                return TimeoutCause::Other;
+            }
+            match crate::gpu::take_frame_timeout_reason(surface) {
+                Some(crate::gpu::MetalTimeoutReason::SlotBusy) => TimeoutCause::SlotBusy,
+                Some(crate::gpu::MetalTimeoutReason::NextDrawableNil) => TimeoutCause::NextDrawableNil,
+                None => TimeoutCause::Other,
+            }
+        },
         || super::configure(surface, gpu, config),
+    )
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments)]
+fn acquire_checked_with<T>(
+    gpu_lost: bool,
+    config: &wgpu::SurfaceConfiguration,
+    configured: bool,
+    reconfigures: u32,
+    meter: &mut SurfaceMeter,
+    occluded: bool,
+    skip_occluded_failure: bool,
+    get_texture: impl FnMut() -> Result<T, Missed>,
+    reconfigure: impl FnMut() -> Result<(), String>,
+) -> Result<T, Missed> {
+    acquire_checked_with_timeout_cause(
+        gpu_lost,
+        config,
+        configured,
+        reconfigures,
+        meter,
+        occluded,
+        skip_occluded_failure,
+        None,
+        get_texture,
+        || TimeoutCause::Other,
+        reconfigure,
     )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-fn acquire_checked_with<T>(
+fn acquire_checked_with_timeout_cause<T>(
     gpu_lost: bool,
     config: &wgpu::SurfaceConfiguration,
     configured: bool,
@@ -405,7 +499,9 @@ fn acquire_checked_with<T>(
     meter: &mut SurfaceMeter,
     occluded: bool,
     skip_occluded_failure: bool,
+    mut out_cause: Option<&mut Option<TimeoutCause>>,
     mut get_texture: impl FnMut() -> Result<T, Missed>,
+    mut classify_timeout: impl FnMut() -> TimeoutCause,
     mut reconfigure: impl FnMut() -> Result<(), String>,
 ) -> Result<T, Missed> {
     // A lost device configures nothing, and wgpu drops the error that says so: like a surface
@@ -430,6 +526,19 @@ fn acquire_checked_with<T>(
         if let Err(missed) = status {
             if skip_occluded_failure && missed == Missed::Occluded {
                 meter.skipped();
+            } else if missed == Missed::Timeout {
+                let cause = classify_timeout();
+                if let Some(slot) = out_cause.as_deref_mut() {
+                    *slot = Some(cause);
+                }
+                if cause == TimeoutCause::SlotBusy {
+                    // Expected per-surface GPU-slot pressure on double-buffered 60 Hz Metal
+                    // surfaces: an off-thread completion wake is armed, so do not count it as a
+                    // generic missed-frame timeout failure.
+                    meter.skipped();
+                } else {
+                    meter.failed(crate::frame::surface_stats::failure_from_missed(missed));
+                }
             } else {
                 meter.failed(crate::frame::surface_stats::failure_from_missed(missed));
             }
