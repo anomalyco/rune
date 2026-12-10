@@ -14,7 +14,7 @@ use crate::ui::observer::PerfObserverHandle;
 use crate::ui::snapshot::{PanelSnapshot, VerdictKind};
 use crate::ui::theme::{self, PerfTheme};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
-use crate::{Activity, Capture, Control};
+use crate::{Activity, Capture, Control, FastPathsReport};
 
 type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
 
@@ -23,6 +23,7 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub theme: PerfTheme,
     pub pub_rev: u64,
     pub snapshot: Rc<PanelSnapshot>,
+    pub fast_paths: Option<Rc<FastPathsReport>>,
     pub observer: PerfObserverHandle,
     pub budget_ms: f32,
     pub live_bars: bool,

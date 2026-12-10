@@ -203,6 +203,8 @@ impl Renderer {
         drop(dropped_blur);
         self.drop_shader_modules();
         self.release_pipeline_cache();
+        self.uploads.prefix_stats = upload::UploadPrefixStats::new();
+        self.uploads.stats_epoch = upload::prefix::next_upload_stats_epoch();
         self.uploads.give_back_instances();
         self.uploads.give_back_rect();
         self.uploads.trim();

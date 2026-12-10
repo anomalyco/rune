@@ -25,6 +25,10 @@ pub(crate) fn write_capture_json(exp: &CaptureExport, out: &mut impl Write) -> i
     write_dictionaries(exp, out)?;
     out.write_all(b",\n  \"summary\": ")?;
     write_summary(exp, out)?;
+    if let Some(fp) = exp.fast_paths.as_deref() {
+        out.write_all(b",\n  \"fastPaths\": ")?;
+        write_fast_paths(fp, out)?;
+    }
     out.write_all(b",\n  \"spikes\": ")?;
     write_spikes(exp, out)?;
     out.write_all(b",\n  \"memory\": ")?;
@@ -48,7 +52,9 @@ fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     ];
     out.write_all(b"{ ")?;
     for (i, (k, v)) in fields.iter().enumerate() {
-        if i > 0 { out.write_all(b", ")?; }
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
         write!(out, "\"{k}\": ")?;
         write_json_str(out, v)?;
     }
@@ -59,19 +65,28 @@ fn write_meta(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     write!(
         out,
         ", \"viewport\": [{}, {}], \"windowCount\": {}, \"tabCount\": {}, \"runningPluginCount\": {}, \"serverCount\": {} }}",
-        m.viewport[0], m.viewport[1], m.window_count, m.tab_count, m.running_plugin_count, m.server_count,
+        m.viewport[0],
+        m.viewport[1],
+        m.window_count,
+        m.tab_count,
+        m.running_plugin_count,
+        m.server_count,
     )
 }
 
 fn write_dictionaries(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     out.write_all(b"{\n    \"stages\": [")?;
     for (i, &name) in STAGE_NAMES.iter().enumerate() {
-        if i > 0 { out.write_all(b", ")?; }
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
         write_json_str(out, name)?;
     }
     out.write_all(b"],\n    \"hostSpans\": [")?;
     for (i, &name) in exp.host_span_table.names().iter().enumerate() {
-        if i > 0 { out.write_all(b", ")?; }
+        if i > 0 {
+            out.write_all(b", ")?;
+        }
         write_json_str(out, name)?;
     }
     out.write_all(b"],\n    \"outcomes\": [\"drawn\", \"unchanged\", \"skipped\"]\n  }")
@@ -82,16 +97,20 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     match exp.verdict {
         BudgetVerdict::Calm => out.write_all(b"{ \"kind\": \"calm\" }")?,
         BudgetVerdict::Breach => out.write_all(b"{ \"kind\": \"breach\" }")?,
-        BudgetVerdict::Warming { count, target } => {
-            write!(out, "{{ \"kind\": \"warming\", \"count\": {count}, \"target\": {target} }}")?
-        }
+        BudgetVerdict::Warming { count, target } => write!(
+            out,
+            "{{ \"kind\": \"warming\", \"count\": {count}, \"target\": {target} }}"
+        )?,
     }
     let mode = match exp.capture_mode {
         Capture::Live => "live",
         Capture::ArmedTrigger => "armedTrigger",
         Capture::Frozen => "frozen",
     };
-    write!(out, ",\n    \"captureMode\": \"{mode}\",\n    \"activity\": ")?;
+    write!(
+        out,
+        ",\n    \"captureMode\": \"{mode}\",\n    \"activity\": "
+    )?;
     match exp.activity {
         Activity::Unknown => out.write_all(b"{ \"kind\": \"unknown\" }")?,
         Activity::Rest => out.write_all(b"{ \"kind\": \"rest\" }")?,
@@ -111,7 +130,11 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     write_us_as_ms(out, exp.budget_us)?;
 
     let r = &exp.rolling;
-    write!(out, ",\n    \"rollingWindow\": {{ \"samples\": {}, \"breaches\": {}, \"p50\": ", r.samples, r.breaches)?;
+    write!(
+        out,
+        ",\n    \"rollingWindow\": {{ \"samples\": {}, \"breaches\": {}, \"p50\": ",
+        r.samples, r.breaches
+    )?;
     write_bin_range(out, r.p50)?;
     out.write_all(b", \"p95\": ")?;
     write_bin_range(out, r.p95)?;
@@ -138,19 +161,30 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     write_cache_counts(out, exp.app_cache)?;
 
     let g = &exp.ring;
-    write!(out, " }},\n    \"ring\": {{ \"retained\": {}, \"capacity\": {}, \"spanMs\": ", g.retained, g.capacity)?;
+    write!(
+        out,
+        " }},\n    \"ring\": {{ \"retained\": {}, \"capacity\": {}, \"spanMs\": ",
+        g.retained, g.capacity
+    )?;
     write_us_as_ms(out, g.span_us)?;
     write!(
         out,
         ", \"outcomeCounts\": {{ \"drawn\": {}, \"unchanged\": {}, \"skipped\": {} }}, \"omittedQuietAttempts\": {}, \"hostUnavailableCount\": {} }}",
-        g.outcome_counts[0], g.outcome_counts[1], g.outcome_counts[2], g.omitted_quiet_attempts, g.host_unavailable_count,
+        g.outcome_counts[0],
+        g.outcome_counts[1],
+        g.outcome_counts[2],
+        g.omitted_quiet_attempts,
+        g.host_unavailable_count,
     )?;
 
     out.write_all(b",\n    \"topHostSpans\": [")?;
     for (i, item) in exp.top_host_spans.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
         let stage = stage_name_by_index(usize::from(item.stage_idx));
-        let span = exp.host_span_table.name_by_index(usize::from(item.span_id)).unwrap_or("unknown");
+        let span = exp
+            .host_span_table
+            .name_by_index(usize::from(item.span_id))
+            .unwrap_or("unknown");
         out.write_all(b"{ \"stage\": ")?;
         write_json_str(out, stage)?;
         out.write_all(b", \"span\": ")?;
@@ -163,7 +197,9 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, item.breach_total_us)?;
         write!(out, ", \"count\": {} }}", item.count)?;
     }
-    if !exp.top_host_spans.is_empty() { out.write_all(b"\n    ")?; }
+    if !exp.top_host_spans.is_empty() {
+        out.write_all(b"\n    ")?;
+    }
     out.write_all(b"],\n    \"topSystems\": [")?;
     for (i, sys) in exp.top_systems.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      " } else { b",\n      " })?;
@@ -175,8 +211,76 @@ fn write_summary(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         write_us_as_ms(out, u64::from(sys.max_us))?;
         write!(out, ", \"count\": {} }}", sys.count)?;
     }
-    if !exp.top_systems.is_empty() { out.write_all(b"\n    ")?; }
+    if !exp.top_systems.is_empty() {
+        out.write_all(b"\n    ")?;
+    }
     out.write_all(b"]\n  }")
+}
+
+fn write_fast_paths(fp: &crate::FastPathsReport, out: &mut impl Write) -> io::Result<()> {
+    let r = &fp.remount;
+    let b = &r.blockers;
+    write!(
+        out,
+        "{{\n    \"remount\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"bounded\": {},\n      \"blocked\": {},\n      \"classified\": {},\n      \"boundedRate\": ",
+        r.observed_samples,
+        r.interval_resets,
+        r.bounded,
+        r.blocked(),
+        r.classified(),
+    )?;
+    write_opt_f64(out, r.bounded_rate())?;
+    write!(
+        out,
+        ",\n      \"blockers\": {{ \"multiOrItems\": {}, \"sizingOrEpoch\": {}, \"scrollport\": {}, \"boundaryStyle\": {}, \"interiorHazard\": {}, \"crossBoundary\": {}, \"postCheck\": {} }}\n    }}",
+        b.multi_or_items,
+        b.sizing_or_epoch,
+        b.scrollport,
+        b.boundary_style,
+        b.interior_hazard,
+        b.cross_boundary,
+        b.post_check,
+    )?;
+    if let Some(u) = &fp.upload {
+        let rr = &u.reject_reasons;
+        write!(
+            out,
+            ",\n    \"upload\": {{\n      \"observedSamples\": {},\n      \"intervalResets\": {},\n      \"writeCalls\": {},\n      \"prefixHits\": {},\n      \"prefixFallbacks\": {},\n      \"candidateCalls\": {},\n      \"noCandidateCalls\": {},\n      \"patchedCalls\": {},\n      \"candidateHitRate\": ",
+            u.observed_samples,
+            u.interval_resets,
+            u.write_calls,
+            u.prefix_hits,
+            u.prefix_fallbacks,
+            u.candidate_calls(),
+            u.no_candidate_calls,
+            u.patched_calls,
+        )?;
+        write_opt_f64(out, u.candidate_hit_rate())?;
+        out.write_all(b",\n      \"writeCallHitRate\": ")?;
+        write_opt_f64(out, u.write_call_hit_rate())?;
+        write!(
+            out,
+            ",\n      \"skippedPrefixInstances\": {},\n      \"skippedPrefixBytes\": {},\n      \"scannedInstances\": {},\n      \"scannedBytes\": {},\n      \"comparedInstances\": {},\n      \"proofComparedInstances\": {},\n      \"uploadedSpans\": {},\n      \"uploadedInstances\": {},\n      \"uploadedBytes\": {},\n      \"rejectReasons\": {{ \"noShadowBaseline\": {}, \"streamOrPaintMismatch\": {}, \"deviceOrBufferChanged\": {}, \"atlasEpochChanged\": {}, \"imageEpochChanged\": {}, \"surfaceOrEnvChanged\": {}, \"layerOrEffectActive\": {}, \"guardMismatch\": {} }}\n    }}",
+            u.skipped_prefix_instances,
+            u.skipped_prefix_bytes,
+            u.scanned_instances,
+            u.scanned_bytes,
+            u.compared_instances,
+            u.proof_compared_instances,
+            u.uploaded_spans,
+            u.uploaded_instances,
+            u.uploaded_bytes,
+            rr.no_shadow_baseline,
+            rr.stream_or_paint_mismatch,
+            rr.device_or_buffer_changed,
+            rr.atlas_epoch_changed,
+            rr.image_epoch_changed,
+            rr.surface_or_env_changed,
+            rr.layer_or_effect_active,
+            rr.guard_mismatch,
+        )?;
+    }
+    out.write_all(b"\n  }")
 }
 
 fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
@@ -203,7 +307,9 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
             out.write_all(b"{")?;
             let mut first = true;
             for (idx, &us) in f.stages_us.iter().enumerate() {
-                if us == 0 { continue; }
+                if us == 0 {
+                    continue;
+                }
                 out.write_all(if first { b" " } else { b", " })?;
                 first = false;
                 write_json_str(out, stage_name_by_index(idx))?;
@@ -222,7 +328,10 @@ fn write_spikes(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
                 out.write_all(if first { b" " } else { b", " })?;
                 first = false;
                 let stage = stage_name_by_index(usize::from(entry.stage_idx));
-                let span = exp.host_span_table.name_by_index(usize::from(entry.span_id)).unwrap_or("unknown");
+                let span = exp
+                    .host_span_table
+                    .name_by_index(usize::from(entry.span_id))
+                    .unwrap_or("unknown");
                 write_json_pair_key(out, stage, span)?;
                 out.write_all(b": ")?;
                 write_us_as_ms(out, u64::from(entry.us))?;
@@ -282,20 +391,33 @@ fn write_memory(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
     for (i, row) in exp.memory_rows.iter().enumerate() {
         out.write_all(if i == 0 { b"\n      [" } else { b",\n      [" })?;
         write_signed_us_as_ms(out, row.at_us_signed)?;
-        out.write_all(b",")?; write_opt_u64(out, row.rss)?;
-        out.write_all(b",")?; write_opt_u64(out, row.footprint)?;
-        out.write_all(b",")?; write_opt_u64(out, row.commit)?;
-        out.write_all(b",")?; write_opt_i64(out, row.heap_live)?;
-        out.write_all(b",")?; write_opt_u64(out, row.rss_peak)?;
-        out.write_all(b",")?; write_opt_u64(out, row.footprint_peak)?;
-        out.write_all(b",")?; write_opt_u64(out, row.anon_rss)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.rss)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.footprint)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.commit)?;
+        out.write_all(b",")?;
+        write_opt_i64(out, row.heap_live)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.rss_peak)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.footprint_peak)?;
+        out.write_all(b",")?;
+        write_opt_u64(out, row.anon_rss)?;
         out.write_all(b"]")?;
     }
-    if !exp.memory_rows.is_empty() { out.write_all(b"\n    ")?; }
+    if !exp.memory_rows.is_empty() {
+        out.write_all(b"\n    ")?;
+    }
     out.write_all(b"]\n  }")
 }
 
-fn write_owner_residency(r: rune::render::OwnerResidency, domain: Option<&'static str>, out: &mut impl Write) -> io::Result<()> {
+fn write_owner_residency(
+    r: rune::render::OwnerResidency,
+    domain: Option<&'static str>,
+    out: &mut impl Write,
+) -> io::Result<()> {
     out.write_all(b"{ ")?;
     if let Some(d) = domain {
         out.write_all(b"\"domain\": ")?;
@@ -305,7 +427,12 @@ fn write_owner_residency(r: rune::render::OwnerResidency, domain: Option<&'stati
     write!(
         out,
         "\"allocated\": {}, \"used\": {}, \"pinned\": {}, \"evictable\": {}, \"inFlight\": {}, \"allocations\": {} }}",
-        r.allocated_bytes, r.used_bytes, r.pinned_bytes, r.evictable_bytes, r.in_flight_bytes, r.allocations,
+        r.allocated_bytes,
+        r.used_bytes,
+        r.pinned_bytes,
+        r.evictable_bytes,
+        r.in_flight_bytes,
+        r.allocations,
     )
 }
 
@@ -320,7 +447,11 @@ fn write_residency(res: rune::render::WindowResidency, out: &mut impl Write) -> 
     write_owner_residency(res.cpu_heap_totals(), None, out)?;
     out.write_all(b",\n      \"owners\": {")?;
     for (i, (owner, r)) in res.iter().enumerate() {
-        out.write_all(if i == 0 { b"\n        " } else { b",\n        " })?;
+        out.write_all(if i == 0 {
+            b"\n        "
+        } else {
+            b",\n        "
+        })?;
         write_json_str(out, owner.as_str())?;
         out.write_all(b": ")?;
         write_owner_residency(r, Some(owner.domain().as_str()), out)?;
@@ -352,8 +483,12 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
             out.write_all(b"[")?;
             let mut first = true;
             for (idx, &us) in f.stages_us.iter().enumerate() {
-                if us == 0 { continue; }
-                if !first { out.write_all(b",")?; }
+                if us == 0 {
+                    continue;
+                }
+                if !first {
+                    out.write_all(b",")?;
+                }
                 first = false;
                 write!(out, "{idx},{us}")?;
             }
@@ -365,7 +500,9 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         if f.host_valid() {
             out.write_all(b"[")?;
             for (j, entry) in f.host_span_slice().iter().enumerate() {
-                if j > 0 { out.write_all(b",")?; }
+                if j > 0 {
+                    out.write_all(b",")?;
+                }
                 write!(out, "{},{},{}", entry.stage_idx, entry.span_id, entry.us)?;
             }
             out.write_all(b"]")?;
@@ -375,14 +512,19 @@ fn write_frames(exp: &CaptureExport, out: &mut impl Write) -> io::Result<()> {
         out.write_all(b",")?;
         write_opt_u32(out, f.host_valid().then_some(f.omitted_host_us))?;
         out.write_all(b",")?;
-        write_opt_u32(out, (f.stage_valid() && f.host_valid()).then_some(f.runtime_uninstrumented_us))?;
+        write_opt_u32(
+            out,
+            (f.stage_valid() && f.host_valid()).then_some(f.runtime_uninstrumented_us),
+        )?;
         out.write_all(b",")?;
         write_opt_str(out, f.top_system)?;
         out.write_all(b",")?;
         write_opt_u32(out, f.top_system.map(|_| f.top_system_us))?;
         out.write_all(b"]")?;
     }
-    if !exp.frames.is_empty() { out.write_all(b"\n    ")?; }
+    if !exp.frames.is_empty() {
+        out.write_all(b"\n    ")?;
+    }
     out.write_all(b"]\n  }")
 }
 
@@ -415,52 +557,91 @@ fn write_json_escaped_inner(out: &mut impl Write, s: &str) -> io::Result<()> {
             0x00..=0x1F => None,
             _ => continue,
         };
-        if start < i { out.write_all(&bytes[start..i])?; }
-        if let Some(seq) = esc { out.write_all(seq)?; } else { write!(out, "\\u{b:04x}")?; }
+        if start < i {
+            out.write_all(&bytes[start..i])?;
+        }
+        if let Some(seq) = esc {
+            out.write_all(seq)?;
+        } else {
+            write!(out, "\\u{b:04x}")?;
+        }
         start = i + 1;
     }
-    if start < bytes.len() { out.write_all(&bytes[start..])?; }
+    if start < bytes.len() {
+        out.write_all(&bytes[start..])?;
+    }
     Ok(())
 }
 
 fn write_opt_str(out: &mut impl Write, v: Option<&str>) -> io::Result<()> {
-    match v { Some(s) => write_json_str(out, s), None => out.write_all(b"null") }
+    match v {
+        Some(s) => write_json_str(out, s),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_f32(out: &mut impl Write, v: f32) -> io::Result<()> {
-    if !v.is_finite() { out.write_all(b"null") } else { write!(out, "{}", if v == 0.0 { 0.0 } else { v }) }
+    if !v.is_finite() {
+        out.write_all(b"null")
+    } else {
+        write!(out, "{}", if v == 0.0 { 0.0 } else { v })
+    }
 }
 
 fn write_opt_f32(out: &mut impl Write, v: Option<f32>) -> io::Result<()> {
-    match v { Some(n) => write_f32(out, n), None => out.write_all(b"null") }
+    match v {
+        Some(n) => write_f32(out, n),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_f64(out: &mut impl Write, v: f64) -> io::Result<()> {
-    if !v.is_finite() { out.write_all(b"null") } else { write!(out, "{}", if v == 0.0 { 0.0 } else { v }) }
+    if !v.is_finite() {
+        out.write_all(b"null")
+    } else {
+        write!(out, "{}", if v == 0.0 { 0.0 } else { v })
+    }
 }
 
 fn write_opt_f64(out: &mut impl Write, v: Option<f64>) -> io::Result<()> {
-    match v { Some(n) => write_f64(out, n), None => out.write_all(b"null") }
+    match v {
+        Some(n) => write_f64(out, n),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_opt_u32(out: &mut impl Write, v: Option<u32>) -> io::Result<()> {
-    match v { Some(n) => write!(out, "{n}"), None => out.write_all(b"null") }
+    match v {
+        Some(n) => write!(out, "{n}"),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_opt_u64(out: &mut impl Write, v: Option<u64>) -> io::Result<()> {
-    match v { Some(n) => write!(out, "{n}"), None => out.write_all(b"null") }
+    match v {
+        Some(n) => write!(out, "{n}"),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_opt_i64(out: &mut impl Write, v: Option<i64>) -> io::Result<()> {
-    match v { Some(n) => write!(out, "{n}"), None => out.write_all(b"null") }
+    match v {
+        Some(n) => write!(out, "{n}"),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_us_as_ms(out: &mut impl Write, us: u64) -> io::Result<()> {
     let (whole, frac) = (us / 1_000, us % 1_000);
-    if frac == 0 { write!(out, "{whole}") }
-    else if frac % 100 == 0 { write!(out, "{whole}.{}", frac / 100) }
-    else if frac % 10 == 0 { write!(out, "{whole}.{:02}", frac / 10) }
-    else { write!(out, "{whole}.{frac:03}") }
+    if frac == 0 {
+        write!(out, "{whole}")
+    } else if frac % 100 == 0 {
+        write!(out, "{whole}.{}", frac / 100)
+    } else if frac % 10 == 0 {
+        write!(out, "{whole}.{:02}", frac / 10)
+    } else {
+        write!(out, "{whole}.{frac:03}")
+    }
 }
 
 fn write_signed_us_as_ms(out: &mut impl Write, us: i128) -> io::Result<()> {
@@ -473,11 +654,16 @@ fn write_signed_us_as_ms(out: &mut impl Write, us: i128) -> io::Result<()> {
 }
 
 fn write_opt_us_as_ms(out: &mut impl Write, us: Option<u64>) -> io::Result<()> {
-    match us { Some(v) => write_us_as_ms(out, v), None => out.write_all(b"null") }
+    match us {
+        Some(v) => write_us_as_ms(out, v),
+        None => out.write_all(b"null"),
+    }
 }
 
 fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<()> {
-    let Some(r) = range else { return out.write_all(b"null") };
+    let Some(r) = range else {
+        return out.write_all(b"null");
+    };
     out.write_all(b"[")?;
     write_us_as_ms(out, nanos_to_us_round_u64(r.lower.as_nanos()))?;
     out.write_all(b", ")?;
@@ -489,7 +675,11 @@ fn write_bin_range(out: &mut impl Write, range: Option<BinRange>) -> io::Result<
 }
 
 fn write_cache_counts(out: &mut impl Write, counts: CacheCounts) -> io::Result<()> {
-    write!(out, "{{ \"hits\": {}, \"misses\": {}, \"hitRate\": ", counts.hits, counts.misses)?;
+    write!(
+        out,
+        "{{ \"hits\": {}, \"misses\": {}, \"hitRate\": ",
+        counts.hits, counts.misses
+    )?;
     write_opt_f64(out, counts.hit_rate())?;
     out.write_all(b" }")
 }
@@ -500,7 +690,11 @@ fn format_utc_iso8601_ms(ms: u64, out: &mut impl Write) -> io::Result<()> {
     let (total_secs, millis) = (ms / 1_000, ms % 1_000);
     let secs_of_day = total_secs % 86_400;
     let days = (total_secs / 86_400) as i64;
-    let (hour, minute, second) = (secs_of_day / 3_600, (secs_of_day % 3_600) / 60, secs_of_day % 60);
+    let (hour, minute, second) = (
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60,
+    );
 
     // Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
     let z = days + 719_468;
@@ -517,5 +711,8 @@ fn format_utc_iso8601_ms(ms: u64, out: &mut impl Write) -> io::Result<()> {
         return out.write_all(b"null");
     }
 
-    write!(out, "\"{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z\"")
+    write!(
+        out,
+        "\"{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z\""
+    )
 }

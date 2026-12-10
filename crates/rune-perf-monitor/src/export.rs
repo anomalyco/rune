@@ -10,6 +10,7 @@ use crate::activity::Activity;
 use crate::export_ring::{
     EXPORT_FLAG_BREACH, EXPORT_FLAG_HAS_ALLOC, EXPORT_FLAG_STAGE_VALID, ExportFrame,
 };
+use crate::fast_paths::FastPathsReport;
 use crate::monitor::{Capture, FrameSample, WindowMonitor};
 use crate::process::ProcessHistory;
 use crate::spans::{
@@ -155,6 +156,7 @@ pub struct CaptureExport {
     pub(crate) ring: RingSummary,
     pub(crate) top_host_spans: Vec<TopHostSpan>,
     pub(crate) top_systems: Vec<TopSystem>,
+    pub(crate) fast_paths: Option<Box<FastPathsReport>>,
     pub(crate) spikes: Vec<ExportFrame>,
     pub(crate) process_status: &'static str,
     pub(crate) memory_primary: &'static str,
@@ -203,19 +205,47 @@ fn upsert_breakdown(target: &mut Vec<(&'static str, u64)>, name: &'static str, b
 
 impl CaptureExport {
     /// Returns the schema version string (`"rune.perf.v1"`).
-    pub const fn schema(&self) -> &'static str { EXPORT_SCHEMA_VERSION }
+    pub const fn schema(&self) -> &'static str {
+        EXPORT_SCHEMA_VERSION
+    }
     /// Number of retained frames included in this export.
-    pub fn frame_count(&self) -> usize { self.frames.len() }
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
     /// Number of deduplicated expanded spike entries included in this export.
-    pub fn spike_count(&self) -> usize { self.spikes.len() }
+    pub fn spike_count(&self) -> usize {
+        self.spikes.len()
+    }
     /// Number of process memory rows included in this export.
-    pub fn memory_sample_count(&self) -> usize { self.memory_rows.len() }
+    pub fn memory_sample_count(&self) -> usize {
+        self.memory_rows.len()
+    }
     /// Optional per-subsystem byte counts exported under `memory.breakdown` (omitted from JSON
     /// when empty). Keys are compile-time `&'static str` identifiers.
-    pub fn memory_breakdown(&self) -> &[(&'static str, u64)] { &self.memory_breakdown }
+    pub fn memory_breakdown(&self) -> &[(&'static str, u64)] {
+        &self.memory_breakdown
+    }
     /// Optional per-window CPU/GPU resource residency snapshot exported under `memory.residency`
     /// (kept strictly separate from `memory.breakdown` and `heapLive`).
-    pub fn residency(&self) -> Option<rune::render::WindowResidency> { self.residency }
+    pub fn residency(&self) -> Option<rune::render::WindowResidency> {
+        self.residency
+    }
+    /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
+    /// `fastPaths` (omitted from JSON when `None`).
+    pub fn fast_paths(&self) -> Option<FastPathsReport> {
+        self.fast_paths.as_deref().copied()
+    }
+
+    /// Attaches a per-window fast-path interval aggregate to `fastPaths`.
+    pub fn with_fast_paths(mut self, report: FastPathsReport) -> Self {
+        self.fast_paths = Some(Box::new(report));
+        self
+    }
+
+    /// Sets or clears the optional `fastPaths` interval aggregate on this export.
+    pub fn set_fast_paths(&mut self, report: Option<FastPathsReport>) {
+        self.fast_paths = report.map(Box::new);
+    }
 
     /// Attaches a per-window CPU/GPU resource residency snapshot to `memory.residency`.
     /// Logical GPU bytes stay separated from Rust heap (`memory.breakdown` / `heapLive`) and OS
@@ -237,7 +267,10 @@ impl CaptureExport {
     ///
     /// Keys must be compile-time constant identifiers — never leaked runtime strings, file paths,
     /// URLs, session IDs, or user text.
-    pub fn with_memory_breakdown(mut self, entries: impl IntoIterator<Item = (&'static str, u64)>) -> Self {
+    pub fn with_memory_breakdown(
+        mut self,
+        entries: impl IntoIterator<Item = (&'static str, u64)>,
+    ) -> Self {
         for (name, bytes) in entries {
             self.procwatch_keys.retain(|k| *k != name);
             upsert_breakdown(&mut self.memory_breakdown, name, bytes);
@@ -380,6 +413,7 @@ pub(crate) fn build_export(
         ring,
         top_host_spans,
         top_systems,
+        fast_paths: snap.fast_paths().map(Box::new),
         spikes,
         process_status,
         memory_primary,
@@ -394,7 +428,9 @@ pub(crate) fn build_export(
 }
 
 fn compute_span_us(frames: &[ExportFrame]) -> u64 {
-    let Some(first) = frames.first() else { return 0 };
+    let Some(first) = frames.first() else {
+        return 0;
+    };
     let (mut min_at, mut max_at) = (first.at_us, first.at_us);
     for f in &frames[1..] {
         min_at = min_at.min(f.at_us);
@@ -411,7 +447,10 @@ fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Vec<TopHostSpan> {
         }
         let is_breach = f.is_breach();
         for entry in f.host_span_slice() {
-            if let Some(ex) = acc.iter_mut().find(|t| t.stage_idx == entry.stage_idx && t.span_id == entry.span_id) {
+            if let Some(ex) = acc
+                .iter_mut()
+                .find(|t| t.stage_idx == entry.stage_idx && t.span_id == entry.span_id)
+            {
                 ex.total_us = ex.total_us.saturating_add(u64::from(entry.us));
                 ex.max_us = ex.max_us.max(entry.us);
                 if is_breach {
@@ -471,10 +510,20 @@ fn aggregate_top_systems(frames: &[ExportFrame]) -> Vec<TopSystem> {
     acc
 }
 
-fn export_frame_from_sample(sample: &FrameSample, epoch: Option<Instant>, budget: Duration) -> ExportFrame {
-    let at_us = epoch.map_or(0, |e| nanos_to_us_round_u64(sample.at.saturating_duration_since(e).as_nanos()));
+fn export_frame_from_sample(
+    sample: &FrameSample,
+    epoch: Option<Instant>,
+    budget: Duration,
+) -> ExportFrame {
+    let at_us = epoch.map_or(0, |e| {
+        nanos_to_us_round_u64(sample.at.saturating_duration_since(e).as_nanos())
+    });
     let mut stages_us = [0u32; EXPORT_STAGE_COUNT];
-    let mut flags = if sample.work.is_some_and(|w| w >= budget) { EXPORT_FLAG_BREACH } else { 0 };
+    let mut flags = if sample.work.is_some_and(|w| w >= budget) {
+        EXPORT_FLAG_BREACH
+    } else {
+        0
+    };
     let (ui_alloc_bytes, ui_alloc_count) = match sample.ui_alloc {
         Some(a) => {
             flags |= EXPORT_FLAG_HAS_ALLOC;
@@ -498,7 +547,9 @@ fn export_frame_from_sample(sample: &FrameSample, epoch: Option<Instant>, budget
         outcome: rune::FrameOutcome::Drawn,
         work_us: sample.work.map(|d| nanos_to_us_round(d.as_nanos())),
         pacing_us,
-        input_to_frame_us: sample.input_to_frame.map(|d| nanos_to_us_round(d.as_nanos())),
+        input_to_frame_us: sample
+            .input_to_frame
+            .map(|d| nanos_to_us_round(d.as_nanos())),
         poll_count: 0,
         flags,
         ui_alloc_bytes,
@@ -526,7 +577,10 @@ fn insert_spike(spikes: &mut Vec<ExportFrame>, cand: ExportFrame) {
         }
         return;
     }
-    let pos = spikes.iter().position(|s| spike_better(&cand, s)).unwrap_or(spikes.len());
+    let pos = spikes
+        .iter()
+        .position(|s| spike_better(&cand, s))
+        .unwrap_or(spikes.len());
     if pos >= MAX_SPIKES {
         return;
     }
@@ -569,7 +623,10 @@ fn collect_spikes<'a>(
                 *ex = peak_frame;
             }
         } else {
-            let pos = spikes.iter().position(|s| spike_better(&peak_frame, s)).unwrap_or(spikes.len());
+            let pos = spikes
+                .iter()
+                .position(|s| spike_better(&peak_frame, s))
+                .unwrap_or(spikes.len());
             if pos < MAX_SPIKES {
                 if spikes.len() == MAX_SPIKES {
                     spikes.pop();
@@ -586,9 +643,13 @@ fn collect_spikes<'a>(
 
 fn signed_relative_us(at: Instant, origin: Instant) -> i128 {
     if at >= origin {
-        i128::from(nanos_to_us_round_u64(at.saturating_duration_since(origin).as_nanos()))
+        i128::from(nanos_to_us_round_u64(
+            at.saturating_duration_since(origin).as_nanos(),
+        ))
     } else {
-        -i128::from(nanos_to_us_round_u64(origin.saturating_duration_since(at).as_nanos()))
+        -i128::from(nanos_to_us_round_u64(
+            origin.saturating_duration_since(at).as_nanos(),
+        ))
     }
 }
 
@@ -596,14 +657,20 @@ fn build_memory(
     process: Option<&ProcessHistory>,
     monitor_epoch: Option<Instant>,
     frozen_at: Option<Instant>,
-) -> (Vec<MemoryRow>, &'static str, Option<f64>, Option<RestReclaimExport>) {
+) -> (
+    Vec<MemoryRow>,
+    &'static str,
+    Option<f64>,
+    Option<RestReclaimExport>,
+) {
     let Some(hist) = process else {
         return (Vec::new(), "rss", None, None);
     };
     let mut rows = Vec::with_capacity(hist.export_sample_count());
     let mut first_sample_at: Option<Instant> = None;
     let mut has_footprint = false;
-    let mut frozen_trend = frozen_at.map(|_| RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)));
+    let mut frozen_trend =
+        frozen_at.map(|_| RssTrend::new(Duration::from_secs(30), Duration::from_secs(2)));
 
     for s in hist.export_samples() {
         if frozen_at.is_some_and(|limit| s.at > limit) {

@@ -8,6 +8,7 @@ use rune::{Direction, El, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, StageSlice};
 use crate::ui::donut::resolve_stage_slices;
+use crate::ui::fast_paths::render_fast_paths_strip;
 use crate::ui::format::{
     format_1, format_1_key, format_2, format_2_key, format_cache_pct, format_cache_pct_key,
     format_span_us, stage_pretty_label, stage_to_group_key,
@@ -156,15 +157,19 @@ pub(crate) fn render_stage_section<S: 'static>(
     let denom = center_ms.unwrap_or(0.0).max(total);
     let has_host_spans = max_host_spans > 0 && !ctx.attribution.spans.is_empty();
     let slices_digest = hash_stage_slices(&slices, center_ms, denom, active_culprit);
+    let show_fast_paths =
+        show_caches && ctx.fast_paths.is_some() && ctx.avail_height.is_none_or(|h| h >= 196.0);
     let main_ver = (
         mode,
         rs as i32,
         narrow_rows,
         has_host_spans,
+        show_fast_paths,
         slices_digest,
         *theme,
     );
-    let spans_ver = has_host_spans.then(|| (max_host_spans, hash_spans(ctx.attribution.spans), *theme));
+    let spans_ver =
+        has_host_spans.then(|| (max_host_spans, hash_spans(ctx.attribution.spans), *theme));
     let caches_ver = show_caches.then(|| {
         (
             format_cache_pct_key(w.caches.memo),
@@ -173,7 +178,10 @@ pub(crate) fn render_stage_section<S: 'static>(
             *theme,
         )
     });
-    let stage_body_ver = (main_ver, spans_ver, caches_ver);
+    let fast_paths_ver = show_fast_paths
+        .then(|| ctx.fast_paths.as_deref().map(|fp| (*fp, *theme)))
+        .flatten();
+    let stage_body_ver = (main_ver, spans_ver, caches_ver, fast_paths_ver);
     let stage_body = rune::memo(format!("{key_prefix}-sbody"), stage_body_ver, || {
         let main_row = rune::memo(format!("{key_prefix}-smain"), main_ver, || {
             let ring_opts = ChartOpts {
@@ -240,7 +248,13 @@ pub(crate) fn render_stage_section<S: 'static>(
                 let gap_x = if narrow_rows { 4.0 } else { 6.0 };
                 let val_w = if narrow_rows { 42.0 } else { 48.0 };
                 let pct_w = if narrow_rows { 22.0 } else { 27.0 };
-                let max_rows = if has_host_spans { 5 } else { 8 };
+                let max_rows = if has_host_spans {
+                    5
+                } else if show_fast_paths {
+                    6
+                } else {
+                    8
+                };
                 let mut rcol = col()
                     .key(format!("{key_prefix}-srows"))
                     .grow(1.0)
@@ -398,6 +412,17 @@ pub(crate) fn render_stage_section<S: 'static>(
                         )
                         .child(values)
                 }));
+            if let Some(fpv) = fast_paths_ver
+                && let Some(fp) = ctx.fast_paths.as_deref()
+            {
+                sec = sec
+                    .child(h_rule(&format!("{key_prefix}-fpr-rule"), theme))
+                    .child(rune::memo(
+                        format!("{key_prefix}-fast-paths-m"),
+                        fpv,
+                        || render_fast_paths_strip(key_prefix, fp, theme),
+                    ));
+            }
         }
 
         sec

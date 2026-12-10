@@ -18,8 +18,8 @@ use crate::ui::ring::{CeilEvent, CeilState, LiveBar, LiveRing, step_ceil};
 use crate::ui::snapshot::{ProcessMetrics, dur_ms};
 use crate::ui::theme::PerfTheme;
 use crate::{
-    Capture, HostAttribution, HostSpanHandle, HostSpanTable, MemorySample, MonitorConfig,
-    ProcessHistory, ProcessSampler, SamplingLease, WindowMonitor, WindowSnapshot,
+    Capture, FastPathsReport, HostAttribution, HostSpanHandle, HostSpanTable, MemorySample,
+    MonitorConfig, ProcessHistory, ProcessSampler, SamplingLease, WindowMonitor, WindowSnapshot,
 };
 
 /// Minimum spacing between shared OS process memory worker requests (`1 Hz`).
@@ -175,6 +175,12 @@ impl WindowMonitorSnapshot<'_> {
     #[inline]
     pub fn host_span_table(&self) -> HostSpanTable {
         self.core.monitor.host_span_table()
+    }
+
+    /// Observed interval aggregate for cumulative remount and GPU upload fast-path counters.
+    #[inline]
+    pub fn fast_paths(&self) -> Option<FastPathsReport> {
+        self.snapshot().fast_paths()
     }
 
     /// Converts the most recently available [`crate::HostSpanSummary`] into [`PerfSpanEntry`] rows
@@ -472,6 +478,11 @@ impl PerfObserverHandle {
         if let Some(wake) = wake {
             wake();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_fast_paths_for_test(&self, fp: &rune::FrameFastPaths) {
+        self.core.borrow_mut().monitor.observe_fast_paths(fp);
     }
 
     #[cfg(test)]

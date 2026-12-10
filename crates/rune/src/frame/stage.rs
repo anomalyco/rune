@@ -3,6 +3,10 @@
 //! Pure stage-observability machinery lives in `rune-present`; this module wires Rune's text
 //! profiling hook installation and `frame::profile::Phase -> FrameStage` emission.
 
+pub use rune_present::timing::fast_paths::{
+    FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
+    UploadRejectCounts,
+};
 pub use rune_present::timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,
     WindowKeyEvent,
@@ -40,6 +44,9 @@ pub(crate) fn emit_phase(phase: crate::frame::profile::Phase, boundary: StageBou
     emit(stage, boundary);
 }
 
+#[cfg(test)]
+#[path = "fast_paths_tests.rs"]
+mod fast_paths_tests;
 #[cfg(test)]
 #[path = "stage_tests.rs"]
 mod tests;
