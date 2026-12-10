@@ -242,9 +242,9 @@ impl Haptics {
         self.head = 0;
         self.len = 0;
         let mut out = Vec::with_capacity(len);
-        for i in 0..len {
-            out.push(self.ring[(head + i) % MAX_PENDING]);
-        }
+        let first = len.min(MAX_PENDING - head);
+        out.extend_from_slice(&self.ring[head..head + first]);
+        out.extend_from_slice(&self.ring[..len - first]);
         out
     }
 }

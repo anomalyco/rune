@@ -95,7 +95,7 @@ impl LiveCore {
             .child(text(name).font(type_::SECTION).color(ink).truncate())
             .child(spacer())
             .child(text(self.count_in(group).to_string()).key(Row::count_key(first, depth)).font(type_::LABEL).color(tertiary(t)).ml(6.0))
-            .role("button").label(if folded { format!("Show {name}") } else { format!("Hide {name}") })
+            .role("button").label([if folded { "Show " } else { "Hide " }, name].concat())
             .on_press(move |_: &mut Controls, tx: &mut Tx| {
                 tx.cold_mut().playground.push(Request::Header(group));
                 tx.cold_mut().playground.push(Request::Fold(group, None));

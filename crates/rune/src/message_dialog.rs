@@ -364,7 +364,7 @@ pub(crate) fn resolve_cancel_button_index(buttons: &[MessageButton]) -> Option<u
 #[cfg(any(test, target_os = "windows", target_os = "linux"))]
 pub(crate) fn combined_body(message: &str, detail: Option<&str>) -> String {
     match (message.is_empty(), detail.filter(|d| !d.is_empty())) {
-        (false, Some(detail)) => format!("{message}\n\n{detail}"),
+        (false, Some(detail)) => [message, "\n\n", detail].concat(),
         (false, None) => message.to_owned(),
         (true, Some(detail)) => detail.to_owned(),
         (true, None) => String::new(),

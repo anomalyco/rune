@@ -82,9 +82,9 @@ impl Measurement<'_> {
             sub_cx.zoom = cx_out.zoom;
             sub_cx.reduced_motion = cx_out.reduced_motion;
             sub_cx.time_scale = cx_out.time_scale;
-            sub_cx.defaults = cx_out.defaults.clone();
+            sub_cx.defaults.clone_from(&cx_out.defaults);
             sub_cx.titlebar = cx_out.titlebar;
-            sub_cx.provided = spec.provided.clone();
+            sub_cx.provided.clone_from(&spec.provided);
 
             let state = self.app.states_ref();
             let cues = self.keyboard_cues;

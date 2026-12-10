@@ -76,7 +76,7 @@ impl LiveCore {
         }
         let rows = self.rows();
         let is_story = |r: &Row| matches!(r, Row::Story(..));
-        let Some(&last) = rows.iter().rev().find(|r| is_story(r)) else { return Nav::Pass };
+        let Some(&last) = rows.iter().rfind(|r| is_story(r)) else { return Nav::Pass };
         let at = rows.iter().position(|r| match (*r, self.header) {
             (Row::Header(g, ..), Some(h)) => g == h,
             (Row::Story(i, _), None) => i == self.selected,

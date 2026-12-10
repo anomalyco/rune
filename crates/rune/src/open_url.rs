@@ -351,9 +351,9 @@ pub(crate) fn redact_url_for_log(url: &str) -> String {
                 {
                     let has_sensitive_tail = !tail.is_empty() && tail != "/";
                     if has_userinfo || has_sensitive_tail {
-                        return format!("{scheme_lower}://{host_port}/<redacted>");
+                        return [scheme_lower, "://", host_port, "/<redacted>"].concat();
                     }
-                    return format!("{scheme_lower}://{host_port}{tail}");
+                    return [scheme_lower, "://", host_port, tail].concat();
                 }
             }
         } else if scheme.eq_ignore_ascii_case("mailto") {
