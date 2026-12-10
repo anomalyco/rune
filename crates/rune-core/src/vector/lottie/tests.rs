@@ -713,3 +713,24 @@ fn guards_extreme_frame_range_and_negative_scale_repeater() {
         "emitted geometry coordinates must be finite"
     );
 }
+
+#[test]
+fn solid_layer_with_non_ascii_hex_color_falls_back_without_panicking() {
+    for sc in ["#é1", "#1é", "#€", "#é1234", "#é123456"] {
+        let json = format!(
+            r##"{{"v":"5.12.2","fr":30,"ip":0,"op":30,"w":100,"h":100,"layers":[{{"ind":1,"ty":1,"sw":50,"sh":50,"sc":"{sc}","ip":0,"op":30}}]}}"##
+        );
+        let anim = LottieAnimation::from_json_str(&json)
+            .expect("non-ASCII solid-layer hex color must not fail or panic");
+        let shape = anim.sample_shape(0.0);
+        assert!(!shape.is_empty(), "solid layer with sc={sc:?} should emit geometry");
+        assert!(
+            shape.ops.iter().any(|op| matches!(
+                op,
+                Op::Rect { color, .. } | Op::Fill { color, .. } | Op::FillCompound { color, .. }
+                    if *color == crate::color::Color::BLACK
+            )),
+            "solid layer with invalid non-ASCII sc={sc:?} should fall back to Color::BLACK"
+        );
+    }
+}

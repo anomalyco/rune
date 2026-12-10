@@ -491,10 +491,13 @@ impl Color {
 /// `#rgb`, `#rrggbb` or `#rrggbbaa` (sRGB) to linear [`Color`].
 pub fn hex(s: &str) -> Option<Color> {
     let h = s.strip_prefix('#')?;
+    if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let p = |i: usize| u8::from_str_radix(h.get(i..i + 2)?, 16).ok().map(|v| v as f32 / 255.0);
     let (r, g, b, a) = match h.len() {
         3 => {
-            let q = |i: usize| u8::from_str_radix(&h[i..i + 1], 16).ok().map(|v| (v * 17) as f32 / 255.0);
+            let q = |i: usize| u8::from_str_radix(h.get(i..i + 1)?, 16).ok().map(|v| (v * 17) as f32 / 255.0);
             (q(0)?, q(1)?, q(2)?, 1.0)
         }
         6 => (p(0)?, p(2)?, p(4)?, 1.0),
