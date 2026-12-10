@@ -17,8 +17,9 @@ use super::key::{hash_dotlottie_limits, hash_opt_str, immediate_error, url_cache
 use super::url::{LottieUrlPolicy, LottieUrlTarget};
 use super::worker::{LoadInput, LoadSpec, spawn_load};
 
-/// Rust-heap gauge tracking estimated CPU bytes retained strongly in [`LottieCache`]'s bounded LRU
-/// (pending loads and uncached mounted entries outside the LRU are excluded).
+/// Rust-heap gauge tracking parsed animation CPU bytes retained strongly in [`LottieCache`]'s
+/// bounded LRU (excluding `ImageCache`-owned embedded raster bytes tracked in `rune.image.caches`,
+/// pending loads, and uncached mounted entries outside the LRU).
 pub(super) static LOTTIE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.image.lottie");
 
 const MIN_SWEEP_INTERVAL: usize = 64;
@@ -31,7 +32,10 @@ const TRIM_UNUSED_MAX_BYTES: usize = 4 * 1024 * 1024;
 struct LruSlot {
     /// Retained strongly so `weak_map` upgrades succeed while resident in the LRU.
     _state: Arc<State>,
+    /// Total budget bytes (parsed animation + embedded decoded raster budget) for LRU eviction.
     bytes: usize,
+    /// Animation-only bytes leased into `rune.image.lottie` (disjoint from `rune.image.caches`).
+    gauge_bytes: usize,
     last_used: u64,
 }
 
@@ -39,6 +43,7 @@ pub(crate) struct CacheInner {
     weak_map: HashMap<LottieId, Weak<State>>,
     lru: HashMap<LottieId, LruSlot>,
     lru_bytes: usize,
+    lru_gauge_bytes: usize,
     gauge: procwatch::Lease,
     tick: u64,
     max_entries: usize,
@@ -55,6 +60,7 @@ impl CacheInner {
             weak_map: HashMap::new(),
             lru: HashMap::new(),
             lru_bytes: 0,
+            lru_gauge_bytes: 0,
             gauge: procwatch::Lease::empty(&LOTTIE_GAUGE),
             tick: 0,
             max_entries,
@@ -68,7 +74,7 @@ impl CacheInner {
 
     #[inline]
     fn sync_gauge(&mut self) {
-        self.gauge.set(self.lru_bytes);
+        self.gauge.set(self.lru_gauge_bytes);
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -106,24 +112,24 @@ impl CacheInner {
         self.misses = self.misses.saturating_add(1);
     }
 
+    #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
     pub(super) fn retain_in_lru(&mut self, id: LottieId, state: Arc<State>, bytes: usize) {
+        self.retain_in_lru_with_gauge(id, state, bytes, bytes);
+    }
+
+    pub(super) fn retain_in_lru_with_gauge(&mut self, id: LottieId, state: Arc<State>, bytes: usize, gauge_bytes: usize) {
         if let Some(prev) = self.lru.remove(&id) {
             self.lru_bytes = self.lru_bytes.saturating_sub(prev.bytes);
+            self.lru_gauge_bytes = self.lru_gauge_bytes.saturating_sub(prev.gauge_bytes);
         }
         if self.max_entries == 0 || self.max_bytes == 0 || bytes > self.max_bytes {
             self.sync_gauge();
             return;
         }
-        let tick = self.next_tick();
+        let last_used = self.next_tick();
         self.lru_bytes = self.lru_bytes.saturating_add(bytes);
-        self.lru.insert(
-            id,
-            LruSlot {
-                _state: state,
-                bytes,
-                last_used: tick,
-            },
-        );
+        self.lru_gauge_bytes = self.lru_gauge_bytes.saturating_add(gauge_bytes);
+        self.lru.insert(id, LruSlot { _state: state, bytes, gauge_bytes, last_used });
         self.evict_to_budget(Some(id));
     }
 
@@ -140,6 +146,7 @@ impl CacheInner {
             };
             if let Some(removed) = self.lru.remove(&victim_id) {
                 self.lru_bytes = self.lru_bytes.saturating_sub(removed.bytes);
+                self.lru_gauge_bytes = self.lru_gauge_bytes.saturating_sub(removed.gauge_bytes);
                 self.evictions = self.evictions.saturating_add(1);
             }
         }
@@ -150,6 +157,7 @@ impl CacheInner {
         let mut removed = false;
         if let Some(slot) = self.lru.remove(&id) {
             self.lru_bytes = self.lru_bytes.saturating_sub(slot.bytes);
+            self.lru_gauge_bytes = self.lru_gauge_bytes.saturating_sub(slot.gauge_bytes);
             self.sync_gauge();
             removed = true;
         }
@@ -162,6 +170,7 @@ impl CacheInner {
     fn clear(&mut self) {
         self.lru.clear();
         self.lru_bytes = 0;
+        self.lru_gauge_bytes = 0;
         self.weak_map.clear();
         self.inserts_since_sweep = 0;
         self.sync_gauge();
@@ -169,6 +178,7 @@ impl CacheInner {
 
     fn rest(&mut self) {
         let mut kept_bytes = 0usize;
+        let mut kept_gauge_bytes = 0usize;
         let mut evicted = 0u64;
         self.lru.retain(|_, slot| {
             if Arc::strong_count(&slot._state) == 1 {
@@ -176,10 +186,12 @@ impl CacheInner {
                 false
             } else {
                 kept_bytes = kept_bytes.saturating_add(slot.bytes);
+                kept_gauge_bytes = kept_gauge_bytes.saturating_add(slot.gauge_bytes);
                 true
             }
         });
         self.lru_bytes = kept_bytes;
+        self.lru_gauge_bytes = kept_gauge_bytes;
         self.evictions = self.evictions.saturating_add(evicted);
         self.lru.shrink_to_fit();
         self.weak_map.retain(|_, v| v.strong_count() > 0);
@@ -211,6 +223,7 @@ impl CacheInner {
             };
             if let Some(removed) = self.lru.remove(&victim_id) {
                 self.lru_bytes = self.lru_bytes.saturating_sub(removed.bytes);
+                self.lru_gauge_bytes = self.lru_gauge_bytes.saturating_sub(removed.gauge_bytes);
                 unmounted_bytes = unmounted_bytes.saturating_sub(removed.bytes);
                 self.evictions = self.evictions.saturating_add(1);
             }

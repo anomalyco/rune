@@ -385,8 +385,8 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
     let _ = text.layout_rich("second layout entry", &[], style, 1.0, None);
     text.end_commit();
 
-    let after_first = text.layouts.total_bytes() as usize;
-    assert!(after_first > 0);
+    let after_first = text.layouts.heap_bytes();
+    assert!(after_first > text.layouts.total_bytes() as usize, "gauge must include Cache::map bucket overhead");
     assert_eq!(text.layouts.gauge_bytes(), after_first);
     if procwatch::gauges_enabled() {
         assert!(super::LAYOUTS_GAUGE.get() >= after_first as i64);
@@ -394,11 +394,11 @@ fn layouts_gauge_tracks_active_and_rest_bytes_precisely() {
 
     let _ = text.layout_rich("latest commit only", &[], style, 1.0, None);
     text.end_commit();
-    let before_rest = text.layouts.total_bytes() as usize;
+    let before_rest = text.layouts.heap_bytes();
     assert_eq!(text.layouts.gauge_bytes(), before_rest);
 
     text.rest();
-    let after_rest = text.layouts.total_bytes() as usize;
+    let after_rest = text.layouts.heap_bytes();
     assert!(after_rest < before_rest);
     assert_eq!(text.layouts.gauge_bytes(), after_rest);
     if procwatch::gauges_enabled() {
@@ -715,7 +715,7 @@ fn same_commit_max_content_to_definite_rebreaks_in_place_without_cloning() {
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
     let expected_bytes: u64 = text.layouts.values().map(|e| e.cost as u64).sum();
     assert_eq!(text.layouts.total_bytes(), expected_bytes);
-    assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize);
+    assert_eq!(text.layouts.gauge_bytes(), expected_bytes as usize + text.layouts.map_bytes());
 
     // Bit-exact match against a cold TextSystem laid out directly at Some(140.0).
     let mut cold = TextSystem::default();
@@ -852,4 +852,66 @@ fn single_line_wide_hit_clears_unconstrained_and_keep_prepared_preserves_flags()
     let entry_after = prep.layouts.values().next().expect("moved entry");
     assert_eq!(entry_after.prepared_pass(), pass, "in-place move must preserve prepared_pass");
     assert!(!entry_after.is_unconstrained());
+}
+
+#[test]
+fn layouts_gauge_accounts_for_map_capacity_slack_and_shrinks_on_rest() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Populate enough distinct entries to grow Cache::map capacity well past the 64-entry trim floor.
+    for i in 0..320 {
+        let s = format!("layout capacity slack entry #{i}");
+        let _ = text.layout_rich(&s, &[], style, 1.0, None);
+    }
+    text.end_commit();
+    let peak_cap = text.layouts.capacity();
+    let peak_map_bytes = text.layouts.map_bytes();
+    assert!(peak_cap >= 320);
+    assert_eq!(text.layouts.gauge_bytes(), text.layouts.total_bytes() as usize + peak_map_bytes);
+
+    // Next commit uses only one layout; rest() drops stale entries AND shrinks map capacity,
+    // reducing both map_bytes() and gauge_bytes().
+    let _ = text.layout_rich("single surviving layout", &[], style, 1.0, None);
+    text.end_commit();
+    text.rest();
+
+    assert_eq!(text.layouts.len(), 1);
+    assert!(text.layouts.capacity() < peak_cap, "rest() must shrink sparse Cache::map capacity");
+    assert!(text.layouts.map_bytes() < peak_map_bytes);
+    assert_eq!(
+        text.layouts.gauge_bytes(),
+        text.layouts.total_bytes() as usize + text.layouts.map_bytes(),
+    );
+}
+
+#[cfg(target_os = "windows")]
+#[test]
+fn soft_trim_retires_direct_write_faces_above_soft_cap() {
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::FontSmoothing::DirectWrite);
+    text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
+    let style = TextStyle::new(16.0, 400.0);
+    let layout = text.layout_rich("DirectWrite soft cap", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+
+    let (faces_before, sources_before) = text.windows.direct_write_cached_counts();
+    assert!(faces_before > 0 && faces_before <= 64 && sources_before > 0);
+
+    // Seed > 64 cached face entries so soft trim_unused() must retire the DirectWrite loader/faces.
+    text.windows.direct_write_insert_dummy_faces_for_test(65);
+    assert!(text.windows.direct_write_cached_counts().0 > 64);
+
+    text.trim_unused();
+    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "soft trim must retire >64 DirectWrite faces");
+    assert_eq!(text.windows.direct_write_loader_file_count(), 0, "soft trim must retire DirectWrite loader");
+
+    // Subsequent rasterization lazily recreates the loader and renders cleanly.
+    text.release_masks();
+    quads.clear();
+    text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
+    assert!(!quads.is_empty());
+    assert!(text.windows.direct_write_cached_counts().0 > 0);
 }

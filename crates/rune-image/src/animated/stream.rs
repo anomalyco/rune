@@ -112,6 +112,7 @@ pub(crate) struct SlotState {
     shown: Option<DecodedFrame>,
     next: Option<DecodedFrame>,
     phase: Phase,
+    gauge: procwatch::Lease,
 }
 
 impl SlotState {
@@ -122,6 +123,14 @@ impl SlotState {
             shown: None,
             next: None,
             phase: Phase::Idle,
+            gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
+        }
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.decoded_bytes());
         }
     }
 
@@ -142,7 +151,7 @@ impl SlotState {
 
     /// Transitions the slot on `Request`, `Finish`, or `Trim`, returning effects for the caller.
     pub(crate) fn step(&mut self, event: SlotEvent) -> Effects<SlotEffect> {
-        match event {
+        let fx = match event {
             SlotEvent::Request { target, wake } => {
                 if target == 0 || target >= self.valid_frames || self.has_frame(target) {
                     return Effects::none();
@@ -259,7 +268,9 @@ impl SlotState {
                 self.phase = Phase::Idle;
                 Effects::one(SlotEffect::Release { before_generation: self.generation })
             }
-        }
+        };
+        self.sync_gauge();
+        fx
     }
 
     /// Worker transition when picking up a queued `Decode` command for `generation`.
@@ -297,6 +308,7 @@ impl SlotState {
                 Some(nf) if nf > 0 => self.step(SlotEvent::Request { target: nf, wake: false }),
                 _ => Effects::none(),
             };
+            self.sync_gauge();
             return (SelectedFrame::First, fx);
         }
         if let Some(shown) = &self.shown && shown.index == target {
@@ -314,6 +326,7 @@ impl SlotState {
                 Some(nf) if nf > 0 => self.step(SlotEvent::Request { target: nf, wake: false }),
                 _ => Effects::none(),
             };
+            self.sync_gauge();
             return (SelectedFrame::Streamed { index: target, mips }, fx);
         }
         let shown_idx = self.shown.as_ref().map_or(0, |f| f.index);
@@ -325,6 +338,7 @@ impl SlotState {
             Some(f) => SelectedFrame::Streamed { index: f.index, mips: Arc::clone(&f.mips) },
             None => SelectedFrame::First,
         };
+        self.sync_gauge();
         (selected, fx)
     }
 
@@ -385,6 +399,7 @@ pub(crate) struct StreamMotion {
     plays: Option<u32>,
     source: OnceLock<Weak<rune_core::live::Source>>,
     slot: Mutex<LockedSlot>,
+    _bytes_lease: procwatch::Lease,
 }
 
 impl StreamMotion {
@@ -399,6 +414,7 @@ impl StreamMotion {
     ) -> Arc<Self> {
         static NEXT_ID: AtomicU64 = AtomicU64::new(1);
         let total_frames = ends.len();
+        let bytes_lease = crate::IMAGE_CACHES_GAUGE.track(bytes.len());
         Arc::new(Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             kind,
@@ -416,6 +432,7 @@ impl StreamMotion {
                 waiters: Vec::new(),
                 extra_sources: Vec::new(),
             }),
+            _bytes_lease: bytes_lease,
         })
     }
 

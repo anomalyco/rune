@@ -21,6 +21,9 @@ use crate::{Atlas, AtlasGlyph, Rasterized};
 /// Faces (a font at one set of variation coordinates), and font sources, kept before the cache
 /// starts over.
 const MAX_FACES: usize = 256;
+/// Soft-trim threshold above which active `TextSystem::trim_unused` calls also retire cached
+/// DirectWrite faces/sources so long sessions never accumulate up to `MAX_FACES`.
+const SOFT_TRIM_MAX_FACES: usize = 64;
 
 /// One glyph to rasterise: `key` names the face (font blob id, index, coordinates hash).
 pub(crate) struct Job<'a> {
@@ -194,7 +197,10 @@ impl DirectWrite {
         if self.scratch.capacity() > 4096 {
             self.scratch.shrink_to(4096);
         }
-        if idle_rest {
+        if idle_rest
+            || self.faces.len() > SOFT_TRIM_MAX_FACES
+            || self.sources.len() > SOFT_TRIM_MAX_FACES
+        {
             if !self.faces.is_empty() || !self.sources.is_empty() || self.loader.is_some() {
                 self.retire_loader();
             }
@@ -210,6 +216,13 @@ impl DirectWrite {
     #[cfg(test)]
     pub(crate) fn cached_counts(&self) -> (usize, usize) {
         (self.faces.len(), self.sources.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_dummy_faces_for_test(&mut self, count: usize) {
+        for i in 0..count {
+            self.faces.insert((u64::MAX - i as u64, 0, 0), None);
+        }
     }
 
     #[cfg(test)]

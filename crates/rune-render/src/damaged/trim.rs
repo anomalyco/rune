@@ -1,0 +1,311 @@
+//! CPU heap accounting (`rune.render.damage`) and 2×-hysteresis soft trimming for partial-damage
+//! culling scratch and retained hazard snapshots.
+
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::cull::PresentBaseline;
+use super::cull::{CullScratch, Runs, UnitBlock};
+use super::hazards::{BlurHazard, LayerHazard, RetainedHazards};
+use super::retained::{Retained, RetainedEvent, RetainedState};
+use super::{DamageState, Instance, MAX_RECTS, Renderer, Slots, lock};
+
+/// Rust-heap breakdown gauge tracking partial-damage CPU scratch (`CullScratch`, `HazardScratch`,
+/// `RetainedHazards`, cached `cycle` / `loop_units`, and armed rect/run buffers).
+pub static DAMAGE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.render.damage");
+
+#[inline]
+pub(super) fn runs_heap_bytes(runs: &Runs) -> usize {
+    let outer = runs.capacity().saturating_mul(std::mem::size_of::<Vec<std::ops::Range<u32>>>());
+    let inner: usize = runs
+        .iter()
+        .map(|r| r.capacity().saturating_mul(std::mem::size_of::<std::ops::Range<u32>>()))
+        .sum();
+    outer.saturating_add(inner)
+}
+
+#[inline]
+pub(super) fn shrink_vec_hysteresis<T>(v: &mut Vec<T>, floor: usize) {
+    if v.is_empty() {
+        if v.capacity() > 0 {
+            *v = Vec::new();
+        }
+        return;
+    }
+    let target = v.len().max(floor);
+    if v.capacity() > target.saturating_mul(2) {
+        v.shrink_to(target);
+    }
+}
+
+impl CullScratch {
+    /// Retained CPU heap bytes across `units`, `unit_blocks`, uniquely stashed `runs`, and `spare`.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let units = self
+            .units
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>());
+        let blocks = self
+            .unit_blocks
+            .capacity()
+            .saturating_mul(std::mem::size_of::<UnitBlock>());
+        let runs = self.runs.as_deref().map_or(0, runs_heap_bytes);
+        let spare = runs_heap_bytes(&self.spare);
+        units
+            .saturating_add(blocks)
+            .saturating_add(runs)
+            .saturating_add(spare)
+    }
+
+    /// Shrinks oversized culling scratch buffers with 2× hysteresis during periodic soft trims
+    /// (`Renderer::trim_unused`) while keeping live cached `units` / `unit_blocks` intact.
+    pub fn trim_unused(&mut self) {
+        shrink_vec_hysteresis(&mut self.units, 1024);
+        shrink_vec_hysteresis(&mut self.unit_blocks, 16);
+        if let Some(arc) = self.runs.as_mut()
+            && let Some(runs) = std::sync::Arc::get_mut(arc)
+        {
+            shrink_vec_hysteresis(runs, MAX_RECTS);
+            for r in runs.iter_mut() {
+                shrink_vec_hysteresis(r, 32);
+            }
+        }
+        if !self.spare.is_empty() || self.spare.capacity() > 0 {
+            self.spare = Vec::new();
+        }
+    }
+}
+
+impl RetainedHazards {
+    /// Retained CPU heap bytes across `blurs`, `layers`, and `prefix` snapshots.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let blurs = self
+            .blurs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<BlurHazard>());
+        let layers = self
+            .layers
+            .capacity()
+            .saturating_mul(std::mem::size_of::<LayerHazard>());
+        let prefix = self
+            .prefix
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Instance>());
+        blurs.saturating_add(layers).saturating_add(prefix)
+    }
+
+    /// Shrinks oversized retained hazard snapshot vectors with 2× hysteresis while preserving live
+    /// entries.
+    pub fn trim_unused(&mut self) {
+        shrink_vec_hysteresis(&mut self.blurs, 16);
+        shrink_vec_hysteresis(&mut self.layers, 16);
+        shrink_vec_hysteresis(&mut self.prefix, 64);
+    }
+}
+
+impl Default for DamageState {
+    fn default() -> Self {
+        Self {
+            retained: RetainedState::default(),
+            blit: None,
+            clear_transparent: None,
+            armed: Vec::new(),
+            runs: None,
+            scratch: CullScratch::default(),
+            hazard_scratch: Default::default(),
+            cycle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            loop_units: None,
+            layers_reached: false,
+            loop_armed: false,
+            use_copy: false,
+            clear: [0.0; 4],
+            drawn: None,
+            last_restore: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            looped: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            pixel: None,
+            slots: Slots::Off,
+            #[cfg(not(target_arch = "wasm32"))]
+            present_baseline: PresentBaseline::default(),
+            gauge: procwatch::Lease::empty(&DAMAGE_GAUGE),
+        }
+    }
+}
+
+impl DamageState {
+    /// Retained CPU heap bytes across `CullScratch`, `HazardScratch`, `RetainedHazards`,
+    /// `cycle`, `loop_units`, `runs` (deduplicated by `Arc` pointer), and `armed` buffers.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        let retained_hazards = self
+            .retained
+            .as_allocated()
+            .map_or(0, |r| r.hazards.heap_bytes());
+        let armed = self
+            .armed
+            .capacity()
+            .saturating_mul(std::mem::size_of::<[u32; 4]>());
+        let scratch_runs_ptr = self.scratch.runs.as_ref().map(std::sync::Arc::as_ptr);
+        let cycle_runs_ptr = self
+            .cycle
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map(|cull| std::sync::Arc::as_ptr(&cull.1));
+        let cycle_bytes = self
+            .cycle
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map_or(0, |cull| {
+                let rects = cull.0.capacity().saturating_mul(std::mem::size_of::<[u32; 4]>());
+                let runs = if Some(std::sync::Arc::as_ptr(&cull.1)) == scratch_runs_ptr {
+                    0
+                } else {
+                    runs_heap_bytes(&cull.1)
+                };
+                rects.saturating_add(runs)
+            });
+        let active_runs = self.runs.as_ref().map_or(0, |arc| {
+            let ptr = std::sync::Arc::as_ptr(arc);
+            if Some(ptr) == scratch_runs_ptr || Some(ptr) == cycle_runs_ptr {
+                0
+            } else {
+                runs_heap_bytes(arc)
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        let loop_units_bytes = self
+            .loop_units
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .map_or(0, |u| {
+                u.capacity()
+                    .saturating_mul(std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>())
+            });
+        #[cfg(target_arch = "wasm32")]
+        let loop_units_bytes = 0;
+        self.scratch
+            .heap_bytes()
+            .saturating_add(self.hazard_scratch.heap_bytes())
+            .saturating_add(retained_hazards)
+            .saturating_add(armed)
+            .saturating_add(cycle_bytes)
+            .saturating_add(active_runs)
+            .saturating_add(loop_units_bytes)
+    }
+
+    /// Syncs `rune.render.damage` with [`Self::heap_bytes`].
+    #[inline]
+    pub fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.gauge.set(self.heap_bytes());
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[inline]
+    pub fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
+
+    /// Periodic soft trim (`Renderer::trim_unused`): shrinks `CullScratch`, `HazardScratch`,
+    /// `RetainedHazards`, and `armed` with 2× hysteresis while preserving live cached units and
+    /// retained damage state, then syncs `rune.render.damage`.
+    pub fn trim_unused(&mut self) {
+        self.scratch.trim_unused();
+        self.hazard_scratch.trim_unused();
+        if let Some((r, _)) = self.retained.as_allocated_mut() {
+            r.hazards.trim_unused();
+        }
+        if self.armed.is_empty() && self.armed.capacity() > MAX_RECTS {
+            self.armed.shrink_to(MAX_RECTS);
+        }
+        self.sync_gauge();
+    }
+
+    pub(super) fn clear_retained(&mut self) -> Option<Retained> {
+        let (_, retired) = self.retained.step(RetainedEvent::Release);
+        (self.runs, self.drawn, self.cycle) = (None, None, None);
+        self.armed.clear();
+        self.armed.shrink_to_fit();
+        self.scratch.clear_and_shrink();
+        self.hazard_scratch.clear_and_shrink();
+        (self.layers_reached, self.loop_armed, self.slots, self.use_copy, self.last_restore) =
+            (false, false, Slots::Off, false, Default::default());
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            (self.loop_units, self.pixel, self.looped, self.present_baseline) =
+                (None, None, false, PresentBaseline::Stale);
+        }
+        self.sync_gauge();
+        retired
+    }
+}
+
+impl Renderer {
+    /// Drops the retained frame and blit pipeline after the renderer's target format changed
+    /// (`Renderer::try_set_format`) so the next armed frame rebuilds them for the new format.
+    pub fn invalidate_damage(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        drop(d.clear_retained());
+        d.blit = None;
+        d.clear_transparent = None;
+    }
+
+    /// Drops the retained full-window partial-damage `"last frame"` texture without rebuilding the
+    /// renderer or its blit/clear pipelines. The next eligible partial-damage sequence recreates
+    /// only the texture lazily on demand.
+    pub fn release_damage_copy(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        drop(d.clear_retained());
+    }
+
+    /// Drops the retained full-window damage texture at rest (`give_back(true)`, macOS `give_back(false)`, `clear_for_park`).
+    /// Keeps blit/clear pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn release_damage_retained(&mut self) {
+        self.release_damage_copy();
+    }
+
+    /// Clears cached culling units when visible rest drops the UI instance shadow.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn clear_damage_loop_units(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.loop_units = None;
+        d.scratch.clear_units_cache();
+        d.sync_gauge();
+    }
+
+    /// Periodic soft trim for partial-damage CPU scratch (`DamageState::trim_unused`), invoked
+    /// during `Renderer::trim_unused` and `Renderer::give_back`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn trim_damage_unused(&mut self) {
+        let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
+        d.trim_unused();
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn has_damage_loop_units(&self) -> bool {
+        lock(&self.damage).loop_units.is_some()
+    }
+
+    /// Logical bytes and `current` validity of the retained damage texture (`None` while deferred).
+    pub fn retained_damage_residency(&self) -> Option<(u64, bool)> {
+        let d = lock(&self.damage);
+        let r = d.retained.as_allocated()?;
+        Some((crate::residency::texture_logical_bytes(&r.texture), d.retained.as_current().is_some()))
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fn has_retained_damage(&self) -> bool {
+        lock(&self.damage).retained.is_allocated()
+    }
+}
+
+#[cfg(test)]
+#[path = "trim_tests.rs"]
+mod trim_tests;

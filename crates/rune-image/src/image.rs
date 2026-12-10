@@ -82,8 +82,13 @@ impl Image {
         let d = self.decoded()?.ok()?;
         d.intrinsic.or_else(|| d.mips.first().map(|m| [m.width as f32, m.height as f32]))
     }
-    /// CPU bytes this decoded image retains: its decoded mip pixel buffers plus any kept
-    /// animation frames.
+    /// CPU bytes this decoded image currently retains: its materialized mip pixel buffers plus
+    /// any kept animation frames.
+    ///
+    /// For images up to `1024 × 1024` pixels, sub-mips are built lazily on first downscaled
+    /// draw or `with_mip` access (opaque images retain mip 0 only until `level >= 1`;
+    /// translucent images retain mip 0 and straight-alpha mip 1 until `level >= 2`). Larger
+    /// images build their full mip pyramid eagerly off-thread.
     ///
     /// Returns `0` while the image is still pending or if decoding failed. Because
     /// [`crate::ImageCache`] deduplicates by content, two handles for the same bytes share one
@@ -98,7 +103,10 @@ impl Image {
     /// let cache = ImageCache::new(Arc::new(|| {}));
     /// let img = cache.rgba(4, 4, vec![255u8; 4 * 4 * 4]);
     /// assert_eq!(img.wait(), Ok([4, 4]));
-    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes.
+    /// // 4x4 mip 0 = 16 pixels * 4 bytes = 64 bytes (sub-mips build lazily on downscaled draw).
+    /// assert_eq!(img.decoded_bytes(), 64);
+    /// assert!(img.with_mip(1, |w, h, _| (w, h)) == Some((2, 2)));
+    /// // 4x4 + 2x2 + 1x1 mips = 21 pixels * 4 bytes = 84 bytes once sub-mips materialize.
     /// assert_eq!(img.decoded_bytes(), 84);
     /// assert!(!img.is_animated());
     /// ```

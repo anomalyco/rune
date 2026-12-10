@@ -8,6 +8,7 @@ use super::{AnimationControl, Motion};
 use crate::pixels::{Backing, ImageAtlas, Pixels, Placed};
 use crate::{
     ColorGamut, Decoded, FrameRgba, Image, ImageCache, ImageError, ImageLimits, State, mip_chain,
+    mip_chain_eager,
 };
 
 struct WakeProbe {
@@ -589,7 +590,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
     };
 
     // Deterministically seed frame 1 (green).
-    let green = Arc::from(mip_chain(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap().mips);
+    let green = Arc::from(mip_chain_eager(w, h, &[0, 255, 0, 255].repeat(n_px)).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: green, reached_target: true }));
@@ -610,7 +611,7 @@ fn stream_motion_paused_view_holds_atlas_slot_without_thrashing_stream() {
 
     // Seed frame 2 (blue) and advance the uncontrolled view to t = 2.5 (frame 2; next prefetch is
     // frame 0, so zero worker decode is enqueued).
-    let blue = Arc::from(mip_chain(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap().mips);
+    let blue = Arc::from(mip_chain_eager(w, h, &[0, 0, 255, 255].repeat(n_px)).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 2, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 2 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true }));
@@ -689,7 +690,7 @@ fn stream_motion_controlled_step_wakes_only_waiting_source_and_gpu_fallback_wake
     assert_eq!(nb_wait, None);
 
     // Completing frame 2 wakes ONLY view_b (not base, not paused view_c).
-    let blue = Arc::from(mip_chain(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap().mips);
+    let blue = Arc::from(mip_chain_eager(8, 8, &[0, 0, 255, 255].repeat(64)).unwrap());
     let fx = stream.finish(0, FinishOutcome::Frame { index: 2, mips: blue, reached_target: true });
     assert!(!fx.is_empty());
     stream.notify();
@@ -797,7 +798,7 @@ fn frame_rgba_eager_streamed_native_display_p3_and_unpremultiply() {
     };
 
     // Seed frame 1 in `next` slot; leave frame 2 uncached.
-    let f1_mips = Arc::from(mip_chain(3, 1, &r1.rgba).unwrap().mips);
+    let f1_mips = Arc::from(mip_chain_eager(3, 1, &r1.rgba).unwrap());
     drop(stream.test_step(SlotEvent::Request { target: 1, wake: false }));
     assert_eq!(stream.begin(0), BeginDecision::Decode { target: 1 });
     drop(stream.finish(0, FinishOutcome::Frame { index: 1, mips: f1_mips, reached_target: true }));

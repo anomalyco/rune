@@ -674,6 +674,9 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
     .expect("64x64 PNG fits 64 KiB decoded budget");
     let img = &loaded.images[0].1;
     assert_eq!(img.wait(), Ok([64, 64]));
+    // Opaque 64x64 PNG starts with mip 0 (16,384 B) and materializes full mip chain (> 20 KB) on downscale.
+    assert_eq!(img.decoded_bytes(), 64 * 64 * 4);
+    assert_eq!(img.with_mip(1, |w, h, _| (w, h)), Some((32, 32)));
     let decoded_px_bytes = img.decoded_bytes();
     assert!(decoded_px_bytes > 20_000, "64x64 mip chain is > 20 KB, got {decoded_px_bytes}");
     assert!(
@@ -681,6 +684,14 @@ fn decoded_image_budget_blocks_svg_and_png_bombs_and_accounts_decoded_bytes_in_l
         "estimated_bytes ({}) must count decoded pixels (>= {decoded_px_bytes}), not encoded PNG bytes",
         loaded.estimated_bytes
     );
+    // LOTTIE_GAUGE tracks anim_bytes alone so embedded rasters in rune.image.caches are not double-counted.
+    assert_eq!(loaded.anim_bytes, loaded.animation.estimated_bytes());
+    assert!(loaded.anim_bytes < loaded.estimated_bytes);
+    let state = Arc::new(super::handle::State::new([0xEE; 32], None, None));
+    let mut guard = cache.inner.lock().unwrap();
+    let before_gauge = guard.gauge_bytes();
+    guard.retain_in_lru_with_gauge([0xEE; 32], state, loaded.estimated_bytes, loaded.anim_bytes);
+    assert_eq!(guard.gauge_bytes() - before_gauge, loaded.anim_bytes);
 }
 
 #[test]

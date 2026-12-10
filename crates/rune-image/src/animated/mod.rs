@@ -35,11 +35,13 @@ mod worker;
 
 pub use control::AnimationControl;
 
-use super::{Decoded, ImageError, ImageLimits, Mip};
+use super::{Decoded, ImageError, ImageLimits, Mip, MipChain};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use super::{icc, scaled_dimensions};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::mips::{maybe_downsample_rgba_with_max_source, mip_chain};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::mips::mip_chain_eager;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use stream::StreamMotion;
 
@@ -66,8 +68,8 @@ pub(crate) fn fits_eager_budget(frame_count: usize, per_frame: u64, eager_budget
 
 /// Eagerly decoded frames after frame 0 (which lives in `Decoded::mips`) and frame timing.
 pub(crate) struct EagerMotion {
-    /// Frames 1.. as mip chains.
-    pub frames: Vec<Vec<Mip>>,
+    /// Frames 1.. as lazy mip chains (mip 0 eager, sub-mips built on first downscaled draw).
+    pub frames: Vec<MipChain>,
     /// Seconds from the start of a play to the end of each frame, frame 0's first; the last is
     /// the length of a play.
     pub ends: Vec<f64>,
@@ -84,7 +86,7 @@ pub(crate) enum Motion {
 
 /// Result of reconstructing a slot's pixels in `Backing::Gpu` mode.
 pub(crate) enum ReconstructedFrame<'a> {
-    Borrowed(&'a [Mip]),
+    Borrowed(&'a MipChain),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     StreamExact(Arc<[Mip]>),
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -109,14 +111,14 @@ pub(crate) fn at_ends(ends: &[f64], plays: Option<u32>, t: f64) -> (usize, Optio
 }
 
 impl Motion {
-    pub(crate) fn eager(frames: Vec<Vec<Mip>>, ends: Vec<f64>, plays: Option<u32>) -> Self {
+    pub(crate) fn eager(frames: Vec<MipChain>, ends: Vec<f64>, plays: Option<u32>) -> Self {
         Self::Eager(EagerMotion { frames, ends, plays })
     }
 
     /// CPU bytes retained for the animation beyond frame 0 (`Decoded::mips`).
     pub(crate) fn decoded_bytes(&self) -> usize {
         match self {
-            Motion::Eager(m) => m.frames.iter().flatten().map(|m| m.pixels.len()).sum(),
+            Motion::Eager(m) => m.frames.iter().map(MipChain::materialized_bytes).sum(),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Motion::Stream(s) => s.decoded_bytes(),
         }
@@ -165,7 +167,7 @@ impl Motion {
     }
 
     /// Borrows frame `i`'s mips for an eager animation (or frame 0 for any animation).
-    pub(crate) fn eager_frame<'a>(&'a self, first: &'a [Mip], i: usize) -> &'a [Mip] {
+    pub(crate) fn eager_frame<'a>(&'a self, first: &'a MipChain, i: usize) -> &'a MipChain {
         if i == 0 {
             return first;
         }
@@ -177,12 +179,12 @@ impl Motion {
     }
 
     /// Checked variant of [`Self::eager_frame`] for static/eager lookup.
-    pub(crate) fn frame_checked<'a>(&'a self, first: &'a [Mip], i: usize) -> Option<&'a [Mip]> {
+    pub(crate) fn frame_checked<'a>(&'a self, first: &'a MipChain, i: usize) -> Option<&'a MipChain> {
         if i == 0 {
             return Some(first);
         }
         match self {
-            Motion::Eager(m) => m.frames.get(i - 1).map(Vec::as_slice),
+            Motion::Eager(m) => m.frames.get(i - 1),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Motion::Stream(_) => None,
         }
@@ -190,12 +192,12 @@ impl Motion {
 
     /// Looks up frame `i` for `Backing::Gpu` live-slot reconstruction, falling back to the
     /// currently held streamed frame (or frame 0) if a streamed frame was trimmed or superseded.
-    pub(crate) fn reconstruct_frame<'a>(&'a self, first: &'a [Mip], i: usize) -> Option<ReconstructedFrame<'a>> {
+    pub(crate) fn reconstruct_frame<'a>(&'a self, first: &'a MipChain, i: usize) -> Option<ReconstructedFrame<'a>> {
         if i == 0 {
             return Some(ReconstructedFrame::Borrowed(first));
         }
         match self {
-            Motion::Eager(m) => m.frames.get(i - 1).map(|v| ReconstructedFrame::Borrowed(v.as_slice())),
+            Motion::Eager(m) => m.frames.get(i - 1).map(ReconstructedFrame::Borrowed),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Motion::Stream(s) => Some(match s.snapshot_or_fallback(i) {
                 stream::Snapshot::Exact(mips) => ReconstructedFrame::StreamExact(mips),
@@ -246,7 +248,7 @@ impl Motion {
     }
 
     /// Extracts frame `index` as straight-alpha RGBA8 in the animation's native colour gamut.
-    pub(crate) fn frame_rgba(&self, first: &[Mip], index: usize) -> Option<(u32, u32, Vec<u8>)> {
+    pub(crate) fn frame_rgba(&self, first: &MipChain, index: usize) -> Option<(u32, u32, Vec<u8>)> {
         if index == 0 {
             let mip = first.first()?;
             return Some((mip.width, mip.height, crate::mips::straight_rgba_native(&mip.pixels)));
@@ -307,7 +309,7 @@ impl Motion {
     }
 
     #[cfg(test)]
-    pub(crate) fn eager_frames(&self) -> Option<&[Vec<Mip>]> {
+    pub(crate) fn eager_frames(&self) -> Option<&[MipChain]> {
         match self {
             Motion::Eager(m) => Some(&m.frames),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -415,6 +417,22 @@ pub(super) fn open_frames(
 
 /// Converts ICC, optionally downsamples to `max_px`, and builds a linear-premultiplied mip chain.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+fn decode_frame_chain(
+    mut buffer: image::RgbaImage,
+    transform: Option<&icc::Transform>,
+    max_px: Option<u32>,
+    limits: ImageLimits,
+) -> Result<MipChain, ImageError> {
+    if let Some(transform) = transform {
+        transform.apply_rgba(&mut buffer);
+    }
+    let (w, h) = (buffer.width(), buffer.height());
+    let max_source_side = if max_px.is_some() { limits.max_source_side() } else { limits.max_side() };
+    let (w, h, raw) = maybe_downsample_rgba_with_max_source(w, h, buffer.into_raw(), max_px, max_source_side)?;
+    Ok(mip_chain(w, h, &raw)?.mips)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(super) fn decode_frame_mips(
     mut buffer: image::RgbaImage,
     transform: Option<&icc::Transform>,
@@ -427,7 +445,7 @@ pub(super) fn decode_frame_mips(
     let (w, h) = (buffer.width(), buffer.height());
     let max_source_side = if max_px.is_some() { limits.max_source_side() } else { limits.max_side() };
     let (w, h, raw) = maybe_downsample_rgba_with_max_source(w, h, buffer.into_raw(), max_px, max_source_side)?;
-    Ok(mip_chain(w, h, &raw)?.mips)
+    mip_chain_eager(w, h, &raw)
 }
 
 /// Decodes an animation of more than one frame, returns [`AnimatedDecode::NotAnimated`] for a
@@ -514,7 +532,7 @@ pub(super) fn decode_with_limits(
         let first = match frames.next() {
             Some(Ok(frame)) => {
                 if !alive() { return AnimatedDecode::Cancelled; }
-                match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
+                match decode_frame_chain(frame.into_buffer(), transform.as_ref(), max_px, limits) {
                     Ok(mips) => mips,
                     Err(e) => return AnimatedDecode::Done(Err(e)),
                 }
@@ -551,7 +569,7 @@ pub(super) fn decode_with_limits(
             let first = match frames.next() {
                 Some(Ok(frame)) => {
                     if !alive() { return AnimatedDecode::Cancelled; }
-                    match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
+                    match decode_frame_chain(frame.into_buffer(), transform.as_ref(), max_px, limits) {
                         Ok(mips) => mips,
                         Err(e) => return AnimatedDecode::Done(Err(e)),
                     }
@@ -612,7 +630,7 @@ pub(super) fn decode_with_limits(
         let (numer, denom) = frame.delay().numer_denom_ms();
         let ms = f64::from(numer) / f64::from(denom.max(1));
         elapsed += scan::frame_duration_secs(ms);
-        match decode_frame_mips(frame.into_buffer(), transform.as_ref(), max_px, limits) {
+        match decode_frame_chain(frame.into_buffer(), transform.as_ref(), max_px, limits) {
             Ok(mips) => chains.push(mips),
             Err(e) => return AnimatedDecode::Done(Err(e)),
         }
@@ -637,7 +655,7 @@ pub(super) fn decode_with_limits(
 
 /// The first frame alone, for an animation too large to hold.
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-fn still(chains: Vec<Vec<Mip>>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
+fn still(chains: Vec<MipChain>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
     let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
     Ok(Decoded { mips: first, motion: None, intrinsic: None, gamut })
 }

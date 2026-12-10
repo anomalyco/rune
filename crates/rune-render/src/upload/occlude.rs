@@ -144,6 +144,50 @@ impl Occlusion {
         self.built_len = 0;
     }
 
+    /// Retained CPU heap bytes across `occluded_by`, `layer_ends`, `surface_fences`, and
+    /// `scratch_fences`.
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        (self.occluded_by.capacity()
+            + self.layer_ends.capacity()
+            + self.surface_fences.capacity()
+            + self.scratch_fences.capacity())
+            .saturating_mul(std::mem::size_of::<u32>())
+    }
+
+    /// Shrinks oversized occlusion vectors with 2× hysteresis during periodic soft trims
+    /// (`Uploads::trim_unused_shadow` / `shrink_idle`) while preserving live entries.
+    pub fn trim_unused(&mut self) {
+        fn shrink_non_empty(v: &mut Vec<u32>, floor: usize) {
+            let target = v.len().max(floor);
+            if v.capacity() > target.saturating_mul(2) {
+                v.shrink_to(target);
+            }
+        }
+        if self.occluded_by.is_empty() {
+            if self.occluded_by.capacity() > 0 {
+                self.occluded_by = Vec::new();
+            }
+        } else {
+            shrink_non_empty(&mut self.occluded_by, 1024);
+        }
+        shrink_non_empty(&mut self.layer_ends, 32);
+        if self.surface_fences.is_empty() {
+            if self.surface_fences.capacity() > 0 {
+                self.surface_fences = Vec::new();
+            }
+        } else {
+            shrink_non_empty(&mut self.surface_fences, 16);
+        }
+        if self.scratch_fences.is_empty() {
+            if self.scratch_fences.capacity() > 0 {
+                self.scratch_fences = Vec::new();
+            }
+        } else {
+            shrink_non_empty(&mut self.scratch_fences, 16);
+        }
+    }
+
     /// Releases heap buffers when the renderer rests (`Renderer::give_back(true)`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self) {

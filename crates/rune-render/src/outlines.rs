@@ -158,6 +158,7 @@ impl Renderer {
     pub(crate) fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
+        self.trim_damage_unused();
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has

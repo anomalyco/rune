@@ -193,8 +193,8 @@ fn encode_two_frame_apng(width: u32, height: u32) -> Vec<u8> {
     apng
 }
 
-fn exact_mip_bytes(mips: &[Mip]) -> usize {
-    mips.iter().map(|m| m.pixels.len()).sum()
+fn exact_mip_bytes(mips: &crate::MipChain) -> usize {
+    mips.materialized_bytes()
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -212,7 +212,9 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     assert!(!pending.is_animated());
     release.send(()).unwrap();
     assert_eq!(pending.wait(), Ok([4, 4]));
-    // 4x4 + 2x2 + 1x1 = 21 pixels * 4 bytes = 84 bytes.
+    // Initially mip 0 only: 4x4 * 4 = 64 bytes; materializing sub-mips reaches 84 bytes.
+    assert_eq!(pending.decoded_bytes(), 64);
+    assert_eq!(pending.with_mip(1, |w, h, _| (w, h)), Some((2, 2)));
     assert_eq!(pending.decoded_bytes(), 84);
     assert!(!pending.is_animated());
 
@@ -231,6 +233,9 @@ fn decoded_bytes_and_is_animated_for_pending_error_still_and_scaled() {
     let still_b = cache.load(png);
     assert_eq!(still_a.id(), still_b.id());
     assert_eq!(still_a.wait(), Ok([16, 8]));
+    assert_eq!(still_a.decoded_bytes(), 16 * 8 * 4);
+    assert_eq!(still_b.decoded_bytes(), 16 * 8 * 4);
+    assert_eq!(still_a.with_mip(1, |w, h, _| (w, h)), Some((8, 4)));
     let expected = exact_mip_bytes(&still_a.decoded().unwrap().unwrap().mips);
     assert!(expected > 16 * 8 * 4);
     assert_eq!(still_a.decoded_bytes(), expected);
