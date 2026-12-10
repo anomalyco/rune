@@ -244,13 +244,26 @@ fn default_languages(available: &[String], preferred: &[String]) -> Vec<String> 
 /// The current generation, for a thread's checkers to know when to start over.
 pub(crate) fn generation() -> u64 { GENERATION.load(Ordering::Relaxed) }
 
+/// Whether a whitespace-delimited token contains at least two alphabetic characters and is
+/// therefore worth checking. Empty, whitespace-only, numeric, punctuation-only, and
+/// single-letter inputs never produce spelling errors and short-circuit before spawning the
+/// worker thread or initializing platform COM / dictionary state.
+pub(crate) fn is_checkable_token(token: &str) -> bool {
+    token.chars().filter(|c| c.is_alphabetic()).take(2).count() >= 2
+}
+
+/// Whether `text` contains at least one checkable word token.
+pub(crate) fn has_checkable_word(text: &str) -> bool {
+    text.split_whitespace().any(is_checkable_token)
+}
+
 /// The byte ranges of `text`'s misspelled words. Where the platform's checker is slow to call
 /// (Windows' answers from another process, a cross-process call per misspelled word), the words
 /// it hasn't seen go to a thread of its own and show marked once they're back: the frame never
 /// waits on it. `wake` is the window to draw again then.
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
-    if text.trim().is_empty() {
+    if !has_checkable_word(text) {
         return Rc::default();
     }
     let key = {
@@ -357,9 +370,11 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         (found, whole)
     })
 }
-/// `line`'s words and where each starts in it.
+/// `line`'s checkable words and where each starts in it.
 fn words(line: &str) -> impl Iterator<Item = (usize, &str)> + '_ {
-    line.split_whitespace().map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
+    line.split_whitespace()
+        .filter(|s| is_checkable_token(s))
+        .map(move |s| (s.as_ptr() as usize - line.as_ptr() as usize, s))
 }
 
 /// A word's misspelled parts, as byte ranges in it.
@@ -425,7 +440,15 @@ mod worker {
     pub(super) static ARRIVED: AtomicU64 = AtomicU64::new(0);
     static JOBS: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(super) fn is_started() -> bool {
+        JOBS.get().is_some()
+    }
+
     pub(super) fn ask(generation: u64, words: Vec<String>, wake: Option<&Arc<rune_core::live::Wake>>) {
+        if words.is_empty() {
+            return;
+        }
         let jobs = JOBS.get_or_init(|| {
             let (send, take) = mpsc::channel::<Job>();
             std::thread::Builder::new().name("rune-spell".into()).spawn(move || run(take)).ok().map(|_| send)
@@ -475,6 +498,9 @@ mod worker {
 /// assert_eq!(rune_spell::misspelled_at("", 0), None);
 /// ```
 pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
+    if at > text.len() || !has_checkable_word(text) {
+        return None;
+    }
     misspelled(text, None).iter().copied().find(|&(a, b)| a <= at && at <= b)
 }
 
@@ -486,6 +512,9 @@ pub fn misspelled_at(text: &str, at: usize) -> Option<(usize, usize)> {
 /// let _suggestions: Vec<String> = rune_spell::suggest("teh");
 /// ```
 pub fn suggest(word: &str) -> Vec<String> {
+    if !is_checkable_token(word.trim()) {
+        return Vec::new();
+    }
     let mut found = platform::suggest(word);
     found.retain(|s| s != word);
     found.truncate(MAX_SUGGESTIONS);
@@ -495,6 +524,9 @@ pub fn suggest(word: &str) -> Vec<String> {
 /// Adds `word` to the user's dictionary so the platform spell checker no longer marks it as
 /// misspelled and clears Rune's thread-local spellcheck cache.
 pub fn learn(word: &str) {
+    if word.trim().is_empty() {
+        return;
+    }
     platform::learn(word);
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());

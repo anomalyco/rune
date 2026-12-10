@@ -15,6 +15,7 @@
 mod buffer;
 pub mod health;
 mod oversized;
+mod ring;
 #[cfg(test)]
 mod tests;
 
@@ -143,14 +144,14 @@ pub struct Stats {
     pub direct: u64,
 }
 
-struct Chunk {
-    buffer: wgpu::Buffer,
+pub(crate) struct Chunk {
+    pub(crate) buffer: wgpu::Buffer,
     used: u64,
     /// The whole chunk's mapping, made at its first write and dropped before it unmaps, so a
     /// write costs wgpu no mapped-range bookkeeping of its own.
     view: Option<wgpu::BufferViewMut>,
     /// False for one-shot oversized chunks, which unmap and drop on encode without remapping.
-    recyclable: bool,
+    pub(crate) recyclable: bool,
 }
 
 enum Dst {
@@ -171,6 +172,7 @@ struct Inner {
     /// Mapped chunks holding pending writes.
     active: Vec<Chunk>,
     free: Vec<Chunk>,
+    normal: ring::State,
     oversized_free: VecDeque<Chunk>,
     oversized: oversized::State,
     /// Generation-scoped flag shared with in-flight recyclable oversized `Return` callbacks;
@@ -249,6 +251,7 @@ impl Staging {
         Staging {
             inner: Arc::new(Mutex::new(Inner {
                 device: device.clone(), queue: queue.clone(), active: Vec::new(), free: Vec::new(),
+                normal: ring::State::Burst,
                 oversized_free: VecDeque::new(), oversized: oversized::State::Cold,
                 oversized_keep: Arc::new(AtomicBool::new(true)), recycle, returned,
                 pending: Vec::new(), pending_bytes: 0, stats: Stats::default(),
@@ -480,6 +483,7 @@ impl Staging {
     /// makes a new one. Chunks holding pending writes stay.
     pub fn trim(&self) {
         let mut s = self.lock();
+        ring::step(&mut s.normal, ring::Event::Trim);
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(chunk) = s.returned.try_recv() {
             self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
@@ -494,10 +498,11 @@ impl Staging {
     /// releasing larger burst chunks.
     pub fn trim_oversized(&self) {
         let mut s = self.lock();
-        // Reset the oversized pool and invalidate in-flight oversized callbacks without running
-        // `receive()`, then drain `returned` directly so neither a stale 1-2 MiB chunk in `free`
-        // nor an earlier 1-2 MiB chunk in FIFO order inside `returned` can discard a returning
-        // small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
+        // Reset the normal/oversized pools and invalidate in-flight oversized callbacks without
+        // running `receive()`, then drain `returned` directly so neither a stale 1-2 MiB chunk in
+        // `free` nor an earlier 1-2 MiB chunk in FIFO order inside `returned` can discard a
+        // returning small warm chunk. Oversized and `> IDLE_KEEP_BYTES` chunks drop immediately.
+        ring::step(&mut s.normal, ring::Event::Trim);
         s.step_oversized_no_receive(self, oversized::Event::Trim);
         while let Ok(mut chunk) = s.returned.try_recv() {
             self.counters.returned_bytes.fetch_sub(chunk.buffer.size(), Ordering::Relaxed);
@@ -527,23 +532,7 @@ impl Inner {
     /// Trims `free` to at most `IDLE_KEEP_CHUNKS` chunks and `IDLE_KEEP_BYTES` total bytes,
     /// retaining the smallest chunks first for typical next-frame uploads.
     fn trim_free_to_idle(&mut self) {
-        if self.free.len() <= IDLE_KEEP_CHUNKS
-            && self.free.iter().map(|c| c.buffer.size()).sum::<u64>() <= IDLE_KEEP_BYTES
-        {
-            return;
-        }
-        self.free.sort_by_key(|c| c.buffer.size());
-        let mut kept_bytes = 0u64;
-        let mut keep_len = 0usize;
-        for c in &self.free {
-            let size = c.buffer.size();
-            if keep_len >= IDLE_KEEP_CHUNKS || kept_bytes + size > IDLE_KEEP_BYTES {
-                break;
-            }
-            kept_bytes += size;
-            keep_len += 1;
-        }
-        self.free.truncate(keep_len);
+        ring::trim_free(&mut self.free, IDLE_KEEP_CHUNKS, IDLE_KEEP_BYTES);
     }
 
     /// Advances the oversized state machine and, on `Effect::Evict`, invalidates in-flight
@@ -581,6 +570,9 @@ impl Inner {
         let size = size.next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT);
         if self.pending_bytes + size > MAX_PENDING { self.submit(staging); }
         let is_oversized = size > KEEP_CHUNK_MAX;
+        if size > ring::ACTIVE_SMALL_FLUSH_BYTES {
+            ring::step(&mut self.normal, ring::Event::LargeWrite);
+        }
         let recyclable = if is_oversized {
             let poolable = oversized::alloc_size(size) <= oversized::OVERSIZED_KEEP_BYTES;
             matches!(
@@ -673,18 +665,7 @@ impl Inner {
             counters.returned_chunks.fetch_sub(1, Ordering::Relaxed);
             chunk.used = 0;
             if size <= KEEP_CHUNK_MAX {
-                let mut kept: u64 = self.free.iter().map(|c| c.buffer.size()).sum();
-                while !self.free.is_empty()
-                    && (self.free.len() >= KEEP_CHUNKS || kept + size > KEEP_BYTES)
-                {
-                    let evict = self.free.iter().enumerate()
-                        .min_by_key(|(_, c)| c.buffer.size())
-                        .map_or(0, |(i, _)| i);
-                    kept -= self.free.remove(evict).buffer.size();
-                }
-                if self.free.len() < KEEP_CHUNKS && kept + size <= KEEP_BYTES {
-                    self.free.push(chunk);
-                }
+                ring::insert_free(&mut self.free, chunk, self.normal);
             } else if size <= oversized::OVERSIZED_KEEP_BYTES && self.oversized.accepts_returns() {
                 while self.oversized_free.len() >= oversized::OVERSIZED_KEEP_CHUNKS
                     || self.oversized_bytes() + size > oversized::OVERSIZED_KEEP_BYTES
@@ -703,6 +684,16 @@ impl Inner {
             let mut guard = LostGuard { ran: false, lost: staging.lost.clone(), counters: None, in_flight_size: 0 };
             encoder.on_submitted_work_done(move || guard.complete());
         }
+        let uploaded_bytes = self.active.iter().fold(0u64, |acc, c| acc.saturating_add(c.used));
+        let trim_normal = matches!(
+            ring::step(&mut self.normal, ring::Event::Flush { uploaded_bytes }),
+            Some(ring::Effect::TrimToSmallActive)
+        );
+        let normal_keep_bytes = self.normal.keep_bytes();
+        if trim_normal {
+            self.receive(&staging.counters);
+            ring::trim_active_free(&mut self.free, &self.active, normal_keep_bytes);
+        }
         let mut had_oversized = false;
         for mut chunk in self.active.drain(..) {
             let size = chunk.buffer.size();
@@ -711,11 +702,12 @@ impl Inner {
             // warm; switching to exclusively one-shot > 20 MiB uploads lets older pooled chunks
             // age out normally.
             had_oversized |= is_oversized && size <= oversized::OVERSIZED_KEEP_BYTES;
+            let recycle = chunk.recyclable && (is_oversized || size <= normal_keep_bytes);
             chunk.view = None;
             chunk.buffer.unmap();
             staging.counters.in_flight_bytes.fetch_add(size, Ordering::Relaxed);
             staging.counters.in_flight_chunks.fetch_add(1, Ordering::Relaxed);
-            if !chunk.recyclable {
+            if !recycle {
                 drop(chunk);
                 let mut guard = LostGuard {
                     ran: false,

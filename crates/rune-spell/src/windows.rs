@@ -30,7 +30,17 @@ thread_local! {
         const { std::mem::ManuallyDrop::new(RefCell::new(Checkers { generation: u64::MAX, list: Vec::new() })) };
 }
 
+#[cfg(test)]
+static FACTORY_INITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn factory_init_count() -> usize {
+    FACTORY_INITS.load(std::sync::atomic::Ordering::Acquire)
+}
+
 fn factory() -> Option<ISpellCheckerFactory> {
+    #[cfg(test)]
+    FACTORY_INITS.fetch_add(1, std::sync::atomic::Ordering::Release);
     // SAFETY: COM calls on this thread's apartment.
     unsafe {
         // The window's thread already has an apartment; a headless one may not.
@@ -232,6 +242,9 @@ unsafe fn strings(list: &IEnumString) -> Vec<String> {
 }
 
 pub(super) fn misspelled(text: &str) -> Vec<(usize, usize)> {
+    if !super::has_checkable_word(text) {
+        return Vec::new();
+    }
     with_checkers(|checkers| {
         // A word is misspelled when every dictionary says so, as Chromium's multilingual checking.
         let mut lists = checkers.iter().map(|checker| check(checker, text));
@@ -276,6 +289,9 @@ fn check(checker: &ISpellChecker, text: &str) -> Vec<(usize, usize)> {
 }
 
 pub(super) fn suggest(word: &str) -> Vec<String> {
+    if !super::is_checkable_token(word.trim()) {
+        return Vec::new();
+    }
     with_checkers(|checkers| {
         let mut found: Vec<String> = Vec::new();
         for checker in checkers {
@@ -292,6 +308,9 @@ pub(super) fn suggest(word: &str) -> Vec<String> {
 }
 
 pub(super) fn learn(word: &str) {
+    if word.trim().is_empty() {
+        return;
+    }
     with_checkers(|checkers| {
         for checker in checkers {
             // SAFETY: the checker is this thread's, and the word outlives the call.

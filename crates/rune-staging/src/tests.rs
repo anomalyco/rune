@@ -15,7 +15,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
 }
 
-fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
+pub(crate) fn gpu() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapter = match block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) {
         Ok(adapter) => adapter,
@@ -45,7 +45,7 @@ fn texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     })
 }
 
-fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging) {
+pub(crate) fn flush_and_wait(device: &wgpu::Device, queue: &wgpu::Queue, staging: &Staging) {
     let mut encoder = device.create_command_encoder(&Default::default());
     staging.flush(&mut encoder);
     queue.submit([encoder.finish()]);
@@ -202,7 +202,7 @@ fn mixed_size_return_displaces_smaller_free_chunk_for_steady_1mib_reuse() {
     assert_eq!(st2.stats().chunks, before, "recurring 2 MiB uploads allocate 0 new chunks after displacement");
 }
 
-fn kept_normal_bytes(staging: &Staging) -> u64 {
+pub(crate) fn kept_normal_bytes(staging: &Staging) -> u64 {
     let mut s = staging.lock();
     s.receive(&staging.counters);
     s.free.iter().map(|c| c.buffer.size()).sum()
@@ -952,4 +952,43 @@ fn grow_buffer_shrink_if_oversized_recreates_at_4x_hysteresis() {
     assert!(buf.shrink_if_oversized(&device, 0, min_bytes));
     assert_eq!(buf.capacity(), 256);
     assert_eq!(buf.buffer().size(), min_bytes);
+}
+
+/// Active normal-ring hysteresis trims excess burst chunks down to `ACTIVE_SMALL_KEEP_BYTES`
+/// (1 MiB) after 4 consecutive `<= 128 KiB` flushes, resets on `> 128 KiB`, and keeps `IDLE_KEEP_BYTES`.
+#[test]
+fn active_small_flushes_trim_normal_ring_after_hysteresis() {
+    let Some((device, queue)) = gpu() else { return };
+    let buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("staging active small trim buf"), size: 2 << 20,
+        usage: wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let (s4k, s256k, s512k, s1m) = (vec![1u8; 4096], vec![2u8; 256 << 10], vec![3u8; 512 << 10], vec![4u8; 1 << 20]);
+    let st = Staging::new(&device, &queue);
+    // Prime free = [128 KiB, 512 KiB, 1 MiB] (1.625 MiB) ending in `Burst`.
+    let encs: Vec<_> = [&s4k, &s512k, &s1m].into_iter().map(|data| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        st.write_buffer(&buf, 0, data);
+        st.flush(&mut enc);
+        enc.finish()
+    }).collect();
+    queue.submit(encs);
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    let burst_bytes = (1 << 20) + (512 << 10) + CHUNK;
+    assert_eq!(kept_normal_bytes(&st), burst_bytes);
+    let run = |data: &[u8]| { st.write_buffer(&buf, 0, data); flush_and_wait(&device, &queue, &st); };
+    // 3 small flushes keep 2 MiB headroom; an interleaved > 128 KiB flush resets the counter.
+    for _ in 0..(ring::ACTIVE_SMALL_FLUSHES - 1) { run(&s4k); }
+    assert_eq!(kept_normal_bytes(&st), burst_bytes);
+    run(&s256k);
+    for _ in 0..(ring::ACTIVE_SMALL_FLUSHES - 1) { run(&s4k); }
+    assert_eq!(kept_normal_bytes(&st), burst_bytes, "interleaved > 128 KiB flush resets counter");
+    // 4th consecutive small flush drops the 1 MiB chunk and keeps [512 KiB, 128 KiB] <= 1 MiB.
+    run(&s4k);
+    assert_eq!(kept_normal_bytes(&st), (512 << 10) + CHUNK);
+    let chunks_warm = st.stats().chunks;
+    run(&s4k);
+    assert_eq!(st.stats().chunks, chunks_warm, "smallest-fitting 128 KiB chunk reused with 0 allocs");
+    st.trim_oversized();
+    assert_eq!(kept_normal_bytes(&st), CHUNK, "trim_oversized still enforces IDLE_KEEP_BYTES");
 }
