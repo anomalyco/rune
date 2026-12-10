@@ -61,7 +61,9 @@ impl NumberFieldState {
     /// and `-0.0` is normalized to `0.0`.
     pub fn new(value: Option<f64>) -> NumberFieldState {
         let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
+        let text = value
+            .map(|v| format_number(v, None, false))
+            .unwrap_or_default();
         let committed_text = value.map(|_| text.clone());
         NumberFieldState {
             edit: TextEdit::new(&text),
@@ -150,7 +152,8 @@ impl NumberFieldState {
 
     /// Whether a sideways pointer-scrub gesture is currently pending or active.
     pub fn is_scrubbing(&self) -> bool {
-        !matches!(self.scrub, ScrubState::Idle) || !matches!(self.codec_scrub, CodecScrubState::Idle)
+        !matches!(self.scrub, ScrubState::Idle)
+            || !matches!(self.codec_scrub, CodecScrubState::Idle)
     }
 
     /// Whether the current draft text is unparseable, exceeds configured decimal places, or lies
@@ -163,7 +166,9 @@ impl NumberFieldState {
     /// validation error.
     pub fn set_value(&mut self, value: Option<f64>) {
         let value = value.filter(|v| v.is_finite()).map(normalize_zero);
-        let text = value.map(|v| format_number(v, None, false)).unwrap_or_default();
+        let text = value
+            .map(|v| format_number(v, None, false))
+            .unwrap_or_default();
         self.set_value_formatted(value, text);
     }
 
@@ -171,8 +176,11 @@ impl NumberFieldState {
     pub fn set_value_formatted(&mut self, value: Option<f64>, text: impl Into<String>) {
         self.value = value.filter(|v| v.is_finite()).map(normalize_zero);
         let text = text.into();
-        self.committed_text =
-            if self.value.is_some() || !text.is_empty() { Some(text.clone()) } else { None };
+        self.committed_text = if self.value.is_some() || !text.is_empty() {
+            Some(text.clone())
+        } else {
+            None
+        };
         if self.edit.text != text {
             self.edit.replace_text(text);
         }
@@ -204,6 +212,76 @@ impl NumberFieldState {
         let approx = codec::project_f64(codec, canonical.as_deref());
         self.set_committed_text(canonical.as_deref(), approx);
     }
+}
+
+macro_rules! nf_setters {
+    (@value $($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: $ty) -> Self {
+            self.$name = $arg;
+            self
+        }
+    )* };
+    (@some $($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: $ty) -> Self {
+            self.$name = Some($arg);
+            self
+        }
+    )* };
+    (@string $($(#[$doc:meta])* $name:ident($arg:ident);)*) => { $(
+        $(#[$doc])*
+        pub fn $name(mut self, $arg: impl Into<String>) -> Self {
+            self.$name = Some($arg.into());
+            self
+        }
+    )* };
+    (@tx_triple $(
+        $(#[$doc:meta])*
+        $name:ident / $tx_name:ident / $handler_name:ident : $val_ty:ty => $handler_ty:ty;
+    )*) => { $(
+        $(#[$doc])*
+        pub fn $name<S: 'static>(self, f: impl Fn(&mut S, $val_ty) + 'static) -> Self {
+            self.$tx_name(move |s: &mut S, v, _| f(s, v))
+        }
+        #[doc = concat!("[`Self::", stringify!($name), "`] with access to [`Tx`].")]
+        pub fn $tx_name<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, $val_ty, &mut Tx) + 'static,
+        ) -> Self {
+            self.$name = Some(<$handler_ty>::new(f));
+            self
+        }
+        #[doc = concat!(
+            "Installs a pre-erased [`",
+            stringify!($handler_ty),
+            "`] for `",
+            stringify!($name),
+            "`.",
+        )]
+        pub fn $handler_name(mut self, handler: $handler_ty) -> Self {
+            self.$name = Some(handler);
+            self
+        }
+    )* };
+    (@handler_pair $(
+        $(#[$doc:meta])*
+        $name:ident / $handler_name:ident : ($($arg_ty:ty),+) $(-> $ret:ty)? => $handler_ty:ty;
+    )*) => { $(
+        $(#[$doc])*
+        pub fn $name<S: 'static>(
+            mut self,
+            f: impl Fn(&mut S, $($arg_ty),+) $(-> $ret)? + 'static,
+        ) -> Self {
+            self.$name = Some(<$handler_ty>::new(f));
+            self
+        }
+        #[doc = concat!("Installs a pre-erased [`", stringify!($handler_ty), "`].")]
+        pub fn $handler_name(mut self, handler: $handler_ty) -> Self {
+            self.$name = Some(handler);
+            self
+        }
+    )* };
 }
 
 /// Composable headless numeric field (`role="spinbutton"`) with zero default visual chrome.
@@ -292,6 +370,16 @@ impl NumberField {
         }
     }
 
+    /// The snapshot [`NumberFieldState`] held by this builder.
+    pub fn state(&self) -> &NumberFieldState {
+        &self.state
+    }
+
+    /// The configured fallback placeholder text, if any.
+    pub fn placeholder_text(&self) -> Option<&str> {
+        self.placeholder.as_deref()
+    }
+
     /// Installs a non-generic [`NumberFieldCodec`] owning live draft validity, commit formatting,
     /// bounds (`at_min`/`at_max`), and discrete stepping. Takes precedence over `min`, `max`,
     /// `step`, `page_step`, `decimals`, `fixed_decimals`, `allow_empty`,
@@ -307,18 +395,6 @@ impl NumberField {
         self
     }
 
-    /// Sets the inclusive minimum value.
-    pub fn min(mut self, min: f64) -> Self {
-        self.min = Some(min);
-        self
-    }
-
-    /// Sets the inclusive maximum value.
-    pub fn max(mut self, max: f64) -> Self {
-        self.max = Some(max);
-        self
-    }
-
     /// Sets both inclusive minimum and maximum bounds.
     pub fn range(mut self, range: RangeInclusive<f64>) -> Self {
         self.min = Some(*range.start());
@@ -326,39 +402,9 @@ impl NumberField {
         self
     }
 
-    /// Sets the single-step increment (default `1.0`).
-    pub fn step(mut self, step: f64) -> Self {
-        self.step = step;
-        self
-    }
-
-    /// Sets the page-step increment (default `step * 10.0`).
-    pub fn page_step(mut self, step: f64) -> Self {
-        self.page_step = Some(step);
-        self
-    }
-
-    /// Sets the maximum fractional decimal places (0 for integers).
-    pub fn decimals(mut self, decimals: u8) -> Self {
-        self.decimals = Some(decimals);
-        self
-    }
-
     /// Restricts the field to whole numbers (shorthand for `.decimals(0)`).
     pub fn integer(self) -> Self {
         self.decimals(0)
-    }
-
-    /// Pads trailing zeros when [`Self::decimals`] is set (default `false`).
-    pub fn fixed_decimals(mut self, fixed: bool) -> Self {
-        self.fixed_decimals = fixed;
-        self
-    }
-
-    /// Whether clearing the field yields `None` (default `true`).
-    pub fn allow_empty(mut self, allow: bool) -> Self {
-        self.allow_empty = allow;
-        self
     }
 
     /// Sets the decimal separator character used when formatting and accepted alongside `'.'`
@@ -393,90 +439,57 @@ impl NumberField {
         self
     }
 
-    /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
-    /// leaving pointer clicks to place the caret where clicked. Off by default.
-    pub fn select_all_on_focus(mut self, on: bool) -> Self {
-        self.select_all_on_focus = Some(on);
-        self
-    }
+    nf_setters!(@some
+        /// Sets the inclusive minimum value.
+        min(min: f64);
+        /// Sets the inclusive maximum value.
+        max(max: f64);
+        /// Sets the page-step increment (default `step * 10.0`).
+        page_step(step: f64);
+        /// Sets the maximum fractional decimal places (0 for integers).
+        decimals(decimals: u8);
+        /// Selects all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus while
+        /// leaving pointer clicks to place the caret where clicked. Off by default.
+        select_all_on_focus(on: bool);
+        /// Supplies the custom inner `text_input` [`El`] used by [`Self::build`].
+        input(input: El);
+        /// Supplies an optional scrub-handle [`El`] wired by [`Self::build`].
+        scrub_target(target: El);
+        /// Supplies an optional decrement button [`El`] wired by [`Self::build`].
+        decrement_button(button: El);
+        /// Supplies an optional increment button [`El`] wired by [`Self::build`].
+        increment_button(button: El);
+        /// Supplies a custom outer container [`El`] for [`Self::build`].
+        container(container: El);
+    );
 
-    /// Accessible label (`aria-label`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
+    nf_setters!(@value
+        /// Sets the single-step increment (default `1.0`).
+        step(step: f64);
+        /// Pads trailing zeros when [`Self::decimals`] is set (default `false`).
+        fixed_decimals(fixed: bool);
+        /// Whether clearing the field yields `None` (default `true`).
+        allow_empty(allow: bool);
+        /// Marks the field invalid (combined with [`NumberFieldState::is_invalid`] when enabled).
+        invalid(invalid: bool);
+        /// Marks the field read-only (focusable/selectable, no editing/stepping/scrubbing handlers).
+        read_only(read_only: bool);
+        /// Disables the field and drops all interactive handlers.
+        disabled(disabled: bool);
+        /// Enables sideways pointer scrubbing (default `false`).
+        scrub(enabled: bool);
+        /// Horizontal pointer travel in window points per `step` while scrubbing (default `4.0`).
+        scrub_rate(points_per_step: f32);
+    );
 
-    /// Fallback accessible name used when [`Self::label`] is absent or empty.
-    pub fn placeholder(mut self, placeholder: impl Into<String>) -> Self {
-        self.placeholder = Some(placeholder.into());
-        self
-    }
-
-    /// Accessible description (`aria-description`).
-    pub fn description(mut self, description: impl Into<String>) -> Self {
-        self.description = Some(description.into());
-        self
-    }
-
-    /// Marks the field invalid (combined with [`NumberFieldState::is_invalid`] when enabled).
-    pub fn invalid(mut self, invalid: bool) -> Self {
-        self.invalid = invalid;
-        self
-    }
-
-    /// Marks the field read-only (focusable/selectable, no editing/stepping/scrubbing handlers).
-    pub fn read_only(mut self, read_only: bool) -> Self {
-        self.read_only = read_only;
-        self
-    }
-
-    /// Disables the field and drops all interactive handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Enables sideways pointer scrubbing (default `false`).
-    pub fn scrub(mut self, enabled: bool) -> Self {
-        self.scrub = enabled;
-        self
-    }
-
-    /// Horizontal pointer travel in window points per `step` while scrubbing (default `4.0`).
-    pub fn scrub_rate(mut self, points_per_step: f32) -> Self {
-        self.scrub_rate = points_per_step;
-        self
-    }
-
-    /// Supplies the custom inner `text_input` [`El`] used by [`Self::build`].
-    pub fn input(mut self, input: El) -> Self {
-        self.input = Some(input);
-        self
-    }
-
-    /// Supplies an optional scrub-handle [`El`] wired by [`Self::build`].
-    pub fn scrub_target(mut self, target: El) -> Self {
-        self.scrub_target = Some(target);
-        self
-    }
-
-    /// Supplies an optional decrement button [`El`] wired by [`Self::build`].
-    pub fn decrement_button(mut self, button: El) -> Self {
-        self.decrement_button = Some(button);
-        self
-    }
-
-    /// Supplies an optional increment button [`El`] wired by [`Self::build`].
-    pub fn increment_button(mut self, button: El) -> Self {
-        self.increment_button = Some(button);
-        self
-    }
-
-    /// Supplies a custom outer container [`El`] for [`Self::build`].
-    pub fn container(mut self, container: El) -> Self {
-        self.container = Some(container);
-        self
-    }
+    nf_setters!(@string
+        /// Accessible label (`aria-label`).
+        label(label);
+        /// Fallback accessible name used when [`Self::label`] is absent or empty.
+        placeholder(placeholder);
+        /// Accessible description (`aria-description`).
+        description(description);
+    );
 
     /// Binds this field to its [`NumberFieldState`] in the application state.
     pub fn on_edit<S: 'static>(
@@ -493,148 +506,30 @@ impl NumberField {
         self
     }
 
-    /// Called whenever the accepted typed value changes.
-    pub fn on_change<S: 'static>(self, f: impl Fn(&mut S, Option<f64>) + 'static) -> Self {
-        self.on_change_tx(move |s: &mut S, v, _| f(s, v))
-    }
+    nf_setters!(@tx_triple
+        /// Called whenever the accepted typed value changes.
+        on_change / on_change_tx / on_change_handler : Option<f64> => NumberFieldValueHandler;
+        /// Called when the user commits a value via Enter, blur after editing, stepping, or assistive
+        /// numeric `SetValue`.
+        on_commit / on_commit_tx / on_commit_handler : Option<f64> => NumberFieldValueHandler;
+        /// Called whenever the authoritative committed canonical text changes (`None` when empty).
+        on_change_text / on_change_text_tx / on_change_text_handler : Option<&str> => NumberFieldTextHandler;
+        /// Called on commit (Enter, blur after editing, stepping, or assistive `SetValue`) with the
+        /// authoritative committed canonical text (`None` when empty).
+        on_commit_text / on_commit_text_tx / on_commit_text_handler : Option<&str> => NumberFieldTextHandler;
+    );
 
-    /// [`Self::on_change`] with access to [`Tx`].
-    pub fn on_change_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change = Some(NumberFieldValueHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldValueHandler`] for `on_change`.
-    pub fn on_change_handler(mut self, handler: NumberFieldValueHandler) -> Self {
-        self.on_change = Some(handler);
-        self
-    }
-
-    /// Called when the user commits a value via Enter, blur after editing, stepping, or assistive
-    /// numeric `SetValue`.
-    pub fn on_commit<S: 'static>(self, f: impl Fn(&mut S, Option<f64>) + 'static) -> Self {
-        self.on_commit_tx(move |s: &mut S, v, _| f(s, v))
-    }
-
-    /// [`Self::on_commit`] with access to [`Tx`].
-    pub fn on_commit_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<f64>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_commit = Some(NumberFieldValueHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldValueHandler`] for `on_commit`.
-    pub fn on_commit_handler(mut self, handler: NumberFieldValueHandler) -> Self {
-        self.on_commit = Some(handler);
-        self
-    }
-
-    /// Called during pointer scrubbing with the numeric value and [`ScrubPhase`].
-    pub fn on_scrub<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, f64, ScrubPhase, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_scrub = Some(NumberFieldScrubHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldScrubHandler`].
-    pub fn on_scrub_handler(mut self, handler: NumberFieldScrubHandler) -> Self {
-        self.on_scrub = Some(handler);
-        self
-    }
-
-    /// Called whenever the authoritative committed canonical text changes (`None` when empty).
-    pub fn on_change_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
-        self.on_change_text_tx(move |s: &mut S, t, _| f(s, t))
-    }
-
-    /// [`Self::on_change_text`] with access to [`Tx`].
-    pub fn on_change_text_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_change_text = Some(NumberFieldTextHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldTextHandler`] for `on_change_text`.
-    pub fn on_change_text_handler(mut self, handler: NumberFieldTextHandler) -> Self {
-        self.on_change_text = Some(handler);
-        self
-    }
-
-    /// Called on commit (Enter, blur after editing, stepping, or assistive `SetValue`) with the
-    /// authoritative committed canonical text (`None` when empty).
-    pub fn on_commit_text<S: 'static>(self, f: impl Fn(&mut S, Option<&str>) + 'static) -> Self {
-        self.on_commit_text_tx(move |s: &mut S, t, _| f(s, t))
-    }
-
-    /// [`Self::on_commit_text`] with access to [`Tx`].
-    pub fn on_commit_text_tx<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<&str>, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_commit_text = Some(NumberFieldTextHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldTextHandler`] for `on_commit_text`.
-    pub fn on_commit_text_handler(mut self, handler: NumberFieldTextHandler) -> Self {
-        self.on_commit_text = Some(handler);
-        self
-    }
-
-    /// Called during pointer scrubbing with the authoritative canonical text (`None` when empty)
-    /// and [`ScrubPhase`].
-    pub fn on_scrub_text<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, Option<&str>, ScrubPhase, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_scrub_text = Some(NumberFieldScrubTextHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`NumberFieldScrubTextHandler`].
-    pub fn on_scrub_text_handler(mut self, handler: NumberFieldScrubTextHandler) -> Self {
-        self.on_scrub_text = Some(handler);
-        self
-    }
-
-    /// Called when the inner editor gains or loses in-window focus.
-    pub fn on_focus_change<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, bool, &mut Tx) + 'static,
-    ) -> Self {
-        self.on_focus_change = Some(BoolHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`BoolHandler`] for focus changes.
-    pub fn on_focus_change_handler(mut self, handler: BoolHandler) -> Self {
-        self.on_focus_change = Some(handler);
-        self
-    }
-
-    /// Intercepts keys on the focused inner editor (`El::on_input_key`).
-    pub fn on_key<S: 'static>(
-        mut self,
-        f: impl Fn(&mut S, &KeyEvent, &mut Tx) -> bool + 'static,
-    ) -> Self {
-        self.on_key = Some(KeyHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`KeyHandler`] for key interception.
-    pub fn on_key_handler(mut self, handler: KeyHandler) -> Self {
-        self.on_key = Some(handler);
-        self
-    }
+    nf_setters!(@handler_pair
+        /// Called during pointer scrubbing with the numeric value and [`ScrubPhase`].
+        on_scrub / on_scrub_handler : (f64, ScrubPhase, &mut Tx) => NumberFieldScrubHandler;
+        /// Called during pointer scrubbing with the authoritative canonical text (`None` when empty)
+        /// and [`ScrubPhase`].
+        on_scrub_text / on_scrub_text_handler : (Option<&str>, ScrubPhase, &mut Tx) => NumberFieldScrubTextHandler;
+        /// Called when the inner editor gains or loses in-window focus.
+        on_focus_change / on_focus_change_handler : (bool, &mut Tx) => BoolHandler;
+        /// Intercepts keys on the focused inner editor (`El::on_input_key`).
+        on_key / on_key_handler : (&KeyEvent, &mut Tx) -> bool => KeyHandler;
+    );
 
     /// Computes the normalized [`NumberFieldSpec`] for the current builder settings.
     pub fn spec(&self) -> NumberFieldSpec {
@@ -666,14 +561,19 @@ impl NumberField {
             Some(codec) => {
                 let eff = codec::effective_codec_text(codec.as_ref(), &state);
                 let eff_ref = eff.as_deref();
-                let projected =
-                    codec::project_f64(codec.as_ref(), state.committed_text.as_deref());
+                let projected = codec::project_f64(codec.as_ref(), state.committed_text.as_deref());
                 let bounds = codec
                     .range_f64()
                     .filter(|&(lo, hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
                     .map(|(lo, hi)| (normalize_zero(lo), normalize_zero(hi)));
                 let step = codec.step_f64().filter(|s| s.is_finite() && *s > 0.0);
-                (projected, codec.at_min(eff_ref), codec.at_max(eff_ref), bounds, step)
+                (
+                    projected,
+                    codec.at_min(eff_ref),
+                    codec.at_max(eff_ref),
+                    bounds,
+                    step,
+                )
             }
             None => (
                 state.value,
@@ -728,7 +628,9 @@ impl NumberField {
         let container = self.container.take();
         let wiring = self.wiring();
         let input = custom_input.unwrap_or_else(|| {
-            text_input(wiring.display_edit(), TextStyle::new(14.0, 400.0)).single_line().key("input")
+            text_input(wiring.display_edit(), TextStyle::new(14.0, 400.0))
+                .single_line()
+                .key("input")
         });
         let input = wiring.bind_input(input);
         if container.is_none() && scrub_target.is_none() && dec.is_none() && inc.is_none() {

@@ -5,12 +5,13 @@ use std::cell::Cell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{
-    BoolHandler, Direction, Drag, DragHandler, El, Live, Phase, StateAccess, StepHandler, Tx,
-    TxHandler, ValueHandler, el,
-};
+use rune::{Direction, Drag, DragHandler, El, Live, StateAccess, Tx, TxHandler, el};
 
-use super::{KNOB_GRAB_SLOP, normalize_range};
+use super::{
+    DragGeometry, default_kbd_step, normalize_range, pointer_frac, positive_step,
+    slider_field_setters, slider_spec_range_methods, step_slider_drag, wire_slider_actions,
+    wire_slider_semantics,
+};
 
 /// Identifies which handle of a [`RangeSlider`] moved.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -69,19 +70,34 @@ impl RangeSliderSpec {
         } else {
             0.0
         };
-        let explicit_step = (step > 0.0 && step.is_finite()).then(|| f64::from(step));
-        let kbd_step =
-            explicit_step.unwrap_or_else(|| if span > 0.0 { span / 20.0 } else { 0.0 });
-        let mut lo = if low.is_nan() { min } else { low.clamp(min, max) };
-        let mut hi = if high.is_nan() { max } else { high.clamp(min, max) };
+        let explicit_step = positive_step(step);
+        let kbd_step = explicit_step.unwrap_or_else(|| default_kbd_step(span));
+        let mut lo = if low.is_nan() {
+            min
+        } else {
+            low.clamp(min, max)
+        };
+        let mut hi = if high.is_nan() {
+            max
+        } else {
+            high.clamp(min, max)
+        };
         if f64::from(hi) - f64::from(lo) < gap {
             hi = (f64::from(lo) + gap).min(max64) as f32;
             lo = (f64::from(hi) - gap).max(min64) as f32;
         }
         lo = lo.clamp(min, max);
         hi = hi.clamp(lo, max);
-        let knob = if knob.is_finite() && knob > 0.0 { knob } else { 0.0 };
-        let fallback_w = if fallback_w.is_finite() && fallback_w > 0.0 { fallback_w } else { 0.0 };
+        let knob = if knob.is_finite() && knob > 0.0 {
+            knob
+        } else {
+            0.0
+        };
+        let fallback_w = if fallback_w.is_finite() && fallback_w > 0.0 {
+            fallback_w
+        } else {
+            0.0
+        };
         RangeSliderSpec {
             low: lo,
             high: hi,
@@ -95,30 +111,7 @@ impl RangeSliderSpec {
         }
     }
 
-    /// Minimum bound widened to `f64`.
-    pub fn min64(self) -> f64 {
-        f64::from(self.min)
-    }
-
-    /// Maximum bound widened to `f64`.
-    pub fn max64(self) -> f64 {
-        f64::from(self.max)
-    }
-
-    /// Range span (`max - min`) widened to `f64`.
-    pub fn span64(self) -> f64 {
-        self.max64() - self.min64()
-    }
-
-    /// Normalized position of `v` in `0.0..=1.0` (`0.0` for collapsed ranges or `NaN`).
-    pub fn frac(self, v: f32) -> f32 {
-        let span = self.span64();
-        if span > 0.0 && span.is_finite() && !v.is_nan() {
-            ((f64::from(v) - self.min64()) / span).clamp(0.0, 1.0) as f32
-        } else {
-            0.0
-        }
-    }
+    slider_spec_range_methods!();
 
     /// Active `(min, max)` bounds for `handle` given current `(low, high)` and `gap`.
     pub fn bounds(self, handle: RangeHandle, low: f32, high: f32) -> (f64, f64) {
@@ -147,7 +140,11 @@ impl RangeSliderSpec {
                     let cand = (min64 + n * step).clamp(min64, self.max64()) as f32;
                     if cand > hi_f {
                         let down = (min64 + (n - 1.0) * step).clamp(min64, self.max64()) as f32;
-                        if down >= lo_f && down <= hi_f { down } else { hi_f }
+                        if down >= lo_f && down <= hi_f {
+                            down
+                        } else {
+                            hi_f
+                        }
                     } else if cand < lo_f {
                         let up = (min64 + (n + 1.0) * step).clamp(min64, self.max64()) as f32;
                         if up >= lo_f && up <= hi_f { up } else { lo_f }
@@ -170,17 +167,18 @@ impl RangeSliderSpec {
     /// Steps `handle` by `delta` keyboard increments while respecting `gap` and `step`.
     pub fn step_by(self, handle: RangeHandle, low: f32, high: f32, delta: i32) -> f32 {
         let (bound_min, bound_max) = self.bounds(handle, low, high);
-        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
-            return match handle {
-                RangeHandle::Low => low,
-                RangeHandle::High => high,
-            };
-        }
         let current = match handle {
             RangeHandle::Low => low,
             RangeHandle::High => high,
         };
-        self.snap_in(f64::from(current) + f64::from(delta) * self.kbd_step, bound_min, bound_max)
+        if self.span64() <= 0.0 || self.kbd_step <= 0.0 {
+            return current;
+        }
+        self.snap_in(
+            f64::from(current) + f64::from(delta) * self.kbd_step,
+            bound_min,
+            bound_max,
+        )
     }
 
     /// Resolves `Home` (`to_max = false`) or `End` (`to_max = true`) for `handle`.
@@ -224,7 +222,11 @@ fn handle_drag(
     let rtl = d.direction() == Direction::Rtl;
     let [rx, _, rw, rh] = rail_rect.get();
     let (rail_w, start_lx, cur_lx) = if rw > 0.0 && rw.is_finite() {
-        let scale = if d.h > 0.0 && rh > 0.0 && rh.is_finite() { rh / d.h } else { 1.0 };
+        let scale = if d.h > 0.0 && rh > 0.0 && rh.is_finite() {
+            rh / d.h
+        } else {
+            1.0
+        };
         let rail_w = (rw / scale).max(b.knob);
         let wx = d.window_point()[0];
         let start_phys = (wx - d.dx - rx) / scale;
@@ -243,66 +245,43 @@ fn handle_drag(
             (RangeHandle::Low, true) => d.w - d.start_x,
             (RangeHandle::High, true) => rail_w - d.start_x,
         };
-        let cur_lx = if rtl { start_lx - d.dx } else { start_lx + d.dx };
+        let cur_lx = if rtl {
+            start_lx - d.dx
+        } else {
+            start_lx + d.dx
+        };
         (rail_w, start_lx, cur_lx)
     };
     let travel = (rail_w - b.knob).max(0.0);
     let (bound_min, bound_max) = b.bounds(handle, live_low.get(), live_high.get());
-    let to_value = |lx: f32| {
-        let frac = if travel > 0.0 { ((lx - b.knob * 0.5) / travel).clamp(0.0, 1.0) } else { 0.0 };
-        b.value_from_frac(frac, bound_min, bound_max)
+    let (live, fallback_value) = match handle {
+        RangeHandle::Low => (live_low, b.low),
+        RangeHandle::High => (live_high, b.high),
     };
-    let grab_offset = |pre_value: f32| {
-        let knob_center = b.knob * 0.5 + b.frac(pre_value) * travel;
-        if (start_lx - knob_center).abs() <= b.knob * 0.5 + KNOB_GRAB_SLOP {
-            start_lx - knob_center
-        } else {
-            0.0
-        }
+    let g = DragGeometry {
+        knob: b.knob,
+        travel,
+        start_lx,
+        cur_lx,
+        knobless: false,
+        mixed: false,
+        fallback_value,
     };
-    let (live, pre) = match handle {
-        RangeHandle::Low => (live_low, live_low.get()),
-        RangeHandle::High => (live_high, live_high.get()),
-    };
-    match d.phase {
-        Phase::Down => {
-            d.data = pre;
-            let knob_center = b.knob * 0.5 + b.frac(pre) * travel;
-            if (start_lx - knob_center).abs() > b.knob * 0.5 + KNOB_GRAB_SLOP {
-                let next = to_value(cur_lx);
-                live.set(next);
-                if let Some(f) = on_change {
-                    f(s, handle, next, false, tx);
-                }
-            }
-        }
-        Phase::Move => {
-            let grab = grab_offset(d.data);
-            let next = to_value(cur_lx - grab);
-            live.set(next);
-            tx.instant();
+    step_slider_drag(
+        g,
+        live,
+        s,
+        d,
+        tx,
+        |v| b.frac(v),
+        |lx| b.value_from_frac(pointer_frac(lx, b.knob, travel), bound_min, bound_max),
+        |s, v, done, tx| {
             if let Some(f) = on_change {
-                f(s, handle, next, false, tx);
+                f(s, handle, v, done, tx);
             }
-        }
-        Phase::Up => {
-            if d.cancelled() {
-                live.set(d.data);
-                if let Some(cancel) = on_cancel {
-                    cancel.call(s, tx);
-                } else if let Some(f) = on_change {
-                    f(s, handle, d.data, true, tx);
-                }
-            } else {
-                let grab = grab_offset(d.data);
-                let next = to_value(cur_lx - grab);
-                live.set(next);
-                if let Some(f) = on_change {
-                    f(s, handle, next, true, tx);
-                }
-            }
-        }
-    }
+        },
+        on_cancel,
+    );
 }
 
 /// Composable headless two-handle range slider primitive (`role="group"` containing two
@@ -355,89 +334,31 @@ impl RangeSlider {
         }
     }
 
-    /// Sets the inclusive minimum and maximum values (default `0.0..=1.0`).
-    pub fn range(mut self, range: RangeInclusive<f32>) -> Self {
-        self.range = range;
-        self
-    }
-
-    /// Sets the step increment (default `0.0`, continuous drag with 1/20th keyboard step).
-    pub fn step(mut self, step: f32) -> Self {
-        self.step = step;
-        self
-    }
-
-    /// Sets the minimum separation enforced between the low and high handles (default `0.0`).
-    pub fn min_gap(mut self, gap: f32) -> Self {
-        self.min_gap = gap;
-        self
-    }
-
-    /// Sets the knob diameter in points used for travel inset and grab-offset hit testing.
-    pub fn knob_size(mut self, diameter: f32) -> Self {
-        self.knob_size = diameter;
-        self
-    }
-
-    /// Sets the fallback rail width in points used when a drag happens before the first paint.
-    pub fn fallback_width(mut self, width: f32) -> Self {
-        self.fallback_width = width;
-        self
-    }
-
-    /// Sets the outer `group`'s accessible name (`aria-label`).
-    pub fn label(mut self, label: impl Into<String>) -> Self {
-        self.label = Some(label.into());
-        self
-    }
-
-    /// Sets the accessible name of the low handle (`"{key}-low"`). Defaults to `"Minimum"`.
-    pub fn low_label(mut self, label: impl Into<String>) -> Self {
-        self.low_label = Some(label.into());
-        self
-    }
-
-    /// Sets the accessible name of the high handle (`"{key}-high"`). Defaults to `"Maximum"`.
-    pub fn high_label(mut self, label: impl Into<String>) -> Self {
-        self.high_label = Some(label.into());
-        self
-    }
-
-    /// Sets `aria-valuetext` on the low handle.
-    pub fn low_value_text(mut self, text: impl Into<String>) -> Self {
-        self.low_value_text = Some(text.into());
-        self
-    }
-
-    /// Sets `aria-valuetext` on the high handle.
-    pub fn high_value_text(mut self, text: impl Into<String>) -> Self {
-        self.high_value_text = Some(text.into());
-        self
-    }
-
-    /// Disables both handles, removing them from Tab order and stripping all input handlers.
-    pub fn disabled(mut self, disabled: bool) -> Self {
-        self.disabled = disabled;
-        self
-    }
-
-    /// Supplies a custom group container [`El`] (defaults to `el()`).
-    pub fn container(mut self, container: El) -> Self {
-        self.container = Some(container);
-        self
-    }
-
-    /// Supplies a custom visual [`El`] for the low handle (defaults to `el()`).
-    pub fn low_handle(mut self, handle: El) -> Self {
-        self.low_handle = Some(handle);
-        self
-    }
-
-    /// Supplies a custom visual [`El`] for the high handle (defaults to `el()`).
-    pub fn high_handle(mut self, handle: El) -> Self {
-        self.high_handle = Some(handle);
-        self
-    }
+    slider_field_setters!(@common);
+    slider_field_setters!(@value
+        /// Sets the minimum separation enforced between the low and high handles (default `0.0`).
+        min_gap(gap: f32);
+        /// Sets the fallback rail width in points used when a drag happens before the first paint.
+        fallback_width(width: f32);
+    );
+    slider_field_setters!(@string
+        /// Sets the accessible name of the low handle (`"{key}-low"`). Defaults to `"Minimum"`.
+        low_label(label);
+        /// Sets the accessible name of the high handle (`"{key}-high"`). Defaults to `"Maximum"`.
+        high_label(label);
+        /// Sets `aria-valuetext` on the low handle.
+        low_value_text(text);
+        /// Sets `aria-valuetext` on the high handle.
+        high_value_text(text);
+    );
+    slider_field_setters!(@some
+        /// Supplies a custom group container [`El`] (defaults to `el()`).
+        container(container: El);
+        /// Supplies a custom visual [`El`] for the low handle (defaults to `el()`).
+        low_handle(handle: El);
+        /// Supplies a custom visual [`El`] for the high handle (defaults to `el()`).
+        high_handle(handle: El);
+    );
 
     /// Called when either handle's value changes.
     pub fn on_change<S: 'static>(
@@ -466,24 +387,6 @@ impl RangeSlider {
         self
     }
 
-    /// Called when an active pointer drag on either handle is cancelled (Escape or lost pointer),
-    /// replacing the cancelled-drag `on_change(handle, pre, true)` restore callback.
-    pub fn on_cancel<S: 'static>(self, f: impl Fn(&mut S) + 'static) -> Self {
-        self.on_cancel_tx(move |s: &mut S, _| f(s))
-    }
-
-    /// [`Self::on_cancel`] with access to the commit transaction [`Tx`].
-    pub fn on_cancel_tx<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_cancel = Some(TxHandler::new(f));
-        self
-    }
-
-    /// Installs a pre-erased [`TxHandler`] for drag cancellation.
-    pub fn on_cancel_handler(mut self, handler: TxHandler) -> Self {
-        self.on_cancel = Some(handler);
-        self
-    }
-
     /// Computes the normalized [`RangeSliderSpec`] for the builder's current configuration.
     pub fn spec(&self) -> RangeSliderSpec {
         RangeSliderSpec::new(
@@ -503,126 +406,130 @@ impl RangeSlider {
         let b = self.spec();
         let (low_min, low_max) = b.bounds(RangeHandle::Low, b.low, b.high);
         let (high_min, high_max) = b.bounds(RangeHandle::High, b.low, b.high);
-        let low_name = self.low_label.unwrap_or_else(|| "Minimum".to_owned());
-        let high_name = self.high_label.unwrap_or_else(|| "Maximum".to_owned());
-
-        let mut low_el = self.low_handle.unwrap_or_else(el);
-        if low_el.key_ref().is_none() {
-            low_el = low_el.key(format!("{}-low", self.key));
-        }
-        low_el = low_el
-            .role("slider")
-            .label(low_name)
-            .range_value(f64::from(b.low), low_min, low_max);
-
-        let mut high_el = self.high_handle.unwrap_or_else(el);
-        if high_el.key_ref().is_none() {
-            high_el = high_el.key(format!("{}-high", self.key));
-        }
-        high_el = high_el
-            .role("slider")
-            .label(high_name)
-            .range_value(f64::from(b.high), high_min, high_max);
-
-        if b.kbd_step > 0.0 {
-            low_el = low_el.range_step(b.kbd_step);
-            high_el = high_el.range_step(b.kbd_step);
-        }
-        if let Some(vt) = self.low_value_text {
-            low_el = low_el.a11y_value(vt);
-        }
-        if let Some(vt) = self.high_value_text {
-            high_el = high_el.a11y_value(vt);
-        }
+        let disabled = self.disabled;
+        let prep_handle = |handle: Option<El>,
+                           suffix: &str,
+                           value: f32,
+                           min: f64,
+                           max: f64,
+                           label: Option<String>,
+                           default_label: &str,
+                           value_text: Option<String>| {
+            let mut h_el = handle.unwrap_or_else(el);
+            if h_el.key_ref().is_none() {
+                h_el = h_el.key(format!("{}-{suffix}", self.key));
+            }
+            wire_slider_semantics(
+                h_el,
+                f64::from(value),
+                min,
+                max,
+                b.kbd_step,
+                Some(label.unwrap_or_else(|| default_label.to_owned())),
+                value_text,
+                disabled,
+            )
+        };
+        let mut low_el = prep_handle(
+            self.low_handle,
+            "low",
+            b.low,
+            low_min,
+            low_max,
+            self.low_label,
+            "Minimum",
+            self.low_value_text,
+        );
+        let mut high_el = prep_handle(
+            self.high_handle,
+            "high",
+            b.high,
+            high_min,
+            high_max,
+            self.high_label,
+            "Maximum",
+            self.high_value_text,
+        );
 
         let has_handlers = self.on_change.is_some() || self.on_cancel.is_some();
-        let rail_rect = (!self.disabled && has_handlers).then(|| Live::new([0.0_f32; 4]));
+        let rail_rect = (!disabled && has_handlers).then(|| Live::new([0.0_f32; 4]));
 
-        if self.disabled {
-            low_el = low_el.focusable(false).disabled(true);
-            high_el = high_el.focusable(false).disabled(true);
-        } else {
-            low_el = low_el.focusable(true).disabled(false);
-            high_el = high_el.focusable(true).disabled(false);
-            if let Some(rect) = rail_rect.as_ref() {
-                let live_low = Rc::new(Cell::new(b.low));
-                let live_high = Rc::new(Cell::new(b.high));
-                let (change, cancel) = (self.on_change, self.on_cancel);
-                let attach = |mut h_el: El, handle: RangeHandle| -> El {
-                    let (change_drag, cancel_drag, rect_drag, lo_drag, hi_drag) = (
-                        change.clone(),
-                        cancel.clone(),
-                        rect.clone(),
+        if let Some(rect) = rail_rect.as_ref() {
+            let live_low = Rc::new(Cell::new(b.low));
+            let live_high = Rc::new(Cell::new(b.high));
+            let (change, cancel) = (self.on_change, self.on_cancel);
+            let attach = |mut h_el: El, handle: RangeHandle| -> El {
+                let (change_drag, cancel_drag, rect_drag, lo_drag, hi_drag) = (
+                    change.clone(),
+                    cancel.clone(),
+                    rect.clone(),
+                    Rc::clone(&live_low),
+                    Rc::clone(&live_high),
+                );
+                h_el = h_el.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
+                    handle_drag(
+                        b,
+                        handle,
+                        &rect_drag,
+                        &lo_drag,
+                        &hi_drag,
+                        s,
+                        d,
+                        tx,
+                        change_drag.as_ref(),
+                        cancel_drag.as_ref(),
+                    );
+                }));
+                if let Some(change) = change.as_ref() {
+                    let set_live = |lo: &Cell<f32>, hi: &Cell<f32>, v: f32| match handle {
+                        RangeHandle::Low => lo.set(v),
+                        RangeHandle::High => hi.set(v),
+                    };
+                    let (f_step, lo_s, hi_s) = (
+                        Rc::clone(change),
                         Rc::clone(&live_low),
                         Rc::clone(&live_high),
                     );
-                    h_el = h_el.on_drag_handler(DragHandler::from_erased(move |s, d, tx| {
-                        handle_drag(
-                            b,
-                            handle,
-                            &rect_drag,
-                            &lo_drag,
-                            &hi_drag,
-                            s,
-                            d,
-                            tx,
-                            change_drag.as_ref(),
-                            cancel_drag.as_ref(),
-                        );
-                    }));
-                    if let Some(change) = change.as_ref() {
-                        let (f_step, lo_step, hi_step) =
-                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
-                        h_el = h_el.on_step_handler(StepHandler::from_erased(
-                            move |s, delta, tx| {
-                                let next =
-                                    b.step_by(handle, lo_step.get(), hi_step.get(), delta);
-                                match handle {
-                                    RangeHandle::Low => lo_step.set(next),
-                                    RangeHandle::High => hi_step.set(next),
-                                }
-                                f_step(s, handle, next, true, tx);
-                            },
-                        ));
-                        let (f_limit, lo_limit, hi_limit) =
-                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
-                        h_el = h_el.on_step_limit_handler(BoolHandler::from_erased(
-                            move |s, to_max, tx| {
-                                let next =
-                                    b.limit_for(handle, lo_limit.get(), hi_limit.get(), to_max);
-                                match handle {
-                                    RangeHandle::Low => lo_limit.set(next),
-                                    RangeHandle::High => hi_limit.set(next),
-                                }
-                                f_limit(s, handle, next, true, tx);
-                            },
-                        ));
-                        let (f_set, lo_set, hi_set) =
-                            (Rc::clone(change), Rc::clone(&live_low), Rc::clone(&live_high));
-                        h_el = h_el.on_set_value_handler(ValueHandler::from_erased(
-                            move |s, target, tx| {
-                                let next =
-                                    b.value_from_a11y(handle, lo_set.get(), hi_set.get(), target);
-                                match handle {
-                                    RangeHandle::Low => lo_set.set(next),
-                                    RangeHandle::High => hi_set.set(next),
-                                }
-                                f_set(s, handle, next, true, tx);
-                            },
-                        ));
-                    }
-                    h_el
-                };
-                low_el = attach(low_el, RangeHandle::Low);
-                high_el = attach(high_el, RangeHandle::High);
-            }
+                    let (f_lim, lo_l, hi_l) = (
+                        Rc::clone(change),
+                        Rc::clone(&live_low),
+                        Rc::clone(&live_high),
+                    );
+                    let (f_set, lo_v, hi_v) = (
+                        Rc::clone(change),
+                        Rc::clone(&live_low),
+                        Rc::clone(&live_high),
+                    );
+                    h_el = wire_slider_actions(
+                        h_el,
+                        move |s, delta, tx| {
+                            let next = b.step_by(handle, lo_s.get(), hi_s.get(), delta);
+                            set_live(&lo_s, &hi_s, next);
+                            f_step(s, handle, next, true, tx);
+                        },
+                        move |s, to_max, tx| {
+                            let next = b.limit_for(handle, lo_l.get(), hi_l.get(), to_max);
+                            set_live(&lo_l, &hi_l, next);
+                            f_lim(s, handle, next, true, tx);
+                        },
+                        move |s, target, tx| {
+                            let next = b.value_from_a11y(handle, lo_v.get(), hi_v.get(), target);
+                            set_live(&lo_v, &hi_v, next);
+                            f_set(s, handle, next, true, tx);
+                        },
+                    );
+                }
+                h_el
+            };
+            low_el = attach(low_el, RangeHandle::Low);
+            high_el = attach(high_el, RangeHandle::High);
         }
 
         let mut group = self.container.unwrap_or_else(el);
         if !self.key.is_empty() || group.key_ref().is_none() {
             group = group.key(self.key);
         }
-        group = group.role("group").disabled(self.disabled);
+        group = group.role("group").disabled(disabled);
         if let Some(rect) = &rail_rect {
             group = group.drawn_rect_into(rect);
         }
