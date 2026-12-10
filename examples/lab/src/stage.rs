@@ -11,6 +11,7 @@ use crate::knobs::Scene;
 use crate::{Grab, Lab, Shot, ShotKind};
 
 mod scenes;
+pub use scenes::GODRAY_REST;
 
 pub const CW: f32 = 780.0;
 pub const CH: f32 = 600.0;
