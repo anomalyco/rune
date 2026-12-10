@@ -218,6 +218,9 @@ impl Cache {
 }
 
 fn rest_caches() {
+    // Drop `text_links`'s `Weak` document handles first so `Rc::get_mut` succeeds inside
+    // `Parsed::trim_slack()` when `VerifiedCache::rest()` runs below.
+    super::text_links::rest_cache();
     CACHE.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
     STREAMS.try_with(|c| { if let Ok(mut c) = c.try_borrow_mut() { c.rest(); } }).ok();
 }

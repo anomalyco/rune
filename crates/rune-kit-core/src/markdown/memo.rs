@@ -126,7 +126,7 @@ const _: () = {
 };
 
 impl PreRow {
-    pub(super) fn heap_bytes(&self) -> usize {
+    fn heap_bytes(&self) -> usize {
         const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
         self.links.iter().map(|u| std::mem::size_of::<Rc<str>>() + RC_HEADER + u.len()).sum()
     }
@@ -465,7 +465,8 @@ pub(super) fn rebuild_item_meta(children: Box<[Rc<PreBlock>]>) -> PreItem {
 pub(super) fn rebuild_list_meta(start: Option<u64>, items: Box<[PreItem]>) -> Rc<PreBlock> {
     let mut h = PairHasher::new();
     (9u8, start, items.len()).hash(&mut h);
-    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) = (0u8, None, Vec::new(), 0u32, 0u32, items.len() as u32);
+    let (mut flags, mut dir, mut links, mut src_n, mut diff_n, mut task_n) =
+        (0u8, None, Vec::new(), 0u32, 0u32, u32::try_from(items.len()).unwrap_or(u32::MAX));
     for it in &items {
         it.digest.hash(&mut h);
         flags |= it.flags;
@@ -712,9 +713,36 @@ Paragraph with [link](https://example.com/a).
         assert_eq!(table.links().len(), 2);
         assert!(table.heap_bytes() > std::mem::size_of::<PreBlockCold>() + std::mem::size_of::<PreTable>());
 
-        // Overflow counts past u16::MAX preserve exact u32 values and heap accounting.
-        let big = PreBlock::new(
+        // Exact u16::MAX - 1 counts stay inline with zero cold box; mixed and overflowing counts
+        // round-trip exact u32 values and account for the overflow tuple.
+        let max_inline = PreBlock::new(
+            (0, 1),
+            0,
+            None,
+            Box::default(),
+            (65_534, 65_534, 65_534),
+            PreBlockExtra::None,
+        );
+        assert!(max_inline.cold.is_none());
+        assert_eq!(max_inline.heap_bytes(), 0);
+        assert_eq!((max_inline.src_n(), max_inline.diff_n(), max_inline.task_n()), (65_534, 65_534, 65_534));
+
+        let mixed = PreBlock::new(
             (1, 2),
+            0,
+            None,
+            Box::default(),
+            (65_534, 65_535, 65_536),
+            PreBlockExtra::None,
+        );
+        assert_eq!((mixed.src_n(), mixed.diff_n(), mixed.task_n()), (65_534, 65_535, 65_536));
+        assert_eq!(
+            mixed.heap_bytes(),
+            std::mem::size_of::<PreBlockCold>() + std::mem::size_of::<(u32, u32, u32)>(),
+        );
+
+        let big = PreBlock::new(
+            (2, 3),
             0,
             None,
             Box::default(),
@@ -734,12 +762,14 @@ Paragraph with [link](https://example.com/a).
             0,
             None,
             Box::default(),
-            (70_001, 70_002, 70_003),
+            (65_534, 65_535, 65_536),
             Box::default(),
         );
-        assert_eq!(big_item.src_n(), 70_001);
-        assert_eq!(big_item.diff_n(), 70_002);
-        assert_eq!(big_item.task_n(), 70_003);
+        assert_eq!((big_item.src_n(), big_item.diff_n(), big_item.task_n()), (65_534, 65_535, 65_536));
+        assert_eq!(
+            big_item.cold_heap_bytes(),
+            std::mem::size_of::<PreItemCold>() + std::mem::size_of::<(u32, u32, u32)>(),
+        );
 
         // End-to-end rendering parity with memoised compact PreBlocks.
         let mut rt = rune::Runtime::new(

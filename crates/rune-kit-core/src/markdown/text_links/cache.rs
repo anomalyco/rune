@@ -1,7 +1,7 @@
 //! Per-block, per-row, and whole-document caching for `Markdown::text_links`, plus edit-tree
 //! representation and byte-budget accounting.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::hash::Hash;
 use std::mem::{size_of, size_of_val};
@@ -118,6 +118,7 @@ struct TextLinksCache {
 
 impl TextLinksCache {
     fn new() -> Self {
+        INITIALIZED.set(true);
         rune::register_thread_rest_hook(rest_cache);
         rune::register_thread_trim_hook(crate::markdown::trim_unused);
         Self {
@@ -150,7 +151,10 @@ impl TextLinksCache {
     }
 }
 
-fn rest_cache() {
+pub(in crate::markdown) fn rest_cache() {
+    if !INITIALIZED.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
     CACHE
         .try_with(|c| {
             if let Ok(mut c) = c.try_borrow_mut() {
@@ -161,6 +165,9 @@ fn rest_cache() {
 }
 
 pub(in crate::markdown) fn trim_unused() {
+    if !INITIALIZED.try_with(Cell::get).unwrap_or(false) {
+        return;
+    }
     CACHE
         .try_with(|c| {
             if let Ok(mut c) = c.try_borrow_mut() {
@@ -171,6 +178,7 @@ pub(in crate::markdown) fn trim_unused() {
 }
 
 thread_local! {
+    static INITIALIZED: Cell<bool> = const { Cell::new(false) };
     static CACHE: RefCell<TextLinksCache> = RefCell::new(TextLinksCache::new());
 }
 
@@ -260,8 +268,10 @@ pub(super) fn store_row(key: (u64, u64), res: Option<RowRes>) -> Option<RowRes> 
         None => (CachedRow::Unchanged, 64),
         Some((cells, pre, edits)) => {
             let cells_rc: Rc<[Inline]> = Rc::from(cells.as_slice());
+            // Charge only `PreRow`'s cloned `Rc<str>` pointer slice here: the shared URL
+            // allocations themselves are accounted once by the rebuilt `PreTable` in `store_block`.
             let bytes = cells_rc.iter().map(inline_bytes).sum::<usize>()
-                + pre.heap_bytes()
+                + pre.links.len() * size_of::<Rc<str>>()
                 + edits.iter().map(|e| e.len() * size_of::<Edit>()).sum::<usize>()
                 + 96;
             (CachedRow::Changed { cells: cells_rc, pre: pre.clone(), edits: edits.clone() }, bytes)
@@ -342,7 +352,7 @@ mod tests {
         });
 
         // Bounded growth + non-empty slack shrink on `trim_unused()` + full release on `rest()`.
-        let live: Vec<_> = (0..6)
+        let mut live: Vec<_> = (0..6)
             .map(|i| {
                 let b = Rc::new(vec![Block::Rule]);
                 let m = Rc::new(vec![BlockMap::None]);
@@ -360,10 +370,13 @@ mod tests {
         });
         assert!(get_doc(&live[5].0, &live[5].1, &live[5].2, (5, 5)).is_some(), "newest live doc stays warm");
 
+        // Weak handles in `docs` prevent `Rc::get_mut` until `rest_cache()` clears them.
+        assert!(Rc::get_mut(&mut live[5].0).is_none(), "live Weak handle blocks Rc::get_mut before rest_cache()");
         rest_cache();
         CACHE.with_borrow(|c| {
             assert!(c.docs.is_empty());
             assert_eq!(c.docs.capacity(), 0);
         });
+        assert!(Rc::get_mut(&mut live[5].0).is_some(), "rest_cache() must drop Weak handles so Rc::get_mut succeeds");
     }
 }
