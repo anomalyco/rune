@@ -1,5 +1,7 @@
 //! Layer scope scanning and unchanged-plan reuse guards for `Renderer::prepare_layers_inner`.
 
+use std::num::NonZeroU8;
+
 use super::*;
 
 /// Content fingerprint of an uncached isolated layer's encoded offscreen target.
@@ -11,9 +13,9 @@ use super::*;
 pub struct LayerRenderSig {
     rect_bits: [u32; 4],
     blur_bits: u32,
-    blend: u8,
-    format: wgpu::TextureFormat,
-    srgb_blend: bool,
+    /// Packed `0x80 | blend(bit 0) | srgb_blend(bit 1) | (layer_format_tag << 2)`.
+    /// Non-zero sentinel preserves the `Option<LayerRenderSig>` niche (80 B).
+    flags: NonZeroU8,
     fade_stops: [u32; 2],
     bindings: u64,
     atlas_gen: u64,
@@ -22,12 +24,19 @@ pub struct LayerRenderSig {
     hash: (u64, u64),
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<LayerRenderSig>() <= 80);
+    assert!(std::mem::size_of::<Option<LayerRenderSig>>() <= 80);
+};
+
 impl Target {
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
         self.rendered_sig = None;
         self.skip_render = false;
-        self.encoded.store(false, std::sync::atomic::Ordering::Release);
+        self.encoded
+            .store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -35,13 +44,17 @@ impl Layers {
     #[inline]
     pub fn bump_atlas_content_gen(&mut self) {
         self.atlas_content_gen = self.atlas_content_gen.wrapping_add(1);
-        if self.atlas_content_gen == 0 { self.atlas_content_gen = 1; }
+        if self.atlas_content_gen == 0 {
+            self.atlas_content_gen = 1;
+        }
     }
 
     #[inline]
     pub fn bump_image_content_gen(&mut self) {
         self.image_content_gen = self.image_content_gen.wrapping_add(1);
-        if self.image_content_gen == 0 { self.image_content_gen = 1; }
+        if self.image_content_gen == 0 {
+            self.image_content_gen = 1;
+        }
         for t in self.targets.iter_mut().flatten() {
             if t.rendered_sig.is_some_and(|s| s.image_gen != 0) {
                 t.invalidate_render_reuse();
@@ -65,15 +78,23 @@ pub struct PlanGuard {
     pub instance_len: usize,
     viewport: (u32, u32),
     format: wgpu::TextureFormat,
-    layer_format: wgpu::TextureFormat,
-    srgb_blend: bool,
     cache_budget: u64,
-    extra_len: usize,
-    uber_key: super::super::pipelines::cache::UberKey,
-    breaker_mask: u8,
+    extra_len: u32,
+    /// Packed `breaker_mask(bits 0..=5) | (srgb_blend << 6)`.
+    breaker_and_blend: u8,
+    /// Packed `0x80 | layer_format_tag(bits 0..=2) | uber_key(bits 3..=4)`.
+    /// Non-zero sentinel preserves the `Option<PlanGuard>` niche (72 B).
+    layer_and_uber: NonZeroU8,
     bindings: u64,
-    surface_fences: (u32, u64, u64),
+    surface_count: u32,
+    surface_hash: [u64; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<PlanGuard>() <= 72);
+    assert!(std::mem::size_of::<Option<PlanGuard>>() <= 72);
+};
 
 impl Renderer {
     pub fn layer_plan_guard(&self, instance_len: usize, viewport: (u32, u32)) -> PlanGuard {
@@ -86,31 +107,44 @@ impl Renderer {
         let breaker_mask = bits(breaker::Feature::Isolation)
             | (bits(breaker::Feature::PlusLighter) << 2)
             | (bits(breaker::Feature::LayerBlur) << 4);
-        let surface_fences = match &self.surfaces {
+        let breaker_and_blend = breaker_mask | (u8::from(self.srgb_blend) << 6);
+        let uber_bits = match self.uber_key {
+            super::super::pipelines::cache::UberKey::Classic { precompiled } => {
+                u8::from(precompiled) << 4
+            }
+            super::super::pipelines::cache::UberKey::Windfoil { precompiled } => {
+                (1 << 3) | (u8::from(precompiled) << 4)
+            }
+        };
+        let layer_and_uber =
+            NonZeroU8::new(0x80 | super::policy::layer_format_tag(self.layer_format()) | uber_bits)
+                .expect("0x80 sentinel is non-zero");
+        let (surface_count, surface_hash) = match &self.surfaces {
             Some(s) => {
                 let count = s.len();
                 let (mut h1, mut h2) = (0xcbf2_9ce4_8422_2325u64, 0x9e37_79b9_7f4a_7c15u64);
                 for idx in 0..count {
                     let b = u64::from(s.before_instance(idx));
                     h1 = (h1 ^ b).wrapping_mul(0x0000_0100_0000_01b3);
-                    h2 = h2.wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9)).rotate_left(27);
+                    h2 = h2
+                        .wrapping_add(b.wrapping_mul(0xbf58_476d_1ce4_e5b9))
+                        .rotate_left(27);
                 }
-                (count as u32, h1, h2)
+                (count as u32, [h1, h2])
             }
-            None => (0, 0, 0),
+            None => (0, [0, 0]),
         };
         PlanGuard {
             instance_len,
             viewport,
             format: self.format,
-            layer_format: self.layer_format(),
-            srgb_blend: self.srgb_blend,
             cache_budget: self.layers.cache_budget,
-            extra_len: self.extra.len(),
-            uber_key: self.uber_key,
-            breaker_mask,
+            extra_len: self.extra.len().min(u32::MAX as usize) as u32,
+            breaker_and_blend,
+            layer_and_uber,
             bindings: self.layers.binding_generation(),
-            surface_fences,
+            surface_count,
+            surface_hash,
         }
     }
 
@@ -133,7 +167,10 @@ impl Renderer {
             || !layers.pending_motion_blurs.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()
             || self.breakers.checking()
-            || layers.element_shaders.as_ref().is_some_and(element_shader::Cache::checking)
+            || layers
+                .element_shaders
+                .as_ref()
+                .is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
             || layers.plan_guard != Some(self.layer_plan_guard(instance_len, viewport))
         {
@@ -141,7 +178,11 @@ impl Renderer {
         }
         let mut any_target = false;
         for (i, l) in layers.plan.iter().enumerate() {
-            if l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() {
+            if l.shader.is_some()
+                || l.mask.is_some()
+                || l.motion_blur.is_some()
+                || l.scroll_fade_blur.is_some()
+            {
                 return false;
             }
             let disp = layers.planner.dispositions[i];
@@ -151,7 +192,9 @@ impl Renderer {
                 | Disposition::Cached { cache: None, .. }
                 | Disposition::Tiled { .. }
                 | Disposition::ScrollFadeBlur { .. } => return false,
-                Disposition::Cached { cache: Some(key), .. } => {
+                Disposition::Cached {
+                    cache: Some(key), ..
+                } => {
                     any_target = true;
                     if !layers.targets[i].as_ref().is_some_and(|t| {
                         t.cache == Some(key) && layers.slabs.quad_has_bytes(t.slab_slot.index())
@@ -168,7 +211,8 @@ impl Renderer {
                             && layers.slabs.projection_has_bytes(slot)
                             && layers.slabs.quad_has_bytes(slot)
                             && (l.blur == 0.0
-                                || (t.blur.is_some() && layers.slabs.projection_is_confirmed(slot, ctx)))
+                                || (t.blur.is_some()
+                                    && layers.slabs.projection_is_confirmed(slot, ctx)))
                     }) {
                         return false;
                     }
@@ -176,8 +220,10 @@ impl Renderer {
             }
             if (l.blend == Blend::PlusLighter && layers.additive.is_none())
                 || (l.blur > 0.0 && layers.blur.is_none())
-                || (matches!(l.turn, Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_)))
-                    && layers.affine.is_none())
+                || (matches!(
+                    l.turn,
+                    Some(LayerTransform::Affine(_) | LayerTransform::Perspective(_))
+                ) && layers.affine.is_none())
                 || (!l.blend_mode.is_normal() && layers.blend_pipelines.is_empty())
             {
                 return false;
@@ -224,29 +270,56 @@ impl Renderer {
                 if !(eff[2] > eff[0] && eff[3] > eff[1]) {
                     return [0.0; 4];
                 }
-                let grow = (3.0 * p.blur).ceil() + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
+                let grow = (3.0 * p.blur).ceil()
+                    + p.motion_blur_reach[0].max(p.motion_blur_reach[1]).ceil();
                 [eff[0] - grow, eff[1] - grow, eff[2] + grow, eff[3] + grow]
             });
             let blur = layer_blur::sigma(i.params[2]);
-            let cache = (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
-            let cached_hit = cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
+            let cache =
+                (i.params[3] == 1.0).then(|| (unpack_u64_f32(i.radii), unpack_u64_f32(i.uv)));
+            let cached_hit =
+                cache.is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)));
             let shader = (i.params[3] == LAYER_SHADER_PARAM)
-                .then(|| self.layers.pending_shaders.binary_search_by_key(&(index as u32), |s| s.layer_instance).ok())
+                .then(|| {
+                    self.layers
+                        .pending_shaders
+                        .binary_search_by_key(&(index as u32), |s| s.layer_instance)
+                        .ok()
+                })
                 .flatten();
             let mask = (i.params[3] == LAYER_MASK_PARAM)
-                .then(|| self.layers.pending_masks.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok())
+                .then(|| {
+                    self.layers
+                        .pending_masks
+                        .binary_search_by_key(&(index as u32), |m| m.layer_instance)
+                        .ok()
+                })
                 .flatten();
             let motion_blur = (i.params[3] == LAYER_MOTION_BLUR_PARAM)
-                .then(|| self.layers.pending_motion_blurs.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok())
+                .then(|| {
+                    self.layers
+                        .pending_motion_blurs
+                        .binary_search_by_key(&(index as u32), |m| m.layer_instance)
+                        .ok()
+                })
                 .flatten();
             let scroll_fade_blur = (i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM)
-                .then(|| self.layers.pending_scroll_fade_blurs.binary_search_by_key(&(index as u32), |m| m.layer_instance).ok())
+                .then(|| {
+                    self.layers
+                        .pending_scroll_fade_blurs
+                        .binary_search_by_key(&(index as u32), |m| m.layer_instance)
+                        .ok()
+                })
                 .flatten();
             let motion_blur_reach = motion_blur
                 .and_then(|idx| self.layers.pending_motion_blurs.get(idx))
                 .map_or([0.0; 2], |d| d.reach_px);
             let turn = i.layer_transform();
-            let planned = if turn.is_some_and(LayerTransform::is_singular) { Planned::Hidden } else { planned };
+            let planned = if turn.is_some_and(LayerTransform::is_singular) {
+                Planned::Hidden
+            } else {
+                planned
+            };
             let parent_free = parent.is_some_and(|p| self.layers.plan[p].free);
             let free = turn.is_some() || parent_free;
             let frame = if free {
@@ -254,7 +327,12 @@ impl Renderer {
                     Some(p) if parent_free => self.layers.plan[p].frame,
                     _ => {
                         let support = parent.map_or(0.0, |p| self.layers.plan[p].support);
-                        [-support, -support, viewport.0 as f32 + support, viewport.1 as f32 + support]
+                        [
+                            -support,
+                            -support,
+                            viewport.0 as f32 + support,
+                            viewport.1 as f32 + support,
+                        ]
                     }
                 };
                 let shown = [
@@ -284,7 +362,12 @@ impl Renderer {
                 begin: index as u32,
                 end: 0,
                 parent,
-                edges: [i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3]],
+                edges: [
+                    i.rect[0],
+                    i.rect[1],
+                    i.rect[0] + i.rect[2],
+                    i.rect[1] + i.rect[3],
+                ],
                 vis: [0.0; 4],
                 clip: i.clip,
                 limit,
@@ -311,7 +394,9 @@ impl Renderer {
                 hole: if cache.is_some() { [0.0; 4] } else { i.radii },
             });
         } else if i.kind() == Some(Kind::LayerEnd) {
-            let Some(at) = self.layers.stack.pop() else { return }; // A stray end closes nothing.
+            let Some(at) = self.layers.stack.pop() else {
+                return;
+            }; // A stray end closes nothing.
             let l = &mut self.layers.plan[at];
             l.end = index as u32;
             if record_top_scopes && l.parent.is_none() {
@@ -349,13 +434,22 @@ impl Renderer {
                     [
                         (e[0] - grow).max(c[0] - grow - rx).max(-l.support),
                         (e[1] - grow).max(c[1] - grow - ry).max(-l.support),
-                        (e[2] + grow).min(c[2] + grow + rx).min(viewport.0 as f32 + l.support),
-                        (e[3] + grow).min(c[3] + grow + ry).min(viewport.1 as f32 + l.support),
+                        (e[2] + grow)
+                            .min(c[2] + grow + rx)
+                            .min(viewport.0 as f32 + l.support),
+                        (e[3] + grow)
+                            .min(c[3] + grow + ry)
+                            .min(viewport.1 as f32 + l.support),
                     ]
                 }
             };
             let vis = if raw_vis[2] > raw_vis[0] && raw_vis[3] > raw_vis[1] {
-                [raw_vis[0].floor(), raw_vis[1].floor(), raw_vis[2].ceil(), raw_vis[3].ceil()]
+                [
+                    raw_vis[0].floor(),
+                    raw_vis[1].floor(),
+                    raw_vis[2].ceil(),
+                    raw_vis[3].ceil(),
+                ]
             } else {
                 [0.0; 4]
             };
@@ -376,7 +470,9 @@ impl Renderer {
                 [0.0; 4]
             } else {
                 match l.turn {
-                    Some(lt) if l.edges[2] > l.edges[0] && l.edges[3] > l.edges[1] => lt.forward_bounds(l.edges),
+                    Some(lt) if l.edges[2] > l.edges[0] && l.edges[3] > l.edges[1] => {
+                        lt.forward_bounds(l.edges)
+                    }
                     _ => l.edges,
                 }
             };
@@ -398,7 +494,12 @@ impl Renderer {
     /// Computes the exact content fingerprint for an uncached isolated `Disposition::Render`
     /// layer, returning `None` when effects, native surfaces, custom shaders/masks/motion blur,
     /// or nested caches require a fresh offscreen render every frame.
-    fn compute_layer_render_sig(&self, index: usize, rect: [f32; 4], instances: &[Instance]) -> Option<LayerRenderSig> {
+    fn compute_layer_render_sig(
+        &self,
+        index: usize,
+        rect: [f32; 4],
+        instances: &[Instance],
+    ) -> Option<LayerRenderSig> {
         let l = self.layers.plan[index];
         if l.cache.is_some()
             || !l.blur.is_finite()
@@ -466,7 +567,8 @@ impl Renderer {
                 r[2],
                 r[3],
                 super::super::damaged::f32_bits(child.blur),
-                u32::from(child.blend == Blend::PlusLighter) | (u32::from(child.blend_mode.as_u8()) << 1),
+                u32::from(child.blend == Blend::PlusLighter)
+                    | (u32::from(child.blend_mode.as_u8()) << 1),
             ];
             super::super::damaged::mix_words(&mut child_h1, &mut child_h2, &words);
         }
@@ -483,19 +585,27 @@ impl Renderer {
                 (child_h2 >> 32) as u32,
             ],
         );
+        let flags = NonZeroU8::new(
+            0x80 | u8::from(l.blend == Blend::PlusLighter)
+                | (u8::from(self.srgb_blend) << 1)
+                | (super::policy::layer_format_tag(self.layer_format()) << 2),
+        )
+        .expect("0x80 sentinel is non-zero");
         Some(LayerRenderSig {
             rect_bits: super::super::damaged::f32x4_bits(rect),
             blur_bits: super::super::damaged::f32_bits(l.blur),
-            blend: u8::from(l.blend == Blend::PlusLighter),
-            format: self.layer_format(),
-            srgb_blend: self.srgb_blend,
+            flags,
             fade_stops: [
                 super::super::damaged::f32_bits(self.fade_stops[0]),
                 super::super::damaged::f32_bits(self.fade_stops[1]),
             ],
             bindings: self.layers.bindings,
             atlas_gen: self.layers.atlas_content_gen,
-            image_gen: if has_images { self.layers.image_content_gen } else { 0 },
+            image_gen: if has_images {
+                self.layers.image_content_gen
+            } else {
+                0
+            },
             len: slice.len() as u32,
             hash: (h1, h2),
         })
@@ -504,7 +614,13 @@ impl Renderer {
     fn ancestor_skip_render(&self, index: usize) -> bool {
         let mut cur = self.layers.plan[index].parent;
         while let Some(p) = cur {
-            if self.layers.targets.get(p).and_then(Option::as_ref).is_some_and(|t| t.skip_render) {
+            if self
+                .layers
+                .targets
+                .get(p)
+                .and_then(Option::as_ref)
+                .is_some_and(|t| t.skip_render)
+            {
                 return true;
             }
             cur = self.layers.plan[p].parent;
@@ -515,10 +631,16 @@ impl Renderer {
     /// Marks uncached isolated targets whose exact encoded content fingerprint matches this
     /// frame (and their nested uncached descendants) with `skip_render = true` so fading or
     /// transforming unchanged control trees reuse their existing offscreen texture.
-    pub fn update_layer_render_reuse(&mut self, instances: &[Instance], staging: &rune_staging::Staging) {
+    pub fn update_layer_render_reuse(
+        &mut self,
+        instances: &[Instance],
+        staging: &rune_staging::Staging,
+    ) {
         let ctx = self.descriptor_ctx(staging);
         for index in 0..self.layers.plan.len() {
-            let Some(Disposition::Render { rect, cache: None }) = self.layers.planner.dispositions.get(index).copied() else {
+            let Some(Disposition::Render { rect, cache: None }) =
+                self.layers.planner.dispositions.get(index).copied()
+            else {
                 if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
                     t.invalidate_render_reuse();
                 }
@@ -536,7 +658,9 @@ impl Renderer {
                 if let Some(sig) = sig
                     && t.rendered_sig == Some(sig)
                     && t.encoded.load(std::sync::atomic::Ordering::Acquire)
-                    && layers.slabs.projection_is_confirmed(t.slab_slot.index(), ctx)
+                    && layers
+                        .slabs
+                        .projection_is_confirmed(t.slab_slot.index(), ctx)
                 {
                     t.skip_render = true;
                 } else {
@@ -568,14 +692,18 @@ impl Renderer {
                     let layers = &mut self.layers;
                     if let Some(t) = layers.targets[index].as_ref() {
                         layers.slabs.reupload_quad_if_unconfirmed(
-                            t.slab_slot.index(), ctx, &mut layers.descriptor_commit,
+                            t.slab_slot.index(),
+                            ctx,
+                            &mut layers.descriptor_commit,
                         );
                     }
                 }
                 Some(Disposition::Render { cache: None, .. }) => {
                     let ancestor_skip = self.ancestor_skip_render(index);
                     let layers = &mut self.layers;
-                    let Some(t) = layers.targets[index].as_mut() else { continue };
+                    let Some(t) = layers.targets[index].as_mut() else {
+                        continue;
+                    };
                     let slot = t.slab_slot.index();
                     let proj_confirmed = layers.slabs.projection_is_confirmed(slot, ctx);
                     if ancestor_skip {
@@ -600,16 +728,22 @@ impl Renderer {
                     }
                     if !t.skip_render {
                         layers.slabs.reupload_projection_if_unconfirmed(
-                            slot, ctx, &mut layers.descriptor_commit,
+                            slot,
+                            ctx,
+                            &mut layers.descriptor_commit,
                         );
                     }
                     layers.slabs.reupload_quad_if_unconfirmed(
-                        slot, ctx, &mut layers.descriptor_commit,
+                        slot,
+                        ctx,
+                        &mut layers.descriptor_commit,
                     );
                 }
                 _ => {}
             }
         }
-        self.layers.slabs.flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
+        self.layers
+            .slabs
+            .flush_cached(staging, ctx, &mut self.layers.descriptor_commit);
     }
 }

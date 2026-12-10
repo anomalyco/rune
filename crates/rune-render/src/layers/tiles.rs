@@ -11,6 +11,7 @@
 //! strictly disjoint integer rectangles (`any(p < 0.0) || any(p >= rect.zw)` discards outside each
 //! tile), so group opacity, rounded clips, and soft fades match a monolithic target bit-for-bit.
 
+use std::num::NonZeroU32;
 use std::ops::Range;
 
 use super::plan::{Layer, Planned, bucket_of, rect_of};
@@ -23,7 +24,6 @@ pub use grid::*;
 pub mod gpu;
 pub use cull::*;
 pub use gpu::scope_is_tileable;
-
 
 /// Edge length of one square `El::cache` tile in device pixels (multiple of 64 px bucket).
 pub const CACHE_TILE_SIZE: u32 = 512;
@@ -93,7 +93,12 @@ pub fn evaluate_tile_admission(
     let mut misses = 0usize;
     let mut complete = true;
     for tp in grid.visible_tiles() {
-        let key = TileKey { node, sig, col: tp.col, row: tp.row };
+        let key = TileKey {
+            node,
+            sig,
+            col: tp.col,
+            row: tp.row,
+        };
         let want_size = [tp.rect[2] as u32, tp.rect[3] as u32];
         if let Some(info) = retained.iter().find(|r| {
             r.key == key
@@ -130,12 +135,22 @@ pub fn evaluate_tile_admission(
     if over_budget {
         complete = false;
     }
-    TileAdmission::Admit { bytes, target_count, hits, misses, complete }
+    TileAdmission::Admit {
+        bytes,
+        target_count,
+        hits,
+        misses,
+        complete,
+    }
 }
 
 /// Pure LRU eviction ordering over `(last_used, bytes)` entries used by unit tests.
 #[cfg(any(test, feature = "test-hooks"))]
-pub fn plan_lru_evictions(entries: &[(u64, u64)], available_bytes: u64, max_count: usize) -> Vec<usize> {
+pub fn plan_lru_evictions(
+    entries: &[(u64, u64)],
+    available_bytes: u64,
+    max_count: usize,
+) -> Vec<usize> {
     let mut alive: Vec<(usize, u64, u64)> = entries
         .iter()
         .enumerate()
@@ -144,7 +159,11 @@ pub fn plan_lru_evictions(entries: &[(u64, u64)], available_bytes: u64, max_coun
     let mut total: u64 = alive.iter().map(|e| e.2).fold(0u64, u64::saturating_add);
     let mut evicted = Vec::new();
     while total > available_bytes || alive.len() > max_count {
-        let Some((pos, _)) = alive.iter().enumerate().min_by_key(|&(_, &(idx, used, _))| (used, idx)) else {
+        let Some((pos, _)) = alive
+            .iter()
+            .enumerate()
+            .min_by_key(|&(_, &(idx, used, _))| (used, idx))
+        else {
             break;
         };
         let (orig_idx, _, bytes) = alive.swap_remove(pos);
@@ -160,8 +179,9 @@ pub struct ActiveTile {
     pub rect: [f32; 4],
     pub needs_render: bool,
     /// Sorted, disjoint, coalesced drawable instance runs conservatively intersecting `rect`.
-    /// Populated only for dirty tiles (`needs_render == true`).
-    pub visible_runs: Vec<Range<u32>>,
+    /// Populated only for dirty tiles (`needs_render == true`); frozen to `Box<[_]>` so clean
+    /// tiles pay 16 B with zero heap allocation and dirty tiles carry zero slack capacity.
+    pub visible_runs: Box<[Range<u32>]>,
     pub target: Target,
 }
 
@@ -189,7 +209,8 @@ pub struct RetainedTile {
 pub struct TiledLayers {
     pub active: Vec<ActiveTiledLayer>,
     pub retained: Vec<RetainedTile>,
-    pub by_layer: Vec<Option<usize>>,
+    /// 1-based `active` index per layer slot (`Option<NonZeroU32>` = 4 B/entry vs 16 B `Option<usize>`).
+    pub by_layer: Vec<Option<NonZeroU32>>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub drawn_instances: std::sync::atomic::AtomicU64,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -204,7 +225,7 @@ impl TiledLayers {
 
     #[inline]
     pub fn get(&self, layer_index: usize) -> Option<&ActiveTiledLayer> {
-        let slot = self.by_layer.get(layer_index).copied().flatten()?;
+        let slot = self.by_layer.get(layer_index).copied().flatten()?.get() as usize - 1;
         self.active.get(slot)
     }
 
@@ -230,7 +251,9 @@ impl TiledLayers {
     }
 
     pub fn has_pending_renders(&self) -> bool {
-        self.active.iter().any(|al| al.tiles.iter().any(|t| t.needs_render))
+        self.active
+            .iter()
+            .any(|al| al.tiles.iter().any(|t| t.needs_render))
     }
 
     /// Evicts any active or retained tile whose cached raster sampled image atlas `page`,
@@ -276,7 +299,9 @@ impl TiledLayers {
     }
 
     pub fn active_targets_mut(&mut self) -> impl Iterator<Item = &mut Target> {
-        self.active.iter_mut().flat_map(|al| al.tiles.iter_mut().map(|t| &mut t.target))
+        self.active
+            .iter_mut()
+            .flat_map(|al| al.tiles.iter_mut().map(|t| &mut t.target))
     }
 
     pub fn active_bytes_and_count(&self) -> (u64, usize) {
@@ -308,6 +333,17 @@ pub struct TiledCandidate {
     pub complete: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<TileKey>() <= 24);
+    assert!(std::mem::size_of::<TilePlacement>() <= 32);
+    assert!(std::mem::size_of::<RetainedTileInfo>() <= 56);
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    assert!(std::mem::size_of::<TiledCandidate>() <= 64);
+    #[cfg(any(test, feature = "test-hooks"))]
+    assert!(std::mem::size_of::<TiledCandidate>() <= 72);
+};
+
 #[derive(Default)]
 pub struct TiledFramePlan {
     pub accepted: Vec<TiledCandidate>,
@@ -329,11 +365,7 @@ impl Layers {
     /// Drops any retained monolithic targets belonging to a `node` that is now backed by tiles,
     /// parking smaller textures into `spare` so tile allocations can reuse them or reclaim VRAM
     /// before `Planner::decide_with_target_cap` and `commit_tiled_layers` run.
-    pub fn drop_monolithic_for_tiled(
-        &mut self,
-        accepted: &[TiledCandidate],
-        spare_cap: u64,
-    ) {
+    pub fn drop_monolithic_for_tiled(&mut self, accepted: &[TiledCandidate], spare_cap: u64) {
         if accepted.is_empty() || self.retained.is_empty() {
             return;
         }
@@ -360,7 +392,12 @@ impl Renderer {
                 total = total.saturating_add(cand.grid.visible_count());
             } else {
                 for tp in cand.grid.visible_tiles() {
-                    let key = TileKey { node: cand.node, sig: cand.sig, col: tp.col, row: tp.row };
+                    let key = TileKey {
+                        node: cand.node,
+                        sig: cand.sig,
+                        col: tp.col,
+                        row: tp.row,
+                    };
                     let want = [tp.rect[2], tp.rect[3]];
                     if self.layers.tiled.retained.iter().any(|rt| {
                         rt.key == key
@@ -414,8 +451,9 @@ impl Renderer {
                     r[2] > 0.0
                         && r[3] > 0.0
                         && l.planned == Planned::Inline
-                        && l.cache
-                            .is_some_and(|key| self.layers.retained.iter().any(|t| t.cache == Some(key)))
+                        && l.cache.is_some_and(|key| {
+                            self.layers.retained.iter().any(|t| t.cache == Some(key))
+                        })
                 })
                 .count();
             oversized_targets.min(MAX_RETAINED_TARGETS.saturating_sub(mono_hits))
@@ -454,7 +492,12 @@ impl Renderer {
                     continue;
                 }
                 if has_retained_tiles
-                    && self.layers.tiled.retained.iter().any(|rt| rt.key.node == node && rt.key.sig == sig)
+                    && self
+                        .layers
+                        .tiled
+                        .retained
+                        .iter()
+                        .any(|rt| rt.key.node == node && rt.key.sig == sig)
                 {
                     needs_pass = true;
                     break;
@@ -481,7 +524,10 @@ impl Renderer {
                 key: rt.key,
                 tile_size: rt.tile_size,
                 layer_size: rt.layer_size,
-                content_size: [rt.target.content_size[0] as u32, rt.target.content_size[1] as u32],
+                content_size: [
+                    rt.target.content_size[0] as u32,
+                    rt.target.content_size[1] as u32,
+                ],
                 bytes: Self::target_bytes(&rt.target),
             })
             .collect();
@@ -492,7 +538,9 @@ impl Renderer {
         let mono_target_limit = MAX_RETAINED_TARGETS.saturating_sub(reserved_oversized);
         let mut mono_active = 0u64;
         let mut mono_active_caches = 0usize;
-        let mut mono_claimed = vec![false; self.layers.plan.len()];
+        const LAYER_MONO_CLAIMED: u8 = 1 << 0;
+        const LAYER_SKIPPED: u8 = 1 << 1;
+        let mut layer_flags = vec![0u8; self.layers.plan.len()];
         let mut retained_taken = vec![false; self.layers.retained.len()];
         for (index, l) in self.layers.plan.iter().enumerate() {
             let r = rect_of(l.edges);
@@ -522,7 +570,7 @@ impl Renderer {
                 continue;
             }
             retained_taken[at] = true;
-            mono_claimed[index] = true;
+            layer_flags[index] |= LAYER_MONO_CLAIMED;
             if !over {
                 mono_active = mono_active.saturating_add(tb);
                 mono_active_caches += 1;
@@ -532,21 +580,23 @@ impl Renderer {
         let mut used_bytes = out.reserved_bytes.saturating_add(mono_active);
         let mut used_count = oversized_targets.saturating_add(mono_active_caches);
         let mut reserved_targets = reserved_oversized;
-        let mut skipped = vec![false; self.layers.plan.len()];
 
         // Mirror `Planner::decide_with_target_cap` Pass 2: cold monolithic layers that fit keep
         // monolithic backing and reserve their bytes; `<= max_dim` layers that exceed the remaining
         // monolithic byte budget (or elided layers with resident tiles) route to tiling.
         for (index, l) in self.layers.plan.iter().enumerate() {
-            if mono_claimed[index] || out.accepted.iter().any(|c| c.layer_index == index) {
+            if (layer_flags[index] & LAYER_MONO_CLAIMED) != 0
+                || out.accepted.iter().any(|c| c.layer_index == index)
+            {
                 continue;
             }
             let r = rect_of(l.edges);
             let parent_blocked = has_ancestor(l.parent, &self.layers.plan, |p| {
-                skipped[p] || mono_claimed[p] || out.accepted.iter().any(|c| c.layer_index == p)
+                (layer_flags[p] & (LAYER_SKIPPED | LAYER_MONO_CLAIMED)) != 0
+                    || out.accepted.iter().any(|c| c.layer_index == p)
             });
             if l.planned == Planned::Hidden || r[2] == 0.0 || r[3] == 0.0 || parent_blocked {
-                skipped[index] = true;
+                layer_flags[index] |= LAYER_SKIPPED;
                 continue;
             }
             if l.planned != Planned::Inline {
@@ -555,7 +605,7 @@ impl Renderer {
             let Some((node, sig)) = l.cache else { continue };
             let (bucket, w, h) = bucket_of(r);
             if w == 0 || h == 0 {
-                skipped[index] = true;
+                layer_flags[index] |= LAYER_SKIPPED;
                 continue;
             }
             if bucket[0] > max_dim || bucket[1] > max_dim {
@@ -573,8 +623,9 @@ impl Renderer {
             }
 
             if !has_contents {
-                let has_warm_tiles =
-                    retained_info.iter().any(|r| r.key.node == node && r.key.sig == sig);
+                let has_warm_tiles = retained_info
+                    .iter()
+                    .any(|r| r.key.node == node && r.key.sig == sig);
                 if !has_warm_tiles {
                     continue;
                 }
@@ -598,8 +649,12 @@ impl Renderer {
                 && l.blend == Blend::SourceOver
                 && l.blend_mode.is_normal();
             let grid = if plain
-                && scope_is_tileable(index, &self.layers.plan, &self.effects, self.surfaces.as_ref())
-            {
+                && scope_is_tileable(
+                    index,
+                    &self.layers.plan,
+                    &self.effects,
+                    self.surfaces.as_ref(),
+                ) {
                 TileGrid::compute(l.edges, l.vis, tile_size)
             } else {
                 None
@@ -620,11 +675,17 @@ impl Renderer {
                 rem_bytes,
                 rem_targets,
             ) {
-                TileAdmission::Admit { bytes, target_count, complete, .. } => {
+                TileAdmission::Admit {
+                    bytes,
+                    target_count,
+                    complete,
+                    ..
+                } => {
                     used_bytes = used_bytes.saturating_add(bytes);
                     used_count = used_count.saturating_add(target_count);
                     out.reserved_bytes = out.reserved_bytes.saturating_add(bytes.min(rem_bytes));
-                    reserved_targets = reserved_targets.saturating_add(target_count.min(rem_targets));
+                    reserved_targets =
+                        reserved_targets.saturating_add(target_count.min(rem_targets));
                     out.accepted.push(TiledCandidate {
                         layer_index: index,
                         node,

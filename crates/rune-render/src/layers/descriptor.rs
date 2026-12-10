@@ -68,7 +68,11 @@ impl DescriptorCtx {
     #[inline]
     pub fn from_renderer(renderer: &Renderer, staging: &rune_staging::Staging) -> Self {
         let Some(hooks) = &renderer.host_hooks else {
-            return Self { lost_gen: staging.lost(), error_gen: 0, device_lost: true };
+            return Self {
+                lost_gen: staging.lost(),
+                error_gen: 0,
+                device_lost: true,
+            };
         };
         Self {
             lost_gen: staging.lost(),
@@ -149,7 +153,10 @@ impl SlotSync {
             debug_assert_eq!((cur >> 32) as u32, epoch);
             let next = Self::pack(epoch, (cur as u32).saturating_add(1));
             match self.epoch_and_same.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
@@ -160,7 +167,8 @@ impl SlotSync {
     #[inline]
     fn begin_new_epoch(&self, new_epoch: u32) {
         self.total_outstanding.fetch_add(1, Ordering::AcqRel);
-        self.epoch_and_same.store(Self::pack(new_epoch, 1), Ordering::Release);
+        self.epoch_and_same
+            .store(Self::pack(new_epoch, 1), Ordering::Release);
     }
 
     #[inline]
@@ -195,7 +203,10 @@ impl SlotSync {
             }
             let next = Self::pack(seq, batch_epoch);
             match self.last_submitted.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
@@ -214,7 +225,10 @@ impl SlotSync {
             }
             let next = Self::pack(batch_epoch, same - 1);
             match self.epoch_and_same.compare_exchange_weak(
-                cur, next, Ordering::AcqRel, Ordering::Acquire,
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
             ) {
                 Ok(_) => break,
                 Err(actual) => cur = actual,
@@ -228,13 +242,17 @@ impl SlotSync {
             let cur = self.last_submitted.load(Ordering::Acquire);
             let cur_epoch = cur as u32;
             if cur_epoch == batch_epoch {
-                self.completed_submit_seq.fetch_max(submit_seq, Ordering::Release);
+                self.completed_submit_seq
+                    .fetch_max(submit_seq, Ordering::Release);
             } else if cur_epoch != 0 {
                 // A conflicting epoch completed while another epoch was last submitted (for
                 // example a held encoder submitted late out of attach order): fail closed so the
                 // overwritten epoch re-uploads unconditionally.
                 let _cleared = self.last_submitted.compare_exchange(
-                    cur, 0, Ordering::AcqRel, Ordering::Acquire,
+                    cur,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
                 );
             }
         }
@@ -251,17 +269,20 @@ impl SlotSync {
 
 /// Completion/drop guard attached to one `CommandEncoder::on_submitted_work_done` callback.
 pub struct BatchGuard {
+    /// Pending submissions `(sync, epoch, submit_seq)`; drained in place by `complete` (making
+    /// subsequent `complete` calls and `Drop` no-ops without a separate `completed: bool` flag).
     entries: Vec<(Arc<SlotSync>, u32, u32)>,
-    completed: bool,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<BatchGuard>() <= 24);
+    assert!(std::mem::size_of::<Option<BatchGuard>>() <= 24);
+};
 
 impl BatchGuard {
     #[inline]
     pub fn complete(&mut self) {
-        if self.completed {
-            return;
-        }
-        self.completed = true;
         for (sync, epoch, submit_seq) in self.entries.drain(..) {
             sync.on_complete(epoch, submit_seq);
         }
@@ -270,9 +291,6 @@ impl BatchGuard {
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
-        if self.completed {
-            return;
-        }
         for (sync, epoch, _) in self.entries.drain(..) {
             sync.on_drop(epoch);
         }
@@ -281,12 +299,14 @@ impl Drop for BatchGuard {
 
 #[derive(Default)]
 struct PendingBatch {
-    entries: Vec<(Arc<SlotSync>, u32)>,
+    /// Staged `(sync, epoch, submit_seq)` entries (`submit_seq == 0` until stamped in place by
+    /// `DescriptorCommit::take_pending`, avoiding a second `Vec` allocation on flush).
+    entries: Vec<(Arc<SlotSync>, u32, u32)>,
 }
 
 impl Drop for PendingBatch {
     fn drop(&mut self) {
-        for (sync, epoch) in self.entries.drain(..) {
+        for (sync, epoch, _) in self.entries.drain(..) {
             sync.on_drop(epoch);
         }
     }
@@ -312,7 +332,7 @@ impl DescriptorCommit {
     #[inline]
     pub fn record_write(&mut self, sync: &Arc<SlotSync>, epoch: u32) {
         let batch = self.pending.get_mut().unwrap_or_else(|e| e.into_inner());
-        batch.entries.push((Arc::clone(sync), epoch));
+        batch.entries.push((Arc::clone(sync), epoch, 0));
         self.has_pending.store(true, Ordering::Release);
     }
 
@@ -367,22 +387,18 @@ impl DescriptorCommit {
         if !self.has_pending.load(Ordering::Acquire) {
             return None;
         }
-        let raw = {
+        let mut entries = {
             let mut batch = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             self.has_pending.store(false, Ordering::Release);
             std::mem::take(&mut batch.entries)
         };
-        if raw.is_empty() {
+        if entries.is_empty() {
             return None;
         }
-        let entries = raw
-            .into_iter()
-            .map(|(sync, epoch)| {
-                let seq = sync.on_submit(epoch);
-                (sync, epoch, seq)
-            })
-            .collect();
-        Some(BatchGuard { entries, completed: false })
+        for (sync, epoch, seq) in &mut entries {
+            *seq = sync.on_submit(*epoch);
+        }
+        Some(BatchGuard { entries })
     }
 
     #[inline]
@@ -402,10 +418,21 @@ pub struct SlotMeta {
     sync: Option<Arc<SlotSync>>,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::size_of::<SlotMeta>() <= 32);
+};
+
 impl SlotMeta {
     #[inline]
     pub const fn new() -> Self {
-        Self { lost_gen: 0, error_gen: 0, epoch: 0, state: STATE_EMPTY, sync: None }
+        Self {
+            lost_gen: 0,
+            error_gen: 0,
+            epoch: 0,
+            state: STATE_EMPTY,
+            sync: None,
+        }
     }
 
     #[inline]
@@ -424,7 +451,10 @@ impl SlotMeta {
     #[inline]
     pub fn is_confirmed_for(&self, ctx: DescriptorCtx) -> bool {
         self.is_valid_for(ctx)
-            && self.sync.as_ref().is_some_and(|s| s.is_confirmed(self.epoch))
+            && self
+                .sync
+                .as_ref()
+                .is_some_and(|s| s.is_confirmed(self.epoch))
     }
 
     /// Invalidates confirmation while retaining cached bytes and `sync` (for held encoders).
@@ -486,13 +516,11 @@ impl SlotMeta {
     /// Records a physical GPU write flushed into `staging` for this slot (including coalesced
     /// neighbor or gap slots inside a slab dirty range).
     #[inline]
-    pub fn record_flushed_write(
-        &mut self,
-        ctx: DescriptorCtx,
-        commit: &mut DescriptorCommit,
-    ) {
+    pub fn record_flushed_write(&mut self, ctx: DescriptorCtx, commit: &mut DescriptorCommit) {
         if self.is_valid_for(ctx) {
-            let sync = self.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
+            let sync = self
+                .sync
+                .get_or_insert_with(|| Arc::new(SlotSync::default()));
             if sync.current_epoch() == self.epoch {
                 sync.begin_same_epoch(self.epoch);
             } else {
@@ -501,7 +529,9 @@ impl SlotMeta {
             commit.record_write(sync, self.epoch);
         } else {
             let gap_epoch = self.next_epoch();
-            let sync = self.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
+            let sync = self
+                .sync
+                .get_or_insert_with(|| Arc::new(SlotSync::default()));
             sync.begin_new_epoch(gap_epoch);
             commit.record_write(sync, gap_epoch);
         }
@@ -524,7 +554,10 @@ impl<const N: usize> Default for DescriptorSlot<N> {
 impl<const N: usize> DescriptorSlot<N> {
     #[inline]
     pub const fn new() -> Self {
-        Self { bytes: [0u8; N], meta: SlotMeta::new() }
+        Self {
+            bytes: [0u8; N],
+            meta: SlotMeta::new(),
+        }
     }
 
     /// Invalidates confirmation while retaining `sync` for held encoders targeting this buffer.
@@ -555,7 +588,10 @@ impl<const N: usize> DescriptorSlot<N> {
             if self.meta.is_confirmed_for(ctx) {
                 return false;
             }
-            let sync = self.meta.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
+            let sync = self
+                .meta
+                .sync
+                .get_or_insert_with(|| Arc::new(SlotSync::default()));
             if sync.current_epoch() == self.meta.epoch {
                 sync.begin_same_epoch(self.meta.epoch);
             } else {
@@ -566,7 +602,10 @@ impl<const N: usize> DescriptorSlot<N> {
         }
         self.bytes.copy_from_slice(next);
         let epoch = self.meta.stage_new_value(ctx);
-        let sync = self.meta.sync.get_or_insert_with(|| Arc::new(SlotSync::default()));
+        let sync = self
+            .meta
+            .sync
+            .get_or_insert_with(|| Arc::new(SlotSync::default()));
         sync.begin_new_epoch(epoch);
         commit.record_write(sync, epoch);
         true
@@ -638,19 +677,36 @@ impl Renderer {
     ) {
         let layers = &mut self.layers;
         let l = layers.plan[index];
-        let Some(t) = layers.targets[index].as_ref() else { return };
-        let mut quad = Instance::begin_layer(rect, l.clip, LayerSpec {
-            opacity: l.opacity, blend: l.blend, ..Default::default()
-        });
+        let Some(t) = layers.targets[index].as_ref() else {
+            return;
+        };
+        let mut quad = Instance::begin_layer(
+            rect,
+            l.clip,
+            LayerSpec {
+                opacity: l.opacity,
+                blend: l.blend,
+                ..Default::default()
+            },
+        );
         quad.fade = l.fade;
         if cached_uv {
-            if (t.content_size[0] - rect[2]).abs() > 0.5 || (t.content_size[1] - rect[3]).abs() > 0.5 {
+            if (t.content_size[0] - rect[2]).abs() > 0.5
+                || (t.content_size[1] - rect[3]).abs() > 0.5
+            {
                 quad.uv = [0.0, 0.0, t.content_size[0], t.content_size[1]];
             }
         } else {
             quad.radii = l.hole;
         }
-        if let Some(lt) = l.turn { quad = quad.with_layer_transform(lt); }
-        layers.slabs.write_quad_cached(t.slab_slot.index(), &quad, ctx, &mut layers.descriptor_commit);
+        if let Some(lt) = l.turn {
+            quad = quad.with_layer_transform(lt);
+        }
+        layers.slabs.write_quad_cached(
+            t.slab_slot.index(),
+            &quad,
+            ctx,
+            &mut layers.descriptor_commit,
+        );
     }
 }
