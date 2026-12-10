@@ -14,6 +14,17 @@ impl AnimationStore {
         !self.active.is_empty()
     }
 
+    /// Shrinks overshot transient per-frame buffers without moving live track or lane indices.
+    /// Safe to call while tracks are actively animating (for example during a continuous loop).
+    pub(crate) fn shrink_transient(&mut self) {
+        shrink_vec(&mut self.touched, 64);
+        shrink_vec(&mut self.set_touched, 64);
+        shrink_vec(&mut self.starts, 64);
+        shrink_vec(&mut self.ticked_starts, 64);
+        self.events.shrink();
+        shrink_vec(&mut self.clock_free, 16);
+    }
+
     /// Compacts live tracks and lanes when idle (no active tracks) and capacity has grown far
     /// beyond live count. Returns `Some(remap)` mapping old track indices to new ones whenever
     /// any live track moved so `Scene` can rewrite its track handles.
