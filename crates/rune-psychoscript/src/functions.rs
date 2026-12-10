@@ -301,9 +301,9 @@ impl Script {
 
     /// Runs `f` with `tag` pushed onto this script's active render-tag stack.
     ///
-    /// Every UI callback created during renders inside `f` ╬ô├ç├╢ including `onPress`, `onHover`,
+    /// Every UI callback created during renders inside `f` — including `onPress`, `onHover`,
     /// `onDrag`, `onLink`, `onScroll`, `HostNode` handlers, and `ui.virtualList` row callbacks
-    /// ╬ô├ç├╢ inherits `tag` and routes through the active [`EventRouter`] when fired. Nested calls
+    /// — inherits `tag` and routes through the active [`EventRouter`] when fired. Nested calls
     /// restore the enclosing tag on exit or unwind.
     pub fn with_event_tag<R>(&self, tag: u64, f: impl FnOnce() -> R) -> R {
         struct Pop<'a>(&'a Inner);
