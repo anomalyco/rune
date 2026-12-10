@@ -95,6 +95,12 @@ fn bad_crf(v: &str) -> String {
 
 #[cold]
 #[inline(never)]
+fn crf_out_of_range(target: &str, max: u8, crf: u8) -> String {
+    format!("--crf for {target} must be in 0..={max} (got {crf})")
+}
+
+#[cold]
+#[inline(never)]
 fn bad_bitrate(v: &str) -> String {
     ["--bitrate must be a positive rate such as 20M or 8000k: ", v].concat()
 }
@@ -199,13 +205,13 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 51 {
-                    return Err(format!("--crf for .mp4 must be in 0..=51 (got {crf})"));
+                    return Err(crf_out_of_range(".mp4", 51, crf));
                 }
             }
             Container::Mov => {
                 if self.codec.is_some() {
                     if let Some(crf) = self.crf && crf > 51 {
-                        return Err(format!("--crf for H.264/HEVC must be in 0..=51 (got {crf})"));
+                        return Err(crf_out_of_range("H.264/HEVC", 51, crf));
                     }
                 } else {
                     if self.crf.is_some() {
@@ -230,7 +236,7 @@ impl VideoConfig {
                     return Err("--prores requires a .mov output file".into());
                 }
                 if let Some(crf) = self.crf && crf > 63 {
-                    return Err(format!("--crf for .webm must be in 0..=63 (got {crf})"));
+                    return Err(crf_out_of_range(".webm", 63, crf));
                 }
             }
         }

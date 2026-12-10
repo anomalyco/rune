@@ -49,7 +49,14 @@ pub(super) fn autostart_exe_from_env(
     {
         return Ok(PathBuf::from(appimage));
     }
-    current_exe().map_err(|e| LoginItemError::Failed(format!("current exe: {e}")))
+    current_exe().map_err(|e| failed("current exe", &e))
+}
+
+/// `LoginItemError::Failed` for an I/O step: `"{step}: {error}"`.
+#[cold]
+#[inline(never)]
+fn failed(step: &str, error: &dyn std::fmt::Display) -> LoginItemError {
+    LoginItemError::Failed(format!("{step}: {error}"))
 }
 
 /// Escapes a Desktop Entry `string` / `localestring` value per the Freedesktop Desktop Entry
@@ -202,7 +209,7 @@ pub(super) fn enable_in_dir(
     args: &[String],
 ) -> Result<LoginItemStatus, LoginItemError> {
     std::fs::create_dir_all(dir)
-        .map_err(|e| LoginItemError::Failed(format!("create autostart directory: {e}")))?;
+        .map_err(|e| failed("create autostart directory", &e))?;
     let file = desktop_filename(app_id);
     let target = dir.join(&file);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -210,11 +217,11 @@ pub(super) fn enable_in_dir(
     let contents = format_desktop_entry(display_name, exe, args);
     if let Err(e) = std::fs::write(&tmp, contents.as_bytes()) {
         std::fs::remove_file(&tmp).ok();
-        return Err(LoginItemError::Failed(format!("write autostart file: {e}")));
+        return Err(failed("write autostart file", &e));
     }
     if let Err(e) = std::fs::rename(&tmp, &target) {
         std::fs::remove_file(&tmp).ok();
-        return Err(LoginItemError::Failed(format!("install autostart file: {e}")));
+        return Err(failed("install autostart file", &e));
     }
     Ok(LoginItemStatus::Enabled)
 }
@@ -224,7 +231,7 @@ pub(super) fn disable_in_dir(dir: &Path, app_id: &str) -> Result<LoginItemStatus
     match std::fs::remove_file(&target) {
         Ok(()) => Ok(LoginItemStatus::Disabled),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(LoginItemStatus::Disabled),
-        Err(e) => Err(LoginItemError::Failed(format!("remove autostart file: {e}"))),
+        Err(e) => Err(failed("remove autostart file", &e)),
     }
 }
 
@@ -357,7 +364,7 @@ pub(super) mod live {
                     && let Some(name) = exe.file_name().and_then(|n| n.to_str())
                 {
                     cmd.push(name.to_owned());
-                    cmd.extend(args.iter().cloned());
+                    cmd.extend_from_slice(args);
                     opts.insert("commandline", Value::from(cmd));
                 }
             }

@@ -15,6 +15,13 @@ pub(crate) const MAX_ENTRIES: usize = 32;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 8 << 20;
 
+/// Why a `w` × `h` px cursor PNG is refused: `what` it is relative to [`MAX_SIDE`].
+#[cold]
+#[inline(never)]
+fn side_error(w: u32, h: u32, what: &str) -> String {
+    format!("{w}×{h} px is {what} the {MAX_SIDE} px limit")
+}
+
 /// A PNG's size in pixels, read from its header.
 #[cfg(any(target_arch = "wasm32", test))]
 fn png_size(bytes: &[u8]) -> Option<[u32; 2]> {
@@ -29,7 +36,7 @@ fn png_size(bytes: &[u8]) -> Option<[u32; 2]> {
 pub(crate) fn css(image: CursorImage, url: &str) -> Result<String, String> {
     let [w, h] = png_size(image.bytes()).ok_or("not a PNG")?;
     if w > MAX_SIDE || h > MAX_SIDE || w == 0 || h == 0 {
-        return Err(format!("{w}×{h} px is empty or over the {MAX_SIDE} px limit"));
+        return Err(side_error(w, h, "empty or over"));
     }
     let [x, y] = [(image.hot()[0], w), (image.hot()[1], h)]
         .map(|(p, side)| (p.floor().max(0.0) as u32).min((side as f32 / SOURCE_SCALE).ceil() as u32 - 1));
@@ -54,7 +61,7 @@ pub(crate) fn decode(image: CursorImage, scale: f32) -> Result<Decoded, String> 
     let src = crate::image::png_rgba8(image.bytes()).map_err(|e| e.to_string())?;
     let (w, h) = src.dimensions();
     if w > MAX_SIDE || h > MAX_SIDE {
-        return Err(format!("{w}×{h} px is over the {MAX_SIDE} px limit"));
+        return Err(side_error(w, h, "over"));
     }
     let scale = if scale.is_finite() && scale > 0.0 { scale } else { SOURCE_SCALE };
     let k = scale / SOURCE_SCALE;
