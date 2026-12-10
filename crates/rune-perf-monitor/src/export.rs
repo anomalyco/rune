@@ -4,6 +4,7 @@ use std::cmp::Ordering;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use rune::render::residency::{LayerSurfacePools, ResidencySample};
 use rune::time::Instant;
 use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, Quantile, RssTrend};
 
@@ -166,6 +167,8 @@ pub struct CaptureExport {
     pub(crate) memory_breakdown: Vec<(&'static str, u64)>,
     pub(crate) procwatch_keys: Vec<&'static str>,
     pub(crate) residency: Option<rune::render::WindowResidency>,
+    /// Boxed: 9 classes of `OwnerResidency` would add 432 B to every export.
+    pub(crate) layer_pools: Option<Box<LayerSurfacePools>>,
     pub(crate) memory_rows: Box<[MemoryRow]>,
     pub(crate) frames: Box<[ExportFrame]>,
 }
@@ -229,6 +232,11 @@ impl CaptureExport {
     pub fn residency(&self) -> Option<rune::render::WindowResidency> {
         self.residency
     }
+    /// Optional `LayerSurfaces` breakdown by allocation class exported under
+    /// `memory.residency.layerPools` (written only beside a [`Self::residency`] snapshot).
+    pub fn layer_pools(&self) -> Option<LayerSurfacePools> {
+        self.layer_pools.as_deref().copied()
+    }
     /// Optional per-window cumulative fast-path and blocker interval aggregate exported under
     /// `fastPaths` (omitted from JSON when `None`).
     pub fn fast_paths(&self) -> Option<FastPathsReport> {
@@ -257,6 +265,31 @@ impl CaptureExport {
     /// Sets or clears the `memory.residency` snapshot on this export.
     pub fn set_residency(&mut self, snapshot: Option<rune::render::WindowResidency>) {
         self.residency = snapshot;
+    }
+
+    /// Sets or clears the `LayerSurfaces` breakdown written under `memory.residency.layerPools`.
+    ///
+    /// `Some` writes each nonzero class in canonical slot order; an all-zero breakdown writes
+    /// `{}` (measured zero). `None` leaves `layerPools` out, so the export stays byte-identical
+    /// to one without a breakdown. The breakdown is written only beside a [`Self::with_residency`]
+    /// snapshot and must come from the same walk; prefer [`Self::with_residency_sample`].
+    pub fn with_layer_pools(mut self, pools: Option<LayerSurfacePools>) -> Self {
+        self.set_layer_pools(pools);
+        self
+    }
+
+    /// Sets or clears the `memory.residency.layerPools` breakdown on this export.
+    pub fn set_layer_pools(&mut self, pools: Option<LayerSurfacePools>) {
+        self.layer_pools = pools.map(Box::new);
+    }
+
+    /// Attaches one residency publication: its owner totals to `memory.residency` and its
+    /// optional `LayerSurfaces` breakdown to `memory.residency.layerPools`, so both describe the
+    /// same walk. An owner-only sample clears any earlier breakdown.
+    pub fn with_residency_sample(mut self, sample: ResidencySample) -> Self {
+        self.residency = Some(sample.residency());
+        self.set_layer_pools(sample.layer_pools());
+        self
     }
 
     /// Merges caller-supplied per-subsystem byte counts into `memory.breakdown` (updating in place
@@ -401,6 +434,7 @@ pub(crate) fn build_export(
         memory_breakdown,
         procwatch_keys,
         residency: None,
+        layer_pools: None,
         memory_rows,
         frames: frames.into_boxed_slice(),
     }
