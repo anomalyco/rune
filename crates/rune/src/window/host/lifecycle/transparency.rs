@@ -431,7 +431,7 @@ impl Host {
         let was_minimized = self.win.as_ref().is_some_and(Win::is_minimized_native);
         let had_focus = !was_minimized && self.win.as_ref().is_some_and(|w| w.window.has_focus());
         let was_concealed = self.native_handle.is_concealed();
-        let old_gpu_ptr = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::as_ptr(gpu) as usize);
+        let old_gpu_ptr = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::as_ptr(gpu).addr());
 
         self.teardown_native_window_keeping_gpu(true);
         self.options.transparent = transparent;
@@ -444,7 +444,7 @@ impl Host {
         self.recreating_for_transparency = false;
         self.finish_create(result);
 
-        let new_gpu_ptr = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::as_ptr(gpu) as usize);
+        let new_gpu_ptr = self.gpu.as_ref().map(|(gpu, _)| std::sync::Arc::as_ptr(gpu).addr());
         if old_gpu_ptr.is_some() && new_gpu_ptr != old_gpu_ptr {
             let rt = self.app.rt_mut();
             rt.invalidate_text_atlas();

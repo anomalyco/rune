@@ -344,7 +344,7 @@ impl DiffState {
         Rc::clone(&self.files)
     }
     pub fn files_ptr(&self) -> usize {
-        Rc::as_ptr(&self.files) as usize
+        Rc::as_ptr(&self.files).addr()
     }
     pub fn rev(&self) -> u64 {
         self.rev

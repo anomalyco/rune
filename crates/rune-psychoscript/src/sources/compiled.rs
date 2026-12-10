@@ -256,7 +256,7 @@ impl Compiled {
     ) -> usize {
         const RC_HEADER: usize = 2 * std::mem::size_of::<usize>();
         let mut bytes = self.entry.capacity();
-        if !seen_shared.insert(Arc::as_ptr(&self.bundle) as usize) {
+        if !seen_shared.insert(Arc::as_ptr(&self.bundle).addr()) {
             return bytes;
         }
         bytes = bytes
@@ -267,7 +267,7 @@ impl Compiled {
             bytes = bytes
                 .saturating_add(k.capacity())
                 .saturating_add(std::mem::size_of::<(String, Arc<str>)>());
-            if !v.is_empty() && seen_shared.insert(Arc::as_ptr(v) as *const u8 as usize) {
+            if !v.is_empty() && seen_shared.insert(Arc::as_ptr(v).cast::<()>().addr()) {
                 bytes = bytes.saturating_add(RC_HEADER).saturating_add(v.len());
             }
         }
@@ -275,14 +275,14 @@ impl Compiled {
             bytes = bytes
                 .saturating_add(k.capacity())
                 .saturating_add(std::mem::size_of::<(String, Arc<ModuleSlot>)>());
-            if seen_shared.insert(Arc::as_ptr(slot) as usize) {
+            if seen_shared.insert(Arc::as_ptr(slot).addr()) {
                 bytes = bytes
                     .saturating_add(RC_HEADER)
                     .saturating_add(std::mem::size_of::<ModuleSlot>())
                     .saturating_add(slot.path.capacity());
                 if let Some(src) = slot.source.as_ref()
                     && !src.is_empty()
-                    && seen_shared.insert(Arc::as_ptr(src) as *const u8 as usize)
+                    && seen_shared.insert(Arc::as_ptr(src).cast::<()>().addr())
                 {
                     bytes = bytes.saturating_add(RC_HEADER).saturating_add(src.len());
                 }

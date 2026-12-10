@@ -262,7 +262,7 @@ impl NodeCold {
         }
         if let Some(f) = self.focus.get()
             && (self.focus.strong_count() == 1
-                || (!memo_active && seen.insert(std::ptr::from_ref(f) as usize)))
+                || (!memo_active && seen.insert(std::ptr::from_ref(f).addr())))
         {
             bytes = bytes
                 .saturating_add(rc_hdr)
@@ -271,7 +271,7 @@ impl NodeCold {
                 .saturating_add(f.return_to.as_ref().map_or(0, String::capacity));
         }
         if let Some(r) = self.rare.get()
-            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r) as usize))
+            && (self.rare.strong_count() == 1 || seen.insert(std::ptr::from_ref(r).addr()))
         {
             bytes = bytes.saturating_add(rc_hdr).saturating_add(r.retained_bytes());
         }
