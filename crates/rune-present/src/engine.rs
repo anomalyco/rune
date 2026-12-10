@@ -24,7 +24,7 @@ use super::patch::{PatchApplyError, ScenePatch, SceneSnapshot};
 use super::query::{HitOutcome, HitQuery};
 use super::registry::FenceTracker;
 use super::registry::TargetRegistry;
-use super::scene::CommittedScene;
+use super::scene::{CommittedScene, PatchSceneResult};
 use super::types::{DeviceGeneration, FrameId, ResourceFence, SurfaceGeneration};
 
 /// Pure single-owner presentation core driven by either executor.
@@ -249,32 +249,14 @@ impl PresenterEngine {
         let res =
             self.scene
                 .install_snapshot_with_reports(snapshot, t, &mut self.fences, &mut released);
-        self.record_released_fences(released);
         self.stats.snapshots_applied = self.stats.snapshots_applied.saturating_add(1);
         if recovering {
             self.stats.snapshot_recoveries = self.stats.snapshot_recoveries.saturating_add(1);
         }
-        self.stats.scroll_clamps = self.stats.scroll_clamps.saturating_add(res.scroll_clamps);
-        for fb in res.fallbacks {
-            self.stats.fallback_layers = self.stats.fallback_layers.saturating_add(1);
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::LayerFallback(fb),
-                MAX_FEEDBACK_QUEUE,
-            );
-        }
-        for report in res.scroll_reports {
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::ScrollUpdated(report),
-                MAX_FEEDBACK_QUEUE,
-            );
-        }
+        self.record_scene_result(res, released);
 
         let has_motion = self.scene.has_active_motion(t);
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
+        self.step_and_emit(
             PresentEvent::ApplySnapshot {
                 snapshot_gen,
                 surface_gen,
@@ -284,23 +266,10 @@ impl PresenterEngine {
                 now_s: t,
                 interval_s,
             },
-        );
-        let mut emitted: Option<Arc<PresentedFrame>> = None;
-        for effect in effects {
-            match effect {
-                PresentEffect::CommitSnapshot => {}
-                PresentEffect::EmitFrame { now_s: ft } => {
-                    let frame = self.sample_and_record(ft);
-                    self.state.record_emitted_frame(frame.frame_id);
-                    emitted = Some(frame);
-                }
-                other => self.run_common_effect(other),
-            }
-        }
-        if let Some(frame) = &emitted {
-            self.settle_if_frame_stationary(frame, t, interval_s);
-        }
-        emitted
+            true,
+            t,
+            interval_s,
+        )
     }
 
     /// Validates and applies one incremental [`ScenePatch`], emitting a frame immediately when
@@ -313,69 +282,43 @@ impl PresenterEngine {
     ) -> Result<Option<Arc<PresentedFrame>>, PatchApplyError> {
         let t = self.monotonic_time(now_s);
         let interval_s = self.config.safe_interval_s();
-        if let Err(err) = self.state.check_patch(
+        let (seq_start, seq_end, next_scene_gen, surface_gen, device_gen) = (
             patch.seq,
             patch.end_seq,
+            patch.scene_gen,
             patch.surface_gen,
             patch.device_gen,
-        ) {
-            let effects = step_present(
-                &mut self.seq,
-                &mut self.state,
-                PresentEvent::ApplyPatch {
-                    seq_start: patch.seq,
-                    seq_end: patch.end_seq,
-                    next_scene_gen: patch.scene_gen,
-                    surface_gen: patch.surface_gen,
-                    device_gen: patch.device_gen,
-                    has_motion: false,
-                    now_s: t,
-                    interval_s,
-                },
-            );
-            for effect in effects {
-                self.run_common_effect(effect);
-            }
+        );
+        if let Err(err) = self
+            .state
+            .check_patch(seq_start, seq_end, surface_gen, device_gen)
+        {
+            self.step_and_run(PresentEvent::ApplyPatch {
+                seq_start,
+                seq_end,
+                next_scene_gen,
+                surface_gen,
+                device_gen,
+                has_motion: false,
+                now_s: t,
+                interval_s,
+            });
             return Err(err);
         }
-
-        let seq_start = patch.seq;
-        let seq_end = patch.end_seq;
-        let next_scene_gen = patch.scene_gen;
-        let surface_gen = patch.surface_gen;
-        let device_gen = patch.device_gen;
 
         let mut released = Vec::new();
         let res = self
             .scene
             .apply_patch(patch, t, &mut self.fences, &mut released);
-        self.record_released_fences(released);
         self.stats.patches_applied = self.stats.patches_applied.saturating_add(1);
         self.stats.coalesced_property_updates = self
             .stats
             .coalesced_property_updates
             .saturating_add(res.coalesced_updates);
-        self.stats.scroll_clamps = self.stats.scroll_clamps.saturating_add(res.scroll_clamps);
-        for fb in res.fallbacks {
-            self.stats.fallback_layers = self.stats.fallback_layers.saturating_add(1);
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::LayerFallback(fb),
-                MAX_FEEDBACK_QUEUE,
-            );
-        }
-        for report in res.scroll_reports {
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::ScrollUpdated(report),
-                MAX_FEEDBACK_QUEUE,
-            );
-        }
+        self.record_scene_result(res, released);
 
         let has_motion = self.scene.has_active_motion(t);
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
+        Ok(self.step_and_emit(
             PresentEvent::ApplyPatch {
                 seq_start,
                 seq_end,
@@ -386,24 +329,10 @@ impl PresenterEngine {
                 now_s: t,
                 interval_s,
             },
-        );
-
-        let mut emitted: Option<Arc<PresentedFrame>> = None;
-        for effect in effects {
-            match effect {
-                PresentEffect::EmitFrame { now_s: ft } if emit_now => {
-                    let frame = self.sample_and_record(ft);
-                    self.state.record_emitted_frame(frame.frame_id);
-                    emitted = Some(frame);
-                }
-                PresentEffect::EmitFrame { .. } => {}
-                other => self.run_common_effect(other),
-            }
-        }
-        if let Some(frame) = &emitted {
-            self.settle_if_frame_stationary(frame, t, interval_s);
-        }
-        Ok(emitted)
+            emit_now,
+            t,
+            interval_s,
+        ))
     }
 
     /// Emits a single coalesced [`PresentedFrame`] after applying a burst of deferred patches.
@@ -443,20 +372,13 @@ impl PresenterEngine {
         }
 
         let frame = self.sample_and_record(t);
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
-            PresentEvent::Tick {
-                attempt,
-                now_s: t,
-                frame_id: frame.frame_id,
-                still_moving: frame.has_active_motion,
-                interval_s,
-            },
-        );
-        for effect in effects {
-            self.run_common_effect(effect);
-        }
+        self.step_and_run(PresentEvent::Tick {
+            attempt,
+            now_s: t,
+            frame_id: frame.frame_id,
+            still_moving: frame.has_active_motion,
+            interval_s,
+        });
         Some(frame)
     }
 
@@ -498,36 +420,15 @@ impl PresenterEngine {
     }
 
     pub(crate) fn handle_channel_overflow(&mut self) {
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
-            PresentEvent::ChannelOverflow,
-        );
-        for effect in effects {
-            self.run_common_effect(effect);
-        }
+        self.step_and_run(PresentEvent::ChannelOverflow);
     }
 
     pub(crate) fn notify_surface_changed(&mut self, surface_gen: SurfaceGeneration) {
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
-            PresentEvent::SurfaceChanged { surface_gen },
-        );
-        for effect in effects {
-            self.run_common_effect(effect);
-        }
+        self.step_and_run(PresentEvent::SurfaceChanged { surface_gen });
     }
 
     pub(crate) fn notify_device_lost(&mut self, device_gen: DeviceGeneration) {
-        let effects = step_present(
-            &mut self.seq,
-            &mut self.state,
-            PresentEvent::DeviceLost { device_gen },
-        );
-        for effect in effects {
-            self.run_common_effect(effect);
-        }
+        self.step_and_run(PresentEvent::DeviceLost { device_gen });
     }
 
     /// Confirms actual scanout of `frame_id` and immediately retires GPU fences for all strictly
@@ -601,10 +502,7 @@ impl PresenterEngine {
     }
 
     pub(crate) fn shutdown(&mut self) {
-        let effects = step_present(&mut self.seq, &mut self.state, PresentEvent::Shutdown);
-        for effect in effects {
-            self.run_common_effect(effect);
-        }
+        self.step_and_run(PresentEvent::Shutdown);
     }
 
     pub(crate) fn drain_feedback(&mut self) -> Vec<PresenterFeedback> {
@@ -641,24 +539,65 @@ impl PresenterEngine {
         )
     }
 
+    #[inline]
+    fn push_feedback(&mut self, item: PresenterFeedback) {
+        push_feedback_bounded(&mut self.feedback, item, MAX_FEEDBACK_QUEUE);
+    }
+
+    fn step_and_run(&mut self, event: PresentEvent) {
+        for effect in step_present(&mut self.seq, &mut self.state, event) {
+            self.run_common_effect(effect);
+        }
+    }
+
+    fn record_scene_result(&mut self, res: PatchSceneResult, released: Vec<ResourceFence>) {
+        self.record_released_fences(released);
+        self.stats.scroll_clamps = self.stats.scroll_clamps.saturating_add(res.scroll_clamps);
+        for fb in res.fallbacks {
+            self.stats.fallback_layers = self.stats.fallback_layers.saturating_add(1);
+            self.push_feedback(PresenterFeedback::LayerFallback(fb));
+        }
+        for report in res.scroll_reports {
+            self.push_feedback(PresenterFeedback::ScrollUpdated(report));
+        }
+    }
+
+    fn step_and_emit(
+        &mut self,
+        event: PresentEvent,
+        emit_now: bool,
+        now_s: f64,
+        interval_s: f64,
+    ) -> Option<Arc<PresentedFrame>> {
+        let mut emitted = None;
+        for effect in step_present(&mut self.seq, &mut self.state, event) {
+            match effect {
+                PresentEffect::EmitFrame { now_s: ft } if emit_now => {
+                    let frame = self.sample_and_record(ft);
+                    self.state.record_emitted_frame(frame.frame_id);
+                    emitted = Some(frame);
+                }
+                PresentEffect::EmitFrame { .. } => {}
+                other => self.run_common_effect(other),
+            }
+        }
+        if let Some(frame) = &emitted {
+            self.settle_if_frame_stationary(frame, now_s, interval_s);
+        }
+        emitted
+    }
+
     fn settle_if_frame_stationary(&mut self, frame: &PresentedFrame, now_s: f64, interval_s: f64) {
         if !frame.has_active_motion
             && let Some((attempt, _)) = self.state.next_wake()
         {
-            let settle_effects = step_present(
-                &mut self.seq,
-                &mut self.state,
-                PresentEvent::Tick {
-                    attempt,
-                    now_s,
-                    frame_id: frame.frame_id,
-                    still_moving: false,
-                    interval_s,
-                },
-            );
-            for effect in settle_effects {
-                self.run_common_effect(effect);
-            }
+            self.step_and_run(PresentEvent::Tick {
+                attempt,
+                now_s,
+                frame_id: frame.frame_id,
+                still_moving: false,
+                interval_s,
+            });
         }
     }
 
@@ -689,18 +628,10 @@ impl PresenterEngine {
             .saturating_add(outcome.scroll_clamps);
 
         for report in outcome.scroll_reports {
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::ScrollUpdated(report),
-                MAX_FEEDBACK_QUEUE,
-            );
+            self.push_feedback(PresenterFeedback::ScrollUpdated(report));
         }
         for hint in &outcome.frame.prefetch_hints {
-            push_feedback_bounded(
-                &mut self.feedback,
-                PresenterFeedback::PrefetchRequested(*hint),
-                MAX_FEEDBACK_QUEUE,
-            );
+            self.push_feedback(PresenterFeedback::PrefetchRequested(*hint));
         }
 
         // Pin GPU resource fences in the bounded in-flight queue, decoupled from hit-test history.
@@ -730,18 +661,10 @@ impl PresenterEngine {
     fn run_common_effect(&mut self, effect: PresentEffect) {
         match effect {
             PresentEffect::RequestSnapshot { reason } => {
-                push_feedback_bounded(
-                    &mut self.feedback,
-                    PresenterFeedback::SnapshotRequested { reason },
-                    MAX_FEEDBACK_QUEUE,
-                );
+                self.push_feedback(PresenterFeedback::SnapshotRequested { reason });
             }
             PresentEffect::NotifySettled { frame_id, at_s } => {
-                push_feedback_bounded(
-                    &mut self.feedback,
-                    PresenterFeedback::Settled { frame_id, at_s },
-                    MAX_FEEDBACK_QUEUE,
-                );
+                self.push_feedback(PresenterFeedback::Settled { frame_id, at_s });
             }
             PresentEffect::InvalidateSurface { surface_gen } => {
                 self.scene.set_surface_gen(surface_gen);
@@ -765,9 +688,7 @@ impl PresenterEngine {
                     deltas.push(RingDelta::DrainAll);
                 }
                 let mut released = Vec::new();
-                while let Some((_, fences)) = self.in_flight_gpu_fences.pop_front() {
-                    self.fences.unpin_many(&fences, &mut released);
-                }
+                self.unpin_all_in_flight(&mut released);
                 self.scene.clear(&mut self.fences, &mut released);
                 self.fences.clear(&mut released);
                 self.record_released_fences(released);
@@ -781,11 +702,15 @@ impl PresenterEngine {
         }
     }
 
+    fn unpin_all_in_flight(&mut self, released: &mut Vec<ResourceFence>) {
+        while let Some((_, fences)) = self.in_flight_gpu_fences.pop_front() {
+            self.fences.unpin_many(&fences, released);
+        }
+    }
+
     fn drain_in_flight_gpu_fences(&mut self) {
         let mut released = Vec::new();
-        while let Some((_, fences)) = self.in_flight_gpu_fences.pop_front() {
-            self.fences.unpin_many(&fences, &mut released);
-        }
+        self.unpin_all_in_flight(&mut released);
         self.record_released_fences(released);
     }
 
