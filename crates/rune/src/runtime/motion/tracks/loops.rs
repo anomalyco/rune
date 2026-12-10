@@ -82,16 +82,22 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn loop_wake(&self) -> Option<(f64, f64)> {
-        match (self.loop_wake, self.image_wake) {
-            (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
-            (a, b) => a.or(b),
-        }
+        [self.loop_wake, self.image_wake, self.scroll_hold_wake]
+            .into_iter()
+            .flatten()
+            .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     #[inline]
     pub(in crate::runtime) fn clear_loop_wake(&mut self) {
         self.loop_wake = None;
         self.image_wake = None;
+        self.scroll_hold_wake = None;
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_scroll_hold_wake(&mut self, wake: Option<(f64, f64)>) {
+        self.scroll_hold_wake = wake;
     }
 
     #[inline]
