@@ -145,11 +145,11 @@ impl RawTouches {
     }
 
     fn remove_enqueued_id(&mut self, id: u64) -> Option<EnqueuedContact> {
-        Some(self.enqueued.remove(self.enqueued.iter().position(|c| c.id == id)?))
+        Some(self.enqueued.swap_remove(self.enqueued.iter().position(|c| c.id == id)?))
     }
 
     fn remove_enqueued_token(&mut self, token: u64) {
-        if let Some(pos) = self.enqueued.iter().position(|c| c.token == token) { self.enqueued.remove(pos); }
+        if let Some(pos) = self.enqueued.iter().position(|c| c.token == token) { self.enqueued.swap_remove(pos); }
     }
 
     fn insert_route(&mut self, token: u64, route: ContactRoute) {
@@ -307,24 +307,24 @@ impl RuntimeCore {
     /// or dropped its `on_touch` handler.
     pub(in crate::runtime) fn sync_held_raw_touches(&mut self) {
         if self.pointer.touch.raw.routes.is_empty() { return; }
-        let routes = std::mem::take(&mut self.pointer.touch.raw.routes);
-        let mut kept = Vec::with_capacity(routes.len());
+        let mut routes = std::mem::take(&mut self.pointer.touch.raw.routes);
         let mut cancelled = Vec::new();
-        for (token, route) in routes {
-            match route {
-                ContactRoute::Declined => kept.push((token, ContactRoute::Declined)),
-                ContactRoute::Claimed(mut c) => {
-                    if let Some((_, fresh)) = self.live_touch_handler(&c.path) {
-                        c.handler = fresh;
-                        kept.push((token, ContactRoute::Claimed(c)));
-                    } else {
-                        self.pointer.touch.raw.remove_enqueued_token(token);
+        routes.retain_mut(|(token, route)| match route {
+            ContactRoute::Declined => true,
+            ContactRoute::Claimed(c) => {
+                if let Some((_, fresh)) = self.live_touch_handler(&c.path) {
+                    c.handler = fresh;
+                    true
+                } else {
+                    self.pointer.touch.raw.remove_enqueued_token(*token);
+                    if let ContactRoute::Claimed(c) = std::mem::replace(route, ContactRoute::Declined) {
                         cancelled.push(c);
                     }
+                    false
                 }
             }
-        }
-        self.pointer.touch.raw.routes = kept;
+        });
+        self.pointer.touch.raw.routes = routes;
         if !cancelled.is_empty() {
             let time = self.raw_cancel_time();
             for c in cancelled { self.queue_raw_touch_cancel(c, time); }

@@ -154,7 +154,7 @@ impl LongPressState {
 
     #[inline]
     fn take_gone(&mut self, path: &str) -> Option<crate::el::DragFn> {
-        self.gone.iter().position(|g| g.0 == path).map(|i| self.gone.remove(i).1)
+        self.gone.iter().position(|g| g.0 == path).map(|i| self.gone.swap_remove(i).1)
     }
 }
 

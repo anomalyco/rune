@@ -91,7 +91,7 @@ impl Touch {
 
     #[inline]
     pub(in crate::runtime) fn take_edge_gone(&mut self, path: &str) -> Option<crate::el::DragFn> {
-        self.edge_gone.iter().position(|g| g.0 == path).map(|i| self.edge_gone.remove(i).1)
+        self.edge_gone.iter().position(|g| g.0 == path).map(|i| self.edge_gone.swap_remove(i).1)
     }
 
     pub(in crate::runtime) fn clear_edge_state(&mut self) {
