@@ -1,14 +1,15 @@
-//! Disjoint render-buffer and state/paint projections on [`Runtime`].
+//! Disjoint render-buffer, read-only paint, and state/text projections on [`Runtime`].
 //!
 //! Phase 1 of retiring the five `unsafe` `RuntimeCore` prefix casts in `runtime.rs`
 //! (`boxed_from_parts`, `core`, `core_mut`, `split`, and `split_mut`):
 //!
-//! - **Phase 1 (additive):** expose zero-cost, safe disjoint projections
-//!   ([`Runtime::paint_buffers_mut`] and [`Runtime::split_state_and_paint_mut`]) plus matching
-//!   [`Frame`](crate::compose::Frame) preparation helpers so compositors and embedders stop
-//!   splitting fields directly across `Runtime<S>`'s duplicated `#[repr(C)]` prefix
-//!   (`&mut rt.text.atlas`, `&rt.instances`, `&mut rt.state`). Existing public fields remain
-//!   unchanged.
+//! - **Phase 1 (additive):** expose zero-cost, safe read-only paint getters
+//!   ([`Runtime::instances`], [`Runtime::marks`], and [`Runtime::surfaces`]), disjoint mutable
+//!   projections ([`Runtime::paint_buffers_mut`], [`Runtime::split_state_and_paint_mut`], and
+//!   [`Runtime::split_state_and_text_mut`]), and matching [`Frame`](crate::compose::Frame)
+//!   preparation helpers so compositors and embedders stop splitting fields directly across
+//!   `Runtime<S>`'s duplicated `#[repr(C)]` prefix (`&mut rt.text.atlas`, `&mut rt.text`,
+//!   `&rt.instances`, `&mut rt.state`). Existing public fields remain unchanged.
 //! - **Phase 2 (explicit API transition):** nest a single `core: RuntimeCore` field inside
 //!   `Runtime<S>`, replace `core`, `core_mut`, `split`, and `split_mut` with ordinary safe field
 //!   borrows, initialize `(*p).core` directly in `boxed_from_parts` (preserving large-state stack
@@ -39,6 +40,24 @@ pub struct PaintBuffers<'a> {
 }
 
 impl RuntimeCore {
+    /// Laid-out primitive instances emitted for the current frame.
+    #[inline(always)]
+    pub(crate) fn instances(&self) -> &[Instance] {
+        &self.instances
+    }
+
+    /// Per-instance `El::mark` values aligned with [`Self::instances`] when `track_marks` is set.
+    #[inline(always)]
+    pub(crate) fn marks(&self) -> &[u32] {
+        &self.marks
+    }
+
+    /// Native surface placements emitted for the current frame.
+    #[inline(always)]
+    pub(crate) fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
+        &self.surfaces
+    }
+
     /// Returns disjoint borrows of this core's render buffers and atlases in one call.
     #[inline(always)]
     pub(crate) fn paint_buffers_mut(&mut self) -> PaintBuffers<'_> {
@@ -53,6 +72,32 @@ impl RuntimeCore {
 }
 
 impl<S: 'static> Runtime<S> {
+    /// Laid-out primitive instances emitted for the current frame (`Runtime::instances`).
+    ///
+    /// Use this for read-only inspection (for example, scanning `El::effect` slots through
+    /// `&Frame` or `&Runtime`) without borrowing mutable atlases or reaching into `Runtime<S>`'s
+    /// fields directly. When a pass also needs `&mut Atlas` or `&mut ImageAtlas`, use
+    /// [`Self::paint_buffers_mut`] or [`Self::split_state_and_paint_mut`] so every buffer is
+    /// borrowed in one call.
+    #[inline(always)]
+    pub fn instances(&self) -> &[Instance] {
+        self.core().instances()
+    }
+
+    /// Per-instance `El::mark` values aligned with [`Self::instances`] (`Runtime::marks`).
+    ///
+    /// Populated only while `Runtime::track_marks` is set (empty when untracked).
+    #[inline(always)]
+    pub fn marks(&self) -> &[u32] {
+        self.core().marks()
+    }
+
+    /// Native surface placements emitted for the current frame (`Runtime::surfaces`).
+    #[inline(always)]
+    pub fn surfaces(&self) -> &[crate::native_surface::SurfaceDraw] {
+        self.core().surfaces()
+    }
+
     /// Returns disjoint borrows of the runtime's render buffers and atlases (`instances`, `marks`,
     /// `surfaces`, `text.atlas`, and `images`) in one call.
     ///
@@ -68,13 +113,7 @@ impl<S: 'static> Runtime<S> {
     /// before `Renderer::draw_with`, see [`Frame::prepare_ui`](crate::compose::Frame::prepare_ui).
     #[inline(always)]
     pub fn paint_buffers_mut(&mut self) -> PaintBuffers<'_> {
-        PaintBuffers {
-            instances: &self.instances,
-            marks: &self.marks,
-            surfaces: &self.surfaces,
-            atlas: &mut self.text.atlas,
-            images: &mut self.images,
-        }
+        self.core_mut().paint_buffers_mut()
     }
 
     /// Returns a mutable borrow of `self.state` simultaneously with disjoint borrows of the
@@ -85,16 +124,20 @@ impl<S: 'static> Runtime<S> {
     /// directly across `Runtime<S>`.
     #[inline(always)]
     pub fn split_state_and_paint_mut(&mut self) -> (&mut S, PaintBuffers<'_>) {
-        (
-            &mut self.state,
-            PaintBuffers {
-                instances: &self.instances,
-                marks: &self.marks,
-                surfaces: &self.surfaces,
-                atlas: &mut self.text.atlas,
-                images: &mut self.images,
-            },
-        )
+        let (core, app) = self.split_mut();
+        (app.state, core.paint_buffers_mut())
+    }
+
+    /// Returns a mutable borrow of `self.state` simultaneously with a mutable borrow of the
+    /// runtime's [`TextSystem`] (`Runtime::text`).
+    ///
+    /// Embedders running setup hooks that lend `TextSystem` (for example with `rune::text::lend`)
+    /// while mutating `S` can borrow both in one call without splitting fields directly across
+    /// `Runtime<S>`.
+    #[inline(always)]
+    pub fn split_state_and_text_mut(&mut self) -> (&mut S, &mut TextSystem) {
+        let (core, app) = self.split_mut();
+        (app.state, &mut core.text)
     }
 }
 

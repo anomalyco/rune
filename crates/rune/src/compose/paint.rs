@@ -4,15 +4,18 @@ use super::Frame;
 use crate::render::Instance;
 
 impl<S: 'static> Frame<'_, S> {
-    /// Uploads this frame's laid-out UI instances and glyph atlas into [`Self::ui`] via
-    /// [`Renderer::prepare`](crate::render::Renderer::prepare), syncing [`Self::fade_stops`]
-    /// first.
+    /// Syncs [`Self::fade_stops`] and uploads this frame's laid-out UI instances and glyph atlas
+    /// into [`Self::ui`] via [`Renderer::prepare`](crate::render::Renderer::prepare).
     ///
     /// Use this before [`Renderer::draw`](crate::render::Renderer::draw),
     /// [`Renderer::draw_with`](crate::render::Renderer::draw_with), or
     /// [`Renderer::draw_with_backdrop`](crate::render::Renderer::draw_with_backdrop) in custom
     /// [`Compositor::render`](crate::Compositor::render) implementations instead of splitting
     /// `&mut f.rt.text.atlas` and `&f.rt.instances` directly.
+    ///
+    /// Unlike [`Self::draw_ui`], this does not sync element shaders, layer masks, or layer motion
+    /// blurs, does not run the default-pass `Renderer::prepare_ui` path, and does not encode a
+    /// render pass; call [`Self::draw_ui`] when you want Rune's full default pass.
     ///
     /// When you also need simultaneous access to `f.rt.state`, `marks`, `surfaces`, or `images`
     /// alongside `f.ui` or `f.encoder`, call

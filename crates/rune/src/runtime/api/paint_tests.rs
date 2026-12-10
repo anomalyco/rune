@@ -232,3 +232,148 @@ fn compositor_frame_prepare_and_split_compile() {
     fn assert_compositor<C: Compositor<ComposerState>>() {}
     assert_compositor::<SplitCompositor>();
 }
+
+#[test]
+fn readonly_paint_getters_match_fields_and_runtime_core() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct RawSlices {
+        instances: (*const Instance, usize),
+        marks: (*const u32, usize),
+        surfaces: (*const crate::native_surface::SurfaceDraw, usize),
+    }
+
+    fn inspect_readonly<S: 'static>(rt: &Runtime<S>) -> RawSlices {
+        RawSlices {
+            instances: (rt.instances().as_ptr(), rt.instances().len()),
+            marks: (rt.marks().as_ptr(), rt.marks().len()),
+            surfaces: (rt.surfaces().as_ptr(), rt.surfaces().len()),
+        }
+    }
+
+    let mut rt = Runtime::new(
+        ComposerState::default(),
+        sample_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    assert!(!rt.instances().is_empty());
+    assert!(
+        rt.marks().is_empty(),
+        "marks stay empty while track_marks is false"
+    );
+    assert!(rt.surfaces().is_empty());
+
+    rt.track_marks = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+
+    let via_rt = inspect_readonly(&rt);
+    let via_core = {
+        let core = rt.core();
+        RawSlices {
+            instances: (core.instances().as_ptr(), core.instances().len()),
+            marks: (core.marks().as_ptr(), core.marks().len()),
+            surfaces: (core.surfaces().as_ptr(), core.surfaces().len()),
+        }
+    };
+    let via_fields = RawSlices {
+        instances: (rt.instances.as_ptr(), rt.instances.len()),
+        marks: (rt.marks.as_ptr(), rt.marks.len()),
+        surfaces: (rt.surfaces.as_ptr(), rt.surfaces.len()),
+    };
+
+    assert_eq!(via_rt, via_fields);
+    assert_eq!(via_core, via_fields);
+    assert_eq!(rt.marks().len(), rt.instances().len());
+    assert!(rt.marks().contains(&7));
+    assert!(rt.marks().contains(&9));
+}
+
+#[test]
+fn split_state_and_text_mut_allows_simultaneous_state_and_text_borrows() {
+    #[repr(align(64))]
+    struct OverAligned(u32);
+
+    struct DropCounter(Rc<Cell<usize>>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let mut rt = Runtime::new(
+        ComposerState::default(),
+        sample_view,
+        (200.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    {
+        let (state, text) = rt.split_state_and_text_mut();
+        text.atlas.invalidate();
+        state.atlas_pages = text.atlas.page_count();
+        crate::text::lend(text, || {
+            state.instance_count = 42;
+        });
+    }
+
+    assert_eq!(rt.state.instance_count, 42);
+    assert!(rt.state.atlas_pages >= 1);
+    assert!(rt.text.atlas.page_count() >= 1);
+
+    let mut aligned = Runtime::new(
+        OverAligned(5),
+        empty_view,
+        (80.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    aligned.frame(0.0);
+    {
+        let (state, text) = aligned.split_state_and_text_mut();
+        text.atlas.invalidate();
+        state.0 = text.atlas.page_count() as u32 + 10;
+    }
+    assert!(aligned.state.0 >= 11);
+
+    let drops = Rc::new(Cell::new(0));
+    {
+        let mut counted = Runtime::new(
+            DropCounter(Rc::clone(&drops)),
+            empty_view,
+            (80.0, 60.0),
+            Env::new(true, 1.0),
+        );
+        counted.frame(0.0);
+        let (state, text) = counted.split_state_and_text_mut();
+        assert_eq!(state.0.get(), 0);
+        text.atlas.invalidate();
+    }
+    assert_eq!(drops.get(), 1, "state with Drop must drop exactly once");
+}
+
+#[test]
+fn animating_and_settled_getters_match_fields() {
+    let mut rt = Runtime::new(
+        ComposerState::default(),
+        sample_view,
+        (160.0, 90.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.animating());
+    assert_eq!(rt.animating(), rt.animating);
+    assert_eq!(rt.settled(), rt.settled);
+
+    rt.update(|_, tx| tx.settle());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.settled());
+    assert_eq!(rt.settled(), rt.settled);
+
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.settled());
+    assert_eq!(rt.settled(), rt.settled);
+}
