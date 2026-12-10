@@ -117,19 +117,19 @@ impl Library {
     pub(super) fn attributes(&self, count: u32) -> Result<IMFAttributes, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: MFCreateAttributes fills `raw` with an owned reference on success.
-        unsafe { (self.create_attributes)(&mut raw, count).ok().map_err(|e| e.message())?; Ok(IMFAttributes::from_raw(raw)) }
+        unsafe { (self.create_attributes)(&mut raw, count).ok().map_err(mf_message)?; Ok(IMFAttributes::from_raw(raw)) }
     }
 
     pub(super) fn media_type(&self) -> Result<IMFMediaType, String> {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`.
-        unsafe { (self.create_media_type)(&mut raw).ok().map_err(|e| e.message())?; Ok(IMFMediaType::from_raw(raw)) }
+        unsafe { (self.create_media_type)(&mut raw).ok().map_err(mf_message)?; Ok(IMFMediaType::from_raw(raw)) }
     }
 
     pub(super) fn device_manager(&self) -> Result<(IMFDXGIDeviceManager, u32), String> {
         let (mut token, mut raw) = (0, std::ptr::null_mut());
         // SAFETY: as `attributes`.
-        unsafe { (self.create_device_manager)(&mut token, &mut raw).ok().map_err(|e| e.message())?; Ok((IMFDXGIDeviceManager::from_raw(raw), token)) }
+        unsafe { (self.create_device_manager)(&mut token, &mut raw).ok().map_err(mf_message)?; Ok((IMFDXGIDeviceManager::from_raw(raw), token)) }
     }
 
     /// An async result for a synchronous `BeginRead`: the attribute store carrying the byte count
@@ -141,14 +141,14 @@ impl Library {
     pub(super) fn async_read_result(&self, callback: &IMFAsyncCallback, caller_state: Option<&IUnknown>, bytes: u32) -> Result<IMFAsyncResult, String> {
         let attrs = self.attributes(1)?;
         // SAFETY: a plain attribute write on an object this thread owns.
-        unsafe { attrs.SetUINT32(&ASYNC_BYTES, bytes).map_err(|e| e.message())? };
+        unsafe { attrs.SetUINT32(&ASYNC_BYTES, bytes).map_err(mf_message)? };
         let state = caller_state.map_or(std::ptr::null_mut(), |state| state.as_raw());
         let mut raw = std::ptr::null_mut();
         // SAFETY: `attrs` and `callback` are live, `state` is the caller's own state object for
         // the result's whole life, and the callee writes one owned `IMFAsyncResult` into `raw`.
         unsafe { (self.create_async_result)(attrs.as_raw(), callback.as_raw(), state, &mut raw) }
             .ok()
-            .map_err(|e| e.message())?;
+            .map_err(mf_message)?;
         // SAFETY: `raw` is an owned `IMFAsyncResult` from the call above.
         Ok(unsafe { IMFAsyncResult::from_raw(raw) })
     }
@@ -156,7 +156,7 @@ impl Library {
     /// Invokes the callback an async result was made with.
     pub(super) fn invoke(&self, result: &IMFAsyncResult) -> Result<(), String> {
         // SAFETY: `result` is live; the call only runs the callback it was made with.
-        unsafe { (self.invoke_callback)(result.as_raw()) }.ok().map_err(|e| e.message())
+        unsafe { (self.invoke_callback)(result.as_raw()) }.ok().map_err(mf_message)
     }
 
     /// Opens `target` as a media source: a strict local byte stream (bypassing scheme handlers
@@ -166,7 +166,7 @@ impl Library {
         let mut raw = std::ptr::null_mut();
         // SAFETY: as `attributes`; then a blocking resolve into an owned `IMFMediaSource`.
         unsafe {
-            (self.create_resolver)(&mut raw).ok().map_err(|e| e.message())?;
+            (self.create_resolver)(&mut raw).ok().map_err(mf_message)?;
             let resolver = IMFSourceResolver::from_raw(raw);
             let (mut kind, mut object) = (MF_OBJECT_INVALID, None);
             match target {
@@ -195,7 +195,7 @@ impl Library {
                     resolver.CreateObjectFromURL(url, flags, None, &mut kind, &mut object).map_err(open_error)?;
                 }
             }
-            object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(|e| e.message())
+            object.ok_or("no media source")?.cast::<IMFMediaSource>().map_err(mf_message)
         }
     }
 
@@ -205,6 +205,13 @@ impl Library {
         // attributes, and shuts the source down when it goes.
         unsafe { (self.create_reader)(source.as_raw(), attributes.as_raw(), &mut raw).ok().map_err(open_error)?; Ok(IMFSourceReader::from_raw(raw)) }
     }
+}
+
+/// A Media Foundation call's failure as text: outlined so each `map_err` site stays one call.
+#[cold]
+#[inline(never)]
+fn mf_message(e: windows::core::Error) -> String {
+    e.message()
 }
 
 /// What a failed open means to someone looking at a clip that won't play.
@@ -371,14 +378,14 @@ pub(super) fn create_raw_reader(lib: &Library, source: &IMFMediaSource, decode: 
     // SAFETY: plain attribute writes on an object this thread owns.
     unsafe {
         if let Decode::Gpu(manager) = decode {
-            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager).map_err(|e| e.message())?;
-            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(|e| e.message())?;
+            attributes.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, manager).map_err(mf_message)?;
+            attributes.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1).map_err(mf_message)?;
         }
         // Converts a decoder's other output (P010, YUY2, interlaced) to progressive NV12.
-        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(|e| e.message())?;
+        attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1).map_err(mf_message)?;
         // Keep `source` alive when the reader is released so software seeks can swap in a fresh
         // reader; `Reader::drop` shuts `source` down once done.
-        attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(|e| e.message())?;
+        attributes.SetUINT32(&MF_SOURCE_READER_DISCONNECT_MEDIASOURCE_ON_SHUTDOWN, 1).map_err(mf_message)?;
     }
     lib.reader(source, &attributes)
 }
@@ -395,10 +402,10 @@ fn build_reader(
     unsafe {
         reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false).ok();
         if let Some(index) = video {
-            reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+            reader.SetStreamSelection(index, true).map_err(mf_message)?;
             let wanted = lib.media_type()?;
-            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+            wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
+            wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
             reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
             cap_decoder_threads(&reader, index);
         }
@@ -434,13 +441,13 @@ pub(super) fn open(lib: &'static Library, source: IMFMediaSource, kind: Kind, de
             let (video, audio_index) = streams(&reader);
             let (video, picture) = match video.filter(|_| kind == Kind::Video) {
                 Some(index) => {
-                    reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+                    reader.SetStreamSelection(index, true).map_err(mf_message)?;
                     let wanted = lib.media_type()?;
-                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(|e| e.message())?;
-                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(|e| e.message())?;
+                    wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video).map_err(mf_message)?;
+                    wanted.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12).map_err(mf_message)?;
                     reader.SetCurrentMediaType(index, None, &wanted).map_err(|e| no_decoder(e, "video"))?;
                     cap_decoder_threads(&reader, index);
-                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(|e| e.message())?)?))
+                    (Some(index), Some(picture(&reader.GetCurrentMediaType(index).map_err(mf_message)?)?))
                 }
                 None if kind == Kind::Video => return Err("no playable video track".into()),
                 None => (None, None),
@@ -518,21 +525,23 @@ pub(super) unsafe fn streams(reader: &IMFSourceReader) -> (Option<u32>, Option<u
 unsafe fn sound(lib: &Library, reader: &IMFSourceReader, index: u32) -> Result<Sound, String> {
     // SAFETY: as in `open`.
     unsafe {
-        reader.SetStreamSelection(index, true).map_err(|e| e.message())?;
+        reader.SetStreamSelection(index, true).map_err(mf_message)?;
         let wanted = lib.media_type()?;
-        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(|e| e.message())?;
-        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(|e| e.message())?;
+        wanted.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio).map_err(mf_message)?;
+        wanted.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float).map_err(mf_message)?;
         if let Err(e) = reader.SetCurrentMediaType(index, None, &wanted) {
             reader.SetStreamSelection(index, false).ok();
             return Err(no_decoder(e, "audio"));
         }
-        let current = reader.GetCurrentMediaType(index).map_err(|e| e.message())?;
+        let current = reader.GetCurrentMediaType(index).map_err(mf_message)?;
         let channels = current.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS).unwrap_or(2).clamp(1, 8) as u16;
         let rate = current.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND).unwrap_or(48_000);
         Ok(Sound { channels, rate })
     }
 }
 
+#[cold]
+#[inline(never)]
 pub(super) fn no_decoder(e: windows::core::Error, what: &str) -> String {
     match e.code().0 as u32 {
         // MF_E_TOPO_CODEC_NOT_FOUND, MF_E_INVALIDMEDIATYPE
@@ -642,14 +651,14 @@ pub(super) fn read(reader: &mut Reader, stream: u32) -> Result<Read, String> {
 pub(super) fn nv12_bytes(sample: &IMFSample, picture: &Picture) -> Result<ByteFrame, String> {
     // SAFETY: the buffer is locked for the copy, bounds-checked against `avail`, and unlocked after.
     unsafe {
-        let buffer = sample.ConvertToContiguousBuffer().map_err(|e| e.message())?;
+        let buffer = sample.ConvertToContiguousBuffer().map_err(mf_message)?;
         let (mut base, mut start, mut pitch, mut len) = (std::ptr::null_mut(), std::ptr::null_mut(), 0i32, 0u32);
         let two_d = buffer.cast::<IMF2DBuffer2>().ok();
         let locked = two_d.as_ref().is_some_and(|b| {
             b.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut base, &mut pitch, &mut start, &mut len).is_ok()
         });
         if !locked {
-            buffer.Lock(&mut base, None, Some(&mut len)).map_err(|e| e.message())?;
+            buffer.Lock(&mut base, None, Some(&mut len)).map_err(mf_message)?;
             pitch = i32::try_from(picture.coded.0).unwrap_or(0);
         }
         let avail = if locked && !start.is_null() {

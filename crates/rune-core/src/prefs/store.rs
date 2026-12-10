@@ -72,21 +72,29 @@ impl LocalStorage {
 
     fn storage() -> Result<web_sys::Storage, String> {
         let window = web_sys::window().ok_or("no window")?;
-        window.local_storage().map_err(|e| format!("{e:?}"))?.ok_or_else(|| "no localStorage".to_owned())
+        window.local_storage().map_err(js_error)?.ok_or_else(|| "no localStorage".to_owned())
     }
+}
+
+/// A `Storage` call's thrown value as text: outlined so each `map_err` site stays one call.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cold]
+#[inline(never)]
+fn js_error(e: impl fmt::Debug) -> String {
+    format!("{e:?}")
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 impl StringStore for LocalStorage {
     fn get(&self, key: &str) -> Result<Option<String>, String> {
-        Self::storage()?.get_item(key).map_err(|e| format!("{e:?}"))
+        Self::storage()?.get_item(key).map_err(js_error)
     }
 
     fn set(&self, key: &str, value: &str) -> Result<(), String> {
-        Self::storage()?.set_item(key, value).map_err(|e| format!("{e:?}"))
+        Self::storage()?.set_item(key, value).map_err(js_error)
     }
 
     fn remove(&self, key: &str) -> Result<(), String> {
-        Self::storage()?.remove_item(key).map_err(|e| format!("{e:?}"))
+        Self::storage()?.remove_item(key).map_err(js_error)
     }
 }

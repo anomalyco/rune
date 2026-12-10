@@ -152,7 +152,9 @@ fn inside(r: Rect, p: [f32; 2], pad: f32) -> bool {
 }
 
 fn near(c: [f32; 2], p: [f32; 2], r: f32) -> bool {
-    (c[0] - p[0]).hypot(c[1] - p[1]) <= r
+    // Squared distances: no `hypot` (a libm call) for a radius test.
+    let (dx, dy) = (c[0] - p[0], c[1] - p[1]);
+    r >= 0.0 && dx * dx + dy * dy <= r * r
 }
 
 /// Background colour behind each scene's canvas.
