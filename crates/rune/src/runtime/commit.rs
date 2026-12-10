@@ -347,8 +347,8 @@ impl CommitState {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    pub(in crate::runtime) fn trim_unused(&mut self) {
-        self.memo.trim_unused();
+    pub(in crate::runtime) fn trim_unused(&mut self, now_s: f64) {
+        self.memo.trim_unused(now_s);
         self.retained.trim_unused();
         self.shrink_tables();
         self.sync_layout_gauge();
@@ -784,7 +784,7 @@ impl RuntimeCore {
         }
         self.resolve_caret_follow();
         self.scene.keep_flights(false);
-        self.commit.memo.keep_since(self.commit.memo_since);
+        self.commit.memo.keep_since(self.commit.memo_since, self.memo_cold_clock());
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) { self.sync_arena_gauges(); self.commit.sync_scene_gauge(&self.scene); }
         self.track_focused_rows();
         #[cfg(debug_assertions)]

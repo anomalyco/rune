@@ -523,7 +523,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     }
     assert_eq!(cache.gauges.cold_bytes(), 0);
 
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let live_a = cache.gauges.live_bytes();
     if procwatch::gauges_enabled() {
         assert!(live_a > 0);
@@ -536,7 +536,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     let g = enter_cache(cache);
     drop(memo("tab-b", 0u32, || text("active tab")));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     if procwatch::gauges_enabled() {
         assert!(cache.gauges.live_bytes() > 0);
         assert_eq!(cache.gauges.cold_bytes(), live_a);
@@ -564,7 +564,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
         assert_eq!(cache.gauges.cold_bytes(), 0);
         assert!(mid_live > live_b + live_a);
     }
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     if procwatch::gauges_enabled() {
         assert_eq!(cache.gauges.live_bytes(), mid_live, "incremental insert_entry matches full keep_since sum");
     }
@@ -574,7 +574,7 @@ fn memo_live_and_cold_gauges_track_lifecycle() {
     let g = enter_cache(cache);
     drop(memo("tab-b", 0u32, || text("active tab")));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let live_b = cache.gauges.live_bytes();
     cache.rest();
     if procwatch::gauges_enabled() {
@@ -620,13 +620,13 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         let g = enter_cache(cache);
         drop(memo("probe", 0u32, build));
         cache = g.finish().0;
-        cache.keep_since(since);
+        cache.keep_since(since, f64::NAN);
 
         let since = cache.next_pass();
         let g = enter_cache(cache);
         drop(memo("other", 0u32, el));
         cache = g.finish().0;
-        cache.keep_since(since);
+        cache.keep_since(since, f64::NAN);
         cache.cold_bytes()
     };
 
@@ -702,7 +702,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         }))
     }));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let parent_shared = cache.entries["parent"].built.own_bytes;
     let child_own = cache.entries["parent/child"].built.own_bytes;
     assert!(child_own >= 4096, "child memo counts its own 4 KiB text + handler: {child_own}");
@@ -723,7 +723,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         memo("inner2", 0u32, || text("z".repeat(4096))).on_press(|_: &mut ()| {})
     }));
     cache = g.finish().0;
-    cache.keep_since(since);
+    cache.keep_since(since, f64::NAN);
     let wrap_own = cache.entries["wrap"].built.own_bytes;
     let wrap_override_own = cache.entries["wrap-override"].built.own_bytes;
     assert!(wrap_own < 1024, "direct wrapper must not double-count inner TextSpec/Handlers: {wrap_own}");
