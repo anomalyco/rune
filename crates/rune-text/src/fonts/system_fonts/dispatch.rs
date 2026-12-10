@@ -585,10 +585,11 @@ impl TextSystem {
         let mut changed = false;
         for name in names {
             if self.family_aliases.resolve_id(&mut self.font_cx.collection, &name).is_some()
-                || !self.installed.insert(name.to_lowercase())
+                || crate::fonts::aliases::with_lowercase(&name, |lower| self.installed.contains(lower))
             {
                 continue;
             }
+            self.installed.insert(crate::fonts::aliases::to_lowercase_owned(&name));
             if let Some(entries) = try_cached_family_entries(&[name.as_str()]) {
                 changed |= self.finish_installed_family(&name, FontSource::Preloaded(entries)).1;
                 continue;

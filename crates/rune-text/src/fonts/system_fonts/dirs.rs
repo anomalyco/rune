@@ -86,6 +86,27 @@ fn walk_font_dirs() -> Vec<(String, std::path::PathBuf)> {
 /// `path`'s file name, lowercase without spaces and dots, when it's a font file Rune loads.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn font_file_name(path: &std::path::Path) -> Option<String> {
-    let name = path.file_name()?.to_string_lossy().to_lowercase();
-    [".ttf", ".otf", ".ttc", ".otc"].iter().any(|ext| name.ends_with(ext)).then(|| name.replace([' ', '.'], ""))
+    let raw = path.file_name()?.to_string_lossy();
+    let bytes = raw.as_bytes();
+    if bytes.len() < 4 {
+        return None;
+    }
+    let ext = &bytes[bytes.len() - 4..];
+    if ![b".ttf", b".otf", b".ttc", b".otc"]
+        .iter()
+        .any(|wanted| ext.eq_ignore_ascii_case(*wanted))
+    {
+        return None;
+    }
+    if raw.is_ascii() {
+        let mut out = String::with_capacity(raw.len());
+        for b in raw.bytes() {
+            if b != b' ' && b != b'.' {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        Some(out)
+    } else {
+        Some(raw.to_lowercase().replace([' ', '.'], ""))
+    }
 }

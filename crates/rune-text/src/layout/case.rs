@@ -36,6 +36,9 @@ struct ProjectionOut {
 
 #[inline]
 fn char_cased_len(c: char, case: TextCase) -> usize {
+    if c.is_ascii() {
+        return 1;
+    }
     match case {
         TextCase::Uppercase => c.to_uppercase().map(char::len_utf8).sum(),
         TextCase::Lowercase => c.to_lowercase().map(char::len_utf8).sum(),
@@ -44,6 +47,21 @@ fn char_cased_len(c: char, case: TextCase) -> usize {
 
 fn push_cased_run(text: &str, a: usize, b: usize, case: Option<TextCase>, out: &mut ProjectionOut) {
     let slice = &text[a..b];
+    if slice.is_ascii() {
+        let start = out.shown.len();
+        out.shown.push_str(slice);
+        if let Some(case) = case {
+            match case {
+                TextCase::Uppercase => out.shown[start..].make_ascii_uppercase(),
+                TextCase::Lowercase => out.shown[start..].make_ascii_lowercase(),
+            }
+        }
+        let base_src = a as u32;
+        let base_shown = out.at;
+        out.bounds.extend((0..slice.len() as u32).map(|i| (base_src + i, base_shown + i)));
+        out.at += slice.len() as u32;
+        return;
+    }
     match case {
         None => {
             for (rel, c) in slice.char_indices() {
@@ -52,17 +70,29 @@ fn push_cased_run(text: &str, a: usize, b: usize, case: Option<TextCase>, out: &
             }
             out.shown.push_str(slice);
         }
-        Some(case) => {
-            let cased = match case {
-                TextCase::Uppercase => slice.to_uppercase(),
-                TextCase::Lowercase => slice.to_lowercase(),
-            };
+        Some(TextCase::Uppercase) => {
+            for (rel, c) in slice.char_indices() {
+                out.bounds.push(((a + rel) as u32, out.at));
+                if c.is_ascii() {
+                    out.shown.push(c.to_ascii_uppercase());
+                    out.at += 1;
+                } else {
+                    let before = out.shown.len();
+                    for uc in c.to_uppercase() {
+                        out.shown.push(uc);
+                    }
+                    out.at += (out.shown.len() - before) as u32;
+                }
+            }
+        }
+        Some(TextCase::Lowercase) => {
+            let cased = slice.to_lowercase();
             let start_at = out.at;
             for (rel, c) in slice.char_indices() {
                 out.bounds.push(((a + rel) as u32, out.at));
                 // Per-character lengths add up to the whole slice's: the one contextual mapping,
                 // final sigma, swaps σ for ς, both two bytes.
-                out.at += char_cased_len(c, case) as u32;
+                out.at += char_cased_len(c, TextCase::Lowercase) as u32;
             }
             debug_assert_eq!((out.at - start_at) as usize, cased.len());
             out.shown.push_str(&cased);
@@ -80,6 +110,19 @@ fn push_cased_gap(
 ) {
     if case_ranges.is_empty() {
         push_cased_run(text, gap_start, gap_end, default_case, out);
+        return;
+    }
+    let has_interior_cut = case_ranges
+        .iter()
+        .any(|&(s, e, _)| (s > gap_start && s < gap_end) || (e > gap_start && e < gap_end));
+    if !has_interior_cut {
+        let eff = case_ranges
+            .iter()
+            .rev()
+            .find(|&&(s, e, _)| s <= gap_start && gap_end <= e)
+            .map(|&(_, _, c)| c)
+            .or(default_case);
+        push_cased_run(text, gap_start, gap_end, eff, out);
         return;
     }
     let mut cuts = vec![gap_start, gap_end];
@@ -222,6 +265,14 @@ fn merge_active_transforms<'a>(
 impl Source {
     /// The cased string to draw, and the source that maps back to `text`.
     pub fn new(case: TextCase, text: String) -> (String, Source) {
+        if text.is_ascii() {
+            let shown = match case {
+                TextCase::Uppercase => text.to_ascii_uppercase(),
+                TextCase::Lowercase => text.to_ascii_lowercase(),
+            };
+            let bounds: Vec<(u32, u32)> = (0..=text.len() as u32).map(|i| (i, i)).collect();
+            return (shown, Source { text, bounds, has_concealed: false });
+        }
         let shown = match case {
             TextCase::Uppercase => text.to_uppercase(),
             TextCase::Lowercase => text.to_lowercase(),

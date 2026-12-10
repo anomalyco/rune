@@ -52,65 +52,75 @@ pub(crate) fn web_slot_families(sans: &str, mono: &str, embedded_fonts: bool) ->
 /// otherwise).
 #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown"), test)), allow(dead_code))]
 pub(crate) fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: bool) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(families.len() + 2);
-    let mut seen: Vec<String> = Vec::with_capacity(families.len() + 2);
+    use std::borrow::Cow;
 
-    fn push_keyword(seen: &mut Vec<String>, parts: &mut Vec<String>, kw: &str) {
-        let lower = kw.to_ascii_lowercase();
-        if !seen.contains(&lower) {
-            seen.push(lower);
-            parts.push(kw.to_owned());
+    let mut out = String::new();
+    let mut seen: Vec<Cow<'_, str>> = Vec::with_capacity(families.len() + 2);
+
+    fn push_keyword<'a>(seen: &mut Vec<Cow<'a, str>>, out: &mut String, kw: &'static str) {
+        if !seen.iter().any(|s| s.eq_ignore_ascii_case(kw)) {
+            seen.push(Cow::Borrowed(kw));
+            if !out.is_empty() {
+                out.push_str(", ");
+            }
+            out.push_str(kw);
         }
     }
 
     for family in families {
         match family {
-            FontFamilyName::Generic(g) => push_keyword(&mut seen, &mut parts, generic_css_keyword(*g)),
+            FontFamilyName::Generic(g) => push_keyword(&mut seen, &mut out, generic_css_keyword(*g)),
             FontFamilyName::Named(raw) => {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() || trimmed.eq_ignore_ascii_case(PLATFORM_FAMILY_NAME) {
                     continue;
                 }
                 if let Some(kw) = css_keyword_name(trimmed) {
-                    push_keyword(&mut seen, &mut parts, kw);
+                    push_keyword(&mut seen, &mut out, kw);
                     continue;
                 }
-                let sanitized: String = trimmed
-                    .chars()
-                    .filter(|&c| !c.is_control())
-                    .collect();
-                let sanitized = sanitized.trim();
-                if sanitized.is_empty() || sanitized.eq_ignore_ascii_case(PLATFORM_FAMILY_NAME) {
+                let sanitized: Cow<'_, str> = if trimmed.chars().any(char::is_control) {
+                    let cleaned: String = trimmed.chars().filter(|&c| !c.is_control()).collect();
+                    let t = cleaned.trim();
+                    if t.is_empty() || t.eq_ignore_ascii_case(PLATFORM_FAMILY_NAME) {
+                        continue;
+                    }
+                    if t.len() == cleaned.len() {
+                        Cow::Owned(cleaned)
+                    } else {
+                        Cow::Owned(t.to_owned())
+                    }
+                } else {
+                    Cow::Borrowed(trimmed)
+                };
+                if seen.iter().any(|s| s.eq_ignore_ascii_case(&sanitized)) {
                     continue;
                 }
-                let key = sanitized.to_ascii_lowercase();
-                if seen.contains(&key) {
-                    continue;
+                if !out.is_empty() {
+                    out.push_str(", ");
                 }
-                seen.push(key);
-                let mut quoted = String::with_capacity(sanitized.len() + 2);
-                quoted.push('"');
+                out.push('"');
                 for ch in sanitized.chars() {
                     if ch == '\\' || ch == '"' {
-                        quoted.push('\\');
+                        out.push('\\');
                     }
-                    quoted.push(ch);
+                    out.push(ch);
                 }
-                quoted.push('"');
-                parts.push(quoted);
+                out.push('"');
+                seen.push(sanitized);
             }
         }
     }
 
     if is_mono {
-        push_keyword(&mut seen, &mut parts, "ui-monospace");
-        push_keyword(&mut seen, &mut parts, "monospace");
+        push_keyword(&mut seen, &mut out, "ui-monospace");
+        push_keyword(&mut seen, &mut out, "monospace");
     } else {
-        push_keyword(&mut seen, &mut parts, "system-ui");
-        push_keyword(&mut seen, &mut parts, "sans-serif");
+        push_keyword(&mut seen, &mut out, "system-ui");
+        push_keyword(&mut seen, &mut out, "sans-serif");
     }
 
-    parts.join(", ")
+    out
 }
 
 /// Formats a CSS `font` shorthand string for Canvas 2D (`OffscreenCanvas` / `HTMLCanvasElement`).
