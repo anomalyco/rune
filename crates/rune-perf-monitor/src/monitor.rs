@@ -170,10 +170,7 @@ impl WindowMonitor {
     /// rings, rolling stats window, opt-in export ring, and frozen gauge snapshot).
     pub fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
-        let export_bytes = self.export_ring.readable().map_or(0, |r| {
-            size_of::<ExportRing>()
-                .saturating_add(r.capacity().saturating_mul(size_of::<ExportFrame>()))
-        });
+        let export_bytes = self.export_ring.readable().map_or(0, ExportRing::retained_bytes);
         let frozen_bytes = self.frozen_gauges().map_or(0, |g| {
             g.len().saturating_mul(size_of::<(&'static str, u64)>())
         });
@@ -339,7 +336,11 @@ impl WindowMonitor {
             }
         }
         if next == Visibility::Visible {
+            self.export_ring.step(RingEvent::Show);
             self.reserve_rings();
+            self.sync_gauge();
+        } else if self.capture == CaptureState::Live {
+            self.export_ring.step(RingEvent::HideLive);
             self.sync_gauge();
         }
         self.sync_gate();
@@ -574,6 +575,9 @@ impl WindowMonitor {
         });
 
         if !is_drawn {
+            if recorded_export.is_some() {
+                self.sync_gauge();
+            }
             return;
         }
 

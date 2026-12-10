@@ -433,7 +433,7 @@ fn top_k<T>(mut acc: Vec<T>, k: usize, cmp: impl Fn(&T, &T) -> Ordering + Copy) 
 fn aggregate_top_host_spans(frames: &[ExportFrame]) -> Box<[TopHostSpan]> {
     let mut acc: Vec<TopHostSpan> = Vec::new();
     for f in frames.iter().filter(|f| f.host_valid()) {
-        for entry in f.host_span_slice() {
+        for entry in f.host_spans_iter() {
             let us = u64::from(entry.us);
             let breach_us = if f.is_breach() { us } else { 0 };
             if let Some(ex) = acc
@@ -471,15 +471,16 @@ fn aggregate_top_systems(frames: &[ExportFrame]) -> Box<[TopSystem]> {
         let Some(name) = f.top_system.filter(|_| f.host_valid()) else {
             continue;
         };
+        let top_us = f.top_system_us();
         if let Some(ex) = acc.iter_mut().find(|s| s.name == name) {
-            ex.total_us = ex.total_us.saturating_add(u64::from(f.top_system_us));
-            ex.max_us = ex.max_us.max(f.top_system_us);
+            ex.total_us = ex.total_us.saturating_add(u64::from(top_us));
+            ex.max_us = ex.max_us.max(top_us);
             ex.count = ex.count.saturating_add(1);
         } else {
             acc.push(TopSystem {
                 name,
-                total_us: u64::from(f.top_system_us),
-                max_us: f.top_system_us,
+                total_us: u64::from(top_us),
+                max_us: top_us,
                 count: 1,
             });
         }
@@ -512,38 +513,38 @@ fn export_frame_from_sample(
     };
     let pacing_us = if let Some(st) = sample.stages {
         flags |= EXPORT_FLAG_STAGE_VALID;
-        for (i, d) in st.known_slice().iter().enumerate() {
-            stages_us[i] = nanos_to_us_round(d.as_nanos());
+        for (dst, &ns) in stages_us[..KNOWN_STAGES].iter_mut().zip(st.known_ns().iter()) {
+            *dst = nanos_to_us_round(u128::from(ns));
         }
-        stages_us[KNOWN_STAGES] = nanos_to_us_round(st.other().as_nanos());
+        stages_us[KNOWN_STAGES] = nanos_to_us_round(u128::from(st.other_ns()));
         nanos_to_us_round(st.pacing_calls().as_nanos())
     } else {
         0
     };
-    ExportFrame {
-        seq: sample.seq,
+    ExportFrame::from_parts(
+        sample.seq,
         at_us,
-        outcome: rune::FrameOutcome::Drawn,
-        work_us: sample.work.map(dur_us32),
+        rune::FrameOutcome::Drawn,
+        sample.work.map(dur_us32),
         pacing_us,
-        input_to_frame_us: sample.input_to_frame.map(dur_us32),
-        poll_count: 0,
+        sample.input_to_frame.map(dur_us32),
+        0,
         flags,
         ui_alloc_bytes,
         ui_alloc_count,
         stages_us,
-        host_spans: [HostSpanEntry::default(); EXPORT_TOP_SPANS],
-        host_span_len: 0,
-        omitted_host_us: 0,
-        runtime_uninstrumented_us: 0,
-        top_system: None,
-        top_system_us: 0,
-    }
+        [HostSpanEntry::default(); EXPORT_TOP_SPANS],
+        0,
+        0,
+        0,
+        None,
+        0,
+    )
 }
 
 #[inline]
 fn spike_better(a: &ExportFrame, b: &ExportFrame) -> bool {
-    a.work_us > b.work_us || (a.work_us == b.work_us && a.seq > b.seq)
+    a.work_us() > b.work_us() || (a.work_us() == b.work_us() && a.seq > b.seq)
 }
 
 /// Inserts `cand` into bounded top-`MAX_SPIKES` list in `O(MAX_SPIKES)` time, deduplicating by `seq`.

@@ -119,32 +119,45 @@ pub fn default_stage_group(stage: FrameStage) -> StageGroup {
     }
 }
 
+#[inline]
+fn dur_to_ns_u32(d: Duration) -> u32 {
+    d.as_nanos().min(u128::from(u32::MAX)) as u32
+}
+
+#[inline]
+fn ns_u32_to_dur(ns: u32) -> Duration {
+    Duration::from_nanos(u64::from(ns))
+}
+
 /// Exclusive CPU wall-clock durations accumulated per [`FrameStage`] for one frame (or mean
-/// across complete frames). Raw stage times are never rescaled to match `FrameEncoded` work.
+/// across complete frames), packed internally as saturating `u32` nanoseconds (`<= 4.295 s` per
+/// stage). Raw stage times are never rescaled to match `FrameEncoded` work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StageTimes {
-    known: [Duration; KNOWN_STAGES],
-    other: Duration,
+    known_ns: [u32; KNOWN_STAGES],
+    other_ns: u32,
 }
+const _: () = assert!(std::mem::size_of::<StageTimes>() == 72);
 
 impl StageTimes {
     pub fn get(&self, stage: FrameStage) -> Duration {
         match stage_index(stage) {
-            Some(idx) => self.known[idx],
+            Some(idx) => ns_u32_to_dur(self.known_ns[idx]),
             None => Duration::ZERO,
         }
     }
 
     pub fn other(&self) -> Duration {
-        self.other
+        ns_u32_to_dur(self.other_ns)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (FrameStage, Duration)> + '_ {
         ALL_STAGES
             .iter()
             .copied()
-            .zip(self.known.iter().copied())
-            .filter(|(_, d)| !d.is_zero())
+            .zip(self.known_ns.iter().copied())
+            .filter(|&(_, ns)| ns != 0)
+            .map(|(stage, ns)| (stage, ns_u32_to_dur(ns)))
     }
 
     pub fn pacing_calls(&self) -> Duration {
@@ -154,7 +167,7 @@ impl StageTimes {
     }
 
     pub fn largest_non_pacing_stage(&self) -> Option<FrameStage> {
-        let mut best: Option<(FrameStage, Duration)> = None;
+        let mut best: Option<(FrameStage, u32)> = None;
         for (idx, &stage) in ALL_STAGES.iter().enumerate() {
             if matches!(
                 stage,
@@ -165,12 +178,12 @@ impl StageTimes {
             ) {
                 continue;
             }
-            let d = self.known[idx];
-            if d.is_zero() {
+            let ns = self.known_ns[idx];
+            if ns == 0 {
                 continue;
             }
-            if best.is_none_or(|(_, prev)| d > prev) {
-                best = Some((stage, d));
+            if best.is_none_or(|(_, prev)| ns > prev) {
+                best = Some((stage, ns));
             }
         }
         best.map(|(s, _)| s)
@@ -178,49 +191,56 @@ impl StageTimes {
 
     pub fn group(&self, group: StageGroup) -> Duration {
         if group == StageGroup::Other {
-            return self.other;
+            return self.other();
         }
-        let mut sum = Duration::ZERO;
+        let mut sum_ns = 0u64;
         for (idx, &stage) in ALL_STAGES.iter().enumerate() {
             if default_stage_group(stage) == group {
-                sum = sum.saturating_add(self.known[idx]);
+                sum_ns += u64::from(self.known_ns[idx]);
             }
         }
-        sum
+        Duration::from_nanos(sum_ns)
     }
 
     pub fn largest_in(&self, group: StageGroup) -> Option<FrameStage> {
-        let mut best: Option<(FrameStage, Duration)> = None;
+        let mut best: Option<(FrameStage, u32)> = None;
         for (idx, &stage) in ALL_STAGES.iter().enumerate() {
             if default_stage_group(stage) != group {
                 continue;
             }
-            let d = self.known[idx];
-            if d.is_zero() {
+            let ns = self.known_ns[idx];
+            if ns == 0 {
                 continue;
             }
-            if best.is_none_or(|(_, prev)| d > prev) {
-                best = Some((stage, d));
+            if best.is_none_or(|(_, prev)| ns > prev) {
+                best = Some((stage, ns));
             }
         }
         best.map(|(s, _)| s)
     }
 
     pub(crate) fn add_stage(&mut self, stage: FrameStage, duration: Duration) {
+        let add = dur_to_ns_u32(duration);
         match stage_index(stage) {
-            Some(idx) => self.known[idx] = self.known[idx].saturating_add(duration),
-            None => self.other = self.other.saturating_add(duration),
+            Some(idx) => self.known_ns[idx] = self.known_ns[idx].saturating_add(add),
+            None => self.other_ns = self.other_ns.saturating_add(add),
         }
     }
 
-    pub(crate) fn known_slice(&self) -> &[Duration; KNOWN_STAGES] {
-        &self.known
+    #[inline]
+    pub(crate) fn known_ns(&self) -> &[u32; KNOWN_STAGES] {
+        &self.known_ns
+    }
+
+    #[inline]
+    pub(crate) fn other_ns(&self) -> u32 {
+        self.other_ns
     }
 
     pub(crate) fn total_exclusive_nanos(&self) -> u128 {
-        let mut sum = self.other.as_nanos();
-        for d in &self.known {
-            sum = sum.saturating_add(d.as_nanos());
+        let mut sum = u128::from(self.other_ns);
+        for &ns in &self.known_ns {
+            sum = sum.saturating_add(u128::from(ns));
         }
         sum
     }
@@ -230,19 +250,18 @@ impl StageTimes {
         self.total_exclusive_nanos().saturating_sub(self.pacing_calls().as_nanos())
     }
 
-    pub(crate) fn from_mean_nanos(known_ns: &[u128; KNOWN_STAGES], other_ns: u128, count: usize) -> Self {
+    pub(crate) fn from_mean_nanos(
+        known_ns: &[u128; KNOWN_STAGES],
+        other_ns: u128,
+        count: usize,
+    ) -> Self {
         let denom = count as u128;
-        let to_dur = |ns: u128| {
-            let avg = ns / denom;
-            let secs = (avg / 1_000_000_000).min(u128::from(u64::MAX)) as u64;
-            let sub = (avg % 1_000_000_000) as u32;
-            Duration::new(secs, sub)
-        };
-        let mut known = [Duration::ZERO; KNOWN_STAGES];
-        for i in 0..KNOWN_STAGES {
-            known[i] = to_dur(known_ns[i]);
+        let to_ns = |ns: u128| (ns / denom).min(u128::from(u32::MAX)) as u32;
+        let mut known = [0u32; KNOWN_STAGES];
+        for (dst, &src) in known.iter_mut().zip(known_ns.iter()) {
+            *dst = to_ns(src);
         }
-        Self { known, other: to_dur(other_ns) }
+        Self { known_ns: known, other_ns: to_ns(other_ns) }
     }
 }
 

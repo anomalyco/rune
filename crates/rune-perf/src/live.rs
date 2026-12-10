@@ -15,10 +15,15 @@ pub const LATENCY_BINS: usize = 256;
 const FINE_BINS: usize = 200; // [0, 10 ms) by 50 µs
 const COARSE_BINS: usize = 55; // [10 ms, 65 ms) by 1 ms
 const OVERFLOW_BIN: usize = FINE_BINS + COARSE_BINS; // 255: [65 ms, ∞)
-const FINE_LIMIT_NS: u128 = 10_000_000;
-const COARSE_LIMIT_NS: u128 = 65_000_000;
-const FINE_STEP_NS: u128 = 50_000;
-const COARSE_STEP_NS: u128 = 1_000_000;
+const FINE_LIMIT_NS: u32 = 10_000_000;
+const COARSE_LIMIT_NS: u32 = 65_000_000;
+const FINE_STEP_NS: u32 = 50_000;
+const COARSE_STEP_NS: u32 = 1_000_000;
+
+#[inline]
+fn dur_to_ns_u32(d: Duration) -> u32 {
+    d.as_nanos().min(u128::from(u32::MAX)) as u32
+}
 
 const RSS_CAPACITY: usize = 24;
 const RSS_MIN_POINTS: usize = 3;
@@ -66,17 +71,19 @@ pub enum BudgetVerdict {
     Breach,
 }
 
-/// Rolling 1,000-sample latency histogram with 256 fixed bins and exact budget/mean/max tracking.
+/// Rolling 1,000-sample latency histogram with 256 fixed bins and exact budget/mean/max tracking
+/// (samples packed as saturating `u32` nanoseconds up to `4.295 s`).
 #[derive(Clone, Debug)]
 pub struct LatencyHistogram {
     budget: Duration,
-    samples: [Duration; LATENCY_WINDOW],
+    samples: [u32; LATENCY_WINDOW],
     head: usize,
     len: usize,
     bins: [u16; LATENCY_BINS],
     breaches: usize,
     sum_nanos: u128,
 }
+const _: () = assert!(std::mem::size_of::<LatencyHistogram>() <= 4_608);
 
 impl LatencyHistogram {
     /// Creates an empty histogram comparing each sample against `budget` (`work >= budget` counts
@@ -84,7 +91,7 @@ impl LatencyHistogram {
     pub fn new(budget: Duration) -> Self {
         Self {
             budget,
-            samples: [Duration::ZERO; LATENCY_WINDOW],
+            samples: [0; LATENCY_WINDOW],
             head: 0,
             len: 0,
             bins: [0; LATENCY_BINS],
@@ -102,27 +109,29 @@ impl LatencyHistogram {
     /// Inserts one measured frame work duration in `O(1)` time, evicting the oldest entry when
     /// the 1,000-sample window is full.
     pub fn push(&mut self, work: Duration) {
+        let ns = dur_to_ns_u32(work);
+        let budget_ns = self.budget.as_nanos();
         if self.len == LATENCY_WINDOW {
             let evicted = self.samples[self.head];
-            let old_bin = bin_of(evicted);
+            let old_bin = bin_of_ns(evicted);
             self.bins[old_bin] = self.bins[old_bin].saturating_sub(1);
-            if evicted >= self.budget {
+            if u128::from(evicted) >= budget_ns {
                 self.breaches = self.breaches.saturating_sub(1);
             }
-            self.sum_nanos = self.sum_nanos.saturating_sub(evicted.as_nanos());
-            self.samples[self.head] = work;
+            self.sum_nanos = self.sum_nanos.saturating_sub(u128::from(evicted));
+            self.samples[self.head] = ns;
             self.head = (self.head + 1) % LATENCY_WINDOW;
         } else {
             let idx = (self.head + self.len) % LATENCY_WINDOW;
-            self.samples[idx] = work;
+            self.samples[idx] = ns;
             self.len += 1;
         }
-        let bin = bin_of(work);
+        let bin = bin_of_ns(ns);
         self.bins[bin] = self.bins[bin].saturating_add(1);
-        if work >= self.budget {
+        if u128::from(ns) >= budget_ns {
             self.breaches += 1;
         }
-        self.sum_nanos = self.sum_nanos.saturating_add(work.as_nanos());
+        self.sum_nanos = self.sum_nanos.saturating_add(u128::from(ns));
     }
 
     /// Number of samples currently in the rolling window (`0..=1_000`).
@@ -205,14 +214,14 @@ impl LatencyHistogram {
         if self.len == 0 {
             return None;
         }
-        let mut best = Duration::ZERO;
+        let mut best = 0u32;
         for i in 0..self.len {
             let v = self.samples[(self.head + i) % LATENCY_WINDOW];
             if v > best {
                 best = v;
             }
         }
-        Some(best)
+        Some(Duration::from_nanos(u64::from(best)))
     }
 
     /// Empties all samples and counters while keeping the configured budget.
@@ -226,8 +235,7 @@ impl LatencyHistogram {
 }
 
 #[inline]
-fn bin_of(d: Duration) -> usize {
-    let ns = d.as_nanos();
+fn bin_of_ns(ns: u32) -> usize {
     if ns < FINE_LIMIT_NS {
         (ns / FINE_STEP_NS) as usize
     } else if ns < COARSE_LIMIT_NS {

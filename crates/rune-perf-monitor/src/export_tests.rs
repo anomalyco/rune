@@ -689,3 +689,112 @@ fn export_residency_stays_separate_from_heap_breakdown_and_os_rows() {
         "cpu_heap"
     );
 }
+
+#[test]
+fn export_frame_packing_geometric_ring_growth_hidden_release_and_monitor_gauge_drop() {
+    assert!(std::mem::size_of::<ExportFrame>() <= 144);
+
+    // 1. Packed ExportFrame round-trips all 18 20-bit stages, 8 packed host spans, and scalars.
+    let mut stages = [0u32; EXPORT_STAGE_COUNT];
+    for (i, slot) in stages.iter_mut().enumerate() {
+        *slot = match i {
+            0 => 0,
+            1 => 1,
+            2 => 0x5_4321,
+            3 => 0xA_BCDE,
+            17 => (1 << 20) - 1,
+            n => (n as u32) * 1_337,
+        };
+    }
+    let mut spans = [HostSpanEntry::default(); EXPORT_TOP_SPANS];
+    for (i, slot) in spans.iter_mut().enumerate() {
+        *slot = HostSpanEntry {
+            stage_idx: (i as u8 + 10).min(17),
+            span_id: (i as u8 * 2).min(15),
+            us: if i == 7 { (1 << 23) - 1 } else { (i as u32 + 1) * 10_000 },
+        };
+    }
+    let frame = ExportFrame::from_parts(
+        42,
+        123_456_789,
+        FrameOutcome::Drawn,
+        Some(4_567),
+        1_234,
+        Some(9_876),
+        3,
+        EXPORT_FLAG_STAGE_VALID | EXPORT_FLAG_HOST_VALID | EXPORT_FLAG_HAS_ALLOC,
+        262_144,
+        17,
+        stages,
+        spans,
+        EXPORT_TOP_SPANS as u8,
+        555,
+        777,
+        Some("sys.render"),
+        888,
+    );
+    assert_eq!(frame.stages_us(), stages);
+    for (i, &expected) in stages.iter().enumerate() {
+        assert_eq!(frame.stage_us(i), expected, "stage {i} mismatch");
+    }
+    assert_eq!(frame.host_spans_iter().collect::<Vec<_>>(), spans);
+    assert_eq!(frame.work_us(), Some(4_567));
+    assert_eq!(frame.pacing_us(), 1_234);
+    assert_eq!(frame.input_to_frame_us(), Some(9_876));
+    assert_eq!(frame.ui_alloc_bytes(), 262_144);
+    assert_eq!(frame.ui_alloc_count, 17);
+    assert_eq!(frame.omitted_host_us(), 555);
+    assert_eq!(frame.runtime_uninstrumented_us(), 777);
+    assert_eq!(frame.top_system, Some("sys.render"));
+    assert_eq!(frame.top_system_us(), 888);
+
+    // 2. Geometric ExportRing growth (64 -> 128 -> 256 -> ... -> 2,000) and compact monitor bytes.
+    let mut mon = WindowMonitor::new(MonitorConfig::default()).unwrap();
+    let hidden_bytes = mon.retained_bytes();
+    assert!(hidden_bytes <= 5_000, "hidden monitor should be ~4.6 KiB, got {hidden_bytes}");
+
+    mon.set_visible(true);
+    mon.set_export_recording(true);
+    assert!(mon.is_export_ring_allocated());
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    let initial_visible_bytes = mon.retained_bytes();
+    assert!(
+        initial_visible_bytes < 220 * 1024,
+        "compact visible monitor with geometric ExportRing must stay well below old 871 KiB, got {initial_visible_bytes}"
+    );
+
+    let base = rune::time::now();
+    for seq in 0..64u64 {
+        mon.observe_encoded_parts(t(base, seq * 1_000), seq, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+    mon.observe_encoded_parts(t(base, 64_000), 64, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 128);
+    let bytes_at_128 = mon.retained_bytes();
+    assert!(bytes_at_128 > initial_visible_bytes);
+
+    for seq in 65..129u64 {
+        mon.observe_encoded_parts(t(base, seq * 1_000), seq, FrameOutcome::Drawn, Some(1.0), Some(0.5), None, None);
+    }
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 256);
+    let bytes_at_256 = mon.retained_bytes();
+    let export_ring_bytes = mon.export_ring_ref().unwrap().retained_bytes();
+
+    // 3. Hiding in Capture::Live releases ExportRing capacity and drops retained_bytes & gauge.
+    mon.set_visible(false);
+    assert!(!mon.is_export_ring_allocated(), "hiding in Capture::Live releases ExportRing");
+    assert_eq!(mon.export_frame_count(), 0);
+    assert_eq!(bytes_at_256 - mon.retained_bytes(), export_ring_bytes);
+
+    // Re-showing re-activates the Dormant export ring starting back at 64 slots.
+    mon.set_visible(true);
+    assert!(mon.is_export_ring_allocated());
+    assert_eq!(mon.export_ring_ref().unwrap().allocated_capacity(), 64);
+
+    // 4. Hiding while Capture::Frozen preserves ExportRing and captured frames intact.
+    mon.observe_encoded_parts(t(base, 500_000), 500, FrameOutcome::Drawn, Some(2.0), Some(0.5), None, None);
+    mon.control(Control::Freeze, t(base, 500_000));
+    mon.set_visible(false);
+    assert!(mon.is_export_ring_allocated(), "hiding while Frozen preserves ExportRing");
+    assert_eq!(mon.export_frame_count(), 1);
+}

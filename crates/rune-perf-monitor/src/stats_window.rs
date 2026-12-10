@@ -113,13 +113,47 @@ impl<'a, T> Iterator for RingIter<'a, T> {
 
 impl<T> ExactSizeIterator for RingIter<'_, T> {}
 
-#[derive(Clone, Copy, Debug, Default)]
+const NONE_NS: u32 = u32::MAX;
+const SLOT_BREACHED: u8 = 1 << 0;
+const SLOT_HAS_STAGES: u8 = 1 << 1;
+const SLOT_HAS_CACHE: u8 = 1 << 2;
+const SLOT_HAS_ALLOC: u8 = 1 << 3;
+
+#[inline]
+fn encode_opt_ns(d: Option<Duration>) -> u32 {
+    match d {
+        Some(d) => d.as_nanos().min(u128::from(NONE_NS - 1)) as u32,
+        None => NONE_NS,
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 struct StatsWindowSlot {
-    stages: Option<StageTimes>,
-    cache: Option<FrameCacheCounts>,
-    input_to_frame: Option<Duration>,
-    ui_alloc_bytes: Option<u64>,
-    breached: bool,
+    ui_alloc_bytes: u64,
+    stages: StageTimes,
+    cache: FrameCacheCounts,
+    input_to_frame_ns: u32,
+    flags: u8,
+}
+const _: () = assert!(std::mem::size_of::<StatsWindowSlot>() <= 112);
+
+impl StatsWindowSlot {
+    #[inline]
+    fn breached(self) -> bool {
+        (self.flags & SLOT_BREACHED) != 0
+    }
+    #[inline]
+    fn stages(self) -> Option<StageTimes> {
+        ((self.flags & SLOT_HAS_STAGES) != 0).then_some(self.stages)
+    }
+    #[inline]
+    fn cache(self) -> Option<FrameCacheCounts> {
+        ((self.flags & SLOT_HAS_CACHE) != 0).then_some(self.cache)
+    }
+    #[inline]
+    fn ui_alloc_bytes(self) -> Option<u64> {
+        ((self.flags & SLOT_HAS_ALLOC) != 0).then_some(self.ui_alloc_bytes)
+    }
 }
 
 /// Rolling 1,000-frame stage-attribution and cache-count window locked in step with
@@ -161,12 +195,37 @@ impl StatsWindow {
         ui_alloc_bytes: Option<u64>,
         breached: bool,
     ) {
+        let mut flags = 0u8;
+        if breached {
+            flags |= SLOT_BREACHED;
+        }
+        let stages = match stages {
+            Some(s) => {
+                flags |= SLOT_HAS_STAGES;
+                s
+            }
+            None => StageTimes::default(),
+        };
+        let cache = match cache {
+            Some(c) => {
+                flags |= SLOT_HAS_CACHE;
+                c
+            }
+            None => FrameCacheCounts::default(),
+        };
+        let ui_alloc_bytes = match ui_alloc_bytes {
+            Some(b) => {
+                flags |= SLOT_HAS_ALLOC;
+                b
+            }
+            None => 0,
+        };
         let next = StatsWindowSlot {
+            ui_alloc_bytes,
             stages,
             cache,
-            input_to_frame,
-            ui_alloc_bytes,
-            breached,
+            input_to_frame_ns: encode_opt_ns(input_to_frame),
+            flags,
         };
         if self.slots.len() < LATENCY_WINDOW {
             if self.slots.len() == self.slots.capacity() {
@@ -205,7 +264,7 @@ impl StatsWindow {
     }
 
     fn add_slot(&mut self, slot: StatsWindowSlot) {
-        if let Some(c) = slot.cache {
+        if let Some(c) = slot.cache() {
             self.cache_summary.memo = self.cache_summary.memo.saturating_add(CacheCounts::new(
                 u64::from(c.memo_hits),
                 u64::from(c.memo_misses),
@@ -215,24 +274,24 @@ impl StatsWindow {
                 u64::from(c.paint_misses),
             ));
         }
-        if let Some(bytes) = slot.ui_alloc_bytes {
+        if let Some(bytes) = slot.ui_alloc_bytes() {
             self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_add(u128::from(bytes));
             self.alloc_count += 1;
         }
-        let Some(times) = slot.stages else { return };
+        let Some(times) = slot.stages() else { return };
         self.eligible_count += 1;
-        for (i, d) in times.known_slice().iter().enumerate() {
-            let ns = d.as_nanos();
+        for (i, &ns) in times.known_ns().iter().enumerate() {
+            let ns = u128::from(ns);
             self.sum_known_ns[i] = self.sum_known_ns[i].saturating_add(ns);
-            if slot.breached {
+            if slot.breached() {
                 self.breach_known_ns[i] = self.breach_known_ns[i].saturating_add(ns);
             }
         }
-        self.sum_other_ns = self.sum_other_ns.saturating_add(times.other().as_nanos());
+        self.sum_other_ns = self.sum_other_ns.saturating_add(u128::from(times.other_ns()));
     }
 
     fn sub_slot(&mut self, slot: StatsWindowSlot) {
-        if let Some(c) = slot.cache {
+        if let Some(c) = slot.cache() {
             self.cache_summary.memo = self.cache_summary.memo.saturating_sub(CacheCounts::new(
                 u64::from(c.memo_hits),
                 u64::from(c.memo_misses),
@@ -242,20 +301,20 @@ impl StatsWindow {
                 u64::from(c.paint_misses),
             ));
         }
-        if let Some(bytes) = slot.ui_alloc_bytes {
+        if let Some(bytes) = slot.ui_alloc_bytes() {
             self.alloc_sum_bytes = self.alloc_sum_bytes.saturating_sub(u128::from(bytes));
             self.alloc_count = self.alloc_count.saturating_sub(1);
         }
-        let Some(times) = slot.stages else { return };
+        let Some(times) = slot.stages() else { return };
         self.eligible_count = self.eligible_count.saturating_sub(1);
-        for (i, d) in times.known_slice().iter().enumerate() {
-            let ns = d.as_nanos();
+        for (i, &ns) in times.known_ns().iter().enumerate() {
+            let ns = u128::from(ns);
             self.sum_known_ns[i] = self.sum_known_ns[i].saturating_sub(ns);
-            if slot.breached {
+            if slot.breached() {
                 self.breach_known_ns[i] = self.breach_known_ns[i].saturating_sub(ns);
             }
         }
-        self.sum_other_ns = self.sum_other_ns.saturating_sub(times.other().as_nanos());
+        self.sum_other_ns = self.sum_other_ns.saturating_sub(u128::from(times.other_ns()));
     }
 
     pub(crate) fn mean_alloc_bytes(&self) -> Option<f64> {
@@ -266,19 +325,24 @@ impl StatsWindow {
         let count = self
             .slots
             .iter()
-            .filter(|s| s.input_to_frame.is_some())
+            .filter(|s| s.input_to_frame_ns != NONE_NS)
             .count();
         if count == 0 {
             return None;
         }
         let mut vals = Vec::with_capacity(count);
-        vals.extend(self.slots.iter().filter_map(|s| s.input_to_frame));
+        vals.extend(
+            self.slots
+                .iter()
+                .map(|s| s.input_to_frame_ns)
+                .filter(|&ns| ns != NONE_NS),
+        );
         let idx = Quantile::P95
             .rank(vals.len())
             .saturating_sub(1)
             .min(vals.len() - 1);
         let (_, &mut p95, _) = vals.select_nth_unstable(idx);
-        Some(p95)
+        Some(Duration::from_nanos(u64::from(p95)))
     }
 
     pub(crate) fn mean_stages(&self) -> Option<StageTimes> {
