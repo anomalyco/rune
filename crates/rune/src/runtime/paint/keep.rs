@@ -127,7 +127,7 @@ pub(in crate::runtime) struct PaintKeep {
     /// Live nodes whose link hover/press/focus state was active on the previous paint.
     prev_link_nodes: [Option<NodeId>; 2],
     /// This paint copies what it can, and records what it paints (Pass 0 when raised/lifted exist).
-    on: bool,
+    pub(in crate::runtime::paint) on: bool,
     pub(in crate::runtime::paint) recording: bool,
     has_lifted: bool,
     pub(in crate::runtime::paint) in_lifted: bool,
