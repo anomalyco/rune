@@ -28,13 +28,13 @@ const FADE: [f64; 13] = [1.0, 0.987, 0.934, 0.812, 0.599, 0.384, 0.238, 0.143, 0
 pub(super) const DEFAULT_FPS: f32 = rune_motion::AnimRate::DEFAULT_ICON_FPS;
 
 pub(super) fn dots() -> &'static [DotCycleDot] {
-    static DOTS: OnceLock<Vec<DotCycleDot>> = OnceLock::new();
+    static DOTS: OnceLock<Box<[DotCycleDot]>> = OnceLock::new();
     DOTS.get_or_init(layout)
 }
 
 type Stops = Vec<(f64, f64)>;
 
-fn layout() -> Vec<DotCycleDot> {
+fn layout() -> Box<[DotCycleDot]> {
     let trail = trail();
     let cells: Vec<(i32, i32)> = (0..SPAN * SPAN).map(|i| (i % SPAN - (SPAN - 1) / 2, i / SPAN - (SPAN - 1) / 2)).collect();
     let steady = |c: (i32, i32)| c == (0, 0);
@@ -46,9 +46,16 @@ fn layout() -> Vec<DotCycleDot> {
             if steady(c) {
                 return None;
             }
-            let others: Vec<f64> = cells.iter().filter(|&&o| o != c && !steady(o) && ring(o) == ring(c)).map(|&o| angle(o)).collect();
-            let behind = others.iter().map(|&o| frac(angle(c) - o)).fold(f64::INFINITY, f64::min);
-            let ahead = others.iter().map(|&o| frac(o - angle(c))).fold(f64::INFINITY, f64::min);
+            let c_angle = angle(c);
+            let c_ring = ring(c);
+            let (mut behind, mut ahead) = (f64::INFINITY, f64::INFINITY);
+            for &o in &cells {
+                if o != c && !steady(o) && ring(o) == c_ring {
+                    let o_angle = angle(o);
+                    behind = behind.min(frac(c_angle - o_angle));
+                    ahead = ahead.min(frac(o_angle - c_angle));
+                }
+            }
             Some((round(behind), round(ahead)))
         })
         .collect();
@@ -91,7 +98,8 @@ fn layout() -> Vec<DotCycleDot> {
 
 /// The trail a dot leaves once the head has passed: (percent of the loop, level from 0 dim to 1 lit).
 fn trail() -> Stops {
-    let mut trail: Stops = FADE.iter().enumerate().map(|(i, &level)| (i as f64 * 4.0, round(0.55 * level))).collect();
+    let mut trail = Vec::with_capacity(FADE.len() + 1);
+    trail.extend(FADE.iter().enumerate().map(|(i, &level)| (i as f64 * 4.0, round(0.55 * level))));
     trail.push((100.0, 0.0));
     trail
 }
@@ -103,7 +111,8 @@ fn head_stops(trail: &[(f64, f64)], behind: f64, ahead: f64) -> Stops {
     let edge = 1.5;
     let off = ahead / 2.0 + edge;
     let on = 100.0 - behind / 2.0;
-    let mut stops = vec![(0.0, 1.0), (ahead / 2.0, 1.0), (off, level_at(trail, off))];
+    let mut stops = Vec::with_capacity(trail.len() + 6);
+    stops.extend([(0.0, 1.0), (ahead / 2.0, 1.0), (off, level_at(trail, off))]);
     stops.extend(trail.iter().copied().filter(|&(percent, _)| percent > off && percent < 100.0 && percent < on - edge));
     stops.extend([(on - edge, 0.0), (on, 1.0), (100.0, 1.0)]);
     stops

@@ -146,7 +146,7 @@ const PLOT_WIDTH_EPS: f32 = 0.5;
 const MAX_STRIDE_PROBES: usize = 64;
 
 #[derive(Default)]
-pub(crate) struct PlotWidths(HashMap<String, f32>);
+pub(crate) struct PlotWidths(HashMap<Box<str>, f32>);
 
 impl PlotWidths {
     fn rest(&mut self, _commit_gen: u64) {
@@ -172,7 +172,7 @@ impl PlotWidths {
         if self.0.len() >= MAX_PLOT_WIDTHS {
             self.0.clear();
         }
-        self.0.insert(key.to_owned(), width);
+        self.0.insert(key.into(), width);
         true
     }
 }
@@ -225,27 +225,28 @@ fn try_x_label_stride(
     stride: usize,
     gap: f32,
     cap: usize,
-) -> Option<Vec<PlacedLabel>> {
-    let mut placed = Vec::with_capacity(cap.min(widths.len().div_ceil(stride.max(1))));
+    placed: &mut Vec<PlacedLabel>,
+) -> bool {
+    placed.clear();
     let mut prev_end: Option<f32> = None;
     for i in (0..widths.len()).step_by(stride.max(1)) {
         let Some(w) = widths[i] else { continue };
         let (align, span) = x_label_span(i, bands, w, plot_width);
         if let Some(end) = prev_end {
             if span[0] < end + gap - 1e-3 {
-                return None;
+                return false;
             }
             if i + 1 < bands && span[1] > plot_width + 0.5 {
-                return None;
+                return false;
             }
         }
-        placed.push(PlacedLabel { index: i, align });
-        if placed.len() > cap {
-            return None;
+        if placed.len() >= cap {
+            return false;
         }
+        placed.push(PlacedLabel { index: i, align });
         prev_end = Some(span[1]);
     }
-    Some(placed)
+    true
 }
 
 /// Picks non-overlapping x-axis labels in ascending band order for `plot_width`.
@@ -313,11 +314,12 @@ pub(crate) fn plan_x_labels(
     let mut stride = start_stride;
     let mut probes = 0usize;
     let mut chosen_stride = bands;
-    let mut placed = Vec::new();
+    let mut placed = Vec::with_capacity(cap.min(widths.len().div_ceil(start_stride.max(1))));
+    let mut found = false;
     while stride <= bands {
-        if let Some(found) = try_x_label_stride(bands, widths, pw, stride, gap, cap) {
+        if try_x_label_stride(bands, widths, pw, stride, gap, cap, &mut placed) {
             chosen_stride = stride;
-            placed = found;
+            found = true;
             break;
         }
         probes += 1;
@@ -337,6 +339,9 @@ pub(crate) fn plan_x_labels(
         }
     }
 
+    if !found {
+        placed.clear();
+    }
     if placed.is_empty() {
         placed.push(PlacedLabel { index: first, align: first_align });
     }
