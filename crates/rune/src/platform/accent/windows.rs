@@ -135,7 +135,9 @@ impl AccentCache {
 #[cfg(all(target_os = "windows", test))]
 pub(super) use live::read;
 #[cfg(target_os = "windows")]
-pub(super) use live::{attach_ui_settings, current, follow, refresh, reread};
+pub(crate) use live::attach_ui_settings;
+#[cfg(target_os = "windows")]
+pub(super) use live::{current, follow, refresh, reread};
 
 #[cfg(target_os = "windows")]
 mod live {
@@ -207,7 +209,7 @@ mod live {
         crate::platform::win32::winrt::ensure_ui_settings_watch();
     }
 
-    pub(in super::super) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
+    pub(crate) fn attach_ui_settings(settings: &windows::UI::ViewManagement::UISettings) {
         use windows::Foundation::TypedEventHandler;
         use windows::UI::ViewManagement::UISettings;
         use windows::core::IInspectable;
