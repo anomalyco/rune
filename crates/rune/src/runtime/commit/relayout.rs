@@ -9,6 +9,32 @@
 
 use super::*;
 
+mod spans;
+pub(super) use spans::pixel_aspects_unchanged;
+use spans::build_relayout_spans;
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline]
+pub(super) fn reset_taffy_visits(taffy: &mut LayoutEngine) {
+    taffy.reset_computed_nodes();
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline]
+pub(super) fn reset_taffy_visits(_taffy: &mut LayoutEngine) {}
+
+#[cfg(not(feature = "baseline-taffy"))]
+#[inline]
+pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
+    taffy.total_computed_nodes()
+}
+
+#[cfg(feature = "baseline-taffy")]
+#[inline]
+pub(super) fn taffy_visits(taffy: &LayoutEngine) -> usize {
+    taffy.last_computed_nodes()
+}
+
 /// What tells a resize whether the last commit's tree still holds.
 #[derive(Default)]
 pub(in crate::runtime) struct Reuse {
@@ -27,6 +53,10 @@ pub(in crate::runtime) struct Reuse {
     /// Authored unclamped styles of `anchored_fit` overlays clamped on the last commit, keyed by
     /// node index; empty when no overlay was clamped.
     pub(in crate::runtime) above_fit_styles: Vec<(usize, CompactStyle)>,
+    #[cfg(test)]
+    pub(in crate::runtime) force_full_remount_solve: bool,
+    #[cfg(test)]
+    pub(in crate::runtime) inject_mid_pass_epoch_bump: bool,
 }
 
 impl CommitState {
@@ -150,9 +180,44 @@ impl RuntimeCore {
         self.commit_kind_with_blocker(tx).0
     }
 
+    fn remount_has_spine_motion(&self) -> bool {
+        if self.scene.store().active_len() == 0 {
+            return false;
+        }
+        if self.commit.virtuals.len() != 1 {
+            return true;
+        }
+        let Some(v) = self.commit.virtuals.values().next() else {
+            return false;
+        };
+        let Some(&scroll_id) = self.tree.path_ids.get(v.scroll_path.as_str()) else {
+            return true;
+        };
+        let Some(&scroll_idx) = self.tree.node_index.get(&scroll_id) else {
+            return true;
+        };
+        let mut cur = Some(scroll_idx);
+        let mut steps = 0usize;
+        while let Some(idx) = cur {
+            let Some(n) = self.tree.nodes.get(idx) else {
+                return true;
+            };
+            if self.scene.store().is_node_animating(n.id) {
+                return true;
+            }
+            steps += 1;
+            if steps > self.tree.nodes.len() {
+                return true;
+            }
+            cur = n.parent();
+        }
+        false
+    }
+
     /// Measures a commit: lays the last tree out again when only the viewport changed since it
     /// was built, remounts virtual rows alone when only their window moved, else runs the view.
     pub(in crate::runtime) fn measure_commit(&mut self, app: &dyn ViewDriver, tx: &Tx) -> Measured {
+        self.stats.reset_layout_pass();
         let (kind, blocker) = self.commit_kind_with_blocker(tx);
         #[cfg(debug_assertions)]
         if kind == CommitKind::Rebuild
@@ -191,12 +256,30 @@ impl RuntimeCore {
             let window_size_read = self.commit.reuse.window_size_read;
             let edr_headroom_read = self.host.edr_headroom_read;
             let selection = self.selection_by_path();
+            let boundary_env = commit::remount::RemountBoundaryEnv {
+                has_active_selection: !selection.is_empty(),
+                has_focus_or_ime_pending: self.kbd.focus_request.is_some()
+                    || self.edit.caret_follow
+                    || self.edit.caret_follow_check.is_some()
+                    || self.edit.app_ime_owner.is_some(),
+                has_active_flights: !self.motion.flying.is_empty()
+                    || self.motion.launches().pending(),
+                has_above_fit_styles: !self.commit.reuse.above_fit_styles.is_empty(),
+                has_spine_motion: self.remount_has_spine_motion(),
+                #[cfg(test)]
+                force_full_solve: self.commit.reuse.force_full_remount_solve,
+                #[cfg(test)]
+                inject_mid_pass_epoch_bump: std::mem::replace(
+                    &mut self.commit.reuse.inject_mid_pass_epoch_bump,
+                    false,
+                ),
+            };
             let (mut m, text) = self.measurement(app, true);
             m.layout_reads = reads;
             m.caret_read = caret_read;
             m.window_size_read = window_size_read;
             m.edr_headroom_read = edr_headroom_read;
-            return match m.remount_virtuals(text) {
+            return match m.remount_virtuals(text, boundary_env) {
                 commit::remount::RemountOutcome::Measured(measured) => Measured { selection, ..measured },
                 commit::remount::RemountOutcome::Retry => {
                     self.refresh_layout_seen();
@@ -223,7 +306,14 @@ impl RuntimeCore {
             m.window_size_read = window_size_read;
             m.edr_headroom_read = edr_headroom_read;
             return match m.splice_retained(text, tx) {
-                commit::retained::SpliceOutcome::Measured(measured) => Measured { selection, ..measured },
+                commit::retained::SpliceOutcome::Measured(measured) => {
+                    self.stats.layout_total_nodes = measured.nodes.len();
+                    self.stats.layout_commit_kind = Some("retained");
+                    if self.stats.layout_solver_visits == 0 {
+                        self.stats.layout_solver_visits = self.stats.layout_nodes;
+                    }
+                    Measured { selection, ..measured }
+                }
                 commit::retained::SpliceOutcome::Fallback => {
                     self.commit.set_state_unchanged(false);
                     self.refresh_layout_seen();
@@ -347,6 +437,9 @@ impl Measurement<'_> {
         }
         // The mounted rows are the ones shown, so none was culled.
         self.virtual_culled.clear();
+        if self.committing {
+            self.stats.layout_commit_kind = Some("relayout");
+        }
         Some(Measured {
             kind: CommitKind::Relayout,
             layout,
@@ -427,6 +520,9 @@ impl Measurement<'_> {
 
     /// Lays `nodes` out from `root_id` at the viewport, places them, and lays out their text.
     pub(in crate::runtime) fn solve(&mut self, text: &mut TextSystem, mut taffy: LayoutEngine, root_id: SlotId, mut nodes: Vec<Node>, reused: &[memo_reuse::ReusedSpan]) -> (LayoutEngine, Vec<Node>, Vec<(usize, CompactStyle)>) {
+        reset_taffy_visits(&mut taffy);
+        let mut placed_nodes = 0usize;
+        let mut text_visited_nodes = 0usize;
         let scale = self.env.scale;
         let room = Size {
             width: if self.content_sizing.fits_width() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.0) },
@@ -503,15 +599,18 @@ impl Measurement<'_> {
             layout_diagnostics::collapsed_scrolls(&taffy, &nodes);
 
             self.place(&taffy, &mut nodes);
+            placed_nodes = placed_nodes.saturating_add(nodes.len());
             above_fit_styles.clear();
             if self.fit_anchored(&mut taffy, &nodes, &mut above_fit_styles) {
                 text_layout::compute_layout_with_trailing_mut(&mut taffy, root_id, room, &mut nodes, text, scale, &trailing_sizes);
                 self.place(&taffy, &mut nodes);
+                placed_nodes = placed_nodes.saturating_add(nodes.len());
             }
             debug_assert!(reused.windows(2).all(|w| w[0].new_start + w[0].len <= w[1].new_start));
             let mut span_idx = 0usize;
             for i in 0..nodes.len() {
                 let Some(spec) = nodes[i].text_spec() else { continue };
+                text_visited_nodes = text_visited_nodes.saturating_add(1);
                 let w = (taffy.box_layout(nodes[i].taffy).w - nodes[i].inset[0] - nodes[i].inset[2]).max(0.0);
                 let prev_text_epoch = nodes[i].text_epoch();
                 let epoch_stale = prev_text_epoch != text.text_epoch();
@@ -586,93 +685,13 @@ impl Measurement<'_> {
         if any_kept && self.committing {
             text.touch_kept_layouts();
         }
+        if self.committing {
+            self.stats.layout_total_nodes = nodes.len();
+            self.stats.layout_solver_visits = self.stats.layout_solver_visits.saturating_add(taffy_visits(&taffy));
+            self.stats.layout_placed_nodes = self.stats.layout_placed_nodes.saturating_add(placed_nodes);
+            self.stats.layout_text_visited_nodes = self.stats.layout_text_visited_nodes.saturating_add(text_visited_nodes);
+        }
         (taffy, nodes, above_fit_styles)
-    }
-}
-
-
-/// Whether every picture sizing a side from its pixels still has the ratio its Taffy style or
-/// measure key was built with, so a viewport resize can relayout without flattening again.
-pub(super) fn pixel_aspects_unchanged(tree: &types::TreeState) -> bool {
-    if !tree.aspect_snap.is_empty() {
-        return false;
-    }
-    if !tree.has_pixel_aspect {
-        return true;
-    }
-    tree.nodes.iter().all(|n| {
-        n.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
-            n.vis.pixels.as_ref().is_some_and(|p| flatten::pixel_ratio(p) == r)
-        })
-    })
-}
-
-/// Partitions the moved nodes of a `relayout` pass into disjoint subtree [`ReusedSpan`]s so
-/// `clear_old_nodes` skips dropping every `moved_stub` and `clean_apply_spans` skips unchanged
-/// subtrees (such as fixed-width sidebars or blocks that did not rewrap).
-fn build_relayout_spans(
-    old_nodes: &[Node],
-    nodes: &[Node],
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    path_ids: &HashMap<types::NodePath, NodeId>,
-    node_index: &NodeIndex,
-    split: &mut Vec<bool>,
-    out: &mut Vec<memo_reuse::ReusedSpan>,
-) {
-    let len = nodes.len();
-    out.clear();
-    split.clear();
-    split.resize(len, false);
-    let mark_up = |mut cur: Option<usize>, split: &mut [bool]| {
-        while let Some(p) = cur {
-            if split[p] {
-                break;
-            }
-            split[p] = true;
-            cur = nodes[p].parent();
-        }
-    };
-    for path in virtuals.keys() {
-        if let Some(&list) = path_ids.get(path.as_str()).and_then(|id| node_index.get(id))
-            && list < len
-        {
-            mark_up(Some(list), split);
-        }
-    }
-    for i in 0..len {
-        if !old_nodes[i].is_moved_stub() {
-            mark_up(Some(i), split);
-            continue;
-        }
-        let has_children = nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i));
-        let shallow = i == 0 || nodes[i].parent().is_some_and(|p| p == 0 || nodes[p].parent() == Some(0));
-        if has_children && shallow {
-            split[i] = true;
-        }
-    }
-    let mut i = 0usize;
-    while i < len {
-        if !old_nodes[i].is_moved_stub() {
-            i += 1;
-            continue;
-        }
-        let span_len = if split[i] {
-            1
-        } else {
-            let mut sub_end = i + 1;
-            while sub_end < len && nodes[sub_end].parent().is_some_and(|p| p >= i) {
-                sub_end += 1;
-            }
-            sub_end - i
-        };
-        out.push(memo_reuse::ReusedSpan {
-            new_start: i,
-            old_start: i,
-            len: span_len,
-            same_path: true,
-            moved: true,
-        });
-        i += span_len;
     }
 }
 
@@ -686,6 +705,11 @@ pub(in crate::runtime) fn lay_out_text_in_place(text: &mut TextSystem, n: &mut N
 /// width without inserting per-tick layouts or elisions into the shared commit caches.
 pub(in crate::runtime) fn lay_out_live_text_in_place(text: &mut TextSystem, n: &mut Node, scale: f32) {
     let w = (n.local.w - n.inset[0] - n.inset[2]).max(0.0);
+    lay_out_text_inner(text, n, w, scale, true);
+}
+
+/// Lays `n`'s live text out at content width `w` without shared cache insertion.
+pub(super) fn lay_out_live_text(text: &mut TextSystem, n: &mut Node, w: f32, scale: f32) {
     lay_out_text_inner(text, n, w, scale, true);
 }
 

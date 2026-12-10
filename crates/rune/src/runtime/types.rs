@@ -602,8 +602,70 @@ pub struct FrameStats {
     /// `virtual_items` windows without running `view`.
     pub remounts: u64,
     pub layout_nodes: usize,
+    /// Total live layout nodes (`nodes.len()`) in the most recent committed measurement pass.
+    pub layout_total_nodes: usize,
+    /// Taffy cache-miss solver evaluations summed across all actual solver passes in the most
+    /// recent commit (multi-pass solves, trailing/inline solves, retries, and fallbacks included).
+    pub layout_solver_visits: usize,
+    /// Nodes placed from Taffy `BoxLayout` geometry summed across all placement passes in the
+    /// most recent commit (excluding untouched exterior span carries).
+    pub layout_placed_nodes: usize,
+    /// Text-bearing nodes visited by the post-placement text-layout sweep summed across all
+    /// passes in the most recent commit (excluding untouched exterior kept text spans).
+    pub layout_text_visited_nodes: usize,
+    /// Canonical layout commit kind of the most recent committed measurement pass (`"rebuild"`,
+    /// `"relayout"`, `"remount_full"`, `"remount_bounded"`, or `"retained"`).
+    pub layout_commit_kind: Option<&'static str>,
+    /// Cumulative `CommitKind::Remount` commits solved strictly inside an eligible fixed-scrollport
+    /// `LayoutBoundary` without dirtying or solving exterior ancestors.
+    pub bounded_remounts: u64,
+    /// Remounts blocked from `LayoutBoundary` due to `!= 1` virtual-rows plan, `virtual_items`,
+    /// or sibling/nested virtual containers.
+    pub remount_blocked_multi_or_items: u64,
+    /// Remounts blocked from `LayoutBoundary` due to content-sizing windows, unsupported layout
+    /// engines, or font/image/scale epoch drift.
+    pub remount_blocked_sizing_or_epoch: u64,
+    /// Remounts blocked from `LayoutBoundary` due to a horizontal list, root scrollport, X-axis
+    /// scrolling, unclipped overflow, or non-zero scrollbar gutter.
+    pub remount_blocked_scrollport: u64,
+    /// Remounts blocked from `LayoutBoundary` due to non-invariant scrollport border-box style,
+    /// flex grow/shrink, baseline propagation, or intrinsic/grid ancestor coupling.
+    pub remount_blocked_boundary_style: u64,
+    /// Remounts blocked from `LayoutBoundary` due to sticky/pinned headers, escaping out-of-flow
+    /// descendants, anchored overlays, portals, `span_y_of`, `aspect_fit`, or trailing inline boxes.
+    pub remount_blocked_interior_hazard: u64,
+    /// Remounts blocked from `LayoutBoundary` due to layout reads, exterior anchors/`span_y_of`,
+    /// nested scrolls, active selection/IME/focus relocation, or active motion crossing the boundary.
+    pub remount_blocked_cross_boundary: u64,
+    /// Remounts whose speculative subtree solve was rejected before publish (e.g. synchronous
+    /// mid-pass font-epoch advance or boundary box drift) and fell back to a full-root solve.
+    pub remount_blocked_post_check: u64,
     pub glyphs: usize,
     pub shaped: u32,
+}
+
+impl FrameStats {
+    /// Total `CommitKind::Remount` commits that fell back to a full-root solve across all
+    /// `LayoutBoundary` blocker categories.
+    #[inline]
+    pub const fn remount_boundary_blocked_total(&self) -> u64 {
+        self.remount_blocked_multi_or_items
+            + self.remount_blocked_sizing_or_epoch
+            + self.remount_blocked_scrollport
+            + self.remount_blocked_boundary_style
+            + self.remount_blocked_interior_hazard
+            + self.remount_blocked_cross_boundary
+            + self.remount_blocked_post_check
+    }
+
+    #[inline]
+    pub(crate) fn reset_layout_pass(&mut self) {
+        self.layout_total_nodes = 0;
+        self.layout_solver_visits = 0;
+        self.layout_placed_nodes = 0;
+        self.layout_text_visited_nodes = 0;
+        self.layout_commit_kind = None;
+    }
 }
 #[cfg(test)]
 #[path = "width_hold_tests.rs"]
