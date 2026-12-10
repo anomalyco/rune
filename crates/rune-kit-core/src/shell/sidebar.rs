@@ -645,10 +645,18 @@ impl SidebarRow {
             Some(RowStatus::Unread) => Some(rune::labels::label(rune::Label::Unread)),
             _ => None,
         };
-        let said: Vec<&str> = [self.detail.as_deref(), self.badge.as_deref(), status_words.as_deref()].into_iter().flatten().collect();
+        let mut desc = String::new();
+        for (i, part) in [self.detail.as_deref(), self.badge.as_deref(), status_words.as_deref()]
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            if i > 0 { desc.push_str(", "); }
+            desc.push_str(part);
+        }
         let mut r = row()
             .label(name)
-            .description(said.join(", "))
+            .description(desc)
             .w_full()
             .h(height)
             .pl(INSET + self.depth as f32 * INDENT)

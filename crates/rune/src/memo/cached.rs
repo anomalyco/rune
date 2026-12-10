@@ -18,8 +18,14 @@ fn public_memo_id(id: &Rc<str>) -> Rc<str> {
     if !id.contains('\0') {
         return id.clone();
     }
-    let clean: Vec<&str> = id.split('/').filter(|seg| !seg.starts_with('\0')).collect();
-    clean.join("/").into()
+    let mut out = String::with_capacity(id.len());
+    for (i, seg) in id.split('/').filter(|seg| !seg.starts_with('\0')).enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out.into()
 }
 
 #[inline]

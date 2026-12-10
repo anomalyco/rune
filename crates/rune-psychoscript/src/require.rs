@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fmt;
 use std::rc::{Rc, Weak};
 
 use crate::bridge::{HostCtx, Key, Val, ValHandle};
@@ -280,10 +281,15 @@ impl ModuleLoader {
             return Err(ctx.error(&format!("no module {path}")));
         };
 
-        if self.loading.borrow().iter().any(|p| p == path) {
-            let mut chain = self.loading.borrow().clone();
-            chain.push(path.to_owned());
-            return Err(ctx.error(&format!("require cycle: {}", chain.join(" -> "))));
+        let cycle_msg = {
+            let loading = self.loading.borrow();
+            loading
+                .iter()
+                .any(|p| p == path)
+                .then(|| format!("require cycle: {}", CycleChain(loading.as_slice(), path)))
+        };
+        if let Some(msg) = cycle_msg {
+            return Err(ctx.error(&msg));
         }
 
         let compiled_mod = match module.get_or_compile() {
@@ -347,6 +353,18 @@ fn eval_json(ctx: &mut HostCtx<'_>, json_text: &str, path: &str) -> Result<Val, 
         let msg = ctx.format_val(e);
         ctx.error(&format!("{path}: {msg}"))
     })
+}
+
+struct CycleChain<'a>(&'a [String], &'a str);
+
+impl fmt::Display for CycleChain<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for entry in self.0 {
+            f.write_str(entry)?;
+            f.write_str(" -> ")?;
+        }
+        f.write_str(self.1)
+    }
 }
 
 fn parent_dir(path: &str) -> &str {

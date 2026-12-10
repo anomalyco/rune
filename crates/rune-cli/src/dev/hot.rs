@@ -1,6 +1,7 @@
 //! Guarded live hot-patching loop powered by Dioxus CLI (`dx`) and the embedded AST guard.
 
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::io::IsTerminal;
 use std::path::Path;
 use std::process::Command;
@@ -19,6 +20,20 @@ use crate::dev::state::DevStateHandoff;
 use crate::glob;
 use crate::guard::{self, GuardOutcome};
 use crate::watch::{FileCache, Snapshot, diff_snapshots, scan_sources};
+
+struct Csv<'a, T>(&'a [T]);
+
+impl<T: fmt::Display> fmt::Display for Csv<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, item) in self.0.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            fmt::Display::fmt(item, f)?;
+        }
+        Ok(())
+    }
+}
 
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
 const HOT_PROFILE_NAME: &str = "rune-hot";
@@ -110,23 +125,23 @@ pub fn classify_change(
         names.extend(diff.removed);
         names.sort_unstable();
         return Some(ChangeDecision::Restart {
-            reason: format!("files added/removed: {}", names.join(", ")),
+            reason: format!("files added/removed: {}", Csv(names.as_slice())),
         });
     }
 
     let prefix = format!("{}/", crate_key.trim_end_matches('/'));
-    let mut non_patchable = Vec::new();
+    let mut non_patchable: Vec<&str> = Vec::new();
     for key in &diff.modified {
         let is_patchable = key.strip_prefix(&prefix).is_some_and(|rel| {
             rel.ends_with(".rs") && glob::matches_any(rel, patch_globs)
         });
         if !is_patchable {
-            non_patchable.push(key.clone());
+            non_patchable.push(key.as_str());
         }
     }
     if !non_patchable.is_empty() {
         return Some(ChangeDecision::Restart {
-            reason: format!("outside --patch globs: {}", non_patchable.join(", ")),
+            reason: format!("outside --patch globs: {}", Csv(non_patchable.as_slice())),
         });
     }
 
@@ -228,7 +243,7 @@ pub fn format_hot_banner(cfg: &ResolvedDevConfig, interactive: bool, is_tty: boo
         cfg.package,
         cfg.port,
         interactive_status,
-        cfg.patch.join(", ")
+        Csv(cfg.patch.as_slice())
     )
 }
 
@@ -516,7 +531,7 @@ where
                     // When dx's interactive TUI owns the alternate screen, dx displays the live
                     // hot-patch result itself; writing directly to stdout would corrupt the TUI.
                     if !interactive {
-                        println!("rune dev: patched {}", files.join(", "));
+                        println!("rune dev: patched {}", Csv(files.as_slice()));
                     }
                 }
                 ChangeDecision::WaitForSyntax { file, error } => {

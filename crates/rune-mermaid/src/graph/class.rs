@@ -274,17 +274,19 @@ impl Parser {
         let from = self.ensure_class(&left_id)?;
         let to = self.ensure_class(&right_id)?;
         self.budget()?;
-        let mut parts = Vec::new();
-        if let Some(lc) = left_card.filter(|c| !c.is_empty()) {
-            parts.push(lc);
+        let mut label: Option<String> = None;
+        for part in [left_card, label_part, right_card].into_iter().flatten() {
+            if part.is_empty() {
+                continue;
+            }
+            match &mut label {
+                None => label = Some(part),
+                Some(buf) => {
+                    buf.push_str(" · ");
+                    buf.push_str(&part);
+                }
+            }
         }
-        if let Some(lbl) = label_part.filter(|c| !c.is_empty()) {
-            parts.push(lbl);
-        }
-        if let Some(rc) = right_card.filter(|c| !c.is_empty()) {
-            parts.push(rc);
-        }
-        let label = (!parts.is_empty()).then(|| parts.join(" · "));
         // Inheritance `<|--` puts the base class at the top and the derived class below it.
         let (from, to, start, end) = if start_h == Head::OpenTriangle && end_h == Head::None {
             (from, to, start_h, end_h)

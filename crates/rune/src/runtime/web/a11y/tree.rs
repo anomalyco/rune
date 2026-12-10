@@ -84,7 +84,7 @@ impl RuntimeCore {
     }
 
     fn descendant_label_with_mask(&self, root: usize, end: usize, mask: Option<&crate::a11y::node::A11yModalMask>) -> String {
-        let mut parts = Vec::new();
+        let mut out = String::new();
         let mut j = root;
         while j < end {
             let n = &self.tree.nodes[j];
@@ -102,18 +102,27 @@ impl RuntimeCore {
                 j = if j > root { self.subtree_end(j).min(end) } else { j + 1 };
                 continue;
             }
-            if let Some(lbl) = n.label.as_deref().filter(|s| !s.trim().is_empty()) {
-                parts.push(lbl.trim().to_owned());
+            if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(lbl);
                 j += 1;
                 continue;
             }
             if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
                 let s = clean_slice(spec, 0, spec.content_str().len());
-                if !s.trim().is_empty() { parts.push(s.trim().to_owned()); }
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(trimmed);
+                }
             }
             j += 1;
         }
-        parts.join(" ")
+        out
     }
 
     /// Node `i`'s drawn box in the mirror's coordinates (CSS pixels): the band's, plus where the
