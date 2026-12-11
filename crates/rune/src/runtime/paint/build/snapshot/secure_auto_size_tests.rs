@@ -10,8 +10,8 @@ use super::secure_redaction_tests::{
 use crate::edit::MULTILINE_SECURE_MASK;
 use crate::text::{FontConfig, TextSystem};
 use crate::{
-    Color, Cx, El, Env, FrameSnapshot, PaintCommand, Runtime, TextEdit, TextStyle, col, row, text,
-    text_input,
+    Color, Cx, El, Env, FrameSnapshot, GrowthSpec, PaintCommand, Runtime, TextEdit, TextStyle, col,
+    row, text, text_input,
 };
 
 fn inter_ts() -> TextSystem {
@@ -442,5 +442,185 @@ fn auto_sized_revealed_secure_field_in_flex_row_hides_secret_length_from_followi
     assert_eq!(
         serde_json::to_string(&snapshot_to_json(&snap_short2)).expect("serialize short2"),
         serde_json::to_string(&snapshot_to_json(&snap_long2)).expect("serialize long2")
+    );
+}
+
+#[test]
+fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_state() {
+    const SHORT_SECRET: &str = "iii";
+    const MULTI_LONG: &str = "line-one\nline-two\nline-3!";
+
+    const STACK_BG: Color = Color::rgba(0.1, 0.12, 0.15, 1.0);
+    const ROW_BG: Color = Color::rgba(0.16, 0.19, 0.24, 1.0);
+    const FIELD_BG: Color = Color::rgba(0.2, 0.22, 0.28, 1.0);
+    const BORDER: Color = Color::rgba(0.45, 0.5, 0.6, 1.0);
+    const BADGE_BG: Color = Color::rgba(0.22, 0.45, 0.72, 1.0);
+
+    struct State {
+        multi: TextEdit,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(360.0, 240.0).child(
+            col()
+                .key("stack")
+                .w_full()
+                .gap(6.0)
+                .fill(STACK_BG)
+                .growth(GrowthSpec::default())
+                .child(
+                    col()
+                        .key("secret_row")
+                        .w_full()
+                        .fill(ROW_BG)
+                        .clip_y()
+                        .items_start()
+                        .child(
+                            text_input(&s.multi, style)
+                                .key("multi_pw")
+                                .secure()
+                                .revealed(true)
+                                .padding(6.0)
+                                .fill(FIELD_BG)
+                                .border(1.0, BORDER)
+                                .on_edit(|st: &mut State| &mut st.multi),
+                        ),
+                )
+                .child(col().key("after_row").w_full().h(24.0).fill(BADGE_BG)),
+        )
+    }
+
+    let make = |secret: &str| {
+        let multi = TextEdit::new(secret).secure().revealed(true);
+        Runtime::with_text(State { multi }, view, (360.0, 240.0), Env::new(true, 1.0), inter_ts())
+    };
+
+    let node_idx = |rt: &Runtime<State>, key: &str| {
+        rt.core()
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node with key {key:?}"))
+    };
+
+    let inh_summary = |rt: &Runtime<State>| {
+        rt.core()
+            .paint
+            .inh_scratch
+            .iter()
+            .map(|h| {
+                (
+                    h.opacity,
+                    h.paint_opacity,
+                    h.hit_opacity,
+                    h.scale,
+                    h.dx,
+                    h.dy,
+                    h.clip,
+                    h.paint_clip,
+                    h.cold,
+                    h.turn,
+                    h.rigid,
+                    h.flags,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut rt_short = make(SHORT_SECRET);
+    let mut rt_long = make(MULTI_LONG);
+
+    // 1. Run a live frame first so growth rows populate live `row_dy`/`row_h` and `inh_scratch`.
+    let _ = rt_short.frame(0.0);
+    let _ = rt_long.frame(0.0);
+
+    let stack_s = node_idx(&rt_short, "stack");
+    let stack_l = node_idx(&rt_long, "stack");
+    let row_s = node_idx(&rt_short, "secret_row");
+    let row_l = node_idx(&rt_long, "secret_row");
+
+    // Non-vacuous check: growth rows are active and live `row_h` reflects revealed multi-line height.
+    let live_row_h_s = rt_short.core().paint.row_h_at(row_s);
+    let live_row_h_l = rt_long.core().paint.row_h_at(row_l);
+    let live_stack_h_s = rt_short.core().paint.row_h_at(stack_s);
+    let live_stack_h_l = rt_long.core().paint.row_h_at(stack_l);
+    assert!(live_row_h_s >= 0.0 && live_row_h_l >= 0.0, "expected active growth row_h");
+    assert!(
+        live_row_h_l - live_row_h_s > 20.0,
+        "expected live growth row_h to differ ({live_row_h_s} vs {live_row_h_l})"
+    );
+    assert!(
+        live_stack_h_l - live_stack_h_s > 20.0,
+        "expected live growth stack row_h to differ ({live_stack_h_s} vs {live_stack_h_l})"
+    );
+    assert!(node_target_rect(&rt_long, "after_row")[1] - node_target_rect(&rt_short, "after_row")[1] > 20.0);
+
+    // Snapshot live paint buffers prior to `frame_snapshot(0.0)` to prove clean restoration.
+    let before_row_h_l = rt_long.core().paint.row_h.clone();
+    let before_row_dy_l = rt_long.core().paint.row_dy.clone();
+    let before_inh_l = inh_summary(&rt_long);
+    let before_inh_cold_len_l = rt_long.core().paint.inh_cold.len();
+    let ras_short = rt_short.core().text.atlas.rasterized();
+    let ras_long = rt_long.core().text.atlas.rasterized();
+
+    // 2. `frame_snapshot` must mask growth-row `row_h`/`row_dy` so stack, secret_row, and
+    //    after_row emit byte-for-byte identical snapshot JSON with zero new atlas writes.
+    let snap_short = rt_short.frame_snapshot(0.0).snapshot;
+    let snap_long = rt_long.frame_snapshot(0.0).snapshot;
+    assert_balanced(&snap_short);
+    assert_balanced(&snap_long);
+    assert_zero_leak(&snap_short, &[], &[SHORT_SECRET]);
+    assert_zero_leak(&snap_long, &[], &[MULTI_LONG, "line-one", "line-two", "line-3!"]);
+    assert_eq!(rt_short.core().text.atlas.rasterized(), ras_short);
+    assert_eq!(rt_long.core().text.atlas.rasterized(), ras_long);
+    assert_eq!(surface_fill_rect(&snap_short, "stack"), surface_fill_rect(&snap_long, "stack"));
+    assert_eq!(
+        surface_fill_rect(&snap_short, "secret_row"),
+        surface_fill_rect(&snap_long, "secret_row")
+    );
+    assert_eq!(
+        surface_fill_rect(&snap_short, "after_row"),
+        surface_fill_rect(&snap_long, "after_row")
+    );
+    assert_eq!(
+        serde_json::to_string(&snapshot_to_json(&snap_short)).expect("serialize growth short"),
+        serde_json::to_string(&snapshot_to_json(&snap_long)).expect("serialize growth long")
+    );
+
+    // 3. Live `inh_scratch`, `inh_cold`, `row_dy`, and `row_h` must be restored verbatim after
+    //    the scratch masked snapshot pass (non-vacuous: `secret_row`'s live clip bottom exceeds
+    //    its masked snapshot bottom by > 20pt).
+    let masked_row_rect = surface_fill_rect(&snap_long, "secret_row");
+    let masked_row_bottom = masked_row_rect[1] + masked_row_rect[3];
+    assert!(
+        rt_long.core().paint.inh_scratch[row_l].clip[3] - masked_row_bottom > 20.0,
+        "expected restored live inh_scratch clip bottom ({}) to exceed masked snapshot bottom ({masked_row_bottom})",
+        rt_long.core().paint.inh_scratch[row_l].clip[3]
+    );
+    assert_eq!(rt_long.core().paint.row_h, before_row_h_l, "live row_h must be restored");
+    assert_eq!(rt_long.core().paint.row_dy, before_row_dy_l, "live row_dy must be restored");
+    assert_eq!(inh_summary(&rt_long), before_inh_l, "live inh_scratch must be restored");
+    assert_eq!(
+        rt_long.core().paint.inh_cold.len(),
+        before_inh_cold_len_l,
+        "live inh_cold must be restored"
+    );
+
+    // 4. Mid-growth transition (active spring `row_dy`/`row_h`/`row_mask` on one runtime vs
+    //    settled on the other) must STILL produce byte-for-byte identical snapshot JSON.
+    let mut rt_growing = make(SHORT_SECRET);
+    let _ = rt_growing.frame(0.0);
+    rt_growing.update(|s, _| s.multi = TextEdit::new(MULTI_LONG).secure().revealed(true));
+    let _ = rt_growing.frame(1.0 / 60.0);
+    let _ = rt_short.frame(1.0 / 60.0);
+    let snap_settled = rt_short.frame_snapshot(0.0).snapshot;
+    let snap_growing = rt_growing.frame_snapshot(0.0).snapshot;
+    assert_balanced(&snap_growing);
+    assert_zero_leak(&snap_growing, &[], &[MULTI_LONG, "line-one", "line-two", "line-3!"]);
+    assert_eq!(
+        serde_json::to_string(&snapshot_to_json(&snap_settled)).expect("serialize settled"),
+        serde_json::to_string(&snapshot_to_json(&snap_growing)).expect("serialize growing")
     );
 }

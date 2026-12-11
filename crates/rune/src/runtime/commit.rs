@@ -148,7 +148,7 @@ pub(crate) struct CommitState {
     /// The last view's `Cx::foreground` and `Cx::focus_ring`, for rows built after it and the
     /// rings painted until the next.
     pub(crate) defaults: cx::ViewDefaults,
-    reuse: relayout::Reuse,
+    pub(in crate::runtime) reuse: relayout::Reuse,
     pub(in crate::runtime) layout: LayoutEngine,
     gauges: parked_virtuals::CommitGauges,
     pub(in crate::runtime) memo: crate::memo::MemoCache,

@@ -88,6 +88,16 @@ struct MaskedSnapshotGuard<'a> {
     core: &'a mut RuntimeCore,
     saved_geom: Vec<(MRect, [f32; 4], [f32; 4])>,
     saved_text: Vec<SavedNodeText>,
+    saved_inh: Vec<Inh>,
+    saved_inh_cold: Vec<InhCold>,
+    saved_turn_scratch: Vec<Turn>,
+    saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
+    saved_offset_snap_now: Vec<Option<[f32; 2]>>,
+    saved_row_dy: Vec<f32>,
+    saved_row_h: Vec<f32>,
+    saved_row_mask: Vec<f32>,
+    saved_row_lifts: Vec<(usize, f32)>,
+    saved_scale_frame: Option<AnotherFrame>,
     saved_drawn: Vec<[f32; 4]>,
     saved_drawn_scale: Vec<f32>,
     saved_seen: paint_state::BitVec,
@@ -125,6 +135,16 @@ impl Drop for MaskedSnapshotGuard<'_> {
                 n.set_text_epoch(saved.epoch);
             }
         }
+        self.core.paint.inh_scratch = std::mem::take(&mut self.saved_inh);
+        self.core.paint.inh_cold = std::mem::take(&mut self.saved_inh_cold);
+        self.core.paint.turn_scratch = std::mem::take(&mut self.saved_turn_scratch);
+        self.core.paint.self_origin_delta = std::mem::take(&mut self.saved_self_origin_delta);
+        self.core.paint.offset_snap_now = std::mem::take(&mut self.saved_offset_snap_now);
+        self.core.paint.row_dy = std::mem::take(&mut self.saved_row_dy);
+        self.core.paint.row_h = std::mem::take(&mut self.saved_row_h);
+        self.core.paint.row_mask = std::mem::take(&mut self.saved_row_mask);
+        self.core.paint.row_lifts = std::mem::take(&mut self.saved_row_lifts);
+        self.core.paint.scale_frame = self.saved_scale_frame;
         self.core.paint.drawn = std::mem::take(&mut self.saved_drawn);
         self.core.paint.drawn_scale = std::mem::take(&mut self.saved_drawn_scale);
         self.core.paint.seen = std::mem::take(&mut self.saved_seen);
@@ -307,6 +327,19 @@ impl RuntimeCore {
             .iter()
             .map(|n| (n.local, n.target, self.tree.tables.node_inset(n)))
             .collect();
+        let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
+        let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
+        let saved_turn_scratch = std::mem::take(&mut self.paint.turn_scratch);
+        let saved_self_origin_delta = std::mem::take(&mut self.paint.self_origin_delta);
+        let saved_offset_snap_now = std::mem::take(&mut self.paint.offset_snap_now);
+        // Clear live growth-row offsets, heights, feather masks, and fold lifts for the masked
+        // pass so revealed `.secure()` nodes inside a `.growth(...)` stack emit settled masked
+        // Taffy heights rather than live revealed `GrowTrack` heights or spring offsets.
+        let saved_row_dy = std::mem::take(&mut self.paint.row_dy);
+        let saved_row_h = std::mem::take(&mut self.paint.row_h);
+        let saved_row_mask = std::mem::take(&mut self.paint.row_mask);
+        let saved_row_lifts = std::mem::take(&mut self.paint.row_lifts);
+        let saved_scale_frame = self.paint.scale_frame.take();
         let saved_drawn = std::mem::take(&mut self.paint.drawn);
         let saved_drawn_scale = std::mem::take(&mut self.paint.drawn_scale);
         let saved_seen = std::mem::take(&mut self.paint.seen);
@@ -326,6 +359,16 @@ impl RuntimeCore {
             core: self,
             saved_geom,
             saved_text: Vec::new(),
+            saved_inh,
+            saved_inh_cold,
+            saved_turn_scratch,
+            saved_self_origin_delta,
+            saved_offset_snap_now,
+            saved_row_dy,
+            saved_row_h,
+            saved_row_mask,
+            saved_row_lifts,
+            saved_scale_frame,
             saved_drawn,
             saved_drawn_scale,
             saved_seen,
@@ -433,7 +476,16 @@ impl RuntimeCore {
                 .scene
                 .get(n.id, prop::OFFSET)
                 .map_or([0.0, 0.0], |v| [v.x, v.y]);
-            let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1]];
+            let virtual_before = n
+                .parent()
+                .filter(|&p| {
+                    let pn = &guard.core.tree.nodes[p];
+                    pn.virtual_list() && pn.growth.is_some()
+                })
+                .and_then(|p| guard.core.commit.virtuals.get(guard.core.tree.nodes[p].path.as_str()))
+                .filter(|v| v.uses_growth_rows())
+                .map_or(0.0, |v| v.scene_before() as f32);
+            let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1] - virtual_before];
             acc_off.push(off);
             let exact = rune_motion::Rect::new(
                 n.target[0] + off[0],
