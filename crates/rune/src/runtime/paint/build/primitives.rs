@@ -362,7 +362,7 @@ impl RuntimeCore {
                 });
             }
             #[cfg(not(feature = "media"))]
-            let _ = (video_clock, video_signature);
+            let _ = (now, fade_origin, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if apart && ov[3] > 0.0005 {
                 let mut under = border_paint::fill_under(Instance { fill: ov, ..ring }, false);

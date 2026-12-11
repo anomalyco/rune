@@ -11,8 +11,10 @@ use taffy::style::{
     FlexDirection as TaffyFlexDirection, FlexWrap as TaffyFlexWrap, FlexboxContainerStyle,
 };
 
+#[cfg(feature = "media")]
+use super::super::HashMap;
 use super::super::{
-    Color, HashMap, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
+    Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
     group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
 };
 

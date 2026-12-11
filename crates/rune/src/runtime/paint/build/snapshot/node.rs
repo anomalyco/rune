@@ -203,7 +203,7 @@ impl RuntimeCore {
                 self.paint.snapshot_warn("native_surface", key_arc.as_deref());
             }
             #[cfg(not(feature = "media"))]
-            let _ = (video_clock, video_signature);
+            let _ = (now, video_clock, video_signature);
             let ov = overlay.map(|c| c * o);
             if has_area && ov[3] > 0.0005
                 && let Some(rec) = self.paint.fast.snapshot.as_deref_mut()

@@ -22,10 +22,9 @@ use super::gpu_sink::{
     CapturePlan, is_hdr_encode_format, resolve_capture_plan, validate_format_and_encode,
 };
 #[cfg(feature = "media")]
-use super::hdr_encode::{HLG_PEAK_SCALE, encode_hlg_bt2020_cpu};
+use super::hdr_encode::{HLG_PEAK_SCALE, encode_hlg_bt2020_cpu, hlg_oetf};
 use super::hdr_encode::{
-    HdrEncodeUniforms, WGSL, encode_hdr_bt2020_cpu,
-    encode_pq_bt2020_cpu, hlg_oetf, sanitize_pq_params,
+    HdrEncodeUniforms, WGSL, encode_hdr_bt2020_cpu, encode_pq_bt2020_cpu, sanitize_pq_params,
 };
 
 // --- Pure unit tests (no GPU adapter required) ---
