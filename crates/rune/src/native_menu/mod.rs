@@ -61,8 +61,19 @@ pub(crate) use standard_macos::{adopt as adopt_standard_view, install as install
 #[cfg(target_os = "macos")]
 pub(crate) use key_equivalent::set_key_equivalent;
 
+/// Where a [`MenuItem`] appears in a native menu bar.
 #[derive(Clone, Debug, PartialEq, Eq)]
-enum Location { App, Named(String), Dock }
+#[non_exhaustive]
+pub enum MenuLocation {
+    /// The macOS application menu (the leftmost bold app-name menu).
+    App,
+    /// A named top-level menu (for example `"File"`, `"Edit"`, `"View"`).
+    Named(String),
+    /// The macOS Dock context menu.
+    Dock,
+}
+
+type Location = MenuLocation;
 
 /// Normalizes an explicit menu access key, rejecting control characters, whitespace, and `&`
 /// (which cannot serve as a Win32 mnemonic prefix).
@@ -77,13 +88,12 @@ struct ItemMeta {
     location: Location,
     after: Option<String>,
     equivalent: Option<Shortcut>,
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     access_key: Option<char>,
-    #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
     menu_access_key: Option<char>,
     keys_first: bool,
     enabled: bool,
     checked: bool,
+    checkable: bool,
     alternate: bool,
     replaces_about: bool,
 }
@@ -101,6 +111,7 @@ impl ItemMeta {
             keys_first: false,
             enabled: true,
             checked: false,
+            checkable: false,
             alternate: false,
             replaces_about: false,
         }
@@ -142,6 +153,21 @@ impl<S> MenuAction<S> {
             Self::Shared(f) => f(state, tx),
         }
     }
+}
+
+/// Cheaply cloneable action handle extracted from a [`MenuItem`] via [`MenuItem::action`].
+///
+/// Allows in-window menu bars (such as `rune_kit::Menubar::from_menu_items`) to invoke the exact
+/// same callback as a native menu pick without duplicating handlers.
+pub struct MenuItemAction<S>(MenuAction<S>);
+
+impl<S> Clone for MenuItemAction<S> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+impl<S> MenuItemAction<S> {
+    /// Runs the menu item's action callback on `state` and `tx`.
+    pub fn call(&self, state: &mut S, tx: &mut Tx) { self.0.call(state, tx); }
 }
 
 enum ItemKind<S> {
@@ -299,12 +325,76 @@ impl<S> MenuItem<S> {
     /// item runs only if no handler takes it. Picking the item in the menu always runs it.
     pub fn keys_first(mut self) -> Self { self.meta.keys_first = true; self }
     pub fn enabled(mut self, enabled: bool) -> Self { self.meta.enabled = enabled; self }
-    pub fn checked(mut self, checked: bool) -> Self { self.meta.checked = checked; self }
+    pub fn checked(mut self, checked: bool) -> Self {
+        self.meta.checked = checked;
+        self.meta.checkable = true;
+        self
+    }
     /// macOS: the item before it in its menu shows this one in its place while the modifier this
     /// one's key equivalent adds is held (Option, mostly), as AppKit's Close All stands behind
     /// Close Window. Give it the same key with that modifier more. Elsewhere it is an item like
     /// any other.
     pub fn alternate(mut self) -> Self { self.meta.alternate = true; self }
+
+    /// The item's identifier (defaults to its title unless overridden with [`Self::id`]).
+    pub fn id(&self) -> &str { &self.meta.id }
+    /// The item's display title (empty for separators).
+    pub fn title(&self) -> &str { &self.meta.title }
+    /// Where this item is placed in the menu bar ([`MenuLocation::App`] by default).
+    pub fn location(&self) -> &MenuLocation { &self.meta.location }
+    /// Anchor id set via [`Self::after`], if any.
+    pub fn after_anchor(&self) -> Option<&str> { self.meta.after.as_deref() }
+    /// Keyboard shortcut set via [`Self::key_equivalent`], if any.
+    pub fn key_equivalent_shortcut(&self) -> Option<&Shortcut> { self.meta.equivalent.as_ref() }
+    /// Explicit item mnemonic access key set via [`Self::access_key`], if any.
+    pub fn access_key_char(&self) -> Option<char> { self.meta.access_key }
+    /// Explicit top-level menu mnemonic access key set via [`Self::menu_access_key`], if any.
+    pub fn menu_access_key_char(&self) -> Option<char> { self.meta.menu_access_key }
+    /// Whether [`Self::keys_first`] was enabled on this item.
+    pub fn is_keys_first(&self) -> bool { self.meta.keys_first }
+    /// Whether this item or submenu is enabled.
+    pub fn is_enabled(&self) -> bool { self.meta.enabled }
+    /// Whether this item currently shows a checkmark.
+    pub fn is_checked(&self) -> bool { self.meta.checked }
+    /// Explicit checkbox state set with [`Self::checked`], or `None` for non-checkable items.
+    pub fn checked_state(&self) -> Option<bool> { self.meta.checkable.then_some(self.meta.checked) }
+    /// Whether [`Self::alternate`] was set on this item.
+    pub fn is_alternate(&self) -> bool { self.meta.alternate }
+    /// Whether this item was constructed with [`Self::about`].
+    pub fn is_about(&self) -> bool { self.meta.replaces_about }
+    /// Whether this entry is a separator line ([`Self::separator`]).
+    pub fn is_separator(&self) -> bool { matches!(self.kind, ItemKind::Separator) }
+    /// Whether this entry is a submenu ([`Self::submenu`]).
+    pub fn is_submenu(&self) -> bool { matches!(self.kind, ItemKind::Submenu(_)) }
+    /// Child entries when this item is a submenu, or `None` for actions and separators.
+    pub fn children(&self) -> Option<&[MenuItem<S>]> {
+        match &self.kind {
+            ItemKind::Submenu(children) => Some(children.as_slice()),
+            ItemKind::Action(_) | ItemKind::Separator => None,
+        }
+    }
+    /// Clones this item's action handle when it is an action item, or `None` for separators and
+    /// submenus.
+    pub fn action(&self) -> Option<MenuItemAction<S>> {
+        match &self.kind {
+            ItemKind::Action(action) => Some(MenuItemAction(action.clone())),
+            ItemKind::Separator | ItemKind::Submenu(_) => None,
+        }
+    }
+    /// Runs this item's action on `state` and `tx` when it is an enabled action item.
+    /// Returns `true` if the action ran, or `false` for disabled items, separators, and submenus.
+    pub fn invoke(&self, state: &mut S, tx: &mut Tx) -> bool {
+        if !self.meta.enabled {
+            return false;
+        }
+        match &self.kind {
+            ItemKind::Action(action) => {
+                action.call(state, tx);
+                true
+            }
+            ItemKind::Separator | ItemKind::Submenu(_) => false,
+        }
+    }
 
     /// Splits the tree into a non-generic `Description` and pre-order leaf actions matching
     /// [`walk_leaves`].

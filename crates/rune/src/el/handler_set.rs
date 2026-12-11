@@ -151,6 +151,10 @@ pub(crate) struct HandlersRare {
     pub key_layer_up: Option<InputKeyFn>,
     /// `El::on_menu_bar_key`: lone-Alt tap, plain `F10`, and `Alt+<char>` mnemonic activator.
     pub menu_bar_key: Option<InputKeyFn>,
+    /// `El::on_menu_shortcut`: eager window-wide menu shortcut handler (non-`keys_first`).
+    pub menu_shortcut: Option<InputKeyFn>,
+    /// `El::on_menu_shortcut_fallback`: fallback window-wide menu shortcut handler (`keys_first`).
+    pub menu_shortcut_fallback: Option<InputKeyFn>,
     pub on_double_press: Option<PressFn>,
     /// `El::on_middle_press`.
     pub on_middle_press: Option<PressFn>,
@@ -422,6 +426,8 @@ impl Empty for HandlersRare {
         key_layer: None,
         key_layer_up: None,
         menu_bar_key: None,
+        menu_shortcut: None,
+        menu_shortcut_fallback: None,
         on_double_press: None,
         on_middle_press: None,
         modified_presses: None,

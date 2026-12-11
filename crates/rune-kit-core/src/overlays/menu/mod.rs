@@ -31,8 +31,7 @@ mod press_tests;
 mod tests;
 
 pub use item::MenuItem;
-pub use menubar::Menubar;
-pub use menubar::MenubarMenu;
+pub use menubar::{Menubar, MenubarMenu, MenubarState, native_menu_bar};
 
 use rune::{Color, El, Key, KeyEvent, PointerPress, Tx, col, el, row, text};
 

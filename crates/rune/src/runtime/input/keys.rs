@@ -129,6 +129,7 @@ impl RuntimeCore {
             self.cancel_pending_keymap();
             return Handled;
         }
+        if !repeat && !composing && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, false) { self.cancel_pending_keymap(); return Handled; }
         let active_layer = self.active_key_layer();
         let layer_scope = active_layer.filter(|&l| self.focus_inside_layer(l));
         if let Some(layer) = active_layer && layer_scope.is_none() && self.run_key_layer(app, layer, ev, one) {
@@ -367,6 +368,7 @@ impl RuntimeCore {
             if self.has_secure_focus() { log_event!(self, "key [redacted]"); } else { log_event!(self, "key {:?}", ev.key); }
             return Handled;
         }
+        if !repeat && !self.composing(app) && !app.playground_typing() && self.dispatch_menu_shortcut(app, ev, one, true) { return Handled; }
         one.physical_key = None;
         if ev.edit_command_on(key_platform) == Some('v') && self.app_paste_handler().is_some() {
             self.queue_paste_request(None);

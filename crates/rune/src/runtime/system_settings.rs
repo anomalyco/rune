@@ -103,6 +103,7 @@ impl window_requests::HostState {
         set_titlebar_inset(f32) => titlebar_inset;
         set_maximized(bool) => maximized;
         set_full_screen(bool) => full_screen;
+        set_has_native_menubar(bool) => has_native_menubar;
         set_window_backdrop(crate::WindowBackdrop) => window_backdrop;
         set_window_backdrop_supported_mask(u8) => window_backdrop_supported;
         set_renderer_kind(crate::RendererKind) => renderer_kind;
@@ -380,6 +381,8 @@ impl RuntimeCore {
         /// and Linux it updates from confirmed OS window state; on web it updates from
         /// `fullscreenchange`. A change re-runs the view and its memos.
         pub fn set_full_screen(full_screen: bool);
+        /// What [`Cx::has_native_menubar`] reports; a change re-runs the view and its memos.
+        pub fn set_has_native_menubar(has_native_menubar: bool);
         /// What [`Cx::window_backdrop`] reports. Native hosts set it only after the OS confirms the
         /// backdrop is active; a change re-runs the view and its memos.
         pub fn set_window_backdrop(backdrop: crate::WindowBackdrop);

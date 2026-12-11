@@ -248,6 +248,8 @@ pub use overlays::menu::MenuEntry;
 pub use overlays::menu::MenuItem;
 pub use overlays::menu::Menubar;
 pub use overlays::menu::MenubarMenu;
+pub use overlays::menu::MenubarState;
+pub use overlays::menu::native_menu_bar;
 pub use overlays::menu::context_menu;
 pub use overlays::overlay::Placement;
 pub use overlays::overlay::Popover;

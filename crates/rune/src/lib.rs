@@ -213,7 +213,9 @@ pub use memo::{
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
-pub use native_menu::{AboutPanel, MenuError, MenuItem, StandardEditAction};
+pub use native_menu::{
+    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};

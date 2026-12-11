@@ -562,7 +562,10 @@ impl Host {
         }
         self.reset_frame_presented();
         #[cfg(target_os = "windows")]
-        self.menus.detach_window();
+        {
+            self.menus.detach_window();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
         self.win = None;
         #[cfg(target_os = "macos")]
         self.app.rt_mut().paint.set_native_materials(false);

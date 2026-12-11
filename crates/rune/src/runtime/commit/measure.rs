@@ -207,6 +207,7 @@ impl Measurement<'_> {
             chrome: self.chrome,
             maximized: self.maximized,
             full_screen: self.full_screen,
+            has_native_menubar: self.has_native_menubar,
             keep_awake: self.keep_awake,
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
@@ -438,7 +439,8 @@ impl Measurement<'_> {
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
             | (u32::from(self.window_backdrop_supported) << 25)
-            | (u32::from(self.pointer_mode.to_u8()) << 26);
+            | (u32::from(self.pointer_mode.to_u8()) << 26)
+            | (u32::from(self.has_native_menubar) << 31);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 

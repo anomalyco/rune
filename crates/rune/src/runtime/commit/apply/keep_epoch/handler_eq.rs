@@ -181,7 +181,7 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
         on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck,
-        on_spellcheck_languages, modal, on_escape, on_back_gesture, key_layer, key_layer_up, menu_bar_key, on_double_press,
+        on_spellcheck_languages, modal, on_escape, on_back_gesture, key_layer, key_layer_up, menu_bar_key, menu_shortcut, menu_shortcut_fallback, on_double_press,
         on_middle_press, modified_presses, on_any_press, on_pressing_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
@@ -210,6 +210,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.key_layer.is_some() == key_layer.is_some()
         && a.key_layer_up.is_some() == key_layer_up.is_some()
         && a.menu_bar_key.is_some() == menu_bar_key.is_some()
+        && a.menu_shortcut.is_some() == menu_shortcut.is_some()
+        && a.menu_shortcut_fallback.is_some() == menu_shortcut_fallback.is_some()
         && a.on_double_press.is_some() == on_double_press.is_some()
         && a.on_middle_press.is_some() == on_middle_press.is_some()
         && match (&a.modified_presses, modified_presses) {

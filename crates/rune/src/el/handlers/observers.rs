@@ -185,6 +185,14 @@ impl El {
         /// allocation.
         [handlers] on_menu_bar_key_handler(handler: KeyHandler) => menu_bar_key;
 
+        /// [`El::on_menu_shortcut`] accepting a pre-erased [`KeyHandler`] without an extra `Rc`
+        /// allocation.
+        [handlers] on_menu_shortcut_handler(handler: KeyHandler) => menu_shortcut;
+
+        /// [`El::on_menu_shortcut_fallback`] accepting a pre-erased [`KeyHandler`] without an
+        /// extra `Rc` allocation.
+        [handlers] on_menu_shortcut_fallback_handler(handler: KeyHandler) => menu_shortcut_fallback;
+
         /// [`El::on_spellcheck_languages`] accepting a pre-erased [`SpellcheckLanguagesHandler`]
         /// without an extra `Rc` allocation.
         [handlers] on_spellcheck_languages_handler(handler: SpellcheckLanguagesHandler) => on_spellcheck_languages;
@@ -295,6 +303,29 @@ impl El {
         f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
     ) -> Self {
         self.on_menu_bar_key_handler(KeyHandler::new(f))
+    }
+
+    /// Receives window-wide menu shortcut key presses (non-`keys_first` `MenuItem::key_equivalent`)
+    /// when this element is mounted and reachable (not inert or behind an active modal), ahead of
+    /// focused controls, text fields, and `App::on_key`. Ignored on key repeat and during IME
+    /// composition. Unlike [`El::key_layer`], this never scopes `Tab` or blocks popups.
+    #[inline]
+    pub fn on_menu_shortcut<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_menu_shortcut_handler(KeyHandler::new(f))
+    }
+
+    /// Receives window-wide fallback menu shortcut key presses (`MenuItem::keys_first`) when this
+    /// element is mounted and reachable and no focused control, text field, modal, keymap, or
+    /// `App::on_key` consumed the press. Ignored on key repeat and during IME composition.
+    #[inline]
+    pub fn on_menu_shortcut_fallback<S: 'static>(
+        self,
+        f: impl Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static,
+    ) -> Self {
+        self.on_menu_shortcut_fallback_handler(KeyHandler::new(f))
     }
 
     /// [`El::on_gesture_arena`] accepting a pre-erased [`GestureArenaHandler`] without an extra

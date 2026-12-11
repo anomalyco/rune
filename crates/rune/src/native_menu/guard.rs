@@ -194,6 +194,12 @@ impl MenuGuard {
         self.placed = Placed::Fresh;
     }
 
+    /// Whether a Win32 native menu bar is currently attached to this window.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn has_attached_window(&self) -> bool {
+        self.win32.is_some()
+    }
+
     /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.
     /// Returns `(run, keys_first)` when an item matches.
     #[cfg(target_os = "windows")]

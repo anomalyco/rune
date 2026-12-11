@@ -232,6 +232,53 @@ impl RuntimeCore {
         took
     }
 
+    /// The active reachable element with [`El::on_menu_shortcut`] (`fallback == false`) or
+    /// [`El::on_menu_shortcut_fallback`] (`fallback == true`), preferring one that contains
+    /// keyboard focus, else the last in tree order. Blocked behind active modals or `El::inert`.
+    fn find_menu_shortcut(&self, fallback: bool) -> Option<usize> {
+        let mut found = None;
+        for i in (0..self.tree.nodes.len()).rev() {
+            let has = self.tree.nodes[i].handlers.get().is_some_and(|h| {
+                if fallback { h.menu_shortcut_fallback.is_some() } else { h.menu_shortcut.is_some() }
+            });
+            if !has || !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
+                continue;
+            }
+            if self.focus_inside_layer(i) {
+                return Some(i);
+            }
+            if found.is_none() {
+                found = Some(i);
+            }
+        }
+        found
+    }
+
+    /// Dispatches `ev` to the active reachable in-window menu shortcut handler (`fallback == false`
+    /// for eager shortcuts ahead of focused controls, `fallback == true` for `keys_first`
+    /// shortcuts after focused controls and `App::on_key` decline).
+    pub(in crate::runtime) fn dispatch_menu_shortcut(
+        &mut self,
+        app: &mut dyn AppDriver,
+        ev: &KeyEvent,
+        tx: &mut Tx,
+        fallback: bool,
+    ) -> bool {
+        let Some(idx) = self.find_menu_shortcut(fallback) else { return false };
+        let Some(f) = self.tree.nodes[idx].handlers.get().and_then(|h| {
+            if fallback { h.menu_shortcut_fallback.clone() } else { h.menu_shortcut.clone() }
+        }) else {
+            return false;
+        };
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[idx].flow() == crate::el::Flow::Rtl);
+        let took = Tx::took(f(app.states(), ev, tx), tx);
+        tx.key_rtl = rtl;
+        if took && self.is_node_local_only(idx) {
+            tx.local_only = true;
+        }
+        took
+    }
+
     /// Offers plain `F10` or pure `Alt+<char>` chords to the reachable [`El::on_menu_bar_key`].
     pub(in crate::runtime) fn focus_menu_bar_key(
         &mut self,

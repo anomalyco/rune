@@ -412,6 +412,8 @@ fn same_handlers_rare(
         key_layer,
         key_layer_up,
         menu_bar_key,
+        menu_shortcut,
+        menu_shortcut_fallback,
         on_double_press,
         on_middle_press,
         modified_presses,
@@ -474,6 +476,8 @@ fn same_handlers_rare(
         && opt_rc_eq(&a.key_layer, key_layer)
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
         && opt_rc_eq(&a.menu_bar_key, menu_bar_key)
+        && opt_rc_eq(&a.menu_shortcut, menu_shortcut)
+        && opt_rc_eq(&a.menu_shortcut_fallback, menu_shortcut_fallback)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
         && opt_rc_eq(&a.on_magic_tap, on_magic_tap)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {

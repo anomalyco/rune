@@ -94,6 +94,7 @@ pub(crate) struct CxCore {
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) has_native_menubar: bool,
     pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
@@ -250,6 +251,7 @@ impl CxCore {
         self.chrome = crate::ChromeInsets::default();
         self.maximized = false;
         self.full_screen = false;
+        self.has_native_menubar = false;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
@@ -264,6 +266,7 @@ impl CxCore {
         full_screen_top_inset -> f32 => chrome.top;
         is_maximized -> bool => maximized;
         is_full_screen -> bool => full_screen;
+        has_native_menubar -> bool => has_native_menubar;
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
         renderer_kind -> crate::RendererKind => renderer_kind;
