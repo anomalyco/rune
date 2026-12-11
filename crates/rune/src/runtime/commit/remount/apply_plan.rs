@@ -255,12 +255,10 @@ impl Measurement<'_> {
         let start_text_epoch = text.text_epoch();
         let (emit_boundary, mut pre_blocker) = match self.admit_pre_emit(
             &plans,
-            &skipped.lists,
-            &skipped.items,
             &skipped.indices,
             &on_spine,
             start_text_epoch,
-            boundary_env,
+            &boundary_env,
         ) {
             Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
             Err(blocker) => (None, blocker),
@@ -334,17 +332,22 @@ impl Measurement<'_> {
                 &mut nodes,
                 &reused,
                 eb,
-                boundary_env,
+                &boundary_env,
             ) {
-                Ok(b_idx) => {
+                Ok((b_idx, pinned_above_fit)) => {
                     solved_boundary_idx = Some(b_idx);
-                    (taffy, nodes, Vec::new())
+                    (taffy, nodes, pinned_above_fit)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
                     if let Some(b_idx) = b_idx_opt {
                         boundary::dirty_boundary_ancestors_to_root(&mut taffy, &nodes, b_idx);
                     }
+                    boundary::restore_pinned_scrolls_by_id(
+                        &mut taffy,
+                        &nodes,
+                        &boundary_env.pinned_scroll_styles,
+                    );
                     if text.text_epoch() != start_text_epoch {
                         for n in nodes.iter().filter(|n| n.text().is_some()) {
                             taffy.mark_dirty_and_ancestors(
@@ -358,9 +361,24 @@ impl Measurement<'_> {
                 }
             }
         } else {
+            boundary::restore_pinned_scrolls_by_id(
+                &mut taffy,
+                &nodes,
+                &boundary_env.pinned_scroll_styles,
+            );
             self.solve(text, taffy, root_id, nodes, &reused)
         };
         if self.measure_virtuals(&nodes, false, None) {
+            for (idx, orig) in &above_fit_styles {
+                if let Some(n) = nodes.get(*idx) {
+                    layout.set_style_and_mark_ancestors(
+                        n.taffy,
+                        orig.clone(),
+                        std::iter::successors(n.parent(), |&p| nodes[p].parent())
+                            .map(|p| nodes[p].taffy),
+                    );
+                }
+            }
             if let Some(b_idx) = solved_boundary_idx {
                 boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
             }

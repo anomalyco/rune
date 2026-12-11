@@ -13,6 +13,9 @@ fn min_bound_preserves(d: LengthPercentageAuto, actual: f32) -> bool {
         || (raw.tag() == CompactLength::LENGTH_TAG
             && raw.value().is_finite()
             && raw.value() <= actual)
+        || (raw.tag() == CompactLength::PERCENT_TAG
+            && raw.value().is_finite()
+            && raw.value() >= 0.0)
 }
 
 #[inline]
@@ -22,15 +25,29 @@ fn max_bound_preserves(d: LengthPercentageAuto, actual: f32) -> bool {
         || (raw.tag() == CompactLength::LENGTH_TAG
             && raw.value().is_finite()
             && raw.value() >= actual)
+        || (raw.tag() == CompactLength::PERCENT_TAG
+            && raw.value().is_finite()
+            && raw.value() >= 0.0)
 }
 
 #[inline]
-fn is_exact_positive_length(d: Dimension, actual: f32) -> bool {
+fn is_definite_dim(d: Dimension) -> bool {
     let raw = d.into_raw();
-    raw.tag() == CompactLength::LENGTH_TAG
-        && actual.is_finite()
-        && actual > 0.0
-        && raw.value().to_bits() == actual.to_bits()
+    (raw.tag() == CompactLength::LENGTH_TAG || raw.tag() == CompactLength::PERCENT_TAG)
+        && raw.value().is_finite()
+}
+
+#[inline]
+fn is_auto_dim(d: Dimension) -> bool {
+    d.into_raw().tag() == CompactLength::AUTO_TAG
+}
+
+#[inline]
+fn is_auto_or_definite_lpa(d: LengthPercentageAuto) -> bool {
+    let raw = d.into_raw();
+    raw.tag() == CompactLength::AUTO_TAG
+        || ((raw.tag() == CompactLength::LENGTH_TAG || raw.tag() == CompactLength::PERCENT_TAG)
+            && raw.value().is_finite())
 }
 
 #[inline]
@@ -43,15 +60,94 @@ fn is_close_positive_length(d: Dimension, actual: f32) -> bool {
         && (raw.value() - actual).abs() <= 1e-3
 }
 
+/// Whether `st`'s border-box dimensions inside flex parent `parent_st` are fully determined by
+/// `parent_st` (via definite length/percent, definite `flex-basis` such as `grow(..)`, or
+/// single-line cross-axis stretch) without measuring `st`'s own interior content.
+fn child_definite_in_flex_parent(
+    st: &CompactStyle,
+    bl: BoxLayout,
+    parent_st: &CompactStyle,
+) -> bool {
+    if !st.flex_grow().is_finite()
+        || !st.flex_shrink().is_finite()
+        || !bl.w.is_finite()
+        || bl.w <= 0.0
+        || !bl.h.is_finite()
+        || bl.h <= 0.0
+    {
+        return false;
+    }
+    match st.position() {
+        Position::Absolute => {
+            let ins = st.inset();
+            if !parent_st.position().is_positioned() {
+                return false;
+            }
+            let x_ok = (is_fixed_lpa(ins.left) && is_fixed_lpa(ins.right))
+                || ((is_fixed_lpa(ins.left) || is_fixed_lpa(ins.right))
+                    && is_definite_dim(st.size().width));
+            let y_ok = (is_fixed_lpa(ins.top) && is_fixed_lpa(ins.bottom))
+                || ((is_fixed_lpa(ins.top) || is_fixed_lpa(ins.bottom))
+                    && is_definite_dim(st.size().height));
+            x_ok && y_ok
+        }
+        Position::Relative | Position::Static => {
+            let row_parent = matches!(
+                parent_st.flex_direction(),
+                FlexDirection::Row | FlexDirection::RowReverse
+            );
+            let (main_sz, cross_sz, main_min, cross_min, main_actual, cross_actual) = if row_parent
+            {
+                (
+                    st.size().width,
+                    st.size().height,
+                    st.min_size().width,
+                    st.min_size().height,
+                    bl.w,
+                    bl.h,
+                )
+            } else {
+                (
+                    st.size().height,
+                    st.size().width,
+                    st.min_size().height,
+                    st.min_size().width,
+                    bl.h,
+                    bl.w,
+                )
+            };
+            let main_def = is_definite_dim(st.flex_basis())
+                || (is_auto_dim(st.flex_basis()) && is_definite_dim(main_sz));
+            let cross_stretched = is_auto_dim(cross_sz)
+                && parent_st.flex_wrap() == FlexWrap::NoWrap
+                && match st.align_self() {
+                    Some(a) => a.keyword == AlignItemsKeyword::Stretch,
+                    None => matches!(
+                        FlexboxContainerStyle::align_items(parent_st).keyword,
+                        AlignItemsKeyword::Normal | AlignItemsKeyword::Stretch
+                    ),
+                };
+            let cross_def = is_definite_dim(cross_sz) || cross_stretched;
+            main_def
+                && cross_def
+                && min_bound_preserves(main_min, main_actual)
+                && min_bound_preserves(cross_min, cross_actual)
+        }
+        Position::Fixed | Position::Sticky => false,
+    }
+}
+
 pub(super) fn validate_boundary_style_and_spine(
     taffy: &LayoutEngine,
     nodes: &[Node],
     old_scroll_idx: usize,
+    orig_scroll_style: Option<&CompactStyle>,
 ) -> Result<(), RemountBoundaryBlocker> {
     let scroll_node = &nodes[old_scroll_idx];
-    let Some(st) = taffy.mounted_style(scroll_node.id.0, scroll_node.taffy) else {
+    let Some(mounted_st) = taffy.mounted_style(scroll_node.id.0, scroll_node.taffy) else {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     };
+    let st = orig_scroll_style.unwrap_or(mounted_st);
     let ov = CoreStyle::overflow(st);
     if !matches!(ov.x, Overflow::Hidden | Overflow::Clip)
         || ov.y != Overflow::Scroll
@@ -71,15 +167,23 @@ pub(super) fn validate_boundary_style_and_spine(
         || CoreStyle::is_compressible_replaced(st)
         || OofItemStyle::is_table(st)
         || st.aspect_ratio().is_some()
-        || st.flex_grow() != 0.0
-        || st.flex_shrink() != 0.0
+        || !st.flex_grow().is_finite()
+        || !st.flex_shrink().is_finite()
         || self_baseline
     {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
+    #[cfg(not(feature = "baseline-taffy"))]
+    if !taffy.has_cached_layout(scroll_node.taffy) {
+        return Err(RemountBoundaryBlocker::SizingOrEpoch);
+    }
     let old_bl = taffy.box_layout(scroll_node.taffy);
-    if !is_exact_positive_length(st.size().width, old_bl.w)
-        || !is_exact_positive_length(st.size().height, old_bl.h)
+    if !old_bl.x.is_finite()
+        || !old_bl.y.is_finite()
+        || !old_bl.w.is_finite()
+        || old_bl.w <= 0.0
+        || !old_bl.h.is_finite()
+        || old_bl.h <= 0.0
     {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
@@ -156,7 +260,7 @@ pub(super) fn validate_boundary_style_and_spine(
                 pst.max_size().height,
             ]
             .into_iter()
-            .all(is_auto_or_fixed_lpa)
+            .all(is_auto_or_definite_lpa)
         {
             return Err(RemountBoundaryBlocker::BoundaryStyle);
         }
@@ -168,18 +272,13 @@ pub(super) fn validate_boundary_style_and_spine(
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
         } else {
-            let dim_def = |d: Dimension, actual: f32| {
-                is_close_positive_length(d, actual)
-                    || (d.into_raw().tag() == CompactLength::PERCENT_TAG
-                        && d.into_raw().value().is_finite()
-                        && actual.is_finite()
-                        && actual > 0.0)
+            let Some(gp_idx) = pn.parent().filter(|&gp| gp < p) else {
+                return Err(RemountBoundaryBlocker::BoundaryStyle);
             };
-            if pst.flex_grow() != 0.0
-                || pst.flex_shrink() != 0.0
-                || !dim_def(pst.size().width, pbl.w)
-                || !dim_def(pst.size().height, pbl.h)
-            {
+            let Some(gp_st) = taffy.mounted_style(nodes[gp_idx].id.0, nodes[gp_idx].taffy) else {
+                return Err(RemountBoundaryBlocker::BoundaryStyle);
+            };
+            if !child_definite_in_flex_parent(pst, pbl, gp_st) {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
         }
@@ -193,28 +292,12 @@ pub(super) fn validate_boundary_style_and_spine(
     let parent_st = taffy
         .mounted_style(nodes[parent_idx].id.0, nodes[parent_idx].taffy)
         .ok_or(RemountBoundaryBlocker::BoundaryStyle)?;
-    let main_actual = match parent_st.flex_direction() {
-        FlexDirection::Row | FlexDirection::RowReverse => old_bl.w,
-        FlexDirection::Column | FlexDirection::ColumnReverse => old_bl.h,
-    };
-    let basis_raw = st.flex_basis().into_raw();
-    if !(basis_raw.tag() == CompactLength::AUTO_TAG
-        || (basis_raw.tag() == CompactLength::LENGTH_TAG
-            && basis_raw.value().to_bits() == main_actual.to_bits()))
-    {
+    if !child_definite_in_flex_parent(st, old_bl, parent_st) {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
 
     match st.position() {
-        Position::Absolute => {
-            let ins = st.inset();
-            if !parent_st.position().is_positioned()
-                || !(is_fixed_lpa(ins.left) || is_fixed_lpa(ins.right))
-                || !(is_fixed_lpa(ins.top) || is_fixed_lpa(ins.bottom))
-            {
-                return Err(RemountBoundaryBlocker::BoundaryStyle);
-            }
-        }
+        Position::Absolute => {}
         Position::Relative | Position::Static if !st.contain().contains(Contain::LAYOUT) => {
             if parent_st.flex_wrap() != FlexWrap::NoWrap
                 || !matches!(
@@ -288,7 +371,6 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             || n.ime_cursor()
             || n.is_secure()
             || (i != new_list_idx && n.growth.is_some())
-            || n.vis.cold.get().is_some_and(|vc| vc.hold_landing)
         {
             return Err(RemountBoundaryBlocker::CrossBoundary);
         }
@@ -300,14 +382,10 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
                 return Err(RemountBoundaryBlocker::SizingOrEpoch);
             }
             if let Some(r) = c.rare.get() {
-                if r.sticky.is_some()
-                    || r.above.is_some()
-                    || r.span_y_of.is_some()
-                    || r.aspect_fit.is_some()
-                {
+                if r.above.is_some() || r.span_y_of.is_some() || r.aspect_fit.is_some() {
                     return Err(RemountBoundaryBlocker::InteriorHazard);
                 }
-                if r.matched.is_some() || r.glide.is_some() || !r.live.is_empty() {
+                if has_live_size(&r.live) {
                     return Err(RemountBoundaryBlocker::CrossBoundary);
                 }
             }
@@ -318,7 +396,7 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
             return Err(RemountBoundaryBlocker::InteriorHazard);
         }
         match taffy.style(n.taffy).position() {
-            Position::Fixed | Position::Sticky => {
+            Position::Fixed => {
                 return Err(RemountBoundaryBlocker::InteriorHazard);
             }
             Position::Absolute => {
@@ -337,10 +415,10 @@ pub(in crate::runtime::commit::remount) fn validate_interior_subtree(
                     return Err(RemountBoundaryBlocker::InteriorHazard);
                 }
             }
-            Position::Relative | Position::Static if n.pin() != Pin::Flowing => {
+            Position::Relative | Position::Static | Position::Sticky if n.pin() != Pin::Flowing => {
                 return Err(RemountBoundaryBlocker::InteriorHazard);
             }
-            Position::Relative | Position::Static => {}
+            Position::Relative | Position::Static | Position::Sticky => {}
         }
     }
     Ok(())

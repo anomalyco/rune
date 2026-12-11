@@ -39,6 +39,29 @@ struct SkippedVirtuals {
     indices: Vec<usize>,
 }
 
+/// Whether a staged `virtual_items` container already has the exact same mounted direct children
+/// in the exact same order, so its entire subtree can move intact as a single `ReusedSpan`.
+fn items_plan_unchanged(nodes: &[Node], plan: &virtual_items::ItemsPlan) -> bool {
+    let mut cur = plan.old_idx + 1;
+    let mut idx = 0usize;
+    while cur < plan.subtree_end {
+        debug_assert_eq!(nodes[cur].parent(), Some(plan.old_idx));
+        let Some(expected) = plan.next_mounted.get(idx) else {
+            return false;
+        };
+        if nodes[cur].key.as_deref() != Some(expected.as_str()) {
+            return false;
+        }
+        idx += 1;
+        let mut item_end = cur + 1;
+        while item_end < plan.subtree_end && nodes[item_end].parent().is_some_and(|p| p >= cur) {
+            item_end += 1;
+        }
+        cur = item_end;
+    }
+    idx == plan.next_mounted.len()
+}
+
 impl Measurement<'_> {
     pub(in crate::runtime) fn remount_virtuals(
         self,
@@ -82,33 +105,12 @@ impl Measurement<'_> {
         }
         // Plan outer lists before nested ones, matching `window_tree` pre-order.
         ordered_virtuals.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut had_eligible = !ordered_virtuals.is_empty();
         let mut plans: Vec<Plan> = Vec::with_capacity(ordered_virtuals.len() + self.virtual_items.keys().count());
         for (old_list_idx, path) in ordered_virtuals {
             let Some(v) = self.virtuals.get_mut(&path) else { continue };
             let scroll_id = self.path_ids[v.scroll_path.as_str()];
             let scroll_idx = self.node_index[&scroll_id];
-
-            let mut list_subtree_end = old_list_idx + 1;
-            while list_subtree_end < self.nodes.len()
-                && self.nodes[list_subtree_end].parent().is_some_and(|p| p >= old_list_idx)
-            {
-                list_subtree_end += 1;
-            }
-            let mut mounted_rows = HashMap::default();
-            let mut cur = old_list_idx + 1;
-            while cur < list_subtree_end {
-                debug_assert_eq!(self.nodes[cur].parent(), Some(old_list_idx));
-                let mut row_end = cur + 1;
-                while row_end < list_subtree_end
-                    && self.nodes[row_end].parent().is_some_and(|p| p >= cur)
-                {
-                    row_end += 1;
-                }
-                if let Some(k) = &self.nodes[cur].key {
-                    mounted_rows.insert(k.to_string(), (cur, row_end));
-                }
-                cur = row_end;
-            }
 
             let horizontal = v.horizontal;
             let sticky = self.nodes[scroll_idx].scroll.unwrap().stick_bottom;
@@ -140,16 +142,6 @@ impl Measurement<'_> {
             }
             v.shown = shown;
 
-            let list_group = v.selection.scope.group_path.clone();
-            let inert = v.selection.scope.inert;
-            let selection_off = v.selection.scope.selection_off;
-            let freeze_while_selected = v.selection.scope.freeze_while_selected;
-            let in_secure = v.selection.scope.in_secure;
-            // Cleared in place: a later plan that falls back keeps this list's buffers too.
-            v.selection.pins.clear_texts();
-            let rows = v.selection.pins.source().and_then(|s| s.rebuild())
-                .expect("an index-built list keeps its row builder").clone();
-
             let under = |f: &str| f.strip_prefix(path.as_str()).is_some_and(|rest| rest.starts_with('/'));
             let focused = v
                 .focused_row
@@ -166,12 +158,54 @@ impl Measurement<'_> {
                 .filter(|&i| !v.is_mounted(i))
                 .collect();
 
+            let window_unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v));
+            let unchanged = window_unchanged
+                && focused.is_none()
+                && pinned_rows.is_empty()
+                && v.selection.pins.texts().is_empty();
+            if unchanged {
+                // Skip dirtying untouched sibling virtual lists so their entire subtree moves
+                // intact as a single `ReusedSpan` and keeps its `flattened_lists` & row memos.
+                skipped.indices.push(old_list_idx);
+                skipped.lists.push(path);
+                continue;
+            }
+
+            let mut list_subtree_end = old_list_idx + 1;
+            while list_subtree_end < self.nodes.len()
+                && self.nodes[list_subtree_end].parent().is_some_and(|p| p >= old_list_idx)
+            {
+                list_subtree_end += 1;
+            }
+            let mut mounted_rows = HashMap::default();
+            let mut cur = old_list_idx + 1;
+            while cur < list_subtree_end {
+                debug_assert_eq!(self.nodes[cur].parent(), Some(old_list_idx));
+                let mut row_end = cur + 1;
+                while row_end < list_subtree_end
+                    && self.nodes[row_end].parent().is_some_and(|p| p >= cur)
+                {
+                    row_end += 1;
+                }
+                if let Some(k) = &self.nodes[cur].key {
+                    mounted_rows.insert(k.to_string(), (cur, row_end));
+                }
+                cur = row_end;
+            }
+
+            let list_group = v.selection.scope.group_path.clone();
+            let inert = v.selection.scope.inert;
+            let selection_off = v.selection.scope.selection_off;
+            let freeze_while_selected = v.selection.scope.freeze_while_selected;
+            let in_secure = v.selection.scope.in_secure;
+            // Cleared in place: a later plan that falls back keeps this list's buffers too.
+            v.selection.pins.clear_texts();
+            let rows = v.selection.pins.source().and_then(|s| s.rebuild())
+                .expect("an index-built list keeps its row builder").clone();
+
             rows.retain_rows(|i| v.is_mounted(i) || focused == Some(i) || pinned_rows.contains(&i));
 
-            let unchanged = v.mounted == Some(crate::el::virtual_list::Mounted::of(v))
-                && focused.is_none()
-                && pinned_rows.is_empty();
-            let keep_flat = unchanged
+            let keep_flat = window_unchanged
                 .then(|| self.memo.flattened_lists.get(&rows.id.get()))
                 .flatten()
                 .map(|f| (rows.id.get(), f.inherited, f.hover_within));
@@ -223,6 +257,7 @@ impl Measurement<'_> {
                 }
             }
             if !eligible_items.is_empty() {
+                had_eligible = true;
                 let item_plans = self.virtual_items.plan_remounts(
                     self.nodes,
                     self.path_ids,
@@ -232,10 +267,17 @@ impl Measurement<'_> {
                     self.virtual_culled,
                     |path| eligible_items.contains(path),
                 );
-                plans.extend(item_plans.into_iter().map(Plan::Items));
+                for item_plan in item_plans {
+                    if items_plan_unchanged(self.nodes, &item_plan) {
+                        skipped.indices.push(item_plan.old_idx);
+                        skipped.items.push(item_plan.path);
+                    } else {
+                        plans.push(Plan::Items(item_plan));
+                    }
+                }
             }
         }
-        if plans.is_empty() {
+        if plans.is_empty() && !had_eligible {
             self.virtual_items.clear_staged();
             return RemountOutcome::Fallback;
         }

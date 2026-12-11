@@ -19,8 +19,10 @@ pub(crate) enum PinnedFill {
 pub(crate) enum SelectBudget<'a> {
     /// Mount the full target window (overscan plus any pixel-capped pinned-row floor).
     None,
-    /// Unpinned scroll budget: cap newly mounted overscan rows to `INDEXED_BUDGET` per side;
-    /// pinned lists stay unbudgeted on normal non-deferred commits.
+    /// Unpinned scroll budget: pace proactive offscreen overscan refill to
+    /// `INDEXED_PACED_BUDGET` per side while the viewport is already covered, and burst up to
+    /// `INDEXED_BUDGET` per side whenever the viewport reaches unmounted rows; pinned lists stay
+    /// unbudgeted on normal non-deferred commits.
     Scroll(&'a HashSet<String>),
     /// Freshly mounted, restored, or replaced bottom-pinned settle pass: mount 100% of visible
     /// rows plus `PINNED_FIRST_GUARD` above and mark [`PinnedFill::Deferred`] if any rows remain.
@@ -159,7 +161,15 @@ impl VirtualList {
         }
         let (mut start, mut end) = match budget {
             SelectBudget::Scroll(shown) if !pinned => {
-                let budget_px = vp * f64::from(INDEXED_BUDGET.min(self.overscan_vp()));
+                let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
+                let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+                let uncovered = self.viewport_uncovered(offset, false)
+                    || (first..last).any(|r| {
+                        let first_k = self.first_item_of_row(r);
+                        first_k < self.keys.len() && !shown.contains(self.keys[first_k].as_str())
+                    });
+                let cap = if uncovered { INDEXED_BUDGET } else { INDEXED_PACED_BUDGET };
+                let budget_px = vp * f64::from(cap.min(self.overscan_vp()));
                 self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {

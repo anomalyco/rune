@@ -1,12 +1,17 @@
-//! The arithmetic of a coverage integral over any number of lanes: one `f32`, or four at once
-//! ([`F4`]). Every operation is IEEE single precision, rounded to nearest (add, subtract,
-//! multiply, divide, square root; compares and selects), lane by lane and in the same order, and
-//! nothing is fused or reordered, so each lane of a wide integral gives the very bits the one-lane
-//! form does. [`F4`] is SSE2 on x86_64 and simd128 on the web when the build enables it
-//! (`-C target-feature=+simd128`); elsewhere it is four `f32`s, which the compiler may vectorize
-//! and which give the same bits either way.
+//! The arithmetic of a coverage integral over any number of lanes: one `f32`, four at once
+//! ([`F4`]), or eight at once ([`F8`]). Every operation is IEEE single precision, rounded to
+//! nearest (add, subtract, multiply, divide, square root; compares and selects), lane by lane and
+//! in the same order, and nothing is fused or reordered, so each lane of a wide integral gives
+//! the very bits the one-lane form does. [`F4`] is SSE2 on x86_64 and simd128 on the web when
+//! the build enables it (`-C target-feature=+simd128`); [`F8`] is eight safe `f32`s that LLVM
+//! auto-vectorizes cleanly to AVX2 or paired 128-bit SSE2/NEON/simd128 loops with the exact same
+//! bits.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
+
+/// Maximum lane width supported by [`Lanes`] implementations (`F8`).
+#[doc(hidden)]
+pub const MAX_LANES: usize = 8;
 
 #[doc(hidden)]
 pub trait Lanes: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = Self> + Div<Output = Self> + Neg<Output = Self> {
@@ -15,9 +20,9 @@ pub trait Lanes: Copy + Add<Output = Self> + Sub<Output = Self> + Mul<Output = S
     const N: usize;
     fn splat(v: f32) -> Self;
     /// Lanes from the first `N` values.
-    fn load(v: &[f32; 4]) -> Self;
+    fn load(v: &[f32; MAX_LANES]) -> Self;
     /// The first `N` values are the lanes.
-    fn store(self) -> [f32; 4];
+    fn store(self) -> [f32; MAX_LANES];
     fn sqrt(self) -> Self;
     fn lt(self, o: Self) -> Self::Mask;
     fn le(self, o: Self) -> Self::Mask;
@@ -54,9 +59,9 @@ impl Lanes for f32 {
     #[inline(always)]
     fn splat(v: f32) -> f32 { v }
     #[inline(always)]
-    fn load(v: &[f32; 4]) -> f32 { v[0] }
+    fn load(v: &[f32; MAX_LANES]) -> f32 { v[0] }
     #[inline(always)]
-    fn store(self) -> [f32; 4] { [self, 0.0, 0.0, 0.0] }
+    fn store(self) -> [f32; MAX_LANES] { [self, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
     #[inline(always)]
     fn sqrt(self) -> f32 { f32::sqrt(self) }
     #[inline(always)]
@@ -113,9 +118,9 @@ impl Lanes for Portable {
     #[inline(always)]
     fn splat(v: f32) -> Portable { Portable([v; 4]) }
     #[inline(always)]
-    fn load(v: &[f32; 4]) -> Portable { Portable(*v) }
+    fn load(v: &[f32; MAX_LANES]) -> Portable { Portable([v[0], v[1], v[2], v[3]]) }
     #[inline(always)]
-    fn store(self) -> [f32; 4] { self.0 }
+    fn store(self) -> [f32; MAX_LANES] { [self.0[0], self.0[1], self.0[2], self.0[3], 0.0, 0.0, 0.0, 0.0] }
     #[inline(always)]
     fn sqrt(self) -> Portable { Portable(self.0.map(f32::sqrt)) }
     #[inline(always)]
@@ -140,6 +145,74 @@ impl Lanes for Portable {
     fn bits(m: [bool; 4]) -> u32 { m.iter().enumerate().map(|(i, &v)| u32::from(v) << i).sum() }
 }
 
+/// Eight lanes as eight safe `f32`s: lets LLVM auto-vectorize 8-wide AVX2 or paired 128-bit
+/// SSE2/NEON/simd128 coverage loops with the exact IEEE single-precision bits of scalar `f32`.
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct F8([f32; 8]);
+
+macro_rules! f8_op {
+    ($tr:ident, $f:ident, $op:tt) => {
+        impl $tr for F8 {
+            type Output = F8;
+            #[inline(always)]
+            fn $f(self, o: F8) -> F8 { F8(std::array::from_fn(|i| self.0[i] $op o.0[i])) }
+        }
+    };
+}
+f8_op!(Add, add, +);
+f8_op!(Sub, sub, -);
+f8_op!(Mul, mul, *);
+f8_op!(Div, div, /);
+
+impl Neg for F8 {
+    type Output = F8;
+    #[inline(always)]
+    fn neg(self) -> F8 { F8(self.0.map(|v| -v)) }
+}
+
+impl Lanes for F8 {
+    type Mask = [bool; 8];
+    const N: usize = 8;
+    #[inline(always)]
+    fn splat(v: f32) -> F8 { F8([v; 8]) }
+    #[inline(always)]
+    fn load(v: &[f32; MAX_LANES]) -> F8 { F8(*v) }
+    #[inline(always)]
+    fn store(self) -> [f32; MAX_LANES] { self.0 }
+    #[inline(always)]
+    fn sqrt(self) -> F8 { F8(self.0.map(f32::sqrt)) }
+    #[inline(always)]
+    fn lt(self, o: F8) -> [bool; 8] { std::array::from_fn(|i| self.0[i] < o.0[i]) }
+    #[inline(always)]
+    fn le(self, o: F8) -> [bool; 8] { std::array::from_fn(|i| self.0[i] <= o.0[i]) }
+    #[inline(always)]
+    fn ge(self, o: F8) -> [bool; 8] { std::array::from_fn(|i| self.0[i] >= o.0[i]) }
+    #[inline(always)]
+    fn gt(self, o: F8) -> [bool; 8] { std::array::from_fn(|i| self.0[i] > o.0[i]) }
+    #[inline(always)]
+    fn ne(self, o: F8) -> [bool; 8] { std::array::from_fn(|i| self.0[i] != o.0[i]) }
+    #[inline(always)]
+    fn select(m: [bool; 8], a: F8, b: F8) -> F8 { F8(std::array::from_fn(|i| if m[i] { a.0[i] } else { b.0[i] })) }
+    #[inline(always)]
+    fn same(a: [bool; 8], b: [bool; 8]) -> [bool; 8] { std::array::from_fn(|i| a[i] == b[i]) }
+    #[inline(always)]
+    fn and(a: [bool; 8], b: [bool; 8]) -> [bool; 8] { std::array::from_fn(|i| a[i] && b[i]) }
+    #[inline(always)]
+    fn and_not(a: [bool; 8], b: [bool; 8]) -> [bool; 8] { std::array::from_fn(|i| a[i] && !b[i]) }
+    #[inline(always)]
+    fn bits(m: [bool; 8]) -> u32 {
+        u32::from(m[0])
+            | (u32::from(m[1]) << 1)
+            | (u32::from(m[2]) << 2)
+            | (u32::from(m[3]) << 3)
+            | (u32::from(m[4]) << 4)
+            | (u32::from(m[5]) << 5)
+            | (u32::from(m[6]) << 6)
+            | (u32::from(m[7]) << 7)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub use sse::F4;
@@ -156,7 +229,7 @@ mod sse {
     use std::arch::x86_64::*;
     use std::ops::{Add, Div, Mul, Neg, Sub};
 
-    use super::Lanes;
+    use super::{Lanes, MAX_LANES};
 
     macro_rules! sse {
         ($e:expr) => {
@@ -198,10 +271,10 @@ mod sse {
         #[inline(always)]
         fn splat(v: f32) -> F4 { F4(sse!(_mm_set1_ps(v))) }
         #[inline(always)]
-        fn load(v: &[f32; 4]) -> F4 { F4(sse!(_mm_loadu_ps(v.as_ptr()))) }
+        fn load(v: &[f32; MAX_LANES]) -> F4 { F4(sse!(_mm_loadu_ps(v.as_ptr()))) }
         #[inline(always)]
-        fn store(self) -> [f32; 4] {
-            let mut out = [0.0f32; 4];
+        fn store(self) -> [f32; MAX_LANES] {
+            let mut out = [0.0f32; MAX_LANES];
             sse!(_mm_storeu_ps(out.as_mut_ptr(), self.0));
             out
         }
@@ -235,7 +308,7 @@ mod simd128 {
     use std::arch::wasm32::*;
     use std::ops::{Add, Div, Mul, Neg, Sub};
 
-    use super::Lanes;
+    use super::{Lanes, MAX_LANES};
 
     /// Four lanes in a wasm `v128`: `f32x4` arithmetic and `sqrt` are IEEE, rounded to nearest.
     #[doc(hidden)]
@@ -268,10 +341,10 @@ mod simd128 {
         #[inline(always)]
         fn splat(v: f32) -> F4 { F4(f32x4_splat(v)) }
         #[inline(always)]
-        fn load(v: &[f32; 4]) -> F4 { F4(f32x4(v[0], v[1], v[2], v[3])) }
+        fn load(v: &[f32; MAX_LANES]) -> F4 { F4(f32x4(v[0], v[1], v[2], v[3])) }
         #[inline(always)]
-        fn store(self) -> [f32; 4] {
-            [f32x4_extract_lane::<0>(self.0), f32x4_extract_lane::<1>(self.0), f32x4_extract_lane::<2>(self.0), f32x4_extract_lane::<3>(self.0)]
+        fn store(self) -> [f32; MAX_LANES] {
+            [f32x4_extract_lane::<0>(self.0), f32x4_extract_lane::<1>(self.0), f32x4_extract_lane::<2>(self.0), f32x4_extract_lane::<3>(self.0), 0.0, 0.0, 0.0, 0.0]
         }
         #[inline(always)]
         fn sqrt(self) -> F4 { F4(f32x4_sqrt(self.0)) }

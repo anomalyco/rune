@@ -427,3 +427,81 @@ fn pinned_fill_rearms_when_final_batch_measures_shorter_than_estimate() {
     assert!(!v.needs_window(0.0, true));
     assert_eq!(v.unfilled(0.0, true), 0);
 }
+
+#[test]
+fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
+    // 1) Covered proactive scroll refill: 600 pt viewport, 60 pt rows (10 visible rows/vp).
+    //    Mounted 30..80 at offset 3000; scroll down 180 pt (offset 3180) crosses INDEXED_EDGE
+    //    while 1.70 vp of overscan is still ahead (!viewport_uncovered). Paced budget is
+    //    0.15 * 600 = 90 pt -> mounts 1 row/frame instead of bursting all 3 rows at once.
+    let mut v = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    v.set_estimate(60.0);
+    v.set_keys((0..200).map(|i| format!("r{i}")).collect(), 0, None);
+    v.select(3000.0, false, None);
+    assert_eq!(v.range, 30..80);
+    v.commit_mounted();
+
+    let offset = 3180.0;
+    assert!(!v.viewport_uncovered(offset, false));
+    assert!(v.needs_window(offset, false));
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 33..81, "covered refill paces to 1 new row (90 pt budget)");
+    v.commit_mounted();
+
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 33..82, "second covered refill frame adds next row");
+    v.commit_mounted();
+
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 33..83, "third covered refill frame finishes target overscan");
+    assert_eq!(v.unfilled(offset, false), 0);
+    v.commit_mounted();
+
+    // 2) Uncovered jump: jumping to offset 7200 (visible 120..130) sets viewport_uncovered = true,
+    //    so Scroll bursts to full INDEXED_BUDGET (0.5 vp = 300 pt = 5 rows/side) with zero blanking.
+    let jump = 7200.0;
+    assert!(v.viewport_uncovered(jump, false));
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(jump, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    assert_eq!(v.range, 115..135, "uncovered jump bursts visible + 0.5 vp per side");
+    assert!(!v.viewport_uncovered(jump, false));
+
+    // 3) Rekeyed/replaced list (range covers viewport, empty shown) also bursts full INDEXED_BUDGET.
+    v.range = 100..150;
+    let empty = HashSet::default();
+    v.select_with(jump, false, SelectBudget::Scroll(&empty), true);
+    assert_eq!(v.range, 115..135, "empty shown triggers full uncovered burst");
+
+    // 4) Fine rows (30 pt, 20 rows/vp) after an uncovered jump finish full 2.0 vp overscan in
+    //    11 frames (1 burst of 0.5 vp + 10 paced frames of 0.15 vp < FILL_FRAMES = 12).
+    let mut fine = VirtualList { viewport: 600.0, indexed: true, ..Default::default() };
+    fine.set_estimate(30.0);
+    fine.set_keys((0..500).map(|i| format!("f{i}")).collect(), 0, None);
+    let jump_fine = 6000.0; // row 200 at top, visible 200..220, full overscan 160..260
+    let mut frames = 0usize;
+    loop {
+        let shown = std::mem::take(&mut fine.shown);
+        fine.select_with(jump_fine, false, SelectBudget::Scroll(&shown), true);
+        fine.shown = shown;
+        fine.commit_mounted();
+        frames += 1;
+        if frames == 1 {
+            assert_eq!(fine.range, 190..230, "frame 1 bursts 0.5 vp (10 rows) per side");
+        } else if frames == 2 {
+            assert_eq!(fine.range, 187..233, "frame 2 paces 0.15 vp (3 rows) per side");
+        }
+        if fine.unfilled(jump_fine, false) == 0 {
+            break;
+        }
+        assert!(frames < 12, "overscan fill must settle within FILL_FRAMES, stuck at {:?}", fine.range);
+    }
+    assert_eq!(fine.range, 160..260);
+    assert_eq!(frames, 11);
+}
