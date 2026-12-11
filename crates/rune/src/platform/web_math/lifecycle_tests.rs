@@ -122,9 +122,9 @@ fn tx_set_confirm_leave_seeds_latches_deduplicates_and_merges_last_wins() {
     base.set_confirm_leave(true);
     let mut later = Tx::default();
     later.set_confirm_leave(false);
-    crate::runtime::input::action::merge(&mut base, later);
+    crate::runtime::action::merge(&mut base, later);
     assert_eq!(base.cold().and_then(|cold| cold.confirm_leave), Some(false));
-    crate::runtime::input::action::merge(&mut base, Tx::default());
+    crate::runtime::action::merge(&mut base, Tx::default());
     assert_eq!(base.cold().and_then(|cold| cold.confirm_leave), Some(false));
 }
 
