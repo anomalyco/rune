@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune::{Direction, El, Icon, Key, KeyEvent, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Direction, El, Icon, Key, KeyEvent, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
 
 use super::super::overlay::Placement;
 use super::super::popover::anchored;
@@ -388,7 +388,10 @@ impl MenuItem {
             (false, true) => e.min_h(row_m.height).py(6.0).pl(12.0).pr(6.0),
         };
         if highlighted {
-            e = e.fill(hover);
+            // Lands at once, as the pointer's highlight it takes over from when a submenu opens
+            // under the pointer: a spring would start it from transparent, and the row would
+            // blink off and fade back in.
+            e = e.fill(hover).motion(Spring::NONE);
         } else if !disabled {
             // One highlight for pointer and keys, landing at once like NSMenu's.
             e = e.focus_highlight(hover);

@@ -1,0 +1,1 @@
+- `MenuItem`: a row whose submenu opens under the pointer keeps its highlight steady. The open row's fill lands at once instead of springing up from transparent, so the row no longer blinks off and fades back in as its submenu appears.

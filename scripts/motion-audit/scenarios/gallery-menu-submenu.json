@@ -1,0 +1,5 @@
+[
+  {"t":0.3,"type":"move","key":"menu-submenu-item0"},
+  {"t":0.6,"type":"move","key":"menu-submenu-item2"},
+  {"t":0.9,"type":"click","key":"menu-submenu-item2"}
+]
