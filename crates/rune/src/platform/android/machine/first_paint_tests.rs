@@ -1,6 +1,6 @@
 //! Host-runnable tests for Android first-paint reliability (`needs_first_frame`, bounded retry
-//! scheduling on missed initial frames, resume/resize recovery, and `RuneView` `Callback2`
-//! wiring).
+//! scheduling on missed initial frames regardless of `animating`, resume/resize recovery,
+//! `RuneView` `Callback2` wiring, and `nativeSurfaceCreated` boolean attach latching).
 
 use super::first_paint::FIRST_FRAME_RETRY_DELAYS_SECS;
 use super::{Effect, Event, State, step};
@@ -70,6 +70,51 @@ fn missed_first_frames_schedule_bounded_retries_and_clear_once_presented() {
 }
 
 #[test]
+fn missed_first_frame_with_dirty_animating_runtime_still_backs_off_and_caps_retries() {
+    // Regression: a failed acquire on frame 0 leaves RuntimeCore dirty/stale, which
+    // embed_frame::missed_after_step reports as `animating: true`. Without enforcing the
+    // first-frame retry budget ahead of `animating`, a broken surface would spin every vsync.
+    let mut s = State::default();
+    run(&mut s, Event::Started);
+    run(&mut s, Event::Resumed);
+    run(
+        &mut s,
+        Event::SurfaceCreated { width_px: 1080, height_px: 2400, scale: 3.0, dark: true },
+    );
+
+    for (idx, &expected_delay) in FIRST_FRAME_RETRY_DELAYS_SECS.iter().enumerate() {
+        assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame], "attempt {idx}");
+        s.pending_wake = true;
+        let after_miss = run(&mut s, frame_done(false, true, Some(0.0)));
+        assert_eq!(
+            after_miss,
+            [Effect::ScheduleWakeAfter(expected_delay)],
+            "animating=true, drew=false miss {idx} must back off instead of scheduling immediate vsync",
+        );
+        assert!(!s.pending_wake, "pending_wake must clear while backing off a missed first frame");
+        assert!(s.needs_first_frame());
+        assert_eq!(run(&mut s, Event::Wake), [Effect::ScheduleFrame]);
+    }
+
+    // After exhausting the retry cap, even `animating: true` + `wake_after_secs: Some(0.0)` stops.
+    assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
+    s.pending_wake = true;
+    assert!(
+        run(&mut s, frame_done(false, true, Some(0.0))).is_empty(),
+        "exhausted first-frame retry cap must stop spinning even when animating is true",
+    );
+    assert!(!s.pending_wake);
+    assert!(s.needs_first_frame());
+
+    // Once a real frame finally presents (e.g. after Resumed resets retries), animating frames
+    // resume normal immediate vsync scheduling.
+    assert_eq!(run(&mut s, Event::Resumed), [Effect::ScheduleFrame]);
+    assert_eq!(run(&mut s, Event::Frame), [Effect::DrawFrame]);
+    assert_eq!(run(&mut s, frame_done(true, true, None)), [Effect::ScheduleFrame]);
+    assert!(!s.needs_first_frame());
+}
+
+#[test]
 fn surface_created_before_resumed_and_zero_size_resize_reliably_schedule_first_frame() {
     // 1. SurfaceCreated -> Resumed ordering.
     let mut s = State::default();
@@ -107,10 +152,9 @@ fn surface_created_before_resumed_and_zero_size_resize_reliably_schedule_first_f
         [Effect::ResizeSurface { viewport: (360.0, 640.0), scale: 2.0 }, Effect::ScheduleFrame],
     );
     assert_eq!(run(&mut z, Event::Frame), [Effect::DrawFrame]);
-    // Earlier app timer (0.01s) beats the 0.05s retry delay; zero/negative app timer schedules immediately.
     assert_eq!(
         run(&mut z, frame_done(false, false, Some(0.01))),
-        [Effect::ScheduleWakeAfter(0.01)],
+        [Effect::ScheduleWakeAfter(FIRST_FRAME_RETRY_DELAYS_SECS[0])],
     );
     assert_eq!(run(&mut z, Event::Wake), [Effect::ScheduleFrame]);
     assert_eq!(run(&mut z, Event::Frame), [Effect::DrawFrame]);
@@ -130,8 +174,9 @@ fn surface_created_before_resumed_and_zero_size_resize_reliably_schedule_first_f
 }
 
 #[test]
-fn kotlin_surface_view_wires_callback2_redraw_needed_and_valid_surface_guards() {
+fn kotlin_surface_view_wires_callback2_redraw_needed_and_checked_attach_latch() {
     let view_src = include_str!("../../../../android/src/main/java/dev/rune/RuneView.kt");
+    let jni_src = include_str!("../host/jni.rs");
     assert!(
         view_src.contains("SurfaceHolder.Callback2"),
         "RuneView must implement SurfaceHolder.Callback2 so Android surfaceRedrawNeeded wakes rendering",
@@ -140,11 +185,21 @@ fn kotlin_surface_view_wires_callback2_redraw_needed_and_valid_surface_guards() 
         view_src.contains("override fun surfaceRedrawNeeded(holder: SurfaceHolder)"),
         "RuneView must override surfaceRedrawNeeded(SurfaceHolder)",
     );
+    assert!(
+        view_src.contains("val attached = nativeSurfaceCreated(")
+            && view_src.contains("surfaceAttached = attached")
+            && !view_src.contains("surfaceAttached = true"),
+        "RuneView must latch surfaceAttached only from nativeSurfaceCreated's boolean result so failed attaches retry",
+    );
+    assert!(
+        jni_src.contains("jni_method(c\"nativeSurfaceCreated\", c\"(Landroid/view/Surface;IIFZ)Z\""),
+        "host/jni.rs must register nativeSurfaceCreated with boolean return signature (Z)",
+    );
     let resume_start = view_src.find("fun onResume()").expect("RuneView.onResume");
     let resume_end = view_src[resume_start..].find("fun onPause()").expect("RuneView.onPause");
     let resume_slice = &view_src[resume_start..resume_start + resume_end];
     assert!(
         resume_slice.contains("if (!surfaceAttached && holder.surface.isValid)"),
-        "RuneView.onResume must attach an already-valid surface if surfaceCreated was missed",
+        "RuneView.onResume must attach an already-valid surface if surfaceCreated was missed or failed",
     );
 }

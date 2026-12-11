@@ -607,16 +607,20 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
                 _ => {}
             }
-            if animating || state.pending_wake {
+            if !drew && let Surface::Attached { presented: false, first_frame_misses, .. } = &mut state.surface {
+                state.pending_wake = false;
+                if let Some(secs) = first_paint::next_first_frame_retry(first_frame_misses) {
+                    effects.push(Effect::ScheduleWakeAfter(secs));
+                }
+            } else if animating || state.pending_wake {
                 request_frame(state, &mut effects);
-            } else {
-                let retry = if !drew && let Surface::Attached { presented: false, first_frame_misses, .. } = &mut state.surface {
-                    first_paint::next_first_frame_retry(first_frame_misses)
+            } else if let Some(secs) = wake_after_secs
+                && secs.is_finite()
+            {
+                if secs <= 0.0 {
+                    request_frame(state, &mut effects);
                 } else {
-                    None
-                };
-                if let Some(secs) = first_paint::pick_wake_delay(wake_after_secs, retry) {
-                    if secs <= 0.0 { request_frame(state, &mut effects); } else { effects.push(Effect::ScheduleWakeAfter(secs)); }
+                    effects.push(Effect::ScheduleWakeAfter(secs));
                 }
             }
         }

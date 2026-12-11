@@ -259,6 +259,11 @@ impl Host {
         }
     }
 
+    /// Whether the host currently holds an attached `ANativeWindow` / GPU surface.
+    pub(super) fn has_attached_surface(&self) -> bool {
+        matches!(self.state.surface, Surface::Attached { .. }) && self.surface.is_some()
+    }
+
     /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact
     /// `RuneView` currently bound to `self.bridge`. Filters late callbacks from a detached view.
     pub(super) fn matches_view(&self, env: *mut JNIEnv, view_obj: jobject) -> bool {
