@@ -192,7 +192,7 @@ impl Renderer {
                 if t.images.len() <= page {
                     t.images.resize_with(page + 1, || None);
                 }
-                t.images[page] = Some(slab::bind_group(
+                t.images[page] = Some(slab::image_bind_group(
                     device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
                     slabs.projection_binding(t.slab_slot.index()),
                 ));

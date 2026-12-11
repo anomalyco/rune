@@ -236,15 +236,15 @@ impl<'p> PreparedImage<'p> {
     #[inline]
     pub(in crate::render::cpu_boot) fn decode_srgb_translucent(&self, px: [u8; 4]) -> [f32; 4] {
         let a = px[3] as f32 / 255.0;
-        let (decoded, round_trip) = self.tables;
         if !self.premultiplied {
             return [
-                round_trip[px[0] as usize] * a,
-                round_trip[px[1] as usize] * a,
-                round_trip[px[2] as usize] * a,
+                (px[0] as f32 / 255.0) * a,
+                (px[1] as f32 / 255.0) * a,
+                (px[2] as f32 / 255.0) * a,
                 a,
             ];
         }
+        let (decoded, _) = self.tables;
         let e = |v: u8| crate::color::srgb_encode((decoded[v as usize] / a).clamp(0.0, 1.0)) * a;
         [e(px[0]), e(px[1]), e(px[2]), a]
     }

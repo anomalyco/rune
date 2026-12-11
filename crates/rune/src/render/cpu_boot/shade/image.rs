@@ -36,7 +36,9 @@ fn image_texel(
     )
 }
 
-/// Decodes one `Rgba8UnormSrgb` texel using pre-fetched sRGB tables.
+/// Decodes one `Rgba8UnormSrgb` texel using pre-fetched sRGB tables. Straight-alpha sRGB uses
+/// exact `byte / 255.0` (matching `shader.wgsl`'s `images_plain` view); premultiplied and Display
+/// P3 keep the hardware `Rgba8UnormSrgb` decode + `srgb_encode` path.
 #[inline]
 pub(super) fn decode_texel_bytes(
     c: [u8; 4],
@@ -69,9 +71,9 @@ pub(super) fn decode_texel_bytes(
     }
     if !premultiplied {
         return [
-            round_trip[c[0] as usize] * a,
-            round_trip[c[1] as usize] * a,
-            round_trip[c[2] as usize] * a,
+            (c[0] as f32 / 255.0) * a,
+            (c[1] as f32 / 255.0) * a,
+            (c[2] as f32 / 255.0) * a,
             a,
         ];
     }

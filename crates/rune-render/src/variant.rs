@@ -174,14 +174,22 @@ pub fn dual_wgsl() -> Option<String> {
 }
 
 /// Classic's bindings and the outline store's.
-pub const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 6] {
-    let [a, b, c, d, e] = metallib::uber_bind_entries();
+pub const fn windfoil_bind_entries() -> [wgpu::BindGroupLayoutEntry; 7] {
+    let [a, b, c, d, e, plain] = metallib::uber_bind_entries();
     let outlines = wgpu::BindingType::Texture {
         sample_type: wgpu::TextureSampleType::Uint,
         view_dimension: wgpu::TextureViewDimension::D2,
         multisampled: false,
     };
-    [a, b, c, d, e, wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None }]
+    [
+        a,
+        b,
+        c,
+        d,
+        e,
+        wgpu::BindGroupLayoutEntry { binding: 5, visibility: wgpu::ShaderStages::FRAGMENT, ty: outlines, count: None },
+        plain,
+    ]
 }
 
 /// Windfoil's pipeline ABI, as `metallib::uber_abi_hash` hashes Classic's.

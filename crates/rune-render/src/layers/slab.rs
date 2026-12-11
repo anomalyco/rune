@@ -501,8 +501,41 @@ pub fn bind_group(
     image_sampler: &wgpu::Sampler,
     target: Option<(&wgpu::Buffer, u64)>,
 ) -> wgpu::BindGroup {
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false)
+}
+
+/// Like [`bind_group`], but binds `@binding(6)` (`images_plain`) through the image atlas's plain
+/// `Rgba8Unorm` view when supported by `device`. Callers must pass an aliasable image-atlas
+/// texture created by `Renderer::image_texture`, never an offscreen layer target.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn image_bind_group(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    outlines: Option<&wgpu::Texture>,
+    atlas: &wgpu::Texture,
+    images: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
+    target: Option<(&wgpu::Buffer, u64)>,
+) -> wgpu::BindGroup {
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bind_group_inner(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    globals: &wgpu::Buffer,
+    outlines: Option<&wgpu::Texture>,
+    atlas: &wgpu::Texture,
+    images: &wgpu::Texture,
+    image_sampler: &wgpu::Sampler,
+    target: Option<(&wgpu::Buffer, u64)>,
+    alias_plain: bool,
+) -> wgpu::BindGroup {
     let atlas_view = atlas.create_view(&Default::default());
     let image_view = images.create_view(&Default::default());
+    let image_plain = crate::pipelines::descriptors::plain_image_view(device, images, alias_plain);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));
     debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
     let fallback_offset = globals.size() - PROJ_BYTES;
@@ -520,11 +553,12 @@ pub fn bind_group(
             }),
         },
         wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(image_sampler) },
+        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&image_plain) },
         wgpu::BindGroupEntry {
             binding: 5,
             resource: wgpu::BindingResource::TextureView(outline_view.as_ref().unwrap_or(&atlas_view)),
         },
     ];
-    let count = if outline_view.is_some() { 6 } else { 5 };
+    let count = if outline_view.is_some() { 7 } else { 6 };
     device.create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout, entries: &entries[..count] })
 }
