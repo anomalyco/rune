@@ -518,11 +518,30 @@ fn mime_to_win_format_strips_parameters_and_ignores_case() {
         assert_eq!(mime_to_win_format(mime), WinFormatKind::UnicodeText, "{mime}");
     }
 
-    // Non-UTF-8 plain-text charsets stay registered verbatim instead of misdecoding as UTF-8.
+    // Semicolons inside quoted parameter values must not be split blindly.
+    for mime in [
+        r#"text/plain; note="a; charset=iso-8859-1; b""#,
+        r#"text/plain; note="a;b"; charset="utf-8""#,
+        r#"text/plain; note="a\"; charset=iso-8859-1"; charset=utf-8"#,
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::UnicodeText, "{mime}");
+    }
     assert_eq!(
-        mime_to_win_format("text/plain; charset=iso-8859-1"),
-        WinFormatKind::Registered("text/plain; charset=iso-8859-1"),
+        mime_to_win_format(r#"text/html; note="a;b"; charset="utf-8""#),
+        WinFormatKind::HtmlFormat,
     );
+
+    // Non-UTF-8 plain-text charsets stay registered verbatim instead of misdecoding as UTF-8,
+    // even when an earlier quoted parameter contains a fake `; charset=utf-8` substring.
+    for mime in [
+        "text/plain; charset=iso-8859-1",
+        r#"text/plain; note="a; charset=utf-8; b"; charset=iso-8859-1"#,
+        r#"text/plain; note="a\"; charset=utf-8"; charset=iso-8859-1"#,
+        r#"text/plain; note="a\\"; charset=iso-8859-1"#,
+        r#"text/plain; charset="utf-8;extra""#,
+    ] {
+        assert_eq!(mime_to_win_format(mime), WinFormatKind::Registered(mime), "{mime}");
+    }
 
     assert_eq!(mime_to_win_format("image/png"), WinFormatKind::Png);
     assert_eq!(mime_to_win_format("IMAGE/PNG"), WinFormatKind::Png);

@@ -23,6 +23,24 @@ fn charsets_follow_rfc_2045_spacing_and_quotes() {
     assert_eq!(charset("text/plain;charset=latin1"), Some("latin1"));
     assert_eq!(charset("text/plain"), None);
 
+    assert_eq!(charset(r#"text/plain; note="a; charset=iso-8859-1; b""#), None);
+    assert_eq!(
+        charset(r#"text/plain; note="a; charset=utf-8; b"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(
+        charset(r#"text/plain; note="a\"; charset=utf-8"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(
+        charset(r#"text/plain; note="a\\"; charset=iso-8859-1"#),
+        Some("iso-8859-1"),
+    );
+    assert_eq!(charset(r#"text/plain; note="a;b"; charset="utf-8""#), Some("utf-8"));
+    assert_eq!(charset(r#"text/plain; charset="utf-8;extra""#), Some("utf-8;extra"));
+
+    assert!(is_plain_text(r#"text/plain; note="a; charset=iso-8859-1""#));
+    assert!(!is_plain_text(r#"text/plain; note="a; charset=utf-8"; charset=iso-8859-1"#));
     assert!(is_utf8_text_alias(MIME_TEXT_UTF8));
     assert!(is_utf8_text_alias("text/plain; charset=\"utf-8\""));
     assert!(!is_utf8_text_alias("text/plain;charset=utf-16"));
