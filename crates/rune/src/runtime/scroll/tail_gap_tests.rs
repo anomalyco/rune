@@ -591,3 +591,281 @@ fn explicit_scroll_to_and_scroll_into_view_away_from_max_drop_pinned_slack() {
         rt_glide.scroll.scrolls[&sid_glide].offset
     );
 }
+
+#[test]
+fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand() {
+    #[derive(Default)]
+    struct HideDock {
+        rows: usize,
+        dock: f32,
+        hide: bool,
+    }
+    fn hide_view(s: &HideDock, _: &mut Cx<HideDock>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth({
+                let mut g = crate::el::GrowthSpec::default();
+                g.spring = crate::Spring::new(0.08, 0.0);
+                g.edge.mask_max = 0.0;
+                g.edge.floor = 0.0;
+                g
+            })
+            .virtual_rows(
+                s.rows,
+                48.0,
+                |_: &HideDock, i| std::borrow::Cow::Owned(format!("r{i}")),
+                |_: &HideDock, i| el().w_full().h(if i >= 30 { 12.0 } else { 48.0 }),
+            );
+        col()
+            .size(320.0, 400.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .shrink()
+                    .hidden(s.hide)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(stack),
+            )
+            .child(el().key("dock").w_full().h(s.dock))
+    }
+
+    let make_rt = || {
+        let mut rt = crate::runtime::Runtime::new(
+            HideDock { rows: 30, dock: 120.0, hide: false },
+            hide_view,
+            (320.0, 400.0),
+            crate::runtime::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(1.0 / 120.0);
+        rt.update(|s, tx| {
+            s.dock = 36.0;
+            s.rows = 31;
+            tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+        });
+        rt
+    };
+
+    // 1a. Window unhide (`set_visible(false)` -> past `SLACK_WAIT` -> `set_visible(true)`)
+    //     followed immediately by `frame(0.0)` (`at < self.t`) transitions directly to `Closing`.
+    let mut wrt = make_rt();
+    for _ in 0..48 {
+        if !wrt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let w_sid = wrt.tree.nodes[wrt.core().scroll_viewport("scroll").unwrap()].id;
+    assert!(wrt.wake_deadline().is_some());
+    wrt.core_mut().frame.live.set_visible(false);
+    wrt.core_mut().motion.clear_loop_wake();
+    assert_eq!(wrt.core().slack_hold_wake_at(), None);
+    let next_t = wrt.core().t + 0.25;
+    wrt.core_mut().t = next_t;
+    wrt.core_mut().clock += 0.25;
+    wrt.core_mut().scene.set_time(next_t);
+    assert!(
+        wrt.scroll.scrolls[&w_sid].slack.hold_wake_at().unwrap() < wrt.core().t
+            && matches!(wrt.scroll.scrolls[&w_sid].slack.phase, SlackPhase::Held { .. })
+    );
+    wrt.core_mut().frame.live.set_visible(true);
+    assert!(
+        wrt.frame(0.0) && wrt.animating,
+        "window unhide after SLACK_WAIT followed by frame(0.0) must transition Held -> Closing"
+    );
+    assert!(matches!(wrt.scroll.scrolls[&w_sid].slack.phase, SlackPhase::Closing));
+    for _ in 0..240 {
+        if !wrt.animating && wrt.wake_deadline().is_none() {
+            break;
+        }
+        wrt.frame(1.0 / 120.0);
+    }
+    assert!(wrt.scroll.scrolls[&w_sid].slack.height().abs() < 0.05);
+
+    // 1b. Element `.hidden(true)` -> 250 ms elapsed while hidden -> `.hidden(false)` + `frame(0.0)`
+    //     never strands `Held` slack: driving only requested frames and `frame(0.0)` deadline wakes
+    //     transitions through `Closing` (when slack remains) and settles cleanly to `0.0`.
+    for full_collapse_while_hidden in [false, true] {
+        let mut hrt = make_rt();
+        for _ in 0..48 {
+            if !hrt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let h_sid = hrt.tree.nodes[hrt.core().scroll_viewport("scroll").unwrap()].id;
+        assert!(hrt.wake_deadline().is_some());
+        hrt.update(|s, _| s.hide = true);
+        if full_collapse_while_hidden {
+            hrt.frame(0.25);
+        } else {
+            hrt.frame(0.0);
+            let t1 = hrt.core().t + 0.25;
+            hrt.core_mut().t = t1;
+            hrt.core_mut().clock += 0.25;
+            hrt.core_mut().scene.set_time(t1);
+        }
+        assert_eq!(hrt.wake_deadline(), None);
+        assert!(matches!(hrt.scroll.scrolls[&h_sid].slack.phase, SlackPhase::Held { .. }));
+        hrt.update(|s, _| s.hide = false);
+        assert!(hrt.frame(0.0) || hrt.wake_deadline().is_some());
+        let mut saw_closing = matches!(hrt.scroll.scrolls[&h_sid].slack.phase, SlackPhase::Closing);
+        for _ in 0..240 {
+            if hrt.animating {
+                hrt.frame(1.0 / 120.0);
+            } else if let Some(due) = hrt.wake_deadline() {
+                hrt.core_mut().clock = due;
+                assert!(hrt.frame(0.0), "deadline wake after unhide must start Closing");
+            } else {
+                break;
+            }
+            saw_closing |= matches!(hrt.scroll.scrolls[&h_sid].slack.phase, SlackPhase::Closing);
+        }
+        if !full_collapse_while_hidden {
+            assert!(saw_closing, "unhidden container with remaining slack must enter Closing");
+        }
+        assert!(
+            hrt.scroll.scrolls[&h_sid].slack.height().abs() < 0.05,
+            "full_collapse={full_collapse_while_hidden}: unhidden slack must close cleanly to zero, got {}",
+            hrt.scroll.scrolls[&h_sid].slack.height()
+        );
+    }
+
+    // 2. Due-boundary `frame(0.0)` at exact `wake_deadline()` (both native-shell `clock = due`
+    //    idle wake under Live/Hold and raw `t == clock == hold_wake_at()` boundary).
+    for passive_mode in [crate::el::PassiveShapeMode::Live, crate::el::PassiveShapeMode::Hold] {
+        let mut due_rt = make_rt();
+        due_rt.core_mut().paint.passive_shape_mode = passive_mode;
+        for _ in 0..48 {
+            if !due_rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let sid = due_rt.tree.nodes[due_rt.core().scroll_viewport("scroll").unwrap()].id;
+        let due = due_rt.wake_deadline().expect("Held slack must arm wake_deadline");
+        due_rt.core_mut().clock = due;
+        assert!(
+            due_rt.frame(0.0) && due_rt.animating,
+            "mode={passive_mode:?}: frame(0.0) at exact wake_deadline must exit Held into Closing"
+        );
+        assert!(matches!(due_rt.scroll.scrolls[&sid].slack.phase, SlackPhase::Closing));
+        for _ in 0..240 {
+            if !due_rt.animating && due_rt.wake_deadline().is_none() {
+                break;
+            }
+            due_rt.frame(1.0 / 120.0);
+        }
+        assert!(due_rt.scroll.scrolls[&sid].slack.height().abs() < 0.05);
+    }
+    {
+        let mut exact_rt = make_rt();
+        for _ in 0..48 {
+            if !exact_rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let sid = exact_rt.tree.nodes[exact_rt.core().scroll_viewport("scroll").unwrap()].id;
+        let at = exact_rt.scroll.scrolls[&sid].slack.hold_wake_at().expect("expected Held wake instant");
+        exact_rt.core_mut().motion.clear_loop_wake();
+        exact_rt.core_mut().t = at;
+        exact_rt.core_mut().clock = at;
+        exact_rt.core_mut().scene.set_time(at);
+        assert!(
+            exact_rt.frame(0.0) && exact_rt.animating,
+            "frame(0.0) at exact t == hold_wake_at() must transition Held -> Closing with zero dead zone"
+        );
+        assert!(matches!(exact_rt.scroll.scrolls[&sid].slack.phase, SlackPhase::Closing));
+    }
+
+    // 3. `frame(0.0)` right after a growth-land frame (`s.stepped == true`, all scene/growth tracks
+    //    at rest) clears stale `stepped` and arms `wake_deadline()`, and `frame(0.0)` mid-`Closing`
+    //    keeps `animating == true`.
+    let mut step_rt = crate::runtime::Runtime::new(
+        HideDock { rows: 30, dock: 120.0, hide: false },
+        hide_view,
+        (320.0, 400.0),
+        crate::runtime::Env::new(true, 1.0),
+    );
+    step_rt.frame(0.0);
+    step_rt.frame(1.0 / 120.0);
+    step_rt.update(|s, tx| {
+        s.dock = 36.0;
+        tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
+    });
+    step_rt.frame(1.0 / 120.0);
+    step_rt.update(|s, tx| {
+        s.rows = 31;
+        tx.grow_visible_tail("stack");
+    });
+    let mut sid_opt = None;
+    let mut caught_landed_step = false;
+    for _ in 0..48 {
+        step_rt.frame(1.0 / 120.0);
+        let id = step_rt.tree.nodes[step_rt.core().scroll_viewport("scroll").unwrap()].id;
+        sid_opt = Some(id);
+        let st = &step_rt.scroll.scrolls[&id];
+        if !step_rt.core().scene.store().running()
+            && !step_rt.core().motion.grows.values().any(|g| g.moving())
+            && st.slack.stepped
+            && matches!(st.slack.phase, SlackPhase::Held { .. })
+        {
+            caught_landed_step = true;
+            break;
+        }
+    }
+    let sid = sid_opt.unwrap();
+    assert!(
+        caught_landed_step,
+        "expected growth-land frame with Held slack and s.stepped == true, got {:?}",
+        step_rt.scroll.scrolls[&sid].slack
+    );
+    assert!(step_rt.animating);
+    assert!(!step_rt.frame(0.0), "frame(0.0) after growth-land clears s.stepped and sleeps until wake");
+    assert!(!step_rt.scroll.scrolls[&sid].slack.stepped, "frame(0.0) must clear stale s.stepped");
+    let due = step_rt
+        .wake_deadline()
+        .expect("frame(0.0) after growth-land must arm wake_deadline once s.stepped clears");
+    step_rt.core_mut().clock = due;
+    assert!(step_rt.frame(0.0) && step_rt.animating);
+    step_rt.frame(1.0 / 120.0);
+    assert!(
+        step_rt.scroll.scrolls[&sid].slack.height() > 10.0
+            && matches!(step_rt.scroll.scrolls[&sid].slack.phase, SlackPhase::Closing)
+    );
+    assert!(
+        step_rt.frame(0.0) && step_rt.animating,
+        "frame(0.0) mid-Closing must never drop animating"
+    );
+    assert!(matches!(step_rt.scroll.scrolls[&sid].slack.phase, SlackPhase::Closing));
+    for _ in 0..240 {
+        if !step_rt.animating && step_rt.wake_deadline().is_none() {
+            break;
+        }
+        step_rt.frame(1.0 / 120.0);
+    }
+    assert!(step_rt.scroll.scrolls[&sid].slack.height().abs() < 0.05);
+
+    // Touch-coast settle (`!active && touch_scroll().is_none()`) on `frame(0.0)` also steps slack.
+    let mut coast_rt = make_rt();
+    for _ in 0..48 {
+        if !coast_rt.frame(1.0 / 120.0) {
+            break;
+        }
+    }
+    let c_sid = coast_rt.tree.nodes[coast_rt.core().scroll_viewport("scroll").unwrap()].id;
+    let at = coast_rt.scroll.scrolls[&c_sid].slack.hold_wake_at().unwrap();
+    *coast_rt.core_mut().pointer.touch_scroll_mut() = Some(
+        crate::runtime::scroll_touch::TouchScroll::Coasting { id: c_sid, horizontal: false },
+    );
+    coast_rt.core_mut().motion.clear_loop_wake();
+    coast_rt.core_mut().t = at;
+    coast_rt.core_mut().clock = at;
+    coast_rt.core_mut().scene.set_time(at);
+    assert!(
+        coast_rt.frame(0.0) && coast_rt.animating,
+        "settling touch coast on frame(0.0) at due slack deadline must step slack into Closing"
+    );
+    assert!(coast_rt.core().pointer.touch_scroll().is_none());
+    assert!(matches!(coast_rt.scroll.scrolls[&c_sid].slack.phase, SlackPhase::Closing));
+}

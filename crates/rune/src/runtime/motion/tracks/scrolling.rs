@@ -225,7 +225,7 @@ impl RuntimeCore {
     /// Steps every scroll viewport `dt` seconds on: a frame's own step, or (`catch_up`) the time
     /// it charges to motion that was already running (`frame::clock::split`).
     pub(in crate::runtime) fn step_scroll_by(&mut self, dt: f32, catch_up: bool) -> bool {
-        let slack_dt = std::mem::take(&mut self.motion.slack_dt);
+        let slack_dt = self.motion.slack_dt.take();
         let (now, track_hand) = (self.clock, self.tracks_hand_scroll_hover());
         let scale = f64::from(self.env.scale * self.zoom());
         // Motion reduced mid-ease: a wheel's ease lands where it was going, at once.
@@ -265,6 +265,14 @@ impl RuntimeCore {
                     self.disarm_stop_if_past(i);
                 } else {
                     self.sync_stop_state(i, sp.stick_bottom);
+                }
+                if !active
+                    && self.pointer.touch_scroll().is_none()
+                    && sp.stick_bottom
+                    && axes.y()
+                    && let Some(slack_dt) = slack_dt
+                {
+                    moving |= self.step_slack(i, slack_dt);
                 }
                 moving |= active;
                 continue;
@@ -422,7 +430,7 @@ impl RuntimeCore {
             } else if !now_pinned {
                 self.sync_stop_state(i, sp.stick_bottom);
             }
-            if sp.stick_bottom && axes.y() && slack_dt > 0.0 {
+            if sp.stick_bottom && axes.y() && let Some(slack_dt) = slack_dt {
                 moving |= self.step_slack(i, slack_dt);
             }
         }
