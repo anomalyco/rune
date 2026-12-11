@@ -275,6 +275,12 @@ macro_rules! def_renderer {
             $vis effect_warm: effect_warm::EffectWarm,
             $vis pinned_building: variant::PinnedState,
             $vis element_shader_worker: element_shader::CompileWorker,
+            $vis lcd: variant::Lcd,
+            #[cfg(not(target_arch = "wasm32"))]
+            $vis lcd_draining: draw::compact_glyph::WorkerDrain,
+            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
+            #[cfg(not(target_arch = "wasm32"))]
+            $vis compact_glyph_draining: draw::compact_glyph::WorkerDrain,
             $vis first_frame_submitted: AtomicBool,
             #[cfg(feature = "media")]
             $vis surfaces: Option<rune_media::native_surface::SurfaceRenderer>,
@@ -296,7 +302,6 @@ macro_rules! def_renderer {
             $vis globals: wgpu::Buffer,
             $vis atlas: wgpu::Texture,
             $vis uber: variant::Uber,
-            $vis lcd: variant::Lcd,
             $vis pinned: Option<Vec<Option<wgpu::RenderPipeline>>>,
             $vis pinned_extra: Vec<(wgpu::TextureFormat, Vec<Option<wgpu::RenderPipeline>>)>,
             $vis kinds: Vec<RunKind>,
@@ -308,7 +313,6 @@ macro_rules! def_renderer {
             $vis images: Vec<Option<(wgpu::Texture, wgpu::BindGroup)>>,
             $vis image_batches: Vec<(std::ops::Range<u32>, BatchBind)>,
             $vis instances: rune_staging::GrowBuffer,
-            $vis compact_glyphs: draw::compact_glyph::CompactGlyphState,
             #[cfg(any(test, feature = "test-hooks"))]
             $vis compact_glyphs_enabled: bool,
             $vis count: u32,

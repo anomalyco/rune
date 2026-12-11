@@ -307,11 +307,21 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
+        #[cfg(not(target_arch = "wasm32"))]
+        let warmed = if self.layers.scroll_fade_blur.pipelines.is_none() {
+            self.harvest_warmed_scroll_fade_blur()
+        } else {
+            None
+        };
+        #[cfg(target_arch = "wasm32")]
+        let warmed: Option<ScrollFadeBlurPipelines> = None;
         let cache = self
             .layers
             .scroll_fade_blur
             .pipelines
-            .get_or_insert_with(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout));
+            .get_or_insert_with(|| {
+                warmed.unwrap_or_else(|| ScrollFadeBlurPipelines::new(device, &self.bind_layout))
+            });
         cache.ensure_pass1(device, layer_fmt);
         for mode in BlendMode::ALL {
             if (mode_bits & (1u16 << mode.as_u8())) == 0 {

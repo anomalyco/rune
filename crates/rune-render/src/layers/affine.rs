@@ -253,7 +253,13 @@ impl Renderer {
         }
         let layer_fmt = self.layer_format();
         let main_fmt = self.format;
-        let cache = self.layers.affine.get_or_insert_with(|| AffinePipelines::new(device, &self.bind_layout));
+        #[cfg(not(target_arch = "wasm32"))]
+        let warmed = if self.layers.affine.is_none() { self.harvest_warmed_affine() } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let warmed: Option<AffinePipelines> = None;
+        let cache = self.layers.affine.get_or_insert_with(|| {
+            warmed.unwrap_or_else(|| AffinePipelines::new(device, &self.bind_layout))
+        });
         for &mode in &modes {
             cache.ensure(device, main_fmt, mode);
             cache.ensure(device, layer_fmt, mode);

@@ -355,6 +355,7 @@ impl Renderer {
             }
             self.layers.scroll_fade_blur.release_targets();
             self.clear_images();
+            self.cancel_lcd_build();
             self.uploads.give_back_rect();
             self.uploads.give_back_instances();
         } else {
@@ -385,6 +386,8 @@ impl Renderer {
             self.uploads.trim_oversized();
         }
         self.disarm_pose();
+        self.reap_lcd_workers();
+        self.reap_compact_glyph_workers();
         self.drop_shader_modules();
         self.release_pipeline_cache();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
@@ -407,8 +410,9 @@ impl Renderer {
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect
     /// pipelines, and its device pipeline cache (keeping compiled `RenderPipeline`s and layouts
-    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Apple Metal's
-    /// `builtin_native.metallib` stays warm across `trim_unused` and drops in `release_pipeline_cache`.
+    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Called at idle rest
+    /// (`give_back`), park (`clear_for_park`), or post-startup settle — never during active
+    /// `trim_unused`, so sustained rendering never re-enters synchronous shader compilation.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&mut self) {
         self.shader = None;
@@ -441,8 +445,8 @@ impl Renderer {
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
     /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
     /// after `ACTIVE_TRIM_RELEASE_FRAMES` non-partial frames, prunes emptied image atlas textures
-    /// and unused backdrops, trims staging chunks, demotes quiet UI upload shadows to compact block
-    /// hashes, and releases retained `ShaderModule`s and DX12 shader caches.
+    /// and unused backdrops, trims staging chunks, and demotes quiet UI upload shadows to compact
+    /// block hashes while keeping `ShaderModule`s and DX12 shader caches warm until idle `give_back`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
@@ -480,7 +484,8 @@ impl Renderer {
         self.disarm_pose();
         self.uploads.trim_oversized();
         if self.uploads.trim_unused_shadow(rune_core::time::now()) { self.clear_damage_loop_units(); }
-        self.drop_shader_modules();
+        self.reap_lcd_workers();
+        self.reap_compact_glyph_workers();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
     }

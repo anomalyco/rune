@@ -510,7 +510,7 @@ impl ScrollFadeBlurPipelines {
             let pass1_wgsl = pass1_source();
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur pass1"), &pass1_wgsl)
         });
-        let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = pass1_shader.create_render_pipeline(
             device,
             &crate::dxbc::RenderPipelineSpec {
@@ -526,7 +526,7 @@ impl ScrollFadeBlurPipelines {
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                cache: pipeline_cache.as_ref(),
+                cache: pipeline_cache.as_deref(),
             },
         );
         super::super::pipelines::cache::note_pipeline_compiled(device);
@@ -541,7 +541,7 @@ impl ScrollFadeBlurPipelines {
             let pass2_wgsl = composite_source();
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur composite"), &pass2_wgsl)
         });
-        let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
         let pipeline = pass2_shader.create_render_pipeline(
             device,
             &crate::dxbc::RenderPipelineSpec {
@@ -557,7 +557,7 @@ impl ScrollFadeBlurPipelines {
                     blend: Some(super::super::blend_mode_state(blend)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                cache: pipeline_cache.as_ref(),
+                cache: pipeline_cache.as_deref(),
             },
         );
         super::super::pipelines::cache::note_pipeline_compiled(device);
