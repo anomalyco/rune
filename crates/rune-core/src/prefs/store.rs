@@ -71,10 +71,17 @@ impl Keyed {
         let json = serde_json::to_string(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
         self.store.set(&self.key, &json).map_err(|why| PrefsError::Io(io::Error::other(why)))
     }
+
+    /// Quarantines any pre-existing corrupt entry to `<key>.bad`, then writes the cleared map.
+    pub(super) fn clear(&self, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+        let _ = self.try_load()?;
+        self.save(values)
+    }
 }
 
 /// The page's `localStorage`, looked up on each use so the store holds nothing that can't cross
-/// threads.
+/// threads. Browsers expose no synchronous cross-tab mutex for `localStorage`, so `Prefs` uses
+/// read-modify-write merging on top of it.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) struct LocalStorage;
 

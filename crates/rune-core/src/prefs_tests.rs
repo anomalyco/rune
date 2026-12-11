@@ -486,6 +486,93 @@ fn remove_clears_stale_siblings_when_backing_store_disappears() {
 }
 
 #[test]
+fn clear_quarantines_corrupt_file_before_overwriting() {
+    let dir = Dir::new("clear-corrupt-file");
+    let path = dir.0.join("app").join(FILE);
+    let bad_path = dir.0.join("app").join("prefs.json.bad");
+    let mut prefs = Prefs::at(&path);
+    prefs.set("k", &1u8).unwrap();
+
+    // Backing file becomes corrupt after opening the handle.
+    std::fs::write(&path, b"{ corrupt").unwrap();
+    prefs.clear().unwrap();
+    assert!(!prefs.contains("k"));
+    assert_eq!(std::fs::read(&bad_path).unwrap(), b"{ corrupt");
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{}");
+    assert!(!Prefs::at(&path).contains("k"));
+
+    // Non-object JSON is also corrupt and backed up before clearing.
+    std::fs::write(&path, b"[1, 2]").unwrap();
+    prefs.clear().unwrap();
+    assert_eq!(std::fs::read(&bad_path).unwrap(), b"[1, 2]");
+    assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "{}");
+
+    // When .bad cannot be written, clear() fails closed without overwriting the corrupt file.
+    let fail_dir = Dir::new("clear-corrupt-file-backup-fail");
+    std::fs::create_dir_all(&fail_dir.0).unwrap();
+    let fail_path = fail_dir.0.join(FILE);
+    let mut prefs = Prefs::at(&fail_path);
+    prefs.set("k", &1u8).unwrap();
+    std::fs::write(&fail_path, b"{ corrupt").unwrap();
+    std::fs::create_dir(fail_dir.0.join("prefs.json.bad")).unwrap();
+
+    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(!prefs.contains("k"), "failed clear still empties in-memory state");
+    assert_eq!(
+        std::fs::read(&fail_path).unwrap(),
+        b"{ corrupt",
+        "corrupt file must not be overwritten when .bad backup fails on clear",
+    );
+}
+
+#[test]
+fn clear_quarantines_corrupt_store_entry_before_overwriting() {
+    let store = MemStore::default();
+    let key = store::key("app");
+    let bad_key = format!("{key}.bad");
+    let mut prefs = store.open("app");
+    prefs.set("k", &1u8).unwrap();
+
+    // Backing entry becomes corrupt after opening the handle.
+    store.put(&key, "{ corrupt");
+    prefs.clear().unwrap();
+    assert!(!prefs.contains("k"));
+    assert_eq!(store.raw(&bad_key).as_deref(), Some("{ corrupt"));
+    assert_eq!(store.raw(&key).as_deref(), Some("{}"));
+    assert!(!store.open("app").contains("k"));
+
+    // Non-object JSON is also corrupt and backed up before clearing.
+    store.put(&key, "[1, 2]");
+    prefs.clear().unwrap();
+    assert_eq!(store.raw(&bad_key).as_deref(), Some("[1, 2]"));
+    assert_eq!(store.raw(&key).as_deref(), Some("{}"));
+
+    // When .bad cannot be written, clear() fails closed without overwriting the corrupt entry.
+    let locked = MemStore { refuse_sets: true, ..MemStore::default() };
+    locked.put(&key, "{ corrupt");
+    let mut prefs = locked.open("app");
+    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert!(!prefs.contains("k"));
+    assert_eq!(
+        locked.raw(&key).as_deref(),
+        Some("{ corrupt"),
+        "corrupt entry must not be overwritten when .bad backup fails on clear",
+    );
+    assert_eq!(locked.raw(&bad_key), None);
+
+    // When reads are refused, clear() fails closed without overwriting the existing entry.
+    let unreadable = MemStore { refuse_reads: true, ..MemStore::default() };
+    unreadable.put(&key, r#"{"k":1}"#);
+    let mut prefs = unreadable.open("app");
+    assert!(matches!(prefs.clear(), Err(PrefsError::Io(_))));
+    assert_eq!(
+        unreadable.raw(&key).as_deref(),
+        Some(r#"{"k":1}"#),
+        "unreadable store entry must not be overwritten on clear",
+    );
+}
+
+#[test]
 fn prefs_cross_threads() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Prefs>();

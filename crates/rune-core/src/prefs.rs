@@ -22,9 +22,11 @@
 //! that doesn't parse is moved to `prefs.json.bad` and the store starts empty.
 //!
 //! On the web the settings are the same JSON in the page's `localStorage`, under the key
-//! `rune.prefs.<app id>`. Each `set` and `remove` reads the latest entry before applying its key
-//! and writing it back so sibling browser tabs keep keys they wrote; an entry that doesn't parse
-//! is kept under `rune.prefs.<app id>.bad` and the store starts empty. Where there is no storage
+//! `rune.prefs.<app id>`. Because browsers expose no synchronous cross-tab mutex for
+//! `localStorage`, each `set` and `remove` uses read-modify-write merging (reading the latest
+//! entry before applying its key and writing it back) so sibling browser tabs keep keys they
+//! wrote; an entry that doesn't parse is kept under `rune.prefs.<app id>.bad` and the store
+//! starts empty. Where there is no storage
 //! (a worker, storage turned off) or no config directory can be found, the store is in memory and
 //! `is_persistent` says so.
 use std::{
@@ -147,12 +149,13 @@ impl Prefs {
         self.mutate(Mutation::Remove(key))
     }
 
-    /// Removes every key and saves. On an error the store is still empty for this run.
+    /// Removes every key and saves, moving any corrupt backing data to `.bad` first. On an error
+    /// the store is still empty for this run.
     pub fn clear(&mut self) -> Result<(), PrefsError> {
         self.values.clear();
         match &self.backend {
             Backend::Memory => Ok(()),
-            Backend::Store(keyed) => keyed.save(&self.values),
+            Backend::Store(keyed) => keyed.clear(&self.values),
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
             Backend::File(_) => Err(unsupported_file_error()),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -477,10 +480,11 @@ fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), Prefs
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
-    let _lock = acquire_write_lock(path).map_err(PrefsError::Io)?;
+    let lock = acquire_write_lock(path).map_err(PrefsError::Io)?;
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
+    let _ = read_file_map_locked(path, &lock).map_err(PrefsError::Io)?;
     let json =
         serde_json::to_vec_pretty(values).map_err(|e| PrefsError::Serialize(e.to_string()))?;
     write_atomic(path, &json).map_err(PrefsError::Io)
