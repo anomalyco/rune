@@ -5,6 +5,7 @@ pub(super) mod display_features;
 pub(super) mod edr_headroom;
 pub(crate) mod keyboard_inset;
 mod keymap;
+pub(super) mod network_status;
 pub(super) mod provided;
 pub(crate) mod shader_status;
 pub(crate) mod viewport;
@@ -94,6 +95,7 @@ pub(crate) struct CxCore {
     pub(super) chrome: crate::ChromeInsets,
     pub(super) maximized: bool,
     pub(super) full_screen: bool,
+    pub(super) has_native_menubar: bool,
     pub(super) keep_awake: bool,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) window_backdrop_supported: u8,
@@ -141,6 +143,8 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -219,6 +223,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
+            (&self.network_status_read, &other.network_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }
@@ -250,6 +255,7 @@ impl CxCore {
         self.chrome = crate::ChromeInsets::default();
         self.maximized = false;
         self.full_screen = false;
+        self.has_native_menubar = false;
         self.window_backdrop = crate::WindowBackdrop::None;
         self.window_backdrop_supported = 0;
         self.renderer_kind = crate::RendererKind::Gpu;
@@ -264,6 +270,7 @@ impl CxCore {
         full_screen_top_inset -> f32 => chrome.top;
         is_maximized -> bool => maximized;
         is_full_screen -> bool => full_screen;
+        has_native_menubar -> bool => has_native_menubar;
         keep_awake -> bool => keep_awake;
         window_backdrop -> crate::WindowBackdrop => window_backdrop;
         renderer_kind -> crate::RendererKind => renderer_kind;

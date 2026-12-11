@@ -7,7 +7,7 @@ use super::{
 use crate::caught;
 use crate::linux_format::{
     BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, actions_for,
-    body_for, portal_probe_fallback, status_from_error_kind,
+    body_for, fdo_expire_timeout, portal_probe_fallback, status_from_error_kind,
 };
 use std::time::Duration;
 use zbus::proxy::SignalStream;
@@ -141,16 +141,27 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
                 let replaces = shown.replaces_id(&post.n.id);
                 let actions = actions_for(&post.n, *caps);
                 let body = body_for(&post.n.body, *caps);
+                let avatar_icon = if post.n.image.is_some() {
+                    post.n
+                        .avatar
+                        .as_ref()
+                        .and_then(crate::image::resolve_local_file_path)
+                        .and_then(|p| p.into_os_string().into_string().ok())
+                } else {
+                    None
+                };
+                let app_icon = avatar_icon.as_deref().unwrap_or(post.app_icon.as_str());
                 let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
+                let expire_timeout = fdo_expire_timeout(post.n.expires_after);
                 let args = (
                     post.app_name.as_str(),
                     replaces,
-                    post.app_icon.as_str(),
+                    app_icon,
                     post.n.title.as_str(),
                     body.as_str(),
                     actions,
                     hints,
-                    -1i32,
+                    expire_timeout,
                 );
                 timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await
             };

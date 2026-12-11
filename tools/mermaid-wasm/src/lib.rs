@@ -51,7 +51,7 @@ mod syntax;
 #[path = "../../../crates/rune-mermaid/src/wire/mod.rs"]
 mod wire;
 
-pub use canvas::Hover;
+pub use canvas::model::Hover;
 pub use error::MermaidError;
 pub(crate) use sheet::{
     EdgeStyle, NodeStyle, StyleSheet, adapt_fill, adapt_stroke, oklab_mix, parse_color_spec,

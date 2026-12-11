@@ -318,6 +318,56 @@ impl Renderer {
         false
     }
 
+    /// Shrinks an emptied glyph atlas GPU page 0 back to [`ATLAS_START_ROWS`] and drops overflow
+    /// pages (`atlas_pages`) with zero `COPY_SRC` blits when `atlas` holds no live masks or
+    /// pending fills (such as after `RuntimeCore::release_hidden` on `wasm32` tab hide).
+    /// Preserves `uploads.atlas_resets` so the next `prepare` still observes the atlas reset.
+    #[cfg(any(target_arch = "wasm32", test, feature = "test-hooks"))]
+    pub fn shrink_empty_glyph_atlas(&mut self, atlas: &Atlas) -> bool {
+        if atlas.page_rows(0) != 0 || !atlas.pages.is_empty() || atlas.has_pending_fills() {
+            return false;
+        }
+        let atlas_reset = self.uploads.atlas_resets != atlas.resets();
+        // Never erase externally uploaded texels (`atlas_external_rows > 0`) unless `atlas`
+        // actually went through a reset (`release_masks` / `release_hidden`).
+        if !atlas_reset && self.uploads.atlas_external_rows.iter().any(|&rows| rows > 0) {
+            return false;
+        }
+        let drop_overflow = !self.atlas_pages.is_empty();
+        let shrink_page0 = self.atlas.height() > ATLAS_START_ROWS;
+        if !drop_overflow && !shrink_page0 {
+            return false;
+        }
+        let Some(device) = self.live_device_for_trim() else {
+            return false;
+        };
+        let filled = self.uber.outlines().is_some();
+        self.submit_fills();
+        // Always disarm any armed GPU pose before dropping overflow pages or shrinking page 0 so
+        // `pose.glyph_binds` can never retain a dropped overflow page texture.
+        self.disarm_pose();
+        if drop_overflow {
+            self.atlas_pages.clear();
+            self.uploads.atlas_external_rows.truncate(1);
+            self.layers.truncate_glyph_versions(0);
+            self.layers.prune_stale_glyph_bindings();
+        }
+        if shrink_page0 {
+            self.atlas = Self::atlas_texture(&device, filled, ATLAS_START_ROWS);
+            self.uploads.atlas_external_rows.clear();
+            self.rebind_all(&device);
+            self.rebind_spare_targets_for_shrink(&device);
+            self.rebind_active_composites(&device);
+        } else if atlas_reset {
+            self.uploads.atlas_external_rows.clear();
+        }
+        self.refresh_layer_bindings(&device);
+        self.layers.bump_atlas_content_gen();
+        self.uploads.atlas_used_rows.clear();
+        self.uploads.atlas_used_rows.push(0);
+        true
+    }
+
     /// Stages the atlas's queued fills (after this frame's row uploads, which they draw over), to
     /// be recorded into the frame's encoder after those uploads (`encode_fills`). Returns `true`
     /// when any fill pass was staged.

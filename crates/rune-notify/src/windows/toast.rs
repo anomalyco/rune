@@ -3,11 +3,12 @@
 use std::sync::Mutex;
 
 use windows::Data::Xml::Dom::XmlDocument;
-use windows::Foundation::TypedEventHandler;
+use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
 use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, ToastNotificationManager};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
-use super::{SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, xml};
+use super::{SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, xml_with_images};
 use crate::windows_format::{self, DEFAULT_GROUP, EventToken, PostedTracker, TrackedToast};
 use crate::{Click, DeliveredNotification, Notification};
 
@@ -81,11 +82,25 @@ fn show(app: &str, n: &Notification, tag: &str, group: &str) -> windows::core::R
         return Ok(None);
     }
     let scheme = SCHEME.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let avatar_uri = resolve_toast_image_uri(n.avatar.as_ref());
+    let image_uri = resolve_toast_image_uri(n.image.as_ref());
     let doc = XmlDocument::new()?;
-    doc.LoadXml(&HSTRING::from(xml(n, scheme.as_deref())))?;
+    doc.LoadXml(&HSTRING::from(xml_with_images(
+        n,
+        scheme.as_deref(),
+        avatar_uri.as_deref(),
+        image_uri.as_deref(),
+    )))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetTag(&HSTRING::from(tag))?;
     toast.SetGroup(&HSTRING::from(group))?;
+    if let Some(universal_time) =
+        windows_format::expiration_universal_time(now_filetime_100ns(), n.expires_after)
+        && let Ok(boxed) = PropertyValue::CreateDateTime(DateTime { UniversalTime: universal_time })
+        && let Ok(iref) = boxed.cast::<IReference<DateTime>>()
+    {
+        toast.SetExpirationTime(&iref).ok();
+    }
     // With a scheme the body's click comes back as a link; a button's still comes here, unless
     // the install's activator takes it (`serve`).
     let links = scheme.is_some();
@@ -183,6 +198,17 @@ pub(crate) fn remove(ids: &[&str]) {
             }
         }
     }
+}
+
+fn resolve_toast_image_uri(img: Option<&crate::NotificationImage>) -> Option<String> {
+    let path = crate::image::resolve_local_file_path(img?)?;
+    crate::image::path_to_file_uri(&path)
+}
+
+fn now_filetime_100ns() -> i64 {
+    // SAFETY: `GetSystemTimeAsFileTime` reads the OS UTC wall clock into a `FILETIME` value.
+    let ft = unsafe { GetSystemTimeAsFileTime() };
+    (((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)) as i64
 }
 
 pub(crate) fn remove_group(group: &str) {

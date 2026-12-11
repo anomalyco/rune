@@ -607,6 +607,15 @@ fn fdo_and_portal_shown_list_delivered_and_confirm_group_removals() {
     );
 }
 
+#[test]
+fn fdo_expire_timeout_clamps_and_defaults_to_server_policy() {
+    assert_eq!(fdo_expire_timeout(None), -1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::ZERO)), -1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::from_nanos(1))), 1);
+    assert_eq!(fdo_expire_timeout(Some(Duration::from_secs(7))), 7_000);
+    assert_eq!(fdo_expire_timeout(Some(Duration::MAX)), i32::MAX);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
@@ -640,4 +649,27 @@ fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
     let v2 = portal_notification(&grouped, 2);
     assert_eq!(<&str>::try_from(v2.get("priority").unwrap()), Ok("high"));
     assert_eq!(<&str>::try_from(v2.get("category").unwrap()), Ok("ci.builds"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn fdo_hints_attaches_image_data_for_rgba_and_image_path_for_encoded() {
+    use crate::NotificationImage;
+    use crate::linux::fdo_hints;
+
+    let rgba_note = Notification::new("n-img", "Photo")
+        .avatar(NotificationImage::rgba(2, 1, vec![255, 0, 0, 255, 0, 255, 0, 255]));
+    let hints = fdo_hints(&rgba_note, None);
+    let data = hints.get("image-data").expect("RGBA sets image-data hint");
+    assert_eq!(data.value_signature(), "(iiibiiay)");
+    assert!(!hints.contains_key("image-path"));
+
+    let png_note = Notification::new("n-png", "Avatar")
+        .image(NotificationImage::png(vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
+    let hints = fdo_hints(&png_note, None);
+    let path = <&str>::try_from(hints.get("image-path").expect("PNG sets image-path hint"))
+        .expect("image-path is a string");
+    assert!(path.ends_with(".png"));
+    assert!(std::path::Path::new(path).exists());
+    std::fs::remove_file(path).ok();
 }

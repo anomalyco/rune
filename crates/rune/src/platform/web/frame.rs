@@ -17,6 +17,35 @@ impl Running {
         self.web_images.sync(&self.input.handle, self.app.rt().web_images());
     }
 
+    pub(super) fn sync_native_views(&mut self) {
+        let (draws, scale, doc_y) = {
+            let rt = self.app.rt();
+            let (draws, scale) = crate::native_view::present_draws(rt);
+            let doc_y = if self.document {
+                f64::from(rt.page_offset()) * f64::from(rt.zoom())
+            } else {
+                0.0
+            };
+            (draws, scale, doc_y)
+        };
+        self.native_views.sync(draws, scale, doc_y);
+        if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command() {
+            self.native_views.schedule_focus(cmd);
+        }
+    }
+
+    pub(super) fn drain_native_view_focus(&mut self) -> bool {
+        let events = self.native_views.take_focus_events();
+        if events.is_empty() {
+            return false;
+        }
+        let changed = self.app.apply_native_view_focus_events(events);
+        if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command() {
+            self.native_views.schedule_focus(cmd);
+        }
+        changed
+    }
+
     /// Applies the window and host requests a frame owes, then flushes the clipboard work they
     /// queued. Every path that lands a frame's requests goes through here.
     pub(super) fn commit_requests(&mut self, window: &Window) {
@@ -197,6 +226,7 @@ impl FrameHost for WebFrameHost<'_> {
                 self.r.last_presented.is_some() && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
                     && !rt.has_busy_retained_layers() && !rt.has_pending_frame_captures()
                     && !rt.has_pending_after_presented() && !self.r.in_canvas.manager.needs_composite_redraw()
+                    && !self.r.native_views.has_pending_focus_events()
                     && side.renderer.srgb_blend() == rt.srgb_blend()
             }
             _ => false,
@@ -245,6 +275,7 @@ impl FrameHost for WebFrameHost<'_> {
         self.r.frame_reports.record_unchanged_no_report(saved);
         self.r.sync_band(self.window);
         self.r.sync_web_images();
+        self.r.sync_native_views();
         if self.r.app.rt_mut().shell_request.take().is_some() {
             self.should_end = true;
             return;
@@ -304,6 +335,9 @@ impl FrameHost for WebFrameHost<'_> {
                 self.r.app.rt_mut().set_renderer_kind(crate::RendererKind::Gpu);
                 self.flip_synced_gpu = true;
             }
+        }
+        if self.r.drain_native_view_focus() {
+            self.touch = web_math::present::WebFrameTouch::Full;
         }
         let tick = self.touch.is_untouched() && !self.r.app.rt().has_busy_retained_layers()
             && matches!(&self.r.draw, Draw::Gpu(side) if !side.renderer.checking_gpu())
@@ -687,6 +721,7 @@ impl FrameHost for WebFrameHost<'_> {
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
         self.r.sync_web_images();
+        self.r.sync_native_views();
         // Only an ambient loop's step (a frame its wake asked for, no commit, nothing else moving).
         let ambient = {
             let rt = self.r.app.rt();

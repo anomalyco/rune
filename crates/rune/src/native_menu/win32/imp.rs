@@ -225,6 +225,17 @@ impl Native {
         Ok(())
     }
 
+    /// Whether a Win32 menu bar (`HMENU`) is actually attached to the live window (not merely an
+    /// active subclass controller with no visible menu bar).
+    pub(crate) fn has_attached_menubar(&self) -> bool {
+        let s = self.state.borrow();
+        if s.destroyed || s.attached.is_null() {
+            return false;
+        }
+        // SAFETY: read-only Win32 queries on the UI thread for the tracked window handle.
+        unsafe { IsWindow(s.hwnd) != 0 && GetMenu(s.hwnd) == s.attached }
+    }
+
     /// Looks up a keyboard shortcut among the currently attached Win32 menu bar's enabled items.
     /// Returns `(run, keys_first)`.
     pub(crate) fn match_accelerator(

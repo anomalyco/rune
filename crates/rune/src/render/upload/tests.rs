@@ -669,7 +669,8 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
     let mut text = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
     let target = Offscreen::new(device, 8, 8);
 
-    let count = IMAGE_ATLAS_MAX_PAGES + 4;
+    let overflow = (IMAGE_ATLAS_MAX_PAGES / 2).clamp(1, 4);
+    let count = IMAGE_ATLAS_MAX_PAGES + overflow;
     let (w, h) = (900u32, 900u32);
     let imgs: Vec<Pixels> = (0..count)
         .map(|i| {
@@ -719,9 +720,10 @@ fn steady_overflow_image_atlas_uploads_zero_pages_per_frame() {
         );
     }
 
-    // Shrink to 10 visible images (6 from 0..16 + the 4 overflow images 16..20): overflow images
-    // relocate onto freed pages < 16 and GPU texture count drops from 20 to 10.
-    let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+    // Shrink to IMAGE_ATLAS_MAX_PAGES visible images (head pages + all overflow images): overflow
+    // images relocate onto freed pages < IMAGE_ATLAS_MAX_PAGES.
+    let keep_head = IMAGE_ATLAS_MAX_PAGES - overflow;
+    let kept: Vec<usize> = (0..keep_head).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
     for _ in 0..2 {
         for &i in &kept {
             images.place(&imgs[i], [w as f32, h as f32]).unwrap();

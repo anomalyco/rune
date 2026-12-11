@@ -99,7 +99,6 @@ impl hit::HitState {
         self.clear_grids();
     }
 
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(super) fn release_hidden(&mut self) {
         self.hits = Vec::new();
         self.wheel_hits = Vec::new();
@@ -213,10 +212,10 @@ impl RuntimeCore {
 
     /// Releases CPU glyph/icon/image atlas backing stores and rest-retained text, layout, paint,
     /// and hit-test caches when a closed/hidden window drops its GPU (`Host::release`,
-    /// `release_gpu_when_closed`). Preserves node identities, focus, scroll offsets, editing
-    /// state, scene tracks, and background timers/wakes, and marks the view dirty so the next
-    /// `build_for_show()` or visible frame rebuilds and re-uploads cleanly on reopen.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// `release_gpu_when_closed`) or a browser tab hides (`platform/web/input/dom.rs::commit_hidden`).
+    /// Preserves node identities, focus, scroll offsets, editing state, scene tracks, and
+    /// background timers/wakes, and marks the view dirty so the next `build_for_show()` or visible
+    /// frame rebuilds and re-uploads cleanly on reopen.
     pub(crate) fn release_hidden(&mut self) {
         self.host.companion.note_rest_commits(self.commit.commits);
         self.drop_images();

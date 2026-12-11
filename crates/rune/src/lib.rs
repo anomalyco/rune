@@ -85,8 +85,9 @@ pub(crate) use window::titlebar;
 pub use a11y::AccessibilityLink;
 pub use accesskit;
 pub use app::{
-    App, AppHandle, CloseResponse, GpuFallback, GpuFallbackStage, IslandHandle, QuitResponse,
-    RemoteNotificationCompletion, RemoteNotificationFetchResult, ServiceInput, WebIsland,
+    App, AppHandle, CloseResponse, GpuFallback, GpuFallbackStage, IslandHandle,
+    MAX_SAVED_STATE_BYTES, QuitResponse, RemoteNotificationCompletion,
+    RemoteNotificationFetchResult, SavedState, SavedStateRuntime, ServiceInput, WebIsland,
 };
 pub use app_drag::{
     ActiveAppDragInfo, AppDragId, AppDragPreview, DEFAULT_DRAG_PREVIEW_OPACITY, DragPayload,
@@ -214,7 +215,9 @@ pub use memo::{
 pub use message_dialog::{
     MessageButton, MessageButtonRole, MessageDialog, MessageKind, MessageResult,
 };
-pub use native_menu::{AboutPanel, MenuError, MenuItem, StandardEditAction};
+pub use native_menu::{
+    AboutPanel, MenuError, MenuItem, MenuItemAction, MenuLocation, StandardEditAction,
+};
 pub use native_view::{NativeView, NativeViewDraw, NativeViewId};
 pub use open_path::{OpenPathError, PathAction, PathRequest, open_path, reveal_path};
 pub use open_url::{HistoryAction, HistoryRequest, OpenUrlError};
@@ -311,13 +314,15 @@ pub use rune_core::{
     DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
     DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl,
     LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep,
-    LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, ResolvedPaint,
+    LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, NetworkKind,
+    NetworkStatus, ResolvedPaint,
     Selector, SelectorInvalidator, ShapeSink, Track, TrackActivity, TrackEasing, TrackKey,
     Transform2D, VectorClip, VectorFill, VectorFit, VectorGeometry, VectorGroup, VectorLerp,
     VectorMatte, VectorMatteMode, VectorNode, VectorPaint, VectorPlayer, VectorScene, VectorShape,
     VectorSink, VectorStep, VectorStroke, back_gesture, blend_mode, clear_diagnostic_hook, color, color_matrix,
     diagnostic, dirs, env, gradient, growth, is_dotlottie_bytes, latest, live, machine, marks,
-    on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok, tracked,
+    network, on_diagnostic, prefs, selector, shape, sync, tap_diagnostics, task, theme, time, tok,
+    tracked,
     vector,
 };
 pub use rune_edit as edit;

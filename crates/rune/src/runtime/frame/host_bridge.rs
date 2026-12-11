@@ -197,7 +197,7 @@ impl RuntimeCore {
 
     // --- Keyboard state test accessor (`self.kbd` is private to `crate::runtime`) ---
 
-    #[cfg(test)]
+    #[cfg(any(test, target_arch = "wasm32"))]
     #[inline]
     pub(crate) fn native_view_focus_owner(&self) -> crate::native_view::focus::KeyboardOwner {
         self.kbd.native_view_focus.owner()

@@ -156,10 +156,10 @@ pub(crate) use style::{MAX_ITEMS, MAX_ITEMS_CEILING};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) use syntax::{Cur, clean, clean_quoted, keyword, parse_title_rest, statements, word};
 
-pub use canvas::Hover;
 pub use canvas::drawing::DrawingModel;
 pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
+pub use canvas::model::Hover;
 pub use error::MermaidError;
 pub use header::may_draw;
 pub use style::DiagramStyle;

@@ -496,3 +496,35 @@ fn urgency_maps_android_channels_legacy_priority_and_group_api_gates() {
     assert!(!supports_active_notifications(API_ACTIVE_NOTIFICATIONS - 1));
     assert!(supports_active_notifications(API_ACTIVE_NOTIFICATIONS));
 }
+
+#[test]
+fn android_timeout_after_is_api_26_gated_and_clamped() {
+    use std::time::Duration;
+    use super::android_format::{supports_timeout_after, timeout_after_ms};
+
+    assert!(!supports_timeout_after(25));
+    assert!(supports_timeout_after(26));
+    assert!(supports_timeout_after(34));
+
+    assert_eq!(timeout_after_ms(None), None);
+    assert_eq!(timeout_after_ms(Some(Duration::ZERO)), None);
+    assert_eq!(timeout_after_ms(Some(Duration::from_nanos(1))), Some(1));
+    assert_eq!(timeout_after_ms(Some(Duration::from_secs(45))), Some(45_000));
+    assert_eq!(timeout_after_ms(Some(Duration::MAX)), Some(i64::MAX));
+}
+
+#[test]
+fn android_bitmap_bounds_within_limit_rejects_zero_negative_and_oversized() {
+    use super::android_format::bitmap_bounds_within_limit;
+    use super::MAX_IMAGE_DIMENSION;
+
+    let max = MAX_IMAGE_DIMENSION as i32;
+    assert!(bitmap_bounds_within_limit(1, 1));
+    assert!(bitmap_bounds_within_limit(max, max));
+    assert!(!bitmap_bounds_within_limit(0, 10));
+    assert!(!bitmap_bounds_within_limit(10, 0));
+    assert!(!bitmap_bounds_within_limit(-1, -1));
+    assert!(!bitmap_bounds_within_limit(max + 1, 1));
+    assert!(!bitmap_bounds_within_limit(1, max + 1));
+    assert!(!bitmap_bounds_within_limit(i32::MAX, i32::MAX));
+}

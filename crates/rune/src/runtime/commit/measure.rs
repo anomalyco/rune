@@ -155,7 +155,7 @@ impl RuntimeCore {
             caret, caret_read: false, window_size_read: false,
             wm_state: self.host.wm_state, wm_state_read: false,
             primary_pointer: self.host.primary_pointer, primary_pointer_read: false,
-            edr_headroom_read: false, shader_status_reads: Vec::new(), app_drag_pointer, app_drag_read: 0,
+            edr_headroom_read: false, shader_status_reads: Vec::new(), network_status_read: false, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view),
             nodes: &mut self.tree.nodes, committing, spare_nodes: &mut self.tree.spare_nodes,
@@ -207,6 +207,7 @@ impl Measurement<'_> {
             chrome: self.chrome,
             maximized: self.maximized,
             full_screen: self.full_screen,
+            has_native_menubar: self.has_native_menubar,
             keep_awake: self.keep_awake,
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
@@ -249,6 +250,8 @@ impl Measurement<'_> {
             edr_headroom_read: std::cell::Cell::new(false),
             shader_statuses: self.shader_statuses.clone(),
             shader_status_reads: Default::default(),
+            network_status: self.network_status.clone(),
+            network_status_read: std::cell::Cell::new(false),
             display_features: self.display_features.clone(),
             layout: self.layout_seen.clone(),
             layout_reads: Default::default(),
@@ -438,7 +441,8 @@ impl Measurement<'_> {
             | (u32::from(self.window_backdrop.to_u8()) << 3)
             | (u32::from(self.renderer_kind.to_u8()) << 6)
             | (u32::from(self.window_backdrop_supported) << 25)
-            | (u32::from(self.pointer_mode.to_u8()) << 26);
+            | (u32::from(self.pointer_mode.to_u8()) << 26)
+            | (u32::from(self.has_native_menubar) << 31);
         [self.titlebar_inset.to_bits(), leading, trailing, height, top, flags]
     }
 
@@ -487,6 +491,7 @@ impl Measurement<'_> {
             primary_pointer_read: Some(self.primary_pointer_read),
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
+            network_status_read: Some(self.network_status_read),
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
@@ -590,6 +595,7 @@ impl Measurement<'_> {
             let mut shader_reads = cx.shader_status_reads.into_inner();
             for hash in replayed.shader_statuses { cx::shader_status::note_shader_read(&mut shader_reads, hash); }
             self.shader_status_reads = shader_reads;
+            self.network_status_read = cx.network_status_read.get() || replayed.network_status;
             self.app_drag_read = cx.app_drag_read.get();
             self.layout_reads = cx.layout_reads.take();
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
@@ -704,6 +710,7 @@ pub(in crate::runtime) struct Measured {
     pub(in crate::runtime) primary_pointer_read: Option<bool>,
     pub(in crate::runtime) edr_headroom_read: Option<bool>,
     pub(in crate::runtime) shader_status_reads: Option<Vec<u64>>,
+    pub(in crate::runtime) network_status_read: Option<bool>,
     pub(in crate::runtime) app_drag_read: Option<AppDragCommitRead>,
     pub(in crate::runtime) layout_reads: layout_read::LayoutReads,
     pub(in crate::runtime) memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,

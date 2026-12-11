@@ -2,6 +2,9 @@
 //! [`Click`] and [`Identity`].
 
 use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::image::NotificationImage;
 
 /// How urgently a notification should interrupt the user (Focus / Do Not Disturb, heads-up
 /// display, and persistence). Defaults to [`Urgency::Normal`].
@@ -73,6 +76,12 @@ pub struct Notification {
     pub(crate) group: Option<String>,
     #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
     pub(crate) urgency: Urgency,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    pub(crate) avatar: Option<NotificationImage>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    pub(crate) image: Option<NotificationImage>,
+    #[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
+    pub(crate) expires_after: Option<Duration>,
 }
 
 /// A button on a notification, or a text box with its send button.
@@ -159,6 +168,44 @@ impl Notification {
     /// presentation, and persistence). Defaults to [`Urgency::Normal`].
     pub fn urgency(mut self, urgency: Urgency) -> Self {
         self.urgency = urgency;
+        self
+    }
+
+    /// A sender portrait or icon override shown alongside the notification (circular crop hint
+    /// where supported).
+    ///
+    /// - **Windows:** `<image placement="appLogoOverride" hint-crop="circle" src="file:///..."/>`.
+    /// - **macOS & iOS:** `UNNotificationAttachment` thumbnail.
+    /// - **Linux:** `image-path` / `image-data` hint (or `app_icon` when paired with `image`).
+    /// - **Android:** `Notification.Builder.setLargeIcon(Bitmap)`.
+    /// - **Web:** `NotificationOptions.icon` (via a `Blob` object URL revoked on close).
+    pub fn avatar(mut self, image: NotificationImage) -> Self {
+        self.avatar = Some(image);
+        self
+    }
+
+    /// An inline or hero image attached to the notification body.
+    ///
+    /// - **Windows:** `<image placement="hero" src="file:///..."/>`.
+    /// - **macOS & iOS:** `UNNotificationAttachment`.
+    /// - **Linux:** `image-path` / `image-data` hint.
+    /// - **Android:** `Notification.BigPictureStyle`.
+    /// - **Web:** `NotificationOptions.image` (via a `Blob` object URL revoked on close).
+    pub fn image(mut self, image: NotificationImage) -> Self {
+        self.image = Some(image);
+        self
+    }
+
+    /// Auto-expires the notification after `duration`, removing it from the system list without
+    /// the app calling [`remove`](crate::remove). `Duration::ZERO` disables expiry.
+    ///
+    /// - **Windows:** sets `ToastNotification::SetExpirationTime`.
+    /// - **macOS & iOS:** schedules a libdispatch removal timer cancelled on replace/remove.
+    /// - **Linux:** passes `expire_timeout` (clamped to `1..=i32::MAX` ms) to FDO `Notify`.
+    /// - **Android:** sets `Notification.Builder.setTimeoutAfter(ms)` on API 26+.
+    /// - **Web:** closes the `Notification` via `setTimeout` (cleared on close/click/remove).
+    pub fn expires_after(mut self, duration: Duration) -> Self {
+        self.expires_after = Some(duration);
         self
     }
 }

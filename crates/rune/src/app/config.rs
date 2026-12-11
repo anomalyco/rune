@@ -49,6 +49,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_mods: Option<fn(&mut S, crate::Mods, &mut Tx)>,
     pub(crate) on_visibility: Option<fn(&mut S, bool, &mut Tx)>,
     pub(crate) on_url_change: Option<fn(&mut S, &str, &mut Tx)>,
+    pub(crate) on_network_change: Option<fn(&mut S, crate::NetworkStatus, &mut Tx)>,
     pub(crate) on_file_drag: Option<OnFileDrag<S>>,
     pub(crate) on_frame_landed: Option<OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
@@ -106,6 +107,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_mods: self.on_mods,
             on_visibility: self.on_visibility,
             on_url_change: self.on_url_change,
+            on_network_change: self.on_network_change,
             on_file_drag: self.on_file_drag.clone(),
             on_frame_landed: self.on_frame_landed.clone(),
             on_ime: self.on_ime,
@@ -153,6 +155,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_mods: None,
             on_visibility: None,
             on_url_change: None,
+            on_network_change: None,
             on_file_drag: None,
             on_frame_landed: None,
             on_ime: None,
@@ -227,6 +230,7 @@ impl<S: 'static> Runtime<S> {
             on_mods,
             on_visibility,
             on_url_change,
+            on_network_change,
             on_file_drag,
             on_frame_landed,
             on_ime,
@@ -272,6 +276,8 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().host.has_on_frame_landed = on_frame_landed.is_some();
         self.hooks.on_visibility = on_visibility;
         self.hooks.on_url_change = on_url_change;
+        self.core_mut().host.has_on_network_change = on_network_change.is_some();
+        self.hooks.on_network_change = on_network_change;
         self.hooks.on_file_drag = on_file_drag;
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
@@ -612,6 +618,7 @@ mod tests {
             .on_focus(|s, f, _| s.focus.push(f))
             .on_modifiers(|s, m, _| s.mods.push(m))
             .on_visibility(|s, v, _| s.visibility.push(v))
+            .on_network_change(|_, _, _| {})
             .on_file_drag(|_, _, _| {})
             .on_frame_landed(|_, _, _| {})
             .on_ime(|s, _: &Ime, _| { s.ime += 1; true })
@@ -645,6 +652,8 @@ mod tests {
         assert!(rt.hooks.on_focus.is_some());
         assert!(rt.hooks.on_mods.is_some());
         assert!(rt.hooks.on_visibility.is_some());
+        assert!(rt.hooks.on_network_change.is_some());
+        assert!(rt.core().host.has_on_network_change);
         assert!(rt.hooks.on_file_drag.is_some());
         assert!(rt.hooks.on_frame_landed.is_some());
         assert!(rt.core().host.has_on_frame_landed);
@@ -714,6 +723,6 @@ mod tests {
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.map_pointer.is_none());
         assert!(!cfg.recover_panics && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
-        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
+        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_network_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

@@ -198,7 +198,6 @@ impl PaintKeep {
     /// Drops all retained paint-keep swap arenas, records, and scratch buffers when the window
     /// releases its GPU while hidden (`RuntimeCore::release_hidden`), preserving frame/cycle
     /// counters and debug/test verification flags.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) fn release_hidden(&mut self) {
         let frame = self.frame;
         let mut cycles = std::mem::take(&mut self.cycles);
@@ -281,7 +280,6 @@ impl PaintState {
     /// Drops per-frame paint outputs, `PaintKeep` swap arenas, cached text/gradient quads,
     /// GPU node cache entries, and scratch buffers when a closed window releases its GPU
     /// (`RuntimeCore::release_hidden`).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(in crate::runtime) fn release_hidden(&mut self) {
         use crate::runtime::paint::state::BitVec;
         self.keep.release_hidden();

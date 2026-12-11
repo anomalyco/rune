@@ -40,7 +40,10 @@ impl Host {
         self.reset_frame_presented();
         self.shutdown_retained_present();
         #[cfg(target_os = "windows")]
-        self.menus.detach_window();
+        {
+            self.menus.detach_window();
+            self.app.rt_mut().set_has_native_menubar(false);
+        }
         self.win = None;
         self.app.rt_mut().set_render_tier(None);
         #[cfg(target_os = "macos")]
@@ -159,7 +162,10 @@ impl Host {
                     native.materials.teardown(native.mode.handover_mut());
                 }
                 #[cfg(target_os = "windows")]
-                self.menus.detach_window();
+                {
+                    self.menus.detach_window();
+                    self.app.rt_mut().set_has_native_menubar(false);
+                }
                 self.win = None;
                 self.clear_native_handle();
                 #[cfg(target_os = "windows")]

@@ -119,6 +119,7 @@ pub(super) fn attach_surface(
     effects.push(Effect::AttachSurface { viewport, scale });
     state.prefs.push_env(effects);
     if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
+    if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
     if state.foreground {
         state.visible = true;
         effects.push(Effect::SetVisible(true));

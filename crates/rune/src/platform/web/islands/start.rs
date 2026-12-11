@@ -330,10 +330,18 @@ impl IslandManager {
                 embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
                 automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
             });
+            let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
+            let nv_window = slot.window.clone();
+            native_views.set_wake(Rc::new(move || { nv_window.request_redraw(); }));
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
+            _ = app.set_network_status(super::super::network::current_status());
             let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
+            let net_window = slot.window.clone();
+            let _network = super::super::network::Guard::install(Rc::downgrade(&slot.running), move || {
+                net_window.request_redraw();
+            });
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::super::dev_state::install(key, Rc::downgrade(&slot.running)));
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
@@ -353,10 +361,11 @@ impl IslandManager {
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
+                _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _location_watch, _menus: menus, shortcuts, input,
-                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
+                web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
             });
             slot.window.request_redraw();
         }

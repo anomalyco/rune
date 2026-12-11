@@ -71,6 +71,8 @@ pub(crate) struct State {
     pub(crate) text_scale: f32,
     /// Ordered BCP 47 language tags from Android `Configuration.locales` (`None` until synced).
     pub(crate) languages: Option<Vec<String>>,
+    /// Last network reachability snapshot pushed by `RuneView` (`ConnectivityManager`).
+    pub(crate) network_status: Option<crate::NetworkStatus>,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     /// Temporarily detached while Android recreates the hosting `Activity` for a configuration
@@ -105,6 +107,7 @@ impl Default for State {
             increased_contrast: false,
             text_scale: DEFAULT_TEXT_SCALE,
             languages: None,
+            network_status: None,
             ime_editor: None,
             detached: false,
             retain_token: 0,
@@ -189,6 +192,8 @@ pub(crate) enum Event {
     TextScaleChanged(f32),
     /// Preferred locales changed (`Configuration.locales`, ordered BCP 47 tags).
     LanguagesChanged(Vec<String>),
+    /// Network reachability or path properties changed (`ConnectivityManager`).
+    NetworkStatusChanged(crate::NetworkStatus),
     /// System Back button or gesture pressed (API < 34).
     BackPressed,
     /// Android 14+ predictive back gesture lifecycle callback (`OnBackAnimationCallback`).
@@ -251,6 +256,7 @@ pub(crate) enum Effect {
     SetIncreasedContrast(bool),
     SetTextScale(f32),
     SetLanguages(Vec<String>),
+    SetNetworkStatus(crate::NetworkStatus),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -467,6 +473,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.increased_contrast { effects.push(Effect::SetIncreasedContrast(true)); }
             if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
             if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
+            if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
             request_frame(state, &mut effects);
         }
         Event::SurfaceChanged {
@@ -674,6 +681,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.languages.as_ref() != Some(&langs) {
                 state.languages = Some(langs.clone());
                 effects.push(Effect::SetLanguages(langs));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::NetworkStatusChanged(raw) => {
+            let clean = raw.sanitized();
+            if state.network_status != Some(clean) {
+                state.network_status = Some(clean);
+                effects.push(Effect::SetNetworkStatus(clean));
                 request_frame(state, &mut effects);
             }
         }

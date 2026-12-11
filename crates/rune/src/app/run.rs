@@ -203,6 +203,9 @@ impl<S: 'static> App<S> {
                     Some(init) => init(),
                     None => (self.spec.init)(),
                 });
+                if let Some(bytes) = self.saved_state.take_initial() {
+                    let _ = self.saved_state.restore(&mut state, &bytes);
+                }
                 if let Some(f) = scene_fn { f(&mut state); }
                 state
             })

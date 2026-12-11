@@ -416,3 +416,40 @@ test('putCpuRect uploads a 2x-capped 3x-phone boot buffer (880 x 1912) in 8 boun
         [66, 55, 44, 255],
     );
 });
+
+test('putCpuRect ignores hidden/released ImageData and uploads cleanly into a reallocated strip after resume', () => {
+    const w = 16;
+    const h = 10;
+    const bgra = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+            const p = (y * w + x) * 4;
+            bgra[p] = (x * 7) & 0xff;
+            bgra[p + 1] = (y * 19) & 0xff;
+            bgra[p + 2] = (100 + x + y) & 0xff;
+            bgra[p + 3] = 255;
+        }
+    }
+
+    const ctx = makeCtx();
+    // Hidden state: ImageData released (`null`) and zero-sized upload is a safe no-op.
+    assert.equal(putCpuRect(ctx, null, new Uint8Array(0), 0, 0, 0, 0, 0, false, false), 0);
+    assert.equal(ctx.calls.length, 0);
+
+    // Resumed state: freshly reallocated bounded strip uploads the full frame cleanly.
+    const reallocatedStrip = makeImageData(w, 4, 0);
+    putCpuRect(ctx, reallocatedStrip, bgra, w, 0, 0, w, h, false, false);
+    assert.equal(ctx.calls.length, 3);
+    assert.deepEqual(ctx.calls.map((c) => [c.dy, c.dirtyH]), [[0, 4], [4, 4], [8, 2]]);
+    const lastRowInStrip = w * 4; // row 9 lands at row 1 of the final 2-row strip (rows 8..10)
+    const lastRowInSrc = 9 * w * 4;
+    assert.deepEqual(
+        [
+            reallocatedStrip.data[lastRowInStrip],
+            reallocatedStrip.data[lastRowInStrip + 1],
+            reallocatedStrip.data[lastRowInStrip + 2],
+            reallocatedStrip.data[lastRowInStrip + 3],
+        ],
+        [bgra[lastRowInSrc + 2], bgra[lastRowInSrc + 1], bgra[lastRowInSrc], 255],
+    );
+});

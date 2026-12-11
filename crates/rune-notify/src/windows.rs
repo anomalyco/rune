@@ -14,7 +14,9 @@
 mod payload;
 mod toast;
 
-pub(super) use payload::{click_from_url, decode, xml};
+#[cfg(test)]
+pub(super) use payload::xml;
+pub(super) use payload::{click_from_url, decode, xml_with_images};
 pub(super) use toast::{delivered, post, remove, remove_group, set_click_retention};
 
 use std::sync::Mutex;

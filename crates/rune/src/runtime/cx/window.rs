@@ -333,6 +333,32 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn is_full_screen(&self) -> bool { self.core.is_full_screen() }
+    /// Whether the operating system currently displays a native application or window menu bar for
+    /// this window.
+    ///
+    /// - **macOS**: `true` for desktop windows (the process-wide screen-top `NSMenu` bar).
+    /// - **Windows**: `true` for standard OS-decorated windows where the Win32 menu bar is
+    ///   attached; `false` for custom-titlebar (`App::titlebar`) and borderless windows.
+    /// - **Linux, web, Android, iOS, overlays, and staged playground subviews**: `false`.
+    /// - **Headless runs**: `false` unless set with
+    ///   [`Runtime::set_has_native_menubar`](crate::Runtime::set_has_native_menubar).
+    ///
+    /// Use `!cx.has_native_menubar()` (or `rune_kit::native_menu_bar`) to render an in-window
+    /// fallback `Menubar` from the same [`MenuItem`](crate::MenuItem) tree installed via
+    /// [`App::menu_item`](crate::App::menu_item) / [`AppHandle::set_menu`](crate::AppHandle::set_menu).
+    /// Views and `memo` closures rebuild automatically when this changes.
+    ///
+    /// ```
+    /// # use rune::{Cx, El, Env, Runtime, el};
+    /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+    ///     el().key(if cx.has_native_menubar() { "native" } else { "in-window" }).size(80.0, 24.0)
+    /// }
+    /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+    /// rt.frame(0.0);
+    /// assert!(rt.find("in-window").is_some());
+    /// ```
+    #[inline(always)]
+    pub fn has_native_menubar(&self) -> bool { self.core.has_native_menubar() }
     /// Whether this window currently requests keeping the display awake
     /// ([`App::keep_awake`](crate::App::keep_awake),
     /// [`Tx::set_keep_awake`](crate::Tx::set_keep_awake),

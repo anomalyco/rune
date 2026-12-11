@@ -108,6 +108,47 @@ impl Shortcut {
         labels
     }
 
+    /// Formats this shortcut as a menu display string matching native menu formatting:
+    /// compact modifier glyphs on macOS and iOS (`"⇧⌘S"`) and `"+"`-joined keycaps elsewhere
+    /// (`"Ctrl+Shift+S"`).
+    pub fn menu_display(&self) -> String {
+        self.menu_keycaps()
+            .join(if cfg!(any(target_os = "macos", target_os = "ios")) { "" } else { "+" })
+    }
+
+    /// Converts this shortcut to a [`Chord`](crate::Chord) for in-window key matching.
+    pub fn to_chord(&self) -> crate::Chord {
+        use PhysicalKeyCode::*;
+        let key = match self.key {
+            Escape => crate::ChordKey::Escape,
+            Enter => crate::ChordKey::Enter,
+            Tab => crate::ChordKey::Tab,
+            Backspace => crate::ChordKey::Backspace,
+            Delete => crate::ChordKey::Delete,
+            Insert => crate::ChordKey::Insert,
+            Home => crate::ChordKey::Home,
+            End => crate::ChordKey::End,
+            PageUp => crate::ChordKey::PageUp,
+            PageDown => crate::ChordKey::PageDown,
+            ArrowLeft => crate::ChordKey::Left,
+            ArrowRight => crate::ChordKey::Right,
+            ArrowUp => crate::ChordKey::Up,
+            ArrowDown => crate::ChordKey::Down,
+            PrintScreen => crate::ChordKey::PrintScreen,
+            Space => crate::ChordKey::Char(' '),
+            key if (F1..=F24).contains(&key) => {
+                crate::ChordKey::Function((key as u32 - F1 as u32 + 1) as u8)
+            }
+            key => crate::ChordKey::Char(us_char(key).expect("validated physical shortcut key")),
+        };
+        let mut chord = crate::Chord::new(key);
+        if self.mods & CTRL != 0 { chord = chord.with(crate::ChordMod::Ctrl); }
+        if self.mods & ALT != 0 { chord = chord.with(crate::ChordMod::Alt); }
+        if self.mods & SHIFT != 0 { chord = chord.with(crate::ChordMod::Shift); }
+        if self.mods & SUPER != 0 { chord = chord.with(crate::ChordMod::Super); }
+        chord
+    }
+
     fn key_label(&self) -> String {
         let name = self.key_name();
         if let Some(label) = crate::input::key_table::shortcut_named_label(name) { return label; }
@@ -174,5 +215,32 @@ mod tests {
         assert_eq!(crate::input::key_table::capital_keycap("ı"), "ı");
         assert_eq!(crate::input::key_table::capital_keycap("K"), "K");
         assert_eq!(crate::input::key_table::capital_keycap("/"), "/");
+    }
+
+    #[test]
+    fn menu_display_and_to_chord_cover_every_supported_key() {
+        let _guard = crate::labels::test_lock();
+        crate::set_labels(|_| None);
+        let save: Shortcut = "mod+shift+s".parse().unwrap();
+        let sep = if cfg!(any(target_os = "macos", target_os = "ios")) { "" } else { "+" };
+        assert_eq!(save.menu_display(), save.menu_keycaps().join(sep));
+        let save_chord = save.to_chord();
+        assert_eq!(save_chord.key(), crate::ChordKey::Char('s'));
+        assert!(save_chord.matches(&crate::KeyEvent {
+            key: crate::Key::Command('s'),
+            mods: crate::Mods {
+                shift: true,
+                cmd: true,
+                ctrl: !cfg!(any(target_os = "macos", target_os = "ios")),
+                logo: cfg!(any(target_os = "macos", target_os = "ios")),
+                alt: false,
+            },
+        }));
+        for &(key, _) in KEYS {
+            let sc = Shortcut::from_physical_key(key, crate::Mods { ctrl: true, ..Default::default() }).unwrap();
+            let chord = sc.to_chord();
+            assert!(!sc.menu_display().is_empty());
+            assert!(chord.mods_on(crate::KeyPlatform::Linux).contains(&crate::ChordMod::Primary));
+        }
     }
 }

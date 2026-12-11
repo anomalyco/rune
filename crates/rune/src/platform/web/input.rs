@@ -285,7 +285,9 @@ impl Running {
             }
             self.input.scroll_x = next;
         }
-        if focus { activate(&self.input.handle); }
+        if focus && !matches!(self.app.rt().native_view_focus_owner(), crate::native_view::focus::KeyboardOwner::Hosted { .. }) {
+            activate(&self.input.handle);
+        }
         self.sync_pointer_lock();
     }
 

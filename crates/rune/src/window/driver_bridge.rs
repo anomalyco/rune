@@ -52,6 +52,10 @@ pub(crate) trait DriverBridge {
         self.driver(|rt, app| rt.set_live_visible(app, visible));
     }
 
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
     fn popup_answer(&mut self, popup: &mut crate::popup_menu::Presenter) -> bool {
         self.driver(|rt, app| popup.answer_core(rt, app))
     }

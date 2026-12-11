@@ -18,7 +18,8 @@ use crate::linux_format::{
     fdo_sound_for, fdo_urgency, portal_payload, resolve_fdo_app_icon,
 };
 use crate::{
-    DeliveredNotification, Identity, Notification, Permission, caught, deliver_permission,
+    DeliveredNotification, Identity, Notification, NotificationImage, Permission, caught,
+    deliver_permission,
 };
 use async_channel::{Sender, unbounded};
 use futures_lite::FutureExt;
@@ -27,7 +28,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{OwnedValue, StructureBuilder, Value};
 
 /// How long a single session-bus connect or backend probe waits before timing out.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -318,7 +319,42 @@ pub(crate) fn fdo_hints<'a>(
     if let Some(entry) = desktop_entry {
         hints.insert("desktop-entry", Value::from(entry));
     }
+    if let Some(img) = n.image.as_ref().or(n.avatar.as_ref()) {
+        insert_fdo_image_hint(&mut hints, img);
+    }
     hints
+}
+
+fn insert_fdo_image_hint(
+    hints: &mut HashMap<&'static str, Value<'_>>,
+    img: &NotificationImage,
+) {
+    match img {
+        NotificationImage::Rgba { width, height, pixels } => {
+            if crate::image::validate_rgba(*width, *height, pixels).is_some()
+                && let (Ok(w), Ok(h)) = (i32::try_from(*width), i32::try_from(*height))
+                && let Some(rowstride) = w.checked_mul(4)
+                && let Ok(structure) = StructureBuilder::new()
+                    .append_field(Value::from(w))
+                    .append_field(Value::from(h))
+                    .append_field(Value::from(rowstride))
+                    .append_field(Value::from(true))
+                    .append_field(Value::from(8i32))
+                    .append_field(Value::from(4i32))
+                    .append_field(Value::from(pixels.clone()))
+                    .build()
+            {
+                hints.insert("image-data", Value::Structure(structure));
+            }
+        }
+        NotificationImage::Path(_) | NotificationImage::Encoded { .. } => {
+            if let Some(path) = crate::image::resolve_local_file_path(img)
+                && let Some(path_str) = path.to_str()
+            {
+                hints.insert("image-path", Value::from(path_str.to_owned()));
+            }
+        }
+    }
 }
 
 /// Builds the `org.freedesktop.portal.Notification.AddNotification` vardict for `n` at

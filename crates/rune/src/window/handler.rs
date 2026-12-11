@@ -286,6 +286,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::NetworkStatus(status) => {
+                    this.network_status(event_loop, *status);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 WakeEvent::MaterialPolicyChanged => {
                     for host in this.hosts.iter_mut().flatten() {

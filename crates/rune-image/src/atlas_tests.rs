@@ -341,7 +341,8 @@ fn mid_frame_resize_keeps_first_draw_and_reclaims_old_rect_next_frame() {
 #[test]
 fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_reclaims_after_shrink() {
     for &(w, h, label) in &[(900u32, 900u32, "900x900 shelf"), (1200u32, 1200u32, "1200x1200 standalone")] {
-        let count = IMAGE_ATLAS_MAX_PAGES + 4;
+        let overflow = (IMAGE_ATLAS_MAX_PAGES / 2).clamp(1, 4);
+        let count = IMAGE_ATLAS_MAX_PAGES + overflow;
         let imgs: Vec<Pixels> = (0..count)
             .map(|i| {
                 let p = Pixels::new();
@@ -387,8 +388,9 @@ fn steady_overflow_scene_keeps_pages_resident_without_per_frame_copies_and_recla
             atlas.end_frame();
         }
 
-        // Shrink visible set to IMAGE_ATLAS_MAX_PAGES (keep 6 from 0..10 + the 4 overflow images 10..14).
-        let kept: Vec<usize> = (0..6).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
+        // Shrink visible set to IMAGE_ATLAS_MAX_PAGES (keep head pages + all overflow images).
+        let keep_head = IMAGE_ATLAS_MAX_PAGES - overflow;
+        let kept: Vec<usize> = (0..keep_head).chain(IMAGE_ATLAS_MAX_PAGES..count).collect();
         for &i in &kept {
             assert!(atlas.place(&imgs[i], [w as f32, h as f32]).is_some());
         }

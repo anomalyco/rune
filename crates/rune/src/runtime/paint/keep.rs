@@ -212,6 +212,8 @@ pub(in crate::runtime) struct PaintKeep {
     unmarked: usize,
     /// Nodes copied this paint, and why the others weren't as they were (`RUNE_PAINT_KEEP_LOG`).
     kept: usize,
+    /// Nodes copied without a scroll/rigid shift this paint (O(1) gate for upload-prefix certification).
+    pub(in crate::runtime::paint) unshifted_kept: usize,
     /// Per-frame paint-keep reuse counts (reset each frame step, populated on `keep_end`).
     pub(in crate::runtime) frame_hits: u32,
     pub(in crate::runtime) frame_misses: u32,
@@ -419,6 +421,7 @@ impl RuntimeCore {
         k.cur_max_id = 0;
         k.hi = 0;
         k.kept = 0;
+        k.unshifted_kept = 0;
         k.base_cache = None;
     }
 
@@ -448,6 +451,7 @@ impl RuntimeCore {
         k.cur_max_id = 0;
         k.hi = 0;
         k.kept = 0;
+        k.unshifted_kept = 0;
         k.base_cache = None;
         k.off_once = true;
     }
@@ -700,6 +704,7 @@ pub(in crate::runtime::paint) use reclip::{
     headroom_1_125, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
 };
 pub(in crate::runtime::paint) use scan::NodeImage;
+pub(in crate::runtime) use scan::upload_prefix::UploadPrefixTracker;
 pub(in crate::runtime) use shift::ShiftNode;
 
 /// Ensures `now` has room for `was_len` plus refill slack without hitting `RawVec`'s 2× doubling:

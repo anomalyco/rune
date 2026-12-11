@@ -184,6 +184,9 @@ mod layers_suite {
     mod plan_frame_tests;
     #[path = "layer_rebind_tests.rs"]
     mod rebind_tests;
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "layers/rest_evict_tests.rs"]
+    mod rest_evict_tests;
     #[path = "../runtime/rounded_clip_tests.rs"]
     mod rounded_clip_tests;
     #[path = "layers/scroll_fade_blur_tests.rs"]

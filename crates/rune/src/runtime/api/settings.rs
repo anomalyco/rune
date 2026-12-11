@@ -156,6 +156,11 @@ impl<S: 'static> Runtime<S> {
         /// Shorthand for `self.shader_status(spec).is_ready()`, matching
         /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready).
         pub fn is_shader_ready(spec: &crate::ShaderSpec) -> bool;
+        /// Current host network reachability snapshot, matching
+        /// [`Cx::network_status`](crate::Cx::network_status). Defaults to
+        /// [`NetworkStatus::UNKNOWN`](crate::NetworkStatus::UNKNOWN) until a platform monitor
+        /// reports or headless tests call [`Self::set_network_status`].
+        pub fn network_status() -> crate::NetworkStatus;
         /// Window-scoped settled rendering tier backing this runtime, or `None` while probing /
         /// pending CPU-first handover or in an unclassified headless/web runtime, matching
         /// [`Cx::render_tier`](crate::Cx::render_tier).
@@ -237,6 +242,27 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_full_screen(full_screen: bool);
+        /// Sets what [`Cx::has_native_menubar`] reports for headless tests, marking the view and
+        /// its memos dirty when it changes.
+        ///
+        /// Native hosts set this automatically (`true` on macOS desktop windows and standard
+        /// OS-decorated Windows windows with an attached Win32 menu bar; `false` on Linux, web,
+        /// mobile, overlays, and custom-titlebar or borderless Windows windows). Headless runs
+        /// default to `false`.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, el};
+        /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+        ///     el().key(if cx.has_native_menubar() { "native" } else { "fallback" }).size(40.0, 20.0)
+        /// }
+        /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.find("fallback").is_some());
+        /// rt.set_has_native_menubar(true);
+        /// rt.frame(0.0);
+        /// assert!(rt.find("native").is_some());
+        /// ```
+        pub fn set_has_native_menubar(has_native_menubar: bool);
         /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
         /// memos dirty when it changes.
         ///
@@ -569,6 +595,18 @@ impl<S: 'static> Runtime<S> {
         /// font) slices, returning the registered family names in registration order.
         pub fn add_static_font(bytes: &'static [u8]) -> Vec<String>;
         pub(crate) fn follow_font_families() -> bool;
+    }
+
+    /// Sets the host [`NetworkStatus`](crate::NetworkStatus) for
+    /// [`Cx::network_status`](crate::Cx::network_status) and [`Self::network_status`], marking
+    /// views/memos dirty when read and firing
+    /// [`App::on_network_change`](crate::App::on_network_change) strictly on real sanitized
+    /// transitions. Returns whether the stored status changed.
+    #[inline(always)]
+    pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        let changed = self.with_scoped_driver(|core, app| core.set_network_status(app, status));
+        self.drain_headless_shared_windows();
+        changed
     }
 
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build

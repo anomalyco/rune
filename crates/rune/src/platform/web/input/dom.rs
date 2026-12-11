@@ -67,6 +67,7 @@ impl Running {
         self.app.frame(0.0);
         self.commit_requests(window);
         self.sync_input(activate);
+        self.sync_native_views();
     }
 
     fn commit_hidden(&mut self, window: &Arc<Window>) {
@@ -76,10 +77,20 @@ impl Running {
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
-        self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        // Mirror native `window/host/lifecycle/close/release.rs`: clear pending confirmations and
+        // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
+        // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
+        // retained hit target or property splice can reference dropped atlas/image handles.
+        self.clear_retained_present_pending();
+        self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
-        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
+        {
+            let rt = self.app.rt_mut();
+            rt.drop_images();
+            rt.rest();
+            rt.release_hidden();
+        }
         if let Some(cpu) = self.draw.cpu_mut()
             && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
         {
@@ -90,6 +101,7 @@ impl Running {
             let rt = self.app.rt_mut();
             side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
             let _ = side.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            let _ = side.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
             side.renderer.trim_uploads();
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;
@@ -143,6 +155,45 @@ impl Running {
                 return false;
             }
             Some("a11y_flush") => { self.run_a11y_schedule(crate::runtime::web_a11y::schedule::ScheduleEvent::ConsumerDemand); return false; }
+            Some("native_view_focus") => {
+                use crate::native_view::focus::{KeyboardOwner, PlatformFocusEvent};
+                use crate::native_view::web::plan::{WebFocusSignal, parse_focus_event};
+                let Some(signal) = parse_focus_event(event) else {
+                    return false;
+                };
+                let is_tab_out = matches!(
+                    signal,
+                    WebFocusSignal::Platform(PlatformFocusEvent::TabbedOut { .. })
+                );
+                let changed = match signal {
+                    WebFocusSignal::Platform(ev) => self.app.apply_native_view_focus_events(vec![ev]),
+                    WebFocusSignal::Blurred { view } => {
+                        if matches!(
+                            self.app.rt().native_view_focus_owner(),
+                            KeyboardOwner::Hosted { view: cur, .. } if cur == view
+                        ) {
+                            self.app.rt_mut().web_canvas_blur()
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if let Some(cmd) = self.app.rt_mut().take_native_view_focus_command() {
+                    self.native_views.schedule_focus(cmd);
+                }
+                if !changed {
+                    return false;
+                }
+                self.frame_touch.mark_full();
+                self.app.frame(0.0);
+                self.commit_requests(window);
+                let activate = is_tab_out
+                    && self.app.rt().native_view_focus_owner() == KeyboardOwner::Rune
+                    && (!self.input.preserve_host_focus || web_math::focus_policy::has_rune_focus(self.app.rt()));
+                self.sync_input(activate);
+                self.sync_native_views();
+                return true;
+            }
             Some("file_dialog") => { let ok = file_dialog::handle_event(self.app.rt_mut(), event); if ok { self.frame_touch.mark_full(); } return ok; }
             Some("gesture_start") => {
                 let point = event["x"].as_f64().zip(event["y"].as_f64())
@@ -359,6 +410,7 @@ impl Running {
         self.commit_requests(window);
         let activate = web_math::focus_policy::should_activate_dom_event(activate, a11y_press, self.app.rt(), self.input.preserve_host_focus);
         self.sync_input(activate);
+        self.sync_native_views();
         if flush_a11y {
             self.run_a11y_schedule(crate::runtime::web_a11y::schedule::ScheduleEvent::ConsumerDemand);
         }

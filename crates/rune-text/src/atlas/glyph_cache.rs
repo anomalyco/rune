@@ -16,12 +16,24 @@ mod replay;
 mod retain;
 
 /// Bytes all entries may hold before the least recently painted go.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_BYTES: usize = 4 << 20;
+/// Bytes all entries may hold on `wasm32` before the least recently painted go (2 MiB).
+#[cfg(target_arch = "wasm32")]
+const MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Entries kept at most.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ENTRIES: usize = 2048;
+/// Entries kept at most on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_ENTRIES: usize = 1024;
 /// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` once cold
 /// entries not painted on the latest frame go; `rune.text.caches` also reflects map table capacity.
+#[cfg(not(target_arch = "wasm32"))]
 const IDLE_BYTES: usize = 1 << 20;
+/// Live entry bytes (`GlyphCache::bytes`) retained at most across `TextSystem::rest()` on `wasm32` (512 KiB).
+#[cfg(target_arch = "wasm32")]
+const IDLE_BYTES: usize = 512 * 1024;
 /// Entries retained at most across `TextSystem::rest()`.
 const IDLE_ENTRIES: usize = 512;
 /// One paragraph's share: past it, an entry drops its lines and starts again from what shows.

@@ -6,8 +6,11 @@
 //! by default (matching native Win32, GTK and macOS menu bars).
 
 mod input;
+mod native;
 #[cfg(test)]
 mod split_tests;
+
+pub use native::{MenubarState, native_menu_bar};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -321,6 +324,8 @@ pub struct Menubar {
     alt_activation: bool,
     show_access_keys: Option<bool>,
     focus_return: Option<String>,
+    pub(super) shortcut_eager: Option<rune::KeyHandler>,
+    pub(super) shortcut_fallback: Option<rune::KeyHandler>,
 }
 
 impl Menubar {
@@ -343,6 +348,8 @@ impl Menubar {
             alt_activation: default_alt_activation(),
             show_access_keys: None,
             focus_return: None,
+            shortcut_eager: None,
+            shortcut_fallback: None,
         }
     }
 
@@ -565,6 +572,12 @@ impl Menubar {
             bar = (bind.key)(bar, Rc::new(move |s, ev, tx| handle_closed_menubar_key(s, ev, tx, &sl, &sh.live_open, &st)));
             let sh = plan.shared.clone();
             bar = bar.on_focus_within_change_any(move |within, tx| if !within && sh.live_open.get().is_none() { tx.set_keyboard_cues(false); tx.clear_menu_return_focus(); });
+        }
+        if let Some(eager) = self.shortcut_eager.take() {
+            bar = bar.on_menu_shortcut_handler(eager);
+        }
+        if let Some(fallback) = self.shortcut_fallback.take() {
+            bar = bar.on_menu_shortcut_fallback_handler(fallback);
         }
 
         bar
