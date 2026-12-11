@@ -434,20 +434,42 @@ fn windows_cpu_time_conversion_and_failure_isolation() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
+fn assert_proc_status_memory(u: Usage) {
+    #[cfg(target_os = "linux")]
+    {
+        let resident = u.resident.unwrap();
+        let peak = u.resident_peak.unwrap();
+        assert!(resident > 0, "{u:?}");
+        assert!(peak >= resident, "{u:?}");
+        assert!(u.anonymous_resident.is_some(), "{u:?}");
+    }
+    #[cfg(target_os = "android")]
+    {
+        // Restricted Android SELinux policies or kernels may deny `/proc/self/status` or omit
+        // `RssAnon`; validate invariants whenever counters are reported.
+        if let Some(resident) = u.resident {
+            assert!(resident > 0, "{u:?}");
+            if let Some(peak) = u.resident_peak {
+                assert!(peak >= resident, "{u:?}");
+            }
+        }
+        if let Some(peak) = u.resident_peak {
+            assert!(peak > 0, "{u:?}");
+        }
+    }
+    assert_eq!(u.footprint, None);
+    assert_eq!(u.footprint_peak, None);
+    assert_eq!(u.private_commit, None);
+    assert_eq!(u.fds, None);
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[test]
 fn memory_usage_reads_linux_proc_status_without_cpu() {
     let allocs_before = alloc::thread_allocations();
     let u = memory_usage();
     assert_eq!(alloc::thread_allocations(), allocs_before);
-    let resident = u.resident.unwrap();
-    let peak = u.resident_peak.unwrap();
-    assert!(resident > 0, "{u:?}");
-    assert!(peak >= resident, "{u:?}");
-    assert!(u.anonymous_resident.is_some(), "{u:?}");
-    assert_eq!(u.footprint, None);
-    assert_eq!(u.footprint_peak, None);
-    assert_eq!(u.private_commit, None);
-    assert_eq!(u.fds, None);
+    assert_proc_status_memory(u);
     assert_eq!(u.cpu_time, None);
 }
 
@@ -455,17 +477,13 @@ fn memory_usage_reads_linux_proc_status_without_cpu() {
 #[test]
 fn usage_reads_linux_proc_status_counters() {
     let u = usage();
-    let resident = u.resident.unwrap();
-    let peak = u.resident_peak.unwrap();
-    assert!(resident > 0, "{u:?}");
-    assert!(peak >= resident, "{u:?}");
-    assert!(u.anonymous_resident.is_some(), "{u:?}");
-    let cpu_before = u.cpu_time.unwrap();
-    assert_cpu_time_advances(cpu_before);
-    assert_eq!(u.footprint, None);
-    assert_eq!(u.footprint_peak, None);
-    assert_eq!(u.private_commit, None);
-    assert_eq!(u.fds, None);
+    assert_proc_status_memory(u);
+    #[cfg(target_os = "linux")]
+    assert_cpu_time_advances(u.cpu_time.unwrap());
+    #[cfg(target_os = "android")]
+    if let Some(cpu_before) = u.cpu_time {
+        assert_cpu_time_advances(cpu_before);
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
