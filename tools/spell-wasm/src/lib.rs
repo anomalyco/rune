@@ -7,6 +7,9 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+compile_error!("spell-wasm only supports single-threaded wasm32");
+
 use std::alloc::{Layout, alloc as heap_alloc, dealloc as heap_dealloc};
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -17,10 +20,11 @@ mod wire;
 
 /// Maximum simultaneously loaded Hunspell dictionaries inside one guest instance.
 const MAX_DICTS: usize = 16;
-/// Maximum byte size accepted for a single `.aff` or `.dic` input buffer (32 MiB, matching Linux).
-const MAX_DICT_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decoded UTF-8 byte size accepted for a single `.aff` or `.dic` buffer (64 MiB:
+/// a 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `spellbook`).
+const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum single guest allocation via [`alloc`].
-const MAX_ALLOC_BYTES: usize = MAX_DICT_FILE_BYTES;
+const MAX_ALLOC_BYTES: usize = MAX_DECODED_BYTES;
 /// Maximum UTF-8 byte length of a single checked or suggested word.
 const MAX_WORD_BYTES: usize = 512;
 /// Maximum UTF-8 byte length of a single learned word (matching Linux).
@@ -148,11 +152,11 @@ pub extern "C" fn load_dict(aff_ptr: u32, aff_len: u32, dic_ptr: u32, dic_len: u
         return -1;
     }
     // SAFETY: Host staged immutable UTF-8 `.aff` bytes via `alloc`.
-    let Some(aff_bytes) = (unsafe { guest_slice(aff_ptr, aff_len, MAX_DICT_FILE_BYTES) }) else {
+    let Some(aff_bytes) = (unsafe { guest_slice(aff_ptr, aff_len, MAX_DECODED_BYTES) }) else {
         return -1;
     };
     // SAFETY: Host staged immutable UTF-8 `.dic` bytes via `alloc`.
-    let Some(dic_bytes) = (unsafe { guest_slice(dic_ptr, dic_len, MAX_DICT_FILE_BYTES) }) else {
+    let Some(dic_bytes) = (unsafe { guest_slice(dic_ptr, dic_len, MAX_DECODED_BYTES) }) else {
         return -1;
     };
     if aff_bytes.is_empty() || dic_bytes.is_empty() {

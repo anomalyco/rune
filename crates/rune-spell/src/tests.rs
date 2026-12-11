@@ -435,7 +435,7 @@ fn suggestion_wire_codec_rejects_malformed_truncated_and_oversized_payloads() {
 
 #[test]
 fn web_module_machine_transitions_and_binary_validation() {
-    use web::{
+    use wasm_state::{
         ALL_EXPORTS_MASK, DEFAULT_WEB_SPELL_URL, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect,
         ModuleEvent, ModuleMachine, ModuleState, WASM_MAGIC, is_supported_import,
         is_valid_wasm_header, required_export_bit,
@@ -632,12 +632,36 @@ fn web_dict_store_parks_for_module_fails_cleanly_and_handles_trap_and_reset() {
     assert_eq!(c2.load(Ordering::Relaxed), 1);
     assert_eq!(store.active_ready(&s(&["en-US"])), vec![&(1, 0)]);
 
-    // Case 2: fail_matching invalidates only handles from the trapped instance generation.
+    // Case 2: handle_trap allows up to MAX_TRAP_RELOADS clean reloads before failing closed.
     assert_eq!(store.prepare(&s(&["de-DE"]), None), (false, s(&["de-DE"])));
     store.finish("de-DE", Some((2, 0)));
-    store.fail_matching(|&(gen_id, _)| gen_id == 1);
+    // Trap 1 on gen 1: evicts en-US for reload while leaving healthy gen 2 (de-DE) intact.
+    assert!(store.handle_trap(|&(gen_id, _)| gen_id == 1));
     assert!(store.active_ready(&s(&["en-US"])).is_empty());
     assert_eq!(store.active_ready(&s(&["de-DE"])), vec![&(2, 0)]);
+    // Duplicate trap report for already-evicted gen 1 is a no-op and does not burn reload budget.
+    assert!(!store.handle_trap(|&(gen_id, _)| gen_id == 1));
+    // Reload en-US on fresh gen 3 -> Trap 2 still evicts for reload (budget == MAX_TRAP_RELOADS).
+    assert_eq!(
+        store.prepare(&s(&["en-US"]), None),
+        (false, s(&["en-US"]))
+    );
+    store.finish("en-US", Some((3, 0)));
+    assert!(store.handle_trap(|&(gen_id, _)| gen_id == 3));
+    assert_eq!(
+        store.prepare(&s(&["en-US"]), None),
+        (false, s(&["en-US"]))
+    );
+    // Reload en-US on gen 4 -> Trap 3 exhausts MAX_TRAP_RELOADS and fails closed to Dict::Failed.
+    store.finish("en-US", Some((4, 0)));
+    assert_eq!(web::MAX_TRAP_RELOADS, 2);
+    assert!(!store.handle_trap(|&(gen_id, _)| gen_id == 4));
+    assert!(store.active_ready(&s(&["en-US"])).is_empty());
+    assert_eq!(
+        store.prepare(&s(&["en-US"]), None),
+        (true, Vec::<String>::new()),
+        "exhausted trap budget must settle as Dict::Failed without looping"
+    );
 
     // Case 3: spell.wasm fails while one dict is PendingModule and another is Loading.
     let (w_es, c_es) = make_wake();
@@ -670,7 +694,7 @@ fn web_dict_store_parks_for_module_fails_cleanly_and_handles_trap_and_reset() {
     assert!(store.finish("fr-FR", Some((2, 1))).is_empty());
     assert!(store.active_ready(&s(&["fr-FR"])).is_empty());
 
-    // Case 4: reset clears all slots and wakes any in-flight waiters.
+    // Case 4: reset clears all slots, restores trap reload budget, and wakes in-flight waiters.
     let (w_it, c_it) = make_wake();
     assert_eq!(
         store.prepare(&s(&["it-IT"]), Some(&w_it)),
@@ -680,6 +704,122 @@ fn web_dict_store_parks_for_module_fails_cleanly_and_handles_trap_and_reset() {
     assert_eq!(c_it.load(Ordering::Relaxed), 1);
     assert!(store.active_ready(&s(&["de-DE"])).is_empty());
     assert_eq!(store.prepare(&s(&["de-DE"]), None), (false, s(&["de-DE"])));
+    store.finish("de-DE", Some((5, 0)));
+    assert!(
+        store.handle_trap(|&(gen_id, _)| gen_id == 5),
+        "reset must restore bounded trap reload budget for a new module lifecycle"
+    );
+}
+
+#[test]
+fn web_dict_store_all_ready_and_deselected_eviction_prevent_slot_exhaustion() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use rune_core::live::Wake;
+
+    let make_wake = || -> (Arc<Wake>, Arc<AtomicUsize>) {
+        let count = Arc::new(AtomicUsize::new(0));
+        let c = count.clone();
+        let wake = Wake::new(Arc::new(move || {
+            c.fetch_add(1, Ordering::Relaxed);
+        }));
+        (wake, count)
+    };
+
+    let mut store = web::DictStore::<i32>::default();
+    assert_eq!(
+        store.prepare(&s(&["en-US", "de-DE"]), None),
+        (false, s(&["en-US", "de-DE"]))
+    );
+    store.finish("en-US", Some(0));
+    store.finish("de-DE", Some(1));
+
+    // `all_ready` exposes every loaded dictionary regardless of active filter so `learn` updates
+    // all loaded dicts consistently.
+    assert_eq!(store.active_ready(&s(&["de-DE"])), vec![&1]);
+    assert_eq!(store.all_ready(), vec![&0, &1]);
+
+    // Switching languages evicts deselected Ready handles (for `free_dict`) and wakes any
+    // evicted in-flight waiters.
+    let (w_fr, c_fr) = make_wake();
+    assert_eq!(
+        store.prepare(&s(&["fr-FR"]), Some(&w_fr)),
+        (false, s(&["fr-FR"]))
+    );
+    let (evicted, woken) = store.evict_deselected(&s(&["de-DE"]));
+    assert_eq!(evicted, vec![0]);
+    assert_eq!(woken.len(), 1);
+    for w in woken.iter().filter_map(std::sync::Weak::upgrade) {
+        w.notify();
+    }
+    assert_eq!(c_fr.load(Ordering::Relaxed), 1);
+    assert_eq!(store.all_ready(), vec![&1]);
+    // Stale completion for evicted fr-FR is ignored cleanly.
+    assert!(!store.is_in_flight("fr-FR"));
+    assert!(store.finish("fr-FR", Some(2)).is_empty());
+
+    // Cycling through > 16 distinct languages never exceeds 1 live slot when deselected slots are
+    // evicted before loading the next language.
+    for idx in 0..24 {
+        let tag = format!("l{idx}-US");
+        let keep = vec![tag.clone()];
+        let (freed, _) = store.evict_deselected(&keep);
+        assert_eq!(freed.len(), 1);
+        assert_eq!(store.prepare(&keep, None), (false, keep.clone()));
+        store.finish(&tag, Some(idx % 16));
+        assert_eq!(store.all_ready().len(), 1);
+    }
+}
+
+#[test]
+fn web_misspelled_across_fails_open_when_unchecked_or_trapped() {
+    use web::{CheckOutcome, misspelled_across};
+
+    let text = "hello teh wrld";
+
+    // When every active handle returns Skipped (e.g. Unavailable), checked_any == false -> fail
+    // open with zero misspelled words instead of red-underlining the whole document.
+    assert_eq!(
+        misspelled_across(&[0u32, 1u32], text, |_, _| CheckOutcome::Skipped),
+        (Vec::new(), None)
+    );
+
+    // One Skipped handle + one live handle rejecting "teh" and "wrld" still marks both words.
+    let (found, trapped) = misspelled_across(&[0u32, 1u32], text, |h, word| {
+        if h == 0 {
+            CheckOutcome::Skipped
+        } else if word == "hello" {
+            CheckOutcome::Correct
+        } else {
+            CheckOutcome::Misspelled
+        }
+    });
+    assert_eq!(trapped, None);
+    let words: Vec<&str> = found.iter().map(|&(a, b)| &text[a..b]).collect();
+    assert_eq!(words, vec!["teh", "wrld"]);
+
+    // A word accepted by ANY active dictionary is correct (multilingual semantics).
+    let (multi, trapped) = misspelled_across(&[0u32, 1u32], "hello welt wrld", |h, word| {
+        match (h, word) {
+            (0, "hello") | (1, "welt") => CheckOutcome::Correct,
+            _ => CheckOutcome::Misspelled,
+        }
+    });
+    assert_eq!(trapped, None);
+    assert_eq!(multi, vec![(11, 15)]);
+
+    // Guest trap aborts immediately, fails open with empty ranges, and reports trapped gen_id.
+    let mut calls = 0usize;
+    let (on_trap, trap_gen) = misspelled_across(&[7u64], text, |gen_id, _| {
+        calls += 1;
+        CheckOutcome::Trapped(gen_id)
+    });
+    assert!(on_trap.is_empty());
+    assert_eq!(trap_gen, Some(7));
+    assert_eq!(calls, 1, "trap must short-circuit remaining words");
 }
 
 #[test]

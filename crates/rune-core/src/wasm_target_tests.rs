@@ -215,6 +215,7 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/hunspell.rs",
             "src/web.rs",
             "src/wasm_host.rs",
+            "src/wasm_state.rs",
             "src/wire.rs",
         ],
     );

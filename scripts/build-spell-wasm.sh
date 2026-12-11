@@ -28,7 +28,7 @@ if [[ -z ${RUSTUP_TOOLCHAIN:-} ]] && toolchain=$(rustup show active-toolchain 2>
 fi
 
 cargo_home=${CARGO_HOME:-"$HOME/.cargo"}
-rustflags="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/rune --remap-path-prefix=$HOME=/home --remap-path-prefix=$cargo_home=/cargo -C link-arg=--max-memory=134217728"
+rustflags="${RUSTFLAGS:-} --remap-path-prefix=$repo_root=/rune --remap-path-prefix=$HOME=/home --remap-path-prefix=$cargo_home=/cargo -C link-arg=--max-memory=268435456"
 
 CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
 CARGO_PROFILE_RELEASE_LTO=true \

@@ -67,6 +67,8 @@ mod platform {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
 mod wasm_host;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
+mod wasm_state;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod web;
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell")))]
 mod wire;
@@ -166,7 +168,9 @@ pub fn set_languages(tags: &[String]) {
         std::mem::replace(&mut *chosen, tags.to_vec())
     };
     drop(prev);
-    GENERATION.fetch_add(1, Ordering::Relaxed);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
+    platform::sync_active_languages();
 }
 
 /// A language tag's English name as a browser's `Intl.DisplayNames` gives it: `en-US` is

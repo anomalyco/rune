@@ -10,202 +10,9 @@
 
 use std::sync::{Arc, Weak};
 
-/// Default URL from which browser `wasm32-unknown-unknown` builds fetch `spell.wasm`.
-pub(crate) const DEFAULT_WEB_SPELL_URL: &str = "spell.wasm";
-
-/// Minimum valid WebAssembly binary size: 4-byte `\0asm` magic plus 4-byte version.
-pub(crate) const MIN_WASM_BYTES: usize = 8;
-
-/// Defensive upper bound for fetched `spell.wasm` (4 MiB).
-pub(crate) const MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
-
-/// WebAssembly binary magic header (`\0asm`).
-pub(crate) const WASM_MAGIC: [u8; 4] = *b"\0asm";
-
-/// Bitmask requiring all 8 exported functions (`bits 0..8`) plus exported `"memory"` (`bit 8`).
-pub(crate) const ALL_EXPORTS_MASK: u32 = (1 << 9) - 1;
-
-/// Validates the WebAssembly binary magic prefix (`\0asm`) and sane payload size bounds before
-/// handing fetched bytes to `WebAssembly.compile`.
-pub(crate) fn is_valid_wasm_header(prefix: &[u8], total_len: usize) -> bool {
-    total_len >= MIN_WASM_BYTES
-        && total_len <= MAX_WASM_BYTES
-        && prefix.len() >= WASM_MAGIC.len()
-        && prefix[..WASM_MAGIC.len()] == WASM_MAGIC
-}
-
-/// Returns the bit for one required export of `spell.wasm`, or `0` if unrelated.
-pub(crate) fn required_export_bit(name: &str, kind: &str) -> u32 {
-    match (name, kind) {
-        ("alloc", "function") => 1 << 0,
-        ("dealloc", "function") => 1 << 1,
-        ("out_ptr", "function") => 1 << 2,
-        ("load_dict", "function") => 1 << 3,
-        ("free_dict", "function") => 1 << 4,
-        ("check_word", "function") => 1 << 5,
-        ("suggest", "function") => 1 << 6,
-        ("add_word", "function") => 1 << 7,
-        ("memory", "memory") => 1 << 8,
-        _ => 0,
-    }
-}
-
-/// `spell.wasm` is completely self-contained with zero host imports.
-pub(crate) fn is_supported_import(_module: &str, _name: &str, _kind: &str) -> bool {
-    false
-}
-
-/// Explicit lifecycle state for browser `spell.wasm` fetching and compilation.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) enum ModuleState<M> {
-    #[default]
-    Unloaded,
-    Loading {
-        attempt: u64,
-    },
-    Ready(M),
-    Failed,
-}
-
-/// Inputs to [`ModuleMachine::step`].
-#[derive(Debug)]
-pub(crate) enum ModuleEvent<M> {
-    /// Spellcheck requested the compiled `spell.wasm` module.
-    Request,
-    /// Fetch, compilation, and export/import validation for `attempt` succeeded with `module`.
-    Loaded { attempt: u64, module: M },
-    /// Fetch, response validation, compilation, or export/import validation for `attempt` failed.
-    LoadFailed { attempt: u64 },
-    /// Host configured a new URL for `spell.wasm`.
-    SetUrl(String),
-}
-
-/// Side effect returned by [`ModuleMachine::step`] for the browser host to execute outside any
-/// `RefCell` borrow.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum ModuleEffect {
-    /// Spawn an async fetch + compile task for `(attempt, url)`.
-    StartFetch { attempt: u64, url: String },
-    /// Flush any dictionaries already fetched into the newly ready `spell.wasm` module and wake
-    /// waiting windows.
-    ModuleReady,
-    /// Fail pending/loading dictionaries because `spell.wasm` could not load and wake waiting
-    /// windows so spellcheck settles cleanly.
-    ModuleFailed,
-    /// Clear the cached guest instance and reset web dictionary state after a URL change so the
-    /// next spellcheck fetches cleanly from the new URL.
-    ResetForNewUrl,
-}
-
-/// Pure-Rust explicit state machine owning the `spell.wasm` lifecycle, configured URL, and
-/// monotonic attempt counter. Shared between `src/wasm_host.rs` and native unit tests.
-#[derive(Debug)]
-pub(crate) struct ModuleMachine<M> {
-    state: ModuleState<M>,
-    url: String,
-    next_attempt: u64,
-}
-
-impl<M> Default for ModuleMachine<M> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<M> ModuleMachine<M> {
-    pub(crate) fn new() -> Self {
-        Self {
-            state: ModuleState::Unloaded,
-            url: DEFAULT_WEB_SPELL_URL.to_owned(),
-            next_attempt: 0,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn state(&self) -> &ModuleState<M> {
-        &self.state
-    }
-
-    #[cfg(test)]
-    pub(crate) fn url(&self) -> &str {
-        &self.url
-    }
-
-    pub(crate) fn ready_module(&self) -> Option<&M> {
-        match &self.state {
-            ModuleState::Ready(module) => Some(module),
-            ModuleState::Unloaded | ModuleState::Loading { .. } | ModuleState::Failed => None,
-        }
-    }
-
-    pub(crate) fn is_failed(&self) -> bool {
-        matches!(self.state, ModuleState::Failed)
-    }
-
-    fn alloc_attempt(&mut self) -> u64 {
-        self.next_attempt = self.next_attempt.wrapping_add(1).max(1);
-        self.next_attempt
-    }
-
-    pub(crate) fn step(&mut self, event: ModuleEvent<M>) -> Option<ModuleEffect> {
-        match event {
-            ModuleEvent::Request => match self.state {
-                ModuleState::Unloaded => {
-                    let attempt = self.alloc_attempt();
-                    self.state = ModuleState::Loading { attempt };
-                    Some(ModuleEffect::StartFetch {
-                        attempt,
-                        url: self.url.clone(),
-                    })
-                }
-                ModuleState::Loading { .. } | ModuleState::Ready(_) | ModuleState::Failed => None,
-            },
-            ModuleEvent::Loaded { attempt, module } => match self.state {
-                ModuleState::Loading { attempt: cur } if cur == attempt => {
-                    self.state = ModuleState::Ready(module);
-                    Some(ModuleEffect::ModuleReady)
-                }
-                ModuleState::Unloaded
-                | ModuleState::Loading { .. }
-                | ModuleState::Ready(_)
-                | ModuleState::Failed => None,
-            },
-            ModuleEvent::LoadFailed { attempt } => match self.state {
-                ModuleState::Loading { attempt: cur } if cur == attempt => {
-                    self.state = ModuleState::Failed;
-                    Some(ModuleEffect::ModuleFailed)
-                }
-                ModuleState::Unloaded
-                | ModuleState::Loading { .. }
-                | ModuleState::Ready(_)
-                | ModuleState::Failed => None,
-            },
-            ModuleEvent::SetUrl(raw_url) => {
-                let trimmed = raw_url.trim();
-                if trimmed.is_empty() || trimmed == self.url {
-                    return None;
-                }
-                self.url.clear();
-                self.url.push_str(trimmed);
-                match self.state {
-                    ModuleState::Unloaded => None,
-                    ModuleState::Failed | ModuleState::Ready(_) => {
-                        self.state = ModuleState::Unloaded;
-                        Some(ModuleEffect::ResetForNewUrl)
-                    }
-                    ModuleState::Loading { .. } => {
-                        let attempt = self.alloc_attempt();
-                        self.state = ModuleState::Loading { attempt };
-                        Some(ModuleEffect::StartFetch {
-                            attempt,
-                            url: self.url.clone(),
-                        })
-                    }
-                }
-            }
-        }
-    }
-}
+/// Maximum guest traps per module lifecycle that evict trapped `Ready` dictionaries for a clean
+/// reload before failing closed to `Dict::Failed`.
+pub(crate) const MAX_TRAP_RELOADS: u8 = 2;
 
 /// Decoded Hunspell `.aff`/`.dic` strings parked while waiting for `spell.wasm` to finish
 /// streaming compilation.
@@ -232,11 +39,15 @@ pub(crate) enum Dict<T> {
 /// native unit tests.
 pub(crate) struct DictStore<T> {
     dicts: Vec<(Box<str>, Dict<T>)>,
+    trap_reloads: u8,
 }
 
 impl<T> Default for DictStore<T> {
     fn default() -> Self {
-        Self { dicts: Vec::new() }
+        Self {
+            dicts: Vec::new(),
+            trap_reloads: 0,
+        }
     }
 }
 
@@ -396,21 +207,72 @@ impl<T> DictStore<T> {
         woken
     }
 
-    /// Marks every `Ready` dictionary matching `pred` as `Failed` (used to invalidate handles
-    /// belonging to a trapped guest instance without looping over network fetches).
-    pub(crate) fn fail_matching(&mut self, pred: impl Fn(&T) -> bool) {
-        for (_, slot) in &mut self.dicts {
-            if let Dict::Ready(ref val) = *slot
-                && pred(val)
-            {
-                *slot = Dict::Failed;
+    /// Handles a guest trap affecting `Ready` dictionaries matching `pred`.
+    ///
+    /// For up to [`MAX_TRAP_RELOADS`] traps per module lifecycle (when at least one ready
+    /// dictionary matched), removes matching `Ready` slots so the next `prepare` performs a clean
+    /// reload on a fresh guest instance; once the reload budget is exhausted, marks matching slots
+    /// `Dict::Failed` so deterministic traps fail closed without looping.
+    ///
+    /// Returns `true` if matching slots were evicted for reload, `false` if failed closed or no
+    /// slot matched.
+    pub(crate) fn handle_trap(&mut self, pred: impl Fn(&T) -> bool) -> bool {
+        let has_match = self
+            .dicts
+            .iter()
+            .any(|(_, slot)| matches!(slot, Dict::Ready(val) if pred(val)));
+        if !has_match {
+            return false;
+        }
+        if self.trap_reloads < MAX_TRAP_RELOADS {
+            self.trap_reloads += 1;
+            self.dicts
+                .retain(|(_, slot)| !matches!(slot, Dict::Ready(val) if pred(val)));
+            true
+        } else {
+            for (_, slot) in &mut self.dicts {
+                if let Dict::Ready(ref val) = *slot
+                    && pred(val)
+                {
+                    *slot = Dict::Failed;
+                }
             }
+            false
         }
     }
 
-    /// Clears all tracked dictionaries (e.g. after `set_web_spell_url` resets the module) and
-    /// returns deduplicated waiters from any in-flight entries so no window is left stranded.
+    /// Evicts every dictionary whose tag does not match any entry in `keep`, returning evicted
+    /// `Ready` values (so the caller can release guest handles outside borrows) and deduplicated
+    /// waiters from any evicted `Loading`/`PendingModule` entries.
+    pub(crate) fn evict_deselected(
+        &mut self,
+        keep: &[String],
+    ) -> (Vec<T>, Vec<Weak<rune_core::live::Wake>>) {
+        let mut evicted = Vec::new();
+        let mut woken = Vec::new();
+        let mut retained = Vec::with_capacity(self.dicts.len());
+        for (tag, slot) in self.dicts.drain(..) {
+            if keep.iter().any(|wanted| super::tags_match(&tag, wanted)) {
+                retained.push((tag, slot));
+            } else {
+                match slot {
+                    Dict::Ready(val) => evicted.push(val),
+                    Dict::Loading(waiters) | Dict::PendingModule { waiters, .. } => {
+                        extend_waiters_dedup(&mut woken, waiters);
+                    }
+                    Dict::Failed => {}
+                }
+            }
+        }
+        self.dicts = retained;
+        (evicted, woken)
+    }
+
+    /// Clears all tracked dictionaries (e.g. after `set_web_spell_url` resets the module), resets
+    /// the trap-reload budget, and returns deduplicated waiters from any in-flight entries so no
+    /// window is left stranded.
     pub(crate) fn reset(&mut self) -> Vec<Weak<rune_core::live::Wake>> {
+        self.trap_reloads = 0;
         let mut woken = Vec::new();
         for (_, slot) in self.dicts.drain(..) {
             match slot {
@@ -433,6 +295,70 @@ impl<T> DictStore<T> {
             })
             .collect()
     }
+
+    /// All ready dictionaries regardless of active language selection (e.g. so `learn` updates
+    /// every currently loaded guest dictionary consistently).
+    pub(crate) fn all_ready(&self) -> Vec<&T> {
+        self.dicts
+            .iter()
+            .filter_map(|(_, d)| match d {
+                Dict::Ready(d) => Some(d),
+                Dict::Loading(_) | Dict::PendingModule { .. } | Dict::Failed => None,
+            })
+            .collect()
+    }
+}
+
+/// Outcome of checking one word against a single dictionary handle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckOutcome {
+    /// Dictionary accepted the word.
+    Correct,
+    /// Dictionary rejected the word (misspelled in this dictionary).
+    Misspelled,
+    /// Dictionary could not be consulted (e.g. unavailable handle or rejected input).
+    Skipped,
+    /// Guest instance trapped; abort checking immediately and fail open.
+    Trapped(u64),
+}
+
+/// Checks `text` using `hunspell::misspelled_with` across `handles`, failing open when no active
+/// dictionary could check a word (`checked_any == false`) or when a guest traps.
+/// Returns `(misspelled_ranges, trapped_instance_gen)`.
+pub(crate) fn misspelled_across<H: Copy>(
+    handles: &[H],
+    text: &str,
+    mut check: impl FnMut(H, &str) -> CheckOutcome,
+) -> (Vec<(usize, usize)>, Option<u64>) {
+    if handles.is_empty() {
+        return (Vec::new(), None);
+    }
+    let mut trapped = None;
+    let found = crate::hunspell::misspelled_with(text, |word| {
+        if trapped.is_some() {
+            return true;
+        }
+        let mut checked_any = false;
+        for &handle in handles {
+            match check(handle, word) {
+                CheckOutcome::Correct => return true,
+                CheckOutcome::Misspelled => {
+                    checked_any = true;
+                }
+                CheckOutcome::Skipped => {}
+                CheckOutcome::Trapped(gen_id) => {
+                    trapped = Some(gen_id);
+                    return true;
+                }
+            }
+        }
+        // Fail open if no dictionary could actually check this word.
+        !checked_any
+    });
+    if trapped.is_some() {
+        return (Vec::new(), trapped);
+    }
+    (found, None)
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "hunspell"))]
@@ -445,9 +371,9 @@ mod wasm {
 
     use crate::wasm_host::{self, DictHandle, GuestError};
 
-    use super::{DictStore, PendingDict, extend_waiters_dedup};
+    use super::{CheckOutcome, DictStore, PendingDict, extend_waiters_dedup, misspelled_across};
 
-    /// Maximum byte size accepted for a single web `.aff` or `.dic` file (matching Linux).
+    /// Maximum byte size accepted for a single raw web `.aff` or `.dic` file (matching Linux).
     const MAX_DICT_FILE_BYTES: u32 = 32 * 1024 * 1024;
     /// Timeout for fetching a web Hunspell dictionary file (milliseconds).
     const FETCH_TIMEOUT_MS: u32 = 30_000;
@@ -481,10 +407,18 @@ mod wasm {
 
     pub(crate) fn set_tags(tags: Vec<String>) {
         STATE.with_borrow_mut(|s| s.tags = tags);
+        sync_active_languages();
     }
 
     pub(crate) fn set_spell_url(url: &str) {
         wasm_host::set_url(url);
+    }
+
+    /// Evicts deselected dictionaries (freeing their guest slots so switching across `> 16`
+    /// languages never exhausts `MAX_DICTS`).
+    pub(crate) fn sync_active_languages() {
+        let active = crate::languages();
+        evict_deselected(&active);
     }
 
     fn notify_waiters(waiters: &[Weak<rune_core::live::Wake>]) {
@@ -495,9 +429,23 @@ mod wasm {
 
     fn on_guest_trapped(gen_id: u64) {
         STATE.with_borrow_mut(|s| {
-            s.store.fail_matching(|h| h.instance_gen == gen_id);
+            s.store.handle_trap(|h| h.instance_gen == gen_id);
         });
         crate::GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn free_handle(handle: DictHandle) {
+        if let Err(GuestError::Trapped(gen_id)) = wasm_host::free_dict(handle) {
+            on_guest_trapped(gen_id);
+        }
+    }
+
+    fn evict_deselected(active: &[String]) {
+        let (evicted, woken) = STATE.with_borrow_mut(|s| s.store.evict_deselected(active));
+        for handle in evicted {
+            free_handle(handle);
+        }
+        notify_waiters(&woken);
     }
 
     fn load_into_guest(tag: &str, payload: &PendingDict) -> Option<DictHandle> {
@@ -536,7 +484,7 @@ mod wasm {
             (s.store.finish(tag, handle), None)
         });
         if let Some(h) = stale {
-            wasm_host::free_dict(h);
+            free_handle(h);
         }
         crate::GENERATION.fetch_add(1, Ordering::AcqRel);
         notify_waiters(&waiting);
@@ -560,7 +508,7 @@ mod wasm {
                 }
             });
             if let Some(h) = stale {
-                wasm_host::free_dict(h);
+                free_handle(h);
             }
             extend_waiters_dedup(&mut woken, waiters);
         }
@@ -589,6 +537,7 @@ mod wasm {
     /// lazily in parallel, and `wake` is notified once it arrives.
     pub(crate) fn prepare(wake: Option<&Arc<rune_core::live::Wake>>) -> bool {
         let tags = crate::languages();
+        evict_deselected(&tags);
         if tags.is_empty() || wasm_host::is_failed() {
             return true;
         }
@@ -680,26 +629,13 @@ mod wasm {
 
     pub(crate) fn misspelled(text: &str) -> Vec<(usize, usize)> {
         let handles = active_handles();
-        if handles.is_empty() {
-            return Vec::new();
-        }
-        let mut trapped = None;
-        let found = crate::hunspell::misspelled_with(text, |word| {
-            if trapped.is_some() {
-                return true;
+        let (found, trapped) = misspelled_across(&handles, text, |handle, word| {
+            match wasm_host::check_word(handle, word) {
+                Ok(true) => CheckOutcome::Correct,
+                Ok(false) => CheckOutcome::Misspelled,
+                Err(GuestError::Trapped(gen_id)) => CheckOutcome::Trapped(gen_id),
+                Err(GuestError::Rejected | GuestError::Unavailable) => CheckOutcome::Skipped,
             }
-            for &handle in &handles {
-                match wasm_host::check_word(handle, word) {
-                    Ok(true) => return true,
-                    Ok(false) => {}
-                    Err(GuestError::Trapped(gen_id)) => {
-                        trapped = Some(gen_id);
-                        return true;
-                    }
-                    Err(GuestError::Rejected | GuestError::Unavailable) => {}
-                }
-            }
-            false
         });
         if let Some(gen_id) = trapped {
             on_guest_trapped(gen_id);
@@ -739,12 +675,11 @@ mod wasm {
         if word.is_empty() || word.len() > MAX_LEARNED_WORD_BYTES {
             return;
         }
-        let active = crate::languages();
         let handles: Vec<DictHandle> = STATE.with_borrow_mut(|s| {
             if s.learned.len() < MAX_LEARNED_WORDS && !s.learned.iter().any(|w| w == word) {
                 s.learned.push(word.to_owned());
             }
-            s.store.active_ready(&active).into_iter().copied().collect()
+            s.store.all_ready().into_iter().copied().collect()
         });
         for handle in handles {
             if let Err(GuestError::Trapped(gen_id)) = wasm_host::add_word(handle, word) {
@@ -788,5 +723,5 @@ mod wasm {
 pub(super) use wasm::{
     OFF_THREAD, available, english_name, learn, misspelled, name_in, on_module_failed,
     on_module_ready, on_module_reset, preferred, prepare, set_spell_url, set_tags, sort_in,
-    suggest,
+    suggest, sync_active_languages,
 };

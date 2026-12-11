@@ -4,36 +4,44 @@
 //!
 //! - On the first spellcheck request (when at least one web dictionary tag is configured), fetches
 //!   `spell.wasm` (configurable via [`crate::set_web_spell_url`], default `"spell.wasm"`) in
-//!   parallel with `.aff`/`.dic` files.
+//!   parallel with `.aff`/`.dic` files, bounded by an `AbortController` timeout matching the
+//!   dictionary fetch deadline.
 //! - Uses `WebAssembly.compileStreaming` when available and `Content-Length` is bounded within
 //!   `MIN_WASM_BYTES..=MAX_WASM_BYTES` (`4 MiB`), falling back to a bounded
 //!   `ReadableStreamDefaultReader` + `\0asm` header check + `WebAssembly.compile`.
 //! - Enforces exact required exports and **zero** host imports before transitioning to ready.
 //! - Runs under `#![forbid(unsafe_code)]`, re-acquiring `memory.buffer()` on every guest read and
-//!   write (`memory.grow`-safe), freeing staged buffers via a drop guard, and clearing the cached
-//!   instance on any trap or malformed wire response.
+//!   write (`memory.grow`-safe), freeing staged buffers via a drop guard that poisons the instance
+//!   on `dealloc` failure, and clearing the cached instance on any trap or malformed wire response.
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Headers, ReadableStreamDefaultReader, RequestInit, RequestMode, Response};
+use web_sys::{
+    AbortController, AbortSignal, Headers, ReadableStreamDefaultReader, RequestInit, RequestMode,
+    Response, Window,
+};
 
-use crate::web::{
+use crate::wasm_state::{
     ALL_EXPORTS_MASK, MAX_WASM_BYTES, MIN_WASM_BYTES, ModuleEffect, ModuleEvent, ModuleMachine,
     is_supported_import, is_valid_wasm_header, required_export_bit,
 };
 
-/// Maximum byte size accepted for a single `.aff` or `.dic` input buffer (32 MiB, matching Linux).
-const MAX_DICT_FILE_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum decoded UTF-8 byte size accepted for a single `.aff` or `.dic` buffer (64 MiB: a
+/// 32 MiB Latin-1 dictionary can expand up to 2x as UTF-8, matching Linux `spellbook`).
+const MAX_DECODED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum UTF-8 byte length of a single checked or suggested word.
 const MAX_WORD_BYTES: usize = 512;
 /// Maximum UTF-8 byte length of a single learned word (matching Linux).
 const MAX_LEARNED_WORD_BYTES: usize = 256;
+/// Timeout for fetching and streaming `spell.wasm` (milliseconds, matching `.aff`/`.dic` fetches).
+const FETCH_TIMEOUT_MS: i32 = 30_000;
 
 /// Handle identifying a dictionary loaded inside a specific live `spell.wasm` instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,8 +57,8 @@ pub(crate) enum GuestError {
     Unavailable,
     /// Guest cleanly rejected the input (parse failure, invalid UTF-8, slot cap, or OOM).
     Rejected,
-    /// Guest trapped, returned out-of-bounds pointers, or emitted malformed wire bytes; the
-    /// cached instance for the reported `instance_gen` has already been cleared.
+    /// Guest trapped, returned out-of-bounds pointers, failed `dealloc`, or emitted malformed
+    /// wire bytes; the cached instance for the reported `instance_gen` has already been cleared.
     Trapped(u64),
 }
 
@@ -61,6 +69,7 @@ enum GuestCallError {
 
 struct JsInstance {
     gen_id: u64,
+    poisoned: Cell<bool>,
     memory: WebAssembly::Memory,
     alloc: Function,
     dealloc: Function,
@@ -108,12 +117,57 @@ impl<'a> GuestBuf<'a> {
 
 impl Drop for GuestBuf<'_> {
     fn drop(&mut self) {
-        if self.ptr != 0 && self.len != 0 {
-            drop(call2(
-                &self.inst.dealloc,
-                js_u32(self.ptr),
-                js_u32(self.len),
-            ));
+        if self.ptr != 0
+            && self.len != 0
+            && call2(&self.inst.dealloc, js_u32(self.ptr), js_u32(self.len)).is_err()
+        {
+            // Mark the instance poisoned so `with_instance` clears `INSTANCE` right after this
+            // borrow ends and reports `GuestError::Trapped(gen_id)`.
+            self.inst.poisoned.set(true);
+        }
+    }
+}
+
+struct FetchTimeoutGuard {
+    window: Window,
+    timer_id: Option<i32>,
+    controller: AbortController,
+    _on_timeout: Closure<dyn FnMut()>,
+}
+
+impl FetchTimeoutGuard {
+    fn new(window: &Window, timeout_ms: i32) -> Option<Self> {
+        let controller = AbortController::new().ok()?;
+        let abort_ctrl = controller.clone();
+        let on_timeout = Closure::<dyn FnMut()>::new(move || {
+            abort_ctrl.abort();
+        });
+        let timer_id = on_timeout.as_ref().dyn_ref::<Function>().and_then(|cb| {
+            window
+                .set_timeout_with_callback_and_timeout_and_arguments_0(cb, timeout_ms)
+                .ok()
+        });
+        Some(Self {
+            window: window.clone(),
+            timer_id,
+            controller,
+            _on_timeout: on_timeout,
+        })
+    }
+
+    fn signal(&self) -> AbortSignal {
+        self.controller.signal()
+    }
+
+    fn abort(&self) {
+        self.controller.abort();
+    }
+}
+
+impl Drop for FetchTimeoutGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.timer_id.take() {
+            self.window.clear_timeout_with_handle(id);
         }
     }
 }
@@ -264,10 +318,22 @@ fn declared_content_length(headers: &Headers) -> Option<u64> {
         .max()
 }
 
-async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<u8>> {
+async fn read_response_bounded(
+    response: &Response,
+    limit: usize,
+    timeout: Option<&FetchTimeoutGuard>,
+) -> Option<Vec<u8>> {
+    let signal = timeout.map(FetchTimeoutGuard::signal);
+    if signal.as_ref().is_some_and(AbortSignal::aborted) {
+        cancel_response_body(response);
+        return None;
+    }
     let Some(body) = response.body() else {
         let ab_promise = response.array_buffer().ok()?;
         let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
+        if signal.as_ref().is_some_and(AbortSignal::aborted) {
+            return None;
+        }
         let total = buf.byte_length() as usize;
         if total < MIN_WASM_BYTES || total > limit {
             return None;
@@ -279,6 +345,11 @@ async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<
     let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into().ok()?;
     let mut out = Vec::new();
     loop {
+        if signal.as_ref().is_some_and(AbortSignal::aborted) {
+            drop(reader.cancel());
+            reader.release_lock();
+            return None;
+        }
         let chunk_val = match JsFuture::from(reader.read()).await {
             Ok(v) => v,
             Err(_) => {
@@ -310,6 +381,9 @@ async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<
         };
         let chunk_len = chunk.length() as usize;
         if out.len().saturating_add(chunk_len) > limit {
+            if let Some(guard) = timeout {
+                guard.abort();
+            }
             drop(reader.cancel());
             reader.release_lock();
             return None;
@@ -325,9 +399,14 @@ async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<
 
 async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
     let window = web_sys::window()?;
+    let timeout = FetchTimeoutGuard::new(&window, FETCH_TIMEOUT_MS);
     let init = RequestInit::new();
     init.set_method("GET");
     init.set_mode(RequestMode::Cors);
+    if let Some(ref guard) = timeout {
+        let signal = guard.signal();
+        init.set_signal(Some(&signal));
+    }
 
     let fetch_promise = window.fetch_with_str_and_init(&url, &init);
     let resp_val = JsFuture::from(fetch_promise).await.ok()?;
@@ -339,6 +418,9 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
 
     let headers = response.headers();
     if is_html_content_type(&headers) {
+        if let Some(ref guard) = timeout {
+            guard.abort();
+        }
         cancel_response_body(&response);
         return None;
     }
@@ -350,6 +432,9 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
     let content_len = declared_content_length(&headers);
     if let Some(len) = content_len {
         if len < MIN_WASM_BYTES as u64 || len > MAX_WASM_BYTES as u64 {
+            if let Some(ref guard) = timeout {
+                guard.abort();
+            }
             cancel_response_body(&response);
             return None;
         }
@@ -366,10 +451,19 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
                 return validate_compiled_module(&module).then_some(module);
             }
             cancel_response_body(&cloned);
+            if timeout
+                .as_ref()
+                .is_some_and(|guard| guard.signal().aborted())
+            {
+                cancel_response_body(&response);
+                return None;
+            }
         }
     }
 
-    let bytes = read_response_bounded(&response, MAX_WASM_BYTES).await?;
+    let bytes = read_response_bounded(&response, MAX_WASM_BYTES, timeout.as_ref()).await?;
+    // Network transfer is complete; disarm the fetch timeout before offline Wasm compilation.
+    drop(timeout);
     if !is_valid_wasm_header(&bytes, bytes.len()) {
         return None;
     }
@@ -435,6 +529,7 @@ fn instantiate_module(module: &WebAssembly::Module) -> Option<JsInstance> {
     }
     Some(JsInstance {
         gen_id,
+        poisoned: Cell::new(false),
         memory,
         alloc: get_export_fn(&exports, "alloc")?,
         dealloc: get_export_fn(&exports, "dealloc")?,
@@ -479,7 +574,11 @@ fn with_instance<R>(
         {
             return Err(GuestError::Unavailable);
         }
-        match f(inst) {
+        let outcome = f(inst);
+        if inst.poisoned.get() {
+            return Err(GuestError::Trapped(inst.gen_id));
+        }
+        match outcome {
             Ok(val) => Ok(val),
             Err(GuestCallError::Rejected) => Err(GuestError::Rejected),
             Err(GuestCallError::Trap) => Err(GuestError::Trapped(inst.gen_id)),
@@ -548,8 +647,8 @@ fn call4(
 pub(crate) fn load_dict(aff: &str, dic: &str) -> Result<DictHandle, GuestError> {
     if aff.is_empty()
         || dic.is_empty()
-        || aff.len() > MAX_DICT_FILE_BYTES
-        || dic.len() > MAX_DICT_FILE_BYTES
+        || aff.len() > MAX_DECODED_BYTES
+        || dic.len() > MAX_DECODED_BYTES
     {
         return Err(GuestError::Rejected);
     }
@@ -578,11 +677,11 @@ pub(crate) fn load_dict(aff: &str, dic: &str) -> Result<DictHandle, GuestError> 
 }
 
 /// Releases `handle` inside its live `spell.wasm` instance, if still current.
-pub(crate) fn free_dict(handle: DictHandle) {
-    drop(with_instance(Some(handle.instance_gen), |inst| {
+pub(crate) fn free_dict(handle: DictHandle) -> Result<(), GuestError> {
+    with_instance(Some(handle.instance_gen), |inst| {
         call1(&inst.free_dict, js_i32(handle.dict_id)).map_err(|()| GuestCallError::Trap)?;
         Ok(())
-    }));
+    })
 }
 
 /// Checks whether `word` is accepted by `handle` (`Ok(true)` = correct, `Ok(false)` = misspelled).
