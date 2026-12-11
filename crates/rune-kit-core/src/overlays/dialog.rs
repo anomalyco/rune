@@ -182,6 +182,7 @@ pub struct Dialog {
     body_padded: bool,
     body_scrollable: bool,
     header: bool,
+    header_actions: Vec<El>,
     close_label: Option<String>,
     close_disabled: bool,
     close: Option<TxHandler>,
@@ -270,15 +271,19 @@ impl Dialog {
                 title = title.child(text(description).font(k.ty.ui.lh(k.text_size(20.0))).color(k.c.text_muted).wrap().w_full());
             }
             let is_movable = self.movable.is_some();
+            let has_header_actions = !self.header_actions.is_empty();
             let mut header = row().key("header").w_full().padding(dm.padding).items_start();
+            if has_header_actions {
+                header = header.gap(8.0);
+            }
             if let Some(movable) = self.movable {
                 if self.preserve_focus_on_body_press {
                     header = header.preserve_focus_on_press(true);
                 }
-                // Full-header sibling below title and close button: covers title, description, and
-                // header padding as the drag handle without making `close` inherit its `Grab`
-                // cursor, so `close` keeps normal button cursor rules (including `Cx::press_cursor`
-                // and `Cx::disabled_cursor`).
+                // Full-header sibling below title, header actions, and close button: covers title,
+                // description, and header padding as the drag handle without making header actions
+                // or `close` inherit its `Grab` cursor, so buttons keep normal cursor rules
+                // (including `Cx::press_cursor` and `Cx::disabled_cursor`).
                 let handle = el()
                     .key("header-drag")
                     .role("none")
@@ -295,7 +300,7 @@ impl Dialog {
                 ));
             }
             header = header.child(title);
-            if let Some(close) = self.close.as_ref().filter(|_| self.close_button) {
+            let close_el = self.close.as_ref().filter(|_| self.close_button).map(|close| {
                 let close_label = self.close_label
                     .filter(|l| !l.trim().is_empty())
                     .unwrap_or_else(|| rune::labels::label(rune::Label::Close));
@@ -321,6 +326,25 @@ impl Dialog {
                             || (ib.regular.icon - expected_icon).abs() > 1e-3
                             || (ib.regular.radius - def.radius).abs() > 1e-3
                     });
+                (dismiss, use_icon_button_metrics)
+            });
+            if has_header_actions {
+                let actions = self.header_actions.into_iter().map(|action| {
+                    if is_movable { action.hit() } else { action }
+                });
+                let mut trailing = row().gap(4.0).items_center().children(actions);
+                if let Some((dismiss, use_icon_button_metrics)) = close_el {
+                    if use_icon_button_metrics {
+                        trailing = trailing.child(dismiss);
+                    } else {
+                        trailing = trailing
+                            .mt(-2.0)
+                            .mr(-2.0)
+                            .child(dismiss.size(k.text_size(20.0), k.text_size(20.0)));
+                    }
+                }
+                header = header.child(trailing);
+            } else if let Some((dismiss, use_icon_button_metrics)) = close_el {
                 let dismiss = if use_icon_button_metrics {
                     dismiss
                 } else {
@@ -418,3 +442,7 @@ mod layout_tests;
 #[cfg(test)]
 #[path = "dialog_movable_clamp_tests.rs"]
 mod movable_clamp_tests;
+
+#[cfg(test)]
+#[path = "dialog_header_actions_tests.rs"]
+mod header_actions_tests;
