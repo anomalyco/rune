@@ -54,6 +54,9 @@ pub(super) enum Shown {
     Waiting,
     /// The last frame copied was `size` big.
     Copied((u32, u32)),
+    /// A full-window `copy_last` of `size` failed while handing over; the scheduled retry (even
+    /// when `owed` is now `false`) or next normal render must present the whole buffer (`Blit::All`).
+    PendingFull((u32, u32)),
 }
 
 /// Outcome of attempting to copy the first painted CPU frame into a visible window.
@@ -88,6 +91,9 @@ impl Shown {
                 let blit = if prev == size && !owed { Blit::Rects(rects) } else { Blit::All };
                 if present(blit) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
             }
+            Self::PendingFull(_) => {
+                if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
+            }
             Self::Waiting | Self::Nothing => (Self::Waiting, false),
         }
     }
@@ -105,15 +111,19 @@ impl Shown {
         if present() { (Self::Copied(size), FirstCopy::Copied) } else { (self, FirstCopy::Failed) }
     }
 
-    /// Advances `self` after `copy_last` attempts an OS-owed full-window present while handing
-    /// over. Returns `(next, present_failed)`; non-copied states skip without calling `present`.
-    fn advance_last(self, present: impl FnOnce((u32, u32)) -> bool) -> (Self, bool) {
-        match self {
-            Self::Copied(size) => {
-                if present(size) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
-            }
-            Self::Waiting | Self::Nothing => (self, false),
-        }
+    /// Advances `self` after `copy_last` attempts a full-window present while handing over.
+    ///
+    /// Presents when `owed` is `true` for [`Shown::Copied`], or unconditionally for
+    /// [`Shown::PendingFull`] so a scheduled retry invokes `present` again even after the OS clears
+    /// its update region. A failed present preserves [`Shown::PendingFull`] with
+    /// `present_failed = true`; non-copied states (or `Copied` when `!owed`) skip without calling
+    /// `present`.
+    fn advance_last(self, owed: bool, present: impl FnOnce((u32, u32)) -> bool) -> (Self, bool) {
+        let size = match (self, owed) {
+            (Self::PendingFull(size), _) | (Self::Copied(size), true) => size,
+            (Self::Copied(_), false) | (Self::Waiting | Self::Nothing, _) => return (self, false),
+        };
+        if present(size) { (Self::Copied(size), false) } else { (Self::PendingFull(size), true) }
     }
 }
 
@@ -181,11 +191,12 @@ impl Cpu {
     }
 }
 
-/// The last frame copied to the window, whole, again (`draw_cpu`). Returns `true` when
-/// `Dib::present` failed and the caller must schedule a retry redraw.
-fn copy_last(cpu: &mut Cpu, window: &Window) -> bool {
+/// The last frame copied to the window, whole, again (`draw_cpu`). Runs when `owed` is `true` for
+/// [`Shown::Copied`], or unconditionally while a retry is pending ([`Shown::PendingFull`]).
+/// Returns `true` when `Dib::present` failed and the caller must schedule a retry redraw.
+fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> bool {
     let Buffer::Ready(dib) = &cpu.buffer else { return false };
-    let (next, failed) = cpu.shown.advance_last(|size| {
+    let (next, failed) = cpu.shown.advance_last(owed, |size| {
         crate::platform::win32::hwnd(window).is_some_and(|hwnd| dib.present(hwnd, size, Blit::All))
     });
     cpu.shown = next;
@@ -398,7 +409,7 @@ impl CpuFrameBackend for Win32CpuFrame {
                 if !*paused { crate::marks::mark("gpu.window.paused"); }
                 (*done, *readback, *paused, *since) = (None, None, true, crate::time::now());
             } else if done.is_some() {
-                copy_last_failed = owed && copy_last(cpu, &w.window);
+                copy_last_failed = copy_last(cpu, &w.window, owed);
                 if !copy_last_failed { return Gate::Skip; }
             }
         }
@@ -696,26 +707,79 @@ mod tests {
         assert!(resized_present_failed);
         assert_eq!(resized_fail, Shown::Nothing);
 
-        // copy_last drops Copied -> Nothing and flags retry on failure; non-copied states skip.
-        let (last_ok, last_ok_failed) = Shown::Copied((64, 48)).advance_last(|size| {
+        // If normal rendering resumes while a full copy is pending, advance_render uses Blit::All.
+        let mut saw_pending_all = false;
+        let (resumed, resumed_failed) =
+            Shown::PendingFull((64, 48)).advance_render((64, 48), false, &rects, |blit| {
+                saw_pending_all = matches!(blit, Blit::All);
+                true
+            });
+        assert!(saw_pending_all);
+        assert!(!resumed_failed);
+        assert_eq!(resumed, Shown::Copied((64, 48)));
+    }
+
+    #[test]
+    fn failed_copy_last_retries_full_present_while_handover_pending() {
+        // Non-owed handover tick on Copied skips without calling present.
+        let mut idle_called = false;
+        let (unchanged, idle_failed) = Shown::Copied((64, 48)).advance_last(false, |_| {
+            idle_called = true;
+            true
+        });
+        assert!(!idle_called);
+        assert!(!idle_failed);
+        assert_eq!(unchanged, Shown::Copied((64, 48)));
+
+        // Owed handover tick that succeeds stays Copied without retry.
+        let (last_ok, last_ok_failed) = Shown::Copied((64, 48)).advance_last(true, |size| {
             assert_eq!(size, (64, 48));
             true
         });
         assert!(!last_ok_failed);
         assert_eq!(last_ok, Shown::Copied((64, 48)));
 
-        let (last_fail, last_failed) = Shown::Copied((64, 48)).advance_last(|_| false);
-        assert!(last_failed);
-        assert_eq!(last_fail, Shown::Nothing);
+        // Failed copy_last preserves PendingFull (not Nothing) and flags retry so the scheduled
+        // retry while handover is still pending actually invokes present again even when !owed.
+        let (pending, first_failed) = Shown::Copied((64, 48)).advance_last(true, |_| false);
+        assert!(first_failed);
+        assert_eq!(pending, Shown::PendingFull((64, 48)));
+        assert!(!should_lift_held_cloak(pending));
 
-        let mut skip_called = false;
-        let (last_skip, skip_failed) = Shown::Nothing.advance_last(|_| {
-            skip_called = true;
+        let mut retry_calls = 0usize;
+        let (still_pending, retry_failed) = pending.advance_last(false, |size| {
+            retry_calls += 1;
+            assert_eq!(size, (64, 48));
             false
         });
-        assert!(!skip_called);
-        assert!(!skip_failed);
-        assert_eq!(last_skip, Shown::Nothing);
+        assert_eq!(retry_calls, 1);
+        assert!(retry_failed);
+        assert_eq!(still_pending, Shown::PendingFull((64, 48)));
+
+        let (recovered, recover_failed) = still_pending.advance_last(false, |size| {
+            retry_calls += 1;
+            assert_eq!(size, (64, 48));
+            true
+        });
+        assert_eq!(retry_calls, 2);
+        assert!(!recover_failed);
+        assert_eq!(recovered, Shown::Copied((64, 48)));
+
+        // Once recovered, non-owed handover ticks and non-copied states skip without calling present.
+        let mut skip_called = false;
+        for (state, owed) in [
+            (recovered, false),
+            (Shown::Nothing, true),
+            (Shown::Waiting, true),
+        ] {
+            let (next, failed) = state.advance_last(owed, |_| {
+                skip_called = true;
+                false
+            });
+            assert!(!skip_called);
+            assert!(!failed);
+            assert_eq!(next, state);
+        }
     }
 
     #[test]
