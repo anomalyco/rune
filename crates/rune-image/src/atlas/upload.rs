@@ -111,6 +111,7 @@ impl Default for ImageAtlas {
             starts: HashMap::new(),
             anim_clock: AnimClock::default(),
             frame: 0,
+            next_upload_rev: 0,
             deferred_this_frame: Vec::new(),
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
@@ -346,6 +347,8 @@ impl ImageAtlas {
                 });
                 page.mark_dirty_rows(sy, sy + sh);
             }
+            self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
+            slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.last_frame = self.frame;
             #[cfg(debug_assertions)]

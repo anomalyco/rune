@@ -99,6 +99,8 @@ pub struct ImageAtlas {
     anim_clock: AnimClock,
     /// Monotonic frame counter advanced by `end_frame`, used for LRU eviction.
     frame: u64,
+    /// Strictly monotonic counter bumped on every slot pixel write (lossless upload identity).
+    pub(super) next_upload_rev: u64,
     /// Rects of touched slots replaced by a mid-frame resize, held until the frame finishes drawing.
     deferred_this_frame: Vec<(usize, u32, u32, u32)>,
     /// Deferred rects from the previous frame, released on the next `end_frame` or `rest`.
@@ -386,7 +388,7 @@ impl ImageAtlas {
                     }
                 }
                 self.slots.insert(&mut self.pages, key, Slot {
-                    page, x, y, w, h, generation: 0, frame: 0,
+                    page, x, y, w, h, generation: 0, upload_rev: 0, frame: 0,
                     live: Arc::downgrade(&pixels.inner),
                     shown: false, touched: false, last_frame: self.frame, relocate: false,
                     gamut: crate::ColorGamut::Srgb, static_rgba: false,
@@ -398,7 +400,7 @@ impl ImageAtlas {
         if !self.slots.contains_key(&key) {
             let (page, x, y) = self.allocate(w, h);
             self.slots.insert(&mut self.pages, key, Slot {
-                page, x, y, w, h, generation: 0, frame: 0,
+                page, x, y, w, h, generation: 0, upload_rev: 0, frame: 0,
                 live: Arc::downgrade(&pixels.inner),
                 shown: false, touched: false, last_frame: self.frame, relocate: false,
                 gamut: crate::ColorGamut::Srgb, static_rgba: false,
@@ -410,6 +412,8 @@ impl ImageAtlas {
         self.pages[slot.page].touched = true;
         if slot.generation != generation || slot.frame != shown {
             let prev_gen = slot.generation;
+            self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
+            slot.upload_rev = self.next_upload_rev;
             slot.generation = generation;
             slot.frame = shown;
             slot.gamut = gamut;
@@ -474,7 +478,7 @@ impl ImageAtlas {
         Some((placed, next, held))
     }
 
-    /// Returns a content version tag `(pixels_id, version_and_rect)` for a slot placed by
+    /// Returns a lossless content tag `(pixels_id, upload_rev)` for a slot placed by
     /// `place_at*` on `pixels`, without locking `pixels`.
     #[doc(hidden)]
     pub fn placed_version(&self, pixels: &Pixels, placed: &Placed) -> (u64, u64) {
@@ -483,15 +487,15 @@ impl ImageAtlas {
                 && slot.page == placed.page
                 && [slot.x, slot.y, slot.w, slot.h] == placed.rect
             {
-                return slot_content_tag(pixels.id, level, slot);
+                return (pixels.id, slot.upload_rev);
             }
         }
-        pixels.signature()
+        (pixels.id, 0)
     }
 
-    /// Populates `out` with the content tags of every live, in-bounds slot currently resident on
-    /// active `page`, so renderers can verify a slot has actually been uploaded before binding or
-    /// sampling it in custom element shaders.
+    /// Populates `out` with the lossless content tags of every live, in-bounds slot currently
+    /// resident on active `page`, so renderers can verify a slot has actually been uploaded
+    /// before binding or sampling it in custom element shaders.
     #[doc(hidden)]
     pub fn collect_page_slot_tags(&self, page: usize, out: &mut Vec<(u64, u64)>) {
         out.clear();
@@ -499,13 +503,14 @@ impl ImageAtlas {
         if !p.is_active() {
             return;
         }
-        for (&(id, level), slot) in self.slots.iter() {
+        for (&(id, _level), slot) in self.slots.iter() {
             if slot.page == page
                 && slot.generation != 0
+                && slot.upload_rev != 0
                 && slot.x + slot.w <= p.width
                 && slot.y + slot.h <= p.height
             {
-                out.push(slot_content_tag(id, level, slot));
+                out.push((id, slot.upload_rev));
             }
         }
     }
@@ -592,19 +597,6 @@ impl ImageAtlas {
         self.sync_gauge();
         had
     }
-}
-
-#[inline]
-fn slot_content_tag(id: u64, level: usize, slot: &Slot) -> (u64, u64) {
-    let rect_bits = (u64::from(slot.x) << 48)
-        ^ (u64::from(slot.y) << 32)
-        ^ (u64::from(slot.w) << 16)
-        ^ u64::from(slot.h);
-    let ver = slot.generation
-        ^ (slot.frame as u64).rotate_left(32)
-        ^ (level as u64).rotate_left(48)
-        ^ rect_bits.rotate_left(17);
-    (id, ver)
 }
 
 #[cfg(test)]
