@@ -74,8 +74,9 @@ pub const PINNED: [u32; 3] = [Kind::Rect.as_u32(), Kind::Shadow.as_u32(), Kind::
 
 /// Runtime pinned pipeline slots: 0=Rect, 1=Shadow, 2=Glyph (Windfoil), 3=Image,
 /// 4=ImageFast, 5=GlyphAtlas (outline-free Classic), 6=Layer (outline-free Classic composite),
-/// 7=Triangle (Windfoil DX12).
-pub const PINNED_SLOTS: usize = 8;
+/// 7=Triangle (Windfoil DX12), 8=RectOpaque (write-only `blend: None`), 9=RectFast (blended
+/// plain/circular-rounded rect).
+pub const PINNED_SLOTS: usize = 10;
 pub const PINNED_SLOT_RECT: usize = 0;
 pub const PINNED_SLOT_SHADOW: usize = 1;
 pub const PINNED_SLOT_GLYPH: usize = 2;
@@ -84,6 +85,8 @@ pub const PINNED_SLOT_IMAGE_FAST: usize = 4;
 pub const PINNED_SLOT_GLYPH_ATLAS: usize = 5;
 pub const PINNED_SLOT_LAYER: usize = 6;
 pub const PINNED_SLOT_TRIANGLE: usize = 7;
+pub const PINNED_SLOT_RECT_OPAQUE: usize = 8;
+pub const PINNED_SLOT_RECT_FAST: usize = 9;
 
 /// DX12 precompiled pinned fragment entry pairing its runtime pipeline slot with its shader
 /// `Kind` discriminant, whether it compiles from outline-free Classic WGSL, and its `.dxbc`
@@ -127,6 +130,8 @@ const _: () = {
         let slot = DXBC_PINNED[i].slot;
         assert!(slot < PINNED_SLOTS);
         assert!(slot != PINNED_SLOT_IMAGE_FAST);
+        assert!(slot != PINNED_SLOT_RECT_OPAQUE);
+        assert!(slot != PINNED_SLOT_RECT_FAST);
         let mut j = i + 1;
         while j < DXBC_PINNED.len() {
             assert!(DXBC_PINNED[j].slot != slot);
@@ -143,6 +148,14 @@ const _: () = {
 /// Specialized fast-path `Kind::Image` WGSL (`src/shaders/image_fast.wgsl`).
 #[cfg(any(target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
 pub fn image_fast_wgsl() -> &'static str { super::uber_wgsl::IMAGE_FAST }
+
+/// Write-only flat opaque `Kind::Rect` WGSL (`src/shaders/rect_opaque.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_opaque_wgsl() -> &'static str { super::uber_wgsl::RECT_OPAQUE }
+
+/// Fast solid and circular-rounded `Kind::Rect` WGSL (`src/shaders/rect_fast.wgsl`).
+#[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", any(test, feature = "test-hooks")))]
+pub fn rect_fast_wgsl() -> &'static str { super::uber_wgsl::RECT_FAST }
 
 /// Whether Vulkan pinned pipelines compile asynchronously for this adapter (hardware Vulkan on
 /// Android/Linux backed by `wgpu::PipelineCache`; skipped on CPU rasterizers and non-Vulkan).

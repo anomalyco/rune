@@ -12,6 +12,11 @@ pub const MIN_RUN: usize = 8;
 /// interleaved with segments or other `General` primitives stay merged in one `General` draw
 /// instead of fragmenting the span into alternating draws.
 pub const MIN_TRIANGLE_PINNED_RUN: usize = 16;
+/// Minimum contiguous small (`< LARGE_IMAGE_MIN_AREA`) `RunKind::RectOpaqueFlat` run length
+/// required to dispatch the write-only `PinnedRectOpaque` pipeline instead of coalescing into
+/// `PinnedRectFast` / `PinnedRect` / `General`. Any run containing at least one
+/// `RunKind::RectOpaqueFlatLarge` always keeps `PinnedRectOpaque`.
+pub const MIN_OPAQUE_RECT_RUN: usize = MIN_RUN;
 /// Upper bound on runs for Vulkan tile/overlay spans, run budget per large tile, and minimum
 /// average instances per run for Vulkan atlas-glyph overlay spans without large tile backgrounds.
 pub const MAX_IMAGE_SPAN_RUNS: usize = 256;
@@ -21,15 +26,30 @@ const MIN_VULKAN_RUN: usize = 2;
 /// qualify as a fill-rate-heavy tile (excludes tiny inline emoji/icons and small overlay chips).
 pub const LARGE_IMAGE_MIN_AREA: f32 = 4096.0;
 const MAX_FAST_IMAGE_UV: f32 = 1_048_576.0;
+/// Maximum finite integer coordinate magnitude (`2^20`, covering `NO_CLIP = ±1e6`) for
+/// write-only `RectOpaqueFlat`, keeping `rect.xy + rect.zw`, `half`, and `center` bit-exact in `f32`.
+const MAX_OPAQUE_RECT_COORD: f32 = 1_048_576.0;
 
 /// Per-instance pipeline-selection key recorded during batching (`Renderer::batch`), 1 B/instance.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunKind {
-    /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (`variant::PINNED_SLOT_RECT`).
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) general `Kind::Rect` (`variant::PINNED_SLOT_RECT`:
+    /// slanted, continuous corners, per-side borders, or `fade != [0; 4]`).
     Rect,
-    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect` (scrims, sheet panels, card/tile fills).
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) general `Kind::Rect`.
     RectLarge,
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) plain/circular-rounded `Kind::Rect` eligible for
+    /// `rect_fast.wgsl` (`variant::PINNED_SLOT_RECT_FAST`).
+    RectFast,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect` eligible for `rect_fast.wgsl`.
+    RectFastLarge,
+    /// Small (`< LARGE_IMAGE_MIN_AREA`) integer-aligned opaque flat `Kind::Rect` eligible for
+    /// write-only `rect_opaque.wgsl` (`variant::PINNED_SLOT_RECT_OPAQUE`, `blend: None`).
+    RectOpaqueFlat,
+    /// Large (`>= LARGE_IMAGE_MIN_AREA`) integer-aligned opaque flat `Kind::Rect` eligible for
+    /// write-only `rect_opaque.wgsl` (`blend: None`).
+    RectOpaqueFlatLarge,
     /// `Kind::Shadow` (`variant::PINNED_SLOT_SHADOW`).
     Shadow,
     /// Atlas-backed non-LCD `Kind::Glyph` (`radii[3] <= 0.0`, grayscale/filtered/rotated):
@@ -62,6 +82,8 @@ pub enum RunKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunPipeline {
     PinnedRect,
+    PinnedRectFast,
+    PinnedRectOpaque,
     PinnedShadow,
     PinnedGlyph,
     PinnedGlyphAtlas,
@@ -136,18 +158,117 @@ pub fn is_fast_image(inst: &Instance) -> bool {
 }
 
 #[inline]
+fn is_exact_int_coord(v: f32) -> bool {
+    v.is_finite() && v.fract() == 0.0 && v.abs() <= MAX_OPAQUE_RECT_COORD
+}
+
+/// Whether `inst` is a plain solid or circular-rounded `Kind::Rect` (with optional uniform
+/// border, feather `params[2]`, or banded ring `uv[2] < 0`) with no continuous corners
+/// (`radii < 0`), no slant, no per-side border widths, and no soft fade / rounded clip
+/// (`fade == [0; 4]`) — eligible for `rect_fast.wgsl`.
+#[inline]
+pub fn is_fast_rect(inst: &Instance) -> bool {
+    if inst.kind() != Some(Kind::Rect) || inst.fade != [0; 4] {
+        return false;
+    }
+    if !inst.radii.iter().all(|&r| r.is_finite() && r >= 0.0) {
+        return false;
+    }
+    if !inst.uv.iter().all(|&v| v.is_finite()) {
+        return false;
+    }
+    // Reject slanted rects (`uv[2] == 0 && uv[3] < 0`) and per-side borders (`uv != 0 && uv[2] >= 0`).
+    // Plain/uniform-border rects (`uv == [0; 4]`) and banded rings (`uv[2] < 0.0`) stay eligible.
+    if inst.uv != [0.0; 4] && inst.uv[2] >= 0.0 {
+        return false;
+    }
+    inst.rect.iter().all(|&v| v.is_finite())
+        && inst.rect[2] >= 0.0
+        && inst.rect[3] >= 0.0
+        && inst.fill.iter().all(|&v| v.is_finite())
+        && inst.border.iter().all(|&v| v.is_finite())
+        && inst.params.iter().all(|&v| v.is_finite())
+        && inst.params[0] >= 0.0
+        && inst.params[2] >= 0.0
+        && inst.clip.iter().all(|&v| v.is_finite())
+}
+
+/// Tail check for [`is_opaque_flat_rect`] assuming [`is_fast_rect`] already holds.
+#[inline]
+fn is_opaque_flat_rect_tail(inst: &Instance) -> bool {
+    // Strictly `fill[3] == 1.0` (not `> 1.0`, which yields negative `1 - src.a` under blending on
+    // unclamped `Rgba16Float` targets), unrounded, borderless, unfeathered, unbanded, integer-aligned.
+    if inst.fill[3] != 1.0
+        || inst.radii != [0.0; 4]
+        || inst.border != [0.0; 4]
+        || inst.params[0] != 0.0
+        || inst.params[2] != 0.0
+        || inst.uv != [0.0; 4]
+    {
+        return false;
+    }
+    let [rx, ry, rw, rh] = inst.rect;
+    rw > 0.0
+        && rh > 0.0
+        && is_exact_int_coord(rx)
+        && is_exact_int_coord(ry)
+        && is_exact_int_coord(rw)
+        && is_exact_int_coord(rh)
+        && inst.clip.iter().all(|&c| is_exact_int_coord(c))
+}
+
+/// Whether `inst` is an integer-aligned, fully opaque (`fill[3] == 1.0`), unrounded, borderless,
+/// non-feathered, plain, hard-clipped `Kind::Rect` whose edge AA coverage is strictly `1.0`
+/// inside and `0.0` outside — eligible for write-only `rect_opaque.wgsl` (`blend: None`).
+#[inline]
+pub fn is_opaque_flat_rect(inst: &Instance) -> bool {
+    is_fast_rect(inst) && is_opaque_flat_rect_tail(inst)
+}
+
+#[inline]
 fn is_large_tile(inst: &Instance) -> bool {
     let (w, h) = (inst.rect[2], inst.rect[3]);
     w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 && w * h >= LARGE_IMAGE_MIN_AREA
 }
 
 impl RunKind {
+    /// Whether this instance class represents any `Kind::Rect` variant.
+    #[inline]
+    pub const fn is_rect(self) -> bool {
+        matches!(
+            self,
+            Self::Rect
+                | Self::RectLarge
+                | Self::RectFast
+                | Self::RectFastLarge
+                | Self::RectOpaqueFlat
+                | Self::RectOpaqueFlatLarge
+        )
+    }
+
+    /// Whether this instance class represents a large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Rect`.
+    #[inline]
+    const fn is_large_rect(self) -> bool {
+        matches!(self, Self::RectLarge | Self::RectFastLarge | Self::RectOpaqueFlatLarge)
+    }
+
     /// Classifies an instance for pinned vs dual-source pipeline dispatch.
     /// Every `Kind` variant is matched explicitly with no wildcard arm.
     #[inline]
     pub fn of(instance: &Instance) -> Self {
         match instance.kind() {
-            Some(Kind::Rect) => if is_large_tile(instance) { Self::RectLarge } else { Self::Rect },
+            Some(Kind::Rect) => {
+                let large = is_large_tile(instance);
+                if !is_fast_rect(instance) {
+                    if large { Self::RectLarge } else { Self::Rect }
+                } else if is_opaque_flat_rect_tail(instance) {
+                    if large { Self::RectOpaqueFlatLarge } else { Self::RectOpaqueFlat }
+                } else if large {
+                    Self::RectFastLarge
+                } else {
+                    Self::RectFast
+                }
+            }
             Some(Kind::Shadow) => Self::Shadow,
             Some(Kind::Glyph) => {
                 if instance.is_lcd_glyph() {
@@ -185,6 +306,22 @@ impl RunKind {
     pub const fn pipeline(self, pinned: [bool; variant::PINNED_SLOTS], lcd_pass: bool) -> RunPipeline {
         match self {
             Self::Rect | Self::RectLarge => if pinned[variant::PINNED_SLOT_RECT] { RunPipeline::PinnedRect } else { RunPipeline::General },
+            Self::RectFast | Self::RectFastLarge => if pinned[variant::PINNED_SLOT_RECT_FAST] {
+                RunPipeline::PinnedRectFast
+            } else if pinned[variant::PINNED_SLOT_RECT] {
+                RunPipeline::PinnedRect
+            } else {
+                RunPipeline::General
+            },
+            Self::RectOpaqueFlat | Self::RectOpaqueFlatLarge => if pinned[variant::PINNED_SLOT_RECT_OPAQUE] {
+                RunPipeline::PinnedRectOpaque
+            } else if pinned[variant::PINNED_SLOT_RECT_FAST] {
+                RunPipeline::PinnedRectFast
+            } else if pinned[variant::PINNED_SLOT_RECT] {
+                RunPipeline::PinnedRect
+            } else {
+                RunPipeline::General
+            },
             Self::Shadow => if pinned[variant::PINNED_SLOT_SHADOW] { RunPipeline::PinnedShadow } else { RunPipeline::General },
             Self::AtlasGlyph => if pinned[variant::PINNED_SLOT_GLYPH_ATLAS] {
                 RunPipeline::PinnedGlyphAtlas
@@ -224,6 +361,12 @@ impl RunKind {
             Self::FastImageLarge => pinned[variant::PINNED_SLOT_IMAGE_FAST] || pinned[variant::PINNED_SLOT_IMAGE],
             Self::ImageLarge => pinned[variant::PINNED_SLOT_IMAGE],
             Self::RectLarge => count_rects && pinned[variant::PINNED_SLOT_RECT],
+            Self::RectFastLarge => count_rects && (pinned[variant::PINNED_SLOT_RECT_FAST] || pinned[variant::PINNED_SLOT_RECT]),
+            Self::RectOpaqueFlatLarge => count_rects && (
+                pinned[variant::PINNED_SLOT_RECT_OPAQUE]
+                    || pinned[variant::PINNED_SLOT_RECT_FAST]
+                    || pinned[variant::PINNED_SLOT_RECT]
+            ),
             _ => false,
         }
     }
@@ -307,18 +450,44 @@ pub fn pipeline_runs(
     })
 }
 
-/// Like [`pipeline_runs`], except short contiguous `RunPipeline::PinnedTriangle` islands
-/// (`len < MIN_TRIANGLE_PINNED_RUN`) are coalesced into [`RunPipeline::General`] and merged back
-/// with adjacent `RunPipeline::General` runs before run counting or draw emission.
+/// Fallback pipeline for coalesced short small `RunKind::RectOpaqueFlat` islands (merges
+/// seamlessly into adjacent `PinnedRectFast` / `PinnedRect` runs without splitting draws).
+#[inline]
+const fn rect_opaque_coalesce_target(pinned: [bool; variant::PINNED_SLOTS]) -> RunPipeline {
+    if pinned[variant::PINNED_SLOT_RECT_FAST] {
+        RunPipeline::PinnedRectFast
+    } else if pinned[variant::PINNED_SLOT_RECT] {
+        RunPipeline::PinnedRect
+    } else {
+        RunPipeline::General
+    }
+}
+
+/// Like [`pipeline_runs`], except:
+/// - short contiguous `RunPipeline::PinnedTriangle` islands (`len < MIN_TRIANGLE_PINNED_RUN`)
+///   coalesce into [`RunPipeline::General`];
+/// - short contiguous small `RunPipeline::PinnedRectOpaque` islands (`len < MIN_OPAQUE_RECT_RUN`
+///   with no `RunKind::RectOpaqueFlatLarge`) coalesce into the blended fast-rect fallback
+///   (`PinnedRectFast` / `PinnedRect` / `General`),
+/// and adjacent runs with identical slots merge before run counting or draw emission.
 pub fn coalesced_pipeline_runs(
     kinds: &[RunKind],
     span: std::ops::Range<u32>,
     pinned: [bool; variant::PINNED_SLOTS],
     lcd_pass: bool,
 ) -> impl Iterator<Item = (std::ops::Range<u32>, RunPipeline)> + '_ {
-    let mut raw = pipeline_runs(kinds, span, pinned, lcd_pass).map(|(run, slot)| {
+    let opaque_fallback = rect_opaque_coalesce_target(pinned);
+    let mut raw = pipeline_runs(kinds, span, pinned, lcd_pass).map(move |(run, slot)| {
         let slot = if slot == RunPipeline::PinnedTriangle && run.len() < MIN_TRIANGLE_PINNED_RUN {
             RunPipeline::General
+        } else if slot == RunPipeline::PinnedRectOpaque && run.len() < MIN_OPAQUE_RECT_RUN {
+            let start = (run.start as usize).min(kinds.len());
+            let end = (run.end as usize).min(kinds.len());
+            if kinds[start..end].contains(&RunKind::RectOpaqueFlatLarge) {
+                slot
+            } else {
+                opaque_fallback
+            }
         } else {
             slot
         };
@@ -379,7 +548,11 @@ fn for_each_hybrid_run(
         let slice = &kinds[(run.start as usize).min(kinds.len())..(run.end as usize).min(kinds.len())];
         let promoted = match (tier, slot) {
             (_, RunPipeline::PinnedImageFast | RunPipeline::PinnedImage) => slice.iter().any(|k| k.is_large_pinned_tile(pinned, false)),
-            (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRect) => slice.contains(&RunKind::RectLarge),
+            (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedRectOpaque) => true,
+            (
+                HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy,
+                RunPipeline::PinnedRect | RunPipeline::PinnedRectFast,
+            ) => slice.iter().any(|k| k.is_large_rect()),
             (HybridTier::Full | HybridTier::LongGlyphs | HybridTier::FillHeavy, RunPipeline::PinnedShadow) => true,
             (HybridTier::Full, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= glyph_min,
             (HybridTier::LongGlyphs, RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas) => run.len() >= MIN_RUN,

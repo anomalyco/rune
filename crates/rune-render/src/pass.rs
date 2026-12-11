@@ -64,6 +64,9 @@ pub enum ActivePass<'a, 'p> {
         bound: Option<[u32; 4]>,
         /// Whether every destination pixel inside `bound` is guaranteed to have `alpha == 1.0`.
         opaque: bool,
+        /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
+        /// prepared target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
+        unscaled_viewport: bool,
         /// Non-zero pyramid epoch that `draw_backdrop_blur` may composite directly inside this
         /// partial-damage pass without splitting (`ActivePass::split`).
         cached_blur_epoch: Option<u64>,
@@ -86,6 +89,9 @@ pub struct OpenPass<'a, 'p> {
     pub timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     /// Whether every destination pixel in `view` is guaranteed to have `alpha == 1.0`.
     pub opaque: bool,
+    /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching the prepared
+    /// target size (required for write-only `PINNED_SLOT_RECT_OPAQUE`).
+    pub unscaled_viewport: bool,
     /// ID of the `backdrop_blur` batch whose shared pyramid was most recently encoded in this
     /// pass. Cleared whenever the pass splits again (for another blur batch or an effect hook).
     pub blur_batch: Option<u32>,
@@ -93,12 +99,26 @@ pub struct OpenPass<'a, 'p> {
 
 impl<'a, 'p> ActivePass<'a, 'p> {
     pub fn borrowed(pass: &'a mut wgpu::RenderPass<'p>) -> Self {
-        ActivePass::Borrowed { pass, scissor: None, bound: None, opaque: false, cached_blur_epoch: None }
+        ActivePass::Borrowed {
+            pass,
+            scissor: None,
+            bound: None,
+            opaque: false,
+            unscaled_viewport: false,
+            cached_blur_epoch: None,
+        }
     }
 
     /// A caller's pass whose scissors all stay inside `bound` (`[x, y, width, height]`).
     pub fn borrowed_within(pass: &'a mut wgpu::RenderPass<'p>, bound: [u32; 4]) -> Self {
-        ActivePass::Borrowed { pass, scissor: None, bound: Some(bound), opaque: false, cached_blur_epoch: None }
+        ActivePass::Borrowed {
+            pass,
+            scissor: None,
+            bound: Some(bound),
+            opaque: false,
+            unscaled_viewport: false,
+            cached_blur_epoch: None,
+        }
     }
 
     pub fn owned(
@@ -115,7 +135,16 @@ impl<'a, 'p> ActivePass<'a, 'p> {
         view: &'a wgpu::TextureView,
         timestamps: Option<wgpu::RenderPassTimestampWrites<'a>>,
     ) -> Self {
-        ActivePass::Owned(OpenPass { pass, encoder, view, scissor: None, timestamps, opaque: false, blur_batch: None })
+        ActivePass::Owned(OpenPass {
+            pass,
+            encoder,
+            view,
+            scissor: None,
+            timestamps,
+            opaque: false,
+            unscaled_viewport: false,
+            blur_batch: None,
+        })
     }
 
     /// ID of the `backdrop_blur` batch currently live in the renderer's shared pyramid for this pass.
@@ -139,6 +168,26 @@ impl<'a, 'p> ActivePass<'a, 'p> {
             ActivePass::Parked => {}
         }
         self
+    }
+
+    /// Marks whether this pass has a verified 1:1 zero-offset unscaled viewport matching the
+    /// prepared target size (enabling write-only `PINNED_SLOT_RECT_OPAQUE`).
+    pub fn with_unscaled_viewport(mut self, unscaled: bool) -> Self {
+        match &mut self {
+            ActivePass::Owned(owned) => owned.unscaled_viewport = unscaled,
+            ActivePass::Borrowed { unscaled_viewport, .. } => *unscaled_viewport = unscaled,
+            ActivePass::Parked => {}
+        }
+        self
+    }
+
+    /// Whether this pass has a verified 1:1 zero-offset unscaled viewport matching prepared size.
+    pub fn is_unscaled_viewport(&self) -> bool {
+        match self {
+            ActivePass::Owned(owned) => owned.unscaled_viewport,
+            ActivePass::Borrowed { unscaled_viewport, .. } => *unscaled_viewport,
+            ActivePass::Parked => false,
+        }
     }
 
     /// Allows a partial-damage `Borrowed` pass to composite cached `BackdropBlur` tiles matching
@@ -366,17 +415,29 @@ impl Renderer {
 /// Restricts a root render pass to the top-left `viewport` sub-rectangle when rendering into a
 /// larger capacited target texture (such as the Windows drag-resize shared texture ring). No-op
 /// when the target texture matches `viewport`.
+///
+/// Returns `true` iff the resulting hardware viewport is an exact 1:1 zero-offset unscaled match
+/// to the prepared `viewport` (`vw > 0 && vh > 0 && tex.width() >= vw && tex.height() >= vh`).
+/// Returns `false` when the target texture is smaller than `viewport` (clamping and scaling NDC)
+/// or `viewport` is empty.
 pub fn apply_subrect_viewport(
     pass: &mut wgpu::RenderPass<'_>,
     view: &wgpu::TextureView,
     viewport: [u32; 2],
-) {
+) -> bool {
     let [vw, vh] = viewport;
-    let tex = view.texture();
-    if vw > 0 && vh > 0 && (vw != tex.width() || vh != tex.height()) {
-        let vw = vw.min(tex.width());
-        let vh = vh.min(tex.height());
-        pass.set_viewport(0.0, 0.0, vw as f32, vh as f32, 0.0, 1.0);
-        pass.set_scissor_rect(0, 0, vw, vh);
+    if vw == 0 || vh == 0 {
+        return false;
     }
+    let tex = view.texture();
+    let (tw, th) = (tex.width(), tex.height());
+    let verified_mip0 = tex.mip_level_count() == 1;
+    if vw != tw || vh != th {
+        let cw = vw.min(tw);
+        let ch = vh.min(th);
+        pass.set_viewport(0.0, 0.0, cw as f32, ch as f32, 0.0, 1.0);
+        pass.set_scissor_rect(0, 0, cw, ch);
+        return verified_mip0 && cw == vw && ch == vh;
+    }
+    verified_mip0
 }

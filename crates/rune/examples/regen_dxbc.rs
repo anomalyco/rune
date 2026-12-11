@@ -165,6 +165,40 @@ fn main() {
 
     drop(logged);
 
+    // The write-only flat opaque rect pass (`rect_opaque.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_opaque(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_opaque_vs, rect_opaque_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.vs.dxbc"), &rect_opaque_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_opaque.fs.dxbc"), &rect_opaque_fs).unwrap();
+    let rect_opaque_wgsl = blake3::hash(read("rect_opaque.wgsl").as_bytes()).to_hex();
+    let rect_opaque_vs_hash = blake3::hash(&rect_opaque_vs).to_hex();
+    let rect_opaque_fs_hash = blake3::hash(&rect_opaque_fs).to_hex();
+    println!("rect_opaque.vs.dxbc {} bytes, rect_opaque.fs.dxbc {} bytes, WGSL {rect_opaque_wgsl}, ABI {abi:#018x}", rect_opaque_vs.len(), rect_opaque_fs.len());
+
+    drop(logged);
+
+    // The fast solid/circular-rounded rect pass (`rect_fast.wgsl`), sharing Windfoil's group 0 layout.
+    let start = HLSL.lock().unwrap().len();
+    renderer.make_rect_fast(&gpu.device);
+    let logged = HLSL.lock().unwrap();
+    let (rect_fast_vs, rect_fast_fs) = (
+        fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"),
+        fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
+    );
+    std::fs::write(format!("{dxbc_dir}/rect_fast.vs.dxbc"), &rect_fast_vs).unwrap();
+    std::fs::write(format!("{dxbc_dir}/rect_fast.fs.dxbc"), &rect_fast_fs).unwrap();
+    let rect_fast_wgsl = blake3::hash(read("rect_fast.wgsl").as_bytes()).to_hex();
+    let rect_fast_vs_hash = blake3::hash(&rect_fast_vs).to_hex();
+    let rect_fast_fs_hash = blake3::hash(&rect_fast_fs).to_hex();
+    println!("rect_fast.vs.dxbc {} bytes, rect_fast.fs.dxbc {} bytes, WGSL {rect_fast_wgsl}, ABI {abi:#018x}", rect_fast_vs.len(), rect_fast_fs.len());
+
+    drop(logged);
+
     // rune-media's video pass (native surfaces: browser pages, video frames), written into rune-media.
     let start = HLSL.lock().unwrap().len();
     rune::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
@@ -189,7 +223,15 @@ fn main() {
          pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
          pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
          pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
-         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n")).unwrap();
+         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n\
+         pub const RECT_OPAQUE_DXBC_WGSL_BLAKE3: &str = \"{rect_opaque_wgsl}\";\n\
+         pub const RECT_OPAQUE_DXBC_VS_BLAKE3: &str = \"{rect_opaque_vs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_FS_BLAKE3: &str = \"{rect_opaque_fs_hash}\";\n\
+         pub const RECT_OPAQUE_DXBC_ABI_FNV64: u64 = {abi:#018x};\n\
+         pub const RECT_FAST_DXBC_WGSL_BLAKE3: &str = \"{rect_fast_wgsl}\";\n\
+         pub const RECT_FAST_DXBC_VS_BLAKE3: &str = \"{rect_fast_vs_hash}\";\n\
+         pub const RECT_FAST_DXBC_FS_BLAKE3: &str = \"{rect_fast_fs_hash}\";\n\
+         pub const RECT_FAST_DXBC_ABI_FNV64: u64 = {abi:#018x};\n")).unwrap();
 }
 
 #[cfg(not(target_os = "windows"))]

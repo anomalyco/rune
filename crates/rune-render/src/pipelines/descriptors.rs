@@ -14,6 +14,18 @@ impl Renderer {
         label: &str,
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
+        Self::pipeline_with_blend(device, layout, shader, format, vertex_entry, label, Some(blend))
+    }
+
+    pub fn pipeline_with_blend(
+        device: &wgpu::Device,
+        layout: &wgpu::PipelineLayout,
+        shader: &dxbc::Shaders,
+        format: wgpu::TextureFormat,
+        vertex_entry: &str,
+        label: &str,
+        blend: Option<wgpu::BlendState>,
+    ) -> wgpu::RenderPipeline {
         let pipeline_cache = cache::borrow_pipeline_cache(device);
         let pipeline = shader.create_render_pipeline(
             device,
@@ -27,7 +39,7 @@ impl Renderer {
                 fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
-                    blend: Some(blend),
+                    blend,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
                 cache: pipeline_cache.as_deref(),

@@ -47,7 +47,7 @@ pub(super) fn validate_arm_chrome_quads(
 /// Validates `plan.chrome_quads()` against the armed renderer's `kinds` table before encoding a
 /// `PoseOnly` draw.
 pub(super) fn validate_live_chrome_quads(plan: &PosePlan, kinds: &[RunKind]) -> bool {
-    let rect = |k: &RunKind| matches!(k, RunKind::Rect | RunKind::RectLarge);
+    let rect = |k: &RunKind| k.is_rect();
     checked_quads(plan).is_some_and(|quads| {
         quads
             .iter()

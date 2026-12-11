@@ -174,7 +174,8 @@ fn drop_ignores_worker_panic_without_propagating() {
 fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     use super::super::{
         PINNED_SLOT_GLYPH, PINNED_SLOT_GLYPH_ATLAS, PINNED_SLOT_IMAGE, PINNED_SLOT_IMAGE_FAST,
-        PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
+        PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE,
+        PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
     let full = super::scatter_dxbc_slots(vec![
@@ -196,6 +197,8 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
     assert_eq!(full[PINNED_SLOT_TRIANGLE], Some("tri"));
     // Vulkan-only `image_fast` remains `None` on DX12.
     assert_eq!(full[PINNED_SLOT_IMAGE_FAST], None);
+    assert_eq!(full[PINNED_SLOT_RECT_OPAQUE], None);
+    assert_eq!(full[PINNED_SLOT_RECT_FAST], None);
 
     // Cold/stale triangle, glyph-atlas, image, and layer slots leave their slots `None` while
     // preserving core slots.
