@@ -590,8 +590,10 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
     if width == 0 || copy_h == 0 || width != dst_w {
         return false;
     }
-    let row_bytes = width * block as usize;
-    if row_bytes == 0 {
+    let Some(row_bytes) = width.checked_mul(block as usize) else {
+        return false;
+    };
+    if row_bytes == 0 || row_bytes > ZEROS {
         return false;
     }
     let src_uninit = src
@@ -602,7 +604,8 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
         let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
             .expect("static slice pointer is non-null")
             .cast::<core::ffi::c_void>();
-        let zero_strip = (ZEROS / row_bytes).max(1);
+        let zero_strip = ZEROS / row_bytes;
+        debug_assert!(zero_strip >= 1 && zero_strip * row_bytes <= ZEROS);
         if src_uninit {
             for y in (0..dst_h).step_by(zero_strip) {
                 let h = zero_strip.min(dst_h - y);
@@ -610,7 +613,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                     origin: MTLOrigin { x: 0, y, z: 0 },
                     size: MTLSize { width: dst_w, height: h, depth: 1 },
                 };
-                // SAFETY: `region` is within mip 0 and reads at most `ZEROS` bytes from `ZERO_BYTES`.
+                // SAFETY: `region` is within mip 0 and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
                 unsafe {
                     dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
                         region, 0, 0, zero_ptr, row_bytes, 0,
@@ -647,7 +650,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                 origin: MTLOrigin { x: 0, y, z: 0 },
                 size: MTLSize { width: dst_w, height: h, depth: 1 },
             };
-            // SAFETY: `region` is within mip 0 tail rows and reads at most `ZEROS` bytes.
+            // SAFETY: `region` is within mip 0 tail rows and `h * row_bytes <= zero_strip * row_bytes <= ZEROS`.
             unsafe {
                 dst_raw.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
                     region, 0, 0, zero_ptr, row_bytes, 0,

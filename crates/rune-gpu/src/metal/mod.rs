@@ -111,6 +111,8 @@ mod shader;
 mod shader_tests;
 #[cfg(all(test, target_os = "macos"))]
 mod shared_lazy_tests;
+#[cfg(all(test, target_os = "macos"))]
+mod shared_row_copy_tests;
 mod store;
 #[cfg(test)]
 mod store_tests;

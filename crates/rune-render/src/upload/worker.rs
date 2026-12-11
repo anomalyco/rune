@@ -535,7 +535,7 @@ impl ImageUploadGuard {
             });
             reg.push((device_id, Arc::downgrade(&worker)));
         }
-        let uploader_weak: Weak<dyn GpuImageUploader> = Arc::downgrade(&worker);
+        let uploader_weak = Arc::downgrade(&worker) as Weak<dyn GpuImageUploader>;
         rune_image::register_gpu_uploader(uploader_weak);
         Self { worker }
     }

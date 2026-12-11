@@ -28,7 +28,7 @@ impl MockUploader {
             enqueued: Mutex::new(Vec::new()),
             notify_tx: Mutex::new(Some(tx)),
         });
-        let weak: std::sync::Weak<dyn GpuImageUploader> = Arc::downgrade(&u);
+        let weak = Arc::downgrade(&u) as std::sync::Weak<dyn GpuImageUploader>;
         register_gpu_uploader(weak);
         (u, rx)
     }
