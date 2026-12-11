@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "OpenCode's design language (@opencode/ui tokens, fonts, icons) as a rune-kit theme."
 
+[features]
+# Omit non-core provider marks and file-type badges from the compiled binary so web/wasm
+# bundles can keep Frame 0 small and load the extended icon packs lazily at runtime via
+# `provider_icons::register_provider_icons_json` and `file_icons::register_file_icons_json`.
+slim-web-icons = []
+
 [dependencies]
 rune = { workspace = true }
 rune-kit-core = { workspace = true }

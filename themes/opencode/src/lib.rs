@@ -16,8 +16,12 @@
 pub mod app_icons;
 pub mod file_icons;
 pub mod icons;
+mod pack;
 pub mod provider_icons;
 pub mod tree_icons;
+
+pub use file_icons::register_file_icons_json;
+pub use provider_icons::register_provider_icons_json;
 
 use std::sync::OnceLock;
 
@@ -26,6 +30,24 @@ use rune_kit_core::{
     Elevation, Glyphs, Kit, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
 };
 use serde_json::Value;
+
+/// Error returned when a runtime icon pack JSON payload is malformed or references an unknown icon.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct IconPackError(Box<str>);
+
+impl IconPackError {
+    pub(crate) fn new(message: impl Into<Box<str>>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for IconPackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for IconPackError {}
 
 /// The theme as data: palette, light and dark tokens, computed shadows and numbers.
 pub const THEME: &str = include_str!("../assets/theme.json");
