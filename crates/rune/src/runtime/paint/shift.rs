@@ -191,6 +191,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
         && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.paint_contain.is_none() && c.mask.is_none() && c.motion_blur.is_none())
+        && n.growth.is_none()
         && !(n.virtual_list() && (rt.paint.row_dy_at(i) != 0.0 || rt.virtual_growth_origin(i) != 0.0))
         && c.scroll_dy_err.is_finite()
         && c.scroll_rigid_err.is_finite()

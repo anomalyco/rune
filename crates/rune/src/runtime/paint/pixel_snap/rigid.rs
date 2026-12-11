@@ -310,6 +310,32 @@ impl Glides {
             .is_some_and(|tr| tr.phase[0] != RigidPhase::Rest || tr.phase[1] != RigidPhase::Rest)
     }
 
+    /// Whether `id` currently has an active moving/settling rigid-glide track or a pending
+    /// `snap_rigid` / `snap_rigid_x` / `snap_rigid_y` handoff waiting to be consumed on the next
+    /// paint.
+    #[inline]
+    pub(in crate::runtime) fn has_active_or_snapped_rigid(&self, id: NodeId) -> bool {
+        self.rigid_tracks.get(&id).is_some_and(|tr| {
+            tr.snapped[0]
+                || tr.snapped[1]
+                || tr.phase[0] != RigidPhase::Rest
+                || tr.phase[1] != RigidPhase::Rest
+        })
+    }
+
+    /// Whether any rigid-glide track is currently moving, settling, or pending a `snap_rigid` /
+    /// `snap_rigid_x` / `snap_rigid_y` handoff (O(#scroll/growth owners); `false` on settled/idle
+    /// frames).
+    #[inline]
+    pub(in crate::runtime) fn has_any_active_rigid(&self) -> bool {
+        self.rigid_tracks.values().any(|tr| {
+            tr.snapped[0]
+                || tr.snapped[1]
+                || tr.phase[0] != RigidPhase::Rest
+                || tr.phase[1] != RigidPhase::Rest
+        })
+    }
+
     /// Seeds a released moving track at `raw` when handing off an already-gliding retained layer
     /// into fresh fallback paint so it continues at exact continuous coordinates without jumping.
     #[inline]

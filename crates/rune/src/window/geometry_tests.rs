@@ -158,11 +158,11 @@ fn every_window_open_path_announces_creation_and_samples_geometry() {
     for path in files {
         let rel = path.strip_prefix(&window_dir).unwrap().to_string_lossy().replace('\\', "/");
         let src = std::fs::read_to_string(&path).unwrap();
-        if src.contains("self.win = Some(") {
+        if src.contains("self.win = Some(") || src.contains("install_cpu_win(self,") {
             open_paths.push(rel.clone());
             assert!(
                 src.contains("self.announce_created("),
-                "src/window/{rel} creates a native window (`self.win = Some(...)`) without calling `self.announce_created(...)`",
+                "src/window/{rel} creates a native window without calling `self.announce_created(...)`",
             );
         }
         if rel != "geometry.rs" {

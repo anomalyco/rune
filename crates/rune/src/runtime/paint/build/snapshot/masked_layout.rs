@@ -93,7 +93,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_inh_cold: Vec<InhCold>,
     saved_turn_scratch: Vec<Turn>,
     saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
-    saved_offset_snap_now: Vec<Option<[f32; 2]>>,
+    saved_offset_snap_now: Vec<Option<([f32; 2], [f32; 2])>>,
     saved_row_dy: Vec<f32>,
     saved_row_h: Vec<f32>,
     saved_row_mask: Vec<f32>,
