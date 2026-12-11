@@ -507,19 +507,27 @@ impl FoldByteMap {
         Self { source_len, spans: Box::default() }
     }
 
-    /// Builds a [`FoldByteMap`] for a document of `source_len` UTF-8 bytes from `concealed` byte
-    /// ranges.
+    /// Builds a [`FoldByteMap`] for `source` from `concealed` UTF-8 byte ranges.
     ///
-    /// Empty or out-of-bounds ranges are ignored; ranges extending past `source_len` are clamped;
-    /// unsorted, overlapping, or touching ranges are normalized into sorted, disjoint spans.
-    pub fn from_concealed(source_len: usize, concealed: &[Range<usize>]) -> Self {
+    /// Endpoints are clamped to `source.len()` and rounded down to UTF-8 char boundaries
+    /// (`str::floor_char_boundary`), matching [`Self::display_text`] and
+    /// [`El::conceal`](rune::El::conceal); empty ranges (including sub-character ranges that round
+    /// to empty) and out-of-bounds ranges are ignored; unsorted, overlapping, or touching ranges
+    /// are normalized into sorted, disjoint spans.
+    pub fn from_concealed(source: &str, concealed: &[Range<usize>]) -> Self {
+        let source_len = source.len();
         if concealed.is_empty() || source_len == 0 {
             return Self::empty(source_len);
         }
         let mut prev_end = 0usize;
         let mut canonical = true;
         for (idx, r) in concealed.iter().enumerate() {
-            if r.start >= r.end || r.end > source_len || (idx > 0 && r.start <= prev_end) {
+            if r.start >= r.end
+                || r.end > source_len
+                || !source.is_char_boundary(r.start)
+                || !source.is_char_boundary(r.end)
+                || (idx > 0 && r.start <= prev_end)
+            {
                 canonical = false;
                 break;
             }
@@ -540,8 +548,8 @@ impl FoldByteMap {
         let mut normalized: Vec<Range<usize>> = concealed
             .iter()
             .filter_map(|r| {
-                let s = r.start.min(source_len);
-                let e = r.end.min(source_len);
+                let s = source.floor_char_boundary(r.start.min(source_len));
+                let e = source.floor_char_boundary(r.end.min(source_len));
                 (s < e).then_some(s..e)
             })
             .collect();
@@ -610,6 +618,9 @@ impl FoldByteMap {
         for span in self.spans.iter() {
             let s = source.floor_char_boundary(span.source_start.min(source.len()));
             let e = source.floor_char_boundary(span.source_end.min(source.len()));
+            if s >= e {
+                continue;
+            }
             if cursor < s {
                 out.push_str(&source[cursor..s]);
             }

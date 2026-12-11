@@ -27,7 +27,7 @@ fn assert_exhaustive_parity(source: &str, line_starts: Option<&[usize]>, map: &F
     assert_eq!(byte_map.concealed_ranges().collect::<Vec<Range<usize>>>(), concealed);
     assert_eq!(byte_map.display_text(source), display);
 
-    let from_slice = FoldByteMap::from_concealed(source.len(), &concealed);
+    let from_slice = FoldByteMap::from_concealed(source, &concealed);
     assert_eq!(from_slice, byte_map);
 
     let mut source_offsets = char_boundaries(source);
@@ -159,17 +159,69 @@ fn fold_byte_map_matches_fold_map_across_adjacent_nested_overlapping_and_boundar
 
 #[test]
 fn fold_byte_map_from_concealed_normalizes_unsorted_overlapping_and_clamped_ranges() {
+    let source = "0123456789abcdefghij";
     let raw = [12..18, 2..6, 4..10, 10..12, 5..5, 25..30, 19..99];
     let normalized: [Range<usize>; 2] = [2..18, 19..20];
-    let byte_map = FoldByteMap::from_concealed(20, &raw);
+    let byte_map = FoldByteMap::from_concealed(source, &raw);
     assert_eq!(byte_map.concealed_ranges().collect::<Vec<_>>(), normalized);
     assert_eq!(byte_map.hidden_byte_count(), 17);
     assert_eq!(byte_map.display_len(), 3);
+    let display = byte_map.display_text(source);
+    assert_eq!(display, "01i");
+    assert_eq!(display.len(), byte_map.display_len());
 
     for b in 0..=25 {
         assert_eq!(byte_map.source_to_display_byte(b), map_source_to_display_byte(&normalized, b.min(20)));
         assert_eq!(byte_map.display_to_source_byte(b), map_display_to_source_byte(&normalized, b, 20));
     }
+}
+
+#[test]
+fn fold_byte_map_from_concealed_rounds_utf8_boundaries_matching_display_text() {
+    // Sub-character concealed range `0..1` inside 2-byte `'é'` rounds to empty and is dropped.
+    let src = "éx";
+    let sub_char = FoldByteMap::from_concealed(src, &[0..1]);
+    assert!(sub_char.is_empty());
+    assert_eq!(sub_char.span_count(), 0);
+    assert_eq!(sub_char.hidden_byte_count(), 0);
+    assert_eq!(sub_char.display_len(), src.len());
+    let sub_disp = sub_char.display_text(src);
+    assert!(matches!(sub_disp, Cow::Borrowed("éx")));
+    assert_eq!(sub_disp.len(), sub_char.display_len());
+    for b in 0..=src.len() + 2 {
+        assert_eq!(sub_char.source_to_display_byte(b), b.min(src.len()));
+        assert_eq!(sub_char.display_to_source_byte(b), b.min(src.len()));
+    }
+
+    // Non-char-boundary start/end on `"éx"` (`'é'` = 0..2, `'x'` = 2..3).
+    let hide_accent = FoldByteMap::from_concealed(src, &[1..2]);
+    assert_eq!(hide_accent.concealed_ranges().collect::<Vec<_>>(), [0..2]);
+    assert_eq!(hide_accent.display_text(src), "x");
+    assert_eq!(hide_accent.display_len(), hide_accent.display_text(src).len());
+
+    let hide_all = FoldByteMap::from_concealed(src, &[1..3]);
+    assert_eq!(hide_all.concealed_ranges().collect::<Vec<_>>(), [0..3]);
+    assert_eq!(hide_all.display_text(src), "");
+    assert_eq!(hide_all.display_len(), hide_all.display_text(src).len());
+
+    // Multibyte emoji + ASCII + accented char (`'🦀'` = 0..4, `'a'` = 4..5, `'é'` = 5..7).
+    let multi = "🦀aé";
+    let check_multi = |raw: &[Range<usize>], expected_spans: &[Range<usize>], expected_text: &str| {
+        let bm = FoldByteMap::from_concealed(multi, raw);
+        let disp = bm.display_text(multi);
+        assert_eq!(bm.concealed_ranges().collect::<Vec<_>>(), expected_spans);
+        assert_eq!(disp, expected_text);
+        assert_eq!(disp.len(), bm.display_len());
+        assert_eq!(bm.hidden_byte_count() + bm.display_len(), multi.len());
+        for b in 0..=multi.len() + 2 {
+            assert_eq!(bm.source_to_display_byte(b), map_source_to_display_byte(expected_spans, b.min(multi.len())));
+            assert_eq!(bm.display_to_source_byte(b), map_display_to_source_byte(expected_spans, b, multi.len()));
+        }
+    };
+    check_multi(&[1..3], &[], "🦀aé");
+    check_multi(&[0..1, 2..6], &[0..5], "é");
+    check_multi(&[1..5, 6..7], &[0..7], "");
+    check_multi(&[6..99], &[5..7], "🦀a");
 }
 
 #[test]
