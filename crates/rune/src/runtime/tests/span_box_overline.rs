@@ -257,8 +257,11 @@ fn span_box_wrapped_border_omits_broken_edges_and_pad_y_grows_vertical_bounds() 
             )
     }
 
-    assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    }
 
     let mut rt = Runtime::new((), view, (260.0, 320.0), Env::new(true, 1.0));
     rt.frame(0.0);

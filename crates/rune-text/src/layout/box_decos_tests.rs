@@ -221,6 +221,104 @@ fn span_box_rtl_grows_width_and_slices_corners_in_visual_order() {
 }
 
 #[test]
+fn span_box_mixed_direction_uses_fragment_range_and_bidi_direction() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let box_style = SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+
+    let wrap_span = |ts: &mut TextSystem, src: &str, start: usize, end: usize, boxes: &[SpanBoxRun], dir: TextDir| {
+        let flat = layout_with_boxes(ts, src, boxes, style, 1.0, None, dir);
+        let mut w = flat.full_width() - 4.0;
+        while w > 20.0 {
+            let cand = layout_with_boxes(ts, src, boxes, style, 1.0, Some(w), dir);
+            let splits = cand.lines().any(|l| {
+                let r = l.text_range();
+                r.start <= start && start < r.end && r.end < end
+            });
+            if cand.len() >= 2 && splits {
+                return cand;
+            }
+            w -= 4.0;
+        }
+        panic!("expected {start}..{end} in {src:?} to wrap across >= 2 lines");
+    };
+
+    // 1. Wrapped RTL SpanBox inside an LTR paragraph:
+    //    first fragment is RTL -> keeps visual-right corners & open left border;
+    //    last fragment is RTL -> keeps visual-left corners & open right border.
+    let ltr_para = "prefix مرحبا بالعالم الجميل الرائع suffix";
+    let rtl_start = ltr_para.find("مرحبا").unwrap();
+    let rtl_end = ltr_para.find("الرائع").unwrap() + "الرائع".len();
+    let rtl_in_ltr = [SpanBoxRun { start: rtl_start as u32, end: rtl_end as u32, style: box_style }];
+    let wrapped_rtl = wrap_span(&mut ts, ltr_para, rtl_start, rtl_end, &rtl_in_ltr, TextDir::Fixed(Flow::Ltr));
+    assert!(!wrapped_rtl.is_rtl(), "outer paragraph must stay LTR");
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped_rtl, &rtl_in_ltr, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 RTL fragments in LTR paragraph, got {}", out.len());
+    assert_eq!(out.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(out.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+
+    // 2. Wrapped LTR SpanBox inside an RTL paragraph:
+    //    first fragment is LTR -> keeps visual-left corners & open right border;
+    //    last fragment is LTR -> keeps visual-right corners & open left border.
+    let rtl_para = "مرحبا alpha beta gamma delta العالم";
+    let ltr_start = rtl_para.find("alpha").unwrap();
+    let ltr_end = rtl_para.find("delta").unwrap() + "delta".len();
+    let ltr_in_rtl = [SpanBoxRun { start: ltr_start as u32, end: ltr_end as u32, style: box_style }];
+    let wrapped_ltr = wrap_span(&mut ts, rtl_para, ltr_start, ltr_end, &ltr_in_rtl, TextDir::Fixed(Flow::Rtl));
+    assert!(wrapped_ltr.is_rtl(), "outer paragraph must stay RTL");
+    let mut out = Vec::new();
+    span_box_decorations(&wrapped_ltr, &ltr_in_rtl, style.size, 1.0, [0.0, 0.0], &mut out);
+    assert!(out.len() >= 2, "expected >= 2 LTR fragments in RTL paragraph, got {}", out.len());
+    assert_eq!(out.first().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(out.first().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    for mid in &out[1..out.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(out.last().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(out.last().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+
+    // 3. Single-line BiDi split (LTR paragraph): one SpanBox spanning LTR + partial RTL splits
+    //    into two disjoint visual fragments on the same line.
+    let split_src = "alpha مرحبا بالعالم beta";
+    let split_end = split_src.find("مرحبا").unwrap() + "مرحبا".len();
+    let split_style = SpanBox::new().bg(KEY_BG).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0);
+    let split_boxes = [SpanBoxRun { start: 0, end: split_end as u32, style: split_style }];
+    let split_layout = layout_with_boxes(&mut ts, split_src, &split_boxes, style, 1.0, None, TextDir::Fixed(Flow::Ltr));
+    assert_eq!(split_layout.len(), 1);
+    let mut split_out = Vec::new();
+    span_box_decorations(&split_layout, &split_boxes, style.size, 1.0, [0.0, 0.0], &mut split_out);
+    assert_eq!(split_out.len(), 2, "BiDi reordering splits span into 2 visual fragments on one line");
+    assert_eq!(split_out[0].corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(split_out[0].ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    assert_eq!(split_out[1].corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(split_out[1].ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+    assert!(split_out[0].rect[0] + split_out[0].rect[2] < split_out[1].rect[0]);
+
+    // 4. Single-line BiDi split (RTL paragraph): mirror case spanning RTL + partial LTR.
+    let rtl_split_src = "مرحبا alpha beta العالم";
+    let rtl_split_end = rtl_split_src.find("alpha").unwrap() + "alpha".len();
+    let rtl_split_boxes = [SpanBoxRun { start: 0, end: rtl_split_end as u32, style: split_style }];
+    let rtl_split_layout = layout_with_boxes(&mut ts, rtl_split_src, &rtl_split_boxes, style, 1.0, None, TextDir::Fixed(Flow::Rtl));
+    assert_eq!(rtl_split_layout.len(), 1);
+    let mut rtl_split_out = Vec::new();
+    span_box_decorations(&rtl_split_layout, &rtl_split_boxes, style.size, 1.0, [0.0, 0.0], &mut rtl_split_out);
+    assert_eq!(rtl_split_out.len(), 2, "RTL BiDi reordering splits span into 2 visual fragments on one line");
+    assert_eq!(rtl_split_out[0].corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(rtl_split_out[0].ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    assert_eq!(rtl_split_out[1].corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(rtl_split_out[1].ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    assert!(rtl_split_out[0].rect[0] + rtl_split_out[0].rect[2] < rtl_split_out[1].rect[0]);
+}
+
+#[test]
 fn span_box_wrapped_border_omits_broken_vertical_edges_on_two_and_three_lines() {
     let mut ts = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0).lh(20.0);

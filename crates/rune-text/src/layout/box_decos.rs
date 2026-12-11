@@ -49,7 +49,7 @@ pub fn span_box_decorations_in_lines(
         let fill = sb.style.bg_color().unwrap_or(Color::TRANSPARENT);
         let ring = sb.style.border_ring().map(|(c, w)| (c, w * scale));
         let raw_corners = sb.style.corner_radii().map(|r| r * scale);
-        for (bb, line_idx) in boxes {
+        for (bi, &(bb, line_idx)) in boxes.iter().enumerate() {
             if !lines.contains(&line_idx) {
                 continue;
             }
@@ -58,26 +58,58 @@ pub fn span_box_decorations_in_lines(
             if gx1 <= gx0 {
                 continue;
             }
+            let multi_frag_on_line = (bi > 0 && boxes[bi - 1].1 == line_idx)
+                || (bi + 1 < boxes.len() && boxes[bi + 1].1 == line_idx);
             let (mut x0, mut x1) = (gx0, gx1);
             let mut lead_box = None;
             let mut trail_box = None;
             let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
             let (mut any_min_y, mut any_max_y) = (f32::INFINITY, f32::NEG_INFINITY);
+            let (mut frag_start, mut frag_end) = (usize::MAX, 0usize);
+            let (mut has_ltr, mut has_rtl) = (false, false);
             for item in line.items() {
                 match item {
                     PositionedLayoutItem::InlineBox(ib) if ib.id == lead_id => lead_box = Some(ib),
                     PositionedLayoutItem::InlineBox(ib) if ib.id == trail_id => trail_box = Some(ib),
                     PositionedLayoutItem::GlyphRun(gr) => {
-                        let r = gr.run().text_range();
+                        let run = gr.run();
+                        let r = run.text_range();
                         if r.start < b && a < r.end {
-                            let fm = gr.run().font_metrics();
+                            let fm = run.font_metrics();
                             let rb = gr.baseline();
                             let (ry0, ry1) = (rb - fm.ascent, rb + fm.descent.abs());
                             any_min_y = any_min_y.min(ry0);
                             any_max_y = any_max_y.max(ry1);
-                            if gr.advance() <= 0.0 || (gr.offset() + gr.advance() > gx0 + 1e-3 && gr.offset() < gx1 - 1e-3) {
+                            if gr.advance() <= 0.0
+                                || (gr.offset() + gr.advance() > gx0 + 1e-3 && gr.offset() < gx1 - 1e-3)
+                            {
                                 min_y = min_y.min(ry0);
                                 max_y = max_y.max(ry1);
+                                if !is_hidden_size(run.font_size()) {
+                                    let run_rtl = run.is_rtl();
+                                    let mut cx = gr.offset();
+                                    for cl in run.visual_clusters() {
+                                        let adv = cl.advance();
+                                        let cr = cl.text_range();
+                                        let hit = if adv > 0.0 {
+                                            cx + adv > gx0 + 1e-3 && cx < gx1 - 1e-3
+                                        } else {
+                                            cx >= gx0 - 0.25 && cx <= gx1 + 0.25
+                                        };
+                                        if cr.start < b && a < cr.end && hit {
+                                            frag_start = frag_start.min(cr.start.max(a));
+                                            frag_end = frag_end.max(cr.end.min(b));
+                                            if adv > 0.0 {
+                                                if run_rtl {
+                                                    has_rtl = true;
+                                                } else {
+                                                    has_ltr = true;
+                                                }
+                                            }
+                                        }
+                                        cx += adv;
+                                    }
+                                }
                             }
                         }
                     }
@@ -115,12 +147,21 @@ pub fn span_box_decorations_in_lines(
                 continue;
             }
             let lr = line.text_range();
-            let has_start = !sb.style.is_open_start() && lr.start <= a && a < lr.end;
-            let has_end = !sb.style.is_open_end() && lr.start < b && b <= lr.end;
-            let rtl = layout.is_rtl();
+            let (fs, fe) = if multi_frag_on_line && frag_start < frag_end {
+                (frag_start, frag_end)
+            } else {
+                (lr.start.max(a), lr.end.min(b))
+            };
+            let has_start = !sb.style.is_open_start() && fs <= a && a < fe;
+            let has_end = !sb.style.is_open_end() && fs < b && b <= fe;
+            let frag_rtl = match (has_ltr, has_rtl) {
+                (true, false) => false,
+                (false, true) => true,
+                _ => layout.is_rtl(),
+            };
             let (keep_left, keep_right) = if has_start && has_end {
                 (true, true)
-            } else if rtl {
+            } else if frag_rtl {
                 (has_end, has_start)
             } else {
                 (has_start, has_end)
@@ -140,7 +181,7 @@ pub fn span_box_decorations_in_lines(
                     if keep_left { w } else { 0.0 },
                 ])
             });
-            let byte = lr.end.min(b).saturating_sub(1) as u32;
+            let byte = fe.saturating_sub(1) as u32;
             let mut deco = PaintedDeco::with_corners(
                 Deco { rect, color: fill, radius: 0.0 },
                 ring,
