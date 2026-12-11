@@ -140,14 +140,20 @@ pub(in crate::window::host) fn submit_and_present_window(
         let (draws, scale) = crate::system_material::present_draws(rt);
         let (nv_draws, _) = crate::native_view::present_draws(rt);
         let (dc_draws, rt_clock) = (rt.paint.host_dot_cycles(), rt.clock);
+        let dc_color = crate::platform::macos::dot_cycle::DotCycleColorConfig {
+            color_space: host.macos_window.color_space,
+            wide_color: crate::window::is_wide_color_config(&l.config),
+        };
         let native = &mut l.native;
-        native.dot_cycles.present(dc_draws, scale, rt_clock, || {
-            native.native_views.present(nv_draws, scale, || {
-                native
-                    .materials
-                    .present(draws, scale, || gpu.queue.present(frame))
-            })
-        });
+        native
+            .dot_cycles
+            .present(dc_draws, scale, dc_color, rt_clock, || {
+                native.native_views.present(nv_draws, scale, || {
+                    native
+                        .materials
+                        .present(draws, scale, || gpu.queue.present(frame))
+                })
+            });
     }
     #[cfg(target_os = "windows")]
     if !gpu.forces_whole_frames()
