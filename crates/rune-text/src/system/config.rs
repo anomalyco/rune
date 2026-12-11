@@ -178,7 +178,7 @@ impl FontConfig {
     /// Registers default OpenType features (CSS `font-feature-settings`) for `family` on this
     /// instance. Features apply only to runs shaped with a face of `family` and layer under
     /// explicit style, element, and span features.
-    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
         let feats = crate::layout::span::parse_css_features(css.as_ref());
         self.family_feature_list(family, feats)
     }

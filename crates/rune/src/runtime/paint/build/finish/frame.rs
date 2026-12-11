@@ -448,6 +448,7 @@ impl StickyFrameTable {
     }
 
     /// Resets the table for `n` nodes, sizing `idx` with `1.125×` headroom to avoid 2× doubling.
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn prepare(&mut self, n: usize) {
         self.prepare_reusing_ancestors(n, None);

@@ -233,6 +233,7 @@ impl State {
 
     /// Whether geometry refreshes need to query Win32 client rect / DPI (skipped on idle hidden
     /// frames for zero per-frame syscall overhead).
+    #[cfg(target_os = "windows")]
     #[inline]
     pub(crate) const fn tracks_overlap(&self) -> bool {
         !self.pane_rect.is_empty() || self.inset > 0.0

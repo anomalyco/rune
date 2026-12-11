@@ -330,7 +330,7 @@ impl<S: 'static> App<S> {
     /// clears any earlier launch default for `family`. Switch or clear at runtime with
     /// [`Tx::set_family_features`] or
     /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
-    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+    pub fn family_features(self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
         let feats = crate::text::parse_css_features(css.as_ref());
         self.family_feature_list(family, feats)
     }
