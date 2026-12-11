@@ -640,7 +640,7 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() {
             page.notify_clock_change(kind);
         }
-        drop(self.pump());
+        _ = self.pump();
     }
 
     #[cfg(target_os = "android")]

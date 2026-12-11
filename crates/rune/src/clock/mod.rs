@@ -115,7 +115,7 @@ pub(crate) const MAC_WORKSPACE_DID_WAKE: &str = "NSWorkspaceDidWakeNotification"
 pub(crate) const IOS_SIGNIFICANT_TIME_CHANGE: &str = "UIApplicationSignificantTimeChangeNotification";
 
 /// Pure mapper translating a macOS / iOS notification name into a [`ClockChangeKind`].
-#[cfg_attr(not(any(test, target_os = "macos", target_os = "ios")), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn map_apple_clock_notification(name: &str) -> Option<ClockChangeKind> {
     match name {
         APPLE_TIME_ZONE_DID_CHANGE => Some(ClockChangeKind::TimeZoneChanged),

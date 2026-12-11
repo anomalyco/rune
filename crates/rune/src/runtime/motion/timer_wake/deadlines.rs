@@ -69,7 +69,7 @@ fn apply_keyed_wake(
             *mutations += 1;
         }
         #[cfg(not(test))]
-        drop(removed_mono);
+        _ = removed_mono;
         wall.set_keyed(
             wake.key,
             deadline_ns,
@@ -96,7 +96,7 @@ fn apply_keyed_wake(
             *mutations += 1;
         }
         #[cfg(not(test))]
-        drop((removed_wall, removed_mono));
+        _ = (removed_wall, removed_mono);
         return;
     };
     #[cfg(test)]
@@ -104,7 +104,7 @@ fn apply_keyed_wake(
         *mutations += 1;
     }
     #[cfg(not(test))]
-    drop(removed_wall);
+    _ = removed_wall;
 
     let order = |entry: &KeyedWakeDeadline, d: f64, k: crate::WakeKey| {
         entry.deadline.total_cmp(&d).then_with(|| entry.key.cmp(&k))

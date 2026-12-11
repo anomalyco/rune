@@ -162,7 +162,7 @@ impl Drop for LinuxClockWatch {
                 (&one as *const u64).cast(),
                 std::mem::size_of::<u64>(),
             );
-            drop(written);
+            _ = written;
         }
     }
 }

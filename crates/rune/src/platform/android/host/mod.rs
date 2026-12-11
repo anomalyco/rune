@@ -616,6 +616,6 @@ pub(super) unsafe extern "system" fn native_clock_changed(
         if !is_current {
             return;
         }
-        drop(emit::dispatch(env, this, super::machine::Event::ClockChanged(change), std::ptr::null_mut()));
+        _ = emit::dispatch(env, this, super::machine::Event::ClockChanged(change), std::ptr::null_mut());
     })
 }

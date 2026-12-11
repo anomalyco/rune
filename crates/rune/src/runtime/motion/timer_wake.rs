@@ -452,7 +452,7 @@ impl RuntimeCore {
             self.commit.dirty = true;
         }
         // A glyph mask cache write that came due while nothing draws (`mask_cache`).
-        drop(self.text.mask_cache_frame(false));
+        _ = self.text.mask_cache_frame(false);
         let patched = self.patch_pending();
         let has_poll = app.has_poll() && !self.is_panicked();
         let has_playground = app.playground().is_some_and(|p| p.polls());

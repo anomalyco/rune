@@ -435,7 +435,7 @@ impl RuntimeCore {
                     app.on_clock_change(kind, &mut one);
                 })) {
                     Ok(()) => {
-                        drop(self.finish_update(app, stall, one, true, false));
+                        _ = self.finish_update(app, stall, one, true, false);
                     }
                     Err(payload) => {
                         drop(one);
@@ -445,7 +445,7 @@ impl RuntimeCore {
                 }
             } else {
                 app.on_clock_change(kind, &mut one);
-                drop(self.finish_update(app, stall, one, true, false));
+                _ = self.finish_update(app, stall, one, true, false);
             }
         }
         self.schedule_pending_wakes();
