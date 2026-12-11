@@ -237,7 +237,13 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn note_ime(&mut self, ime: &Ime) {
         match ime {
-            Ime::Preedit(s, cur, ..) => self.set_composing(!s.is_empty() || cur.is_some()),
+            Ime::Preedit(s, ..) if !s.is_empty() => self.set_composing(true),
+            Ime::Preedit(_, cur, ..) => {
+                // Only treat `Preedit("", Some((0, 0)))` as composition start when transitioning
+                // from idle (X11 `ImeEvent::Start`); while already composing, an empty preedit
+                // (such as Wayland's preedit-clearing `Preedit("", Some((0, 0)))`) clears to idle.
+                self.set_composing(!self.composing() && *cur == Some((0, 0)));
+            }
             Ime::Commit(_) | Ime::Disabled => self.set_composing(false),
             Ime::Enabled | Ime::Select(_) => {}
         }
@@ -381,19 +387,17 @@ pub(crate) fn ime_event_core(
 ) -> ImeOutcome {
     let visible_composing = rt.has_visible_or_queued_ime_composition();
     let composing = ime_state.composing() || rt.has_active_or_queued_ime_composition();
+    let was_composing = visible_composing || (ime_state.composing() && !rt.edit.ime_empty_preedit);
     match &event {
         Ime::Preedit(s, cur, ..) if s.is_empty() && select.is_none() => {
-            if cur.is_some() {
+            if *cur == Some((0, 0)) && !was_composing {
+                // X11 `ImeEvent::Start` signals composition start via `Preedit("", Some((0, 0)))`
+                // before any non-empty preedit text arrives; keep it armed only when transitioning
+                // from non-composing (or still awaiting the first non-empty update), whereas an
+                // empty preedit while already composing (such as Wayland's preedit-clearing
+                // `Preedit("", Some((0, 0)))`) clears composition cleanly to idle.
                 ime_state.set_composing(true);
                 rt.edit.ime_empty_preedit = true;
-                if visible_composing {
-                    ime_state.reset_dead_key();
-                    ime_core(rt, None, event);
-                    return ImeOutcome {
-                        redraw: true,
-                        sync_area: false,
-                    };
-                }
                 return ImeOutcome::default();
             }
             rt.edit.ime_empty_preedit = false;
@@ -406,7 +410,7 @@ pub(crate) fn ime_event_core(
                 return ImeOutcome::default();
             }
             ime_state.reset_dead_key();
-            ime_core(rt, None, event);
+            ime_core(rt, None, Ime::Preedit(String::new(), None, Vec::new()));
             ImeOutcome {
                 redraw: true,
                 sync_area: false,

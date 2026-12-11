@@ -227,20 +227,20 @@ impl RuntimeCore {
         if !app_target && self.focused_input_read_only() {
             return false;
         }
+        let composing = if app_target {
+            self.app_ime_composing(app)
+        } else {
+            self.focused_input().is_some_and(|i| i.edit.is_composing())
+        };
         match &ev {
             Ime::Preedit(s, cur, ..) => {
-                self.edit.ime_empty_preedit = s.is_empty() && cur.is_some();
+                self.edit.ime_empty_preedit = !composing && s.is_empty() && *cur == Some((0, 0));
             }
             Ime::Commit(_) | Ime::Disabled => {
                 self.edit.ime_empty_preedit = false;
             }
             Ime::Enabled | Ime::Select(_) => {}
         }
-        let composing = if app_target {
-            self.app_ime_composing(app)
-        } else {
-            self.focused_input().is_some_and(|i| i.edit.is_composing())
-        };
         // An empty preedit or commit while the focused field has no open composition changes
         // nothing (`TextEdit::commit_composed` returns early on an empty string). Routing it
         // through `with_focused` would clear the last input click (breaking a double-click) and
@@ -386,47 +386,63 @@ impl RuntimeCore {
         self.edit.dead_key_reset = true;
     }
 
-    fn queued_ime_composition_active(&self, mut active: bool, include_empty_start: bool) -> bool {
+    fn queued_ime_composition_state(&self, mut visible: bool, mut empty_start: bool) -> (bool, bool) {
         for action in self.frame.queue.iter() {
             match action {
                 Action::Ime(ev) | Action::KeyboardEdit { edit: KeyboardEdit::Ime(ev), .. } => match ev {
-                    Ime::Preedit(s, cur, ..) => active = !s.is_empty() || (include_empty_start && cur.is_some()),
-                    Ime::Commit(_) | Ime::Disabled => active = false,
+                    Ime::Preedit(s, ..) if !s.is_empty() => {
+                        visible = true;
+                        empty_start = false;
+                    }
+                    Ime::Preedit(_, cur, ..) => {
+                        empty_start = !visible && *cur == Some((0, 0));
+                        visible = false;
+                    }
+                    Ime::Commit(_) | Ime::Disabled => {
+                        visible = false;
+                        empty_start = false;
+                    }
                     Ime::Enabled | Ime::Select(_) => {}
                 },
                 Action::FinishIme { .. }
                 | Action::KeyboardEdit { edit: KeyboardEdit::FinishComposition, .. }
-                | Action::KeyboardClosed(_) => active = false,
+                | Action::KeyboardClosed(_) => {
+                    visible = false;
+                    empty_start = false;
+                }
                 _ => {}
             }
         }
-        active
+        (visible, empty_start)
     }
 
     /// Whether a visible (non-empty) IME preedit is currently open in `App::on_ime` or the
     /// focused `text_input` after accounting for queued IME actions in this turn.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_visible_or_queued_ime_composition(&self) -> bool {
-        let active = self.edit.app_ime_composing()
+        let visible = self.edit.app_ime_composing()
             || self.focused_input().is_some_and(|i| i.edit.is_composing());
-        self.queued_ime_composition_active(active, false)
+        self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit).0
     }
 
     /// Whether an IME composition (including an empty-preedit `Start` session before the first
     /// non-empty update) is currently open in `App::on_ime` or the focused `text_input` after
     /// accounting for any IME actions already queued ahead of this event in the same turn.
     pub(crate) fn has_active_or_queued_ime_composition(&self) -> bool {
-        let active = self.edit.ime_empty_preedit
-            || self.edit.app_ime_composing()
+        let visible = self.edit.app_ime_composing()
             || self.focused_input().is_some_and(|i| i.edit.is_composing());
-        self.queued_ime_composition_active(active, true)
+        let (visible, empty_start) =
+            self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
+        visible || empty_start
     }
 
     /// Like [`Self::has_active_or_queued_ime_composition`], also checking bound `text_input`
     /// fields via `app` state accessors so pre-commit edits to a bound `TextEdit` are observed.
     pub(in crate::runtime) fn has_active_or_queued_ime_composition_for(&mut self, app: &mut dyn AppDriver) -> bool {
-        let active = self.edit.ime_empty_preedit || self.app_ime_composing(app) || self.composing(app);
-        self.queued_ime_composition_active(active, true)
+        let visible = self.app_ime_composing(app) || self.composing(app);
+        let (visible, empty_start) =
+            self.queued_ime_composition_state(visible, self.edit.ime_empty_preedit);
+        visible || empty_start
     }
 
     /// Records a pointer press for host dead-key reset and, when an `App::on_ime` or focused

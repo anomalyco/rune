@@ -48,7 +48,7 @@ pub struct EventProcessor {
     pub dnd: Dnd,
     pub ime_receiver: ImeReceiver,
     pub ime_event_receiver: ImeEventReceiver,
-    pub pending_ime_events: VecDeque<(XWindow, ImeEvent)>,
+    pub pending_ime_events: VecDeque<(XWindow, ImeEvent, u64)>,
     pub randr_event_offset: u8,
     pub devices: RefCell<HashMap<DeviceId, Device>>,
     pub xi2ext: ExtensionInformation,
@@ -73,6 +73,7 @@ pub struct EventProcessor {
     pub xfiltered_modifiers: VecDeque<u8>,
     pub xmodmap: util::ModifierKeymap,
     pub composing_windows: HashSet<XWindow>,
+    pub ime_generations: HashMap<XWindow, u64>,
 }
 
 impl EventProcessor {
@@ -80,40 +81,65 @@ impl EventProcessor {
         !self.pending_ime_events.is_empty()
     }
 
+    fn ime_generation(&self, window: XWindow) -> u64 {
+        self.ime_generations.get(&window).copied().unwrap_or(0)
+    }
+
+    fn bump_ime_generation(&mut self, window: XWindow) {
+        let generation = self.ime_generations.entry(window).or_insert(0);
+        *generation = generation.wrapping_add(1);
+    }
+
+    fn collect_ime_events(&mut self) {
+        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
+            let generation = self.ime_generation(window);
+            self.pending_ime_events.push_back((window, event, generation));
+        }
+    }
+
     pub fn process_ime_requests(&mut self) {
-        let window_target = Self::window_target_mut(&mut self.target);
+        self.collect_ime_events();
+
         let mut handled = false;
 
         // Handle IME requests.
         while let Ok(request) = self.ime_receiver.try_recv() {
             handled = true;
-            let ime = match window_target.ime.as_mut() {
-                Some(ime) => ime,
-                None => continue,
-            };
-            let ime = ime.get_mut();
             match request {
                 ImeRequest::Position(window_id, x, y) => {
-                    ime.send_xim_spot(window_id, x, y);
+                    if let Some(ime) = Self::window_target_mut(&mut self.target).ime.as_mut() {
+                        ime.get_mut().send_xim_spot(window_id, x, y);
+                    }
                 },
                 ImeRequest::Allow(window_id, allowed) => {
+                    self.collect_ime_events();
+                    let was_allowed = Self::window_target(&self.target)
+                        .ime
+                        .as_ref()
+                        .is_some_and(|ime| ime.borrow().is_ime_allowed(window_id));
                     if !allowed {
                         self.composing_windows.remove(&window_id);
+                    } else if !was_allowed {
+                        self.bump_ime_generation(window_id);
                     }
-                    ime.set_ime_allowed(window_id, allowed);
+                    if let Some(ime) = Self::window_target_mut(&mut self.target).ime.as_mut() {
+                        ime.get_mut().set_ime_allowed(window_id, allowed);
+                    }
+                    self.collect_ime_events();
+                    if !allowed {
+                        self.bump_ime_generation(window_id);
+                    }
                 },
             }
         }
 
         if handled {
-            if let Err(err) = window_target.xconn.flush_requests() {
+            if let Err(err) = Self::window_target(&self.target).xconn.flush_requests() {
                 tracing::warn!("failed to flush X11 IME requests: {err:?}");
             }
         }
 
-        while let Ok(item) = self.ime_event_receiver.try_recv() {
-            self.pending_ime_events.push_back(item);
-        }
+        self.collect_ime_events();
     }
 
     pub fn drain_ime<T: 'static, F>(&mut self, mut callback: F)
@@ -125,9 +151,13 @@ impl EventProcessor {
         // Drain the IME events buffered so far without unbounded re-entrancy.
         let count = self.pending_ime_events.len();
         for _ in 0..count {
-            let Some((window, event)) = self.pending_ime_events.pop_front() else {
+            // Re-apply pending IME permission requests before each buffered callback so a
+            // mid-batch `set_ime_allowed(false)` or disable/re-enable blocks stale callbacks.
+            self.process_ime_requests();
+            let Some((window, event, generation)) = self.pending_ime_events.pop_front() else {
                 break;
             };
+            let is_current_generation = generation == self.ime_generation(window);
             let is_focused = self.active_window == Some(window as xproto::Window);
             let is_allowed = Self::window_target(&self.target)
                 .ime
@@ -137,6 +167,9 @@ impl EventProcessor {
             let event = match event {
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
                 ImeEvent::Start => {
+                    if !is_current_generation {
+                        continue;
+                    }
                     if !is_focused || !is_allowed {
                         self.composing_windows.remove(&window);
                         continue;
@@ -145,6 +178,9 @@ impl EventProcessor {
                     WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
                 },
                 ImeEvent::Update(text, position) => {
+                    if !is_current_generation {
+                        continue;
+                    }
                     if !is_focused || !is_allowed {
                         self.composing_windows.remove(&window);
                         continue;
@@ -155,6 +191,9 @@ impl EventProcessor {
                     WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
                 },
                 ImeEvent::End => {
+                    if !is_current_generation {
+                        continue;
+                    }
                     self.composing_windows.remove(&window);
                     if !is_focused || !is_allowed {
                         continue;
@@ -163,7 +202,9 @@ impl EventProcessor {
                     WindowEvent::Ime(Ime::Preedit(String::new(), None))
                 },
                 ImeEvent::Disabled => {
-                    self.composing_windows.remove(&window);
+                    if is_current_generation {
+                        self.composing_windows.remove(&window);
+                    }
                     WindowEvent::Ime(Ime::Disabled)
                 },
             };
@@ -914,6 +955,7 @@ impl EventProcessor {
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
         self.composing_windows.remove(&(window as XWindow));
+        self.ime_generations.remove(&(window as XWindow));
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
@@ -1408,25 +1450,27 @@ impl EventProcessor {
     where
         F: FnMut(&RootAEL, Event<T>),
     {
-        let wt = Self::window_target(&self.target);
         let window = xev.event as xproto::Window;
 
         // Set the timestamp.
-        wt.xconn.set_timestamp(xev.time as xproto::Timestamp);
+        Self::window_target(&self.target).xconn.set_timestamp(xev.time as xproto::Timestamp);
 
         if !self.window_exists(window) {
             return;
         }
 
+        self.collect_ime_events();
         self.composing_windows.remove(&xev.event);
-        if let Some(ime) = wt.ime.as_ref() {
+        if let Some(ime) = Self::window_target(&self.target).ime.as_ref() {
             ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
         }
+        self.collect_ime_events();
+        self.bump_ime_generation(xev.event);
 
         if self.active_window.take() == Some(window) {
             let window_id = mkwid(window);
 
-            wt.update_listen_device_events(false);
+            Self::window_target(&self.target).update_listen_device_events(false);
 
             // Clear the modifiers when unfocusing the window.
             if let Some(xkb_state) = self.xkb_context.state_mut() {

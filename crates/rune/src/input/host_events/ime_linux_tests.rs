@@ -359,6 +359,126 @@ fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_cle
 }
 
 #[test]
+fn wayland_empty_preedit_with_zero_cursor_clears_to_idle_without_redundant_ime_reset() {
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .child(
+                text_input(&s.first, st)
+                    .key("first")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.first),
+            )
+            .child(
+                text_input(&s.second, st)
+                    .key("second")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.second),
+            )
+    }
+
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+    let mut ime = ImeSync::default();
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+
+    // 1. Wayland preedit "ni" -> frame -> Wayland preedit-clearing `Preedit("", Some((0, 0)))`
+    //    must clear composition cleanly to idle (never arm `ime_empty_preedit`), so a subsequent
+    //    idle field switch does NOT set `ime_reset` or toggle `SetAllowed` on desktop.
+    let preedit_ni = Ime::Preedit("ni".into(), Some((2, 2)), Vec::new());
+    let clear_zero = Ime::Preedit(String::new(), Some((0, 0)), Vec::new());
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, preedit_ni.clone()),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.preedit(), Some(("ni", Some((2, 2)))));
+    let _ = ime_sync_step(rt.core_mut(), &mut ime, true);
+
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, clear_zero.clone()),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    assert!(!rt.core().edit.ime_empty_preedit);
+    rt.frame(0.0);
+    assert_eq!(rt.state.first.preedit(), None);
+    assert_eq!(rt.state.first.text, "");
+    assert!(!rt.core().edit.ime_empty_preedit);
+    let _ = ime_sync_step(rt.core_mut(), &mut ime, true);
+
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    if !cfg!(target_os = "android") {
+        assert!(
+            !rt.core().edit.ime_reset,
+            "idle field switch after Wayland Preedit(\"\", Some((0, 0))) clear must not set ime_reset",
+        );
+    }
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let second_area = step.cursor_area.expect("second cursor area");
+    if !cfg!(target_os = "android") {
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(
+            ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+            vec![ImeOp::SetCursorArea(second_area)],
+        );
+    }
+
+    // 2. Same-turn "ni" -> `Preedit("", Some((0, 0)))` without an intervening frame also clears
+    //    cleanly to idle before a pointer field switch back to `first`.
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, preedit_ni.clone()),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, clear_zero.clone()),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    assert!(!rt.core().edit.ime_empty_preedit);
+    assert!(!rt.core().has_active_or_queued_ime_composition());
+    rt.frame(0.0);
+    assert_eq!(rt.state.second.preedit(), None);
+
+    let (fx, fy) = rt.find("first").unwrap();
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    rt.frame(0.0);
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let first_area = step.cursor_area.expect("first cursor area");
+    if !cfg!(target_os = "android") {
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(
+            ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+            vec![ImeOp::SetCursorArea(first_area)],
+        );
+    }
+
+    // 3. Direct `ImeSync::note_ime` (layer-shell path): "ni" -> `Preedit("", Some((0, 0)))`
+    //    clears composing back to idle so a focus switch does not emit a redundant reset.
+    ime.note_ime(&preedit_ni);
+    ime.note_ime(&clear_zero);
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    if !cfg!(target_os = "android") {
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+    }
+}
+
+#[test]
 fn layer_shell_programmatic_field_switch_resets_native_compose_without_disabling_text_input() {
     #[derive(Default)]
     struct S {
@@ -597,13 +717,23 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
     );
 
     let ev_rs = read_lf("../../vendor/winit/src/platform_impl/linux/x11/event_processor.rs");
+    let drain_ime_body = ev_rs
+        .split("pub fn drain_ime<")
+        .nth(1)
+        .and_then(|s| s.split("pub fn process_event<").next())
+        .expect("drain_ime body");
+    let loop_body = drain_ime_body.split("for _ in 0..count").nth(1).expect("drain_ime loop");
     assert!(
         ev_rs.contains("pub composing_windows: HashSet<XWindow>,")
+            && ev_rs.contains("pub ime_generations: HashMap<XWindow, u64>,")
+            && ev_rs.contains("pub pending_ime_events: VecDeque<(XWindow, ImeEvent, u64)>,")
             && !ev_rs.contains("is_composing")
+            && loop_body.contains("self.process_ime_requests();")
+            && loop_body.contains("let is_current_generation = generation == self.ime_generation(window);")
             && ev_rs.contains("let is_focused = self.active_window == Some(window as xproto::Window);")
             && ev_rs.contains("ime.borrow().is_ime_allowed(window)")
             && ev_rs.contains("WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))"),
-        "X11 EventProcessor must track composing_windows per window, gate preedit on focus + is_ime_allowed, and mark Start with Some((0, 0))",
+        "X11 EventProcessor must track composing_windows + ime_generations per window, apply pending IME requests before each callback, gate preedit on generation + focus + is_ime_allowed, and mark Start with Some((0, 0))",
     );
 
     let patch = read_lf("../../vendor/winit.patch");
@@ -622,7 +752,11 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
         "+        let is_allowed = unsafe { (*inner).allowed_windows.contains(window) };",
         "+        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {",
         "+    pub composing_windows: HashSet<XWindow>,",
+        "+    pub ime_generations: HashMap<XWindow, u64>,",
+        "+    pub pending_ime_events: VecDeque<(XWindow, ImeEvent, u64)>,",
+        "+            let is_current_generation = generation == self.ime_generation(window);",
         "+                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))",
+        "+            ime_generations: Default::default(),",
     ] {
         assert!(
             patch.contains(needle),

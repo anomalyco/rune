@@ -333,6 +333,7 @@ impl<T: 'static> EventLoop<T> {
             active_window: None,
             modifiers: Default::default(),
             composing_windows: Default::default(),
+            ime_generations: Default::default(),
         };
 
         // Register for device hotplug events
