@@ -11,7 +11,7 @@ mod split_tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use rune::{El, HasPopup, Tx, TxHandler, el, row};
 
@@ -28,7 +28,7 @@ use crate::{Button, ButtonVariant, ControlSize, Kit, headless};
 /// Default horizontal spacing between menubar triggers, in points.
 const DEFAULT_GAP: f32 = 2.0;
 
-/// Maximum tracked menubars per runtime before evicting idle entries to bound memory.
+/// Minimum tracked-entry count before sweeping dead menubars on insertion.
 const MAX_TRACKED_MENUBARS: usize = 64;
 
 pub(super) type OpenChangeFn = Rc<dyn Fn(&mut AnyState, Option<&str>, &mut Tx)>;
@@ -115,13 +115,26 @@ impl MenubarShared {
     }
 }
 
-#[derive(Default)]
 struct MenubarStore {
-    bars: HashMap<String, Rc<MenubarShared>>,
+    bars: HashMap<String, Weak<MenubarShared>>,
+    prune_at: usize,
+}
+
+impl Default for MenubarStore {
+    fn default() -> Self {
+        Self { bars: HashMap::new(), prune_at: MAX_TRACKED_MENUBARS }
+    }
+}
+
+impl MenubarStore {
+    fn sweep_dead(&mut self) {
+        self.bars.retain(|_, shared| shared.strong_count() > 0);
+        self.prune_at = self.bars.len().saturating_mul(2).max(MAX_TRACKED_MENUBARS);
+    }
 }
 
 fn rest_menubar_store(store: &mut MenubarStore, _commit_gen: u64) {
-    store.bars.retain(|_, shared| Rc::strong_count(shared) > 1);
+    store.sweep_dead();
 }
 
 fn menubar_store() -> Rc<RefCell<MenubarStore>> {
@@ -131,24 +144,21 @@ fn menubar_store() -> Rc<RefCell<MenubarStore>> {
 fn menubar_shared(key: &str) -> Rc<MenubarShared> {
     let store = menubar_store();
     let mut store = store.borrow_mut();
-    if let Some(existing) = store.bars.get(key) {
-        return existing.clone();
+    if let Some(existing) = store.bars.get(key).and_then(Weak::upgrade) {
+        return existing;
     }
-    if store.bars.len() >= MAX_TRACKED_MENUBARS {
-        store.bars.retain(|_, shared| Rc::strong_count(shared) > 1);
-        if store.bars.len() >= MAX_TRACKED_MENUBARS {
-            store.bars.clear();
-        }
+    if store.bars.len() >= store.prune_at {
+        store.sweep_dead();
     }
     let created = Rc::new(MenubarShared::default());
-    store.bars.insert(key.to_owned(), created.clone());
+    store.bars.insert(key.to_owned(), Rc::downgrade(&created));
     created
 }
 
 fn clear_menubar_shared(key: &str, commit: u64) {
     let store = menubar_store();
     let store = store.borrow();
-    if let Some(shared) = store.bars.get(key) {
+    if let Some(shared) = store.bars.get(key).and_then(Weak::upgrade) {
         shared.clear_overlay(commit);
     }
 }

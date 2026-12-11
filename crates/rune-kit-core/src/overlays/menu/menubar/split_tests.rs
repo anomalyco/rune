@@ -686,3 +686,170 @@ fn split_build_triggers_and_overlay_preserve_trigger_focus_and_focus_return() {
     assert_eq!(focused_key(&rt).as_deref(), Some("file-button"));
     assert!(focused_visible(&rt));
 }
+
+#[test]
+fn memoized_triggers_stay_synced_past_64_live_menubars() {
+    #[derive(Default)]
+    struct ManyBarsApp {
+        open: Option<String>,
+        share_open: bool,
+        extra_bars: usize,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn make_primary(open: Option<&str>, share_open: bool) -> Menubar {
+        let share_entries = vec![MenuEntry::item(
+            MenuItem::new("Mail").key("many-share-mail").on_select(|s: &mut ManyBarsApp| {
+                s.open = None;
+            }),
+        )];
+        let file = Menu::new("many-file")
+            .item(MenuItem::new("New").key("many-file-new").on_select(|s: &mut ManyBarsApp| {
+                s.open = None;
+            }))
+            .item(
+                MenuItem::new("Share")
+                    .key("many-file-share")
+                    .submenu(share_entries, share_open)
+                    .on_submenu(|s: &mut ManyBarsApp, open| s.share_open = open),
+            );
+        let edit = Menu::new("many-edit")
+            .item(MenuItem::new("Undo").key("many-edit-undo").on_select(|s: &mut ManyBarsApp| {
+                s.open = None;
+            }));
+        Menubar::new("many-primary-bar")
+            .open(open)
+            .on_open_change(|s: &mut ManyBarsApp, open| s.open = open.map(str::to_owned))
+            .menu(MenubarMenu::new("File", file))
+            .menu(MenubarMenu::new("Edit", edit))
+    }
+
+    fn many_bars_view(s: &ManyBarsApp, _: &mut Cx<ManyBarsApp>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let builds = s.memo_builds.clone();
+        let open = s.open.clone();
+        let km = k.clone();
+
+        let titlebar = rune::memo("many-primary-titlebar", open.clone(), move || {
+            builds.set(builds.get() + 1);
+            let triggers = make_primary(open.as_deref(), false).build_triggers(&km);
+            col().w_full().h(36.0).clip_soft(0.0).child(triggers)
+        });
+
+        make_primary(s.open.as_deref(), s.share_open).build_overlay(&k, &mut layer);
+
+        let mut extras = col().w_full().h(1.0).clip_soft(0.0);
+        for i in 0..s.extra_bars {
+            let bar_key = format!("many-extra-bar-{i}");
+            let menu_key = format!("many-extra-menu-{i}");
+            let triggers = Menubar::new(bar_key)
+                .on_open_change(|_: &mut ManyBarsApp, _| {})
+                .menu(MenubarMenu::new("Item", Menu::new(menu_key)))
+                .build_triggers(&k);
+            extras = extras.child(triggers);
+        }
+
+        root(col().w_full().h_full().child(titlebar).child(extras), layer)
+    }
+
+    let memo_builds = Rc::new(Cell::new(0));
+    let mut rt = Runtime::new(
+        ManyBarsApp { memo_builds: memo_builds.clone(), ..Default::default() },
+        many_bars_view,
+        (640.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    // Open File on the primary bar, then mount >64 additional live menubars without invalidating
+    // the primary bar's memoized triggers.
+    click_key(&mut rt, "many-file-trigger");
+    assert_eq!(rt.state.open.as_deref(), Some("many-file"));
+    let builds_while_open = memo_builds.get();
+
+    rt.update(|s, _| s.extra_bars = super::MAX_TRACKED_MENUBARS + 4);
+    settle(&mut rt);
+    assert_eq!(
+        memo_builds.get(),
+        builds_while_open,
+        "mounting sibling menubars must not rebuild primary memoized triggers",
+    );
+
+    // Open File -> Share via the overlay while the memoized triggers stay untouched, then hover
+    // Edit on the memoized trigger: the primary bar must still share state with its overlay.
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("many-file-share"));
+    press_key(&mut rt, Key::Right);
+    assert!(rt.state.share_open);
+    assert!(live_el(&rt, "many-share-mail").is_some());
+    assert_eq!(memo_builds.get(), builds_while_open);
+
+    let (ex, ey) = rt.find("many-edit-trigger").unwrap();
+    rt.pointer_move(ex, ey);
+    settle(&mut rt);
+    assert_eq!(rt.state.open.as_deref(), Some("many-edit"));
+    assert!(
+        !rt.state.share_open,
+        "memoized trigger must stay synced with overlay even with >64 live menubars",
+    );
+    assert!(live_el(&rt, "many-share-mail").is_none());
+
+    // Direct store check: dead entries are swept on insert and rest while >64 live entries stay.
+    let live_count = super::MAX_TRACKED_MENUBARS + 8;
+    let live: Vec<(String, Rc<super::MenubarShared>)> = (0..live_count)
+        .map(|i| {
+            let key = format!("registry-live-bar-{i}");
+            let shared = super::menubar_shared(&key);
+            (key, shared)
+        })
+        .collect();
+    for (key, shared) in &live {
+        assert!(
+            Rc::ptr_eq(&super::menubar_shared(key), shared),
+            "live entry `{key}` must not be evicted past MAX_TRACKED_MENUBARS",
+        );
+    }
+
+    let dead_count = live_count * 4;
+    for i in 0..dead_count {
+        drop(super::menubar_shared(&format!("registry-dead-bar-{i}")));
+    }
+    for (key, shared) in &live {
+        assert!(
+            Rc::ptr_eq(&super::menubar_shared(key), shared),
+            "live entry `{key}` must survive dead-entry sweeps",
+        );
+    }
+    {
+        let store = super::menubar_store();
+        let guard = store.borrow();
+        assert!(
+            !guard.bars.contains_key("registry-dead-bar-0"),
+            "earlier dead entries must be swept once insertion exceeds prune threshold",
+        );
+        let dead_remaining = guard
+            .bars
+            .keys()
+            .filter(|key| key.starts_with("registry-dead-bar-"))
+            .count();
+        assert!(
+            dead_remaining < dead_count,
+            "dead entries must be pruned rather than growing unboundedly",
+        );
+    }
+
+    drop(live);
+    {
+        let store = super::menubar_store();
+        super::rest_menubar_store(&mut store.borrow_mut(), 0);
+        let guard = store.borrow();
+        assert!(
+            !guard.bars.keys().any(|key| {
+                key.starts_with("registry-live-bar-") || key.starts_with("registry-dead-bar-")
+            }),
+            "rest sweep must reclaim all dead menubar entries",
+        );
+    }
+}
