@@ -369,6 +369,7 @@ impl TextSystem {
         self.follow_script_fonts();
         self.follow_family_features();
         self.follow_lazy_pua_registration();
+        self.follow_on_demand();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
         let has_indented_blocks = blocks.iter().any(|&b| b != crate::Block::Paragraph);
@@ -1128,6 +1129,17 @@ impl TextSystem {
             }
         }
         layout.align(align, justify::alignment(fit));
+        self.request_on_demand_fonts(
+            &layout,
+            text,
+            style,
+            spans,
+            sans,
+            mono,
+            &scratch.resolved_styles.families,
+            &scratch.resolved_styles.scripts,
+            &scratch.routes,
+        );
         if !self.has_unresolved_fallback && super::shape_styles::layout_has_notdef(&layout) {
             self.has_unresolved_fallback = true;
         }

@@ -244,6 +244,14 @@ impl IslandManager {
             let on_frame_encoded = pending.on_frame_encoded.take();
             let on_gpu_fallback = pending.on_gpu_fallback.take();
             let late_fonts = std::mem::take(&mut pending.late_font_urls);
+            for font in std::mem::take(&mut pending.on_demand_fonts) {
+                crate::text::register_lazy_font_with(font);
+            }
+            let on_demand_proxy = proxy.clone();
+            super::super::full_faces::install_on_demand(true, move || {
+                on_demand_proxy.send_event(Wake::App).ok();
+                on_demand_proxy.send_event(Wake::Islands).ok();
+            });
             let scale = slot.window.scale_factor() as f32;
             let max_dim = ready.gpu.device.limits().max_texture_dimension_2d.max(1);
             let inner = slot.window.inner_size();

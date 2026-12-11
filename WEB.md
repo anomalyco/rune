@@ -358,6 +358,81 @@ beyond Russian, Ukrainian, Belarusian, Serbian, Macedonian and Bulgarian) draws 
 fonts or boxes until they arrive, and stays that way, with a console warning, on a host that
 doesn't serve them.
 
+### First-frame subsetting for an app's own fonts
+
+Apps that ship their own brand or UI fonts can use the same cut-then-full pattern instead of
+embedding full font files with `include_bytes!`:
+
+1. Disable Rune's bundled fonts in `Cargo.toml` (`default-features = false`, or omit
+   `embedded-fonts`) so Inter and IBM Plex Mono are not packed into the wasm.
+2. Subset each first-frame face to the scripts needed on launch (for example with HarfBuzz's
+   `hb-subset`, keeping `--layout-features='*' --layout-scripts='*' --name-IDs='*' --name-languages='*' --no-hinting`,
+   and compress to WOFF2) so covered glyphs keep the exact family name, metrics, and kerning.
+3. Preload the first-frame subset in `index.html` so the browser fetches it in parallel with
+   `app_bg.wasm`:
+
+   ```html
+   <link rel="preload" as="font" type="font/woff2" href="fonts/brand-first.woff2" crossorigin>
+   ```
+
+4. Register the small subset with `App::font_url` (waits alongside GPU setup before frame 1)
+   and the full face of the same family with `App::font_url_later` (fetches after frame 1 and
+   replaces the earlier face with the same family, width, style, and weight in place):
+
+   ```rust
+   App::new(spec)
+       .font_url("fonts/brand-first.woff2")
+       .font_url_later("fonts/brand-full.woff2")
+   ```
+
+### On-demand font fetching
+
+For secondary families, heavy display weights, or script fallbacks (such as CJK or emoji) that
+most sessions never render, register fonts on demand instead of fetching them at startup or
+after frame 1:
+
+- `App::font_url_on_demand("Brand Display", "fonts/display.woff2")` (or dynamically via
+  `rune::web::register_lazy_font`) stays idle until a shaped run references `"Brand Display"`.
+- `App::font_url_for("fonts/noto-cjk.woff2", &[0x4E00..=0x9FFF])` (or
+  `rune::web::register_lazy_font_for`) stays idle until a shaped run contains a code point in
+  those ranges that no loaded SFNT face covers, as CSS `unicode-range` does.
+- `App::font_url_on_demand_with(LazyFont::for_family(...).with_weight_range(600.0..=900.0).with_italic(false).with_unicode_ranges(...))`
+  (or `rune::web::register_lazy_font_with`) adds optional weight, italic, and Unicode-range
+  predicates. Entries with `unicode_ranges` register additively so sliced subsets of one family
+  coexist without replacing earlier slices.
+- `rune::web::font_url_now("fonts/terminal.woff2")` starts an immediate one-shot fetch when the
+  app already knows a face is about to draw.
+
+Each URL fetches at most once: concurrent or repeated shaping runs while a fetch is in flight
+are deduplicated, successful loads decode TTF/OTF/WOFF2, register via `add_font`, advance
+`rune::text::font_epoch()`, and wake active windows so text upgrades seamlessly, and failed or
+corrupt downloads log once and latch without retry-looping.
+
+### ICU and Unicode data in the wasm build
+
+Rune's `wasm32` text pipeline links the following compiled Unicode data crates unconditionally
+(via `rune-text` and `parley_engine`; they cannot be feature-gated off because layout, bidi,
+script fallback, emoji routing, and line breaking depend on them):
+
+- **`icu_properties` (`compiled_data` / `icu_properties_data`)**: `BidiClass`
+  (`Direction::Auto`), `Script` and `ScriptWithExtensions` (script fallback routing and
+  dictionary-script detection), `GeneralCategory` and `EastAsianWidth` (whitespace and
+  monospace cell width), `LineBreak`, `WordBreak`, and `ExtendedPictographic` /
+  `EmojiPresentation` (emoji routing).
+- **`icu_segmenter` (`compiled_data` / `icu_segmenter_data`, rule tables only)**: UAX #14
+  line-break and UAX #29 non-complex-script word-break rule tables. The ~3.8 MB of ICU4X
+  complex-script dictionaries (Chinese, Japanese, Thai, Lao, Khmer, and Burmese word and line
+  dictionaries enabled by `parley/complex-scripts` on Linux) are **not** linked on `wasm32`;
+  Rune delegates those scripts to the browser's `Intl.Segmenter` instead.
+- **`icu_normalizer` (`compiled_data` / `icu_normalizer_data`)** and **`parley_data` (`baked`)**:
+  Unicode normalization tables and Parley shaping/bidi metadata pulled in by `parley_engine`.
+
+Together these non-dictionary tables account for a small fraction of the wasm (roughly 100–250 KB
+raw depending on LTO/DCE, far less compressed), whereas embedded fonts (`embedded-fonts`) and
+optional codecs (`png`, `svg`, `web-video`) dominate transfer size and can be dropped with
+`default-features = false`. Apps that opt into the separate `rune-i18n` crate additionally pull
+in `icu_decimal`, `icu_list`, `icu_locale`, and `icu_plurals` data for locale formatting.
+
 In a Mac's browser text draws with macOS font smoothing (`FontSmoothing::On`), as Safari,
 Chrome and Firefox draw the page's own text there, and without it elsewhere, iPhone and iPad
 included. `App::font_smoothing` sets it either way.
