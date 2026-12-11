@@ -689,3 +689,88 @@ fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
     );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
+    use crate::text::outline::Support;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(220.0, 180.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..20).map(|i| {
+                el().key(format!("r{i}"))
+                    .size(200.0, 24.0)
+                    .fill(Color::WHITE.alpha(if i == 2 { 0.8 } else { 0.15 }))
+                    .child(text("Smooth CPU glide").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
+            }))
+    }
+
+    for mode in [FontSmoothing::Windfoil, FontSmoothing::WindfoilChromium] {
+        let (w, h) = (220u32, 180u32);
+        let mut rt = Runtime::new((), view, (w as f32, h as f32), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_font_smoothing(mode);
+        attach_text(&mut rt.text.atlas);
+        assert_eq!(rt.text.atlas.outlines.support(), Support::MasksOnly);
+        assert!(!rt.text.draws_outlines(), "{mode:?} on CPU must not draw per-pixel outlines");
+
+        let mut painter = CpuPainter::new(1);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+
+        rt.frame(0.0);
+        assert!(rt.text.atlas.has_pending_fills(), "{mode:?} on CPU must queue masks for fill_masks");
+        assert!(painter.fill_masks(&mut rt.text.atlas).masks > 0);
+        let glyph_count = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).count();
+        assert!(glyph_count > 0);
+        assert!(rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).all(|g| g.radii[3] == 0.0));
+        let masks0 = rt.text.atlas.glyph_entries();
+        let rest_scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+        assert_eq!(rest_scene.needs_gpu(), None);
+        painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("resting CPU Windfoil frame");
+
+        // Integer-step scroll: keeps Emit::Atlas and preserves PaintKeep fast scroll shift.
+        let mut max_kept = 0usize;
+        for step in 1..=5 {
+            rt.wheel(100.0, 90.0, -4.0);
+            rt.frame(1.0 / 120.0);
+            max_kept = max_kept.max(rt.paint_keep_last_kept());
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            assert!(!glyphs.is_empty());
+            assert!(
+                glyphs.iter().all(|g| g.radii[3] == 0.0),
+                "{mode:?} integer step={step}: CPU Windfoil scroll must stay on Emit::Atlas"
+            );
+            painter.fill_masks(&mut rt.text.atlas);
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            assert_eq!(scene.needs_gpu(), None);
+            painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil scroll frame");
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} integer step={step}: PaintKeep mismatch");
+        }
+        assert!(max_kept > 0, "{mode:?}: CPU Windfoil scroll must preserve fast scroll shift");
+
+        // Fractional subpixel glide: still emits cached atlas quads with zero Emit::Outline.
+        for step in 1..=6 {
+            rt.wheel(100.0, 90.0, -0.22);
+            rt.frame(1.0 / 160.0);
+            let glyphs: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+            assert!(!glyphs.is_empty());
+            assert!(
+                glyphs.iter().all(|g| g.radii[3] == 0.0),
+                "{mode:?} glide step={step}: CPU Windfoil glide must stay on Emit::Atlas"
+            );
+            painter.fill_masks(&mut rt.text.atlas);
+            let scene = Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (w, h), rt.clear_color());
+            assert_eq!(scene.needs_gpu(), None);
+            painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU Windfoil glide frame");
+            assert_eq!(rt.paint_keep_mismatches(), 0, "{mode:?} glide step={step}: PaintKeep mismatch");
+        }
+        let added = rt.text.atlas.glyph_entries() - masks0;
+        assert!(
+            added <= glyph_count * crate::text::GLIDE_PHASES as usize,
+            "{mode:?}: CPU Windfoil atlas mask growth must stay bounded ({added} added for {glyph_count} glyphs)"
+        );
+    }
+}

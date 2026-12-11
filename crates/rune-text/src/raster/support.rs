@@ -32,14 +32,22 @@ pub fn note_dual_source(yes: bool) {
     DUAL.store(if yes { 1 } else { 2 }, Ordering::Relaxed);
 }
 
-/// Whether subpixel text can draw: the outline shader drawn and dual-source blending there.
+/// Whether subpixel text can draw: outline mask fills are backed (`Drawn` or CPU `MasksOnly`)
+/// and dual-source blending is supported.
 pub(crate) fn lcd_ok(outlines: Outlines) -> bool {
-    outlines == Outlines::Drawn && DUAL.load(Ordering::Relaxed) == 1
+    outlines.queues_fills() && DUAL.load(Ordering::Relaxed) == 1
 }
 
-/// Records what a renderer can do with outlines, for [`FontSmoothing::support`].
+/// Records what a GPU renderer can do with outlines, for [`FontSmoothing::support`].
+/// `MasksOnly` comes from the CPU painter and leaves GPU shader status untouched.
 pub(crate) fn note_outlines(support: Outlines) {
-    OUTLINES.store(match support { Outlines::Untried => 0, Outlines::Drawn => 1, Outlines::Unavailable => 2 }, Ordering::Relaxed);
+    let value = match support {
+        Outlines::Untried => 0,
+        Outlines::Drawn => 1,
+        Outlines::Unavailable => 2,
+        Outlines::MasksOnly => return,
+    };
+    OUTLINES.store(value, Ordering::Relaxed);
 }
 
 impl FontSmoothing {

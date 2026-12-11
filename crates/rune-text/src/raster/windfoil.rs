@@ -38,11 +38,11 @@ enum Found {
 }
 
 impl TextSystem {
-    /// Whether moving text draws from its outlines: in a mode drawn from them, unless the
-    /// renderer has said it can't.
+    /// Whether moving text draws from its outlines: in a mode drawn from them, when the active
+    /// renderer can evaluate per-pixel outlines (`Support::Untried` or `Support::Drawn`).
     #[doc(hidden)]
     pub fn draws_outlines(&self) -> bool {
-        self.smoothing.look().is_some() && self.atlas.outlines.support() != outline::Support::Unavailable
+        self.smoothing.look().is_some() && self.atlas.outlines.support().draws_outlines()
     }
 
     /// Keeps `node` in `RasterPath::Moving` for this frame when `PaintKeep` reuses its
@@ -218,7 +218,7 @@ impl TextSystem {
         } else {
             (1, fill)
         };
-        if self.atlas.outlines.support() == outline::Support::Drawn && !bgr {
+        if self.atlas.outlines.support().queues_fills() && !bgr {
             // A subpixel mask is three texels a pixel, each one subpixel's box (coverage 3).
             return Some(match self.atlas.reserve(key, w as u32 * texels, h as u32, (left + nudge) as i32, -top as i32, fill) {
                 Some(mask) => Rasterized::Placed(mask),
