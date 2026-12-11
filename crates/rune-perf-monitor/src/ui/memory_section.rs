@@ -68,7 +68,7 @@ fn build_composition_bar_shape(
             }
         }
         None if trimmed_heap => Shape::new().rounded_rect([0.0, 0.0, w, h], 1.5, peak),
-        None => push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2),
+        _ => push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2),
     }
 }
 
