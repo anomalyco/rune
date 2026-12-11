@@ -222,15 +222,27 @@ impl RuntimeCore {
         // `sd_rounded` shade a one-pixel line at up to half strength on fractional device pixels.
         let has_area = w > 0.0 && h > 0.0;
         // A dashed ring is its own instance over the fill, which then draws without a ring.
-        let dashed = n.vis.border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|[dash, gap]| Instance {
-            rect: [r[0], r[1], w, h],
-            radii,
-            fill: border,
-            border: border_bottom.unwrap_or(border),
-            params: [bw, KIND_DASHED, blur * s, 1.0],
-            uv: [dash * stroke_sc * s, gap * stroke_sc * s, n.vis.border_dash_phase * stroke_sc * s, 0.0],
-            clip,
-            fade: crate::render::pack_fade(fade, clip, clip),
+        let dashed = n.vis.border_dash.filter(|_| has_area && bw > 0.0 && border_a > 0.0005).map(|[dash, gap]| {
+            let base_phase = self.scene.get(n.id, P_DASH_PHASE).unwrap_or(n.vis.border_dash_phase);
+            let looped_phase = if matches!(
+                n.looping.as_ref().map(|l| l.kind),
+                Some(rune_motion::LoopKind::DashPhase | rune_motion::LoopKind::DashPhasePaced { .. })
+            ) {
+                let frac = loop_value.unwrap_or(0.0);
+                if frac >= 1.0 { 0.0 } else { frac * (dash + gap) }
+            } else {
+                0.0
+            };
+            Instance {
+                rect: [r[0], r[1], w, h],
+                radii,
+                fill: border,
+                border: border_bottom.unwrap_or(border),
+                params: [bw, KIND_DASHED, blur * s, 1.0],
+                uv: [dash * stroke_sc * s, gap * stroke_sc * s, (base_phase + looped_phase) * stroke_sc * s, 0.0],
+                clip,
+                fade: crate::render::pack_fade(fade, clip, clip),
+            }
         });
         // Per-side widths (`El::border_sides`), each snapped as `bw` is; the widest is `bw`.
         let sides = n.vis.border_sides.filter(|_| bw > 0.0).map(|ws| ws.map(|v| pixel_snap::line_width(v * target_s) * stroke_user_sc));
@@ -346,7 +358,17 @@ impl RuntimeCore {
                         crate::el::GradientGeometry::Conic { center, from_angle } => {
                             let cx = center[0] * w;
                             let cy = center[1] * h;
-                            let from = from_angle.rem_euclid(std::f32::consts::TAU);
+                            let base = self.scene.get(n.id, P_CONIC_ANGLE).unwrap_or(from_angle);
+                            let looped = if matches!(
+                                n.looping.as_ref().map(|l| l.kind),
+                                Some(rune_motion::LoopKind::ConicAngle | rune_motion::LoopKind::ConicAnglePaced { .. })
+                            ) {
+                                let rad = loop_value.unwrap_or(0.0);
+                                if rad >= std::f32::consts::TAU { 0.0 } else { rad }
+                            } else {
+                                0.0
+                            };
+                            let from = (base + looped).rem_euclid(std::f32::consts::TAU);
                             ([r[0], r[1], w, h], radii, [cx, cy, -1.0, from])
                         }
                     };

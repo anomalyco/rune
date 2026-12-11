@@ -293,6 +293,8 @@ impl Node {
                             | crate::live::Property::Trim
                             | crate::live::Property::RangeValue
                             | crate::live::Property::IconProgress
+                            | crate::live::Property::ConicAngle
+                            | crate::live::Property::DashPhase
                             | crate::live::Property::Opacity
                     )
             })

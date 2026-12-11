@@ -38,6 +38,7 @@ mod layout_reads;
 mod layout_rows;
 mod line_fills;
 mod line_widget;
+mod live_conic_dash;
 mod live_pointer_hover;
 mod live_size_frac;
 mod live_velocity;
