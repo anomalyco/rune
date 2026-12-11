@@ -122,7 +122,7 @@ pub use el::{
     GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InlineTextStr,
     InputCopyHandler, InputMode, InputPasteHandler, InputPress, InputPressHandler,
     IntoPressHandler, IntoTextStr, JustifyItems,
-    JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkHandler, LinkHoverHandler,
+    JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkFocusHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, LiveRegion, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS,
     MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,

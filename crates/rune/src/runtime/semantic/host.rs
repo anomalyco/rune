@@ -164,8 +164,13 @@ impl<'a> SemanticHost<'a> {
     }
 
     #[inline(always)]
-    pub(crate) fn set_link_focus(&mut self, link: usize) {
-        self.core.set_link_focus(link);
+    pub(crate) fn set_focus_link(
+        &mut self,
+        app: &mut dyn AppDriver,
+        path: String,
+        link: usize,
+    ) {
+        self.core.set_focus_link(app, path, link);
     }
 
     #[inline(always)]

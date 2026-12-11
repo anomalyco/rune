@@ -304,8 +304,7 @@ impl RuntimeCore {
             self.enter_caret_row_stops_host(app, caret_host, back, &tab_ctx, &mut tx);
         } else {
             self.kbd.native_view_focus.set_next_entry_dir(dir);
-            self.focus_and_reveal(app, target, &mut tx);
-            self.edit.enter_links(&self.tree.nodes[target], back);
+            self.focus_and_reveal_links(app, target, back, &mut tx);
         }
         self.finish_focus_tx(app, &mut tx);
         true
@@ -396,10 +395,20 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, links::LinkFocusEntry::None, tx);
+    }
+
+    /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
+    /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
+    pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
+        self.focus_and_reveal_inner(app, target, links::LinkFocusEntry::Enter { backward }, tx);
+    }
+
+    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: links::LinkFocusEntry, tx: &mut Tx) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
-        let (_, _, cb_tx) = self.set_focus_collecting(app, Some(path.to_string()), true, true);
+        let (_, _, cb_tx) = self.set_focus_collecting_with_links(app, Some(path.to_string()), true, true, link_entry);
         if let Some(mut cb_tx) = cb_tx {
             let cb_asked_focus = cb_tx.blur
                 || cb_tx.cold().is_some_and(|c| {
@@ -504,6 +513,11 @@ impl RuntimeCore {
         }
         if ev.key == Key::Tab {
             if self.focused_index().is_some_and(|i| self.edit.link_tab(&self.tree.nodes[i], ev.mods.shift)) {
+                if let Some((dirty, cb_shared, cb_tx)) = self.notify_link_focus_change(app, None) {
+                    if dirty { self.commit.dirty = true; }
+                    if cb_shared { app.notify_state_changed(); }
+                    merge(tx, cb_tx);
+                }
                 tx.local_only = true;
                 return true;
             }
@@ -555,8 +569,7 @@ impl RuntimeCore {
                 self.kbd
                     .native_view_focus
                     .set_next_entry_dir(crate::native_view::focus::FocusDir::from_back(ev.mods.shift));
-                self.focus_and_reveal(app, target, tx);
-                self.edit.enter_links(&self.tree.nodes[target], ev.mods.shift);
+                self.focus_and_reveal_links(app, target, ev.mods.shift, tx);
             }
             tx.local_only = true;
             return true;

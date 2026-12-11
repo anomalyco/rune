@@ -95,7 +95,7 @@ pub use handlers::{
     ButtonHandler, Drag, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropFileHandlesHandler, DropFilesHandler, DropTextHandler, EditLens, FieldMenuBuildHandler,
     FieldMenuPickHandler, GestureArenaHandler, InputCopyHandler, InputPasteHandler, InputPressHandler, IntoPressHandler, KeyHandler,
-    LayoutHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
+    LayoutHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, MagnifyHandler,
     PasteContentHandler, PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler,
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
@@ -217,6 +217,8 @@ link_fn_newtype! {
     LinkSecondaryFn(LinkSecondaryHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, &str, PointerPress, &mut Tx)>;
     /// [`El::on_link_hover`]'s handler.
     LinkHoverFn(LinkHoverHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
+    /// [`El::on_link_focus`]'s handler.
+    LinkFocusFn(LinkFocusHandlerFn) = Rc<dyn Fn(crate::states::States<'_>, Option<&str>, Option<[f32; 4]>, &mut Tx)>;
 }
 
 /// Default `truncate_fade` edge, in ems.

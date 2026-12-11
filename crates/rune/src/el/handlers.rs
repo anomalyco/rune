@@ -47,7 +47,7 @@ pub(crate) use pointer::android_tilt_orientation_to_tilt;
 pub use pointer::{PointerEvent, PointerKind, PointerMetrics, PointerPress};
 pub use text::{
     FieldMenuBuildHandler, FieldMenuPickHandler, InputCopyHandler, InputPasteHandler,
-    InputPressHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
+    InputPressHandler, LinkFocusHandler, LinkHandler, LinkHoverHandler, LinkSecondaryHandler, PasteContentHandler,
     PasteHandler, PillPressHandler,
 };
 

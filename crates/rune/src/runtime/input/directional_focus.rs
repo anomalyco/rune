@@ -217,8 +217,7 @@ impl RuntimeCore {
             target = self.directional_enter(focused, dir);
         }
         let Some(target) = target else { return false };
-        self.focus_and_reveal(app, target, tx);
-        self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
+        self.focus_and_reveal_links(app, target, !dir.is_forward(), tx);
         true
     }
 
@@ -280,8 +279,7 @@ impl RuntimeCore {
         }
         let target = autofocus.or(if dir.is_forward() { first } else { last });
         let Some(target) = target else { return false };
-        self.focus_and_reveal(app, target, tx);
-        self.edit.enter_links(&self.tree.nodes[target], !dir.is_forward());
+        self.focus_and_reveal_links(app, target, !dir.is_forward(), tx);
         true
     }
 }

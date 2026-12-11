@@ -5,6 +5,7 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod links;
 mod magic_tap;
 #[cfg(test)]
 mod magic_tap_tests;
@@ -12,6 +13,7 @@ mod query;
 mod set;
 mod sync;
 
+pub(in crate::runtime) use links::ReportedLinkFocus;
 pub(in crate::runtime) use query::is_menu_modal_node;
 
 /// Groups whose items stack vertically: only Up and Down move between them.

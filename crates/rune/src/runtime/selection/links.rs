@@ -9,6 +9,7 @@ use crate::text::LinkPaint;
 #[derive(Default)]
 pub(in crate::runtime) struct LinkState {
     focus: Option<usize>,
+    reported: Option<Box<crate::runtime::input::focus::ReportedLinkFocus>>,
 }
 
 /// Where node `n`'s text starts inside its border box `rect` (points, x0 y0 x1 y1), its text
@@ -231,6 +232,9 @@ impl caret::TextInputState {
     /// Focuses link `k` of the text about to take focus, as Tab into it does.
     #[inline]
     pub(in crate::runtime) fn set_link_focus(&mut self, k: usize) { self.links.focus = Some(k); }
+
+    #[inline] pub(in crate::runtime) fn link_focus_reported(&self) -> Option<&crate::runtime::input::focus::ReportedLinkFocus> { self.links.reported.as_deref() }
+    #[inline] pub(in crate::runtime) fn link_focus_reported_mut(&mut self) -> &mut Option<Box<crate::runtime::input::focus::ReportedLinkFocus>> { &mut self.links.reported }
 
     /// Whether focused node `n` has a link focused, which takes Return.
     #[inline]
@@ -585,6 +589,17 @@ impl RuntimeCore {
         self.link_drawn_rect(i, k, None)
     }
 
+    /// First line box `[left, top, width, height]` in window points for link `k` of node `i` inside `rect` at scale `z`.
+    pub(in crate::runtime) fn link_first_rect_in_box(&self, i: usize, k: usize, rect: [f32; 4], z: f32, turn_idx: Option<usize>) -> Option<[f32; 4]> {
+        let n = &self.tree.nodes[i];
+        let l = n.text_spec().and_then(|spec| spec.cold.links.get(k))?;
+        let (_, r) = self.link_boxes_indexed(n, rect, z, std::iter::once((k, l.start, l.end))).into_iter().next()?;
+        let r = if let Some(ti) = turn_idx && !self.paint.turn_scratch.is_empty() && let Some(t) = self.turn_of(ti) {
+            let s = self.env.scale; t.bbox(r.map(|v| v * s)).map(|v| v / s)
+        } else { r };
+        Some([r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)])
+    }
+
     /// Runs the `on_link` handler of node `path` for link `k`.
     pub(in crate::runtime) fn press_link(&mut self, app: &mut dyn AppDriver, path: &str, k: usize, tx: &mut Tx) -> bool {
         let Some((i, f, id)) = self.node_index(path).and_then(|i| {
@@ -655,10 +670,6 @@ impl RuntimeCore {
     /// The focused text's focused link, if any (it may not be in range for that text).
     #[inline]
     pub(crate) fn link_focus(&self) -> Option<usize> { self.edit.link_focus() }
-
-    /// Focuses link `k` of the text about to take focus, as Tab into it does.
-    #[inline]
-    pub(crate) fn set_link_focus(&mut self, k: usize) { self.edit.set_link_focus(k); }
 
     /// The Menu key on focused node `i`'s focused link: its `on_link_secondary`, at the
     /// bottom-left of its first line box.
@@ -779,3 +790,7 @@ mod link_rect_tests;
 #[cfg(test)]
 #[path = "link_hover_tests.rs"]
 mod link_hover_tests;
+
+#[cfg(test)]
+#[path = "link_focus_tests.rs"]
+mod link_focus_tests;
