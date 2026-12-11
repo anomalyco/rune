@@ -445,6 +445,7 @@ pub(crate) fn window_size_for_stage<S: 'static>(rt: &crate::Runtime<S>, stage: (
 }
 
 /// `--playground [NAME]`'s optional story name, taking it when the next argument isn't a flag.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn arg(argv: &[String], i: &mut usize) -> Option<String> {
     let name = argv.get(*i + 1).filter(|v| !v.starts_with("--")).cloned();
     if name.is_some() { *i += 1; }

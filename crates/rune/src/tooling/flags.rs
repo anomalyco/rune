@@ -1,5 +1,6 @@
 //! Static metadata for Rune's tooling command-line flags, shared with `Args::parse_split`.
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 use super::args::dev_tooling_enabled;
 
 /// How a Rune CLI flag in [`FlagSpec`] accepts a value.
@@ -67,6 +68,7 @@ pub struct FlagSpec {
     pub experimental: bool,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 macro_rules! define_flags {
     ($(
         $(#[$meta:meta])*
@@ -113,6 +115,7 @@ macro_rules! define_flags {
     (@bool $v:expr) => { $v };
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 define_flags! {
     #[cfg(feature = "hot")]
     Hot => {
@@ -469,6 +472,7 @@ define_flags! {
     },
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn lookup_flag(arg: &str) -> Option<FlagId> {
     FLAG_NAMES
         .iter()
@@ -476,11 +480,12 @@ pub(crate) fn lookup_flag(arg: &str) -> Option<FlagId> {
         .map(|(id, _, _)| *id)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 pub(crate) const fn flag_names() -> &'static [(FlagId, &'static str, Option<&'static str>)] {
     FLAG_NAMES
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
     if dev_tooling { FLAGS } else { &[] }
 }
@@ -490,6 +495,7 @@ pub(crate) const fn flags_for(dev_tooling: bool) -> &'static [FlagSpec] {
 /// feature stays out, as the hand-written help always left it out.
 ///
 /// Experimental flags follow their own heading, in the order they are declared.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) fn help_text() -> String {
     let mut regular = String::from("usage: <app> [window]\n");
     let mut experimental = String::from("\nExperimental flags (subject to change):\n");
@@ -505,6 +511,7 @@ pub(super) fn help_text() -> String {
 /// Appends one flag's help line, `  --name [VALUE]  description`, in the first column that fits;
 /// nothing for a flag gated behind a Cargo feature. Writes straight into `out`: no per-line
 /// `String`, usage buffer or `" ".repeat(pad)` allocation (`{:pad$}` pads in place).
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 fn push_help_line(out: &mut String, spec: &FlagSpec) {
     use std::fmt::Write as _;
     if spec.feature.is_some() {
@@ -549,5 +556,12 @@ fn push_help_line(out: &mut String, spec: &FlagSpec) {
 /// # assert_eq!(lines.len(), flags().len());
 /// ```
 pub const fn flags() -> &'static [FlagSpec] {
-    flags_for(dev_tooling_enabled())
+    #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+    {
+        &[]
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+    {
+        flags_for(dev_tooling_enabled())
+    }
 }

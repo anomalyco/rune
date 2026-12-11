@@ -9,8 +9,12 @@ mod values;
 
 pub use options::is_headless;
 pub(crate) use values::{
-    Length, LivePrefs, PreferPrefs, TreeTime, mark_time, parse_font_smoothing, parse_prefer,
-    parse_scale, parse_scroll_bars, parse_size, parse_stage, parse_text_scale, parse_tree_at, try_num,
+    Length, LivePrefs, PreferPrefs, TreeTime, parse_prefer, parse_size, parse_stage,
+};
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+pub(crate) use values::{
+    mark_time, parse_font_smoothing, parse_scale, parse_scroll_bars, parse_text_scale,
+    parse_tree_at, try_num,
 };
 
 #[derive(Clone, Default, Debug)]
@@ -127,6 +131,7 @@ pub struct Args {
     /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
     /// `--inspect-background`: keep driven real windows non-activating in the background.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     pub(crate) inspect_background: bool,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).
@@ -140,11 +145,6 @@ pub struct Args {
 #[inline]
 pub(crate) const fn dev_tooling_enabled() -> bool {
     cfg!(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions)))
-}
-
-#[cfg(target_arch = "wasm32")]
-pub(crate) fn set_extra_args(argv: Vec<String>) {
-    EXTRA.set(argv).ok();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -177,21 +177,48 @@ impl Args {
     }
 
     pub fn parse() -> Args {
-        let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
-        EXTRA.set(extra).ok();
-        args
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            set_extra_args(Vec::new());
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            let (args, extra) = unwrap_parsed(Args::try_parse_process_split());
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Parses `argv` (without the program name); unrecognised arguments become `extra_args`.
+    ///
+    /// On `wasm32` builds without the `tooling` feature, no CLI flags are parsed: every argument
+    /// is latched into `extra_args` unchanged and default `Args` are returned without linking the
+    /// CLI flag table or help text.
     pub fn parse_from(argv: Vec<String>) -> Args {
-        let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
-        EXTRA.set(extra).ok();
-        args
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            set_extra_args(argv);
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            let (args, extra) = unwrap_parsed(Args::try_parse_from(argv));
+            EXTRA.set(extra).ok();
+            args
+        }
     }
 
     /// Fallibly parses `argv` (without the program name), leaving `EXTRA` untouched.
     pub(crate) fn try_parse_from(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
-        Args::try_parse_split(argv)
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            Ok((Args::defaults(), argv))
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            Args::try_parse_split(argv)
+        }
     }
 
     /// Fallibly parses the process command line, leaving `EXTRA` untouched.
@@ -215,17 +242,25 @@ impl Args {
     /// The process's arguments, leaving `extra_args` unset so an app's own `App::args` can still
     /// set it.
     fn parse_process() -> Args {
-        unwrap_parsed(Args::try_parse_process_split()).0
+        #[cfg(all(target_arch = "wasm32", not(feature = "tooling")))]
+        {
+            Args::defaults()
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+        {
+            unwrap_parsed(Args::try_parse_process_split()).0
+        }
     }
 
     /// Splits a process command line into Rune's flags and app arguments. When `dev_tooling` is
     /// false (a release build without Rune's `tooling` or `hot` feature), Rune parses no process
     /// flags and leaves every argument untouched for the app (`extra_args`).
-    #[cfg(test)]
+    #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
     pub(crate) fn parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> (Args, Vec<String>) {
         unwrap_parsed(Args::try_parse_process_argv(argv, dev_tooling))
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn try_parse_process_argv(argv: Vec<String>, dev_tooling: bool) -> Result<(Args, Vec<String>), StartError> {
         if dev_tooling {
@@ -235,6 +270,7 @@ impl Args {
         }
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     fn try_parse_split(argv: Vec<String>) -> Result<(Args, Vec<String>), StartError> {
         #[cfg(feature = "hot")]
         crate::hot::enable_from_env();
@@ -398,6 +434,7 @@ pub fn without_relaunch_drops(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::Os
 
 /// Applies opt-in `RUNE_INSPECT_SOCKET` and `RUNE_INSPECT_BACKGROUND` environment variables when
 /// `dev_tooling` is enabled. Strictly a no-op in non-tooling release builds.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) fn apply_inspect_env(
     args: &mut Args,
@@ -427,8 +464,10 @@ pub(crate) fn apply_inspect_env(
 
 /// The tooling help, generated from the same flag table the parser reads
 /// ([`super::flags::help_text`]), so help and flags can't drift.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) static HELP: std::sync::LazyLock<String> = std::sync::LazyLock::new(super::flags::help_text);
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(super) fn unwrap_parsed<T>(result: Result<T, StartError>) -> T {
     match result {
         Ok(value) => value,

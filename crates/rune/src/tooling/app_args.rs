@@ -42,9 +42,32 @@ impl Drop for ExtraArgsGuard {
     }
 }
 
+/// Latches `args` into the process-wide [`extra_args`] slot without running Rune's CLI parser.
+///
+/// Browser apps (and hosts that validate their own arguments before [`App::run`](crate::App::run))
+/// can call this directly so [`extra_args`] returns those arguments without pulling in the native
+/// CLI flag table or help text. The first call wins and later calls are ignored; thread-scoped
+/// [`App::try_run`](crate::App::try_run) overrides still take precedence while active.
+///
+/// ```no_run
+/// rune::tooling::set_extra_args(vec!["--theme".into(), "dark".into()]);
+/// assert_eq!(rune::extra_args(), ["--theme", "dark"]);
+/// ```
+pub fn set_extra_args(args: Vec<String>) {
+    set_extra_args_in(&EXTRA, args);
+}
+
+pub(crate) fn set_extra_args_in(slot: &std::sync::OnceLock<Vec<String>>, args: Vec<String>) {
+    slot.set(args).ok();
+}
+
+pub(crate) fn extra_args_in(slot: &std::sync::OnceLock<Vec<String>>) -> &[String] {
+    slot.get().map_or(&[], Vec::as_slice)
+}
+
 /// Latches `extra` into the process-wide `EXTRA` slot (for CLI `run*` entry points).
 pub(crate) fn set_process_extra_args(extra: Vec<String>) {
-    EXTRA.set(extra).ok();
+    set_extra_args(extra);
 }
 
 /// Command-line arguments Rune didn't recognise, in order, for the app to interpret. Ready
@@ -52,11 +75,11 @@ pub(crate) fn set_process_extra_args(extra: Vec<String>) {
 /// Rune's flags from the process's arguments as `run` will, `--help` and a malformed flag
 /// included. In a release build without Rune's `tooling` feature, Rune parses no process flags
 /// and returns every argument untouched. The first read wins, so an app that passes `App::args`
-/// reads this after `run` starts.
+/// reads this after `run` starts, or calls [`set_extra_args`] up front.
 pub fn extra_args() -> &'static [String] {
     if let Some(scoped) = SCOPED_EXTRA.with(std::cell::Cell::get) {
         return scoped;
     }
     if EXTRA.get().is_none() { Args::parse(); }
-    EXTRA.get().map_or(&[], |v| v.as_slice())
+    extra_args_in(&EXTRA)
 }

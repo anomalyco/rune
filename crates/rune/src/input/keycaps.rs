@@ -25,6 +25,7 @@ const RIPPLE: f64 = 0.12;
 const MARGIN: f32 = 24.0;
 
 /// Where the caps sit.
+#[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Corner {
     #[default]
@@ -36,6 +37,7 @@ pub(crate) enum Corner {
     TopRight,
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 impl Corner {
     pub(crate) fn parse(s: &str) -> Option<Corner> {
         Some(match s {
@@ -177,6 +179,7 @@ pub(crate) struct Scene {
 }
 
 /// `--keys-theme`: dark or light caps, or (None) whichever matches the app's theme.
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 pub(crate) fn parse_theme(s: &str) -> Option<Option<bool>> {
     Some(match s {
         "auto" => None,
@@ -358,6 +361,7 @@ mod tests {
         assert_eq!(labels(&mut k, 0.0), ["␣"]);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[test]
     fn corners_and_themes_parse() {
         assert_eq!(Corner::parse("top-right"), Some(Corner::TopRight));

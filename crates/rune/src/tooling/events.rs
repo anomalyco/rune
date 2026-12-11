@@ -252,7 +252,7 @@ fn path_err(path: &std::path::Path, e: &dyn std::fmt::Display) -> String {
 }
 
 /// Fallible counterpart of [`read_window_script`].
-#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+#[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(dead_code))]
 pub(crate) fn try_read_window_script(args: &Args) -> Result<Option<Vec<Ev>>, String> {
     args.window_script.as_deref().map(|p| try_load_script(&read_json_file(p)?)).transpose()
 }
