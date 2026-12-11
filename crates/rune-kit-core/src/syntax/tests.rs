@@ -87,7 +87,11 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
         assert!(known(lang), "{lang}");
         assert!(!uncached(Some(lang), "pub fn greet(x: u32) -> bool { true }").is_empty(), "{lang}");
     }
-    for lang in [None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("log"), Some("csv")] {
+    for lang in [
+        None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("log"),
+        Some("csv"), Some("math"), Some("MATH"), Some("console"), Some("terminal"), Some("adoc"),
+        Some("asciidoc"), Some("org"), Some("rst"),
+    ] {
         if let Some(tag) = lang {
             assert!(!known(tag), "{tag:?}");
         }

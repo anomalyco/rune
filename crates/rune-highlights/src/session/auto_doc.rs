@@ -369,7 +369,12 @@ impl AutoDoc {
                         break;
                     }
                     let tail_bytes = (line_len - prev_off).saturating_add(term_len);
-                    self.commit_line(cur, incoming, next_state.finish_line(), mid.runs);
+                    self.commit_line(
+                        cur,
+                        incoming,
+                        next_state.finish_line(),
+                        mid.runs.into_boxed_slice(),
+                    );
                     lines_done += 1;
                     bytes_done = bytes_done.saturating_add(tail_bytes);
                     self.next_pending = (cur + 1 < lc).then_some(cur + 1);
@@ -387,20 +392,24 @@ impl AutoDoc {
                     None,
                     Some(&mut scratch_runs),
                 );
-                let runs = std::mem::take(&mut scratch_runs);
-                self.commit_line(cur, incoming, end_state.finish_line(), runs);
+                self.commit_line(
+                    cur,
+                    incoming,
+                    end_state.finish_line(),
+                    scratch_runs.as_slice().into(),
+                );
                 lines_done += 1;
                 bytes_done = bytes_done.saturating_add(total_line_bytes);
                 self.next_pending = (cur + 1 < lc).then_some(cur + 1);
             } else {
-                let mut runs = Vec::new();
+                scratch_runs.clear();
                 let (next_off, next_state, next_ctx) = lex_line_slice(
                     &self.lines[cur].text,
                     0,
                     ScanState::Line(incoming),
                     LexCtx::default(),
                     Some(rem_bytes),
-                    Some(&mut runs),
+                    Some(&mut scratch_runs),
                 );
                 if next_off < line_len {
                     bytes_done = bytes_done.saturating_add(next_off);
@@ -410,11 +419,16 @@ impl AutoDoc {
                         state: next_state,
                         ctx: next_ctx,
                         in_state: incoming,
-                        runs,
+                        runs: std::mem::take(&mut scratch_runs),
                     });
                     break;
                 }
-                self.commit_line(cur, incoming, next_state.finish_line(), runs);
+                self.commit_line(
+                    cur,
+                    incoming,
+                    next_state.finish_line(),
+                    scratch_runs.as_slice().into(),
+                );
                 lines_done += 1;
                 bytes_done = bytes_done.saturating_add(total_line_bytes);
                 self.next_pending = (cur + 1 < lc).then_some(cur + 1);
@@ -459,74 +473,7 @@ impl AutoDoc {
                 settled_lines: None,
             };
         }
-        let mut lines_done = 0usize;
-        let mut bytes_done = 0usize;
-        let mut scratch_runs = Vec::new();
-
-        while let Some(cur) = self.next_pending {
-            if self.mid_line.is_none() {
-                self.fast_forward_converged();
-                let Some(next_cur) = self.next_pending else {
-                    break;
-                };
-                if next_cur != cur {
-                    continue;
-                }
-            }
-            if cur >= target {
-                break;
-            }
-            let incoming = if cur == 0 { LineState::Normal } else { self.lines[cur - 1].out_state };
-            let line_len = self.lines[cur].text.len();
-            let term_len = self.lines[cur].ending.len_bytes();
-
-            if let Some(mut mid) = self.mid_line.take()
-                && mid.line == cur
-                && mid.in_state == incoming
-            {
-                let prev_off = mid.byte_offset;
-                let (_, end_state, _) = lex_line_slice(
-                    &self.lines[cur].text,
-                    prev_off,
-                    mid.state,
-                    mid.ctx,
-                    None,
-                    Some(&mut mid.runs),
-                );
-                self.commit_line(cur, incoming, end_state.finish_line(), mid.runs);
-                lines_done += 1;
-                bytes_done = bytes_done.saturating_add((line_len - prev_off) + term_len);
-                self.next_pending = (cur + 1 < lc).then_some(cur + 1);
-                continue;
-            }
-
-            scratch_runs.clear();
-            let (_, end_state, _) = lex_line_slice(
-                &self.lines[cur].text,
-                0,
-                ScanState::Line(incoming),
-                LexCtx::default(),
-                None,
-                Some(&mut scratch_runs),
-            );
-            let runs = std::mem::take(&mut scratch_runs);
-            self.commit_line(cur, incoming, end_state.finish_line(), runs);
-            lines_done += 1;
-            bytes_done = bytes_done.saturating_add(line_len + term_len);
-            self.next_pending = (cur + 1 < lc).then_some(cur + 1);
-        }
-
-        self.fast_forward_converged();
-        let after_cursor = self.next_pending.unwrap_or(lc);
-        StepResult {
-            revision,
-            lines_processed: lines_done,
-            bytes_processed: bytes_done,
-            viewport_ready: self.next_pending.is_none_or(|n| n >= target),
-            pending: self.next_pending.is_some(),
-            next_pending_line: self.next_pending,
-            settled_lines: (after_cursor > before_cursor).then_some(before_cursor..after_cursor),
-        }
+        self.step(revision, 0..target, StepBudget::new(usize::MAX, usize::MAX))
     }
 
     fn commit_line(
@@ -534,7 +481,7 @@ impl AutoDoc {
         line: usize,
         in_state: LineState,
         out_state: LineState,
-        runs: Vec<AutoRun>,
+        tokens: Box<[AutoRun]>,
     ) {
         let entry = &mut self.lines[line];
         self.content_heap_bytes -= entry.tokens.len() * size_of::<AutoRun>();
@@ -542,7 +489,7 @@ impl AutoDoc {
         entry.out_state = out_state;
         entry.tokenized = true;
         entry.dirty = false;
-        entry.tokens = runs.into_boxed_slice();
+        entry.tokens = tokens;
         self.content_heap_bytes += entry.tokens.len() * size_of::<AutoRun>();
     }
 
@@ -643,7 +590,7 @@ impl AutoDoc {
         let old_lines = std::mem::take(&mut self.lines);
         let mut old_iter = old_lines.into_iter().enumerate();
         let mut new_lines: Vec<AutoLine> = Vec::with_capacity(line_count);
-        let mut changes = Vec::with_capacity(merged.len());
+        let mut changes: Vec<LineChange> = Vec::with_capacity(merged.len());
         let mut next_heap_bytes = 0usize;
         let mut next_byte_len = 0usize;
 
@@ -680,6 +627,27 @@ impl AutoDoc {
                     let mut old_start = e.sl;
                     let mut new_start = new_lines.len();
                     let mut slice = combined.as_str();
+                    if slice.is_empty()
+                        && final_ending == LineEnding::Lf
+                        && let Some(prev_line) = new_lines.last_mut()
+                        && prev_line.ending == LineEnding::Cr
+                    {
+                        prev_line.ending = LineEnding::Crlf;
+                        next_byte_len += 1;
+                        if let Some(last_change) = changes.last_mut()
+                            && last_change.old_lines.end == e.sl
+                        {
+                            last_change.old_lines.end = e.el + 1;
+                        } else {
+                            old_start = old_start.saturating_sub(1);
+                            new_start = new_lines.len() - 1;
+                            changes.push(LineChange {
+                                old_lines: old_start..(e.el + 1),
+                                new_lines: new_start..new_lines.len(),
+                            });
+                        }
+                        break;
+                    }
                     if slice.starts_with('\n')
                         && let Some(prev_line) = new_lines.last_mut()
                         && prev_line.ending == LineEnding::Cr

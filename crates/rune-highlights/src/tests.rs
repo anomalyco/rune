@@ -154,11 +154,12 @@ fn lang_auto_resolution_preserves_dedicated_lexers_and_plain_tags() {
         assert_eq!(Lang::from_name_or_auto(dedicated), expected, "{dedicated}");
     }
 
-    // Empty and explicit non-code/plain tags stay Lang::PLAIN.
+    // Empty and explicit non-code/plain/math/terminal/prose tags stay Lang::PLAIN.
     for plain in [
         "", "   ", "plain", "PLAIN", "plaintext", "text", "txt", "TEXT", "log", "logs", "csv",
         "tsv", "raw", "none", "output", "ansi", "ascii", "stdout", "stderr", "nohighlight",
-        "no-highlight", "off",
+        "no-highlight", "off", "math", "MATH", "console", "CONSOLE", "terminal", "TERMINAL",
+        "adoc", "asciidoc", "org", "rst",
     ] {
         assert_eq!(Lang::from_name_or_auto(plain), Lang::PLAIN, "{plain:?} must resolve to PLAIN");
     }
@@ -344,4 +345,270 @@ fn auto_session_parity_incremental_edits_subline_budgets_utf8_and_memory() {
     capped.evict();
     assert!(capped.is_evicted());
     assert_eq!(capped.memory_bytes(), 0);
+}
+
+fn assert_valid_auto_runs(src: &str, runs: &[(Range<usize>, Token)]) {
+    let mut prev_end = 0usize;
+    for (range, tok) in runs {
+        assert!(range.start < range.end && range.end <= src.len(), "bad range {range:?}");
+        assert!(range.start >= prev_end, "overlapping run {range:?} after {prev_end}");
+        assert!(src.is_char_boundary(range.start) && src.is_char_boundary(range.end));
+        assert!(!src[range.clone()].contains(['\n', '\r']), "run crossed line end: {range:?}");
+        assert_ne!(*tok, Token::NONE);
+        prev_end = range.end;
+    }
+}
+
+#[test]
+fn auto_adversarial_100kb_single_lines_run_linearly_and_respect_max_bytes() {
+    let mut sq = String::with_capacity(100_001);
+    sq.push('\'');
+    for _ in 0..50_000 {
+        sq.push_str("\\'");
+    }
+    let cases = [
+        ("unclosed_hash_attr", "#[".repeat(50_000)),
+        ("nested_hash_attr_tail", format!("{}]", "#[".repeat(200)).repeat(250)),
+        ("raw_str_spaces", "r#\"\" ".repeat(20_000)),
+        ("raw_str_tight", "r#\"".repeat(33_333)),
+        ("unclosed_sq_escapes", sq),
+        ("lifetimes_before_char", format!("{}'x'", "'a \\'b ".repeat(14_000))),
+    ];
+
+    let mut oneshot = Highlighter::new();
+    for (label, line) in &cases {
+        assert!(line.len() >= 98_000, "{label}: len {}", line.len());
+        let _ = auto::take_scan_ops();
+        let want = oneshot.highlight(Lang::AUTO, line);
+        let oneshot_ops = auto::take_scan_ops();
+        assert!(
+            oneshot_ops <= line.len() * 6,
+            "{label}: one-shot performed {oneshot_ops} scan ops for {} B (expected O(n))",
+            line.len()
+        );
+        assert!(!want.is_empty(), "{label}: expected non-empty runs");
+        assert_valid_auto_runs(line, &want);
+
+        let mut session = HighlightSession::with_config(
+            Lang::AUTO,
+            line,
+            SessionConfig::new().with_max_line_bytes(None),
+        );
+        let _ = auto::take_scan_ops();
+        let mut steps = 0usize;
+        while session.is_pending() {
+            let r = session.step(0..1, StepBudget::new(1, 2_048));
+            assert!(
+                r.bytes_processed <= 2_048 + 520,
+                "{label}: step {steps} processed {} bytes (> budget)",
+                r.bytes_processed
+            );
+            steps += 1;
+            assert!(steps <= (line.len() / 1_024) + 8, "{label}: too many steps ({steps})");
+        }
+        let session_ops = auto::take_scan_ops();
+        assert!(
+            session_ops <= line.len() * 6,
+            "{label}: budgeted session performed {session_ops} scan ops for {} B (expected O(n))",
+            line.len()
+        );
+        assert!(steps >= 40, "{label}: expected sub-line budget preemption (>= 40 steps), got {steps}");
+        assert_eq!(session.doc_tokens_in_lines(0..1), want, "{label}: budgeted parity");
+    }
+}
+
+#[test]
+fn auto_multiline_raw_strings_highlight_and_reconverge_across_incremental_edits() {
+    assert!(size_of::<auto::LineState>() <= 2);
+
+    let src = concat!(
+        "pub const SHADER: &str = r#\"\n",
+        "    let inner = \"not closed \\\" here\";\n",
+        "    fn still_string() {}\n",
+        "\"#;\n",
+        "pub const NESTED: &str = r##\"line 1 \"# still raw\n",
+        "line 2 \\\"\"##;\n",
+        "pub fn after_raw(x: u32) -> u32 { x + 1 }\n",
+    );
+    let mut h = Highlighter::new();
+    let want = h.highlight(Lang::AUTO, src);
+    assert_valid_auto_runs(src, &want);
+
+    let pairs: Vec<(&str, &str)> =
+        want.iter().map(|(r, t)| (&src[r.clone()], t.name())).collect();
+    assert!(pairs.contains(&("r#\"", "string")));
+    assert!(pairs.contains(&("    let inner = \"not closed \\\" here\";", "string")));
+    assert!(pairs.contains(&("    fn still_string() {}", "string")));
+    assert!(pairs.contains(&("\"#", "string")));
+    assert!(pairs.contains(&("r##\"line 1 \"# still raw", "string")));
+    assert!(pairs.contains(&("line 2 \\\"\"##", "string")));
+    assert!(pairs.contains(&("after_raw", "function")));
+    assert!(!pairs.iter().any(|&(_, k)| k == "string.escape"), "raw strings have no backslash escapes");
+
+    // 1-byte sub-line preemption parity across `r#" ... "#` and `r##" ... "##`.
+    let mut byte_stepped = HighlightSession::new(Lang::AUTO, src);
+    while byte_stepped.is_pending() {
+        let _ = byte_stepped.step(0..byte_stepped.line_count(), StepBudget::new(1, 1));
+    }
+    assert_eq!(byte_stepped.doc_tokens_in_lines(0..byte_stepped.line_count()), want);
+
+    // Incremental edits: deleting `"#` on line 3 spills RawDoubleQuote{1} through `after_raw`
+    // (remember `r##"..."##` contains `"#` on line 4 which closes 1-hash raw string! So test on a
+    // clean single-block doc as well).
+    let doc = "let s = r#\"\nalpha\n\"#;\npub fn tail() -> u32 { 7 }\n";
+    let mut s = HighlightSession::new(Lang::AUTO, doc);
+    s.flush();
+    assert!(s.line_tokens(3).unwrap().runs.iter().any(|(_, t)| t.name() == "keyword"));
+
+    // Delete closing `"#` on line 2 -> line 3 becomes `string`.
+    s.apply_edit(SessionEdit::from_line_bytes(LineBytePos::new(2, 0), LineBytePos::new(2, 2), "")).unwrap();
+    s.flush();
+    assert_eq!(s.doc_tokens_in_lines(0..s.line_count()), h.highlight(Lang::AUTO, &s.text()));
+    assert!(s.line_tokens(3).unwrap().runs.iter().all(|(_, t)| t.name() == "string"));
+
+    // Re-insert closing `"#` on line 2 -> line 3 reconverges to code.
+    s.apply_edit(SessionEdit::from_line_bytes(LineBytePos::new(2, 0), LineBytePos::new(2, 0), "\"#")).unwrap();
+    s.flush();
+    assert_eq!(s.text(), doc);
+    assert_eq!(s.doc_tokens_in_lines(0..s.line_count()), h.highlight(Lang::AUTO, doc));
+
+    // Delete opening `r#"` on line 0 (replace with `0`) -> `alpha` on line 1 is no longer `string`.
+    s.apply_edit(SessionEdit::from_line_bytes(LineBytePos::new(0, 8), LineBytePos::new(0, 11), "0")).unwrap();
+    s.flush();
+    assert_eq!(s.doc_tokens_in_lines(0..s.line_count()), h.highlight(Lang::AUTO, &s.text()));
+    assert!(s.line_tokens(1).unwrap().runs.is_empty());
+}
+
+#[test]
+fn auto_adjacent_single_quoted_strings_lifetimes_char_literals_and_dash_doc_comments() {
+    let mut h = Highlighter::new();
+    let tok_pairs = |h: &mut Highlighter, s: &str| -> Vec<(String, &'static str)> {
+        let runs = h.highlight(Lang::AUTO, s);
+        assert_valid_auto_runs(s, &runs);
+        runs.into_iter().map(|(r, t)| (s[r].to_owned(), t.name())).collect()
+    };
+
+    // Adjacent single-quoted strings without spaces after comma (`','` between them).
+    for (src, s1, s2) in [
+        ("['hello world','foo']", "'hello world'", "'foo'"),
+        ("INSERT INTO t VALUES ('hello world','foo');", "'hello world'", "'foo'"),
+        ("['a b','foo']", "'a b'", "'foo'"),
+        ("['hello!',';']", "'hello!'", "';'"),
+    ] {
+        let p = tok_pairs(&mut h, src);
+        assert!(p.iter().any(|(s, k)| s == s1 && *k == "string"), "{src}: missing {s1} in {p:?}");
+        assert!(p.iter().any(|(s, k)| s == s2 && *k == "string"), "{src}: missing {s2} in {p:?}");
+        assert!(p.iter().any(|(s, k)| s == "," && *k == "punctuation.delimiter"), "{src}: {p:?}");
+        assert!(!p.iter().any(|(_, k)| *k == "label"), "{src}: false lifetime in {p:?}");
+    }
+
+    // Real Rust/Blood lifetimes (`'a`, `'static`, `'outer`) alongside char literals (`'x'`, `','`, `b'x'`).
+    let rust_like =
+        "pub fn split<'a, 'static>(s: &'a str) -> char { 'outer: loop { break 'outer; } let sep = ','; let c = 'x'; let bch = b'z'; c }";
+    let rp = tok_pairs(&mut h, rust_like);
+    assert_eq!(rp.iter().filter(|(s, k)| s == "'a" && *k == "label").count(), 2, "{rp:?}");
+    assert_eq!(rp.iter().filter(|(s, k)| s == "'static" && *k == "label").count(), 1, "{rp:?}");
+    assert_eq!(rp.iter().filter(|(s, k)| s == "'outer" && *k == "label").count(), 2, "{rp:?}");
+    assert!(rp.iter().any(|(s, k)| s == "','" && *k == "string"), "{rp:?}");
+    assert!(rp.iter().any(|(s, k)| s == "'x'" && *k == "string"), "{rp:?}");
+    assert!(rp.iter().any(|(s, k)| s == "b'z'" && *k == "string"), "{rp:?}");
+
+    // Lean / Ada / Haskell `--!` and `--|` doc comments vs `--` comments and `--` operators.
+    let dash_src = "--! Lean module doc\n--| Haddock doc\n-- regular comment\nx-- + --y\n";
+    let dp = tok_pairs(&mut h, dash_src);
+    assert!(dp.iter().any(|(s, k)| s == "--! Lean module doc" && *k == "comment.doc"), "{dp:?}");
+    assert!(dp.iter().any(|(s, k)| s == "--| Haddock doc" && *k == "comment.doc"), "{dp:?}");
+    assert!(dp.iter().any(|(s, k)| s == "-- regular comment" && *k == "comment"), "{dp:?}");
+    assert!(!dp.iter().any(|(s, _)| s.starts_with("--y")), "prefix --y must not be comment: {dp:?}");
+}
+
+#[test]
+fn auto_apply_edits_coalesces_cr_and_lf_when_emptying_middle_line() {
+    let assert_auto_session_eq = |got: &mut HighlightSession, want: &mut HighlightSession, ctx: &str| {
+        assert_eq!(got.text(), want.text(), "{ctx}: text");
+        assert_eq!(got.byte_len(), want.byte_len(), "{ctx}: byte_len");
+        assert_eq!(got.line_count(), want.line_count(), "{ctx}: line_count");
+        let lc = want.line_count();
+        for line in 0..lc {
+            assert_eq!(got.line_text(line), want.line_text(line), "{ctx}: line_text({line})");
+            assert_eq!(got.line_ending(line), want.line_ending(line), "{ctx}: line_ending({line})");
+            assert_eq!(
+                got.line_byte_offset(line),
+                want.line_byte_offset(line),
+                "{ctx}: line_byte_offset({line})"
+            );
+            assert_eq!(
+                got.line_utf16_len(line),
+                want.line_utf16_len(line),
+                "{ctx}: line_utf16_len({line})"
+            );
+            let (glt, wlt) = (got.line_tokens(line).unwrap(), want.line_tokens(line).unwrap());
+            assert_eq!((glt.status, glt.runs), (wlt.status, wlt.runs), "{ctx}: line_tokens({line})");
+        }
+        assert_eq!(
+            got.doc_tokens_in_lines(0..lc),
+            want.doc_tokens_in_lines(0..lc),
+            "{ctx}: doc_tokens"
+        );
+    };
+
+    let mut fresh = HighlightSession::new(Lang::AUTO, "a\r\nb");
+    fresh.flush();
+    assert_eq!(fresh.line_count(), 2);
+    assert_eq!(fresh.line_ending(0), Some(LineEnding::Crlf));
+    assert_eq!(fresh.line_ending(1), Some(LineEnding::None));
+
+    // 1. Delete `"X"` from `"a\rX\nb"` via `SessionEdit::from_line_bytes`.
+    let mut by_bytes = HighlightSession::new(Lang::AUTO, "a\rX\nb");
+    by_bytes.flush();
+    let r_bytes = by_bytes
+        .apply_edit(SessionEdit::from_line_bytes(
+            LineBytePos::new(1, 0),
+            LineBytePos::new(1, 1),
+            "",
+        ))
+        .unwrap();
+    assert!(r_bytes.changed);
+    by_bytes.flush();
+    assert_auto_session_eq(&mut by_bytes, &mut fresh, "from_line_bytes");
+
+    // 2. Delete `"X"` from `"a\rX\nb"` via `SessionEdit::from_utf16`.
+    let mut by_utf16 = HighlightSession::new(Lang::AUTO, "a\rX\nb");
+    by_utf16.flush();
+    let r_utf16 = by_utf16
+        .apply_edit(SessionEdit::from_utf16(Utf16Pos::new(1, 0), Utf16Pos::new(1, 1), ""))
+        .unwrap();
+    assert!(r_utf16.changed);
+    by_utf16.flush();
+    assert_auto_session_eq(&mut by_utf16, &mut fresh, "from_utf16");
+
+    // 3. Deleting `"/*"` on the middle line coalesces `\r\n` AND invalidates downstream comment state.
+    let mut fresh_code = HighlightSession::new(Lang::AUTO, "pub fn a() {}\r\npub fn b() {}");
+    fresh_code.flush();
+    let mut comment_mid = HighlightSession::new(Lang::AUTO, "pub fn a() {}\r/*\npub fn b() {}");
+    comment_mid.flush();
+    assert_eq!(comment_mid.line_tokens(2).unwrap().runs[0].1.name(), "comment");
+    comment_mid
+        .apply_edit(SessionEdit::from_line_bytes(
+            LineBytePos::new(1, 0),
+            LineBytePos::new(1, 2),
+            "",
+        ))
+        .unwrap();
+    comment_mid.flush();
+    assert_auto_session_eq(&mut comment_mid, &mut fresh_code, "state_reconverge_after_crlf_coalesce");
+
+    // 4. Multi-edit batch touching line 0 AND emptying line 1 between Cr and Lf.
+    let mut batch = HighlightSession::new(Lang::AUTO, "z\rX\nb");
+    batch.flush();
+    let rep_batch = batch
+        .apply_edits(&[
+            SessionEdit::from_line_bytes(LineBytePos::new(0, 0), LineBytePos::new(0, 1), "a"),
+            SessionEdit::from_line_bytes(LineBytePos::new(1, 0), LineBytePos::new(1, 1), ""),
+        ])
+        .unwrap();
+    assert!(rep_batch.changed);
+    assert_eq!(rep_batch.line_changes, vec![LineChange { old_lines: 0..2, new_lines: 0..1 }]);
+    batch.flush();
+    assert_auto_session_eq(&mut batch, &mut fresh, "batch_edit_coalesce");
 }

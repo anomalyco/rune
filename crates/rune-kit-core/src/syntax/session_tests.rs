@@ -67,13 +67,45 @@ fn syntax_session_auto_fallback_plain_paths_evict_and_long_line_plain() {
     ] {
         assert_eq!(lang_for_path(auto_path), Some("auto"), "{auto_path}");
     }
-    assert_eq!(lang_for_path("shaders/blur.wgsl"), Some("wgsl"));
-    assert_eq!(lang_for_path("math/solve.jl"), Some("julia"));
-    assert_eq!(lang_for_path("contracts/Vault.sol"), Some("solidity"));
+    for (dedicated_path, expected_lang) in [
+        ("shaders/blur.wgsl", "wgsl"),
+        ("math/solve.jl", "julia"),
+        ("contracts/Vault.sol", "solidity"),
+        ("assets/icon.svg", "xml"),
+        ("ASSETS/ICON.SVG", "xml"),
+        ("schema/feed.xsd", "xml"),
+        ("kernels/gemm.cu", "cuda"),
+        ("kernels/gemm.cuh", "cuda"),
+        ("src/main.c3", "c3"),
+        ("build.zig.zon", "zig"),
+        ("app/build.gradle", "groovy"),
+        ("build.sbt", "scala"),
+        ("deps.edn", "clojure"),
+        ("include/vec.hxx", "cpp"),
+        ("shaders/cull.comp", "glsl"),
+        ("shaders/wire.geom", "glsl"),
+        ("scenes/main.tscn", "gdresource"),
+        ("shaders/fog.gdshaderinc", "gdshader"),
+        ("SRC/FOO.RS", "rust"),
+        ("SRC/MAIN.PY", "python"),
+        ("MAKEFILE", "makefile"),
+        ("cmakelists.txt", "cmake"),
+        ("app.COMPONENT.TS", "angular-ts"),
+    ] {
+        assert_eq!(lang_for_path(dedicated_path), Some(expected_lang), "{dedicated_path}");
+    }
+    // Ambiguous extensions explicitly blanked in `PATHS` fall back to `"auto"` rather than
+    // committing to one language from `Lang::from_name`.
+    for ambig in ["src/file.m", "scripts/run.pl", "manifests/site.pp", "arch/boot.s"] {
+        assert_eq!(lang_for_path(ambig), Some("auto"), "{ambig}");
+    }
     for plain_path in [
         "notes.txt", "server.log", "data.csv", "data.tsv", "Cargo.lock", ".env", ".env.local",
-        "app.env", "app.ini", "app.cfg", "app.conf", ".gitignore", "LICENSE", "README",
-        "AUTHORS", "CHANGELOG", "CODEOWNERS",
+        ".ENV.PRODUCTION", "app.env", "app.ini", "app.cfg", "app.conf", ".gitignore", "LICENSE",
+        "LICENSE.MIT", "LICENSE.Apache-2.0", "license.bsd", "COPYING.LESSER", "copying.gpl3",
+        "README", "AUTHORS", "CHANGELOG", "CODEOWNERS", "src/foo.rs~", "MAIN.PY~", "Makefile~",
+        "figure.ps", "FIGURE.PS", "movie.srt", "captions.vtt", "mail.eml", "archive.mbox",
+        "docs/guide.adoc", "docs/guide.asciidoc", "notes/todo.org", "docs/index.rst",
     ] {
         assert_eq!(lang_for_path(plain_path), None, "{plain_path}");
     }

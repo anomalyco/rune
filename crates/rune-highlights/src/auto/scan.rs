@@ -7,8 +7,7 @@ use crate::Token;
 use super::{
     AutoRun, BUILTIN_CONSTANTS, BUILTIN_TYPES, CONTROL_KEYWORDS, KEYWORDS, LexCtx, LineState,
     PREPROC_DIRECTIVES, ScanState, TOK_COMMENT, TOK_COMMENT_DOC, TOK_CONSTANT,
-    TOK_CONSTANT_BUILTIN, TOK_FUNCTION, TOK_KEYWORD, TOK_KEYWORD_CONTROL, TOK_LABEL, TOK_STRING,
-    TOK_STRING_ESCAPE, TOK_TYPE,
+    TOK_CONSTANT_BUILTIN, TOK_FUNCTION, TOK_KEYWORD, TOK_KEYWORD_CONTROL, TOK_TYPE,
 };
 
 #[inline]
@@ -155,306 +154,10 @@ pub(super) fn scan_block_comment(
     (len, ScanState::Line(LineState::BlockComment { depth, doc }))
 }
 
-pub(super) fn scan_multiline_string(
-    line: &str,
-    mut i: usize,
-    budget_origin: usize,
-    delim: LineState,
-    max_bytes: Option<usize>,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> (usize, ScanState) {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let mut seg_start = i;
-    while i < len {
-        if let Some(limit) = max_bytes
-            && i > budget_origin
-            && i - budget_origin >= limit
-            && line.is_char_boundary(i)
-        {
-            push_run(out, seg_start, i, TOK_STRING);
-            return (i, ScanState::Line(delim));
-        }
-        if bytes[i] == b'\\' {
-            push_run(out, seg_start, i, TOK_STRING);
-            let esc_end = scan_escape(line, i);
-            push_run(out, i, esc_end, TOK_STRING_ESCAPE);
-            i = esc_end;
-            seg_start = i;
-            continue;
-        }
-        let close_len = match delim {
-            LineState::TripleDoubleQuote if bytes[i..].starts_with(b"\"\"\"") => 3,
-            LineState::TripleSingleQuote if bytes[i..].starts_with(b"'''") => 3,
-            LineState::BacktickString if bytes[i] == b'`' => 1,
-            _ => 0,
-        };
-        if close_len > 0 {
-            i += close_len;
-            push_run(out, seg_start, i, TOK_STRING);
-            return (i, ScanState::Line(LineState::Normal));
-        }
-        if bytes[i] < 0x80 {
-            i += 1;
-        } else {
-            i += line[i..].chars().next().map_or(1, char::len_utf8);
-        }
-    }
-    push_run(out, seg_start, len, TOK_STRING);
-    (len, ScanState::Line(delim))
-}
+const MAX_ATTR_SCAN: usize = 512;
+const MAX_ATTR_DEPTH: u32 = 8;
 
-pub(super) fn scan_double_quote(
-    line: &str,
-    mut seg_start: usize,
-    mut i: usize,
-    budget_origin: usize,
-    max_bytes: Option<usize>,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> (usize, ScanState) {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    while i < len {
-        if let Some(limit) = max_bytes
-            && i > budget_origin
-            && i - budget_origin >= limit
-            && line.is_char_boundary(i)
-        {
-            push_run(out, seg_start, i, TOK_STRING);
-            return (i, ScanState::SingleLineDoubleQuote);
-        }
-        match bytes[i] {
-            b'\\' => {
-                push_run(out, seg_start, i, TOK_STRING);
-                let esc_end = scan_escape(line, i);
-                push_run(out, i, esc_end, TOK_STRING_ESCAPE);
-                i = esc_end;
-                seg_start = i;
-            }
-            b'"' => {
-                i += 1;
-                push_run(out, seg_start, i, TOK_STRING);
-                return (i, ScanState::Line(LineState::Normal));
-            }
-            b if b < 0x80 => i += 1,
-            _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
-        }
-    }
-    push_run(out, seg_start, len, TOK_STRING);
-    (len, ScanState::Line(LineState::Normal))
-}
-
-fn scan_escape(line: &str, slash: usize) -> usize {
-    let bytes = line.as_bytes();
-    let Some(&next) = bytes.get(slash + 1) else {
-        return slash + 1;
-    };
-    match next {
-        b'u' if bytes.get(slash + 2) == Some(&b'{') => {
-            let mut j = slash + 3;
-            let mut digits = 0usize;
-            while j < bytes.len()
-                && digits < 8
-                && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_')
-            {
-                j += 1;
-                digits += 1;
-            }
-            if digits > 0 && bytes.get(j) == Some(&b'}') { j + 1 } else { slash + 2 }
-        }
-        b'u' => consume_fixed_hex(bytes, slash + 2, 4).unwrap_or(slash + 2),
-        b'U' => consume_fixed_hex(bytes, slash + 2, 8).unwrap_or(slash + 2),
-        b'x' => consume_fixed_hex(bytes, slash + 2, 2).unwrap_or(slash + 2),
-        b'0'..=b'7' => {
-            let mut j = slash + 2;
-            while j < bytes.len() && j < slash + 4 && matches!(bytes[j], b'0'..=b'7') {
-                j += 1;
-            }
-            j
-        }
-        b if b < 0x80 => slash + 2,
-        _ => slash + 1 + line[slash + 1..].chars().next().map_or(1, char::len_utf8),
-    }
-}
-
-#[inline]
-fn consume_fixed_hex(bytes: &[u8], start: usize, count: usize) -> Option<usize> {
-    let end = start.checked_add(count)?;
-    bytes.get(start..end)?.iter().all(u8::is_ascii_hexdigit).then_some(end)
-}
-
-#[inline]
-fn is_char_literal_at(line: &str, at: usize) -> bool {
-    let bytes = line.as_bytes();
-    if bytes.get(at) != Some(&b'\'') {
-        return false;
-    }
-    match bytes.get(at + 1) {
-        None | Some(&b'\'') => false,
-        Some(&b'\\') => bytes.get(scan_escape(line, at + 1)) == Some(&b'\''),
-        Some(_) => {
-            let ch_len = line[at + 1..].chars().next().map_or(1, char::len_utf8);
-            bytes.get(at + 1 + ch_len) == Some(&b'\'')
-        }
-    }
-}
-
-fn find_single_quote_close(line: &str, open: usize) -> Option<usize> {
-    let bytes = line.as_bytes();
-    let mut j = open + 1;
-    while j < bytes.len() {
-        match bytes[j] {
-            b'\\' => j = scan_escape(line, j),
-            b'\'' => return Some(j),
-            _ => j += 1,
-        }
-    }
-    None
-}
-
-pub(super) fn scan_single_quote_or_lifetime(
-    line: &str,
-    i: usize,
-    prev_non_ws: u8,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> usize {
-    let bytes = line.as_bytes();
-    if bytes.get(i + 1) == Some(&b'\'') {
-        push_run(out, i, i + 2, TOK_STRING);
-        return i + 2;
-    }
-    if bytes.get(i + 1) == Some(&b'\\') {
-        let esc_end = scan_escape(line, i + 1);
-        if bytes.get(esc_end) == Some(&b'\'') {
-            push_run(out, i, i + 1, TOK_STRING);
-            push_run(out, i + 1, esc_end, TOK_STRING_ESCAPE);
-            push_run(out, esc_end, esc_end + 1, TOK_STRING);
-            return esc_end + 1;
-        }
-    }
-    if let Some(ch) = line[i + 1..].chars().next()
-        && ch != '\\'
-        && ch != '\''
-    {
-        let after_ch = i + 1 + ch.len_utf8();
-        if bytes.get(after_ch) == Some(&b'\'') {
-            push_run(out, i, after_ch + 1, TOK_STRING);
-            return after_ch + 1;
-        }
-    }
-    let ident_end = scan_strict_ident(line, i + 1);
-    if ident_end > i + 1 {
-        if bytes.get(ident_end) == Some(&b'\'') {
-            push_run(out, i, ident_end + 1, TOK_STRING);
-            return ident_end + 1;
-        }
-        let is_label_colon =
-            bytes.get(ident_end) == Some(&b':') && bytes.get(ident_end + 1) != Some(&b':');
-        let lifetime_prefix = matches!(prev_non_ws, b'&' | b'<');
-        if is_label_colon || lifetime_prefix {
-            push_run(out, i, ident_end, TOK_LABEL);
-            return ident_end;
-        }
-        if let Some(close) = find_single_quote_close(line, i) {
-            let next_is_ident = scan_strict_ident(line, close + 1) > close + 1;
-            if !next_is_ident && !is_char_literal_at(line, close) {
-                return emit_single_quoted_string(line, i, close, out);
-            }
-        }
-        push_run(out, i, ident_end, TOK_LABEL);
-        return ident_end;
-    }
-    if let Some(close) = find_single_quote_close(line, i) {
-        return emit_single_quoted_string(line, i, close, out);
-    }
-    i + 1
-}
-
-fn emit_single_quoted_string(
-    line: &str,
-    open: usize,
-    close: usize,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> usize {
-    let bytes = line.as_bytes();
-    let mut seg = open;
-    let mut j = open + 1;
-    while j < close {
-        if bytes[j] == b'\\' {
-            push_run(out, seg, j, TOK_STRING);
-            let esc_end = scan_escape(line, j).min(close);
-            push_run(out, j, esc_end, TOK_STRING_ESCAPE);
-            j = esc_end;
-            seg = j;
-        } else {
-            j += 1;
-        }
-    }
-    push_run(out, seg, close + 1, TOK_STRING);
-    close + 1
-}
-
-pub(super) fn try_prefixed_literal(
-    line: &str,
-    i: usize,
-    out: &mut Option<&mut Vec<AutoRun>>,
-) -> Option<(usize, ScanState)> {
-    let bytes = line.as_bytes();
-    let prefix_len = match (bytes[i], bytes.get(i + 1)) {
-        (b'b' | b'c' | b'f', Some(&b'r')) | (b'r', Some(&(b'b' | b'f'))) => 2,
-        (b'r' | b'b' | b'c' | b'f', _) => 1,
-        _ => return None,
-    };
-    let p_end = i + prefix_len;
-    let has_r = bytes[i] == b'r' || bytes.get(i + 1) == Some(&b'r');
-
-    if has_r && bytes.get(p_end) == Some(&b'#') {
-        let mut hashes = 0usize;
-        while hashes < 16 && bytes.get(p_end + hashes) == Some(&b'#') {
-            hashes += 1;
-        }
-        if bytes.get(p_end + hashes) == Some(&b'"') {
-            let mut k = p_end + hashes + 1;
-            while k + hashes < bytes.len() {
-                if bytes[k] == b'"' && bytes[k + 1..k + 1 + hashes].iter().all(|&h| h == b'#') {
-                    let end = k + 1 + hashes;
-                    push_run(out, i, end, TOK_STRING);
-                    return Some((end, ScanState::Line(LineState::Normal)));
-                }
-                k += 1;
-            }
-        }
-        return None;
-    }
-
-    match bytes.get(p_end) {
-        Some(&b'"') => {
-            if bytes[p_end..].starts_with(b"\"\"\"") {
-                push_run(out, i, p_end + 3, TOK_STRING);
-                Some((p_end + 3, ScanState::Line(LineState::TripleDoubleQuote)))
-            } else if has_r {
-                let mut k = p_end + 1;
-                while k < bytes.len() && bytes[k] != b'"' {
-                    k += 1;
-                }
-                let end = (k + 1).min(bytes.len());
-                push_run(out, i, end, TOK_STRING);
-                Some((end, ScanState::Line(LineState::Normal)))
-            } else {
-                push_run(out, i, p_end + 1, TOK_STRING);
-                Some((p_end + 1, ScanState::SingleLineDoubleQuote))
-            }
-        }
-        Some(&b'\'') if prefix_len == 1 && bytes[i] == b'b' && is_char_literal_at(line, p_end) => {
-            push_run(out, i, p_end, TOK_STRING);
-            let end = scan_single_quote_or_lifetime(line, p_end, b'b', out);
-            Some((end, ScanState::Line(LineState::Normal)))
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn try_hash_attribute(bytes: &[u8], i: usize) -> Option<usize> {
+pub(super) fn try_hash_attribute(bytes: &[u8], i: usize, ctx: &mut LexCtx) -> Option<usize> {
     let bracket_at = if bytes.get(i + 1) == Some(&b'[') {
         i + 1
     } else if bytes.get(i + 1) == Some(&b'!') && bytes.get(i + 2) == Some(&b'[') {
@@ -462,38 +165,60 @@ pub(super) fn try_hash_attribute(bytes: &[u8], i: usize) -> Option<usize> {
     } else {
         return None;
     };
-    let mut depth = 1u32;
-    let mut j = bracket_at + 1;
-    let mut in_str = false;
-    while j < bytes.len() {
-        let b = bytes[j];
-        if in_str {
-            if b == b'\\' {
-                j = (j + 2).min(bytes.len());
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'[' => depth += 1,
-                b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(j + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        j += 1;
+    let limit = bytes.len().min(i.saturating_add(MAX_ATTR_SCAN));
+    let probe_start = (ctx.no_close_bracket_before as usize).max(bracket_at + 1);
+    let mut probe = probe_start;
+    while probe < limit && bytes[probe] != b']' {
+        probe += 1;
     }
+    #[cfg(test)]
+    super::record_scan_ops(probe.saturating_sub(probe_start));
+    ctx.no_close_bracket_before = (ctx.no_close_bracket_before as usize).max(probe) as u32;
+    if (ctx.no_close_bracket_before as usize) < limit {
+        let mut depth = 1u32;
+        let mut j = bracket_at + 1;
+        let mut in_str = false;
+        while j < limit {
+            #[cfg(test)]
+            super::record_scan_ops(1);
+            let b = bytes[j];
+            if in_str {
+                if b == b'\\' {
+                    j = (j + 2).min(limit);
+                    continue;
+                }
+                if b == b'"' {
+                    in_str = false;
+                }
+            } else {
+                match b {
+                    b'"' => in_str = true,
+                    b'#' if bytes.get(j + 1) == Some(&b'[') => break,
+                    b'[' => {
+                        depth += 1;
+                        if depth > MAX_ATTR_DEPTH {
+                            break;
+                        }
+                    }
+                    b']' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(j + 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+    }
+    let ident_limit = bytes.len().min((bracket_at + 1).saturating_add(MAX_ATTR_SCAN));
     let mut end = bracket_at + 1;
-    while end < bytes.len() && (is_ascii_ident_continue(bytes[end]) || bytes[end] == b':') {
+    while end < ident_limit && (is_ascii_ident_continue(bytes[end]) || bytes[end] == b':') {
         end += 1;
     }
+    #[cfg(test)]
+    super::record_scan_ops(end - (bracket_at + 1));
     Some(end)
 }
 

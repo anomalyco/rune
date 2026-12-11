@@ -6,6 +6,7 @@
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
+mod quotes;
 mod scan;
 
 use std::num::NonZeroU8;
@@ -15,12 +16,14 @@ use crate::Token;
 use crate::langs::TOKENS;
 use crate::session::LineEnding;
 
+use quotes::{
+    scan_double_quote, scan_multiline_string, scan_raw_double_quote,
+    scan_single_quote_or_lifetime, try_prefixed_literal,
+};
 use scan::{
     classify_ident, floor_or_ceil_char_boundary, is_ascii_ident_start, is_call_suffix,
-    is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment,
-    scan_double_quote, scan_ident_from, scan_multiline_string, scan_number,
-    scan_single_quote_or_lifetime, scan_strict_ident, try_hash_attribute, try_hash_directive,
-    try_hex_color, try_prefixed_literal,
+    is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment, scan_ident_from,
+    scan_number, scan_strict_ident, try_hash_attribute, try_hash_directive, try_hex_color,
 };
 
 pub(super) const TOK_ATTRIBUTE: Token = Token(1);
@@ -91,6 +94,8 @@ pub(crate) enum LineState {
     TripleSingleQuote,
     /// Multiline `` ` ... ` `` raw/template string literal.
     BacktickString,
+    /// Multiline `r" ... "` or `r#" ... "#` raw string literal (`0..=255` `#` delimiters).
+    RawDoubleQuote { hashes: u8 },
 }
 
 const _: () = assert!(size_of::<LineState>() <= 2);
@@ -126,6 +131,52 @@ pub(crate) struct LexCtx {
     pub(super) after_fn_kw: bool,
     pub(super) after_dot: bool,
     pub(super) prev_non_ws: u8,
+    pub(super) no_sq_close: bool,
+    pub(super) sq_close_opens_char: bool,
+    pub(super) no_close_bracket_before: u32,
+    pub(super) sq_next_close: u32,
+}
+
+impl LexCtx {
+    #[inline]
+    const fn advance(mut self, prev_non_ws: u8) -> Self {
+        self.after_fn_kw = false;
+        self.after_dot = false;
+        self.prev_non_ws = prev_non_ws;
+        self
+    }
+
+    #[inline]
+    const fn advance_fn(mut self, after_fn_kw: bool, prev_non_ws: u8) -> Self {
+        self.after_fn_kw = after_fn_kw;
+        self.after_dot = false;
+        self.prev_non_ws = prev_non_ws;
+        self
+    }
+
+    #[inline]
+    const fn advance_dot(mut self) -> Self {
+        self.after_fn_kw = false;
+        self.after_dot = true;
+        self.prev_non_ws = b'.';
+        self
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static SCAN_OPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn record_scan_ops(n: usize) {
+    SCAN_OPS.with(|c| c.set(c.get().saturating_add(n)));
+}
+
+#[cfg(test)]
+pub(crate) fn take_scan_ops() -> usize {
+    SCAN_OPS.with(|c| c.replace(0))
 }
 
 /// Compact 12-byte line-relative token run (`start < end`, UTF-8 byte offsets).
@@ -214,6 +265,8 @@ pub(crate) fn lex_line_slice(
     let mut i = start_byte;
 
     while i < len {
+        #[cfg(test)]
+        record_scan_ops(1);
         if let Some(limit) = max_bytes
             && i > start_byte
             && i - start_byte >= limit
@@ -241,7 +294,16 @@ pub(crate) fn lex_line_slice(
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'"' };
+                    ctx = ctx.advance(b'"');
+                }
+            }
+            ScanState::Line(LineState::RawDoubleQuote { hashes }) => {
+                let (next_i, next_state) =
+                    scan_raw_double_quote(line, i, start_byte, hashes, max_bytes, &mut out);
+                i = next_i;
+                state = next_state;
+                if matches!(state, ScanState::Line(LineState::Normal)) {
+                    ctx = ctx.advance(b'"');
                 }
             }
             ScanState::SingleLineDoubleQuote => {
@@ -250,7 +312,7 @@ pub(crate) fn lex_line_slice(
                 i = next_i;
                 state = next_state;
                 if matches!(state, ScanState::Line(LineState::Normal)) {
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'"' };
+                    ctx = ctx.advance(b'"');
                 }
             }
             ScanState::SingleLineComment { doc } => {
@@ -308,7 +370,7 @@ pub(crate) fn lex_line_slice(
                 if b == b'-'
                     && bytes.get(i + 1) == Some(&b'-')
                     && !(i > 0 && is_value_end_byte(bytes[i - 1]))
-                    && matches!(bytes.get(i + 2), None | Some(&b' ' | &b'\t' | &b'-'))
+                    && matches!(bytes.get(i + 2), None | Some(&b' ' | &b'\t' | &b'-' | &b'!' | &b'|'))
                 {
                     let doc = matches!(bytes.get(i + 2), Some(&b'!' | &b'|'));
                     state = ScanState::SingleLineComment { doc };
@@ -316,9 +378,9 @@ pub(crate) fn lex_line_slice(
                 }
 
                 if b == b'#' {
-                    if let Some(attr_end) = try_hash_attribute(bytes, i) {
+                    if let Some(attr_end) = try_hash_attribute(bytes, i, &mut ctx) {
                         push_run(&mut out, i, attr_end, TOK_ATTRIBUTE);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[attr_end - 1] };
+                        ctx = ctx.advance(bytes[attr_end - 1]);
                         i = attr_end;
                         continue;
                     }
@@ -328,14 +390,14 @@ pub(crate) fn lex_line_slice(
                     }
                     if let Some(hex_end) = try_hex_color(bytes, i) {
                         push_run(&mut out, i, hex_end, TOK_NUMBER);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[hex_end - 1] };
+                        ctx = ctx.advance(bytes[hex_end - 1]);
                         i = hex_end;
                         continue;
                     }
                     if i == 0 || bytes[i - 1].is_ascii_whitespace() {
                         if let Some((dir_end, is_attr)) = try_hash_directive(bytes, i) {
                             push_run(&mut out, i, dir_end, if is_attr { TOK_ATTRIBUTE } else { TOK_PREPROC });
-                            ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[dir_end - 1] };
+                            ctx = ctx.advance(bytes[dir_end - 1]);
                             i = dir_end;
                         } else {
                             state = ScanState::SingleLineComment { doc: false };
@@ -343,7 +405,7 @@ pub(crate) fn lex_line_slice(
                         continue;
                     }
                     push_run(&mut out, i, i + 1, TOK_OPERATOR);
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'#' };
+                    ctx = ctx.advance(b'#');
                     i += 1;
                     continue;
                 }
@@ -352,7 +414,7 @@ pub(crate) fn lex_line_slice(
                     let ident_end = scan_strict_ident(line, i + 1);
                     if ident_end > i + 1 {
                         push_run(&mut out, i, ident_end, TOK_ATTRIBUTE);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[ident_end - 1] };
+                        ctx = ctx.advance(bytes[ident_end - 1]);
                         i = ident_end;
                         continue;
                     }
@@ -361,7 +423,7 @@ pub(crate) fn lex_line_slice(
                     } else {
                         push_run(&mut out, i, i + 1, TOK_OPERATOR);
                     }
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'@' };
+                    ctx = ctx.advance(b'@');
                     i += 1;
                     continue;
                 }
@@ -391,8 +453,8 @@ pub(crate) fn lex_line_slice(
                         state = ScanState::Line(LineState::TripleSingleQuote);
                         continue;
                     }
-                    let next_i = scan_single_quote_or_lifetime(line, i, ctx.prev_non_ws, &mut out);
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[next_i - 1] };
+                    let next_i = scan_single_quote_or_lifetime(line, i, &mut ctx, &mut out);
+                    ctx = ctx.advance(bytes[next_i - 1]);
                     i = next_i;
                     continue;
                 }
@@ -400,7 +462,7 @@ pub(crate) fn lex_line_slice(
                 if b.is_ascii_digit() {
                     let num_end = scan_number(bytes, i);
                     push_run(&mut out, i, num_end, TOK_NUMBER);
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[num_end - 1] };
+                    ctx = ctx.advance(bytes[num_end - 1]);
                     i = num_end;
                     continue;
                 }
@@ -416,23 +478,23 @@ pub(crate) fn lex_line_slice(
                     if ident_end > i + 1 {
                         let tok = if is_call_suffix(bytes, ident_end) { TOK_FUNCTION } else { TOK_VARIABLE };
                         push_run(&mut out, i, ident_end, tok);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[ident_end - 1] };
+                        ctx = ctx.advance(bytes[ident_end - 1]);
                         i = ident_end;
                         continue;
                     }
                     push_run(&mut out, i, i + 1, TOK_OPERATOR);
-                    ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'$' };
+                    ctx = ctx.advance(b'$');
                     i += 1;
                     continue;
                 }
 
                 if matches!(b, b'r' | b'b' | b'c' | b'f')
-                    && let Some((next_i, next_state)) = try_prefixed_literal(line, i, &mut out)
+                    && let Some((next_i, next_state)) = try_prefixed_literal(line, i, &mut ctx, &mut out)
                 {
                     i = next_i;
                     state = next_state;
                     if matches!(state, ScanState::Line(LineState::Normal)) {
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[i - 1] };
+                        ctx = ctx.advance(bytes[i - 1]);
                     }
                     continue;
                 }
@@ -442,7 +504,7 @@ pub(crate) fn lex_line_slice(
                     let word = &line[i..end];
                     let (tok, sets_fn) = classify_ident(word, bytes, end, ctx);
                     push_run(&mut out, i, end, tok);
-                    ctx = LexCtx { after_fn_kw: sets_fn, after_dot: false, prev_non_ws: bytes[end - 1] };
+                    ctx = ctx.advance_fn(sets_fn, bytes[end - 1]);
                     i = end;
                     continue;
                 }
@@ -458,10 +520,10 @@ pub(crate) fn lex_line_slice(
                             Token::NONE
                         };
                         push_run(&mut out, i, end, tok);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'a' };
+                        ctx = ctx.advance(b'a');
                         i = end;
                     } else {
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b };
+                        ctx = ctx.advance(b);
                         i += ch_len;
                     }
                     continue;
@@ -470,7 +532,7 @@ pub(crate) fn lex_line_slice(
                 match b {
                     b'(' | b')' | b'[' | b']' | b'{' | b'}' => {
                         push_run(&mut out, i, i + 1, TOK_PUNCT_BRACKET);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b };
+                        ctx = ctx.advance(b);
                         i += 1;
                     }
                     b'.' => {
@@ -483,42 +545,42 @@ pub(crate) fn lex_line_slice(
                                 end += 1;
                             }
                             push_run(&mut out, i, end, TOK_OPERATOR);
-                            ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: bytes[end - 1] };
+                            ctx = ctx.advance(bytes[end - 1]);
                             i = end;
                         } else {
                             push_run(&mut out, i, i + 1, TOK_PUNCT_DELIMITER);
-                            ctx = LexCtx { after_fn_kw: false, after_dot: true, prev_non_ws: b'.' };
+                            ctx = ctx.advance_dot();
                             i += 1;
                         }
                     }
                     b':' => {
                         if bytes.get(i + 1) == Some(&b'=') {
                             push_run(&mut out, i, i + 2, TOK_OPERATOR);
-                            ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b'=' };
+                            ctx = ctx.advance(b'=');
                             i += 2;
                         } else if bytes.get(i + 1) == Some(&b':') {
                             push_run(&mut out, i, i + 2, TOK_PUNCT_DELIMITER);
-                            ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b':' };
+                            ctx = ctx.advance(b':');
                             i += 2;
                         } else {
                             push_run(&mut out, i, i + 1, TOK_PUNCT_DELIMITER);
-                            ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b':' };
+                            ctx = ctx.advance(b':');
                             i += 1;
                         }
                     }
                     b',' | b';' => {
                         push_run(&mut out, i, i + 1, TOK_PUNCT_DELIMITER);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b };
+                        ctx = ctx.advance(b);
                         i += 1;
                     }
                     b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' | b'&'
                     | b'|' | b'^' | b'~' | b'?' | b'\\' => {
                         push_run(&mut out, i, i + 1, TOK_OPERATOR);
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b };
+                        ctx = ctx.advance(b);
                         i += 1;
                     }
                     _ => {
-                        ctx = LexCtx { after_fn_kw: false, after_dot: false, prev_non_ws: b };
+                        ctx = ctx.advance(b);
                         i += 1;
                     }
                 }
@@ -529,9 +591,10 @@ pub(crate) fn lex_line_slice(
     (i, state, ctx)
 }
 
-pub(super) const PLAIN_TAGS: [&str; 18] = [
-    "ansi", "ascii", "csv", "log", "logs", "no-highlight", "nohighlight", "none", "off",
-    "output", "plain", "plaintext", "raw", "stderr", "stdout", "text", "tsv", "txt",
+pub(super) const PLAIN_TAGS: [&str; 25] = [
+    "adoc", "ansi", "ascii", "asciidoc", "console", "csv", "log", "logs", "math",
+    "no-highlight", "nohighlight", "none", "off", "org", "output", "plain", "plaintext", "raw",
+    "rst", "stderr", "stdout", "terminal", "text", "tsv", "txt",
 ];
 
 pub(super) const CONTROL_KEYWORDS: [&str; 34] = [
