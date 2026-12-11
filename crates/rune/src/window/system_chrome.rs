@@ -295,7 +295,7 @@ pub(crate) struct SystemChromeDiff {
     pub(crate) deferred_edges: bool,
 }
 
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg(test)]
 impl SystemChromeDiff {
     /// Returns `true` if any system-chrome category changed.
     #[inline]

@@ -165,7 +165,7 @@ impl WindowHandle {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn seed_system_chrome(&self, chrome: crate::SystemChrome) {
         let encoded = 0x8000 | chrome.to_packed_u16();
-        drop(self.native.system_chrome.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire));
+        _ = self.native.system_chrome.compare_exchange(0, encoded, Ordering::AcqRel, Ordering::Acquire);
     }
 
     pub(crate) fn set_system_chrome_state(&self, chrome: crate::SystemChrome) {

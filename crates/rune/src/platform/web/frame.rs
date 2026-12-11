@@ -104,7 +104,7 @@ impl Running {
         super::fullscreen::flush(rt, &self.input.handle);
         let _ = rt.host.represented_file.take_change();
         let _ = rt.host.document_edited.take_change();
-        drop(rt.host.system_chrome.take_change());
+        let _ = rt.host.system_chrome.take_change();
         if let Some(&confirm) = rt.host.confirm_leave.take_change() {
             self.lifecycle.set_confirm_leave(confirm);
         }

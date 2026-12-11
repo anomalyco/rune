@@ -110,8 +110,8 @@ impl Member for Window {
                 }
                 WakeEvent::SystemChrome(_, chrome) => {
                     if let Some(h) = &self.handle { h.set_system_chrome_state(chrome); }
-                    drop(self.app.rt_mut().set_system_chrome(chrome));
-                    drop(self.app.rt_mut().host.system_chrome.take_change());
+                    _ = self.app.rt_mut().set_system_chrome(chrome);
+                    _ = self.app.rt_mut().host.system_chrome.take_change();
                 }
 
                 WakeEvent::Frame(_, mut request) => {

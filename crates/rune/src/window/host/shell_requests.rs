@@ -179,7 +179,7 @@ impl Host {
         {
             w.request_redraw();
         }
-        drop(self.app.rt_mut().host.system_chrome.take_change());
+        _ = self.app.rt_mut().host.system_chrome.take_change();
     }
 
     /// `Tx::set_system_chrome`: drains pending mobile system chrome changes and syncs `WindowHandle`.

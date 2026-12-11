@@ -194,7 +194,7 @@ impl<S: 'static> BoxedApp<S> {
             if let crate::window::WakeEvent::SystemChrome(_, chrome) = event {
                 self.handle.set_system_chrome_state(chrome);
                 if let Some(host) = self.host.as_mut() {
-                    drop(host.runtime_mut().core_mut().set_system_chrome(chrome));
+                    _ = host.runtime_mut().core_mut().set_system_chrome(chrome);
                 } else if self.system_chrome != chrome {
                     self.system_chrome = chrome;
                     self.pending_system_chrome = Some(chrome);

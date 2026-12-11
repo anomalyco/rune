@@ -221,8 +221,8 @@ impl InCanvasManager {
                 if let Some(Slot::Window(win)) = self.slots.get_mut(idx).and_then(Option::as_mut) {
                     win.handle().set_system_chrome_state(chrome);
                     if let Some(rt) = win.rt_mut() {
-                        drop(rt.set_system_chrome(chrome));
-                        drop(rt.host.system_chrome.take_change());
+                        let _ = rt.set_system_chrome(chrome);
+                        let _ = rt.host.system_chrome.take_change();
                     }
                 }
             }
@@ -272,7 +272,7 @@ impl InCanvasManager {
                                 let _ = rt.host.represented_file.take_change();
                                 let _ = rt.host.document_edited.take_change();
                                 rt.host.confirm_leave.take_change();
-                                drop(rt.host.system_chrome.take_change());
+                                let _ = rt.host.system_chrome.take_change();
                                 let _ = rt.host.window_keep_awake.take();
                                 rt.refuse_user_presence();
                                 (
