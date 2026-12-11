@@ -246,3 +246,98 @@ fn concurrent_fields_and_learned_words_work_cleanly() {
     assert!(state.suggest("Subjct").is_empty());
     assert_eq!(state.suggest("Bdy"), vec!["Body"]);
 }
+
+#[test]
+fn unavailable_service_clears_in_flight_and_unknown_replies_are_dropped() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    use rustc_hash::FxHashMap;
+
+    use super::android::{
+        deliver, drain_async, invalidate, is_in_flight, request_misspelled, session_pending_len,
+        set_dispatcher, suggest,
+    };
+
+    static DISPATCH_AVAILABLE: AtomicBool = AtomicBool::new(false);
+    static DISPATCH_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LAST_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn fake_dispatch(request_id: u64, _text: &str, _max_suggestions: usize) -> bool {
+        DISPATCH_CALLS.fetch_add(1, Ordering::AcqRel);
+        LAST_REQUEST_ID.store(request_id, Ordering::Release);
+        DISPATCH_AVAILABLE.load(Ordering::Acquire)
+    }
+
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            set_dispatcher(None);
+            invalidate();
+        }
+    }
+
+    let _guard = ResetGuard;
+    DISPATCH_AVAILABLE.store(false, Ordering::Release);
+    DISPATCH_CALLS.store(0, Ordering::Release);
+    LAST_REQUEST_ID.store(0, Ordering::Release);
+    invalidate();
+    set_dispatcher(Some(fake_dispatch));
+
+    let (wake, wake_hits) = counting_wake();
+    let generation = super::generation();
+    let key = 0x5E11_CAFE_u64;
+
+    // 1. When no system spellchecker service is available (dispatch returns false), the request
+    // is cancelled and in-flight state is cleared immediately so the field can retry later.
+    let first = request_misspelled(key, generation, "teh", &wake);
+    assert!(first.is_empty());
+    assert_eq!(DISPATCH_CALLS.load(Ordering::Acquire), 1);
+    let cancelled_req = LAST_REQUEST_ID.load(Ordering::Acquire);
+    assert!(cancelled_req > 0);
+    assert!(
+        !is_in_flight(key),
+        "unavailable spellchecker service must clear in-flight state immediately"
+    );
+    assert_eq!(
+        session_pending_len(),
+        0,
+        "unavailable spellchecker service must cancel pending session entry"
+    );
+
+    // A stale reply referencing the cancelled request_id must be dropped cleanly.
+    assert!(!deliver(cancelled_req, &[span(0, 3, &["the"])]));
+    assert_eq!(wake_hits.load(Ordering::Acquire), 0);
+
+    // 2. Once a system spellchecker service becomes available, checking the same text key is not
+    // blocked by stale in-flight state and dispatches cleanly.
+    DISPATCH_AVAILABLE.store(true, Ordering::Release);
+    let second = request_misspelled(key, generation, "teh", &wake);
+    assert!(second.is_empty());
+    assert_eq!(DISPATCH_CALLS.load(Ordering::Acquire), 2);
+    let active_req = LAST_REQUEST_ID.load(Ordering::Acquire);
+    assert!(active_req > cancelled_req);
+    assert!(is_in_flight(key));
+    assert_eq!(session_pending_len(), 1);
+
+    // 3. Unknown or stale replies arriving while active_req is pending must be dropped cleanly
+    // without touching the live pending request or waking the window.
+    assert!(!deliver(0, &[span(0, 3, &["bad"])]));
+    assert!(!deliver(cancelled_req, &[span(0, 3, &["bad"])]));
+    assert!(!deliver(active_req + 99, &[span(0, 3, &["bad"])]));
+    assert_eq!(wake_hits.load(Ordering::Acquire), 0);
+    assert!(is_in_flight(key));
+    assert_eq!(session_pending_len(), 1);
+
+    // 4. The matching reply delivers once, wakes the window, drains into checked, and clears
+    // in_flight; any duplicate reply for active_req is then dropped cleanly.
+    assert!(deliver(active_req, &[span(0, 3, &["the"])]));
+    assert_eq!(wake_hits.load(Ordering::Acquire), 1);
+    assert!(!deliver(active_req, &[span(0, 3, &["tea"])]));
+    assert_eq!(wake_hits.load(Ordering::Acquire), 1);
+
+    let mut checked = FxHashMap::default();
+    drain_async(generation, &mut checked);
+    assert!(!is_in_flight(key));
+    assert_eq!(checked.get(&key).map(|r| r.to_vec()), Some(vec![(0, 3)]));
+    assert_eq!(suggest("teh"), vec!["the"]);
+}

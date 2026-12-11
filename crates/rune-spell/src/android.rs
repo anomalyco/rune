@@ -509,10 +509,27 @@ pub(super) fn request_misspelled(
 
     if !dispatch(req_id, text, super::MAX_SUGGESTIONS) {
         with_session(|session| session.cancel_request(req_id));
+        ASYNC_STATE.with_borrow_mut(|st| {
+            if st.generation == generation {
+                st.in_flight.remove(&key);
+                st.last_ranges = Rc::from([]);
+                st.last_had_marks = false;
+            }
+        });
         return Rc::from([]);
     }
 
     fallback
+}
+
+#[cfg(test)]
+pub(crate) fn is_in_flight(key: u64) -> bool {
+    ASYNC_STATE.with_borrow(|st| st.in_flight.contains(&key))
+}
+
+#[cfg(test)]
+pub(crate) fn session_pending_len() -> usize {
+    with_session(SessionState::pending_len)
 }
 
 /// Cold `wake: None` query when `text` is not yet in `CHECKED`: Android's `SpellCheckerSession`

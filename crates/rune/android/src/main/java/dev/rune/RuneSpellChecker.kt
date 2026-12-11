@@ -34,67 +34,78 @@ internal class RuneSpellChecker(
     private var sessionUnavailable: Boolean = false
     private var closed: Boolean = false
     private var locale: Locale? = null
+    private var sessionGeneration: Long = 0L
     private val pendingRequestIds = ArrayDeque<Long>()
 
-    private val listener = object : SpellCheckerSession.SpellCheckerSessionListener {
-        override fun onGetSuggestions(results: Array<out SuggestionsInfo>?) {
-            // Sentence-level checking (`getSentenceSuggestions`) delivers via onGetSentenceSuggestions.
-        }
-
-        override fun onGetSentenceSuggestions(results: Array<out SentenceSuggestionsInfo>?) {
-            val ssi = results?.firstOrNull { it != null }
-            val requestId = synchronized(lock) {
-                if (closed) return
-                resolveRequestIdLocked(ssi)
-            } ?: return
-
-            if (ssi == null) {
-                onResult(requestId, IntArray(0), IntArray(0), IntArray(0), emptyArray())
-                return
+    private fun createListener(
+        expectedGeneration: Long,
+    ): SpellCheckerSession.SpellCheckerSessionListener =
+        object : SpellCheckerSession.SpellCheckerSessionListener {
+            override fun onGetSuggestions(results: Array<out SuggestionsInfo>?) {
+                // Sentence-level checking (`getSentenceSuggestions`) delivers via onGetSentenceSuggestions.
             }
 
-            val total = ssi.suggestionsCount.coerceIn(0, MAX_SPANS)
-            val offsets = ArrayList<Int>(total)
-            val lengths = ArrayList<Int>(total)
-            val counts = ArrayList<Int>(total)
-            val flat = ArrayList<String>()
+            override fun onGetSentenceSuggestions(results: Array<out SentenceSuggestionsInfo>?) {
+                handleSentenceSuggestions(expectedGeneration, results)
+            }
+        }
 
-            for (i in 0 until total) {
-                val info = ssi.getSuggestionsInfoAt(i) ?: continue
-                val attrs = info.suggestionsAttributes
-                val inDictionary = (attrs and SuggestionsInfo.RESULT_ATTR_IN_THE_DICTIONARY) != 0
-                val looksLikeTypo = (attrs and SuggestionsInfo.RESULT_ATTR_LOOKS_LIKE_TYPO) != 0
-                if (inDictionary || !looksLikeTypo) continue
+    private fun handleSentenceSuggestions(
+        expectedGeneration: Long,
+        results: Array<out SentenceSuggestionsInfo>?,
+    ) {
+        val ssi = results?.firstOrNull { it != null }
+        val requestId = synchronized(lock) {
+            if (closed || expectedGeneration != sessionGeneration) return
+            resolveRequestIdLocked(ssi)
+        } ?: return
 
-                val offset = ssi.getOffsetAt(i)
-                val length = ssi.getLengthAt(i)
-                if (length <= 0) continue
+        if (ssi == null) {
+            onResult(requestId, IntArray(0), IntArray(0), IntArray(0), emptyArray())
+            return
+        }
 
-                val rawCount = info.suggestionsCount
-                var added = 0
-                if (rawCount > 0) {
-                    val limit = rawCount.coerceAtMost(MAX_SUGGESTIONS_PER_SPAN)
-                    for (j in 0 until limit) {
-                        val candidate = info.getSuggestionAt(j)
-                        if (!candidate.isNullOrEmpty()) {
-                            flat.add(candidate)
-                            added += 1
-                        }
+        val total = ssi.suggestionsCount.coerceIn(0, MAX_SPANS)
+        val offsets = ArrayList<Int>(total)
+        val lengths = ArrayList<Int>(total)
+        val counts = ArrayList<Int>(total)
+        val flat = ArrayList<String>()
+
+        for (i in 0 until total) {
+            val info = ssi.getSuggestionsInfoAt(i) ?: continue
+            val attrs = info.suggestionsAttributes
+            val inDictionary = (attrs and SuggestionsInfo.RESULT_ATTR_IN_THE_DICTIONARY) != 0
+            val looksLikeTypo = (attrs and SuggestionsInfo.RESULT_ATTR_LOOKS_LIKE_TYPO) != 0
+            if (inDictionary || !looksLikeTypo) continue
+
+            val offset = ssi.getOffsetAt(i)
+            val length = ssi.getLengthAt(i)
+            if (length <= 0) continue
+
+            val rawCount = info.suggestionsCount
+            var added = 0
+            if (rawCount > 0) {
+                val limit = rawCount.coerceAtMost(MAX_SUGGESTIONS_PER_SPAN)
+                for (j in 0 until limit) {
+                    val candidate = info.getSuggestionAt(j)
+                    if (!candidate.isNullOrEmpty()) {
+                        flat.add(candidate)
+                        added += 1
                     }
                 }
-                offsets.add(offset)
-                lengths.add(length)
-                counts.add(added)
             }
-
-            onResult(
-                requestId,
-                offsets.toIntArray(),
-                lengths.toIntArray(),
-                counts.toIntArray(),
-                flat.toTypedArray(),
-            )
+            offsets.add(offset)
+            lengths.add(length)
+            counts.add(added)
         }
+
+        onResult(
+            requestId,
+            offsets.toIntArray(),
+            lengths.toIntArray(),
+            counts.toIntArray(),
+            flat.toTypedArray(),
+        )
     }
 
     /**
@@ -125,6 +136,8 @@ internal class RuneSpellChecker(
                 closeSessionQuietly(active)
                 if (session === active) {
                     session = null
+                    sessionGeneration += 1L
+                    pendingRequestIds.clear()
                 }
                 false
             }
@@ -146,6 +159,7 @@ internal class RuneSpellChecker(
             if (closed || nextLocale == locale) return
             locale = nextLocale
             sessionUnavailable = false
+            sessionGeneration += 1L
             pendingRequestIds.clear()
             val old = session
             session = null
@@ -172,6 +186,7 @@ internal class RuneSpellChecker(
      */
     fun releaseSession() {
         val toClose: SpellCheckerSession? = synchronized(lock) {
+            sessionGeneration += 1L
             pendingRequestIds.clear()
             val old = session
             session = null
@@ -184,6 +199,7 @@ internal class RuneSpellChecker(
     fun close() {
         val toClose: SpellCheckerSession? = synchronized(lock) {
             closed = true
+            sessionGeneration += 1L
             pendingRequestIds.clear()
             val old = session
             session = null
@@ -205,6 +221,7 @@ internal class RuneSpellChecker(
                 return existing
             }
             session = null
+            sessionGeneration += 1L
             pendingRequestIds.clear()
             closeSessionQuietly(existing)
         }
@@ -219,8 +236,9 @@ internal class RuneSpellChecker(
             return null
         }
 
+        val nextGeneration = sessionGeneration + 1L
         val created = try {
-            tsm.newSpellCheckerSession(null, locale, listener, true)
+            tsm.newSpellCheckerSession(null, locale, createListener(nextGeneration), true)
         } catch (_: Throwable) {
             null
         }
@@ -228,6 +246,7 @@ internal class RuneSpellChecker(
             sessionUnavailable = true
             return null
         }
+        sessionGeneration = nextGeneration
         session = created
         return created
     }
@@ -246,13 +265,17 @@ internal class RuneSpellChecker(
                             (cookie.toLong() and REQUEST_ID_PART_MASK)
                     val idx = pendingRequestIds.indexOf(candidate)
                     if (idx >= 0) {
-                        repeat(idx + 1) { pendingRequestIds.removeFirst() }
+                        pendingRequestIds.removeAt(idx)
                         return candidate
                     }
-                    break
+                    // Unknown, duplicate, evicted, or already-removed request ID: discard cleanly
+                    // instead of misattributing this callback to the oldest pending request.
+                    return null
                 }
             }
         }
+        // Only fall back to FIFO when the callback carries no cookie/sequence metadata at all
+        // (for example, a null or empty SentenceSuggestionsInfo for clean text).
         return pendingRequestIds.removeFirst()
     }
 
