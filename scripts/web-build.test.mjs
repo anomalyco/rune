@@ -332,3 +332,158 @@ test('generated index.html in --watch mode starts wasm without navigator.gpu', a
         rmSync(ws.dir, { recursive: true, force: true });
     }
 });
+
+test('--help works as first argument and documents --size and --size-report', () => {
+    const out = execFileSync('bash', [SCRIPT, '--help'], { encoding: 'utf8' });
+    assert.match(out, /--size\b/);
+    assert.match(out, /--size-report/);
+    assert.match(out, /--report\b/);
+    assert.match(out, /--report-json/);
+});
+
+test('--size sets release size env vars and runs wasm-opt -Oz when available without changing defaults', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const cargoEnvLog = join(ws.dir, 'cargo-env');
+        const cargoPath = join(ws.dir, 'bin', 'cargo');
+        const origCargo = readFileSync(cargoPath, 'utf8');
+        writeFileSync(
+            cargoPath,
+            origCargo.replace(
+                'printf \'%s\\n\' "$@" >>',
+                `env | grep '^CARGO_PROFILE_RELEASE_' | sort > "${cargoEnvLog}" || true\n    printf '%s\\n' "$@" >>`,
+            ),
+        );
+        chmodSync(cargoPath, 0o755);
+
+        const cleanEnv = { ...ws.env };
+        for (const k of Object.keys(cleanEnv)) {
+            if (k.startsWith('CARGO_PROFILE_RELEASE_')) delete cleanEnv[k];
+        }
+
+        // Default build: OPT_LEVEL=s, LTO=thin, PANIC unset, wasm-opt not run.
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: cleanEnv });
+        const defaultEnv = readFileSync(cargoEnvLog, 'utf8');
+        assert.match(defaultEnv, /CARGO_PROFILE_RELEASE_OPT_LEVEL=s/);
+        assert.match(defaultEnv, /CARGO_PROFILE_RELEASE_LTO=thin/);
+        assert.match(defaultEnv, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1/);
+        assert.ok(!defaultEnv.includes('CARGO_PROFILE_RELEASE_PANIC='), defaultEnv);
+
+        // --size without wasm-opt on PATH: sets z/fat/1/abort and succeeds without failing.
+        const noOptDir = join(ws.dir, 'no-opt-out');
+        const noOptEnv = {
+            ...cleanEnv,
+            PATH: `${join(ws.dir, 'bin')}:/usr/bin:/bin:${process.env.PATH ?? ''}`,
+        };
+        execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', noOptDir], { cwd: ws.dir, env: noOptEnv });
+        const sizeEnv = readFileSync(cargoEnvLog, 'utf8');
+        assert.match(sizeEnv, /CARGO_PROFILE_RELEASE_OPT_LEVEL=z/);
+        assert.match(sizeEnv, /CARGO_PROFILE_RELEASE_LTO=fat/);
+        assert.match(sizeEnv, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1/);
+        assert.match(sizeEnv, /CARGO_PROFILE_RELEASE_PANIC=abort/);
+
+        // --size with wasm-opt on PATH: invokes wasm-opt -Oz.
+        const optLog = join(ws.dir, 'wasm-opt-args');
+        const wasmOptPath = join(ws.dir, 'bin', 'wasm-opt');
+        writeFileSync(
+            wasmOptPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$@" > "${optLog}"
+out_file=
+in_file=
+while (($#)); do
+    case "$1" in
+        -o) out_file=$2; shift 2 ;;
+        -*) shift ;;
+        *) in_file=$1; shift ;;
+    esac
+done
+cp "$in_file" "$out_file"
+`,
+        );
+        chmodSync(wasmOptPath, 0o755);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], { cwd: ws.dir, env: cleanEnv });
+        const optArgs = readFileSync(optLog, 'utf8');
+        assert.match(optArgs, /^-Oz$/m);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--size-report / --report / --report-json strips shipped wasm while attributing crates from name section', async () => {
+    const { parseWasm } = await import('./wasm-size-report.mjs');
+    const ws = makeStubWorkspace();
+    try {
+        // Construct a synthetic wasm with a code section + custom "name" section and have stub wasm-bindgen emit it.
+        const encodeU32 = (n) => {
+            const out = [];
+            let v = n >>> 0;
+            do { let b = v & 0x7f; v >>>= 7; if (v) b |= 0x80; out.push(b); } while (v);
+            return out;
+        };
+        const encodeStr = (s) => { const b = [...new TextEncoder().encode(s)]; return [...encodeU32(b.length), ...b]; };
+        const encodeSec = (id, p) => [id, ...encodeU32(p.length), ...p];
+        const codePayload = [1, ...encodeU32(48), ...new Array(48).fill(0x01)];
+        const fnSub = [1, ...encodeU32(0), ...encodeStr('_ZN4rune4draw17h0123456789abcdefE')];
+        const namePayload = [...encodeStr('name'), 1, ...encodeU32(fnSub.length), ...fnSub];
+        const synthWasm = new Uint8Array([
+            0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+            ...encodeSec(10, codePayload),
+            ...encodeSec(0, namePayload),
+        ]);
+        const fixturePath = join(ws.dir, 'fixture.wasm');
+        writeFileSync(fixturePath, synthWasm);
+
+        const bindgenPath = join(ws.dir, 'bin', 'wasm-bindgen');
+        writeFileSync(
+            bindgenPath,
+            `#!/usr/bin/env bash
+set -euo pipefail
+if [[ "\${1:-}" == "--version" ]]; then echo "wasm-bindgen 0.2.129"; exit 0; fi
+out_dir=
+out_name=
+while (($#)); do
+    case "$1" in
+        --out-dir) out_dir=$2; shift 2 ;;
+        --out-name) out_name=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+mkdir -p "$out_dir"
+printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
+cp "${fixturePath}" "$out_dir/\${out_name}_bg.wasm"
+`,
+        );
+        chmodSync(bindgenPath, 0o755);
+
+        const textOut = execFileSync(
+            'bash',
+            [SCRIPT, 'demo', '--report', '--no-html', '--out', ws.out],
+            { cwd: ws.dir, env: ws.env, encoding: 'utf8' },
+        );
+        assert.match(textOut, /=== Wasm Size Report:/);
+        assert.match(textOut, /bytes raw \| .* bytes gzip/);
+        assert.match(textOut, /Top crates \(by code bytes\):/);
+        assert.match(textOut, /\brune\b/);
+
+        // Shipped wasm must have had its name section stripped, and no temp named copy remains.
+        const shipped = new Uint8Array(readFileSync(join(ws.out, 'app_bg.wasm')));
+        assert.equal(parseWasm(shipped).hasNameSection, false);
+        assert.equal(existsSync(join(ws.out, '.wasm-size-report.named.wasm')), false);
+
+        // --report-json emits pure parseable JSON on stdout.
+        const jsonOut = execFileSync(
+            'bash',
+            [SCRIPT, 'demo', '--report-json', '--no-html', '--out', ws.out],
+            { cwd: ws.dir, env: ws.env, encoding: 'utf8' },
+        );
+        const parsed = JSON.parse(jsonOut);
+        assert.equal(parsed.sizes.raw, shipped.length);
+        assert.equal(parsed.crates[0].crate, 'rune');
+        assert.equal(parsed.has_name_section, true);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});

@@ -1,0 +1,609 @@
+#!/usr/bin/env node
+// Zero-dependency WebAssembly section + name-section size analyzer for scripts/web-build.sh.
+// Works under Node.js and Bun; exports pure functions for unit tests and runs as a CLI directly.
+
+import { execFileSync } from 'node:child_process';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
+
+export const WASM_MAGIC = new Uint8Array([0x00, 0x61, 0x73, 0x6d]);
+export const WASM_VERSION = new Uint8Array([0x01, 0x00, 0x00, 0x00]);
+export const SECTION_NAMES = {
+    0: 'custom', 1: 'type', 2: 'import', 3: 'function', 4: 'table', 5: 'memory',
+    6: 'global', 7: 'export', 8: 'start', 9: 'element', 10: 'code', 11: 'data',
+    12: 'datacount', 13: 'tag',
+};
+
+const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+
+export function readVarUint32(bytes, offset, end = bytes.length) {
+    let value = 0;
+    let shift = 0;
+    let pos = offset;
+    for (let i = 0; i < 5; i++) {
+        if (pos >= end) throw new Error(`Truncated WebAssembly LEB128 at offset ${offset}`);
+        const byte = bytes[pos++];
+        if (i === 4 && (byte & 0xf0) !== 0) {
+            throw new Error(`Malformed WebAssembly LEB128 (u32 overflow) at offset ${offset}`);
+        }
+        value |= (byte & 0x7f) << shift;
+        if ((byte & 0x80) === 0) return { value: value >>> 0, nextOffset: pos };
+        shift += 7;
+    }
+    throw new Error(`Malformed WebAssembly LEB128 (>5 bytes) at offset ${offset}`);
+}
+
+function skipVarLeb(bytes, offset, end, maxBytes = 10) {
+    let pos = offset;
+    for (let i = 0; i < maxBytes; i++) {
+        if (pos >= end) throw new Error(`Truncated WebAssembly LEB128 at offset ${offset}`);
+        if ((bytes[pos++] & 0x80) === 0) return pos;
+    }
+    throw new Error(`Malformed WebAssembly LEB128 (>${maxBytes} bytes) at offset ${offset}`);
+}
+
+function validateHeader(bytes) {
+    if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected Uint8Array for WebAssembly binary');
+    if (bytes.length < 8) throw new Error(`Invalid WebAssembly binary: too short (${bytes.length} bytes)`);
+    for (let i = 0; i < 4; i++) {
+        if (bytes[i] !== WASM_MAGIC[i]) throw new Error('Invalid WebAssembly binary: bad magic header');
+    }
+    for (let i = 0; i < 4; i++) {
+        if (bytes[4 + i] !== WASM_VERSION[i]) throw new Error('Invalid WebAssembly binary: unsupported version');
+    }
+}
+
+function skipValType(bytes, offset, end) {
+    if (offset >= end) throw new Error(`Truncated WebAssembly value type at offset ${offset}`);
+    const tag = bytes[offset++];
+    // Typed reference types (0x63 ref null ht, 0x64 ref ht) carry a signed LEB128 heap type.
+    return (tag === 0x63 || tag === 0x64) ? skipVarLeb(bytes, offset, end, 5) : offset;
+}
+
+function skipLimits(bytes, offset, end) {
+    if (offset >= end) throw new Error(`Truncated WebAssembly limits at offset ${offset}`);
+    const flags = bytes[offset++];
+    const maxLeb = (flags & 0x04) !== 0 ? 10 : 5;
+    let pos = skipVarLeb(bytes, offset, end, maxLeb);
+    if ((flags & 0x01) !== 0) pos = skipVarLeb(bytes, pos, end, maxLeb);
+    return pos;
+}
+
+function parseImportSection(bytes, start, end) {
+    let { value: count, nextOffset: pos } = readVarUint32(bytes, start, end);
+    let importedFuncCount = 0;
+    for (let i = 0; i < count; i++) {
+        const modLen = readVarUint32(bytes, pos, end);
+        pos = modLen.nextOffset + modLen.value;
+        if (pos > end) throw new Error(`Truncated WebAssembly import module name at offset ${modLen.nextOffset}`);
+        const fieldLen = readVarUint32(bytes, pos, end);
+        pos = fieldLen.nextOffset + fieldLen.value;
+        if (pos >= end) throw new Error(`Truncated WebAssembly import field at offset ${fieldLen.nextOffset}`);
+        const kind = bytes[pos++];
+        if (kind === 0x00) {
+            importedFuncCount++;
+            pos = readVarUint32(bytes, pos, end).nextOffset;
+        } else if (kind === 0x01) {
+            pos = skipLimits(bytes, skipValType(bytes, pos, end), end);
+        } else if (kind === 0x02) {
+            pos = skipLimits(bytes, pos, end);
+        } else if (kind === 0x03) {
+            pos = skipValType(bytes, pos, end);
+            if (pos >= end) throw new Error(`Truncated WebAssembly global mutability at offset ${pos}`);
+            pos++;
+        } else if (kind === 0x04) {
+            if (pos >= end) throw new Error(`Truncated WebAssembly tag attribute at offset ${pos}`);
+            pos = readVarUint32(bytes, pos + 1, end).nextOffset;
+        } else {
+            throw new Error(`Unknown WebAssembly import kind 0x${kind.toString(16)} at offset ${pos - 1}`);
+        }
+    }
+    return importedFuncCount;
+}
+
+function parseCodeSection(bytes, start, end) {
+    const { value: count, nextOffset } = readVarUint32(bytes, start, end);
+    let pos = nextOffset;
+    const bodies = [];
+    for (let i = 0; i < count; i++) {
+        const entryStart = pos;
+        const { value: bodySize, nextOffset: bodyStart } = readVarUint32(bytes, pos, end);
+        const bodyEnd = bodyStart + bodySize;
+        if (bodyEnd > end) throw new Error(`Truncated WebAssembly code body ${i} at offset ${entryStart}`);
+        bodies.push({ localIndex: i, bodyOffset: bodyStart, bodySize, totalSize: bodyEnd - entryStart });
+        pos = bodyEnd;
+    }
+    return bodies;
+}
+
+function parseNameSection(bytes, start, end) {
+    const funcNames = new Map();
+    let pos = start;
+    while (pos < end) {
+        const subId = bytes[pos++];
+        const { value: subSize, nextOffset: subStart } = readVarUint32(bytes, pos, end);
+        const subEnd = subStart + subSize;
+        if (subEnd > end) throw new Error(`Truncated WebAssembly name subsection ${subId} at offset ${pos - 1}`);
+        if (subId === 1) {
+            const { value: count, nextOffset } = readVarUint32(bytes, subStart, subEnd);
+            let cur = nextOffset;
+            for (let i = 0; i < count; i++) {
+                const idx = readVarUint32(bytes, cur, subEnd);
+                const len = readVarUint32(bytes, idx.nextOffset, subEnd);
+                const nameEnd = len.nextOffset + len.value;
+                if (nameEnd > subEnd) throw new Error(`Truncated WebAssembly function name at offset ${len.nextOffset}`);
+                funcNames.set(idx.value, utf8Decoder.decode(bytes.subarray(len.nextOffset, nameEnd)));
+                cur = nameEnd;
+            }
+        }
+        pos = subEnd;
+    }
+    return funcNames;
+}
+
+const LEGACY_ESCAPES = [
+    ['$SP$', '@'], ['$BP$', '*'], ['$RF$', '&'], ['$LT$', '<'],
+    ['$GT$', '>'], ['$LP$', '('], ['$RP$', ')'], ['$C$', ','],
+];
+
+function decodeLegacyComponent(raw) {
+    let s = raw.startsWith('_$') ? raw.slice(1) : raw;
+    for (const [esc, ch] of LEGACY_ESCAPES) {
+        if (s.includes(esc)) s = s.replaceAll(esc, ch);
+    }
+    s = s.replace(/\$u([0-9a-fA-F]{2,6})\$/g, (m, hex) => {
+        const cp = Number.parseInt(hex, 16);
+        return Number.isFinite(cp) && cp <= 0x10ffff ? String.fromCodePoint(cp) : m;
+    });
+    return s.replaceAll('..', '::');
+}
+
+function demangleLegacyRust(raw) {
+    const start = raw.startsWith('_ZN') ? 3 : raw.startsWith('ZN') ? 2 : -1;
+    if (start < 0 || !raw.endsWith('E')) return null;
+    let pos = start;
+    const end = raw.length - 1;
+    const parts = [];
+    while (pos < end) {
+        const lenStart = pos;
+        while (pos < end && raw.charCodeAt(pos) >= 48 && raw.charCodeAt(pos) <= 57) pos++;
+        if (pos === lenStart) return null;
+        const len = Number.parseInt(raw.slice(lenStart, pos), 10);
+        if (!Number.isFinite(len) || pos + len > end) return null;
+        parts.push(decodeLegacyComponent(raw.slice(pos, pos + len)));
+        pos += len;
+    }
+    if (parts.length === 0) return null;
+    if (/^h[0-9a-f]{16}$/.test(parts[parts.length - 1])) parts.pop();
+    return parts.join('::');
+}
+
+function readV0Base62(s, pos) {
+    if (pos >= s.length) return null;
+    if (s[pos] === '_') return { value: 0, next: pos + 1 };
+    let val = 0;
+    let cur = pos;
+    while (cur < s.length && s[cur] !== '_') {
+        const code = s.charCodeAt(cur);
+        let digit;
+        if (code >= 48 && code <= 57) digit = code - 48;
+        else if (code >= 97 && code <= 122) digit = 10 + (code - 97);
+        else if (code >= 65 && code <= 90) digit = 36 + (code - 65);
+        else return null;
+        val = val * 62 + digit;
+        cur++;
+    }
+    return (cur < s.length && s[cur] === '_') ? { value: val + 1, next: cur + 1 } : null;
+}
+
+function readV0Ident(s, pos) {
+    let cur = pos;
+    if (s[cur] === 's') {
+        const dis = readV0Base62(s, cur + 1);
+        if (!dis) return null;
+        cur = dis.next;
+    }
+    if (s[cur] === 'u') cur++;
+    const lenStart = cur;
+    while (cur < s.length && s.charCodeAt(cur) >= 48 && s.charCodeAt(cur) <= 57) cur++;
+    if (cur === lenStart) return null;
+    const len = Number.parseInt(s.slice(lenStart, cur), 10);
+    if (s[cur] === '_') cur++;
+    if (!Number.isFinite(len) || cur + len > s.length) return null;
+    return { text: s.slice(cur, cur + len), next: cur + len };
+}
+
+function demangleV0Rust(raw) {
+    if (!raw.startsWith('_R')) return null;
+    const body = raw.slice(2);
+    if (body.length === 0 || (body.charCodeAt(0) >= 48 && body.charCodeAt(0) <= 57)) return null;
+
+    function parsePath(pos, depth) {
+        if (depth > 32 || pos >= body.length) return null;
+        const tag = body[pos++];
+        if (tag === 'C') {
+            const id = readV0Ident(body, pos);
+            return id ? { text: id.text, next: id.next } : null;
+        }
+        if (tag === 'N') {
+            if (pos >= body.length) return null;
+            const ns = body[pos++];
+            const parent = parsePath(pos, depth + 1);
+            if (!parent) return null;
+            const id = readV0Ident(body, parent.next);
+            if (!id) return null;
+            const leaf = ns === 'C' ? '{closure}' : ns === 'S' ? `{shim:${id.text}}` : id.text;
+            return { text: leaf ? `${parent.text}::${leaf}` : parent.text, next: id.next };
+        }
+        if (tag === 'I' || tag === 'M') {
+            const inner = parsePath(pos, depth + 1);
+            return inner ? { text: inner.text, next: inner.next } : null;
+        }
+        if (tag === 'B') {
+            const ref = readV0Base62(body, pos);
+            if (!ref || ref.value >= pos - 1) return null;
+            const target = parsePath(ref.value, depth + 1);
+            return target ? { text: target.text, next: ref.next } : null;
+        }
+        return null;
+    }
+
+    const parsed = parsePath(0, 0);
+    if (parsed && parsed.text) return parsed.text;
+
+    const crateMatch = body.match(/C(?:s[0-9a-zA-Z]*_)?(?:u)?(\d+)_?([A-Za-z_][A-Za-z0-9_]*)/);
+    if (crateMatch) {
+        const len = Number.parseInt(crateMatch[1], 10);
+        const ident = crateMatch[2].slice(0, len);
+        if (ident.length === len) return `${ident}::${raw}`;
+    }
+    return null;
+}
+
+export function demangleRustSymbol(raw) {
+    if (!raw) return '<unnamed>';
+    return demangleLegacyRust(raw) ?? demangleV0Rust(raw) ?? raw.replace(/::h[0-9a-f]{16}$/, '');
+}
+
+function firstCrateFromTypeExpr(expr) {
+    const cleaned = expr
+        .trim()
+        .replace(/^(?:&(?:'[a-zA-Z0-9_]+\s+)?(?:mut\s+)?|\*(?:const|mut)\s+|dyn\s+|impl\s+|[\[(])+/, '')
+        .trim();
+    const match = cleaned.match(/^([A-Za-z_][A-Za-z0-9_]*)::/);
+    return match ? match[1] : null;
+}
+
+export function extractCrateName(symbol) {
+    if (!symbol || symbol === '<unnamed>') return '<unnamed>';
+    const name = demangleRustSymbol(symbol);
+
+    if (name.startsWith('<')) {
+        let depth = 0;
+        let closeIdx = -1;
+        let topAsIdx = -1;
+        for (let i = 0; i < name.length; i++) {
+            const ch = name[i];
+            if (ch === '<') depth++;
+            else if (ch === '>') {
+                depth--;
+                if (depth === 0) { closeIdx = i; break; }
+            } else if (depth === 1 && name.startsWith(' as ', i)) {
+                topAsIdx = i;
+            }
+        }
+        if (closeIdx > 1) {
+            const inside = name.slice(1, closeIdx);
+            if (topAsIdx > 1) {
+                const lhs = firstCrateFromTypeExpr(inside.slice(0, topAsIdx - 1));
+                if (lhs) return lhs;
+                const rhs = firstCrateFromTypeExpr(inside.slice(topAsIdx + 3));
+                if (rhs) return rhs;
+            } else {
+                const lhs = firstCrateFromTypeExpr(inside);
+                if (lhs) return lhs;
+            }
+        }
+    }
+
+    const pathMatch = name.match(/^([A-Za-z_][A-Za-z0-9_]*)::/);
+    if (pathMatch) return pathMatch[1];
+    if (name.startsWith('__wbindgen_') || name.startsWith('__wbg_') || name.startsWith('wasm_bindgen')) {
+        return 'wasm_bindgen';
+    }
+    if (
+        name.startsWith('__')
+        || name === 'memcpy' || name === 'memset' || name === 'memmove'
+        || name === 'memcmp' || name === 'rust_eh_personality'
+    ) {
+        return '<runtime>';
+    }
+    return '<extern>';
+}
+
+export function parseWasm(bytes) {
+    validateHeader(bytes);
+    const sections = [];
+    let importedFuncCount = 0;
+    let codeBodies = [];
+    let funcNames = new Map();
+    let hasNameSection = false;
+    let dataBytes = 0;
+    let codeBytes = 0;
+
+    let pos = 8;
+    while (pos < bytes.length) {
+        const sectionStart = pos;
+        const id = bytes[pos++];
+        const { value: payloadBytes, nextOffset: payloadStart } = readVarUint32(bytes, pos, bytes.length);
+        const payloadEnd = payloadStart + payloadBytes;
+        if (payloadEnd > bytes.length) {
+            throw new Error(`Truncated WebAssembly section ${id} at offset ${sectionStart}`);
+        }
+        const totalBytes = payloadEnd - sectionStart;
+        let customName = null;
+
+        if (id === 0) {
+            const nameLen = readVarUint32(bytes, payloadStart, payloadEnd);
+            const nameEnd = nameLen.nextOffset + nameLen.value;
+            if (nameEnd > payloadEnd) {
+                throw new Error(`Truncated WebAssembly custom section name at offset ${payloadStart}`);
+            }
+            customName = utf8Decoder.decode(bytes.subarray(nameLen.nextOffset, nameEnd));
+            if (customName === 'name') {
+                hasNameSection = true;
+                funcNames = parseNameSection(bytes, nameEnd, payloadEnd);
+            }
+        } else if (id === 2) {
+            importedFuncCount = parseImportSection(bytes, payloadStart, payloadEnd);
+        } else if (id === 10) {
+            codeBytes += totalBytes;
+            codeBodies = parseCodeSection(bytes, payloadStart, payloadEnd);
+        } else if (id === 11) {
+            dataBytes += totalBytes;
+        }
+
+        sections.push({
+            id,
+            name: customName !== null ? `custom:${customName}` : (SECTION_NAMES[id] ?? `section_${id}`),
+            customName,
+            offset: sectionStart,
+            headerBytes: payloadStart - sectionStart,
+            payloadBytes,
+            totalBytes,
+        });
+        pos = payloadEnd;
+    }
+
+    const functions = codeBodies.map((body) => {
+        const index = importedFuncCount + body.localIndex;
+        const rawName = funcNames.get(index) ?? null;
+        const name = rawName ? demangleRustSymbol(rawName) : `<unnamed#${index}>`;
+        return {
+            index,
+            bodyOffset: body.bodyOffset,
+            bodySize: body.bodySize,
+            totalSize: body.totalSize,
+            rawName,
+            name,
+            crate: rawName ? extractCrateName(name) : '<unnamed>',
+        };
+    });
+
+    return { byteLength: bytes.length, sections, importedFuncCount, functions, dataBytes, codeBytes, hasNameSection };
+}
+
+export function stripNameSection(bytes) {
+    validateHeader(bytes);
+    const chunks = [bytes.subarray(0, 8)];
+    let pos = 8;
+    let totalLen = 8;
+    while (pos < bytes.length) {
+        const sectionStart = pos;
+        const id = bytes[pos++];
+        const { value: payloadBytes, nextOffset: payloadStart } = readVarUint32(bytes, pos, bytes.length);
+        const payloadEnd = payloadStart + payloadBytes;
+        if (payloadEnd > bytes.length) {
+            throw new Error(`Truncated WebAssembly section ${id} at offset ${sectionStart}`);
+        }
+        let drop = false;
+        if (id === 0) {
+            const nameLen = readVarUint32(bytes, payloadStart, payloadEnd);
+            const nameEnd = nameLen.nextOffset + nameLen.value;
+            if (nameEnd > payloadEnd) {
+                throw new Error(`Truncated WebAssembly custom section name at offset ${payloadStart}`);
+            }
+            if (utf8Decoder.decode(bytes.subarray(nameLen.nextOffset, nameEnd)) === 'name') drop = true;
+        }
+        if (!drop) {
+            const slice = bytes.subarray(sectionStart, payloadEnd);
+            chunks.push(slice);
+            totalLen += slice.length;
+        }
+        pos = payloadEnd;
+    }
+    const out = new Uint8Array(totalLen);
+    let writePos = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, writePos);
+        writePos += chunk.length;
+    }
+    return out;
+}
+
+export function analyzeWasm(shippedBytes, namedBytes = shippedBytes, options = {}) {
+    const topCratesLimit = options.topCrates ?? 20;
+    const topFuncsLimit = options.topFuncs ?? 15;
+    const shipped = parseWasm(shippedBytes);
+    const named = namedBytes === shippedBytes ? shipped : parseWasm(namedBytes);
+
+    const gzipBytes = gzipSync(shippedBytes, { level: 9 }).length;
+    let brotliBytes = null;
+    try {
+        brotliBytes = brotliCompressSync(shippedBytes, {
+            params: { [zlibConstants.BROTLI_PARAM_QUALITY]: options.brotliQuality ?? 11 },
+        }).length;
+    } catch {
+        brotliBytes = null;
+    }
+
+    const sectionMap = new Map();
+    for (const sec of shipped.sections) {
+        const prev = sectionMap.get(sec.name);
+        if (prev) prev.bytes += sec.totalBytes;
+        else sectionMap.set(sec.name, { id: sec.id, name: sec.name, bytes: sec.totalBytes });
+    }
+    const sections = [...sectionMap.values()]
+        .sort((a, b) => b.bytes - a.bytes)
+        .map((s) => ({ ...s, share: shipped.byteLength > 0 ? s.bytes / shipped.byteLength : 0 }));
+
+    const crateMap = new Map();
+    let totalFuncCodeBytes = 0;
+    let namedFuncCount = 0;
+    for (const fn of named.functions) {
+        totalFuncCodeBytes += fn.totalSize;
+        if (fn.rawName !== null) namedFuncCount++;
+        const prev = crateMap.get(fn.crate);
+        if (prev) { prev.bytes += fn.totalSize; prev.functions += 1; }
+        else crateMap.set(fn.crate, { crate: fn.crate, bytes: fn.totalSize, functions: 1 });
+    }
+
+    const allCrates = [...crateMap.values()]
+        .sort((a, b) => b.bytes - a.bytes || a.crate.localeCompare(b.crate))
+        .map((c) => ({ ...c, share: totalFuncCodeBytes > 0 ? c.bytes / totalFuncCodeBytes : 0 }));
+
+    const topFunctions = [...named.functions]
+        .sort((a, b) => b.totalSize - a.totalSize || a.index - b.index)
+        .slice(0, topFuncsLimit)
+        .map((fn) => ({
+            index: fn.index, name: fn.name, crate: fn.crate, bytes: fn.totalSize,
+            share: totalFuncCodeBytes > 0 ? fn.totalSize / totalFuncCodeBytes : 0,
+        }));
+
+    return {
+        file: options.file ?? 'app_bg.wasm',
+        sizes: { raw: shipped.byteLength, gzip: gzipBytes, brotli: brotliBytes },
+        data_bytes: shipped.dataBytes,
+        code_bytes: shipped.codeBytes,
+        function_code_bytes: totalFuncCodeBytes,
+        function_count: named.functions.length,
+        imported_function_count: named.importedFuncCount,
+        named_function_count: namedFuncCount,
+        has_name_section: named.hasNameSection,
+        sections,
+        crates: allCrates.slice(0, topCratesLimit),
+        total_crates: allCrates.length,
+        other_crates_bytes: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.bytes, 0),
+        other_crates_functions: allCrates.slice(topCratesLimit).reduce((acc, c) => acc + c.functions, 0),
+        top_functions: topFunctions,
+    };
+}
+
+const fmtInt = (n) => n.toLocaleString('en-US');
+const fmtPct = (share) => `${(share * 100).toFixed(1)}%`;
+
+export function formatTextReport(report, options = {}) {
+    const lines = [];
+    const brotliPart = report.sizes.brotli !== null ? `${fmtInt(report.sizes.brotli)} bytes brotli` : 'brotli n/a';
+    const dataShare = report.sizes.raw > 0 ? report.data_bytes / report.sizes.raw : 0;
+    const codeShare = report.sizes.raw > 0 ? report.code_bytes / report.sizes.raw : 0;
+    lines.push(`=== Wasm Size Report: ${report.file} ===`);
+    lines.push(`Total:  ${fmtInt(report.sizes.raw)} bytes raw | ${fmtInt(report.sizes.gzip)} bytes gzip | ${brotliPart}`);
+    lines.push(`Data:   ${fmtInt(report.data_bytes)} bytes (${fmtPct(dataShare)} of raw)`);
+    lines.push(`Code:   ${fmtInt(report.code_bytes)} bytes (${fmtPct(codeShare)} of raw, ${fmtInt(report.function_count)} functions)`);
+
+    if (report.sections.length > 0) {
+        lines.push('', 'Sections:', `  ${'Section'.padEnd(22)} ${'Bytes'.padStart(12)} ${'Share'.padStart(7)}`);
+        for (const sec of report.sections) {
+            lines.push(`  ${sec.name.padEnd(22)} ${fmtInt(sec.bytes).padStart(12)} ${fmtPct(sec.share).padStart(7)}`);
+        }
+    }
+
+    if (report.crates.length > 0) {
+        lines.push('', 'Top crates (by code bytes):', `  ${'Crate'.padEnd(28)} ${'Bytes'.padStart(12)} ${'Share'.padStart(7)} ${'Funcs'.padStart(7)}`);
+        for (const c of report.crates) {
+            lines.push(`  ${c.crate.padEnd(28)} ${fmtInt(c.bytes).padStart(12)} ${fmtPct(c.share).padStart(7)} ${fmtInt(c.functions).padStart(7)}`);
+        }
+        const remaining = report.total_crates - report.crates.length;
+        if (remaining > 0) {
+            const otherShare = report.function_code_bytes > 0 ? report.other_crates_bytes / report.function_code_bytes : 0;
+            lines.push(`  ${`(${remaining} other crates)`.padEnd(28)} ${fmtInt(report.other_crates_bytes).padStart(12)} ${fmtPct(otherShare).padStart(7)} ${fmtInt(report.other_crates_functions).padStart(7)}`);
+        }
+        if (!report.has_name_section && report.function_count > 0) {
+            lines.push('  (no wasm name section present; pass --names or inspect an unstripped wasm for crate breakdown)');
+        }
+    }
+
+    const twiggy = options.twiggy ?? null;
+    if (twiggy && (twiggy.top || twiggy.dominators)) {
+        if (twiggy.top) lines.push('', 'Twiggy top (shallow size):', twiggy.top.trimEnd());
+        if (twiggy.dominators) lines.push('', 'Twiggy dominators (retained size):', twiggy.dominators.trimEnd());
+    } else if (report.top_functions.length > 0) {
+        lines.push('', 'Top functions (by code bytes):', `  ${'Bytes'.padStart(10)} ${'Share'.padStart(7)}  Function`);
+        for (const fn of report.top_functions) {
+            lines.push(`  ${fmtInt(fn.bytes).padStart(10)} ${fmtPct(fn.share).padStart(7)}  ${fn.name}`);
+        }
+    }
+    return lines.join('\n');
+}
+
+function tryRunTwiggy(wasmPath, topN = 15) {
+    try {
+        const opts = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 };
+        return {
+            top: execFileSync('twiggy', ['top', '-n', String(topN), wasmPath], opts),
+            dominators: execFileSync('twiggy', ['dominators', '-n', String(topN), wasmPath], opts),
+        };
+    } catch {
+        return null;
+    }
+}
+
+function runCli(argv) {
+    let stripIn = null, stripOut = null, wasmPath = null, namedPath = null;
+    let json = false, topN = 20, useTwiggy = true;
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === '--strip-name') { stripIn = argv[++i]; stripOut = argv[++i]; }
+        else if (arg === '--wasm') wasmPath = argv[++i];
+        else if (arg === '--named') namedPath = argv[++i];
+        else if (arg === '--json') json = true;
+        else if (arg === '--top') topN = Math.max(1, Number.parseInt(argv[++i], 10) || 20);
+        else if (arg === '--no-twiggy') useTwiggy = false;
+        else { console.error(`unknown option: ${arg}`); process.exit(2); }
+    }
+
+    if (stripIn && stripOut) {
+        writeFileSync(stripOut, stripNameSection(new Uint8Array(readFileSync(stripIn))));
+        return;
+    }
+    if (!wasmPath) {
+        console.error('usage: wasm-size-report.mjs --wasm FILE [--named FILE] [--json] [--top N]');
+        process.exit(2);
+    }
+
+    const shippedBytes = new Uint8Array(readFileSync(wasmPath));
+    const effectiveNamedPath = namedPath || wasmPath;
+    const namedBytes = effectiveNamedPath === wasmPath ? shippedBytes : new Uint8Array(readFileSync(effectiveNamedPath));
+    const report = analyzeWasm(shippedBytes, namedBytes, { file: wasmPath, topCrates: topN, topFuncs: Math.min(topN, 15) });
+    const twiggy = useTwiggy ? tryRunTwiggy(effectiveNamedPath, Math.min(topN, 15)) : null;
+
+    if (json) {
+        process.stdout.write(`${JSON.stringify(twiggy ? { ...report, twiggy } : report, null, 2)}\n`);
+    } else {
+        process.stdout.write(`${formatTextReport(report, { twiggy })}\n`);
+    }
+}
+
+function isMainModule() {
+    if (!process.argv[1]) return false;
+    const a = resolve(process.argv[1]);
+    const b = resolve(fileURLToPath(import.meta.url));
+    return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+if (isMainModule()) {
+    runCli(process.argv.slice(2));
+}

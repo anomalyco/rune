@@ -1,12 +1,43 @@
 #!/usr/bin/env bash
 # Run from the app's Cargo workspace. Produces a static, HTTPS-hostable folder.
 set -euo pipefail
-usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--dev] [--watch] [--no-html] [--names]"
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+usage="usage: web-build.sh PACKAGE [--example NAME] [--features LIST] [--no-default-features] [--out DIR] [--opt] [--size] [--size-report|--report] [--report-json] [--dev] [--watch] [--no-html] [--names]"
+print_help() {
+    cat <<EOF
+$usage
+
+Options:
+  --example NAME         Build Cargo example NAME instead of the default cdylib/bin target
+  --features LIST        Pass --features LIST to cargo build
+  --no-default-features  Pass --no-default-features to cargo build
+  --out DIR              Output directory (default: target/web)
+  --opt                  Run wasm-opt -Oz (requires binaryen's wasm-opt on PATH)
+  --size                 Size-optimized release preset: opt-level=z, fat LTO,
+                         codegen-units=1, panic=abort, plus wasm-opt -Oz when available
+  --size-report, --report
+                         Print per-section and per-crate wasm byte breakdown (raw, gzip,
+                         and brotli), using twiggy when installed or the built-in parser
+  --report-json          Emit the size report as JSON (implies --size-report)
+  --dev                  Fast unoptimized debug build (skips --opt and --size)
+  --watch                Rebuild on workspace file changes and reload the page
+  --no-html              Do not generate or update index.html
+  --names                Keep the wasm function-name section in release builds
+  -h, --help             Show this help message
+EOF
+}
+if [[ ${1:-} == -h || ${1:-} == --help ]]; then
+    print_help
+    exit 0
+fi
 package=${1:?$usage}
 shift
 example=
 out=target/web
 opt=false
+size=false
+size_report=false
+report_format=text
 dev=false
 watch=false
 html=true
@@ -21,11 +52,14 @@ while (($#)); do
         --no-default-features) features+=(--no-default-features); shift ;;
         --out) out=${2:?--out needs a directory}; shift 2 ;;
         --opt) opt=true; shift ;;
+        --size) size=true; shift ;;
+        --size-report|--report|--size-report=text|--report=text) size_report=true; shift ;;
+        --size-report=json|--report=json|--report-json) size_report=true; report_format=json; shift ;;
         --dev) dev=true; shift ;;
         --watch) watch=true; shift ;;
         --no-html) html=false; shift ;;
         --names) names=true; shift ;;
-        -h|--help) echo "$usage"; exit 0 ;;
+        -h|--help) print_help; exit 0 ;;
         *) echo "unknown option: $1" >&2; echo "$usage" >&2; exit 2 ;;
     esac
 done
@@ -73,13 +107,26 @@ while todo:
 print("\n".join(sorted(seen - {sys.argv[1]})))
 ' "$package" <<< "$meta")
     opt=false
+    if $size; then
+        echo "note: --size ignored with --dev" >&2
+        size=false
+    fi
 else
     profile=release
     build=(--release)
-    # Defaults for size; set any of these to override, e.g. CARGO_PROFILE_RELEASE_LTO=fat for a smaller, slower build.
-    export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
-        CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-        CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    if $size; then
+        # Size-optimized release preset: smallest wasm at the cost of slower LTO/codegen.
+        export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-z} \
+            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat} \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
+            CARGO_PROFILE_RELEASE_PANIC=${CARGO_PROFILE_RELEASE_PANIC:-abort} \
+            CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    else
+        # Defaults for size; set any of these to override, e.g. CARGO_PROFILE_RELEASE_LTO=fat for a smaller, slower build.
+        export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
+            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+            CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+    fi
     # Panic messages carry source paths; keep the builder's home folder out of a wasm meant for the public.
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
     export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
@@ -455,6 +502,29 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+strip_wasm_name_section() {
+    local src=$1 dst=$2 helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        node "$helper" --strip-name "$src" "$dst"
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        bun "$helper" --strip-name "$src" "$dst"
+    else
+        python3 "$py_helper" --strip-name "$src" "$dst"
+    fi
+}
+
+run_size_report() {
+    local shipped=$1 named=$2 fmt=$3 helper="$script_dir/wasm-size-report.mjs" py_helper="$script_dir/wasm-size-report.py"
+    local args=(--wasm "$shipped" --named "$named")
+    [[ $fmt == json ]] && args+=(--json)
+    if [[ -f $helper ]] && command -v node >/dev/null 2>&1; then
+        node "$helper" "${args[@]}"
+    elif [[ -f $helper ]] && command -v bun >/dev/null 2>&1; then
+        bun "$helper" "${args[@]}"
+    else
+        python3 "$py_helper" "${args[@]}"
+    fi
+}
 build_once() {
     local start=$SECONDS
     "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
@@ -467,21 +537,41 @@ build_once() {
     local next="$out/.next"
     rm -rf "$next"
     mkdir -p "$next"
+    local run_wasm_opt=false
+    if $opt; then
+        run_wasm_opt=true
+    elif $size; then
+        if command -v wasm-opt >/dev/null 2>&1; then
+            run_wasm_opt=true
+        else
+            echo "note: wasm-opt not found; skipping -Oz pass (install binaryen for smaller output)" >&2
+        fi
+    fi
     # A release build drops the function-name section (over 40% of an unoptimized wasm); a `--dev`
     # build, or `--names` for profiling, keeps it so panics and profiles name their functions.
+    # `--size-report` keeps the name section on a temporary copy so the shipped wasm stays stripped.
+    local keep_names=false need_named_copy=false
+    ($dev || $names) && keep_names=true
+    ($size_report && ! $keep_names) && need_named_copy=true
     local bindgen=(--target web --out-dir "$next" --out-name app)
-    $dev || $names || bindgen+=(--remove-name-section)
+    ($keep_names || $need_named_copy) || bindgen+=(--remove-name-section)
     wasm-bindgen "${bindgen[@]}" "$artifact" || return 1
-    if $opt; then
+    if $run_wasm_opt; then
         local keep=()
-        $names && keep=(-g)
+        ($keep_names || $need_named_copy) && keep=(-g)
         wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
             "$next/app_bg.wasm" -o "$next/app_bg.opt.wasm" || return 1
         mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
     fi
-    copy_inter_faces "${artifact%.wasm}.d" "$next" || return 1
-    copy_math_assets "${artifact%.wasm}.d" "$next" || return 1
-    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || return 1
+    local report_named=""
+    if $need_named_copy; then
+        report_named="$out/.wasm-size-report.named.wasm"
+        cp "$next/app_bg.wasm" "$report_named"
+        strip_wasm_name_section "$report_named" "$next/app_bg.wasm" || { rm -f "$report_named"; return 1; }
+    fi
+    copy_inter_faces "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
+    copy_math_assets "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
+    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then
@@ -521,8 +611,20 @@ JS
     else
         rm -f "$out/reload.js" "$out/.stamp"
     fi
-    $dev || python3 -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
-    echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+    if $size_report; then
+        local report_src="${report_named:-$out/app_bg.wasm}" report_rc=0
+        run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" || report_rc=$?
+        [[ -n $report_named ]] && rm -f "$report_named"
+        (( report_rc == 0 )) || return "$report_rc"
+        if [[ $report_format == json ]]; then
+            echo "Built $profile in $((SECONDS - start)) s. Static folder: $out" >&2
+        else
+            echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+        fi
+    else
+        $dev || python3 -c 'import gzip,pathlib,sys; p=pathlib.Path(sys.argv[1]); b=p.read_bytes(); print(f"{p}: {len(b):,} bytes raw, {len(gzip.compress(b,mtime=0)):,} bytes gzip")' "$out/app_bg.wasm"
+        echo "Built $profile in $((SECONDS - start)) s. Static folder: $out"
+    fi
 }
 
 if ! $watch; then
