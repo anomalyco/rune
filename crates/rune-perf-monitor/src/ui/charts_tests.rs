@@ -318,4 +318,58 @@ fn live_bar_charts_keep_constant_gpu_instance_count_and_match_static_bars() {
             assert_eq!(a.params, b.params, "{kind:?}: params mismatch");
         }
     }
+
+    // Effective alpha <= 0.0005 under a 0.5-opacity ancestor (0.0008 * 0.5 == 0.0004) must still
+    // preserve constant GPU instance arity via `Shape::with_fixed_arity()`.
+    struct FadedAllocHarness {
+        theme: PerfTheme,
+        rev: Rc<Cell<u64>>,
+        ring: Rc<RefCell<LiveRing>>,
+    }
+    fn faded_alloc_view(st: &FadedAllocHarness, _: &mut Cx<FadedAllocHarness>) -> El {
+        let theme = st.theme;
+        let ring = Rc::clone(&st.ring);
+        el().size(120.0, 20.0).opacity(0.5).child(
+            el().key("faded-alloc").size(120.0, 20.0).shape_with_rev(
+                Rc::clone(&st.rev),
+                move |size, scale, shape| {
+                    build_live_shape(
+                        PerfChartKind::Alloc,
+                        &ring.borrow(),
+                        5.0,
+                        16.0,
+                        &theme,
+                        size,
+                        scale,
+                        &ChartOpts::default(),
+                        shape,
+                    )
+                },
+            ),
+        )
+    }
+    let mut faded_theme = PerfTheme::dark();
+    faded_theme.chart_alloc.a = 0.0008;
+    let faded_rev = Rc::new(Cell::new(0u64));
+    let faded_ring = Rc::new(RefCell::new(make_ring(0)));
+    let mut faded_rt = Runtime::new(
+        FadedAllocHarness {
+            theme: faded_theme,
+            rev: Rc::clone(&faded_rev),
+            ring: Rc::clone(&faded_ring),
+        },
+        faded_alloc_view,
+        (120.0, 20.0),
+        Env::new(true, 1.0),
+    );
+    faded_rt.frame(0.0);
+    let faded_empty_count = faded_rt.instances().len();
+    *faded_ring.borrow_mut() = make_ring(4);
+    faded_rev.set(1);
+    faded_rt.frame(1.0 / 60.0);
+    assert_eq!(
+        faded_rt.instances().len(),
+        faded_empty_count,
+        "ancestor-opacity-culled live bars must still emit fixed-arity hidden placeholders"
+    );
 }

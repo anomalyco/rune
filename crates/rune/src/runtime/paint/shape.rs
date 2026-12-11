@@ -73,6 +73,19 @@ pub(in crate::runtime) fn push_shape(
             None => q,
         }
     };
+    let fixed = shape.fixed_arity;
+    let push_hidden = |out: &mut Vec<Instance>| {
+        out.push(Instance {
+            rect: [origin[0], origin[1], 0.0, 0.0],
+            radii: [0.0; 4],
+            fill: [0.0; 4],
+            border: [0.0; 4],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            uv: [0.0; 4],
+            clip: [0.0; 4],
+            fade: [0; 4],
+        });
+    };
     for op in &shape.ops {
         match op {
             Op::Stroke { points, closed, width, cap, color } => {
@@ -94,6 +107,7 @@ pub(in crate::runtime) fn push_shape(
             Op::Segment { a, b, width, cap, color } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 {
+                    if fixed { push_hidden(out); }
                     continue;
                 }
                 let pts = [*a, *b];
@@ -104,18 +118,7 @@ pub(in crate::runtime) fn push_shape(
                     push_expanded_stroke(out, &pts, false, *width, &style, origin, k, stroke_k_px, quantize, turn_sc, fill, clip, fade);
                 }
             }
-            Op::Hidden => {
-                out.push(Instance {
-                    rect: [origin[0], origin[1], 0.0, 0.0],
-                    radii: [0.0; 4],
-                    fill: [0.0; 4],
-                    border: [0.0; 4],
-                    params: [0.0, KIND_RECT, 0.0, 1.0],
-                    uv: [0.0; 4],
-                    clip: [0.0; 4],
-                    fade: [0; 4],
-                });
-            }
+            Op::Hidden => push_hidden(out),
             Op::StrokeStyled { points, closed, width, style, color } => {
                 let fill = premul(*color, opacity, srgb);
                 if fill[3] <= 0.0005 || !width.is_finite() || *width <= 0.0 || points.len() < 2 {
@@ -214,11 +217,9 @@ pub(in crate::runtime) fn push_shape(
             }
             Op::Rect { rect, radii, color } => {
                 let fill = premul(*color, opacity, srgb);
-                if fill[3] <= 0.0005 {
-                    continue;
-                }
                 let [_, _, rw, rh] = *rect;
-                if rw <= 0.0 || rh <= 0.0 {
+                if fill[3] <= 0.0005 || rw <= 0.0 || rh <= 0.0 {
+                    if fixed { push_hidden(out); }
                     continue;
                 }
                 if direct_turn.is_some() {
@@ -230,6 +231,7 @@ pub(in crate::runtime) fn push_shape(
                 let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
                 let (bw, bh) = (x1 - x0, y1 - y0);
                 if bw <= 0.0 || bh <= 0.0 {
+                    if fixed { push_hidden(out); }
                     continue;
                 }
                 out.push(Instance {
@@ -264,18 +266,22 @@ pub(in crate::runtime) fn push_shape(
             Op::RectGradient { rect, radii, gradient } => {
                 let [_, _, rw, rh] = *rect;
                 if rw <= 0.0 || rh <= 0.0 || gradient.is_empty() {
+                    if fixed { push_hidden(out); }
                     continue;
                 }
                 if direct_turn.is_none() {
                     let [x0, y0, x1, y1] = resolve_rect_edges(rect, origin, k, rect_snap);
                     let (bw, bh) = (x1 - x0, y1 - y0);
                     if bw <= 0.0 || bh <= 0.0 {
+                        if fixed { push_hidden(out); }
                         continue;
                     }
                     let radii_px = radii.map(|r| r * k_px);
+                    let before = out.len();
                     if gradient::try_push_rect_gradient(
                         out, [x0, y0, bw, bh], radii_px, origin, k, gradient, opacity, srgb, clip, fade,
                     ) {
+                        if fixed && out.len() == before { push_hidden(out); }
                         continue;
                     }
                 }

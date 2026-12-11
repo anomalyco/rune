@@ -116,18 +116,33 @@ pub struct Shape {
     /// `preserveAspectRatio="none"`); stroke widths stay in points.
     #[doc(hidden)]
     pub view_box: Option<[f32; 2]>,
+    /// When `true`, `push_shape` emits a zero-extent hidden placeholder instead of dropping
+    /// alpha- or geometry-culled `Op::Rect` / `Op::RectGradient` / `Op::Segment` primitives so
+    /// GPU instance arity stays constant under any ancestor opacity or snapping.
+    #[doc(hidden)]
+    pub fixed_arity: bool,
 }
 
 impl Shape {
     pub fn new() -> Shape { Shape::default() }
 
     /// Creates an empty [`Shape`] with room for at least `cap` operations pre-allocated.
-    pub fn with_capacity(cap: usize) -> Shape { Shape { ops: Vec::with_capacity(cap), view_box: None } }
+    pub fn with_capacity(cap: usize) -> Shape {
+        Shape { ops: Vec::with_capacity(cap), view_box: None, fixed_arity: false }
+    }
 
-    /// Removes all operations and resets `view_box` while retaining the operation buffer's capacity.
+    /// Marks this shape for fixed GPU instance arity so alpha- or edge-culled primitives emit
+    /// zero-extent hidden placeholders instead of shrinking the instance count.
+    pub fn with_fixed_arity(mut self) -> Shape {
+        self.fixed_arity = true;
+        self
+    }
+
+    /// Removes all operations and resets `view_box` and `fixed_arity` while retaining capacity.
     pub fn clear(&mut self) {
         self.ops.clear();
         self.view_box = None;
+        self.fixed_arity = false;
     }
 
     /// An open polyline through `points`, `width` points wide, with round caps and joints.
@@ -551,7 +566,7 @@ impl Shape {
                 }
             }
         }
-        Shape { ops, view_box: self.view_box }
+        Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 

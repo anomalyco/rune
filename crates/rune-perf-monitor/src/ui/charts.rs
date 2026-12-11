@@ -246,7 +246,7 @@ pub fn build_live_shape(
             let grid = PixelGrid::for_span(w, sc);
             let count = ring.len().min(grid.visible);
             render_vertical_bars(
-                shape,
+                shape.with_fixed_arity(),
                 ring.iter_tail(count),
                 count,
                 grid,
@@ -261,7 +261,7 @@ pub fn build_live_shape(
             let grid = PixelGrid::for_span(w, sc);
             let count = ring.len().min(grid.visible);
             render_alloc_bars(
-                shape,
+                shape.with_fixed_arity(),
                 ring.iter_tail(count),
                 count,
                 ring.max_alloc_bytes(),
@@ -275,7 +275,7 @@ pub fn build_live_shape(
             let grid = PixelGrid::for_span(h, sc);
             let count = ring.len().min(grid.visible);
             render_tape_v_bars(
-                shape,
+                shape.with_fixed_arity(),
                 ring.iter_tail(count),
                 count,
                 grid,

@@ -580,7 +580,7 @@ impl super::Shape {
                 gradient: gradient.rotated(radians, pivot),
             },
         }).collect();
-        super::Shape { ops, view_box: self.view_box }
+        super::Shape { ops, view_box: self.view_box, fixed_arity: self.fixed_arity }
     }
 }
 
