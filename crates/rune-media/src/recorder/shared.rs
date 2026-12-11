@@ -362,7 +362,7 @@ impl Shared {
         )),
         allow(dead_code)
     )]
-    pub(crate) fn stopped(self: &Arc<Self>, attempt: Attempt, result: Result<StoppedDevice, String>) {
+    pub(super) fn stopped(self: &Arc<Self>, attempt: Attempt, result: Result<StoppedDevice, String>) {
         let reply = self.apply(Event::Stopped { attempt, result: result.map(Box::new) });
         let pending = {
             let mut slot = lock(&self.pending_stop);
