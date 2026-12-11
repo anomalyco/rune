@@ -687,6 +687,7 @@ pub(in crate::window) fn install_cpu_win(
         #[cfg(target_os = "windows")]
         covered_draw: CoveredDraw::Current,
         redraw: std::cell::Cell::new(Redraw::Idle),
+        display_hz: std::cell::Cell::default(),
     });
 }
 

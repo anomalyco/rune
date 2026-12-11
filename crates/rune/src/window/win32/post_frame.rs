@@ -16,15 +16,17 @@
 use crate::window::host::Host;
 use crate::window::win32::handover::{GpuJob, SurfaceMode};
 
-/// The window's own pieces still owed: the app's `on_ready`, then the window's hooks, then none.
-/// The GPU's start and the adapter are owed while their own states say so (`GpuJob::Waiting`,
-/// `A11yStart::AfterFirstFrame`).
+/// The window's own pieces still owed: the app's `on_ready`, then the window's hooks (including
+/// pre-installing the `RUNI` IME subclass), then optional non-IME `HIMC` pre-warming after GPU
+/// handover starts, then none. The GPU's start and the adapter are owed while their own states say
+/// so (`GpuJob::Waiting`, `A11yStart::AfterFirstFrame`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::window) enum Chores {
     #[default]
     Done,
     Ready,
     Hooks,
+    Ime,
 }
 
 /// Whether a key or mouse message is waiting in this thread's queue, so the next piece waits for
@@ -61,12 +63,28 @@ impl Host {
                 }
             }
             Chores::Hooks => {
-                self.chores = Chores::Done;
+                self.chores = Chores::Ime;
                 let begin = crate::marks::span_start();
                 self.run_ready_hooks();
+                // Pre-install the `RUNI` IME subclass off the critical path so the first keystroke
+                // never installs a Win32 subclass during a frame.
+                if let Some(w) = &self.win {
+                    let _ = crate::platform::ime::install(&w.window);
+                }
                 crate::marks::span_end(begin, ("startup.hooks.begin", "startup.hooks.end"));
                 if begin.is_some() {
                     self.note_hooks_ran();
+                }
+            }
+            Chores::Ime if self.gpu_owed() => self.timed_cpu_idle(),
+            Chores::Ime => {
+                self.chores = Chores::Done;
+                if let Some(w) = &self.win {
+                    crate::input::host_events::prewarm_win32_ime(
+                        &w.window,
+                        self.app.rt(),
+                        &mut self.ime,
+                    );
                 }
             }
             Chores::Done if self.gpu_owed() => self.timed_cpu_idle(),

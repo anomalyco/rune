@@ -134,6 +134,7 @@ impl Host {
         if !focused {
             // `window_focus` wrote the composition into its field: the input method drops its copy.
             crate::platform::ime::cancel(&l.window);
+            crate::platform::ime::sync_cursor_area(&l.window, None);
             l.window.set_ime_allowed(false);
             self.ime.clear();
             // A minimized or occluded window skips redraw.
@@ -166,6 +167,10 @@ impl Host {
         }
         let Some(l) = self.win.as_mut() else { return };
         let app = &mut *self.app;
+        #[cfg(target_os = "windows")]
+        if crate::platform::ime::take_layout_changed(&l.window) && !self.ime_waits {
+            host_events::sync_ime(&l.window, app.rt_mut(), &mut self.ime, l.window.has_focus());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         if self.wayland && crate::platform::wayland::serial::wire::has_listeners() {
             crate::platform::wayland::serial::wire::drain_window(&l.window);

@@ -3,7 +3,9 @@ use crate::runtime::RuntimeCore;
 use crate::window::surface::Win;
 
 /// What a built frame hands the window besides its pixels: secure input, the IME, the cursor,
-/// help tags and the clipboard. With `ime_waits` the IME is left as it is (`Host::ime_waits`).
+/// help tags and the clipboard. With `ime_waits` the IME is left as it is (`Host::ime_waits`,
+/// or on Windows GPU frames where `sync_ime` runs post-present outside `FrameStage::Redraw`
+/// after releasing the DX12 `SurfaceTexture`).
 #[cfg_attr(not(target_os = "windows"), allow(unused_variables))]
 pub(in crate::window) fn sync_platform_core(l: &mut Win, rt: &mut RuntimeCore, secure_input: &mut crate::input::secure_input::SecureInput,
     ime: &mut host_events::ImeSync, ime_waits: bool, clipboard: &crate::clipboard::Client, menu_scheme: crate::ColorScheme) {

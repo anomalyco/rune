@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Explicit state for Windows GPU post-present IME deferral within a single frame.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DeferredIme {
+    #[default]
+    None,
+    Pending,
+}
+
 impl WindowFrame<'_> {
     pub(super) fn post_step_check_inner(&mut self, info: &mut StepInfo) -> PostStepCheck {
         self.latch_post_acquire_live_if_needed(info);
@@ -261,12 +270,28 @@ impl WindowFrame<'_> {
         info.update_ms = update_ms;
         self.state.report_started = Some(report_started);
         self.state.profile.mark_built();
+        // On Windows, defer non-secure `sync_ime` until post-present (`WindowFrame::settle`)
+        // after the DX12 `SurfaceTexture` is released and `FrameStage::Redraw` has ended so
+        // IMM32/TSF ALPC calls never stall rendering or presentation on the first keystroke.
+        // Password / `secure_focus` transitions NEVER defer and detach IME immediately here.
+        #[cfg(target_os = "windows")]
+        let defer_win32_ime = !self.host.ime_waits && !self.host.app.rt().has_secure_focus();
+        #[cfg(not(target_os = "windows"))]
+        let defer_win32_ime = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.state.win32_ime = if defer_win32_ime {
+                DeferredIme::Pending
+            } else {
+                DeferredIme::None
+            };
+        }
         sync_platform_core(
             l,
             self.host.app.rt_mut(),
             &mut self.host.secure_input,
             &mut self.host.ime,
-            self.host.ime_waits,
+            self.host.ime_waits || defer_win32_ime,
             &self.host.clipboard,
             menu_scheme,
         );
@@ -355,5 +380,28 @@ impl WindowFrame<'_> {
             self.state.transactional,
             info,
         )
+    }
+
+    /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has
+    /// released the DX12 `SurfaceTexture` and exited `FrameStage::Redraw`, discarding it on
+    /// terminal or active GPU device loss.
+    #[cfg(target_os = "windows")]
+    pub(super) fn flush_deferred_win32_ime(&mut self) {
+        if self.state.win32_ime != DeferredIme::Pending {
+            return;
+        }
+        self.state.win32_ime = DeferredIme::None;
+        if self.host.poll_gpu_loss() || self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
+        {
+            return;
+        }
+        if let Some(l) = self.host.win.as_ref() {
+            crate::input::host_events::sync_ime(
+                &l.window,
+                self.host.app.rt_mut(),
+                &mut self.host.ime,
+                l.window.has_focus(),
+            );
+        }
     }
 }

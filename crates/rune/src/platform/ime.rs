@@ -12,7 +12,10 @@ mod windows;
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{sync, take_clauses, take_direct_commit, take_select};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{sync, sync_cursor_area, take_clauses, take_select};
+pub(crate) use windows::{
+    install, sync, sync_cursor_area, take_clauses, take_layout_changed, take_os_detached,
+    take_select,
+};
 
 /// Publishes the focused field's logical cursor area and fallback scale factor for Windows
 /// `IMR_QUERYCHARPOSITION` screen-coordinate queries. No-op on other platforms.

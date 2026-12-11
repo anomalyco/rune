@@ -387,6 +387,8 @@ struct FrameState {
         all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
     ))]
     external_wake: bool,
+    #[cfg(target_os = "windows")]
+    win32_ime: reacquire::DeferredIme,
 }
 
 struct WindowFrame<'a> {
@@ -727,16 +729,13 @@ pub(super) fn quiet_adjusted_timing(
     }
 }
 
-/// The window's display refresh: its display link's on macOS, else the monitor's.
+/// The window's display refresh: its display link's on macOS, else a 1 s TTL-cached monitor query.
 pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     #[cfg(target_os = "macos")]
     if let Some(pacing) = &l.native.pacing {
         return Some(pacing.refresh_hz());
     }
-    l.window
-        .current_monitor()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|hz| hz as f64 / 1000.0)
+    l.cached_display_hz()
 }
 
 /// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app
@@ -794,3 +793,6 @@ mod quiet_compositor_tests;
 #[cfg(test)]
 #[path = "draw/skip_tests.rs"]
 mod skip_tests;
+#[cfg(test)]
+#[path = "draw/display_hz_tests.rs"]
+mod display_hz_tests;

@@ -19,17 +19,21 @@ use std::ops::Range;
 
 use rustc_hash::FxHashMap;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
-    GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
-    IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING,
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
+    GCS_COMPSTR, GCS_CURSORPOS, IACE_CHILDREN, IMECHARPOSITION, IMN_CHANGECANDIDATE,
+    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
+    IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ISC_SHOWUIALLCANDIDATEWINDOW,
+    ISC_SHOWUICOMPOSITIONWINDOW, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext,
+    ImmIsIME, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY,
+    GetClientRect, WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT,
+    WM_IME_STARTCOMPOSITION, WM_INPUTLANGCHANGE, WM_NCDESTROY,
 };
 
 use crate::edit::{Clause, ImeText};
@@ -57,15 +61,77 @@ struct Window {
     clauses: Option<(String, Vec<Clause>)>,
     /// A reconversion's range of the field's text, in bytes.
     select: Option<Range<usize>>,
+    /// Set by `WM_INPUTLANGCHANGE` while no editable field is focused so the host immediately
+    /// re-evaluates `ImeAllowed::Parked` on wake or before handling the next shortcut key.
+    layout_changed: bool,
+    /// Set when `WM_INPUTLANGCHANGE` detached `HIMC` natively (`IACE_CHILDREN`) for an IME/CJK
+    /// layout while unfocused so `sync_ime` reconciles `ImeSync` + winit even if a text field
+    /// focuses before the wake paint runs.
+    os_detached: bool,
 }
 
 thread_local! {
     static WINDOWS: RefCell<FxHashMap<usize, Window>> = RefCell::new(FxHashMap::default());
 }
 
+fn with_windows<R>(f: impl FnOnce(&FxHashMap<usize, Window>) -> R) -> Option<R> {
+    WINDOWS
+        .try_with(|cell| cell.try_borrow().ok().map(|map| f(&map)))
+        .ok()
+        .flatten()
+}
+
+fn with_windows_mut<R>(f: impl FnOnce(&mut FxHashMap<usize, Window>) -> R) -> Option<R> {
+    WINDOWS
+        .try_with(|cell| cell.try_borrow_mut().ok().map(|mut map| f(&mut map)))
+        .ok()
+        .flatten()
+}
+
 fn key(window: &winit::window::Window) -> Option<(HWND, usize)> {
     let hwnd = crate::platform::win32::hwnd(window)?;
-    Some((hwnd, hwnd as usize))
+    Some((hwnd, hwnd.addr()))
+}
+
+/// Ensures the `RUNI` IME subclass is installed on `window` without altering published text or
+/// cursor area, returning `true` iff the subclass is active on this window.
+pub(crate) fn install(window: &winit::window::Window) -> bool {
+    let Some((hwnd, k)) = key(window) else {
+        return false;
+    };
+    WINDOWS.with_borrow_mut(|all| match all.entry(k) {
+        Entry::Occupied(_) => true,
+        Entry::Vacant(slot) => {
+            // SAFETY: this thread's live window; the subclass removes its entry when the window goes.
+            if unsafe { SetWindowSubclass(hwnd, Some(procedure), SUBCLASS, 0) } == 0 {
+                return false;
+            }
+            slot.insert(Window::default());
+            true
+        }
+    })
+}
+
+/// Consumes any pending `WM_INPUTLANGCHANGE` flag recorded while no editable field was focused.
+pub(crate) fn take_layout_changed(window: &winit::window::Window) -> bool {
+    let Some((_, k)) = key(window) else {
+        return false;
+    };
+    WINDOWS.with_borrow_mut(|all| {
+        all.get_mut(&k)
+            .is_some_and(|w| std::mem::take(&mut w.layout_changed))
+    })
+}
+
+/// Consumes any pending native `HIMC` detachment recorded by `WM_INPUTLANGCHANGE` while unfocused.
+pub(crate) fn take_os_detached(window: &winit::window::Window) -> bool {
+    let Some((_, k)) = key(window) else {
+        return false;
+    };
+    WINDOWS.with_borrow_mut(|all| {
+        all.get_mut(&k)
+            .is_some_and(|w| std::mem::take(&mut w.os_detached))
+    })
 }
 
 /// Publishes the focused field's text for the input method, subclassing the window the first
@@ -140,6 +206,55 @@ pub(crate) fn has_rtl_keyboard_layout() -> bool {
         .any(|&hkl| super::is_rtl_primary_lang_id((hkl as usize as u16) & 0x03ff))
 }
 
+/// Whether a Win32 IME message arriving while no editable field is focused
+/// (`cursor_area.is_none()`) must be suppressed in the `RUNI` subclass so keeping a non-secure
+/// `HIMC` warm across internal focus hops never opens a stray composition or candidate popup.
+const fn should_suppress_ime_message(message: u32, wparam: u32, text_focused: bool) -> bool {
+    if text_focused {
+        return false;
+    }
+    match message {
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => true,
+        WM_IME_NOTIFY => matches!(wparam, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE),
+        _ => false,
+    }
+}
+
+/// Strips composition and candidate UI visibility flags from `WM_IME_SETCONTEXT` `lParam`
+/// whenever no editable field is focused, preventing Win32 IME UI popups while `HIMC` is parked.
+const fn strip_unfocused_ime_setcontext(lparam: LPARAM) -> LPARAM {
+    const MASK: usize = (ISC_SHOWUICOMPOSITIONWINDOW | ISC_SHOWUIALLCANDIDATEWINDOW) as usize;
+    ((lparam as usize) & !MASK) as LPARAM
+}
+
+fn text_focused(hwnd: HWND) -> bool {
+    with_windows(|all| {
+        all.get(&hwnd.addr())
+            .is_some_and(|w| w.cursor_area.is_some())
+    })
+    .unwrap_or(false)
+}
+
+/// Cancels any active composition string on `hwnd`'s input context without touching winit's
+/// `ime_allowed` flag. Guarded by `GetFocus() == hwnd` so a stray message on an unfocused
+/// window never cancels a focused sibling window's shared default `HIMC` composition.
+unsafe fn cancel_himc(hwnd: HWND) {
+    // SAFETY: `GetFocus` takes no pointers and returns this thread's focused `HWND` (or null).
+    let focused = unsafe { GetFocus() };
+    if !super::windows_should_cancel_ime(focused as isize, hwnd as isize) {
+        return;
+    }
+    // SAFETY: `hwnd` is this thread's live, focused window; any non-null context is released here.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -149,19 +264,79 @@ unsafe extern "system" fn procedure(
     _: usize,
 ) -> LRESULT {
     match message {
+        WM_INPUTLANGCHANGE => {
+            let hkl = std::ptr::without_provenance_mut(lparam as usize);
+            // SAFETY: `hkl` is the Win32 `HKL` delivered in `WM_INPUTLANGCHANGE`'s `lParam`.
+            let is_ime = unsafe { ImmIsIME(hkl) } != 0
+                || crate::input::host_events::windows_hkl_is_cjk(lparam as usize);
+            let wake = with_windows_mut(|all| {
+                let Some(w) = all.get_mut(&hwnd.addr()) else {
+                    return false;
+                };
+                if w.cursor_area.is_some() {
+                    return false;
+                }
+                w.layout_changed = true;
+                if is_ime {
+                    w.os_detached = true;
+                }
+                true
+            })
+            .unwrap_or(false);
+            if wake {
+                if is_ime {
+                    // Detach `HIMC` immediately before `TranslateMessage` sees any queued shortcut
+                    // key; `os_detached` + `layout_changed` + `InvalidateRect` reconcile `ImeSync`
+                    // and winit even if a text field focuses before the wake paint runs.
+                    // SAFETY: `hwnd` is this live window; null `HIMC` + `IACE_CHILDREN` detaches.
+                    unsafe {
+                        ImmAssociateContextEx(hwnd, std::ptr::null_mut(), IACE_CHILDREN);
+                    }
+                }
+                // Queue a lightweight paint so an idle `Parked` window reconciles `ImeSync` and
+                // winit's `ime_allowed` state before the next shortcut key arrives.
+                // SAFETY: `hwnd` is this live window; a null rect invalidates without erasing.
+                unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
+            }
+        }
+        WM_IME_SETCONTEXT => {
+            if !text_focused(hwnd) {
+                let stripped = strip_unfocused_ime_setcontext(lparam);
+                // SAFETY: forwards the stripped `WM_IME_SETCONTEXT` flags to the next procedure.
+                return unsafe { DefSubclassProc(hwnd, message, wparam, stripped) };
+            }
+        }
+        WM_IME_STARTCOMPOSITION => {
+            if should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) {
+                // SAFETY: this window's own input context, guarded by `GetFocus() == hwnd`.
+                unsafe { cancel_himc(hwnd) };
+                return 0;
+            }
+        }
+        WM_IME_COMPOSITION
+            if should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) =>
+        {
+            return 0;
+        }
         WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
             // SAFETY: this window's own input context, released at once.
             let clauses = unsafe { read_clauses(hwnd) };
-            WINDOWS.with_borrow_mut(|all| {
-                if let Some(w) = all.get_mut(&(hwnd as usize)) {
+            let _ = with_windows_mut(|all| {
+                if let Some(w) = all.get_mut(&hwnd.addr()) {
                     w.clauses = clauses;
                 }
             });
         }
+        WM_IME_NOTIFY
+            if matches!(wparam as u32, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)
+                && should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) =>
+        {
+            return 0;
+        }
         WM_IME_REQUEST if matches!(wparam as u32, IMR_RECONVERTSTRING | IMR_DOCUMENTFEED) => {
             let feed = wparam as u32 == IMR_DOCUMENTFEED;
             let answer =
-                WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.text.clone()));
+                with_windows(|all| all.get(&hwnd.addr()).and_then(|w| w.text.clone())).flatten();
             if let Some(text) = answer {
                 // Null stays null, so `reconvert_string` answers the size and reads nothing.
                 let rs = std::ptr::with_exposed_provenance_mut::<RECONVERTSTRING>(lparam as usize);
@@ -171,8 +346,8 @@ unsafe extern "system" fn procedure(
             }
         }
         WM_IME_REQUEST if wparam as u32 == IMR_CONFIRMRECONVERTSTRING && lparam != 0 => {
-            WINDOWS.with_borrow_mut(|all| {
-                let Some(w) = all.get_mut(&(hwnd as usize)) else {
+            let _ = with_windows_mut(|all| {
+                let Some(w) = all.get_mut(&hwnd.addr()) else {
                     return;
                 };
                 let Some(text) = &w.text else { return };
@@ -196,7 +371,7 @@ unsafe extern "system" fn procedure(
         }
         WM_IME_REQUEST if wparam as u32 == IMR_QUERYCHARPOSITION && lparam != 0 => {
             let area =
-                WINDOWS.with_borrow(|all| all.get(&(hwnd as usize)).and_then(|w| w.cursor_area));
+                with_windows(|all| all.get(&hwnd.addr()).and_then(|w| w.cursor_area)).flatten();
             if let Some((rect, fallback_scale)) = area {
                 let pos = std::ptr::with_exposed_provenance_mut::<IMECHARPOSITION>(lparam as usize);
                 // SAFETY: `lparam` points to the input method's `IMECHARPOSITION` buffer;
@@ -206,8 +381,8 @@ unsafe extern "system" fn procedure(
             }
         }
         WM_NCDESTROY => {
-            WINDOWS.with_borrow_mut(|all| {
-                all.remove(&(hwnd as usize));
+            let _ = with_windows_mut(|all| {
+                all.remove(&hwnd.addr());
             });
             // SAFETY: removes this subclass from the window it was installed on.
             unsafe {
@@ -343,3 +518,7 @@ unsafe fn query_char_position(
     }
     1
 }
+
+#[cfg(test)]
+#[path = "windows_suppress_tests.rs"]
+mod suppress_tests;
