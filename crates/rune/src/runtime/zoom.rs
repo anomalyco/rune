@@ -131,3 +131,7 @@ impl RuntimeCore {
         true
     }
 }
+
+#[cfg(test)]
+#[path = "zoom_tests.rs"]
+mod tests;
