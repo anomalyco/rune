@@ -591,6 +591,23 @@ fn runtime_snapshot_aborts_early_inside_single_large_rich_text_node() {
         matches!(plain_err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes: 1024 } if actual > 1024 && actual < plain_exact),
         "expected early abort before full CSS/class serialization (exact={plain_exact}): {plain_err:?}"
     );
+
+    // 4. URL-backed `<img>` leaf with huge rich text skips `text_html` and never trips `max_bytes`.
+    let mut img_rt = Runtime::new(
+        RichState { text: rt.state.text.clone(), spans: rt.state.spans.clone(), links: rt.state.links.clone() },
+        |s: &RichState, _: &mut Cx<RichState>| {
+            let mut node = rich(s.text.clone(), s.spans.clone()).key("img-rich").size(120.0, 60.0).web_image("https://cdn.example.com/leaf.webp");
+            for link in &s.links { node = node.link(link.clone()); }
+            col().key("root").w_full().role("main").child(node)
+        },
+        (400.0, 600.0),
+        Env::default(),
+    );
+    img_rt.page_mode();
+    img_rt.frame(0.0);
+    assert!(img_rt.export_nodes().iter().any(|n| n.tag == "img" && n.inner.is_empty()));
+    let img_snap = img_rt.snapshot_static_html(StaticHtmlOptions::new().max_bytes(2048)).expect("img leaf must skip text_html and fit cap");
+    assert!(img_snap.body.contains("<img") && !img_snap.body.contains("item-000"));
 }
 
 #[test]

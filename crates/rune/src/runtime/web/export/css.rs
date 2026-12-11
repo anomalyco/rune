@@ -601,15 +601,16 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
+#[cfg(test)]
 pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -> String {
     let mut writer = BoundedWriter::new(0, None);
     text_html_bounded(spec, input, &mut writer)
         .expect("unbounded text_html cannot exceed byte limit")
 }
 
-/// Bounded counterpart to [`text_html`]: writes escaped inline HTML through `writer`, aborting
-/// immediately with `Err(running_bytes)` once exceeding the configured byte cap (even partway
-/// through a single large rich-text node).
+/// Writes escaped inline HTML for a text node through `writer`, aborting immediately with
+/// `Err(running_bytes)` once exceeding the configured byte cap (even partway through a single
+/// large rich-text node).
 pub(super) fn text_html_bounded(
     spec: &TextSpec,
     input: Option<&crate::el::InputSpec>,

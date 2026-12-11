@@ -531,16 +531,14 @@ impl RuntimeCore {
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
-            inner = if tag == "img" {
-                css::text_html(spec, n.input.as_deref())
-            } else {
-                css::text_html_bounded(spec, n.input.as_deref(), writer)?
-            };
-        } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek) {
-            inner = css::svg(&shape, (x1 - x0, y1 - y0));
             if tag != "img" {
-                writer.reserve(inner.len())?;
+                inner = css::text_html_bounded(spec, n.input.as_deref(), writer)?;
             }
+        } else if tag != "img"
+            && let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek)
+        {
+            inner = css::svg(&shape, (x1 - x0, y1 - y0));
+            writer.reserve(inner.len())?;
         }
         if tag == "img" {
             let fit = if let Some(w) = web_img {
