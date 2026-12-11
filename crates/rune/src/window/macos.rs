@@ -325,7 +325,7 @@ mod live {
                 frames, painter, rt, &host.frame_capture, opts, CpuFirst::macos_degraded_paint, |_, _, _| {},
             ) {
                 Ok((rects, kept, degraded)) => {
-                    if degraded {
+                    if degraded.is_some() {
                         crate::marks::mark_once(&DEGRADED_PAINT, "cpu_first.degraded_paint");
                         mark_first_paint();
                     }

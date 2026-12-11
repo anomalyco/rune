@@ -364,7 +364,26 @@ impl Host {
         defers_software(self.effective_cpu_first(), crate::gpu::pick::env_policy())
     }
 
-    /// A frame needs what only the GPU draws: the GPU starts now if it hasn't, software or not.
+    /// A cosmetic-only `NeedsGpu` frame arrived while no GPU decision is settled yet: start a
+    /// hardware-only probe (`defer = true`) if `Waiting` (respecting retry backoff mid-session),
+    /// and leave an in-flight `Building` probe untouched so hardware GPUs still promote while
+    /// software adapters defer cleanly into `GpuJob::SoftwareDeferred`.
+    pub(super) fn start_gpu_probe_hardware_only(&mut self, first_frame_ready: bool) {
+        if self.poll_gpu_loss() { return; }
+        let now = crate::time::now();
+        let should_start = self.win.as_ref().is_some_and(|w| {
+            matches!(
+                w.native.mode,
+                SurfaceMode::Cpu { job: GpuJob::Waiting { retry_at, .. }, .. }
+                    if !first_frame_ready || retry_at.is_none_or(|at| at <= now)
+            )
+        });
+        if should_start {
+            self.start_gpu(self.idle_defers_software());
+        }
+    }
+
+    /// A frame needs hard GPU content: the GPU starts now if it hasn't, software or not.
     /// A window left on the CPU by a software GPU starts again; a thread at work keeps the GPU it
     /// finds.
     pub(super) fn start_gpu_for_needs_gpu(&mut self) {
@@ -473,6 +492,9 @@ impl Host {
                     }
                     crate::marks::mark("gpu.window.software_deferred");
                     if std::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0") { eprintln!("rune: the GPU is a software one: the window stays on the CPU renderer until a frame needs the GPU"); }
+                    if !w.first_frame.ready() {
+                        w.request_redraw();
+                    }
                     return;
                 }
                 PickEffect::RestartForWarmFrame => {
@@ -585,12 +607,10 @@ impl Host {
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
             *job = if tries < TRIES { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };
         }
-        // A window whose frames only the GPU draws never showed one, and now never will: it's
-        // given up, as one whose surface can't be made is.
-        if tries >= TRIES && !w.first_frame.ready() {
-            self.give_up_surface("the window needs a GPU to draw, and none could be made".into());
-            return;
-        }
+        // If `tries >= TRIES` while `!w.first_frame.ready()`, the redraw requested below lets
+        // `draw_cpu` paint degraded frame 1 when allowed, or call `give_up_surface` if frame 1
+        // requires unavailable GPU-only content (such as `NativeSurface` or a non-degradable
+        // blocker).
         // Whatever the try made of a surface and device goes; the display kept the CPU's frame.
         // If `reattach` already ran `rebuild_renderer_core` before a lost-device `switch_back`,
         // restore CPU glyph fills and invalidate both atlases so the CPU painter keeps drawing

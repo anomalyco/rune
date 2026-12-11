@@ -308,9 +308,7 @@ pub(in crate::window) enum CpuPaintOutcome {
     Exact(Vec<[u32; 4]>),
     Degraded {
         rects: Vec<[u32; 4]>,
-        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
         why: NeedsGpu,
-        #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
         cause_idx: Option<usize>,
     },
     NeedsGpu {
@@ -364,8 +362,14 @@ pub(in crate::window) fn paint_cpu_buffer(
         match first {
             Ok(p) => Ok((p.rects, None)),
             Err(why) => {
-                let mut report = (why, scene.needs_gpu_cause().and_then(|(_, i)| i));
-                if allow_degraded(why) {
+                let mut report = if why.is_cosmetic_modifier()
+                    && let Some(hard) = scene.hard_needs_gpu_cause()
+                {
+                    hard
+                } else {
+                    (why, scene.needs_gpu_cause().and_then(|(_, i)| i))
+                };
+                if allow_degraded(report.0) {
                     let deg = scene.degraded(true);
                     match painter.paint(&deg, &mut Target::with_stride(bytes, w, h, stride)) {
                         Ok(p) => Ok((p.rects, Some(report))),
@@ -427,7 +431,7 @@ pub(in crate::window) fn paint_cpu_frames(
     opts: CpuPaintOpts,
     allow_degraded: impl FnOnce(NeedsGpu) -> bool,
     post_paint: impl FnOnce(&mut [u8], usize, &[[u32; 4]]),
-) -> Result<(Vec<[u32; 4]>, bool, bool), Option<(NeedsGpu, Option<usize>)>> {
+) -> Result<(Vec<[u32; 4]>, bool, Option<(NeedsGpu, Option<usize>)>), Option<(NeedsGpu, Option<usize>)>> {
     fill_cpu_masks(painter, rt);
     let canvas = frames.begin(opts.size).ok_or(None)?;
     if !canvas.kept {
@@ -444,8 +448,8 @@ pub(in crate::window) fn paint_cpu_frames(
         allow_degraded,
         post_paint,
     ) {
-        CpuPaintOutcome::Exact(rects) => Ok((rects, kept, false)),
-        CpuPaintOutcome::Degraded { rects, .. } => Ok((rects, kept, true)),
+        CpuPaintOutcome::Exact(rects) => Ok((rects, kept, None)),
+        CpuPaintOutcome::Degraded { rects, why, cause_idx } => Ok((rects, kept, Some((why, cause_idx)))),
         CpuPaintOutcome::NeedsGpu { why, cause_idx } => Err(Some((why, cause_idx))),
     }
 }
