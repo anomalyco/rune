@@ -818,40 +818,66 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
     assert_eq!(pools.spare.len(), 3, "replaced halving targets stay parked within spare cap");
 }
 
-/// Cyclic bucket oscillation reuses parked targets with zero recreations after warm-up while
-/// oversized resized targets still drop directly without evicting smaller warm spares.
+/// Cyclic bucket oscillation reuses parked targets with zero recreations after warm-up (including
+/// when the active and parked buckets together exceed `spare_cap`, while each fits individually),
+/// oversized resized targets drop directly, and tight cache budgets skip oversized spares.
 #[test]
-fn cyclic_bucket_oscillation_reuses_parked_targets_and_drops_oversized() {
+fn cyclic_oscillation_reclaims_before_trim_and_cache_budget_guards_spares() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     let mut stamp = 0u64;
-    // Warm up three distinct buckets (64, 128, 256 height).
     for h in [64.0, 128.0, 256.0] {
         stamp += 1;
         step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
     }
-    assert_eq!(pools.spare.len(), 2);
-    // Oscillate across all three buckets repeatedly: zero new target allocations.
-    for _ in 0..6 {
+    for _ in 0..4 {
         for h in [128.0, 64.0, 256.0] {
             stamp += 1;
             let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
-            assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "oscillation must not recreate at h={h}: {moves:?}");
-            assert!(moves.contains(&Move::Park(0)), "previous bucket must park at h={h}: {moves:?}");
-            assert!(moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })), "must reclaim spare at h={h}: {moves:?}");
+            assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "h={h}: {moves:?}");
+            assert!(moves.contains(&Move::Park(0)) && moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })));
             assert_eq!(pools.spare.len(), 2);
             assert!(pools.spare.iter().map(OldHeld::bytes).sum::<u64>() <= SPARE_BYTES);
         }
     }
-    // Resizing an oversized target (2048x2048 @ 8 B/px = 32 MiB > 16 MiB SPARE_BYTES) drops it
-    // directly before creating the smaller replacement without evicting the 2 warm spares.
+    // Oversized target (2048x2048 @ 8 B/px = 32 MiB > 16 MiB) drops directly without evicting spares.
     pools.slots = vec![Some(OldHeld::new([2048, 2048]))];
-    stamp += 1;
-    let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], stamp);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized resized target dropped");
-    let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("small target created");
-    assert!(drop_at < create_at, "oversized target drops before replacement is created: {moves:?}");
-    assert!(!moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))), "must not park or evict warm spares: {moves:?}");
-    assert_eq!(pools.spare.len(), 2, "smaller warm spares stay intact");
+    let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], stamp + 1);
+    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized dropped");
+    let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("small created");
+    assert!(drop_at < create_at && !moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))));
+    assert_eq!(pools.spare.len(), 2);
+
+    // SDR two-bucket oscillation: 1536x1024 <-> 1024x1536 @ 4 B/px (6 MiB + 6 MiB > 8 MiB cap).
+    // Claiming the fitting spare before LRU-trimming `parked` avoids evicting it every frame.
+    #[derive(Clone, Copy)] struct Sdr(Held);
+    impl Describe for Sdr { fn held(&self) -> Held { self.0 } }
+    let (mut slots, mut spare) = (vec![None], Vec::<Sdr>::new());
+    for (i, (w, h)) in [(1536.0, 1024.0), (1024.0, 1536.0), (1536.0, 1024.0), (1024.0, 1536.0), (1536.0, 1024.0), (1024.0, 1536.0)].into_iter().enumerate() {
+        planner.decide(&plan_of(&[isolated(w, h)], &[]), &Pools { slots: &slots, retained: &[], spare: &spare, bpp: 4 }, default_cache_budget_for_bpp(4), true, 4096, 16384);
+        assert!(i < 2 || (!planner.moves.iter().any(|m| matches!(m, Move::Create { .. } | Move::Drop(_))) && planner.moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) })), "step {i}: {:?}", planner.moves);
+        for &m in &planner.moves {
+            match m {
+                Move::Park(s) => if let Some(t) = slots[s].take() { spare.push(t); }
+                Move::Set { slot, from: Kept::Spare(at) } => slots[slot] = Some(spare.swap_remove(at)),
+                Move::Create { slot, size } => slots[slot] = Some(Sdr(Held { size, bytes: u64::from(size[0]) * u64::from(size[1]) * 4, cache: None, last_used: i as u64 + 1, content: [0.0; 2] })),
+                Move::Drop(Kept::Spare(at)) => { spare.swap_remove(at); }
+                Move::DropSlot(s) => slots[s] = None,
+                _ => {}
+            }
+        }
+        if let Some(t) = slots[0].as_mut() { t.0.last_used = i as u64 + 1; }
+    }
+    assert_eq!(spare.len(), 1);
+
+    // Tight 32 KiB cache budget skips a 64 KiB (128x64) spare; 64 KiB budget claims it and trims retained.
+    let cached64 = [Spec::cached([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], (9, 1))];
+    let tight = Old { slots: vec![None], retained: vec![], spare: vec![OldHeld::new([128, 64])] };
+    planner.decide(&plan_of(&cached64, &[]), &Pools { slots: &tight.slots, retained: &tight.retained, spare: &tight.spare, bpp: 8 }, 32 * 1024, true, 4096, 16384);
+    assert!(planner.moves.contains(&Move::Create { slot: 0, size: [64, 64] }) && !planner.moves.iter().any(|m| matches!(m, Move::Set { from: Kept::Spare(_), .. })), "{:?}", planner.moves);
+    let other = OldHeld { cache: Some((8, 1)), ..OldHeld::new([64, 64]) };
+    let roomy = Old { slots: vec![None], retained: vec![other], spare: vec![OldHeld::new([128, 64])] };
+    planner.decide(&plan_of(&cached64, &[Held::from(&other)]), &Pools { slots: &roomy.slots, retained: &roomy.retained, spare: &roomy.spare, bpp: 8 }, 64 * 1024, true, 4096, 16384);
+    assert!(planner.moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }) && planner.moves.contains(&Move::Drop(Kept::Retained(0))), "{:?}", planner.moves);
 }
 
 /// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into

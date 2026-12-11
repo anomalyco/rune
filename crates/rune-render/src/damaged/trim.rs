@@ -319,7 +319,8 @@ impl Renderer {
 
     /// Synchronizes `DamageState::loop_units` with `Uploads::baseline` after `write_instances`:
     /// promotes a pending `arm_loop` cache to `Synced` only when `uploaded_patched && d.loop_armed`;
-    /// every non-loop upload transitions to `Unsynced`.
+    /// every non-loop upload invalidates synchronization while retaining uniquely owned capacity in
+    /// `Recycled`.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_damage_loop_units_after_prepare(&mut self, uploaded_patched: bool) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());

@@ -25,8 +25,9 @@ fn size_fits(size: [u32; 2], width: u32, height: u32, bucket: [u32; 2]) -> bool 
 impl Planner {
     /// Decides what every layer of `plan` does this frame, and every change to the target pools it
     /// takes. It reads each target where `pools` holds it: a layer whose slot fits reads no spare,
-    /// and when a slot does not fit it also checks later layers' slots (`later_taker`) before
-    /// dropping the target or reading a spare. It moves nothing and needs no device, so a walk of
+    /// and when a slot does not fit it checks later layers' slots (`later_taker`) before parking
+    /// it in the bounded spare pool (or dropping if oversized) and reading a spare. It moves
+    /// nothing and needs no device, so a walk of
     /// frames drives it. A cache's target is at most `max_dim` a side; any target at most
     /// `max_target`, the device's limit, past which a layer draws straight into its parent.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -260,18 +261,41 @@ impl Planner {
         // a later offscreen layer that needs it, or parks in the bounded spare pool (dropping
         // directly when larger than the format's spare cap) before the replacement is acquired.
         for (index, layer) in plan.iter().enumerate() {
-            let bounds = match self.dispositions[index] {
+            let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
                 Disposition::Skip | Disposition::Inline | Disposition::ScrollFadeBlur { .. } => {
                     self.park_slot(index, pools);
                     continue;
                 }
-                Disposition::Render { rect, .. } => rect,
+                Disposition::Render { rect, cache } => (rect, cache.is_some()),
             };
             let (bucket, width, height) = bucket_of(bounds);
+            let reserved_cache_bytes = if is_cached {
+                u64::from(bucket[0]) * u64::from(bucket[1]) * bpp
+            } else {
+                0
+            };
+            let max_target_bytes = if is_cached {
+                reserved_cache_bytes.saturating_add(budget.saturating_sub(active))
+            } else {
+                u64::MAX
+            };
+            let spare_fits = |t: &super::Held| {
+                size_fits(t.size, width, height, bucket)
+                    && u64::from(t.size[0]) * u64::from(t.size[1]) * bpp <= max_target_bytes
+            };
+            let mut spare_missed = false;
             while let Some(source) = self.slots[index] {
                 let size = pools.held(source).size;
-                if size_fits(size, width, height, bucket) {
+                let tex_bytes = u64::from(size[0]) * u64::from(size[1]) * bpp;
+                if size_fits(size, width, height, bucket) && tex_bytes <= max_target_bytes {
+                    if is_cached {
+                        let extra = tex_bytes.saturating_sub(reserved_cache_bytes);
+                        if extra > 0 {
+                            active += extra;
+                            self.trim(active, active_caches, budget, max_caches, pools);
+                        }
+                    }
                     break;
                 }
                 if let Some(later) = self.later_taker(index, size, pools) {
@@ -284,21 +308,63 @@ impl Planner {
                         self.moves.push(Move::Unshader(later));
                     }
                 } else {
-                    self.park_slot(index, pools);
+                    // Check for a fitting spare BEFORE trimming `self.parked` so parking `source`
+                    // cannot LRU-evict the exact spare this layer is about to claim (e.g. two
+                    // oscillating targets whose combined size exceeds `spare_cap`, while each
+                    // fits on its own).
+                    let spare_cap = spare_bytes_for_bpp(bpp);
+                    if pools.held(source).bytes <= spare_cap {
+                        if let Some(at) = self.parked.position(pools, spare_fits) {
+                            self.slots[index] = None;
+                            self.moves.push(Move::Park(index));
+                            self.parked.push(source);
+                            let claimed = self.parked.swap_remove(at);
+                            self.slots[index] = Some(claimed);
+                            self.moves.push(Move::Set {
+                                slot: index,
+                                from: Kept::Spare(at),
+                            });
+                            if is_cached {
+                                let csize = pools.held(claimed).size;
+                                let extra = (u64::from(csize[0]) * u64::from(csize[1]) * bpp)
+                                    .saturating_sub(reserved_cache_bytes);
+                                if extra > 0 {
+                                    active += extra;
+                                    self.trim(active, active_caches, budget, max_caches, pools);
+                                }
+                            }
+                            self.trim_parked(spare_cap, pools);
+                        } else {
+                            self.park_slot(index, pools);
+                            spare_missed = true;
+                        }
+                    } else {
+                        self.park_slot(index, pools);
+                    }
                     break;
                 }
             }
             if self.slots[index].is_none() {
-                let spare = self
-                    .parked
-                    .position(pools, |t| size_fits(t.size, width, height, bucket));
+                let spare = (!spare_missed)
+                    .then(|| self.parked.position(pools, spare_fits))
+                    .flatten();
                 match spare {
                     Some(at) => {
-                        self.slots[index] = Some(self.parked.swap_remove(at));
+                        let claimed = self.parked.swap_remove(at);
+                        self.slots[index] = Some(claimed);
                         self.moves.push(Move::Set {
                             slot: index,
                             from: Kept::Spare(at),
                         });
+                        if is_cached {
+                            let csize = pools.held(claimed).size;
+                            let extra = (u64::from(csize[0]) * u64::from(csize[1]) * bpp)
+                                .saturating_sub(reserved_cache_bytes);
+                            if extra > 0 {
+                                active += extra;
+                                self.trim(active, active_caches, budget, max_caches, pools);
+                            }
+                        }
                     }
                     None => {
                         self.slots[index] = Some(Source::New(bucket));
@@ -364,6 +430,12 @@ impl Planner {
         }
         self.moves.push(Move::Park(index));
         self.parked.push(source);
+        self.trim_parked(spare_cap, pools);
+    }
+
+    /// Evicts least recently used spares until `self.parked` fits within `spare_cap` and
+    /// `MAX_SPARE_TARGETS`.
+    fn trim_parked<T: Describe>(&mut self, spare_cap: u64, pools: &Pools<'_, T>) {
         let mut bytes = self.parked.bytes(pools);
         while bytes > spare_cap || self.parked.len as usize > MAX_SPARE_TARGETS {
             let oldest = self.parked.oldest(pools);

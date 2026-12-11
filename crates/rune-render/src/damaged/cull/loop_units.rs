@@ -95,9 +95,11 @@ pub fn patch_loop_units(units: &mut Units, instances: &[Instance], patched: &[u3
 /// Only `Synced` may be reused or patched in place during `arm_loop`. Any non-`arm_loop` upload
 /// (`on_prepare(false)` or `on_prepare` from `Synced`), armed rejection (`recycle`), or abandoned
 /// `PendingUpload` transitions to `Recycled` — clearing contents while retaining a uniquely owned
-/// `Units` allocation so the next `arm_loop` rebuild fills it via `units_into` with zero
-/// reallocation. Idle rest (`clear_retained`), periodic soft trim (`trim_unused`), and explicit
-/// invalidation (`invalidate` / `clear`) drop the recycled buffer back to `Unsynced` (`0 B`).
+/// `Units` allocation so the next `arm_loop` rebuild fills it via `units_into` with zero heap
+/// allocations when uniquely owned with sufficient capacity. Idle rest (`clear_retained`),
+/// periodic soft trim (`trim_unused`), and explicit invalidation (`invalidate`) drop the recycled
+/// buffer back to `Unsynced` (`0 B`), while `trim_unused` shrinks oversized uniquely owned live
+/// `Synced`/`PendingUpload` buffers with 2× hysteresis.
 #[derive(Default)]
 pub enum LoopUnitsState {
     #[default]
@@ -126,18 +128,28 @@ impl LoopUnitsState {
         *self = Self::Unsynced;
     }
 
-    /// Releases any cached or recycled `Units` allocation back to `Unsynced` (`0 B`).
-    #[inline]
-    pub fn clear(&mut self) {
-        *self = Self::Unsynced;
-    }
-
     /// Releases a parked `Recycled` allocation back to `Unsynced` (`0 B`) during periodic soft
-    /// trim (`DamageState::trim_unused`), leaving an active `PendingUpload` or `Synced` cache intact.
+    /// trim (`DamageState::trim_unused`), and shrinks uniquely owned oversized `PendingUpload` /
+    /// `Synced` buffers with 2× hysteresis (floor `1024`) while preserving live entries.
     #[inline]
     pub fn trim_unused(&mut self) {
-        if matches!(self, Self::Recycled(_)) {
-            *self = Self::Unsynced;
+        match self {
+            Self::Recycled(_) => *self = Self::Unsynced,
+            Self::PendingUpload { units, .. } | Self::Synced { units, .. } => {
+                if let Some(buf) = std::sync::Arc::get_mut(units) {
+                    if buf.is_empty() {
+                        if buf.capacity() > 0 {
+                            *buf = Vec::new();
+                        }
+                    } else {
+                        let target = buf.len().max(1024);
+                        if buf.capacity() > target.saturating_mul(2) {
+                            buf.shrink_to(target);
+                        }
+                    }
+                }
+            }
+            Self::Unsynced => {}
         }
     }
 
@@ -153,7 +165,8 @@ impl LoopUnitsState {
     }
 
     /// Invalidates synchronization with `Uploads::baseline` while retaining a uniquely owned
-    /// `Units` allocation for zero-allocation reuse on the next `sync_for_loop` rebuild.
+    /// `Units` allocation for reuse on the next `sync_for_loop` rebuild (zero heap allocations
+    /// when uniquely owned with sufficient capacity).
     #[inline]
     pub fn recycle(&mut self) {
         *self = match std::mem::take(self) {
@@ -181,7 +194,8 @@ impl LoopUnitsState {
     ///
     /// Reuses any uniquely owned `Units` buffer (from `Recycled`, a mismatched `Synced`, an
     /// abandoned `PendingUpload`, or an unpatchable `Synced` rebuild) via `units_into` so
-    /// rebuilding after a non-`arm_loop` frame performs zero heap allocations.
+    /// rebuilding after a non-`arm_loop` frame performs zero heap allocations when uniquely owned
+    /// with sufficient capacity.
     pub fn sync_for_loop(
         &mut self,
         key: (u64, (u32, u32)),
@@ -257,187 +271,14 @@ impl LoopUnitsState {
     /// (retaining its uniquely owned `Units` buffer in `Recycled`), while preserving a `Synced`
     /// entry matching `Uploads::baseline`.
     pub fn on_frame_ended(&mut self) {
-        if matches!(self, Self::PendingUpload { .. }) {
-            let Self::PendingUpload { units, .. } = std::mem::take(self) else {
-                unreachable!();
-            };
+        if let Self::PendingUpload { .. } = self
+            && let Self::PendingUpload { units, .. } = std::mem::take(self)
+        {
             *self = Self::recycle_arc(units);
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use bytemuck::Zeroable;
-
-    use super::*;
-    use crate::{KIND_RECT, NO_CLIP};
-
-    fn rect_inst(rect: [f32; 4]) -> Instance {
-        Instance {
-            rect,
-            fill: [0.3, 0.5, 0.7, 1.0],
-            params: [0.0, KIND_RECT, 0.0, 1.0],
-            clip: NO_CLIP,
-            ..Zeroable::zeroed()
-        }
-    }
-
-    #[test]
-    fn recycles_units_capacity_across_on_prepare_false_and_sync_for_loop() {
-        let size = (1280u32, 720u32);
-        let mut insts: Vec<Instance> = (0..256usize)
-            .map(|i| rect_inst([(i % 16) as f32 * 40.0, (i / 16) as f32 * 30.0, 20.0, 16.0]))
-            .collect();
-        let mut state = LoopUnitsState::default();
-        assert_eq!(state.heap_bytes(), 0);
-
-        let (vec_ptr, vec_cap, arc_ptr) = {
-            let u1 = state
-                .sync_for_loop((1, size), &insts, &[0], false, false)
-                .expect("initial build");
-            assert_eq!(**u1, units(&insts, size).unwrap());
-            (u1.as_ptr(), u1.capacity(), Arc::as_ptr(u1))
-        };
-        let bytes = state.heap_bytes();
-        assert!(bytes >= 256 * std::mem::size_of::<(std::ops::Range<u32>, [i32; 4])>());
-        state.on_prepare(true);
-
-        // Non-arm_loop upload invalidates sync state while keeping the buffer in `Recycled`.
-        insts[10].rect = [500.0, 300.0, 32.0, 24.0];
-        state.on_prepare(false);
-        assert!(state.is_none());
-        assert!(matches!(state, LoopUnitsState::Recycled(_)));
-        assert_eq!(state.heap_bytes(), bytes, "recycled capacity stays accounted");
-
-        // Next arm_loop rebuilds with fresh bounds into the exact same buffer and Arc (0 allocs).
-        insts[20].rect = [600.0, 320.0, 28.0, 18.0];
-        {
-            let u2 = state
-                .sync_for_loop((2, size), &insts, &[20], true, false)
-                .expect("recycled rebuild");
-            assert_eq!(**u2, units(&insts, size).unwrap());
-            assert_eq!(u2.as_ptr(), vec_ptr, "Units Vec buffer must not reallocate");
-            assert_eq!(u2.capacity(), vec_cap);
-            assert_eq!(Arc::as_ptr(u2), arc_ptr, "unique Arc wrapper reused");
-        }
-        state.on_prepare(true);
-
-        // Same-key non-arm_loop upload + subsequent arm_loop also reuses without reallocating.
-        insts[30].rect = [700.0, 340.0, 24.0, 20.0];
-        state.on_prepare(false);
-        let u3 = state
-            .sync_for_loop((2, size), &insts, &[20], false, false)
-            .expect("second recycled rebuild");
-        assert_eq!(**u3, units(&insts, size).unwrap());
-        assert_eq!(u3.as_ptr(), vec_ptr);
-        assert_eq!(u3.capacity(), vec_cap);
-        assert_eq!(Arc::as_ptr(u3), arc_ptr);
-    }
-
-    #[test]
-    fn recycles_on_rejection_and_frame_end_and_releases_on_trim_clear_and_shared_arc() {
-        let size = (640u32, 480u32);
-        let insts: Vec<Instance> = (0..128usize)
-            .map(|i| rect_inst([(i % 16) as f32 * 30.0, (i / 16) as f32 * 24.0, 16.0, 12.0]))
-            .collect();
-        let mut state = LoopUnitsState::default();
-        let vec_ptr = {
-            let u = state.sync_for_loop((1, size), &insts, &[0], false, false).unwrap();
-            u.as_ptr()
-        };
-        let bytes = state.heap_bytes();
-        state.on_prepare(true);
-
-        // Rejected arm_loop (`recycle`) invalidates sync state while keeping capacity warm.
-        state.recycle();
-        assert!(state.is_none());
-        assert_eq!(state.heap_bytes(), bytes);
-        let u = state.sync_for_loop((1, size), &insts, &[0], false, false).unwrap();
-        assert_eq!(u.as_ptr(), vec_ptr);
-
-        // Abandoned `PendingUpload` on frame end also recycles capacity.
-        state.on_frame_ended();
-        assert!(state.is_none());
-        assert_eq!(state.heap_bytes(), bytes);
-        let u = state.sync_for_loop((1, size), &insts, &[0], false, false).unwrap();
-        assert_eq!(u.as_ptr(), vec_ptr);
-        state.on_prepare(true);
-
-        // `trim_unused` preserves active `Synced` state and frees parked `Recycled` to 0 B.
-        state.trim_unused();
-        assert!(state.is_some());
-        assert_eq!(state.heap_bytes(), bytes);
-        state.on_prepare(false);
-        assert_eq!(state.heap_bytes(), bytes);
-        state.trim_unused();
-        assert!(matches!(state, LoopUnitsState::Unsynced));
-        assert_eq!(state.heap_bytes(), 0);
-
-        // `clear` and `invalidate` drop recycled or live allocations to 0 B.
-        let _ = state.sync_for_loop((2, size), &insts, &[0], false, false).unwrap();
-        state.on_prepare(false);
-        assert!(state.heap_bytes() > 0);
-        state.clear();
-        assert_eq!(state.heap_bytes(), 0);
-        let _ = state.sync_for_loop((3, size), &insts, &[0], false, false).unwrap();
-        state.invalidate();
-        assert_eq!(state.heap_bytes(), 0);
-
-        // Shared `Arc` is never mutated or recycled while another handle exists.
-        let _ = state.sync_for_loop((4, size), &insts, &[0], false, false).unwrap();
-        state.on_prepare(true);
-        let shared = match &state {
-            LoopUnitsState::Synced { units: arc, .. } => Arc::clone(arc),
-            _ => panic!("expected Synced"),
-        };
-        let snapshot = (*shared).clone();
-        state.on_prepare(false);
-        assert!(matches!(state, LoopUnitsState::Unsynced));
-        assert_eq!(state.heap_bytes(), 0);
-        assert_eq!(*shared, snapshot);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn damage_state_accounts_recycled_loop_units_and_releases_on_trim_and_clear() {
-        let size = (640u32, 480u32);
-        let insts: Vec<Instance> = (0..128usize)
-            .map(|i| rect_inst([(i % 16) as f32 * 30.0, (i / 16) as f32 * 24.0, 16.0, 12.0]))
-            .collect();
-        let mut d = crate::damaged::DamageState::default();
-        let _ = d.loop_units.sync_for_loop((1, size), &insts, &[0], false, false).unwrap();
-        d.loop_units.on_prepare(true);
-        d.loop_units.on_prepare(false);
-        d.sync_gauge();
-
-        let recycled_bytes = d.loop_units.heap_bytes();
-        assert!(recycled_bytes > 0);
-        assert_eq!(d.heap_bytes(), recycled_bytes);
-        if procwatch::gauges_enabled() {
-            assert_eq!(d.gauge_bytes(), recycled_bytes);
-        }
-
-        // Periodic soft trim drops recycled buffer to 0 B and syncs `rune.render.damage`.
-        d.trim_unused();
-        assert_eq!(d.loop_units.heap_bytes(), 0);
-        assert_eq!(d.heap_bytes(), 0);
-        if procwatch::gauges_enabled() {
-            assert_eq!(d.gauge_bytes(), 0);
-        }
-
-        // `clear_retained` (idle rest) also releases recycled loop units to 0 B.
-        let _ = d.loop_units.sync_for_loop((2, size), &insts, &[0], false, false).unwrap();
-        d.loop_units.on_prepare(false);
-        d.sync_gauge();
-        assert!(d.heap_bytes() > 0);
-        drop(d.clear_retained());
-        assert_eq!(d.loop_units.heap_bytes(), 0);
-        assert_eq!(d.heap_bytes(), 0);
-        if procwatch::gauges_enabled() {
-            assert_eq!(d.gauge_bytes(), 0);
-        }
-    }
-}
+#[path = "loop_units_tests.rs"]
+mod tests;

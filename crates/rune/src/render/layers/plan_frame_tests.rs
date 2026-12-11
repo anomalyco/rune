@@ -193,11 +193,16 @@ fn a_growing_layer_parks_bounded_targets_and_reuses_on_oscillation() {
     let bpp = u64::from(renderer.layer_format().block_copy_size(None).unwrap());
     let spare_cap = spare_bytes_for_bpp(bpp);
     for height in (60..=700).step_by(64) {
+        let bucket_h = ((height + 1) as u32).div_ceil(64) * 64;
         let instances = group([0.0, 0.0, width, height as f32], 0.0);
         renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &instances, (512, 768));
         assert_eq!(renderer.layer_stats().targets, 1, "only the active target stays live at height {height}");
         let spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
         assert!(spare_bytes <= spare_cap, "parked spares stay within spare_cap at height {height}");
+        assert!(
+            renderer.layers.peak_bytes() <= 448 * u64::from(bucket_h) * bpp + spare_cap,
+            "peak bytes stay bounded by active target plus spare_cap at height {height}",
+        );
     }
 
     // Oscillating back between settled and small heights reuses parked spares with zero allocations.
