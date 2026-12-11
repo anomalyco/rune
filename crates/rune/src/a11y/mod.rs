@@ -8,7 +8,9 @@
 
 use std::sync::{Arc, Mutex};
 
-use accesskit::{ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate};
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
+use accesskit::{ActionHandler, ActivationHandler};
+use accesskit::{ActionRequest, DeactivationHandler, TreeUpdate};
 
 use crate::runtime::Runtime;
 
@@ -363,7 +365,9 @@ impl Shared {
     }
 }
 
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 pub(super) struct Activation(pub(super) Arc<Shared>);
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActivationHandler for Activation {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
         // The host's thread builds the tree on the wake; the adapter answers with a
@@ -373,7 +377,9 @@ impl ActivationHandler for Activation {
     }
 }
 
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 pub(super) struct Actions(pub(super) Arc<Shared>);
+#[cfg(any(test, all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux", target_os = "android"))))]
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
         self.0.push(|i| i.push_action(request));

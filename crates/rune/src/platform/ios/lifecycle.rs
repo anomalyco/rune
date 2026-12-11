@@ -82,7 +82,7 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
 ];
 
 /// Decodes a UIKit `NSNotificationName` string into a [`LifecycleNotification`].
-#[cfg_attr(not(any(test, target_os = "ios")), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn notification_from_name(name: &str) -> Option<LifecycleNotification> {
     OBSERVED_NOTIFICATIONS
         .iter()

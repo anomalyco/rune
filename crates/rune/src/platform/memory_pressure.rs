@@ -292,10 +292,7 @@ impl PressureGate {
         }
     }
 
-    #[cfg_attr(
-        not(any(test, target_os = "linux", target_os = "windows")),
-        allow(dead_code)
-    )]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub(crate) const fn is_low(&self) -> bool {
         self.level.is_low()
     }

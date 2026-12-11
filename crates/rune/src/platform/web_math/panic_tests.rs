@@ -24,7 +24,9 @@ fn extract_payload_handles_str_string_empty_and_non_string() {
     assert_eq!(WebPanicInfo::extract_payload(empty_msg), "");
 
     struct CustomPayload(u32);
-    let custom: &(dyn Any + Send) = &CustomPayload(7);
+    let payload = CustomPayload(7);
+    assert_eq!(payload.0, 7);
+    let custom: &(dyn Any + Send) = &payload;
     assert_eq!(WebPanicInfo::extract_payload(custom), NON_STRING_PANIC_MESSAGE);
 
     let int_payload: &(dyn Any + Send) = &123usize;

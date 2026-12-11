@@ -272,7 +272,7 @@ impl EditMenuHost {
         source_point: (f32, f32),
         actions: EditMenuActions,
     ) {
-        if let Some((interaction, del)) = (unsafe { self.ensure_interaction(view, slot) }) {
+        if let Some((interaction, del)) = unsafe { self.ensure_interaction(view, slot) } {
             let ptr = unsafe { state_ptr(&**del) };
             if !ptr.is_null() {
                 unsafe {

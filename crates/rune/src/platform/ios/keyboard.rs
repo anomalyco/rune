@@ -50,7 +50,7 @@ pub(crate) fn keyboard_inset_from_rects(view_bounds: [f32; 4], kb_in_view: [f32;
 
 /// Validates an Objective-C `NSValue.objCType` C string as holding a `CGRect` (64-bit `double`
 /// or 32-bit `float` `CGFloat` fields) before reading its bytes.
-#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn objc_type_is_cgrect(objc_type: &str) -> bool {
     matches!(
         objc_type,

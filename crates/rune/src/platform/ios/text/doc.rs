@@ -122,6 +122,7 @@ impl TextDoc {
     /// Inverse of [`Self::field_byte`]: maps a full-field UTF-8 byte offset within this document's
     /// active window (`base_start..=base_start + text.len()`) into its UTF-16 code-unit offset.
     /// Returns `None` outside the active window or for `SecureField` / `AppEditor`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn offset_of(&self, field_byte: usize) -> Option<usize> {
         if self.kind != DocKind::PlainField {

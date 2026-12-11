@@ -239,6 +239,7 @@ impl AndroidTreeIndex {
     }
 
     /// Returns the Android virtual view ID currently holding TalkBack accessibility focus.
+    #[cfg(all(feature = "accessibility", target_os = "android"))]
     #[inline]
     pub(crate) fn accessibility_focus(&self) -> Option<i32> {
         self.accessibility_focus

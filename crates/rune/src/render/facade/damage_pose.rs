@@ -140,6 +140,7 @@ impl Renderer {
             &mut self, device: &wgpu::Device, queue: &wgpu::Queue, surface: &crate::NativeSurface
         ) -> Result<Option<crate::native_surface::ImportedSurface>, String>;
         core pub(crate) fn last_instances(&self) -> Option<&[Instance]>;
+        #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
         core_mut pub(crate) fn next_instances(
             &mut self, paint: u64, patched: Option<Vec<u32>>, instances: &[Instance]
         );

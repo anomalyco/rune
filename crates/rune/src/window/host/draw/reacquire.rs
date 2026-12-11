@@ -323,11 +323,14 @@ impl WindowFrame<'_> {
             &mut self.state.profile,
             info,
         );
-        let mut keep_pose_plan = false;
-        if let RenderPrep::Ready(ref p) = prep {
-            self.state.encoded_present_frame_id = p.encoded_present_frame_id;
-            keep_pose_plan = p.pose_only;
-        }
+        let keep_pose_plan = match prep {
+            RenderPrep::Ready(ref p) => {
+                self.state.encoded_present_frame_id = p.encoded_present_frame_id;
+                p.pose_only
+            }
+            #[cfg(any(test, target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32"))]
+            RenderPrep::Abort => false,
+        };
         if !keep_pose_plan {
             self.state.pose_plan = None;
             if self.state.frame_decision == crate::window::surface::FrameDecision::PoseOnly {
