@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_3};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::el::PointerTelemetry;
 use crate::runtime::PointerTarget;
@@ -625,36 +626,37 @@ fn pointer_region_ring_resolves_interleaved_regions_and_rejects_stale_ids() {
 fn guard_read_defers_reentrant_destroy_so_shutdown_is_never_skipped() {
     let pump = EventPump::new();
     let inner = RefCell::new(attached_state());
+    let mut replayed = Vec::new();
     let mut shutdown_ran = false;
 
-    let (read_hovering, deferred) = pump
-        .guard_read(|| {
-            let guard = inner.try_borrow().expect("immutable borrow succeeds");
-            // Simulate a reentrant `Event::Destroy` fired while `inner` is immutably borrowed.
-            pump.dispatch_handled(Event::Destroy, |_| {
-                unreachable!("Destroy must be deferred while guard_read is active")
-            });
-            guard.hovering
-        })
+    let read_hovering = pump
+        .guard_read(
+            || {
+                let guard = inner.try_borrow().expect("immutable borrow succeeds");
+                // Simulate a reentrant `Event::Destroy` fired while `inner` is immutably borrowed.
+                pump.dispatch_handled(Event::Destroy, |_| {
+                    unreachable!("Destroy must be deferred while guard_read is active")
+                });
+                guard.hovering
+            },
+            |ev| {
+                replayed.push(ev.clone());
+                pump.dispatch_handled(ev, |next| {
+                    let Ok(mut state) = inner.try_borrow_mut() else {
+                        return false;
+                    };
+                    let fx = collect(&mut state, next);
+                    if fx.contains(&Effect::Shutdown) {
+                        shutdown_ran = true;
+                    }
+                    true
+                });
+            },
+        )
         .expect("guard_read runs when pump is idle");
 
     assert!(!read_hovering);
-    assert_eq!(deferred.len(), 1);
-    assert!(matches!(deferred[0], Event::Destroy));
-
-    // Once `guard_read` returns, `inner` is unborrowed and draining deferred `Destroy` runs `Shutdown`.
-    for ev in deferred {
-        pump.dispatch_handled(ev, |next| {
-            let Ok(mut state) = inner.try_borrow_mut() else {
-                return false;
-            };
-            let fx = collect(&mut state, next);
-            if fx.contains(&Effect::Shutdown) {
-                shutdown_ran = true;
-            }
-            true
-        });
-    }
+    assert_eq!(replayed, vec![Event::Destroy]);
     assert!(shutdown_ran, "deferred Destroy must run Effect::Shutdown");
     assert!(inner.borrow().destroyed);
 
@@ -677,4 +679,55 @@ fn guard_read_defers_reentrant_destroy_so_shutdown_is_never_skipped() {
         true
     });
     assert!(shutdown2, "retry after borrow conflict must still run Effect::Shutdown");
+}
+
+#[test]
+fn guard_read_replays_queued_destroy_even_when_read_callback_panics() {
+    let pump = EventPump::new();
+    let inner = RefCell::new(attached_state());
+    let replayed = RefCell::new(Vec::new());
+    let shutdown_ran = RefCell::new(false);
+
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        pump.guard_read::<bool>(
+            || {
+                let guard = inner.try_borrow().expect("immutable borrow succeeds");
+                // Simulate a reentrant detach + Destroy queued from a custom `pointer_map`
+                // callback that then panics while `inner` is immutably borrowed.
+                pump.dispatch_handled(Event::WindowDetached, |_| {
+                    unreachable!("WindowDetached must be deferred while guard_read is active")
+                });
+                pump.dispatch_handled(Event::Destroy, |_| {
+                    unreachable!("Destroy must be deferred while guard_read is active")
+                });
+                assert!(!guard.destroyed);
+                panic!("simulated pointer_map panic");
+            },
+            |ev| {
+                replayed.borrow_mut().push(ev.clone());
+                pump.dispatch_handled(ev, |next| {
+                    let Ok(mut state) = inner.try_borrow_mut() else {
+                        return false;
+                    };
+                    let fx = collect(&mut state, next);
+                    if fx.contains(&Effect::Shutdown) {
+                        *shutdown_ran.borrow_mut() = true;
+                    }
+                    true
+                });
+            },
+        )
+    }));
+
+    assert!(res.is_err(), "read callback panic should still propagate");
+    assert_eq!(
+        *replayed.borrow(),
+        vec![Event::WindowDetached, Event::Destroy],
+        "queued lifecycle events and Destroy must replay in FIFO order on unwind"
+    );
+    assert!(
+        *shutdown_ran.borrow(),
+        "replayed Destroy during guard_read unwind must run Effect::Shutdown"
+    );
+    assert!(inner.borrow().destroyed);
 }
