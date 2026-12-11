@@ -86,8 +86,10 @@ pub(in crate::runtime) fn push_mark(out: &mut Vec<Instance>, flow: TextFlow<'_>,
     for line in marked.split_inclusive('\n') {
         let (from, to) = laid(at, at + line.trim_end_matches(['\n', '\r']).len());
         for (bb, _) in flow.range_boxes(from, to, true) {
-            let rect = pixel_rect(origin, bb, k);
+            let mut rect = pixel_rect(origin, bb, k);
             if !super::visibility::rect_in_clip(rect, clip) { continue; }
+            super::selectable::clamp_vertical_overlap(out, &mut rect, fill, clip, 0);
+            if rect[3] <= 0.0 { continue; }
             out.push(rect_inst(rect, fill, 0.0, clip, fade));
         }
         at += line.len();

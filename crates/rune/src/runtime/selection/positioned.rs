@@ -139,8 +139,10 @@ impl RuntimeCore {
             let fill = premul(highlight, b.o, srgb);
             for &(_, a, end) in mark_ranges.iter().filter(|m| m.0 == i) {
                 pt.for_each_range_box(a, end, |r| {
-                    let pr = tf.pixel_rect(r);
+                    let mut pr = tf.pixel_rect(r);
                     if !super::visibility::rect_in_clip(pr, b.clip) { return; }
+                    selectable::clamp_vertical_overlap(&self.instances, &mut pr, fill, b.clip, 0);
+                    if pr[3] <= 0.0 { return; }
                     self.instances.push(rect_inst(pr, fill, 0.0, b.clip, b.fade));
                 });
             }
@@ -151,8 +153,10 @@ impl RuntimeCore {
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;
             pt.for_each_range_box(a, end, |r| {
-                let pr = tf.pixel_rect(r);
+                let mut pr = tf.pixel_rect(r);
                 if !super::visibility::rect_in_clip(pr, b.clip) { return; }
+                selectable::clamp_vertical_overlap(&self.instances, &mut pr, fill, b.clip, 0);
+                if pr[3] <= 0.0 { return; }
                 self.instances.push(rect_inst(pr, fill, radius, b.clip, b.fade));
             });
         } else if let Some((byte, aff)) = collapsed

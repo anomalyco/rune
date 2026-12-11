@@ -48,6 +48,7 @@ pub(in crate::runtime) use text_selection::{Heard, Snapshot};
 pub use text_selection::{
     SelectedText, SelectionChange, TextSelection, VirtualDocumentCopyRange, VirtualDocumentEndpoint,
 };
+pub(in crate::runtime::selection) use runs::clamp_vertical_overlap;
 pub(in crate::runtime) use runs::{push_field_selection, push_selection};
 pub(in crate::runtime) use units::floor_boundary;
 pub(crate) use units::{Unit, extend, unit_at, with_trailing_space};

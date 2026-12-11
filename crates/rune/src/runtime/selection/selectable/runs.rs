@@ -2,6 +2,62 @@
 //! per run of words flowed as separate texts.
 use super::*;
 
+/// Trims `rect`'s vertical extent against recent `KIND_RECT` selection/mark rects in
+/// `out[scan_from..]` with matching `fill` and `clip` that horizontally overlap `rect` and lie on
+/// a different visual line. Prevents 1+ px double-blended seams from pixel rounding, chip height
+/// expansion, or stacked `selection_group` texts while preserving multi-column gutters and
+/// same-line BiDi/chip joining.
+pub(in crate::runtime::selection) fn clamp_vertical_overlap(
+    out: &[Instance],
+    rect: &mut [f32; 4],
+    fill: [f32; 4],
+    clip: [f32; 4],
+    scan_from: usize,
+) {
+    clamp_vertical_overlap_excluding(out, rect, fill, clip, scan_from, None);
+}
+
+fn clamp_vertical_overlap_excluding(
+    out: &[Instance],
+    rect: &mut [f32; 4],
+    fill: [f32; 4],
+    clip: [f32; 4],
+    scan_from: usize,
+    skip: Option<usize>,
+) {
+    let from = out.len().saturating_sub(256).max(scan_from);
+    for (idx, i) in out[from..].iter().enumerate() {
+        if skip == Some(from + idx) {
+            continue;
+        }
+        if rect[3] <= 0.0 {
+            return;
+        }
+        if i.params[1] != crate::render::KIND_RECT
+            || i.params[0] != 0.0
+            || i.fill != fill
+            || i.clip != clip
+            || i.rect[3] <= 0.0
+        {
+            continue;
+        }
+        let (r_x0, r_y0, r_x1, r_y1, r_h) = (rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3], rect[3]);
+        let (i_x0, i_y0, i_x1, i_y1, i_h) = (i.rect[0], i.rect[1], i.rect[0] + i.rect[2], i.rect[1] + i.rect[3], i.rect[3]);
+        if !(i_x0 < r_x1 && i_x1 > r_x0) {
+            continue;
+        }
+        if (r_y0 - i_y0).abs() < 0.5 * i_h.min(r_h) {
+            continue;
+        }
+        if i_y0 < r_y0 && i_y1 > r_y0 {
+            rect[1] = i_y1;
+            rect[3] = (r_y1 - i_y1).max(0.0);
+        } else if i_y0 > r_y0 && i_y0 < r_y1 {
+            rect[3] = (i_y0 - r_y0).max(0.0);
+        }
+    }
+}
+
 /// Pushes the selection boxes of bytes `a..b` of `layout`, whose top-left draws at `origin`
 /// (device px) `k` times its size. Text fields and selectable text both draw through here, so
 /// their highlights match.
@@ -14,8 +70,10 @@ pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow
         return;
     }
     for (bb, _) in flow.range_boxes(a, b, true) {
-        let rect = super::super::text_marks::pixel_rect(origin, bb, k);
+        let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
+        clamp_vertical_overlap(out, &mut rect, fill, clip, join_from);
+        if rect[3] <= 0.0 { continue; }
         let radius = 2.0 * s * k;
         extend_run(out, rect, fill, radius, clip, fade, 40.0 * s * k, join_from);
     }
@@ -27,8 +85,10 @@ pub(in crate::runtime) fn push_selection(out: &mut Vec<Instance>, flow: TextFlow
 pub(in crate::runtime) fn push_field_selection(out: &mut Vec<Instance>, layout: TextFlow<'_>, a: usize, b: usize, origin: [f32; 2], k: f32,
     fill: [f32; 4], s: f32, clip: [f32; 4], fade: [f32; 4]) {
     for (bb, _) in layout.range_boxes(a, b, true) {
-        let rect = super::super::text_marks::pixel_rect(origin, bb, k);
+        let mut rect = super::super::text_marks::pixel_rect(origin, bb, k);
         if !super::super::visibility::rect_in_clip(rect, clip) { continue; }
+        clamp_vertical_overlap(out, &mut rect, fill, clip, 0);
+        if rect[3] <= 0.0 { continue; }
         out.push(rect_inst(rect, fill, 2.0 * s * k, clip, fade));
     }
 }
@@ -57,18 +117,33 @@ fn extend_run(out: &mut Vec<Instance>, mut rect: [f32; 4], fill: [f32; 4], radiu
         if let Some(c) = chip {
             let (top, bottom) = (c[1].min(rect[1]), (c[1] + c[3]).max(rect[1] + rect[3]));
             rect = [c[0], top, rect[0] + rect[2] - c[0], bottom - top];
+            clamp_vertical_overlap(out, &mut rect, fill, clip, from);
+            if rect[3] <= 0.0 {
+                return;
+            }
         }
         return out.push(rect_inst(rect, fill, radius, clip, fade));
     };
     let covered = out[at + 1..].iter().any(|i| i.params[1] == crate::render::KIND_RECT && i.fill != fill && i.fill[3] > 0.0);
-    let prev = &mut out[at];
-    let (top, bottom) = (prev.rect[1].min(rect[1]), (prev.rect[1] + prev.rect[3]).max(rect[1] + rect[3]));
+    let prev_rect = out[at].rect;
+    let (top, bottom) = (prev_rect[1].min(rect[1]), (prev_rect[1] + prev_rect[3]).max(rect[1] + rect[3]));
     if covered {
-        let left = (prev.rect[0] + prev.rect[2]).min(rect[0]);
+        let left = (prev_rect[0] + prev_rect[2]).min(rect[0]);
         rect = [left, top, rect[0] + rect[2] - left, bottom - top];
+        clamp_vertical_overlap(out, &mut rect, fill, clip, from);
+        if rect[3] <= 0.0 {
+            return;
+        }
         return out.push(rect_inst(rect, fill, radius, clip, fade));
     }
-    prev.rect[2] = prev.rect[0].max(rect[0] + rect[2]) - prev.rect[0];
-    prev.rect[1] = top;
-    prev.rect[3] = bottom - top;
+    let mut merged = [
+        prev_rect[0],
+        top,
+        prev_rect[0].max(rect[0] + rect[2]) - prev_rect[0],
+        bottom - top,
+    ];
+    clamp_vertical_overlap_excluding(out, &mut merged, fill, clip, from, Some(at));
+    if merged[3] > 0.0 {
+        out[at].rect = merged;
+    }
 }
