@@ -1,9 +1,22 @@
 //! Build the fold-projected layout and map between source bytes, visual rows, and scroll offsets.
 
-use super::{CodeLayoutOptions, CodeLayoutSnapshot, SourceAnchor, VisibleLineMetrics, VisualRow};
-use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
-use rune::text::RichLayoutOptions;
 use std::ops::Range;
+
+use rune::Direction;
+use rune::text::RichLayoutOptions;
+
+use super::{
+    CodeLayoutOptions, CodeLayoutSnapshot, LayoutRows, SnapshotMeasurer, SourceAnchor,
+    VisibleLineMetrics, VisualRow,
+};
+use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
+
+#[derive(Clone)]
+struct MeasuredRow {
+    range: Range<usize>,
+    block_min: f32,
+    block_max: f32,
+}
 
 impl CodeLayoutSnapshot {
     /// Builds a [`CodeLayoutSnapshot`] from `source`, optional `folds`, and `opts`.
@@ -39,96 +52,63 @@ impl CodeLayoutSnapshot {
         let mut visible_lines = Vec::with_capacity(vis_count);
         let mut visual_rows = Vec::with_capacity(vis_count);
 
-        if let Some(w) = wrap_width {
-            let display = byte_map.display_text(source);
-            let disp_bytes = display.as_bytes();
-            let disp_starts: Vec<usize> = vis_sources
-                .iter()
-                .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
-                .collect();
+        let display = byte_map.display_text(source);
+        let disp_bytes = display.as_bytes();
+        let disp_starts: Vec<usize> = vis_sources
+            .iter()
+            .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
+            .collect();
 
-            let layout_opts = if opts.wrap_anywhere {
-                RichLayoutOptions::new().wrap_anywhere()
-            } else {
-                RichLayoutOptions::default()
-            };
-            let measured = if display.is_empty() {
-                Vec::new()
-            } else {
-                rune::text::measure_lines_with(&display, opts.style, Some(w), layout_opts)
-            };
+        let measurer = SnapshotMeasurer(rune::text::active_measurer());
+        let mut layout_opts = RichLayoutOptions::new().direction(Direction::Ltr);
+        if wrap_width.is_some() && opts.wrap_anywhere {
+            layout_opts = layout_opts.wrap_anywhere();
+        }
+        let measured = if display.is_empty() {
+            Vec::new()
+        } else {
+            rune::text::measure_line_metrics_with(&display, opts.style, wrap_width, layout_opts)
+        };
 
-            let mut per_line_ranges: Vec<Vec<Range<usize>>> = vec![Vec::new(); vis_count];
-            if !measured.is_empty() && !disp_starts.is_empty() {
-                let trailing_nl = disp_bytes.last() == Some(&b'\n');
-                let last_disp = disp_starts[disp_starts.len() - 1];
-                let mut vis_idx = 0usize;
-                for (range, _) in measured {
-                    let start = range.start.min(disp_bytes.len());
-                    let end = range.end.min(disp_bytes.len()).max(start);
-                    if range.is_empty()
-                        && start == disp_bytes.len()
-                        && trailing_nl
-                        && last_disp < disp_bytes.len()
-                    {
-                        continue;
-                    }
-                    while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
-                        vis_idx += 1;
-                    }
-                    let src_start = source.floor_char_boundary(byte_map.display_to_source_byte(start));
-                    let src_end = source
-                        .floor_char_boundary(byte_map.display_to_source_byte(end))
-                        .max(src_start);
-                    per_line_ranges[vis_idx].push(src_start..src_end);
+        let mut per_line_rows: Vec<Vec<MeasuredRow>> = vec![Vec::new(); vis_count];
+        if !measured.is_empty() && !disp_starts.is_empty() {
+            let trailing_nl = disp_bytes.last() == Some(&b'\n');
+            let last_disp = disp_starts[disp_starts.len() - 1];
+            let mut vis_idx = 0usize;
+            for line in measured {
+                let start = line.range.start.min(disp_bytes.len());
+                let end = line.range.end.min(disp_bytes.len()).max(start);
+                if line.range.is_empty()
+                    && start == disp_bytes.len()
+                    && trailing_nl
+                    && last_disp < disp_bytes.len()
+                {
+                    continue;
                 }
-            }
-
-            for (vis_idx, &src_line) in vis_sources.iter().enumerate() {
-                let first_vr = visual_rows.len();
-                let line_y = first_vr as f32 * line_height;
-                let ranges = &per_line_ranges[vis_idx];
-                if ranges.is_empty() {
-                    visual_rows.push(VisualRow {
-                        visual_row: first_vr,
-                        source_line: src_line,
-                        sub_row: 0,
-                        byte_start: starts[src_line],
-                        byte_end: line_ends[src_line],
-                        y: line_y,
-                        height: line_height,
-                    });
-                } else {
-                    for (sub_row, r) in ranges.iter().enumerate() {
-                        let vr = visual_rows.len();
-                        visual_rows.push(VisualRow {
-                            visual_row: vr,
-                            source_line: src_line,
-                            sub_row,
-                            byte_start: r.start,
-                            byte_end: r.end,
-                            y: vr as f32 * line_height,
-                            height: line_height,
-                        });
-                    }
+                while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
+                    vis_idx += 1;
                 }
-                let row_count = visual_rows.len() - first_vr;
-                visible_lines.push(VisibleLineMetrics {
-                    source_line: src_line,
-                    line_number: first_line.saturating_add(src_line),
-                    first_visual_row: first_vr,
-                    visual_row_count: row_count,
-                    byte_start: starts[src_line],
-                    y: line_y,
-                    height: row_count as f32 * line_height,
-                    fold: folds.fold_at(src_line),
+                let src_start = source.floor_char_boundary(byte_map.display_to_source_byte(start));
+                let src_end = source
+                    .floor_char_boundary(byte_map.display_to_source_byte(end))
+                    .max(src_start);
+                per_line_rows[vis_idx].push(MeasuredRow {
+                    range: src_start..src_end,
+                    block_min: line.block_min,
+                    block_max: line.block_max,
                 });
             }
-        } else {
-            for (vis_idx, &src_line) in vis_sources.iter().enumerate() {
-                let y = vis_idx as f32 * line_height;
+        }
+
+        let mut prev_row_y = 0.0f32;
+        let mut cursor_y = 0.0f32;
+        for (vis_idx, &src_line) in vis_sources.iter().enumerate() {
+            let first_vr = visual_rows.len();
+            let rows_for_line = &per_line_rows[vis_idx];
+            if rows_for_line.is_empty() {
+                let y = cursor_y.max(prev_row_y);
                 visual_rows.push(VisualRow {
-                    visual_row: vis_idx,
+                    visual_row: first_vr,
                     source_line: src_line,
                     sub_row: 0,
                     byte_start: starts[src_line],
@@ -136,32 +116,64 @@ impl CodeLayoutSnapshot {
                     y,
                     height: line_height,
                 });
-                visible_lines.push(VisibleLineMetrics {
-                    source_line: src_line,
-                    line_number: first_line.saturating_add(src_line),
-                    first_visual_row: vis_idx,
-                    visual_row_count: 1,
-                    byte_start: starts[src_line],
-                    y,
-                    height: line_height,
-                    fold: folds.fold_at(src_line),
-                });
+                prev_row_y = y;
+                cursor_y = cursor_y.max(y + line_height);
+            } else {
+                for (sub_row, mr) in rows_for_line.iter().enumerate() {
+                    let vr = visual_rows.len();
+                    let raw_y = if mr.block_min.is_finite() { mr.block_min.max(0.0) } else { cursor_y };
+                    let y = raw_y.max(prev_row_y);
+                    let raw_h = if mr.block_max.is_finite() { mr.block_max - raw_y } else { f32::NAN };
+                    let height = if raw_h.is_finite() && raw_h > 0.0 { raw_h } else { line_height };
+                    visual_rows.push(VisualRow {
+                        visual_row: vr,
+                        source_line: src_line,
+                        sub_row,
+                        byte_start: mr.range.start,
+                        byte_end: mr.range.end,
+                        y,
+                        height,
+                    });
+                    prev_row_y = y;
+                    cursor_y = cursor_y.max(y + height);
+                }
             }
+            let row_count = visual_rows.len() - first_vr;
+            let first_row = visual_rows[first_vr];
+            let last_row = visual_rows[visual_rows.len() - 1];
+            let line_y = first_row.y;
+            let line_h = ((last_row.y + last_row.height) - line_y).max(0.0);
+            visible_lines.push(VisibleLineMetrics {
+                source_line: src_line,
+                line_number: first_line.saturating_add(src_line),
+                first_visual_row: first_vr,
+                visual_row_count: row_count,
+                byte_start: starts[src_line],
+                y: line_y,
+                height: line_h,
+                fold: folds.fold_at(src_line),
+            });
         }
 
-        let total_height = visual_rows.len() as f32 * line_height;
+        let total_height = visual_rows.iter().fold(0.0f32, |acc, r| acc.max(r.y + r.height));
+        let rows = Box::new(LayoutRows {
+            style: opts.style,
+            measurer,
+            display: display.into_owned().into_boxed_str(),
+            line_starts: starts.into_boxed_slice(),
+            line_ends,
+            visible_lines: visible_lines.into_boxed_slice(),
+            visual_rows: visual_rows.into_boxed_slice(),
+        });
         Self {
             first_line,
             pad_y,
             line_height,
             wrap_width,
             wrap_anywhere: opts.wrap_anywhere,
-            line_starts: starts.into_boxed_slice(),
-            line_ends,
             folds,
             byte_map,
-            visible_lines: visible_lines.into_boxed_slice(),
-            visual_rows: visual_rows.into_boxed_slice(),
+            rows,
             total_height,
         }
     }
@@ -181,7 +193,7 @@ impl CodeLayoutSnapshot {
         self.pad_y
     }
 
-    /// Height of one visual row in points (`style.line_px()`).
+    /// Nominal height of one visual row in points (`style.line_px()`).
     pub const fn line_height(&self) -> f32 {
         self.line_height
     }
@@ -203,27 +215,27 @@ impl CodeLayoutSnapshot {
 
     /// Total authored (unfolded) logical line count.
     pub fn line_count(&self) -> usize {
-        self.line_starts.len()
+        self.rows.line_starts.len()
     }
 
     /// Number of visible logical lines after collapsed folds.
     pub fn visible_line_count(&self) -> usize {
-        self.visible_lines.len()
+        self.rows.visible_lines.len()
     }
 
     /// Number of rendered visual rows after wrapping and collapsed folds.
     pub fn visual_row_count(&self) -> usize {
-        self.visual_rows.len()
+        self.rows.visual_rows.len()
     }
 
     /// All visible logical line metrics in ascending order.
     pub fn visible_lines(&self) -> &[VisibleLineMetrics] {
-        &self.visible_lines
+        &self.rows.visible_lines
     }
 
     /// All rendered visual rows in ascending order.
     pub fn visual_rows(&self) -> &[VisualRow] {
-        &self.visual_rows
+        &self.rows.visual_rows
     }
 
     /// Sanitized [`FoldMap`] used for this snapshot.
@@ -238,38 +250,38 @@ impl CodeLayoutSnapshot {
 
     /// Metrics for the `visible_idx`-th visible logical line.
     pub fn visible_line(&self, visible_idx: usize) -> Option<VisibleLineMetrics> {
-        self.visible_lines.get(visible_idx).copied()
+        self.rows.visible_lines.get(visible_idx).copied()
     }
 
     /// Metrics for the visible logical line corresponding to authored `source_line` (hidden lines
     /// snap to their enclosing visible fold header).
     pub fn visible_line_for_source(&self, source_line: usize) -> Option<VisibleLineMetrics> {
-        if self.visible_lines.is_empty() {
+        if self.rows.visible_lines.is_empty() {
             return None;
         }
         let vis_idx = self.folds.source_to_visible_line(source_line);
-        self.visible_lines.get(vis_idx).copied()
+        self.rows.visible_lines.get(vis_idx).copied()
     }
 
     /// Maps an authored UTF-8 `byte` offset (clamped to `source_len`) to 0-based `(line, col)`.
     pub fn byte_to_line_col(&self, byte: usize) -> (usize, usize) {
-        if self.line_starts.is_empty() {
+        if self.rows.line_starts.is_empty() {
             return (0, 0);
         }
         let clamped = byte.min(self.source_len());
-        let next = self.line_starts.partition_point(|&s| s <= clamped);
+        let next = self.rows.line_starts.partition_point(|&s| s <= clamped);
         let line = next.saturating_sub(1);
-        (line, clamped.saturating_sub(self.line_starts[line]))
+        (line, clamped.saturating_sub(self.rows.line_starts[line]))
     }
 
     /// Maps a 0-based `(line, col)` pair to an authored UTF-8 byte offset, clamping `line` to the
     /// last line and `col` to that line's content end (so out-of-range columns stay on `line`).
     pub fn line_col_to_byte(&self, line: usize, col: usize) -> usize {
-        if self.line_starts.is_empty() {
+        if self.rows.line_starts.is_empty() {
             return 0;
         }
-        let idx = line.min(self.line_starts.len() - 1);
-        self.line_starts[idx].saturating_add(col).min(self.line_ends[idx])
+        let idx = line.min(self.rows.line_starts.len() - 1);
+        self.rows.line_starts[idx].saturating_add(col).min(self.rows.line_ends[idx])
     }
 
     /// Maps an authored byte offset to a displayed byte offset across collapsed folds in
@@ -287,30 +299,31 @@ impl CodeLayoutSnapshot {
     /// Returns the rendered [`VisualRow`] at text-local vertical coordinate `text_y` (clamped to
     /// the first/last row; non-finite values map to row `0`).
     pub fn visual_row_at_y(&self, text_y: f32) -> Option<VisualRow> {
-        if self.visual_rows.is_empty() {
+        let rows = &self.rows.visual_rows;
+        if rows.is_empty() {
             return None;
         }
-        if !text_y.is_finite() || text_y <= 0.0 {
-            return Some(self.visual_rows[0]);
+        if !text_y.is_finite() || text_y <= rows[0].y {
+            return Some(rows[0]);
         }
-        let idx = ((text_y / self.line_height).floor() as usize).min(self.visual_rows.len() - 1);
-        Some(self.visual_rows[idx])
+        let next = rows.partition_point(|r| r.y <= text_y);
+        Some(rows[next.saturating_sub(1).min(rows.len() - 1)])
     }
 
     /// Returns the rendered [`VisualRow`] holding authored UTF-8 `byte` (clamped to `source_len`;
     /// bytes inside a collapsed fold body snap to the first visual row of the enclosing header).
     pub fn visual_row_for_byte(&self, byte: usize) -> Option<VisualRow> {
-        if self.visual_rows.is_empty() {
+        if self.rows.visual_rows.is_empty() {
             return None;
         }
         let clamped = byte.min(self.source_len());
         let (src_line, _) = self.byte_to_line_col(clamped);
         let metrics = self.visible_line_for_source(src_line)?;
         if self.folds.is_line_hidden(src_line) {
-            return self.visual_rows.get(metrics.first_visual_row).copied();
+            return self.rows.visual_rows.get(metrics.first_visual_row).copied();
         }
         let end = metrics.first_visual_row + metrics.visual_row_count;
-        let slice = &self.visual_rows[metrics.first_visual_row..end];
+        let slice = &self.rows.visual_rows[metrics.first_visual_row..end];
         let mut chosen = slice[0];
         for &row in &slice[1..] {
             if row.byte_start <= clamped {
@@ -325,6 +338,68 @@ impl CodeLayoutSnapshot {
     /// Returns the rendered [`VisualRow`] holding 0-based `(line, col)`.
     pub fn visual_row_for_line_col(&self, line: usize, col: usize) -> Option<VisualRow> {
         self.visual_row_for_byte(self.line_col_to_byte(line, col))
+    }
+
+    /// Text-local `[x, y]` coordinates in points for authored UTF-8 `byte` (clamped to
+    /// `source_len`; bytes inside a collapsed fold body snap to the start of the enclosing fold
+    /// header's first visual row).
+    pub fn position_for_byte(&self, byte: usize) -> [f32; 2] {
+        if self.rows.visual_rows.is_empty() {
+            return [0.0, 0.0];
+        }
+        let clamped = byte.min(self.source_len());
+        let Some(row) = self.visual_row_for_byte(clamped) else {
+            return [0.0, 0.0];
+        };
+        let (src_line, _) = self.byte_to_line_col(clamped);
+        if self.folds.is_line_hidden(src_line) {
+            return [0.0, row.y];
+        }
+        let display = &self.rows.display;
+        let row_disp_start = display.floor_char_boundary(
+            self.byte_map.source_to_display_byte(row.byte_start).min(display.len()),
+        );
+        let row_disp_end = display
+            .floor_char_boundary(
+                self.byte_map.source_to_display_byte(row.byte_end).min(display.len()),
+            )
+            .max(row_disp_start);
+        let target_src = clamped.clamp(row.byte_start, row.byte_end);
+        let target_disp = display
+            .floor_char_boundary(
+                self.byte_map.source_to_display_byte(target_src).min(row_disp_end),
+            )
+            .max(row_disp_start);
+        let rel = target_disp - row_disp_start;
+        let x = if rel == 0 {
+            0.0
+        } else {
+            let line_slice = &display[row_disp_start..row_disp_end];
+            let opts = RichLayoutOptions::new().direction(Direction::Ltr);
+            rune::text::measure_byte_x_with_measurer(
+                line_slice,
+                rel,
+                self.rows.style,
+                opts,
+                self.rows.measurer.as_deref(),
+            )
+        };
+        [x, row.y]
+    }
+
+    /// Text-local `[x, y]` coordinates in points for 0-based `(line, col)`.
+    pub fn position_for_line_col(&self, line: usize, col: usize) -> [f32; 2] {
+        self.position_for_byte(self.line_col_to_byte(line, col))
+    }
+
+    /// Text-local `x` coordinate in points for authored UTF-8 `byte`.
+    pub fn x_for_byte(&self, byte: usize) -> f32 {
+        self.position_for_byte(byte)[0]
+    }
+
+    /// Text-local `x` coordinate in points for 0-based `(line, col)`.
+    pub fn x_for_line_col(&self, line: usize, col: usize) -> f32 {
+        self.position_for_line_col(line, col)[0]
     }
 
     /// Text-local `y` coordinate in points for authored UTF-8 `byte`.
@@ -361,7 +436,7 @@ impl CodeLayoutSnapshot {
         let row_content_y = self.pad_y + row.y;
         let max_neg = -(row.height * 0.999);
         let pixel_offset = (row_content_y - sy).max(max_neg);
-        let line_start = self.line_starts.get(row.source_line).copied().unwrap_or(0);
+        let line_start = self.rows.line_starts.get(row.source_line).copied().unwrap_or(0);
         SourceAnchor {
             line: row.source_line,
             col: row.byte_start.saturating_sub(line_start),

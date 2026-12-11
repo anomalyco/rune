@@ -17,6 +17,87 @@ pub fn measure(text: &str, spans: &[Span], style: TextStyle, max_width: Option<f
     measure_with(text, spans, style, max_width, RichLayoutOptions::default())
 }
 
+/// Visual line geometry returned by [`measure_line_metrics`] and [`measure_line_metrics_with`],
+/// in logical points.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MeasuredLineMetrics {
+    /// UTF-8 byte range in the source text (without trailing `\r` or `\n`).
+    pub range: std::ops::Range<usize>,
+    /// Alphabetic baseline offset from the top of the text layout in points.
+    pub baseline: f32,
+    /// Top vertical bound of the line box in points (`block_min_coord`).
+    pub block_min: f32,
+    /// Bottom vertical bound of the line box in points (`block_max_coord`).
+    pub block_max: f32,
+}
+
+/// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
+/// range (without trailing line-break characters), baseline, and vertical line-box bounds
+/// (`block_min` / `block_max`) in logical points.
+#[doc(hidden)]
+pub fn measure_line_metrics(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+) -> Vec<MeasuredLineMetrics> {
+    measure_line_metrics_with(text, style, max_width, RichLayoutOptions::default())
+}
+
+/// Like [`measure_line_metrics`], laid out with [`RichLayoutOptions`] (such as
+/// [`RichLayoutOptions::wrap_anywhere`]).
+#[doc(hidden)]
+pub fn measure_line_metrics_with(
+    text: &str,
+    style: TextStyle,
+    max_width: Option<f32>,
+    options: RichLayoutOptions,
+) -> Vec<MeasuredLineMetrics> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    with_text(|t| {
+        if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
+            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
+            if let Some(m) = t.try_measure_custom(
+                text, style, width, wrap, options.alignment(),
+                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
+            ) {
+                return m.lines.into_iter().map(|line| {
+                    let mut r = line.bytes;
+                    while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                        r.end -= 1;
+                    }
+                    let block_min = if line.top.is_finite() { line.top } else { 0.0 };
+                    let height = if line.height.is_finite() && line.height > 0.0 { line.height } else { 0.0 };
+                    MeasuredLineMetrics {
+                        range: r,
+                        baseline: line.baseline,
+                        block_min,
+                        block_max: block_min + height,
+                    }
+                }).collect();
+            }
+        }
+        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
+        l.lines()
+            .map(|line| {
+                let mut r = line.text_range();
+                while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
+                    r.end -= 1;
+                }
+                let m = line.metrics();
+                MeasuredLineMetrics {
+                    range: r,
+                    baseline: m.baseline,
+                    block_min: m.block_min_coord,
+                    block_max: m.block_max_coord,
+                }
+            })
+            .collect()
+    })
+}
+
 /// Visual lines of `text` laid out in `style` at `max_width` points: each line's UTF-8 byte
 /// range (without trailing line-break characters) and its baseline offset from the top in points.
 #[doc(hidden)]
@@ -37,37 +118,101 @@ pub fn measure_lines_with(
     max_width: Option<f32>,
     options: RichLayoutOptions,
 ) -> Vec<(std::ops::Range<usize>, f32)> {
-    if text.is_empty() {
-        return Vec::new();
+    measure_line_metrics_with(text, style, max_width, options)
+        .into_iter()
+        .map(|m| (m.range, m.baseline))
+        .collect()
+}
+
+fn measure_byte_x_custom(
+    measurer: &dyn crate::TextMeasurer,
+    line_text: &str,
+    at: usize,
+    style: TextStyle,
+    options: RichLayoutOptions,
+) -> Option<f32> {
+    if options.text_dir_value() == crate::TextDir::Fixed(crate::Flow::Rtl) {
+        return None;
+    }
+    let align = crate::PlainAlign::from_parley(options.alignment())?;
+    let req = crate::TextMeasureRequest {
+        display: line_text,
+        style,
+        width: crate::TextWidth::MaxContent,
+        wrap: crate::PlainWrap::NoWrap,
+        align,
+        line_height_mode: options.line_height_mode_value(),
+        exact_lines: true,
+        tab_columns: options.mono_tab_columns_value(),
+        scale: 1.0,
+    };
+    let m = measurer.layout(&req)?;
+    let layout = crate::CustomTextLayout::new(m, 1.0);
+    let bb = layout.caret(at, parley::layout::Affinity::Downstream, 0.0);
+    let x = bb.x0 as f32;
+    Some(if x.is_finite() { x.max(0.0) } else { 0.0 })
+}
+
+/// Horizontal `x` offset in logical points of UTF-8 `byte` within single-line `line_text` laid
+/// out in `style` with `options` (unwrapped).
+///
+/// `byte` is clamped to `line_text.len()` and floored to a UTF-8 char boundary. Matches Rune's
+/// shaped caret position including monospace tab stops, wide/fallback glyphs, grapheme clusters,
+/// and any active [`crate::TextMeasurer`].
+#[doc(hidden)]
+pub fn measure_byte_x_with(
+    line_text: &str,
+    byte: usize,
+    style: TextStyle,
+    options: RichLayoutOptions,
+) -> f32 {
+    if line_text.is_empty() {
+        return 0.0;
+    }
+    let at = line_text.floor_char_boundary(byte.min(line_text.len()));
+    with_text(|t| {
+        if let Some(m) = t.measurer()
+            && let Some(x) = measure_byte_x_custom(&**m, line_text, at, style, options)
+        {
+            return x;
+        }
+        let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
+        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
+        let x = bb.x0 as f32;
+        if x.is_finite() { x.max(0.0) } else { 0.0 }
+    })
+}
+
+/// Like [`measure_byte_x_with`], using an explicit captured [`crate::TextMeasurer`] instead of
+/// consulting whichever measurer happens to be lent on the current thread.
+///
+/// When `measurer` is `Some(m)`, `m` is consulted first (falling back to Parley if it declines);
+/// when `measurer` is `None`, Parley is used directly regardless of any ambient lent
+/// [`crate::TextMeasurer`].
+#[doc(hidden)]
+pub fn measure_byte_x_with_measurer(
+    line_text: &str,
+    byte: usize,
+    style: TextStyle,
+    options: RichLayoutOptions,
+    measurer: Option<&dyn crate::TextMeasurer>,
+) -> f32 {
+    if line_text.is_empty() {
+        return 0.0;
+    }
+    let at = line_text.floor_char_boundary(byte.min(line_text.len()));
+    if let Some(m) = measurer
+        && let Some(x) = measure_byte_x_custom(m, line_text, at, style, options)
+    {
+        return x;
     }
     with_text(|t| {
-        if t.has_measurer() && options.text_dir_value() != crate::TextDir::Fixed(crate::Flow::Rtl) {
-            let (width, wrap) = custom_width_wrap(max_width, options.is_wrap_anywhere());
-            if let Some(m) = t.try_measure_custom(
-                text, style, width, wrap, options.alignment(),
-                options.line_height_mode_value(), true, options.mono_tab_columns_value(), 1.0,
-            ) {
-                let bytes = text.as_bytes();
-                return m.lines.into_iter().map(|line| {
-                    let mut r = line.bytes;
-                    while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
-                        r.end -= 1;
-                    }
-                    (r, line.baseline)
-                }).collect();
-            }
-        }
-        let l = t.layout_rich_with(text, &[], style, 1.0, max_width, options);
-        l.lines()
-            .map(|line| {
-                let mut r = line.text_range();
-                let bytes = text.as_bytes();
-                while r.end > r.start && matches!(bytes.get(r.end - 1), Some(b'\n' | b'\r')) {
-                    r.end -= 1;
-                }
-                (r, line.metrics().baseline)
-            })
-            .collect()
+        let l = t.layout_rich_with(line_text, &[], style, 1.0, None, options);
+        let cursor = parley::editing::Cursor::from_byte_index(&l, at, parley::layout::Affinity::Downstream);
+        let bb = crate::layout::cursor::cursor_geometry(&cursor, &l, 0.0);
+        let x = bb.x0 as f32;
+        if x.is_finite() { x.max(0.0) } else { 0.0 }
     })
 }
 

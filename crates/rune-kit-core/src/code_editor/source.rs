@@ -4,14 +4,14 @@
 use std::borrow::Cow;
 use std::panic::Location;
 
-use rune::{Direction, El, TextHighlight, col, rich, text};
+use rune::{Direction, El, col, rich, text};
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
 use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot};
 use super::highlight::HighlightSource;
 use super::view::{SurfaceBody, attach_layout_observer, build_surface_content};
-use super::{CodeSurfaceOpts, PAD_X, PAD_Y, impl_code_surface_builders};
+use super::{CodeSurfaceOpts, impl_code_surface_builders};
 use crate::Kit;
 
 /// A lightweight read-only code view borrowing `&'a str` directly without requiring a mutable
@@ -54,14 +54,10 @@ pub struct CodeView<'a> {
     gutter_width: Option<f32>,
     wrap: bool,
     wrap_anywhere: bool,
-    pad_x: f32,
-    pad_y: f32,
     line_starts: Option<&'a [usize]>,
     active_line: Option<usize>,
-    wrap_width: Option<f32>,
     selectable: bool,
     by_line: bool,
-    text_highlights: Vec<TextHighlight>,
 }
 
 impl<'a> CodeView<'a> {
@@ -78,14 +74,10 @@ impl<'a> CodeView<'a> {
             gutter_width: None,
             wrap: false,
             wrap_anywhere: false,
-            pad_x: PAD_X,
-            pad_y: PAD_Y,
             line_starts: None,
             active_line: None,
-            wrap_width: None,
             selectable: true,
             by_line: false,
-            text_highlights: Vec::new(),
         }
     }
 
@@ -106,13 +98,6 @@ impl<'a> CodeView<'a> {
         self
     }
 
-    /// Explicit code-text wrap width in points used to compute wrapped gutter rows without waiting
-    /// for a layout measurement pass (useful inside [`El::virtual_rows`]).
-    pub fn wrap_width(mut self, width: Option<f32>) -> Self {
-        self.wrap_width = width.filter(|&w| w.is_finite() && w > 0.0);
-        self
-    }
-
     /// Enables or disables native text selection and system Look Up on the code text (`true` by
     /// default).
     pub fn selectable(mut self, on: bool) -> Self {
@@ -126,43 +111,16 @@ impl<'a> CodeView<'a> {
         self
     }
 
-    /// Overrides horizontal code-pane padding and shared vertical padding (defaults to
-    /// `(10.0, 8.0)`). Pass `pad_y = 0.0` for seamless stacked [`El::virtual_rows`] chunks.
-    pub fn padding(mut self, pad_x: f32, pad_y: f32) -> Self {
-        self.pad_x = if pad_x.is_finite() { pad_x.max(0.0) } else { 0.0 };
-        self.pad_y = if pad_y.is_finite() { pad_y.max(0.0) } else { 0.0 };
-        self
-    }
-
-    /// Overrides shared vertical padding above and below the gutter and code pane (default `8.0`).
-    /// Pass `0.0` for seamless stacked [`El::virtual_rows`] chunks.
-    pub fn pad_y(mut self, pad_y: f32) -> Self {
-        self.pad_y = if pad_y.is_finite() { pad_y.max(0.0) } else { 0.0 };
-        self
-    }
-
-    /// Adds a paint-only [`TextHighlight`] over a byte range (e.g. search matches).
-    pub fn text_highlight(mut self, highlight: TextHighlight) -> Self {
-        self.text_highlights.push(highlight);
-        self
-    }
-
-    /// Adds multiple paint-only [`TextHighlight`]s.
-    pub fn text_highlights(mut self, highlights: impl IntoIterator<Item = TextHighlight>) -> Self {
-        self.text_highlights.extend(highlights);
-        self
-    }
-
     /// Builds the read-only code view element tree using tokens from `k`.
     pub fn build(mut self, k: &Kit) -> El {
         let c = &k.c;
         let style = self.surface.style.unwrap_or(k.ty.mono);
         let line_px = style.line_px();
-        let pad_x = self.pad_x;
-        let pad_y = self.pad_y;
+        let pad_x = self.surface.pad_x;
+        let pad_y = self.surface.pad_y;
 
         let site_key = self.surface.site_key(self.language.as_deref());
-        let explicit_wrap_width = self.wrap_width;
+        let explicit_wrap_width = self.surface.wrap_width;
 
         let line_starts = self.line_starts.filter(|s| !s.is_empty());
         let need_meta = !self.surface.folds.is_empty() || self.surface.layout_handle.is_some();
@@ -253,8 +211,9 @@ impl<'a> CodeView<'a> {
         if !line_fills.is_empty() {
             code = code.line_fills(line_fills);
         }
-        if !self.text_highlights.is_empty() {
-            code = code.text_highlights(self.text_highlights);
+        let text_highlights = std::mem::take(&mut self.surface.text_highlights);
+        if !text_highlights.is_empty() {
+            code = code.text_highlights(text_highlights);
         }
         if let Some(bm) = &byte_map
             && !bm.is_empty()
@@ -308,7 +267,10 @@ impl<'a> CodeView<'a> {
         }
         if !self.surface.plain {
             let radius = k.field_metrics().radius;
-            root = root.radius(radius).clip_rounded(radius).fill(c.bg_base);
+            root = root.radius(radius).fill(c.bg_base);
+            if self.surface.internal_scroll {
+                root = root.clip_rounded(radius);
+            }
             root =
                 if k.forced.is_some() { root.border(1.0, c.text_base) } else { k.elevate(root, k.elevation.input()) };
         }

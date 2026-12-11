@@ -542,3 +542,160 @@ fn worker_measurer_trims_accumulated_layouts_every_256_calls() {
     #[cfg(target_arch = "wasm32")]
     run();
 }
+
+#[test]
+fn measure_line_metrics_exposes_parley_vertical_bounds_and_custom_measurer() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(13.0, 400.0).mono().lh(19.6);
+    assert!(measure_line_metrics("", style, None).is_empty());
+
+    let sample = "first line\nsecond line\nthird line";
+    let mut ts = TextSystem::default();
+    let metrics = lend(&mut ts, || {
+        measure_line_metrics_with(
+            sample,
+            style,
+            None,
+            RichLayoutOptions::new().direction(crate::Direction::Ltr),
+        )
+    });
+    let layout = ts.layout_rich_with(
+        sample,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::new().direction(crate::Direction::Ltr),
+    );
+    let parley_bounds: Vec<(f32, f32, f32)> = layout
+        .lines()
+        .map(|l| {
+            let m = l.metrics();
+            (m.baseline, m.block_min_coord, m.block_max_coord)
+        })
+        .collect();
+    assert_eq!(metrics.len(), parley_bounds.len());
+    assert_eq!(metrics.len(), 3);
+    for (got, (baseline, min_y, max_y)) in metrics.iter().zip(parley_bounds) {
+        assert_eq!(got.baseline.to_bits(), baseline.to_bits());
+        assert_eq!(got.block_min.to_bits(), min_y.to_bits());
+        assert_eq!(got.block_max.to_bits(), max_y.to_bits());
+        assert!(got.block_max > got.block_min);
+    }
+
+    // Legacy measure_lines_with stays consistent with measure_line_metrics_with.
+    let legacy = lend(&mut ts, || {
+        measure_lines_with(
+            sample,
+            style,
+            None,
+            RichLayoutOptions::new().direction(crate::Direction::Ltr),
+        )
+    });
+    let projected: Vec<(std::ops::Range<usize>, f32)> =
+        metrics.iter().map(|m| (m.range.clone(), m.baseline)).collect();
+    assert_eq!(legacy, projected);
+}
+
+#[test]
+fn measure_byte_x_with_tracks_ascii_tabs_cjk_and_clamping() {
+    let _guard = with_fonts(&[], ("Inter", "ui-monospace"));
+    let style = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+
+    assert_eq!(measure_byte_x_with("", 0, style, opts), 0.0);
+    assert_eq!(measure_byte_x_with("", 10, style, opts), 0.0);
+
+    let line = "abcdef";
+    let x0 = measure_byte_x_with(line, 0, style, opts);
+    let x1 = measure_byte_x_with(line, 1, style, opts);
+    let x3 = measure_byte_x_with(line, 3, style, opts);
+    let x6 = measure_byte_x_with(line, 6, style, opts);
+    let x_oob = measure_byte_x_with(line, 999, style, opts);
+    assert_eq!(x0, 0.0);
+    assert!(x1 > 0.0 && x3 > x1 && x6 > x3);
+    assert!((x3 - 3.0 * x1).abs() < 0.5, "mono x3={x3} vs 3*x1={}", 3.0 * x1);
+    assert_eq!(x_oob.to_bits(), x6.to_bits());
+
+    // Monospace tabs expand to 4-column tab stops.
+    let tabbed = "\t\tx";
+    let t1 = measure_byte_x_with(tabbed, 1, style, opts);
+    let t2 = measure_byte_x_with(tabbed, 2, style, opts);
+    let t3 = measure_byte_x_with(tabbed, 3, style, opts);
+    assert!(t1 > 2.0 * x1 && t2 > t1 && t3 > t2, "tab stops: t1={t1} t2={t2} t3={t3} x1={x1}");
+    assert!((t2 - 2.0 * t1).abs() < 0.5, "second tab stop should double first: t1={t1} t2={t2}");
+
+    // Multi-byte UTF-8 / CJK floors mid-character byte offsets safely.
+    let cjk = "你好世界";
+    let c0 = measure_byte_x_with(cjk, 0, style, opts);
+    let c_mid = measure_byte_x_with(cjk, 1, style, opts);
+    let c1 = measure_byte_x_with(cjk, 3, style, opts);
+    let c2 = measure_byte_x_with(cjk, 6, style, opts);
+    let c_end = measure_byte_x_with(cjk, cjk.len(), style, opts);
+    assert_eq!(c0, 0.0);
+    assert_eq!(c_mid, 0.0);
+    assert!(c1 > 0.0 && c2 > c1 && c_end > c2);
+}
+
+#[test]
+fn active_measurer_and_measure_byte_x_with_measurer_stay_scoped_to_capture() {
+    struct FixedCellMeasurer(f32);
+    impl crate::TextMeasurer for FixedCellMeasurer {
+        fn layout(&self, req: &crate::TextMeasureRequest<'_>) -> Option<crate::MeasuredText> {
+            let mut x = 0.0f32;
+            let mut carets = vec![crate::CaretStop {
+                byte: 0,
+                side: crate::CaretSide::Downstream,
+                x: 0.0,
+            }];
+            let mut clusters = Vec::new();
+            for (i, ch) in req.display.char_indices() {
+                let end = i + ch.len_utf8();
+                clusters.push(crate::VisualCluster { bytes: i..end, x: x..x + self.0 });
+                x += self.0;
+                carets.push(crate::CaretStop {
+                    byte: end,
+                    side: crate::CaretSide::Downstream,
+                    x,
+                });
+            }
+            Some(crate::MeasuredText {
+                lines: vec![crate::MeasuredLine {
+                    bytes: 0..req.display.len(),
+                    end: crate::LineEnd::EndOfText,
+                    top: 0.0,
+                    height: 18.0,
+                    baseline: 14.0,
+                    advance: x,
+                    full_advance: x,
+                    clusters,
+                    carets,
+                }],
+            })
+        }
+    }
+
+    let style = TextStyle::new(12.0, 400.0).mono().lh(18.0);
+    let opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    assert!(active_measurer().is_none());
+
+    let mut ts_a = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(13.0)));
+    let parley_x = measure_byte_x_with_measurer("abcd", 3, style, opts, None);
+    let captured = lend(&mut ts_a, || {
+        assert!(active_measurer().is_some());
+        let _override = with_families("Inter", "ui-monospace");
+        assert!(active_measurer().is_none(), "font/family override bypasses lent measurer");
+        drop(_override);
+        active_measurer()
+    })
+    .expect("lent measurer captured");
+
+    assert!(active_measurer().is_none());
+    assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+
+    let mut ts_b = TextSystem::default().with_measurer(Rc::new(FixedCellMeasurer(23.0)));
+    lend(&mut ts_b, || {
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, Some(&*captured)), 39.0);
+        assert_eq!(measure_byte_x_with_measurer("abcd", 3, style, opts, None).to_bits(), parley_x.to_bits());
+    });
+}
