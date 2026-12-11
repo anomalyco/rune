@@ -474,6 +474,7 @@ pub(in crate::runtime) fn unchanged_node_resting(
                         && r.looping.is_none()
                         && r.loop_times.is_none()
                         && r.live.is_empty()
+                        && r.retired_size_frac == 0
                         && r.transition_motion.is_none()
                         && r.transition_opacity_motion.is_none()
                         && r.frame_motion.is_none()

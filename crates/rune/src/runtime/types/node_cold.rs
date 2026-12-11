@@ -72,6 +72,9 @@ pub(crate) struct NodeRare {
     pub trace_namespace: Option<(&'static str, &'static str)>,
     pub(in crate::runtime) ride_bottom: Option<f32>,
     pub(in crate::runtime) live: Vec<crate::live::Bound>,
+    /// Bitmask of `live_w_frac` / `live_h_frac` tracks kept readable after `retire_removed_nodes`
+    /// clears `live` on an exiting node (`Self::RETIRED_W_FRAC` / `Self::RETIRED_H_FRAC`).
+    pub(in crate::runtime) retired_size_frac: u8,
     /// The run a cell measures and draws from (see `El::advance_in`).
     pub(in crate::runtime) run_layout: Option<Rc<crate::text::RunLayout>>,
     /// Verified tabular-digit glyph substitution for a single-line `LiveText` node.
@@ -174,6 +177,7 @@ impl crate::cold::Empty for NodeRare {
         trace_namespace: None,
         ride_bottom: None,
         live: Vec::new(),
+        retired_size_frac: 0,
         run_layout: None,
         tabular_layout: None,
         live_text_seen: None,
@@ -295,6 +299,11 @@ impl NodeCold {
 }
 
 impl NodeRare {
+    /// Bit in `retired_size_frac` marking a retained `P_W_FRAC` track on an exiting node.
+    pub(in crate::runtime) const RETIRED_W_FRAC: u8 = 1 << 0;
+    /// Bit in `retired_size_frac` marking a retained `P_H_FRAC` track on an exiting node.
+    pub(in crate::runtime) const RETIRED_H_FRAC: u8 = 1 << 1;
+
     /// Retained heap bytes owned by this `NodeRare` box (excluding the enclosing `Rc` header).
     pub(in crate::runtime) fn retained_bytes(&self) -> usize {
         let mut bytes = size_of::<Self>()
