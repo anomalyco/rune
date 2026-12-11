@@ -534,7 +534,7 @@ impl RuntimeCore {
                 pruned = true;
                 if !self.take_unfroze_dirty() { break; }
             }
-            let follow_tx = Tx { commit: Commit::Instant, ..Tx::default() };
+            let follow_tx = if focus_follow_up { Tx { commit: Commit::Instant, ..Tx::default() } } else { Tx::default() };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let next_measured = self.measure_commit(app, &follow_tx);
