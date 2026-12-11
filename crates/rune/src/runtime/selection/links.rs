@@ -770,6 +770,11 @@ thread_local! {
 }
 
 #[cfg(test)]
+pub(super) fn note_span_box_query() {
+    SPAN_BOX_QUERIES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
 pub(crate) fn count_span_box_queries<R>(f: impl FnOnce() -> R) -> (R, usize) {
     SPAN_BOX_QUERIES.with(|c| c.set(0));
     let out = f();

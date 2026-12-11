@@ -781,7 +781,10 @@ impl RuntimeCore {
             }
         }
 
-        // Carets (primary, secondary, and browse caret).
+        // Collapsed caret highlights (above glyphs, non-blinking) and editing/browse carets.
+        if !redacted {
+            self.snapshot_highlight_carets(i, &key, r, s, inv_s, o, tk, gliding, origin, clip);
+        }
         self.snapshot_text_carets(i, inv_s, o, color, clip, active_caret);
 
         if pushed_text_clip

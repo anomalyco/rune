@@ -287,6 +287,9 @@ pub struct InputSpec {
     pub(crate) decoration_overlines: Vec<(u32, u32, Option<Color>)>,
     /// [`El::text_decoration`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) decoration_lines: Vec<crate::text::TextDecoration>,
+    /// [`El::text_highlight`] ranges and collapsed caret markers over `edit.text`, shifted across
+    /// concealed ranges and active IME preedit.
+    pub(crate) highlights: Vec<crate::text::TextHighlight>,
     /// [`El::line_fills`] ranges over `edit.text`, mapped onto the drawn text with the spans.
     pub(crate) line_fills: Vec<LineFill>,
     /// [`El::line_widget`] slots anchored at model bytes of `edit.text`, shifted across IME preedit.

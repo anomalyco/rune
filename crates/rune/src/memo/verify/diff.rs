@@ -507,6 +507,7 @@ fn diff_input(a: &Option<Box<InputSpec>>, b: &Option<Box<InputSpec>>, secure: bo
         || ia.decoration_strikes != ib.decoration_strikes || ia.decoration_double_strikes != ib.decoration_double_strikes
         || ia.decoration_double_underlines != ib.decoration_double_underlines
         || ia.decoration_overlines != ib.decoration_overlines || ia.decoration_lines != ib.decoration_lines
+        || ia.highlights != ib.highlights
         || ia.line_fills != ib.line_fills || ia.line_widgets != ib.line_widgets || ia.line_layouts != ib.line_layouts
         || ia.no_wrap_ranges != ib.no_wrap_ranges || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style || ia.field_menu_disabled != ib.field_menu_disabled

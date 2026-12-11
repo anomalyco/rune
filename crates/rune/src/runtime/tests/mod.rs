@@ -103,6 +103,7 @@ mod text_columns;
 mod text_effects;
 mod text_glide;
 mod text_gradient;
+mod text_highlight_caret;
 mod hanging_indent;
 mod line_layouts;
 mod text_decorations;

@@ -110,17 +110,7 @@ b";
 
     // Highlight decorations across a blank list item also start after the indent.
     let mut decos = Vec::new();
-    let hl = TextHighlight {
-        start: 0,
-        end: multi.len() as u32,
-        bg: Color::WHITE,
-        fg: None,
-        ring: None,
-        pad: 0.0,
-        radius: 0.0,
-        vpad: 0.0,
-        key: None,
-    };
+    let hl = TextHighlight::new(0..multi.len(), Color::WHITE).pad(0.0).radius(0.0).vpad(0.0);
     ts.highlight_decorations_flow(list_laid.view(), &[hl], multi.len(), scale, [0.0, 0.0], f32::NEG_INFINITY..f32::INFINITY, &mut decos);
     assert_eq!(decos.len(), 3, "one highlight box per paragraph");
     assert_eq!(decos[1].rect[0], num_indent, "empty list item highlight starts after indent");

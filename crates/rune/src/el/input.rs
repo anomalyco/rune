@@ -66,6 +66,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         decoration_double_underlines: Vec::new(),
         decoration_overlines: Vec::new(),
         decoration_lines: Vec::new(),
+        highlights: Vec::new(),
         line_fills: Vec::new(),
         line_widgets: Vec::new(),
         line_layouts: Vec::new(),

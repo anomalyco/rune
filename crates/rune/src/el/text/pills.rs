@@ -362,6 +362,7 @@ impl El {
             t.cold.blocks.clear();
             t.cold.soft_breaks.clear();
             t.cold.pills.clear();
+            self.sync_input_highlights();
             return;
         }
         let (mut base_spans, mut strikes, rich_links, blocks) =
@@ -515,5 +516,42 @@ impl El {
         t.cold.soft_breaks = inp.edit.display_soft_breaks();
         // Replace links generated from `Mark::Link` while keeping any explicit `.link(...)` calls.
         t.cold.links = rich_links;
+        self.sync_input_highlights();
+    }
+
+    pub(crate) fn sync_input_highlights(&mut self) {
+        let (Some(inp), Some(t)) = (&self.cold.input, &mut self.text) else { return };
+        if inp.highlights.is_empty() || inp.edit.is_masked() {
+            if t.cold.get().is_some_and(|c| !c.highlights.is_empty()) {
+                t.cold.highlights.clear();
+            }
+            return;
+        }
+        if !inp.edit.has_display_transforms() && inp.edit.preedit().is_none() {
+            t.cold.highlights.clone_from(&inp.highlights);
+            return;
+        }
+        let dmap = inp.edit.display_map_cow();
+        let map = dmap.as_ref();
+        let mut highlights = Vec::with_capacity(inp.highlights.len());
+        for h in &inp.highlights {
+            if h.is_caret() {
+                let model_at = inp.edit.text.floor_char_boundary((h.start as usize).min(inp.edit.text.len()));
+                let disp = map.model_to_display(model_at) as u32;
+                // Keep `authored_start..authored_end` via `..h.clone()` so carets inside concealed
+                // or replaced spans preserve their exact authored byte offset on readback.
+                highlights.push(crate::text::TextHighlight { start: disp, end: disp, ..h.clone() });
+            } else {
+                inp.edit.for_each_display_range_in(
+                    map,
+                    h.start as usize,
+                    h.end as usize,
+                    |ds, de| {
+                        highlights.push(crate::text::TextHighlight { start: ds, end: de, ..h.clone() });
+                    },
+                );
+            }
+        }
+        t.cold.highlights = highlights;
     }
 }

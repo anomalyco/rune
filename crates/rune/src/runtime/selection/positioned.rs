@@ -120,6 +120,30 @@ impl RuntimeCore {
         for h in &spec.cold.highlights {
             if h.bg.a <= 0.0 { continue; }
             let fill = premul(h.bg, b.o, srgb);
+            if h.is_caret() {
+                if let Some([cx_s, cy_s, _, ch_s]) = pt.caret(h.start as usize) {
+                    let style = crate::runtime::paint::helpers::highlight_caret_style(h);
+                    let caret_w = crate::runtime::paint::helpers::caret_width_px(Some(style), tk, s);
+                    let half = crate::runtime::paint::helpers::caret_center_offset_px(Some(style), caret_w);
+                    let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
+                    let cx = tf.ox + local_x;
+                    let caret_x = if (tk - 1.0).abs() <= 1e-5 {
+                        let gx = if b.gliding { crate::runtime::paint::pixel_snap::text_glide(b.r[0]) } else { 0.0 };
+                        (cx - gx).round() + gx
+                    } else {
+                        cx
+                    };
+                    let cy = tf.oy + cy_s * tf.sy;
+                    let ch = (ch_s * tf.sy).max(1.0);
+                    let (caret_y, caret_h) = crate::runtime::paint::helpers::caret_vertical_span(cy, ch, tk, s, Some(style));
+                    let caret_rect = [caret_x, caret_y, caret_w, caret_h];
+                    if super::visibility::rect_in_clip(caret_rect, b.clip) && fill[3] > 0.0 {
+                        let radius = crate::runtime::paint::helpers::caret_radius_px(caret_rect, tk, s, Some(style));
+                        self.instances.push(rect_inst(caret_rect, fill, radius, b.clip, b.fade));
+                    }
+                }
+                continue;
+            }
             let radius = h.radius * s * tk;
             let pad = h.pad * s * tk;
             pt.for_each_range_box(h.start as usize, h.end as usize, |r| {
@@ -169,12 +193,7 @@ impl RuntimeCore {
             && let Some([cx_s, cy_s, _, ch_s]) = pt.caret(byte)
         {
             let style = spec.cold.caret_style;
-            let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
-            let caret_w = if (tk - 1.0).abs() <= 1e-5 {
-                (width_pt * s).round().max(1.0)
-            } else {
-                (width_pt * s * tk).max(1.0)
-            };
+            let caret_w = crate::runtime::paint::helpers::caret_width_px(style, tk, s);
             let half = crate::runtime::paint::helpers::caret_center_offset_px(style, caret_w);
             let local_x = if half > 0.0 { (cx_s * tf.sx - half).max(0.0) } else { cx_s * tf.sx };
             let cx = tf.ox + local_x;

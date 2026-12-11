@@ -391,7 +391,54 @@ impl RuntimeCore {
         }
     }
 
+    fn paint_highlight_carets(&mut self, leaf: &TextLeaf) {
+        let &TextLeaf { i, s, tk, o, srgb, r, origin, gliding, clip, fade, .. } = leaf;
+        if o <= 0.0 {
+            return;
+        }
+        let n = &self.tree.nodes[i];
+        let (Some(spec), Some(laid)) = (n.text_spec(), n.text_layout()) else {
+            return;
+        };
+        if !spec.cold.highlights.iter().any(crate::text::TextHighlight::is_caret) {
+            return;
+        }
+        let flow = laid.view();
+        let content = spec.display_str(n.input.as_deref());
+        let content_len = content.len();
+        for h in &spec.cold.highlights {
+            if !h.is_caret() || h.bg.a <= 0.0 {
+                continue;
+            }
+            let clamped = content.floor_char_boundary((h.start as usize).min(content_len));
+            let Some(drawn_byte) = n.elided.map_or(Some(clamped), |e| e.caret_byte(clamped, content_len)) else {
+                continue;
+            };
+            let style = helpers::highlight_caret_style(h);
+            let rect = Self::caret_rect_for_flow(
+                flow,
+                spec,
+                drawn_byte,
+                h.caret_affinity(),
+                Some(style),
+                origin,
+                r[0],
+                tk,
+                s,
+                gliding,
+            );
+            if Self::caret_rect_in_clip(rect, clip) {
+                let cc = premul(h.bg, o, srgb);
+                if cc[3] > 0.0 {
+                    let radius = helpers::caret_radius_px(rect, tk, s, Some(style));
+                    self.instances.push(rect_inst(rect, cc, radius, clip, fade));
+                }
+            }
+        }
+    }
+
     pub(super) fn paint_text_carets(&mut self, leaf: &TextLeaf) {
+        self.paint_highlight_carets(leaf);
         let &TextLeaf { i, s, tk, o, srgb, color, clip, fade, loop_vis, caret, .. } = leaf;
         let Some((c, blink_alpha, style)) = self.resolve_caret_paint(i, color, clip, caret) else {
             return;

@@ -430,16 +430,21 @@ pub fn flatten_spans(spans: &[Span]) -> Vec<Span> {
     out
 }
 
-/// A paint-only highlight over `start..end` UTF-8 bytes of a `text` element.
+/// A paint-only highlight over `start..end` UTF-8 bytes of a `text` element, or a non-editing
+/// collapsed caret bar at a single UTF-8 byte offset (via [`TextHighlight::caret`]).
 ///
-/// Drawn from the shaped layout's glyph boxes without splitting runs, so adding, moving or
-/// clearing highlights never reshapes text or shifts line breaks.
+/// Drawn from the shaped layout's glyph or cursor boxes without splitting runs, so adding, moving
+/// or clearing highlights never reshapes text or shifts line breaks.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TextHighlight {
     #[doc(hidden)]
     pub start: u32,
     #[doc(hidden)]
     pub end: u32,
+    #[doc(hidden)]
+    pub authored_start: u32,
+    #[doc(hidden)]
+    pub authored_end: u32,
     #[doc(hidden)]
     pub bg: Color,
     #[doc(hidden)]
@@ -454,14 +459,33 @@ pub struct TextHighlight {
     pub vpad: f32,
     #[doc(hidden)]
     pub key: Option<String>,
+    #[doc(hidden)]
+    pub caret_width: f32,
+    #[doc(hidden)]
+    pub caret_inset: f32,
+    #[doc(hidden)]
+    pub caret_upstream: bool,
 }
 
 impl TextHighlight {
+    /// Default bar width in logical points for [`TextHighlight::caret`] (`2.0` pt).
+    pub const DEFAULT_CARET_WIDTH: f32 = 2.0;
+    /// Minimum sanitized caret bar width in logical points (`0.5` pt).
+    pub const MIN_CARET_WIDTH: f32 = 0.5;
+    /// Maximum sanitized caret bar width in logical points (`64.0` pt).
+    pub const MAX_CARET_WIDTH: f32 = 64.0;
+    /// Maximum sanitized vertical caret inset in logical points (`1024.0` pt).
+    pub const MAX_CARET_INSET: f32 = 1024.0;
+
     /// Bytes `range` of the text, painted with a rounded `bg` fill behind each line's glyphs.
     pub fn new(range: std::ops::Range<usize>, bg: Color) -> TextHighlight {
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
         TextHighlight {
-            start: range.start.min(u32::MAX as usize) as u32,
-            end: range.end.min(u32::MAX as usize) as u32,
+            start,
+            end,
+            authored_start: start,
+            authored_end: end,
             bg,
             fg: None,
             ring: None,
@@ -469,6 +493,83 @@ impl TextHighlight {
             radius: 4.0,
             vpad: 1.0,
             key: None,
+            caret_width: 0.0,
+            caret_inset: 0.0,
+            caret_upstream: false,
+        }
+    }
+    /// Collapsed non-editing caret bar at UTF-8 byte offset `at`, painted in `color` above glyphs
+    /// (for remote collaborator cursors or passive position markers) without reshaping text.
+    ///
+    /// Defaults to [`Self::DEFAULT_CARET_WIDTH`] (`2.0` pt), sharp corners (`radius: 0.0`), and
+    /// downstream soft-wrap affinity. Use [`Self::caret_width`], [`Self::caret_inset`],
+    /// [`Self::radius`], [`Self::upstream`], and [`Self::key`] to customize its bar geometry or
+    /// query its laid-out rect through `Tx::read_layout` and `Tx::read_highlights_after_layout`.
+    pub fn caret(at: usize, color: Color) -> TextHighlight {
+        let at = at.min(u32::MAX as usize) as u32;
+        TextHighlight {
+            start: at,
+            end: at,
+            authored_start: at,
+            authored_end: at,
+            bg: color,
+            fg: None,
+            ring: None,
+            pad: 0.0,
+            radius: 0.0,
+            vpad: 0.0,
+            key: None,
+            caret_width: Self::DEFAULT_CARET_WIDTH,
+            caret_inset: 0.0,
+            caret_upstream: false,
+        }
+    }
+    /// Whether this highlight is a collapsed (`start == end`) caret marker.
+    #[inline]
+    pub fn is_caret(&self) -> bool {
+        self.start == self.end && self.caret_width > 0.0
+    }
+    /// Width of a collapsed caret bar in logical points (default `2.0`, clamped to `0.5..=64.0`).
+    ///
+    /// Calling this on a collapsed `start == end` highlight also enables caret-bar rendering.
+    pub fn caret_width(mut self, width: f32) -> Self {
+        self.caret_width = if width.is_finite() {
+            width.clamp(Self::MIN_CARET_WIDTH, Self::MAX_CARET_WIDTH)
+        } else {
+            Self::DEFAULT_CARET_WIDTH
+        };
+        self
+    }
+    /// Additional vertical inset in logical points from both top and bottom of a collapsed caret
+    /// bar (default `0.0`, preserving the built-in 10% top/bottom line-box margin).
+    pub fn caret_inset(mut self, inset: f32) -> Self {
+        self.caret_inset = if !inset.is_finite() || inset <= 0.0 {
+            0.0
+        } else {
+            inset.min(Self::MAX_CARET_INSET)
+        };
+        self
+    }
+    /// At a soft-wrap boundary byte, places a collapsed caret bar at the end of the preceding line
+    /// instead of the start of the following line.
+    pub fn upstream(mut self) -> Self {
+        self.caret_upstream = true;
+        self
+    }
+    /// At a soft-wrap boundary byte, places a collapsed caret bar at the start of the following
+    /// line (the default).
+    pub fn downstream(mut self) -> Self {
+        self.caret_upstream = false;
+        self
+    }
+    /// Parley line-boundary affinity for a collapsed caret bar.
+    #[doc(hidden)]
+    #[inline]
+    pub fn caret_affinity(&self) -> parley::layout::Affinity {
+        if self.caret_upstream {
+            parley::layout::Affinity::Upstream
+        } else {
+            parley::layout::Affinity::Downstream
         }
     }
     /// Glyph colour over the highlighted range.
@@ -486,9 +587,10 @@ impl TextHighlight {
         self.pad = pad;
         self
     }
-    /// Corner radius of each line's background, in points (`4.0` by default; `0.0` for CSS `::highlight`).
+    /// Corner radius of each line's background or caret bar, in points (`4.0` by default for range
+    /// highlights; `0.0` for [`Self::caret`] and CSS `::highlight`).
     pub fn radius(mut self, radius: f32) -> Self {
-        self.radius = radius.max(0.0);
+        self.radius = if radius.is_finite() { radius.max(0.0) } else { 0.0 };
         self
     }
     /// Vertical padding above ascent and below descent on each line, in points (`1.0` by default).
@@ -496,7 +598,8 @@ impl TextHighlight {
         self.vpad = vpad.max(0.0);
         self
     }
-    /// Optional key for `Tx::scroll_into_view`, `Cx::layout` and `Runtime::find`.
+    /// Optional key for `Tx::scroll_into_view`, `Tx::read_layout`,
+    /// `Tx::read_highlights_after_layout`, `Cx::layout` and `Runtime::find`.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
@@ -505,10 +608,22 @@ impl TextHighlight {
     pub fn range(&self) -> std::ops::Range<usize> {
         self.start as usize..self.end as usize
     }
+    /// The original authored UTF-8 byte range of this highlight before display remapping
+    /// (`El::conceal`, `El::replace_range`, `El::text_case`, `El::isolate`, or `text_input`
+    /// preedit/display transforms).
+    #[doc(hidden)]
+    #[inline]
+    pub fn authored_range(&self) -> std::ops::Range<usize> {
+        self.authored_start as usize..self.authored_end as usize
+    }
     /// Returns this highlight with its UTF-8 byte range replaced by `range`.
     pub fn with_range(mut self, range: std::ops::Range<usize>) -> Self {
-        self.start = range.start.min(u32::MAX as usize) as u32;
-        self.end = range.end.min(u32::MAX as usize) as u32;
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
+        self.start = start;
+        self.end = end;
+        self.authored_start = start;
+        self.authored_end = end;
         self
     }
 }
