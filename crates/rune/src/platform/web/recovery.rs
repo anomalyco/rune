@@ -89,6 +89,9 @@ impl Browser {
         if let Some(mark) = mark {
             crate::marks::mark(mark);
         }
+        if side.backend == wgpu::Backend::BrowserWebGpu {
+            self.shared_webgpu = None;
+        }
         side.gpu.device.destroy();
         drop(side);
         r.note_retained_present_device_lost();

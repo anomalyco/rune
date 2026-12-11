@@ -363,4 +363,17 @@ fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() 
     let painted = painter.paint(&scene, &mut Target::new(&mut boot_buf, 80, 40)).expect("2x CPU paint");
     assert!(!painted.rects.is_empty());
     assert_eq!(boot_buf[3], 255);
+
+    // Recording presented damage at effective_scale (2.0x) reports exact logical CSS points
+    // ([0, 0, 40, 20]) instead of shrinking by native 3.0x scale.
+    rt.core_mut().record_presented_damage_u32_at_scale(&painted.rects, scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[0.0, 0.0, 40.0, 20.0]])),
+    );
+    rt.core_mut().record_presented_damage_u32_at_scale(&[[20, 10, 60, 30]], scaled.scale);
+    assert_eq!(
+        rt.frame_damage().presented,
+        Some(crate::runtime::PresentedDamage::Rects(vec![[10.0, 5.0, 20.0, 10.0]])),
+    );
 }

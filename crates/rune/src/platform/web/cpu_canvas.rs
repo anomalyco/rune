@@ -236,7 +236,16 @@ impl CpuCanvas {
         let (painted, degraded) = match self.painter.paint(&scene, &mut Target::new(&mut self.buffer, w, h)) {
             Ok(painted) => (painted, false),
             Err(reason) => {
-                let cause_idx = scene.needs_gpu_cause().and_then(|(_, idx)| idx);
+                // `rt.paint.keep` indexes live `rt.instances` at native DPR; when painting a
+                // boot-capped `ScaledPaint`, resolve element attribution against a native `Scene`
+                // on this cold error path so indices always match `rt.paint.keep`.
+                let cause_idx = if scaled.is_some() {
+                    native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                        .needs_gpu_cause()
+                        .and_then(|(_, idx)| idx)
+                } else {
+                    scene.needs_gpu_cause().and_then(|(_, idx)| idx)
+                };
                 match classify_cpu_needs_gpu(reason) {
                     WebCpuNeedsGpuAction::PaintDegraded(why) => {
                         if self.logged_needs_gpu.note(why) {
@@ -261,9 +270,16 @@ impl CpuCanvas {
                             }
                             Err(non_degradable) => {
                                 self.last_degraded = false;
-                                let block_idx = degraded_scene
-                                    .blocking_needs_gpu_cause()
-                                    .and_then(|(_, idx)| idx);
+                                let block_idx = if scaled.is_some() {
+                                    native_scene_for_attribution(rt, size, has_compositor, self.transparent)
+                                        .degraded(true)
+                                        .blocking_needs_gpu_cause()
+                                        .and_then(|(_, idx)| idx)
+                                } else {
+                                    degraded_scene
+                                        .blocking_needs_gpu_cause()
+                                        .and_then(|(_, idx)| idx)
+                                };
                                 let element = rt.needs_gpu_element_label(non_degradable, block_idx);
                                 if self.logged_needs_gpu.note(non_degradable) {
                                     let detail = match element.as_deref() {
@@ -367,7 +383,7 @@ impl CpuCanvas {
                 }
             }
         }
-        rt.record_presented_damage_u32(plan.present_rects);
+        rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {
@@ -440,6 +456,35 @@ impl CpuCanvas {
         self.canvas.set_height(0);
         self.canvas.remove();
     }
+}
+
+/// Builds a temporary `Scene` borrowing live `rt.instances` for cold-path `NeedsGpu` element
+/// attribution when `CpuCanvas::paint` painted a boot-capped `ScaledPaint`.
+#[cold]
+#[inline(never)]
+fn native_scene_for_attribution<'a>(
+    rt: &'a RuntimeCore,
+    size: (u32, u32),
+    has_compositor: bool,
+    transparent: bool,
+) -> Scene<'a> {
+    let mut scene = Scene::new(
+        &rt.instances,
+        &rt.text.atlas,
+        &rt.images,
+        (size.0.max(1), size.1.max(1)),
+        rt.clear_color(),
+    )
+    .srgb_blend(rt.srgb_blend())
+    .fade_stops(rt.fade_stops())
+    .backdrop_filters(rt.backdrop_filters())
+    .native_surfaces(!rt.surfaces.is_empty())
+    .compositor(has_compositor)
+    .font_smoothing(rt.font_smoothing());
+    if transparent {
+        scene = scene.lcd(false);
+    }
+    scene
 }
 
 /// Whether the page attached `globalThis.__runeCpuFrames` to collect per-frame CPU timings.

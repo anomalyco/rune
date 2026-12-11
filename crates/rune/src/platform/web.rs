@@ -519,7 +519,15 @@ impl Browser {
                 None => return,
             }
         } else if self.start.is_cpu_first() {
-            let taken = if self.pending.borrow().as_ref().is_some_and(Result::is_ok) {
+            // Only skip CpuCanvas when Pass-2 async pipeline warm produced a ready Renderer; if
+            // async warming missed, leave `ready` queued so Frame 0 presents on CpuCanvas first
+            // without blocking on synchronous `Renderer::try_new`.
+            let taken = if self
+                .pending
+                .borrow()
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_ok_and(|ready| ready.renderer.is_some()))
+            {
                 self.pending.borrow_mut().take()
             } else {
                 None
