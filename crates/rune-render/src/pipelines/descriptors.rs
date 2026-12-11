@@ -43,7 +43,16 @@ impl Renderer {
         } else {
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST
         };
-        Self::texture_with_usage(device, "image atlas", wgpu::TextureFormat::Rgba8UnormSrgb, width, height, usage)
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        Self::texture_with_usage(
+            device,
+            "image atlas",
+            format,
+            width,
+            height,
+            usage,
+            plain_view_formats(device, format),
+        )
     }
 
     /// A sampled texture the CPU fills with `write_rows`.
@@ -55,6 +64,7 @@ impl Renderer {
             width,
             height,
             wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            &[],
         )
     }
 
@@ -65,6 +75,7 @@ impl Renderer {
         width: u32,
         height: u32,
         usage: wgpu::TextureUsages,
+        view_formats: &[wgpu::TextureFormat],
     ) -> wgpu::Texture {
         device.create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
@@ -74,7 +85,7 @@ impl Renderer {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage,
-            view_formats: plain_view_formats(device, format),
+            view_formats,
         })
     }
 
