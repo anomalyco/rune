@@ -147,9 +147,10 @@ pub fn cached_instance<K: PartialEq, I: Clone>(
 /// instance construction (such as `wgpu-hal` `log::*` hooks during `wgpu::Instance::new`) never
 /// execute while the cache lock is held, preventing self-deadlock on re-entrant cache access.
 ///
-/// When `should_cache` returns `false` after `create` finishes (for example if a Linux display
-/// handle generation changed while creation was in flight), the fresh instance is returned without
-/// inserting a stale entry into `cache`. If another thread or re-entrant call already installed a
+/// Strictly inside the insertion mutex, `current_gen()` is compared against `expected_gen` before
+/// storing the newly created instance. If teardown advanced the generation while `create` ran
+/// (for example a Linux display-handle change and eviction), the fresh instance is returned
+/// cleanly without caching a stale entry. If another thread or re-entrant call already installed a
 /// current entry while the lock was released, the already-cached entry is returned and the
 /// redundant fresh instance is dropped outside the lock so all callers still share one instance.
 pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
@@ -157,7 +158,8 @@ pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
     key: K,
     require_non_direct: bool,
     is_current: impl Fn(&I) -> bool,
-    should_cache: impl FnOnce() -> bool,
+    expected_gen: u64,
+    current_gen: impl Fn() -> u64,
     create: impl FnOnce() -> (I, bool),
 ) -> I {
     {
@@ -172,13 +174,12 @@ pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
     }
 
     let (fresh, is_direct) = create();
-    if !should_cache() {
-        return fresh;
-    }
 
     let (chosen, retired) = {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(index) = guard
+        if current_gen() != expected_gen {
+            (fresh, None)
+        } else if let Some(index) = guard
             .iter()
             .position(|(k, entry_direct, _)| *k == key && (!require_non_direct || !*entry_direct))
         {

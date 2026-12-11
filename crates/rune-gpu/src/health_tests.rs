@@ -174,7 +174,8 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
         1,
         false,
         |_| true,
-        || true,
+        0,
+        || 0,
         || {
             assert!(
                 cache.try_lock().is_ok(),
@@ -186,13 +187,14 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
     assert_eq!(first.id(), 1);
     assert_eq!(cache.lock().unwrap().len(), 1);
 
-    // 2. Cache hit reuses the existing entry without invoking create or should_cache.
+    // 2. Cache hit reuses the existing entry without invoking create or current_gen.
     let reused = cached_instance_unlocked(
         &cache,
         1,
         false,
         |_| true,
-        || panic!("should_cache must not run on a cache hit"),
+        0,
+        || panic!("current_gen must not run on a cache hit"),
         || panic!("create must not run on a cache hit"),
     );
     assert_eq!(reused.id(), 1);
@@ -205,14 +207,16 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
         2,
         false,
         |_| true,
-        || true,
+        0,
+        || 0,
         || {
             let inner = cached_instance_unlocked(
                 &cache,
                 2,
                 false,
                 |_| true,
-                || true,
+                0,
+                || 0,
                 || (make(2), false),
             );
             assert_eq!(inner.id(), 2);
@@ -235,7 +239,8 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
         1,
         false,
         |entry| entry.id() != 1,
-        || true,
+        0,
+        || 0,
         || {
             assert!(cache.try_lock().is_ok(), "cache mutex must stay unlocked on stale refresh");
             (make(4), false)
@@ -250,13 +255,20 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
     );
     drop(refreshed);
 
-    // 5. `should_cache() == false` skips inserting into the cache.
+    // 5. Generation mismatch checked inside the insertion lock skips caching.
     let uncached = cached_instance_unlocked(
         &cache,
         3,
         false,
         |_| true,
-        || false,
+        1,
+        || {
+            assert!(
+                cache.try_lock().is_err(),
+                "current_gen must be evaluated while the insertion mutex is held",
+            );
+            2
+        },
         || (make(5), false),
     );
     assert_eq!(uncached.id(), 5);
@@ -268,6 +280,106 @@ fn cached_instance_unlocked_releases_lock_across_create_reentry_and_drop() {
     let drained: Vec<_> = cache.lock().unwrap().drain(..).collect();
     drop(drained);
     assert_eq!(drops.load(Ordering::Relaxed), 5);
+}
+
+#[test]
+fn cached_instance_unlocked_skips_insert_when_generation_advances_during_create() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    };
+
+    type Cache = Mutex<Vec<((u8, u64), bool, Tracked)>>;
+
+    struct TrackedInner {
+        id: u32,
+        cache: Arc<Cache>,
+        drops: Arc<AtomicUsize>,
+    }
+
+    impl Drop for TrackedInner {
+        fn drop(&mut self) {
+            assert!(
+                self.cache.try_lock().is_ok(),
+                "instance {} must not be dropped while the cache mutex is held",
+                self.id,
+            );
+            self.drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[derive(Clone)]
+    struct Tracked(Arc<TrackedInner>);
+
+    let cache: Arc<Cache> = Arc::new(Mutex::new(Vec::new()));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let generation = Arc::new(AtomicU64::new(1));
+    let checked_under_lock = Arc::new(AtomicBool::new(false));
+    let make = |id: u32| {
+        Tracked(Arc::new(TrackedInner {
+            id,
+            cache: Arc::clone(&cache),
+            drops: Arc::clone(&drops),
+        }))
+    };
+
+    // Pre-populate an unrelated display-bound entry from generation 1 so the teardown path
+    // inside `create` also exercises evicting and dropping instances strictly unlocked.
+    cache.lock().unwrap().push(((2, 1), false, make(9)));
+
+    let expected_gen = generation.load(Ordering::Acquire);
+    let stale = cached_instance_unlocked(
+        &cache,
+        (1, expected_gen),
+        false,
+        |_| true,
+        expected_gen,
+        || {
+            assert!(
+                cache.try_lock().is_err(),
+                "current_gen must be evaluated strictly inside the insertion mutex",
+            );
+            checked_under_lock.store(true, Ordering::Release);
+            generation.load(Ordering::Acquire)
+        },
+        || {
+            // Simulate Linux display-handle teardown advancing the generation and draining
+            // display-bound entries while `wgpu::Instance::new` runs unlocked.
+            generation.fetch_add(1, Ordering::AcqRel);
+            let evicted = {
+                let mut guard = cache.lock().unwrap();
+                let mut evicted = Vec::new();
+                let mut i = 0;
+                while i < guard.len() {
+                    if guard[i].0.1 != 0 {
+                        evicted.push(guard.remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                evicted
+            };
+            drop(evicted);
+            (make(10), false)
+        },
+    );
+
+    assert!(
+        checked_under_lock.load(Ordering::Acquire),
+        "current_gen must run under the insertion lock before caching",
+    );
+    assert_eq!(stale.0.id, 10);
+    assert_eq!(
+        drops.load(Ordering::Relaxed),
+        1,
+        "evicted entry 9 must have been dropped strictly outside the cache mutex",
+    );
+    assert!(
+        cache.lock().unwrap().is_empty(),
+        "stale instance created before generation advanced must not be inserted into the cache",
+    );
+    drop(stale);
+    assert_eq!(drops.load(Ordering::Relaxed), 2);
 }
 
 #[cfg(target_os = "windows")]

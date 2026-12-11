@@ -323,8 +323,9 @@ pub(crate) fn reopen_prewarm() {
 /// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
 /// the instance is a Linux direct-driver Vulkan instance.
 ///
-/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced/redundant
-/// `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under this mutex.
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced,
+/// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
+/// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
@@ -348,16 +349,32 @@ static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisp
 
 /// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
 /// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+///
+/// Evicted `wgpu::Instance`s are moved out of `MADE_INSTANCES` and dropped strictly after the
+/// cache mutex is released so `wgpu-hal` `log::*` callbacks never run under the lock.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
-    {
+    let prev_handle = {
         let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let next = slot.0.wrapping_add(1);
         slot.0 = if next == 0 { 1 } else { next };
-        slot.1 = handle;
-    }
-    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-    made.retain(|((_, display_gen), _, _)| *display_gen == 0);
+        std::mem::replace(&mut slot.1, handle)
+    };
+    let evicted = {
+        let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < made.len() {
+            if made[i].0.1 != 0 {
+                evicted.push(made.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
+    drop(prev_handle);
 }
 
 #[cfg(target_os = "linux")]
@@ -371,6 +388,23 @@ fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
 pub(super) fn linux_display_gen() -> u64 {
     let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Monotonic epoch incremented on every [`set_linux_display_handle`] transition (both registration
+/// and teardown), preventing stale cache inserts even across a `0 -> N -> 0` transition while
+/// `wgpu::Instance::new` was in flight.
+#[cfg(target_os = "linux")]
+fn linux_display_epoch() -> u64 {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Atomically snapshots `(display_gen, epoch)` from `LINUX_DISPLAY` so the cache key's
+/// `display_gen` and the insertion-time `expected_gen` validation come from the same state.
+#[cfg(target_os = "linux")]
+fn linux_display_state() -> (u64, u64) {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let display_gen = if slot.1.is_some() { slot.0 } else { 0 };
+    (display_gen, slot.0)
 }
 
 /// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
@@ -428,22 +462,25 @@ pub(super) fn cached_wgpu_instance(
     create: impl FnOnce() -> (wgpu::Instance, bool),
 ) -> wgpu::Instance {
     #[cfg(target_os = "linux")]
-    let display_gen = if backends.contains(wgpu::Backends::GL) { linux_display_gen() } else { 0 };
+    let gl_display = backends.contains(wgpu::Backends::GL);
+    #[cfg(target_os = "linux")]
+    let (display_gen, expected_gen) = if gl_display { linux_display_state() } else { (0, 0) };
     #[cfg(not(target_os = "linux"))]
-    let display_gen = 0u64;
+    let (display_gen, expected_gen) = (0u64, 0u64);
     crate::gpu::health::cached_instance_unlocked(
         &MADE_INSTANCES,
         (backends, display_gen),
         unlimited_vulkan,
         crate::gpu::health::instance_is_current,
+        expected_gen,
         || {
             #[cfg(target_os = "linux")]
             {
-                display_gen == 0 || linux_display_gen() == display_gen
+                if gl_display { linux_display_epoch() } else { 0 }
             }
             #[cfg(not(target_os = "linux"))]
             {
-                true
+                0
             }
         },
         create,
@@ -490,7 +527,8 @@ impl super::Gpu {
             backends,
             false,
             crate::gpu::health::instance_is_current,
-            || true,
+            0,
+            || 0,
             || {
                 let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
                     Self::dx12_compiler(),
