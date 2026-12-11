@@ -29,7 +29,8 @@ pub use navigation_stack::{
     DEFAULT_MAX_SCRIM_OPACITY, DEFAULT_MIN_FLICK_PROGRESS, DEFAULT_TRANSITION_SECS,
     DEFAULT_UNDERLAY_PARALLAX, NAV_BAR_HEIGHT, NavigationDirection, NavigationEffect,
     NavigationEvent, NavigationKeyAction, NavigationOffsets, NavigationPage, NavigationPhase,
-    NavigationStack, NavigationStackState, NavigationSwipeConfig, decode_navigation_key,
+    NavigationSizing, NavigationStack, NavigationStackState, NavigationSwipeConfig,
+    decode_navigation_key,
     page_offsets,
 };
 pub use pane::{PaneMotion, PaneState, SidebarPeek, is_sidebar_toggle};

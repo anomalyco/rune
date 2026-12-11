@@ -7,14 +7,11 @@
 //! horizontal slide/parallax/scrim transitions, keyboard `Escape` / `BrowserBack`, RTL mirroring,
 //! Reduce Motion support, and `navigation` / `toolbar` / `heading` / `button` a11y roles.
 
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::machine::{Attempt, Effects};
 use rune::{
-    Anim, Color, Cx, Direction, Drag, DragHandler, El, KeyEvent, KeyHandler, Live, LiveRegion,
-    Phase, Spring, StateAccess, SwipeEdge, Transition, Tx, TxHandler, col, el, row, text,
+    Anim, Color, Cx, Direction, Drag, DragHandler, El, KeyEvent, KeyHandler, LiveRegion, Phase,
+    Spring, StateAccess, SwipeEdge, Transition, Tx, TxHandler, col, el, row, text,
 };
 
 pub use rune_headless::navigation_stack::{
@@ -27,9 +24,18 @@ pub use rune_headless::navigation_stack::{
 
 use crate::{Button, ButtonVariant, ControlSize, Kit, glyphs, nonblank};
 
+mod live;
+use live::{
+    FocusSync, LiveSlide, UnmanagedSwipe, apply_swipe_end_effects, build_scrim,
+    consume_nav_effects, drag_travel, live_slot, resolve_drag_width, set_x_offset,
+    update_unmanaged,
+};
+
 #[cfg(test)]
 #[path = "navigation_stack_tests.rs"]
 mod tests;
+#[cfg(test)]
+mod fit_content_tests;
 
 /// Default height of the navigation bar content row in logical points (excluding top safe area).
 pub const NAV_BAR_HEIGHT: f32 = 44.0;
@@ -38,7 +44,6 @@ const BAR_PAD_X: f32 = 8.0;
 const TITLE_CLEARANCE_X: f32 = 88.0;
 const DEFAULT_BACK_LABEL: &str = "Back";
 const DEFAULT_STACK_LABEL: &str = "Navigation";
-const KEPT_STACKS: usize = 64;
 
 type StackLens<Id> = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut NavigationStackState<Id>>>;
 type PopCallback<Id> = Rc<dyn Fn(StateAccess<'_>, &Id, &mut Tx)>;
@@ -47,76 +52,6 @@ type PageBuilder<'a, Id> = Box<dyn Fn(&Id) -> NavigationPage + 'a>;
 fn clamp_inset(v: f32) -> f32 { if v.is_finite() { v.max(0.0) } else { 0.0 } }
 fn sanitize_safe_area(i: [f32; 4]) -> [f32; 4] {
     [clamp_inset(i[0]), clamp_inset(i[1]), clamp_inset(i[2]), clamp_inset(i[3])]
-}
-
-#[derive(Clone, Copy)]
-struct FocusSync { generation: u64, step: usize, ring: bool }
-
-struct LiveSlide {
-    top_offset: Live<[f32; 2]>,
-    underlay_offset: Live<[f32; 2]>,
-    scrim_opacity: Live<f32>,
-    width: Cell<f32>,
-    drag_active: Cell<bool>,
-    last_attempt: Cell<Option<Attempt>>,
-    last_focus_gen: Cell<Option<u64>>,
-    pending_focus_ring: Cell<Option<bool>>,
-    focus_returns: RefCell<Vec<Option<String>>>,
-    pending_focus_return: RefCell<Option<(u64, String)>>,
-    focus_sync: Cell<Option<FocusSync>>,
-    unmanaged_swipe: RefCell<Option<UnmanagedSwipe>>,
-}
-
-#[derive(Clone, Copy)]
-struct UnmanagedSwipe {
-    offset: f32,
-    width: f32,
-    velocity: f32,
-    last_move_time: f64,
-    last_time: f64,
-    has_velocity: bool,
-}
-
-impl LiveSlide {
-    fn new() -> Self {
-        Self {
-            top_offset: Live::new([0.0, 0.0]), underlay_offset: Live::new([0.0, 0.0]),
-            scrim_opacity: Live::new(0.0), width: Cell::new(0.0), drag_active: Cell::new(false),
-            last_attempt: Cell::new(None), last_focus_gen: Cell::new(None),
-            pending_focus_ring: Cell::new(None), focus_returns: RefCell::new(Vec::new()),
-            pending_focus_return: RefCell::new(None), focus_sync: Cell::new(None), unmanaged_swipe: RefCell::new(None),
-        }
-    }
-    fn snap_rest(&self) {
-        self.top_offset.snap([0.0, 0.0]);
-        self.underlay_offset.snap([0.0, 0.0]);
-        self.scrim_opacity.snap(0.0);
-    }
-    fn snap_offsets(&self, o: NavigationOffsets) {
-        self.top_offset.snap([o.top_x, 0.0]);
-        self.underlay_offset.snap([o.underlay_x, 0.0]);
-        self.scrim_opacity.snap(o.scrim_opacity);
-    }
-}
-
-#[derive(Default)]
-struct StackMap(HashMap<String, Rc<LiveSlide>>);
-
-fn live_slot(key: &str) -> Rc<LiveSlide> {
-    let slot = rune::runtime_slot(StackMap::default, None);
-    let mut guard = slot.borrow_mut();
-    let map = &mut guard.0;
-    // Every build looks its stack up: a hit borrows `key` and never allocates one.
-    if let Some(hit) = map.get(key) {
-        return Rc::clone(hit);
-    }
-    if map.len() >= KEPT_STACKS {
-        map.retain(|_, v| Rc::strong_count(v) > 1 || v.drag_active.get());
-        if map.len() >= KEPT_STACKS { map.retain(|_, v| v.drag_active.get()); }
-    }
-    let created = Rc::new(LiveSlide::new());
-    map.insert(key.to_owned(), Rc::clone(&created));
-    created
 }
 
 /// Content and bar configuration for one page rendered inside a [`NavigationStack`].
@@ -164,10 +99,24 @@ impl NavigationPage {
     pub fn focus_return(mut self, key: impl Into<String>) -> Self { self.focus_return = nonblank(key); self }
 }
 
+/// Vertical sizing mode for [`NavigationStack`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum NavigationSizing {
+    /// Fills its parent (`w_full().h_full()`) with every page layer pinned to all four edges
+    /// (default). Use inside bounded containers such as full-window shells or fixed-height dialogs.
+    #[default]
+    Fill,
+    /// Sizes vertically to the active top page's intrinsic height (`w_full()`, auto height), while
+    /// keeping any underlay, departing page, and scrim pinned and clipped during slide transitions.
+    /// Use inside content-sized containers such as [`crate::Dialog::fit`], popovers, and cards.
+    FitContent,
+}
+
 /// Styled cross-platform navigation stack builder backed by [`NavigationStackState`].
 pub struct NavigationStack<'a, Id> {
     key: String,
     state: &'a NavigationStackState<Id>,
+    sizing: NavigationSizing,
     safe_area: [f32; 4],
     pad_bottom_safe_area: bool,
     reduced_motion: bool,
@@ -190,13 +139,23 @@ impl<'a, Id> NavigationStack<'a, Id> {
     /// Creates a navigation stack keyed `key` reading `state`.
     pub fn new(key: impl Into<String>, state: &'a NavigationStackState<Id>) -> Self {
         Self {
-            key: key.into(), state, safe_area: [0.0; 4], pad_bottom_safe_area: true,
-            reduced_motion: false, direction: Direction::Ltr, label: None,
-            default_back_label: DEFAULT_BACK_LABEL.to_owned(), bar_height: None,
+            key: key.into(), state, sizing: NavigationSizing::Fill, safe_area: [0.0; 4],
+            pad_bottom_safe_area: true, reduced_motion: false, direction: Direction::Ltr,
+            label: None, default_back_label: DEFAULT_BACK_LABEL.to_owned(), bar_height: None,
             edge_swipe: true, swipe_edge: None, pointer_edge_swipe: false, escape_pops: true,
             motion: None, render_page: None, lens: None, on_pop: None, on_back: None,
         }
     }
+    /// Sets how the stack sizes vertically ([`NavigationSizing::Fill`] by default).
+    pub fn sizing(mut self, sizing: NavigationSizing) -> Self { self.sizing = sizing; self }
+    /// Sizes the stack vertically to the active top page's intrinsic height instead of filling its
+    /// parent (shorthand for [`Self::sizing`]`(`[`NavigationSizing::FitContent`]`)`).
+    ///
+    /// Keeps the active page in normal flow so content-sized containers such as
+    /// [`crate::Dialog::fit`], popovers, and cards grow and shrink smoothly to match each step
+    /// while any underlay, departing layer, and scrim stay pinned and clipped during slide
+    /// transitions. Respects reduced motion by landing height changes in one commit.
+    pub fn fit_content(mut self) -> Self { self.sizing = NavigationSizing::FitContent; self }
     /// Reads [`Cx::safe_area`] and [`Cx::is_reduced_motion`] from the active view context.
     pub fn with_cx<S: 'static>(self, cx: &Cx<S>) -> Self {
         self.safe_area(cx.safe_area()).reduced_motion(cx.is_reduced_motion())
@@ -286,7 +245,9 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             .then(|| self.make_drag_handler(&slot, cfg))
             .flatten();
 
+        let fit_content = self.sizing == NavigationSizing::FitContent;
         let active_page = self.render_or_empty(self.state.top());
+        let active_bg = active_page.background.unwrap_or(k.c.page);
         let focus_sync = self.plan_focus_sync(&slot, &active_page);
 
         let mut layers = Vec::with_capacity(4);
@@ -306,7 +267,9 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                     self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone()),
                     &k.elevation.floating,
                 );
-                if !reduced && measured_w > 0.0 {
+                if reduced {
+                    front = front.transition(Transition::none());
+                } else if measured_w > 0.0 {
                     front = front
                         .transition(Transition::asymmetric(Transition::offset(dir_sign * measured_w, 0.0), Transition::identity()))
                         .transition_motion(slide_anim, slide_anim);
@@ -314,9 +277,9 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
                 layers.push(front.live_offset(slot.top_offset.smooth_with(slide_anim)));
             }
             NavigationPhase::Popping { removed, .. } => {
-                let dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone())
-                    .live_offset(slot.underlay_offset.smooth_with(slide_anim));
-                layers.push(dest);
+                let mut dest = self.build_page_layer(k, active_page, LayerKind::Active, can_pop, rtl, back_handler.clone());
+                if reduced { dest = dest.transition(Transition::none()); }
+                layers.push(dest.live_offset(slot.underlay_offset.smooth_with(slide_anim)));
                 layers.push(build_scrim(&self.key, k, &slot, slide_anim));
                 let departing = crate::shadows(
                     k,
@@ -354,14 +317,26 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
         let width_slot = Rc::clone(&slot);
         let stack_label = self.label.unwrap_or_else(|| DEFAULT_STACK_LABEL.to_owned());
-        let mut root = el()
-            .key(self.key).role("navigation").label(stack_label).dir(self.direction)
-            .w_full().h_full().min_w(0.0).min_h(0.0).clip_soft(0.0)
-            .on_layout_any(move |rect, tx| {
-                if rect[2].is_finite() && rect[2] > 0.0 { width_slot.width.set(rect[2]); }
-                tx.live_only();
-            })
-            .children(layers);
+        let mut root = if fit_content {
+            let mut r = col()
+                .key(self.key).role("navigation").label(stack_label).dir(self.direction)
+                .w_full().shrink().min_w(0.0).min_h(0.0).fill(active_bg).clip_soft(0.0);
+            if reduced {
+                r = r.frame_motion(Anim::INSTANT);
+            } else if let Some(spring) = self.motion {
+                r = r.frame_motion(spring);
+            }
+            r
+        } else {
+            el()
+                .key(self.key).role("navigation").label(stack_label).dir(self.direction)
+                .w_full().h_full().min_w(0.0).min_h(0.0).clip_soft(0.0)
+        }
+        .on_layout_any(move |rect, tx| {
+            if rect[2].is_finite() && rect[2] > 0.0 { width_slot.width.set(rect[2]); }
+            tx.live_only();
+        })
+        .children(layers);
 
         if can_pop {
             if self.edge_swipe && let Some(handler) = drag_handler {
@@ -628,10 +603,14 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
         };
         let [safe_top, safe_right, safe_bottom, safe_left] = self.safe_area;
         let has_title = !page.title.trim().is_empty();
-        let mut layer = col()
-            .key(format!("{prefix}-page-{}", page.key))
-            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(page.background.unwrap_or(k.c.page));
+        let in_flow = self.sizing == NavigationSizing::FitContent && matches!(kind, LayerKind::Active);
+        let mut layer = col().key(format!("{prefix}-page-{}", page.key));
+        layer = if in_flow {
+            layer.w_full().shrink().min_w(0.0).min_h(0.0)
+        } else {
+            layer.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        }
+        .fill(page.background.unwrap_or(k.c.page));
         if matches!(kind, LayerKind::Active) {
             layer = layer.focusable(true).tab_index(-1).keyboard_focus_only();
         }
@@ -670,7 +649,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             layer = layer.child(col().key([prefix.as_str(), "-bar"].concat()).w_full().pt(safe_top).fill(page.bar_fill.unwrap_or(k.c.bg_base)).child(band).child(hairline));
         }
 
-        let mut body = col().key([prefix.as_str(), "-body"].concat()).w_full().grow(1.0).min_h(0.0).pl(safe_left).pr(safe_right);
+        let mut body = col().key([prefix.as_str(), "-body"].concat()).w_full().min_h(0.0).pl(safe_left).pr(safe_right);
+        body = if in_flow { body.shrink() } else { body.grow(1.0) };
         if self.pad_bottom_safe_area && safe_bottom > 0.0 { body = body.pb(safe_bottom); }
         layer.child(body.child(page.content))
     }
@@ -678,100 +658,3 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
 
 #[derive(Clone, Copy)]
 enum LayerKind { Active, Underlay, Departing }
-
-fn build_scrim(key: &str, k: &Kit, slot: &LiveSlide, anim: Anim) -> El {
-    el().key([key, "-scrim"].concat()).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(k.c.black).live_opacity(slot.scrim_opacity.smooth_with(anim)).inert().a11y_hidden()
-}
-
-fn set_x_offset(live: &Live<[f32; 2]>, target_x: f32, vel_x: f32) {
-    if vel_x.abs() > 1e-2 { live.set_with_velocity([target_x, 0.0], [vel_x, 0.0]); } else { live.set([target_x, 0.0]); }
-}
-
-fn resolve_drag_width(slot: &LiveSlide, drag_w: f32) -> f32 {
-    if drag_w.is_finite() && drag_w > 0.0 { slot.width.set(drag_w); drag_w } else { slot.width.get().max(1.0) }
-}
-
-fn drag_travel(d: &Drag, rtl: bool) -> f32 {
-    let raw = match d.edge() {
-        Some(SwipeEdge::Right) => -d.dx,
-        Some(SwipeEdge::Left) => d.dx,
-        _ => if rtl { -d.dx } else { d.dx },
-    };
-    if raw.is_finite() { raw.max(0.0) } else { 0.0 }
-}
-
-fn update_unmanaged(sw: &mut UnmanagedSwipe, travel: f32, width: f32, now: f64) {
-    let w = if width.is_finite() && width > 0.0 { width } else { sw.width };
-    let clamped = travel.clamp(0.0, w);
-    let delta = clamped - sw.offset;
-    if delta.abs() >= 1e-4 {
-        let dt = now - sw.last_time;
-        if dt >= 1e-4 {
-            let instant = delta / (dt as f32);
-            sw.velocity = if sw.has_velocity { sw.velocity * 0.35 + instant * 0.65 } else { instant };
-            sw.has_velocity = true;
-        }
-        sw.last_move_time = now;
-    } else if now - sw.last_move_time > 0.12 {
-        sw.velocity = 0.0;
-        sw.has_velocity = false;
-    }
-    sw.offset = clamped;
-    sw.width = w;
-    sw.last_time = now;
-}
-
-fn consume_nav_effects<Id>(effects: Effects<NavigationEffect<Id>>, slot: Option<&LiveSlide>, tx: &mut Tx) -> Option<Id> {
-    let mut popped = None;
-    for eff in effects {
-        match eff {
-            NavigationEffect::Popped(id) => popped = Some(id),
-            NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
-            NavigationEffect::FocusTop => {
-                if let Some(s) = slot { s.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible())); }
-            }
-            NavigationEffect::Pushed(_) | NavigationEffect::Replaced { .. }
-            | NavigationEffect::SwipeLiveChanged { .. } | NavigationEffect::SwipeCommitted { .. }
-            | NavigationEffect::SwipeCancelled { .. } => {}
-        }
-    }
-    popped
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_swipe_end_effects<Id>(
-    effects: Effects<NavigationEffect<Id>>, slot: &LiveSlide, width: f32, cfg: NavigationSwipeConfig,
-    rtl: bool, dir_sign: f32, snap_immediately: bool, tx: &mut Tx,
-) -> Option<Id> {
-    let mut popped = None;
-    for eff in effects {
-        match eff {
-            NavigationEffect::SwipeCommitted { velocity, .. } => {
-                if snap_immediately {
-                    slot.snap_rest();
-                } else {
-                    slot.top_offset.set_with_velocity([dir_sign * width, 0.0], [dir_sign * velocity, 0.0]);
-                    slot.underlay_offset.set([0.0, 0.0]);
-                    slot.scrim_opacity.set(0.0);
-                }
-            }
-            NavigationEffect::SwipeCancelled { velocity, .. } => {
-                if snap_immediately {
-                    slot.snap_rest();
-                } else {
-                    let rest = page_offsets(0.0, width, cfg, rtl);
-                    slot.top_offset.set_with_velocity([0.0, 0.0], [dir_sign * velocity, 0.0]);
-                    slot.underlay_offset.set([rest.underlay_x, 0.0]);
-                    slot.scrim_opacity.set(rest.scrim_opacity);
-                }
-            }
-            NavigationEffect::Popped(id) => popped = Some(id),
-            NavigationEffect::WakeAt { due, .. } => tx.wake_at(due),
-            NavigationEffect::FocusTop => slot.pending_focus_ring.set(Some(tx.by_keys() || tx.focus_visible())),
-            NavigationEffect::Pushed(_) | NavigationEffect::Replaced { .. }
-            | NavigationEffect::SwipeLiveChanged { .. } => {}
-        }
-    }
-    popped
-}

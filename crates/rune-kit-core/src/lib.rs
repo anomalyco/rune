@@ -317,6 +317,7 @@ pub use shell::NavigationKeyAction;
 pub use shell::NavigationOffsets;
 pub use shell::NavigationPage;
 pub use shell::NavigationPhase;
+pub use shell::NavigationSizing;
 pub use shell::NavigationStack;
 pub use shell::NavigationStackState;
 pub use shell::NavigationSwipeConfig;
