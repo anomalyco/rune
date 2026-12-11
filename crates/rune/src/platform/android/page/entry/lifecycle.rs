@@ -351,6 +351,87 @@ impl<S: 'static> TypedPage<S> {
         rt.take_pending_shared_windows(waker, self.shared_defaults.as_ref(), from_handle)
     }
 
+    pub(in super::super) fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: crate::platform::android::memory::TrimMemoryAction,
+    ) -> bool {
+        let Some(rt) = &mut self.rt else {
+            return false;
+        };
+        let all = action.release_all();
+        {
+            let core = rt.core_mut();
+            match action {
+                crate::platform::android::memory::TrimMemoryAction::Soft => {
+                    core.trim_unused();
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                        renderer.trim_unused(&mut core.text.atlas.resident_caches, &core.images);
+                    }
+                }
+                crate::platform::android::memory::TrimMemoryAction::Rest
+                | crate::platform::android::memory::TrimMemoryAction::UiHidden
+                | crate::platform::android::memory::TrimMemoryAction::Pressure => {
+                    if all {
+                        core.drop_images();
+                        if !core.live_visible() {
+                            core.drop_hidden_masks();
+                        }
+                    }
+                    core.rest();
+                    #[cfg(target_os = "android")]
+                    if let Some(renderer) = &mut self.renderer {
+                        renderer.core.sync_outline_used_rows(core.text.atlas.outlines.rows());
+                        let released_damage = renderer.give_back(
+                            all,
+                            &mut core.text.atlas.resident_caches,
+                            &core.images,
+                        );
+                        if all {
+                            self.damage.reset();
+                            if let Some(gpu) = gpu
+                                && !gpu.is_lost()
+                            {
+                                rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                            }
+                            renderer.trim_uploads();
+                        } else if released_damage
+                            && let Some(gpu) = gpu
+                            && !gpu.is_lost()
+                        {
+                            rune_gpu::health::poll(&gpu.device, wgpu::PollType::Poll).ok();
+                        }
+                    } else if all {
+                        self.damage.reset();
+                    }
+                }
+            }
+        }
+        let mut stale = false;
+        let mut invoked_hook = false;
+        if action.invoke_on_rest()
+            && let Some(on_rest) = self.on_rest
+        {
+            invoked_hook = true;
+            stale |= rt.update_if(|s, tx| on_rest(s, tx));
+        }
+        if action.invoke_memory_warning()
+            && let Some(on_memory_warning) = self.on_memory_warning
+        {
+            invoked_hook = true;
+            stale |= rt.update_if(|s, tx| on_memory_warning(s, tx));
+        }
+        if invoked_hook {
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(rt.core_mut());
+            #[cfg(not(target_os = "android"))]
+            crate::clipboard::flush_memory(rt.core_mut());
+        }
+        stale || rt.core().stale()
+    }
+
     pub(in super::super) fn take_shell_action_inner(&mut self) -> PageShellAction {
         let Some(rt) = &mut self.rt else {
             return PageShellAction::None;

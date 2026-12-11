@@ -130,7 +130,7 @@ pub struct App<S: 'static> {
     pub(crate) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     #[cfg_attr(any(target_arch = "wasm32", target_os = "ios", target_os = "android"), allow(dead_code))]
     pub(crate) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
-    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "ios", target_os = "android", test)), allow(dead_code))]
     pub(crate) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(crate) on_reopen: Option<fn(&mut S, bool, &mut Tx) -> bool>,
     pub(crate) on_power: Option<crate::power::OnPower<S>>,

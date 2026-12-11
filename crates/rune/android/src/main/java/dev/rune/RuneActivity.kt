@@ -97,6 +97,7 @@ open class RuneActivity : Activity() {
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
         runeView = RuneView(this, nativeLibraryName(), hostToken)
+        runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
         retained?.pendingCredentialId?.let { userPresence.restorePendingCredentialId(it) }
         displayFeatures = RuneDisplayFeatures(this, runeView)
@@ -148,6 +149,22 @@ open class RuneActivity : Activity() {
         runeView.onStop()
         displayFeatures.stop()
         super.onStop()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (::runeView.isInitialized) {
+            runeView.onTrimMemory(level)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Android 14; kept as fallback for older APIs.")
+    override fun onLowMemory() {
+        super.onLowMemory()
+        if (::runeView.isInitialized) {
+            runeView.onLowMemory()
+        }
     }
 
     override fun onNewIntent(intent: Intent) {

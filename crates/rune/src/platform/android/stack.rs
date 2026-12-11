@@ -496,6 +496,52 @@ impl PageStack {
         }
     }
 
+    /// Releases runtime and GPU caches across every initialized page in the stack according to
+    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
+    /// whether the top visible page became stale (needs a redraw when foregrounded).
+    #[cfg(target_os = "android")]
+    pub(crate) fn trim_memory_on_surface(
+        &mut self,
+        surface: Option<&AndroidSurface>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(surface.map(AndroidSurface::gpu), action)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_memory(&mut self, action: super::memory::TrimMemoryAction) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            None,
+            action,
+        )
+    }
+
+    fn trim_memory_inner(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        let top_slot = self.visible_stack.last().copied();
+        let mut stale = false;
+        for (slot, page_opt) in self.slots.iter_mut().enumerate() {
+            if let Some(page) = page_opt.as_mut() {
+                let page_stale = page.trim_memory(
+                    #[cfg(target_os = "android")]
+                    gpu,
+                    action,
+                );
+                if Some(slot) == top_slot {
+                    stale |= page_stale;
+                }
+            }
+        }
+        if self.pump() {
+            stale = true;
+        }
+        stale
+    }
+
     /// Runs `on_close` on all visible pages (top-to-bottom) and drops every page.
     pub(crate) fn shutdown(&mut self) {
         let visible = std::mem::take(&mut self.visible_stack);
