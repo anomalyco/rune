@@ -226,7 +226,8 @@ pub(super) fn dispatch_with_target(
     HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
-        if (matches!(event, Event::TrimMemory(_) | Event::ClockChanged(_)) && view_obj.is_null())
+        if (matches!(event, Event::TrimMemory(_)) && view_obj.is_null())
+            || (matches!(event, Event::ClockChanged(_)) && view_obj.is_null())
             || !host.matches_view(env, view_obj)
         {
             return;

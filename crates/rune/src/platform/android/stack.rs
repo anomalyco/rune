@@ -632,9 +632,6 @@ impl PageStack {
         }
     }
 
-    /// Releases runtime and GPU caches across every initialized page in the stack according to
-    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
-    /// whether the top visible page became stale (needs a redraw when foregrounded).
     /// Delivers a system wall-clock or time-zone change notification to every initialized page.
     pub(crate) fn notify_clock_change(&mut self, kind: crate::ClockChangeKind) {
         for page in self.slots.iter_mut().flatten() {
@@ -643,6 +640,9 @@ impl PageStack {
         _ = self.pump();
     }
 
+    /// Releases runtime and GPU caches across every initialized page in the stack according to
+    /// `action`, invokes `on_rest` / `on_memory_warning` hooks as appropriate, and returns
+    /// whether the top visible page became stale (needs a redraw when foregrounded).
     #[cfg(target_os = "android")]
     pub(crate) fn trim_memory_on_surface(
         &mut self,
