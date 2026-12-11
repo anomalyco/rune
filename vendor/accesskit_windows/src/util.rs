@@ -299,6 +299,28 @@ impl<T: Into<Variant> + std::fmt::Debug + PartialEq> From<TextRangePropertyValue
     }
 }
 
+// Rune (vendor/accesskit_windows.patch): UIA `UIA_AnnotationTypesAttributeId`
+// carries a `SAFEARRAY` of `VT_I4` annotation type IDs (e.g. `AnnotationType_SpellingError`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct AnnotationTypes(pub(crate) i32);
+
+impl From<AnnotationTypes> for Variant {
+    fn from(value: AnnotationTypes) -> Self {
+        let parray = safe_array_from_i32_slice(&[value.0]);
+        Self(VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_ARRAY | VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: VARIANT_0_0_0 { parray },
+                }),
+            },
+        })
+    }
+}
+
 impl From<Vec<IUnknown>> for Variant {
     fn from(value: Vec<IUnknown>) -> Self {
         if value.is_empty() {

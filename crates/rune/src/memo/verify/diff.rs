@@ -488,7 +488,8 @@ fn diff_input(a: &Option<Box<InputSpec>>, b: &Option<Box<InputSpec>>, secure: bo
         || ia.line_fills != ib.line_fills || ia.line_widgets != ib.line_widgets || ia.line_layouts != ib.line_layouts
         || ia.no_wrap_ranges != ib.no_wrap_ranges || ia.rich_style != ib.rich_style
         || ia.code_block_style != ib.code_block_style || ia.field_menu_disabled != ib.field_menu_disabled
-        || ia.spellcheck != ib.spellcheck || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
+        || ia.spellcheck != ib.spellcheck || ia.spellcheck_skip != ib.spellcheck_skip
+        || ia.reveal_caret_on_focus != ib.reveal_caret_on_focus
         || ia.select_all_on_focus != ib.select_all_on_focus || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only || ia.selection_style != ib.selection_style
         || ia.input_mode != ib.input_mode || ia.autofill != ib.autofill

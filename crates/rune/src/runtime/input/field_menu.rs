@@ -110,7 +110,11 @@ impl RuntimeCore {
             let (a, b) = e.range();
             let word = spell
                 .then(|| crate::spell::misspelled(&e.text, None))
-                .filter(|found| found.contains(&(a, b)))
+                .filter(|found| {
+                    found.contains(&(a, b))
+                        && !input.is_spellcheck_explicitly_skipped(a, b)
+                        && (e.is_plain() || !e.pills().any(|(r, _)| r.start < b && a < r.end))
+                })
                 .map(|_| (a, b, Box::<str>::from(&e.text[a..b])));
             let suggestions: Box<[Box<str>]> = word
                 .as_ref()
@@ -226,6 +230,15 @@ impl RuntimeCore {
                     let word = spell
                         .then(|| crate::spell::misspelled_at(&e.text, caret))
                         .flatten()
+                        .filter(|&(wa, wb)| {
+                            !self
+                                .tree
+                                .nodes
+                                .get(i)
+                                .and_then(|n| n.input.as_deref())
+                                .is_some_and(|inp| inp.is_spellcheck_explicitly_skipped(wa, wb))
+                                && (e.is_plain() || !e.pills().any(|(r, _)| r.start < wb && wa < r.end))
+                        })
                         .or_else(|| select_word.then(|| Self::field_word_hit(e, l, h, tx, ty, s, single)).flatten());
                     match word {
                         Some((wa, wb)) => e.set_selection(wa, wb),

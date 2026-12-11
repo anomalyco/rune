@@ -2147,13 +2147,52 @@ impl PlatformNode {
                 pos.backward_to_format_start()
             };
             let end = pos.forward_to_format_end();
+            // Rune (vendor/accesskit_atspi_common.patch): `accesskit_consumer`'s
+            // `text_attributes_differ` does not yet inspect `is_spelling_error`, so
+            // narrow the returned format run to the contiguous spelling-error span
+            // containing `pos`.
+            let mut run_start = start.to_global_usv_index();
+            let mut run_end = end.to_global_usv_index();
+            let cur = pos.to_global_usv_index();
+            let want_spelling = pos.inner_node().data().is_spelling_error();
+            let mut fmt_range = pos.to_degenerate_range();
+            fmt_range.set_start(start);
+            fmt_range.set_end(end);
+            let mut at = run_start;
+            let mut past_cur = false;
+            fmt_range.traverse_text::<_, ()>(|run_node, slice| {
+                let len = slice.chars().count();
+                let next = at + len;
+                let matches = run_node.data().is_spelling_error() == want_spelling;
+                if !past_cur {
+                    if next <= cur {
+                        if !matches {
+                            run_start = next;
+                        }
+                    } else {
+                        past_cur = true;
+                        if matches {
+                            run_end = next;
+                        } else {
+                            run_end = at;
+                            return Some(());
+                        }
+                    }
+                } else if matches {
+                    run_end = next;
+                } else {
+                    run_end = at;
+                    return Some(());
+                }
+                at = next;
+                None
+            });
             Ok((
                 result,
-                start
-                    .to_global_usv_index()
+                run_start
                     .try_into()
                     .map_err(|_| Error::TooManyCharacters)?,
-                end.to_global_usv_index()
+                run_end
                     .try_into()
                     .map_err(|_| Error::TooManyCharacters)?,
             ))

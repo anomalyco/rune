@@ -1,0 +1,232 @@
+//! Active spellcheck range resolution and `TextRun` splitting for text fields in the accessibility
+//! tree, exposing misspelled words via `accesskit::Node::set_is_spelling_error` while respecting
+//! `El::spellcheck_skip`, atomic `Mark::Pill` chips, typing-pause suppression, and `.secure()`.
+
+use crate::runtime::semantic::SemanticView;
+
+use super::runs::Line;
+
+/// Active misspelled UTF-8 byte ranges in `content` (display coordinates) for text field `i`.
+/// Always empty for non-fields, secure fields, read-only fields, non-spellchecked fields, and
+/// fields with an active IME composition.
+pub(super) fn field_display_misspelled(
+    view: SemanticView<'_>,
+    i: usize,
+    content: &str,
+) -> Vec<(usize, usize)> {
+    let n = &view.nodes()[i];
+    if n.is_secure() {
+        return Vec::new();
+    }
+    let Some(input) = n.input.as_deref() else {
+        return Vec::new();
+    };
+    let e = &input.edit;
+    if !input.spellcheck || e.is_secure() || view.is_node_read_only(i) || e.preedit().is_some() {
+        return Vec::new();
+    }
+    let pause_caret = if e.focused {
+        view.spell_pause_caret(&n.path, e.range())
+    } else {
+        None
+    };
+    let model_ranges = input.active_misspelled_ranges(false, Some(view.live_waker()), pause_caret);
+    if model_ranges.is_empty() {
+        return Vec::new();
+    }
+    let len = content.len();
+    let mut out = Vec::with_capacity(model_ranges.len());
+    for (a, b) in model_ranges {
+        let (da, db) = e.display_selection_range(a, b);
+        let (da, db) = (da.min(len), db.min(len));
+        if da < db && content.is_char_boundary(da) && content.is_char_boundary(db) {
+            out.push((da, db));
+        }
+    }
+    if out.len() > 1 {
+        out.sort_unstable();
+        out.dedup_by(|next, prev| {
+            if next.0 <= prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+    }
+    out
+}
+
+#[inline]
+fn intersects_any(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
+    if start >= end {
+        return false;
+    }
+    let idx = ranges.partition_point(|&(_, b)| b <= start);
+    ranges.get(idx).is_some_and(|&(a, _)| a < end)
+}
+
+struct Segment {
+    c_start: usize,
+    c_end: usize,
+    b_start: usize,
+    b_end: usize,
+    sp_start: usize,
+    sp_end: usize,
+    err: bool,
+}
+
+/// Splits laid-out accessibility [`Line`] runs at misspelled byte boundaries in `content`, setting
+/// [`Line::spelling_error`] on misspelled segments and linking sibling segments on the same visual
+/// line via [`Line::continues_line`] while staying within `max_runs`.
+pub(super) fn split_lines_for_spelling(
+    content: &str,
+    lines: Vec<Line>,
+    misspelled: &[(usize, usize)],
+    max_runs: usize,
+) -> Vec<Line> {
+    if misspelled.is_empty()
+        || lines.is_empty()
+        || !lines
+            .iter()
+            .any(|l| !l.lengths.is_empty() && intersects_any(misspelled, l.range.start, l.range.end))
+    {
+        return lines;
+    }
+    let total = lines.len();
+    let mut out = Vec::with_capacity((total + misspelled.len() * 2).min(max_runs));
+    let mut segments: Vec<Segment> = Vec::new();
+    for (line_idx, mut line) in lines.into_iter().enumerate() {
+        let remaining = total - line_idx - 1;
+        if line.lengths.is_empty() || !intersects_any(misspelled, line.range.start, line.range.end)
+        {
+            out.push(line);
+            continue;
+        }
+        segments.clear();
+        let mut raw_at = line.range.start;
+        let mut sp_at = 0usize;
+        for (c, &len) in line.lengths.iter().enumerate() {
+            let len_usize = usize::from(len);
+            let (b0, b1) = match &line.raw_offsets {
+                Some(raw) => (raw[c], raw[c + 1]),
+                None => {
+                    let s = raw_at;
+                    let e = raw_at + len_usize;
+                    raw_at = e;
+                    (s, e)
+                }
+            };
+            let s0 = sp_at;
+            let s1 = sp_at + len_usize;
+            sp_at = s1;
+            let err = intersects_any(misspelled, b0, b1);
+            if let Some(last) = segments.last_mut().filter(|seg| seg.err == err) {
+                last.c_end = c + 1;
+                last.b_end = b1;
+                last.sp_end = s1;
+            } else {
+                segments.push(Segment {
+                    c_start: c,
+                    c_end: c + 1,
+                    b_start: b0,
+                    b_end: b1,
+                    sp_start: s0,
+                    sp_end: s1,
+                    err,
+                });
+            }
+        }
+        if segments.len() <= 1 {
+            if let Some(seg) = segments.first() {
+                line.spelling_error = seg.err;
+            }
+            out.push(line);
+            continue;
+        }
+        if out.len() + segments.len() + remaining > max_runs {
+            out.push(line);
+            continue;
+        }
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            let (mut min_p, mut max_p) = (f32::INFINITY, f32::NEG_INFINITY);
+            for (&p, &raw_w) in line.positions[seg.c_start..seg.c_end]
+                .iter()
+                .zip(&line.widths[seg.c_start..seg.c_end])
+            {
+                let w = raw_w.max(0.0);
+                min_p = min_p.min(p);
+                max_p = max_p.max(p + w);
+            }
+            if !min_p.is_finite() {
+                min_p = 0.0;
+                max_p = 0.0;
+            }
+            let seg_w = (max_p - min_p).max(0.0);
+            let seg_x0 = if line.rtl {
+                line.rect[0] + line.rect[2] - max_p
+            } else {
+                line.rect[0] + min_p
+            };
+            let seg_rect = [seg_x0, line.rect[1], seg_w, line.rect[3]];
+            let seg_lengths = line.lengths[seg.c_start..seg.c_end].to_vec();
+            let seg_positions: Vec<f32> = line.positions[seg.c_start..seg.c_end]
+                .iter()
+                .map(|&p| (p - min_p).max(0.0))
+                .collect();
+            let seg_widths = line.widths[seg.c_start..seg.c_end].to_vec();
+            let (seg_text, seg_raw_offsets) = match (&line.text, &line.raw_offsets) {
+                (Some(txt), Some(raw)) => (
+                    Some(txt[seg.sp_start..seg.sp_end].to_owned()),
+                    Some(raw[seg.c_start..=seg.c_end].to_vec()),
+                ),
+                _ => (None, None),
+            };
+            let is_first_overall = out.is_empty();
+            let seg_word_starts = if seg.c_end <= 256 {
+                line.word_starts
+                    .iter()
+                    .copied()
+                    .filter(|&ws| {
+                        let wi = usize::from(ws);
+                        wi >= seg.c_start && wi < seg.c_end
+                    })
+                    .map(|ws| (usize::from(ws) - seg.c_start) as u8)
+                    .filter(|&ws| !(is_first_overall && ws == 0))
+                    .collect()
+            } else {
+                let slice_str = seg_text
+                    .as_deref()
+                    .unwrap_or_else(|| content.get(seg.b_start..seg.b_end).unwrap_or_default());
+                let mut ws = rune_text::segmenter::word_starts_for_lengths(slice_str, &seg_lengths);
+                if !is_first_overall
+                    && seg_idx > 0
+                    && slice_str.chars().next().is_some_and(|c| !c.is_whitespace())
+                    && !ws.contains(&0)
+                {
+                    ws.insert(0, 0);
+                }
+                ws.retain(|&w| !(is_first_overall && w == 0) && usize::from(w) < seg_lengths.len());
+                ws
+            };
+            out.push(Line {
+                range: seg.b_start..seg.b_end,
+                text: seg_text,
+                raw_offsets: seg_raw_offsets,
+                rect: seg_rect,
+                lengths: seg_lengths,
+                positions: seg_positions,
+                widths: seg_widths,
+                word_starts: seg_word_starts,
+                rtl: line.rtl,
+                continues_line: if seg_idx == 0 {
+                    line.continues_line
+                } else {
+                    true
+                },
+                spelling_error: seg.err,
+            });
+        }
+    }
+    out
+}

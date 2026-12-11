@@ -169,6 +169,7 @@ impl Tree<'_> {
         if n.is_required() { states.push("required"); }
         if n.is_multiselectable() { states.push("multiselectable"); }
         if n.invalid().is_some() { states.push("invalid"); }
+        if !secure && n.is_spelling_error() { states.push("spelling-error"); }
         if n.is_modal() { states.push("modal"); }
         if n.is_busy() { states.push("busy"); }
         match n.toggled() {
@@ -206,9 +207,31 @@ impl Tree<'_> {
         if !secure && n.role() == Role::TextRun {
             v["chars"] = n.character_lengths().len().into();
         }
+        if !secure && !self.runs && n.role() != Role::TextRun {
+            let mut errs = Vec::new();
+            self.spelling_errors(n, &mut errs);
+            if !errs.is_empty() {
+                v["spellingErrors"] = json!(errs);
+            }
+        }
         let children: Vec<Value> = n.children().iter().filter_map(|c| self.node(*c, origin, false, secure)).collect();
         if !children.is_empty() { v["children"] = Value::Array(children); }
         Some(v)
+    }
+
+    /// Misspelled `TextRun` slices directly under `n` (or its inline `Heading` blocks).
+    fn spelling_errors<'a>(&'a self, n: &'a Node, out: &mut Vec<&'a str>) {
+        for c in n.children() {
+            if self.is_secure(*c) { continue; }
+            let Some(&c) = self.nodes.get(&c.0) else { continue };
+            if c.role() == Role::TextRun {
+                if c.is_spelling_error() && let Some(v) = c.value() {
+                    out.push(v);
+                }
+            } else if c.role() == Role::Heading {
+                self.spelling_errors(c, out);
+            }
+        }
     }
 
     /// The name a reader hears.

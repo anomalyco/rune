@@ -26,6 +26,8 @@ pub(super) struct Stamp {
     pub(super) name: u64,
     pub(super) tooltip: u64,
     pub(super) announced: u32,
+    pub(super) spell_rev: u64,
+    pub(super) spell_pause: u64,
 }
 
 /// Identifies the node slice `A11yTree::stamp_nodes` and cached `El::a11y_clip` ranges were
@@ -393,6 +395,8 @@ pub(super) fn compute(host: &mut SemanticHost<'_>) -> Stamp {
             )
         }),
         announced: view.announcement().said(),
+        spell_rev: crate::spell::revision(),
+        spell_pause: view.spell_pause_sig(),
     }
 }
 

@@ -23,6 +23,7 @@ pub(crate) struct Line {
     pub word_starts: Vec<u8>,
     pub rtl: bool,
     pub continues_line: bool,
+    pub spelling_error: bool,
 }
 
 /// `content`'s BiDi-split `TextRun`s from `layout` (device px at `s`), placed from `origin` in points.
@@ -83,6 +84,7 @@ pub(crate) fn geometry_lines(g: &[crate::el::TextGeometryLine], content: &str, o
                 word_starts: rune_text::segmenter::non_complex_word_starts(words, n),
                 rtl: false,
                 continues_line: false,
+                spelling_error: false,
             })
         })
         .collect()
@@ -122,7 +124,7 @@ fn push_waiting_ascii_line(
         text: None,
         raw_offsets: None,
         rect: [origin[0], origin[1] + py / s, max_x, ascii.height / s],
-        lengths, positions, widths, word_starts, rtl: false, continues_line: false,
+        lengths, positions, widths, word_starts, rtl: false, continues_line: false, spelling_error: false,
     });
     true
 }
@@ -223,7 +225,7 @@ pub(super) fn build_visual_line(
     let top = (p.y + m.block_min_coord) / s;
     let height = (m.block_max_coord - m.block_min_coord) / s;
     let rect = [origin[0] + line_start / s, origin[1] + top, (max_right - line_start).max(0.0) / s, height];
-    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false })
+    Some(Line { range, text: None, raw_offsets: None, rect, lengths, positions, widths, word_starts, rtl: line_rtl, continues_line: false, spelling_error: false })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -254,6 +256,7 @@ pub(super) fn push_piece_lines_in(
                 word_starts: Vec::new(),
                 rtl: p.flow == crate::el::Flow::Rtl,
                 continues_line: false,
+                spelling_error: false,
             });
             finish_piece_newline(&p, content, first, true, false, out);
         }
@@ -307,6 +310,7 @@ pub(super) fn push_piece_lines_in(
                 word_starts: Vec::new(),
                 rtl: p.flow == crate::el::Flow::Rtl,
                 continues_line: false,
+                spelling_error: false,
             });
             finish_piece_newline(&p, content, first, true, false, out);
             return;
@@ -579,6 +583,7 @@ pub(super) fn build_custom_line(
         word_starts,
         rtl,
         continues_line: false,
+        spelling_error: false,
     })
 }
 

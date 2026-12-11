@@ -2954,7 +2954,7 @@ index 0000000..ae053e0
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index 7be2e59..6388d9f 100644
+index 7be2e59..e540011 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -11,7 +11,8 @@
@@ -3648,7 +3648,26 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let mut result = NSMutableAttributedString::new();
-@@ -967,6 +1526,15 @@ declare_class!(
+@@ -926,6 +1485,18 @@ declare_class!(
+                                     to_color_attribute(deco.color)
+                                 );
+                             }
++                            // Rune (vendor/accesskit_macos.patch): expose AccessKit's per-run
++                            // `IsSpellingError` flag to VoiceOver and Accessibility Inspector.
++                            if node.data().is_spelling_error() {
++                                attrs.insert_id(
++                                    unsafe { NSAccessibilityMarkedMisspelledTextAttribute },
++                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
++                                );
++                                attrs.insert_id(
++                                    unsafe { NSAccessibilityMisspelledTextAttribute },
++                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
++                                );
++                            }
+                             if let Some(language) = node.language() {
+                                 attrs.insert_id(
+                                     unsafe { NSAccessibilityLanguageTextAttribute },
+@@ -967,6 +1538,15 @@ declare_class!(
                      }
                  };
  
@@ -3664,7 +3683,7 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          let rects = range.bounding_boxes();
-@@ -985,6 +1553,10 @@ declare_class!(
+@@ -985,6 +1565,10 @@ declare_class!(
          #[method(accessibilityLineForIndex:)]
          fn line_for_index(&self, index: NSInteger) -> NSInteger {
              self.resolve(|node| {
@@ -3675,7 +3694,7 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return pos.to_line_index() as _;
-@@ -998,6 +1570,10 @@ declare_class!(
+@@ -998,6 +1582,10 @@ declare_class!(
          #[method(accessibilityRangeForIndex:)]
          fn range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3686,7 +3705,7 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          return to_ns_range_for_character(&pos);
-@@ -1011,6 +1587,11 @@ declare_class!(
+@@ -1011,6 +1599,11 @@ declare_class!(
          #[method(accessibilityStyleRangeForIndex:)]
          fn style_range_for_index(&self, index: NSInteger) -> NSRange {
              self.resolve(|node| {
@@ -3698,7 +3717,7 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() && index >= 0 {
                      if let Some(pos) = node.text_position_from_global_utf16_index(index as _) {
                          let start = if pos.is_format_start() {
-@@ -1031,6 +1612,19 @@ declare_class!(
+@@ -1031,6 +1624,19 @@ declare_class!(
          #[method(setAccessibilitySelectedTextRange:)]
          fn set_selected_text_range(&self, range: NSRange) {
              self.resolve_with_context(|node, tree, context| {
@@ -3718,7 +3737,7 @@ index 7be2e59..6388d9f 100644
                  if node.supports_text_ranges() {
                      if let Some(range) = from_ns_range(node, range) {
                          if let Some((target_node, target_tree)) = tree.state().locate_node(node.id()) {
-@@ -1096,6 +1690,8 @@ declare_class!(
+@@ -1096,6 +1702,8 @@ declare_class!(
                      return Some(NSString::from_str(node.braille_role_description().unwrap()))
                  } else if attr == ns_string!("AXDOMIdentifier") && node.has_html_id() {
                      return Some(NSString::from_str(node.html_id().unwrap()))
@@ -3727,7 +3746,7 @@ index 7be2e59..6388d9f 100644
                  }
  
                  None
-@@ -1103,15 +1699,136 @@ declare_class!(
+@@ -1103,15 +1711,136 @@ declare_class!(
              .flatten()
          }
  
@@ -3868,7 +3887,7 @@ index 7be2e59..6388d9f 100644
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
                  Some(NSArray::from_vec(platform_nodes))
-@@ -1126,8 +1843,8 @@ declare_class!(
+@@ -1126,8 +1855,8 @@ declare_class!(
                  if !wrapper.is_container_with_selectable_children() {
                      return None;
                  }
@@ -3879,7 +3898,7 @@ index 7be2e59..6388d9f 100644
                      .filter(|item| item.is_selected() == Some(true))
                      .map(|child| context.get_or_create_platform_node(child.id()))
                      .collect::<Vec<Id<PlatformNode>>>();
-@@ -1204,6 +1921,49 @@ declare_class!(
+@@ -1204,6 +1933,49 @@ declare_class!(
          // of the legacy methods below only needs to cover actions not already
          // handled by the newer methods.
  
@@ -3929,7 +3948,7 @@ index 7be2e59..6388d9f 100644
          #[method_id(accessibilityActionNames)]
          fn action_names(&self) -> Id<NSArray<NSString>> {
              let mut result = vec![];
-@@ -1211,6 +1971,11 @@ declare_class!(
+@@ -1211,6 +1983,11 @@ declare_class!(
                  if node.supports_action(Action::ScrollIntoView, &filter) {
                      result.push(ns_string!(SCROLL_TO_VISIBLE_ACTION).copy());
                  }
@@ -3941,7 +3960,7 @@ index 7be2e59..6388d9f 100644
              });
              NSArray::from_vec(result)
          }
-@@ -1227,6 +1992,21 @@ declare_class!(
+@@ -1227,6 +2004,21 @@ declare_class!(
                              data: None,
                          });
                      }
@@ -3963,7 +3982,7 @@ index 7be2e59..6388d9f 100644
                  }
              });
          }
-@@ -1260,7 +2040,7 @@ declare_class!(
+@@ -1260,7 +2052,7 @@ declare_class!(
                      || selector == sel!(accessibilityStyleRangeForIndex:)
                      || selector == sel!(setAccessibilitySelectedTextRange:)
                  {
@@ -3972,7 +3991,7 @@ index 7be2e59..6388d9f 100644
                  }
                  if selector == sel!(setAccessibilityValue:) {
                      return (node.supports_text_ranges() && !node.is_read_only()) || node.supports_action(Action::SetValue, &filter);
-@@ -1269,11 +2049,30 @@ declare_class!(
+@@ -1269,11 +2061,30 @@ declare_class!(
                      let wrapper = NodeWrapper(node);
                      return wrapper.is_item_like();
                  }
@@ -4007,7 +4026,7 @@ index 7be2e59..6388d9f 100644
                  }
                  if selector == sel!(setAccessibilitySelected:)
                      || selector == sel!(accessibilityPerformPick)
-@@ -1293,10 +2092,29 @@ declare_class!(
+@@ -1293,10 +2104,29 @@ declare_class!(
                      return node.has_braille_label()
                          || node.has_braille_role_description()
                          || node.has_html_id()
@@ -4037,7 +4056,7 @@ index 7be2e59..6388d9f 100644
                  selector == sel!(accessibilityParent)
                      || selector == sel!(accessibilityChildren)
                      || selector == sel!(accessibilityChildrenInNavigationOrder)
-@@ -1332,7 +2150,11 @@ declare_class!(
+@@ -1332,7 +2162,11 @@ declare_class!(
  
  impl PlatformNode {
      pub(crate) fn new(context: Weak<Context>, node_id: FullNodeId) -> Id<Self> {
@@ -4050,7 +4069,7 @@ index 7be2e59..6388d9f 100644
  
          unsafe { msg_send_id![super(this), init] }
      }
-@@ -1341,11 +2163,17 @@ impl PlatformNode {
+@@ -1341,11 +2175,17 @@ impl PlatformNode {
      where
          F: FnOnce(&NodeRef, &Tree, &Rc<Context>) -> T,
      {
@@ -4073,7 +4092,7 @@ index 7be2e59..6388d9f 100644
      }
  
      fn resolve<F, T>(&self, f: F) -> Option<T>
-@@ -1365,3 +2193,1158 @@ impl PlatformNode {
+@@ -1365,3 +2205,1158 @@ impl PlatformNode {
          })
      }
  }

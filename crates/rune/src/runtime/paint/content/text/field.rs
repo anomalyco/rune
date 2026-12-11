@@ -128,16 +128,28 @@ impl RuntimeCore {
             (shown_a.min(e.text.len()), shown_b.min(e.text.len()))
         };
         let slice = e.text.get(from..to);
-        let found: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
-            && (from > 0 || to < e.text.len())
-            && let Some(sub) = slice
-        {
-            crate::spell::misspelled(sub, Some(self.frame.live.waker()))
-                .iter()
-                .map(|&(a, b)| (a + from, b + from))
-                .collect()
+        let found: std::rc::Rc<[(usize, usize)]> = if inp.is_spellcheck_slice_fully_skipped(from, to) {
+            std::rc::Rc::from([])
         } else {
-            crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
+            let raw: std::rc::Rc<[(usize, usize)]> = if cfg!(any(target_os = "windows", all(any(target_os = "linux", target_arch = "wasm32"), feature = "hunspell")))
+                && (from > 0 || to < e.text.len())
+                && let Some(sub) = slice
+            {
+                crate::spell::misspelled(sub, Some(self.frame.live.waker()))
+                    .iter()
+                    .map(|&(a, b)| (a + from, b + from))
+                    .collect()
+            } else {
+                crate::spell::misspelled(&e.text, Some(self.frame.live.waker()))
+            };
+            if !inp.spellcheck_skip.is_empty() || !e.is_plain() {
+                raw.iter()
+                    .copied()
+                    .filter(|&(a, b)| !inp.is_spellcheck_skipped(a, b))
+                    .collect()
+            } else {
+                raw
+            }
         };
         // The word typing left the caret in waits unmarked until the pause ends (`spell::pause`).
         // Typing shows in the paragraphs shown, the caret's among them.

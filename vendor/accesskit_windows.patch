@@ -4536,10 +4536,10 @@ index f4a97e3..1bb8157 100644
 +    }
 +}
 diff --git a/src/text.rs b/src/text.rs
-index 6b18382..2848940 100644
+index 6b18382..7f93403 100644
 --- a/src/text.rs
 +++ b/src/text.rs
-@@ -5,9 +5,12 @@
+@@ -5,10 +5,13 @@
  
  #![allow(non_upper_case_globals)]
  
@@ -4550,10 +4550,12 @@ index 6b18382..2848940 100644
 +};
  use accesskit_consumer::{
 -    NodeRef, TextPosition as Position, TextRange as Range, Tree, TreeState,
-+    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, Tree, TreeState,
-     WeakTextRange as WeakRange,
+-    WeakTextRange as WeakRange,
++    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, TextRangePropertyValue,
++    Tree, TreeState, WeakTextRange as WeakRange,
  };
  use std::sync::{Arc, RwLock, Weak};
+ use windows::{
 @@ -19,7 +22,51 @@ use windows::{
      core::*,
  };
@@ -4942,7 +4944,43 @@ index 6b18382..2848940 100644
          self.read(|range| match id {
              UIA_IsReadOnlyAttributeId => {
                  // TBD: do we ever want to support mixed read-only/editable text?
-@@ -492,6 +677,23 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -483,6 +668,35 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+                     .map(|o| o == VerticalOffset::Superscript),
+             )
+             .into()),
++            // Rune (vendor/accesskit_windows.patch): expose AccessKit's per-run
++            // `IsSpellingError` flag via UIA `UIA_AnnotationTypesAttributeId`.
++            UIA_AnnotationTypesAttributeId => {
++                let mut found: Option<bool> = None;
++                let mixed = range
++                    .traverse_text(|node, _| {
++                        let cur = node.data().is_spelling_error();
++                        match found {
++                            Some(prev) if prev != cur => Some(()),
++                            None => {
++                                found = Some(cur);
++                                None
++                            }
++                            _ => None,
++                        }
++                    })
++                    .is_some();
++                let value = if mixed {
++                    TextRangePropertyValue::Mixed
++                } else {
++                    let is_err = found.unwrap_or_else(|| {
++                        range.start().inner_node().data().is_spelling_error()
++                    });
++                    TextRangePropertyValue::Single(
++                        is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
++                    )
++                };
++                Ok(Variant::from(value).into())
++            }
+             // TODO: implement more attributes
+             _ => {
+                 let value = unsafe { UiaGetReservedNotSupportedValue() }.unwrap();
+@@ -492,6 +706,23 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
@@ -4966,7 +5004,7 @@ index 6b18382..2848940 100644
          self.read_with_context(|range, context| {
              let rects = range.bounding_boxes();
              if rects.is_empty() {
-@@ -511,13 +713,30 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -511,13 +742,30 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
  
      fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
          // Revisit this if we eventually support embedded objects.
@@ -5002,7 +5040,7 @@ index 6b18382..2848940 100644
          // The Microsoft docs imply that the provider isn't _required_
          // to truncate text at the max length, so we just ignore it.
          self.read(|range| {
-@@ -529,6 +748,27 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -529,6 +777,27 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn Move(&self, unit: TextUnit, count: i32) -> Result<i32> {
@@ -5030,7 +5068,7 @@ index 6b18382..2848940 100644
          self.write(|range| {
              let degenerate = range.is_degenerate();
              let start = range.start();
-@@ -557,6 +797,20 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -557,6 +826,20 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
          unit: TextUnit,
          count: i32,
      ) -> Result<i32> {
@@ -5051,7 +5089,7 @@ index 6b18382..2848940 100644
          self.write(|range| {
              let pos = position_from_endpoint(range, endpoint)?;
              let (pos, moved) =
-@@ -572,26 +826,54 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -572,26 +855,54 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
          other: Ref<ITextRangeProvider>,
          other_endpoint: TextPatternRangeEndpoint,
      ) -> Result<()> {
@@ -5121,7 +5159,7 @@ index 6b18382..2848940 100644
          self.do_action(|range, tree| {
              let (target_node, target_tree) = tree.state().locate_node(range.node().id()).unwrap();
              ActionRequest {
-@@ -614,6 +896,9 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
+@@ -614,6 +925,9 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
      }
  
      fn ScrollIntoView(&self, align_to_top: BOOL) -> Result<()> {
@@ -5132,7 +5170,7 @@ index 6b18382..2848940 100644
              let position = if align_to_top.into() {
                  range.start()
 diff --git a/src/util.rs b/src/util.rs
-index 45b1d47..4bffa92 100644
+index 45b1d47..24b3e11 100644
 --- a/src/util.rs
 +++ b/src/util.rs
 @@ -77,6 +77,26 @@ impl<'a> WideString<'a> {
@@ -5162,7 +5200,36 @@ index 45b1d47..4bffa92 100644
  }
  
  impl Write for WideString<'_> {
-@@ -343,6 +363,13 @@ pub(crate) enum QueuedEvent {
+@@ -279,6 +299,28 @@ impl<T: Into<Variant> + std::fmt::Debug + PartialEq> From<TextRangePropertyValue
+     }
+ }
+ 
++// Rune (vendor/accesskit_windows.patch): UIA `UIA_AnnotationTypesAttributeId`
++// carries a `SAFEARRAY` of `VT_I4` annotation type IDs (e.g. `AnnotationType_SpellingError`).
++#[derive(Debug, PartialEq, Eq)]
++pub(crate) struct AnnotationTypes(pub(crate) i32);
++
++impl From<AnnotationTypes> for Variant {
++    fn from(value: AnnotationTypes) -> Self {
++        let parray = safe_array_from_i32_slice(&[value.0]);
++        Self(VARIANT {
++            Anonymous: VARIANT_0 {
++                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
++                    vt: VT_ARRAY | VT_I4,
++                    wReserved1: 0,
++                    wReserved2: 0,
++                    wReserved3: 0,
++                    Anonymous: VARIANT_0_0_0 { parray },
++                }),
++            },
++        })
++    }
++}
++
+ impl From<Vec<IUnknown>> for Variant {
+     fn from(value: Vec<IUnknown>) -> Self {
+         if value.is_empty() {
+@@ -343,6 +385,13 @@ pub(crate) enum QueuedEvent {
          old_value: VARIANT,
          new_value: VARIANT,
      },

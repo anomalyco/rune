@@ -343,7 +343,8 @@ impl RuntimeCore {
         if !input.spellcheck || input.edit.is_secure() || self.is_node_read_only(i) { return false; }
         let Some([tx, ty]) = self.input_text_point(i, x, y) else { return false };
         let caret = super::input_click::hit(&input.edit, layout.view(), tx, ty, self.env.scale, input.single_line).caret;
-        crate::spell::misspelled_at(&input.edit.text, caret).is_some()
+        crate::spell::misspelled_at(&input.edit.text, caret)
+            .is_some_and(|(a, b)| !input.is_spellcheck_skipped(a, b))
     }
 
     /// The secondary press went to the browser's own menu: its release opens none of Rune's.

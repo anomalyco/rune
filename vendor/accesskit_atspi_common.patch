@@ -1,5 +1,5 @@
 diff --git a/Cargo.toml b/Cargo.toml
-index 1be3d331f..b932a26f3 100644
+index 1be3d33..b932a26 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -12,7 +12,7 @@
@@ -11,7 +11,6 @@ index 1be3d331f..b932a26f3 100644
  version = "0.21.1"
  authors = ["The AccessKit contributors"]
  build = false
-
 diff --git a/src/adapter.rs b/src/adapter.rs
 index 58255cf..1ab76ef 100644
 --- a/src/adapter.rs
@@ -1285,7 +1284,7 @@ index 0000000..ce4be46
 +    }
 +}
 diff --git a/src/node.rs b/src/node.rs
-index cfcc46a..83a238f 100644
+index cfcc46a..a2c843a 100644
 --- a/src/node.rs
 +++ b/src/node.rs
 @@ -9,8 +9,8 @@
@@ -2000,7 +1999,63 @@ index cfcc46a..83a238f 100644
              let pos = text_position_from_offset(&node, offset).ok_or(Error::IndexOutOfRange)?;
              let mut result = HashMap::with_capacity(ATTRIBUTE_GETTERS.len());
              for (name, getter) in ATTRIBUTE_GETTERS.entries() {
-@@ -1699,6 +2167,23 @@ impl PlatformNode {
+@@ -1679,13 +2147,52 @@ impl PlatformNode {
+                 pos.backward_to_format_start()
+             };
+             let end = pos.forward_to_format_end();
++            // Rune (vendor/accesskit_atspi_common.patch): `accesskit_consumer`'s
++            // `text_attributes_differ` does not yet inspect `is_spelling_error`, so
++            // narrow the returned format run to the contiguous spelling-error span
++            // containing `pos`.
++            let mut run_start = start.to_global_usv_index();
++            let mut run_end = end.to_global_usv_index();
++            let cur = pos.to_global_usv_index();
++            let want_spelling = pos.inner_node().data().is_spelling_error();
++            let mut fmt_range = pos.to_degenerate_range();
++            fmt_range.set_start(start);
++            fmt_range.set_end(end);
++            let mut at = run_start;
++            let mut past_cur = false;
++            fmt_range.traverse_text::<_, ()>(|run_node, slice| {
++                let len = slice.chars().count();
++                let next = at + len;
++                let matches = run_node.data().is_spelling_error() == want_spelling;
++                if !past_cur {
++                    if next <= cur {
++                        if !matches {
++                            run_start = next;
++                        }
++                    } else {
++                        past_cur = true;
++                        if matches {
++                            run_end = next;
++                        } else {
++                            run_end = at;
++                            return Some(());
++                        }
++                    }
++                } else if matches {
++                    run_end = next;
++                } else {
++                    run_end = at;
++                    return Some(());
++                }
++                at = next;
++                None
++            });
+             Ok((
+                 result,
+-                start
+-                    .to_global_usv_index()
++                run_start
+                     .try_into()
+                     .map_err(|_| Error::TooManyCharacters)?,
+-                end.to_global_usv_index()
++                run_end
+                     .try_into()
+                     .map_err(|_| Error::TooManyCharacters)?,
+             ))
+@@ -1699,6 +2206,23 @@ impl PlatformNode {
          scroll_type: ScrollType,
      ) -> Result<bool> {
          self.resolve_for_text_with_context(|node, tree, context| {
@@ -2024,7 +2079,7 @@ index cfcc46a..83a238f 100644
              if let Some(range) = text_range_from_offsets(&node, start_offset, end_offset) {
                  let position = if matches!(
                      scroll_type,
-@@ -1741,7 +2226,17 @@ impl PlatformNode {
+@@ -1741,7 +2265,17 @@ impl PlatformNode {
                  coord_type,
              );
  
@@ -2043,7 +2098,7 @@ index cfcc46a..83a238f 100644
                  let point = Point::new(target_point.x - rect.x0, target_point.y - rect.y0);
                  let (target_node, target_tree) =
                      tree.state().locate_node(node.id()).ok_or(Error::Defunct)?;
-@@ -2063,3 +2558,606 @@ pub struct CacheNode {
+@@ -2063,3 +2597,606 @@ pub struct CacheNode {
      pub role: AtspiRole,
      pub states: StateSet,
  }
@@ -2650,3 +2705,26 @@ index cfcc46a..83a238f 100644
 +        assert_eq!(node_by_key(&adapter, "orphan_cell").table_cell_table().unwrap(), None);
 +    }
 +}
+diff --git a/src/text_attributes.rs b/src/text_attributes.rs
+index fb1216f..0858eee 100644
+--- a/src/text_attributes.rs
++++ b/src/text_attributes.rs
+@@ -53,6 +53,12 @@ fn language(node: &NodeRef) -> Option<String> {
+     node.language().map(String::from)
+ }
+ 
++// Rune (vendor/accesskit_atspi_common.patch): expose AccessKit's per-run
++// `IsSpellingError` flag as AT-SPI `invalid:spelling`.
++fn invalid(node: &NodeRef) -> Option<String> {
++    node.data().is_spelling_error().then(|| "spelling".into())
++}
++
+ fn justification(node: &NodeRef) -> Option<String> {
+     node.text_align().map(|align| {
+         match align {
+@@ -76,4 +82,5 @@ pub(crate) const ATTRIBUTE_GETTERS: phf::Map<&'static str, fn(&NodeRef) -> Optio
+     "fg-color" => fg_color,
+     "language" => language,
+     "justification" => justification,
++    "invalid" => invalid,
+ };

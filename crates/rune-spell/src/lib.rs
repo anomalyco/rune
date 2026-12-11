@@ -10,7 +10,7 @@
 //! so, as Chromium's multilingual checking does. macOS picks each text's language itself.
 //! Apps normally reach this crate through `rune::spell`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Mutex;
@@ -64,6 +64,10 @@ pub type Ranges = Rc<[(usize, usize)]>;
 static CHOSEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// Bumped on each [`set_languages`], so each thread's checkers and checked texts start over.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Bumped on [`learn`] so accessibility stamps detect newly learned words without resetting checkers.
+static LEARN_REV: AtomicU64 = AtomicU64::new(0);
+
+type TestMisspelledFn = fn(&str) -> Vec<(usize, usize)>;
 
 thread_local! {
     /// Each checked text's misspelled words, by the text's hash, for one generation. The keys are
@@ -72,6 +76,32 @@ thread_local! {
     /// Each checked word's misspelled parts, for one generation (`Words`): a key typed into a
     /// long draft checks the one word it changed, not the draft.
     static WORDS: RefCell<Words> = RefCell::new(Words::default());
+    /// Thread-local deterministic checker override for headless cross-platform tests.
+    static TEST_OVERRIDE: Cell<Option<TestMisspelledFn>> = const { Cell::new(None) };
+    /// Bumped when [`TEST_OVERRIDE`] changes so accessibility stamps invalidate on this thread.
+    static TEST_OVERRIDE_REV: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Restores the previous thread-local test spellchecker override on drop.
+#[doc(hidden)]
+pub struct TestOverrideGuard {
+    prev: Option<TestMisspelledFn>,
+}
+
+impl Drop for TestOverrideGuard {
+    fn drop(&mut self) {
+        TEST_OVERRIDE.with(|c| c.set(self.prev));
+        TEST_OVERRIDE_REV.with(|r| r.set(r.get().wrapping_add(1)));
+    }
+}
+
+/// Installs a thread-local deterministic spellcheck function for tests, bypassing platform
+/// dictionaries and background worker threads until the returned guard drops.
+#[doc(hidden)]
+pub fn with_test_misspelled(f: fn(&str) -> Vec<(usize, usize)>) -> TestOverrideGuard {
+    let prev = TEST_OVERRIDE.with(|c| c.replace(Some(f)));
+    TEST_OVERRIDE_REV.with(|r| r.set(r.get().wrapping_add(1)));
+    TestOverrideGuard { prev }
 }
 
 /// The most words [`WORDS`] keeps before it starts over.
@@ -272,6 +302,9 @@ pub(crate) fn has_checkable_word(text: &str) -> bool {
 /// waits on it. `wake` is the window to draw again then.
 #[doc(hidden)]
 pub fn misspelled(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) -> Ranges {
+    if let Some(override_fn) = TEST_OVERRIDE.with(Cell::get) {
+        return Rc::from(override_fn(text));
+    }
     if !has_checkable_word(text) {
         return Rc::from([]);
     }
@@ -456,6 +489,22 @@ impl Words {
 /// How many times the checker thread (or native async spell checker) has brought results back.
 pub(crate) fn arrivals() -> u64 { worker::ARRIVED.load(Ordering::Acquire) }
 
+/// Monotonic signature of spellcheck dictionary generation, async arrivals, learned words, and
+/// thread-local test overrides so accessibility stamps know when misspelled runs may have changed.
+#[doc(hidden)]
+pub fn revision() -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    (
+        GENERATION.load(Ordering::Acquire),
+        arrivals(),
+        LEARN_REV.load(Ordering::Acquire),
+        TEST_OVERRIDE_REV.with(Cell::get),
+    )
+        .hash(&mut h);
+    h.finish()
+}
+
 #[cfg(target_os = "macos")]
 pub(crate) fn note_async_arrival() {
     worker::ARRIVED.fetch_add(1, Ordering::AcqRel);
@@ -568,6 +617,7 @@ pub fn learn(word: &str) {
     platform::learn(word);
     CHECKED.with_borrow_mut(|(_, checked)| checked.clear());
     WORDS.with_borrow_mut(|w| *w = Words::default());
+    LEARN_REV.fetch_add(1, Ordering::AcqRel);
 }
 
 #[cfg(test)]

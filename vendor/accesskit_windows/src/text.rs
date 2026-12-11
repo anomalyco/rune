@@ -10,8 +10,8 @@ use accesskit::{
     VerticalOffset,
 };
 use accesskit_consumer::{
-    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, Tree, TreeState,
-    WeakTextRange as WeakRange,
+    FullNodeId, NodeRef, TextPosition as Position, TextRange as Range, TextRangePropertyValue,
+    Tree, TreeState, WeakTextRange as WeakRange,
 };
 use std::sync::{Arc, RwLock, Weak};
 use windows::{
@@ -668,6 +668,35 @@ impl ITextRangeProvider_Impl for PlatformRange_Impl {
                     .map(|o| o == VerticalOffset::Superscript),
             )
             .into()),
+            // Rune (vendor/accesskit_windows.patch): expose AccessKit's per-run
+            // `IsSpellingError` flag via UIA `UIA_AnnotationTypesAttributeId`.
+            UIA_AnnotationTypesAttributeId => {
+                let mut found: Option<bool> = None;
+                let mixed = range
+                    .traverse_text(|node, _| {
+                        let cur = node.data().is_spelling_error();
+                        match found {
+                            Some(prev) if prev != cur => Some(()),
+                            None => {
+                                found = Some(cur);
+                                None
+                            }
+                            _ => None,
+                        }
+                    })
+                    .is_some();
+                let value = if mixed {
+                    TextRangePropertyValue::Mixed
+                } else {
+                    let is_err = found.unwrap_or_else(|| {
+                        range.start().inner_node().data().is_spelling_error()
+                    });
+                    TextRangePropertyValue::Single(
+                        is_err.then_some(AnnotationTypes(AnnotationType_SpellingError.0)),
+                    )
+                };
+                Ok(Variant::from(value).into())
+            }
             // TODO: implement more attributes
             _ => {
                 let value = unsafe { UiaGetReservedNotSupportedValue() }.unwrap();

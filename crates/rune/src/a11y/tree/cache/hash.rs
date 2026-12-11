@@ -232,6 +232,16 @@ pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
     };
     let e = &input.edit;
     let mut h = FxHasher::default();
+    let spell_state = (!e.is_secure() && input.spellcheck).then(|| {
+        (
+            crate::spell::revision(),
+            if e.focused {
+                view.spell_pause_caret(&n.path, e.range())
+            } else {
+                None
+            },
+        )
+    });
     (
         e.focused,
         e.anchor,
@@ -240,6 +250,7 @@ pub(super) fn input_focus_hash(view: SemanticView<'_>, n: &Node) -> u64 {
         e.text.len(),
         e.preedit().map(|p| (p.0.len(), p.1)),
         view.input_scroll(&n.path).map(f32::to_bits),
+        spell_state,
     )
         .hash(&mut h);
     h.finish()

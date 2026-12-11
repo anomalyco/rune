@@ -1485,6 +1485,18 @@ declare_class!(
                                     to_color_attribute(deco.color)
                                 );
                             }
+                            // Rune (vendor/accesskit_macos.patch): expose AccessKit's per-run
+                            // `IsSpellingError` flag to VoiceOver and Accessibility Inspector.
+                            if node.data().is_spelling_error() {
+                                attrs.insert_id(
+                                    unsafe { NSAccessibilityMarkedMisspelledTextAttribute },
+                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+                                );
+                                attrs.insert_id(
+                                    unsafe { NSAccessibilityMisspelledTextAttribute },
+                                    Id::into_super(Id::into_super(Id::into_super(NSNumber::new_bool(true))))
+                                );
+                            }
                             if let Some(language) = node.language() {
                                 attrs.insert_id(
                                     unsafe { NSAccessibilityLanguageTextAttribute },
