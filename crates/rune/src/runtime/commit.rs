@@ -514,10 +514,20 @@ impl RuntimeCore {
         self.prepare_keymap_cx();
         let mut measured = self.measure_commit(app, tx);
         // A new zoom lays the view out again at the scale and size it gives, in this commit.
-        if self.apply_zoom(measured.zoom) {
+        // Mark the commit as a relayout so layout springs snap immediately to the new
+        // `window / zoom` space (matching a window resize), without affecting commits where
+        // zoom did not change.
+        let zoom_tx;
+        let tx = if self.apply_zoom(measured.zoom) {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::EnvironmentChanged);
-            measured = self.measure_commit(app, tx);
-        }
+            let mut ztx = tx.clone();
+            ztx.relayout = true;
+            zoom_tx = ztx;
+            measured = self.measure_commit(app, &zoom_tx);
+            &zoom_tx
+        } else {
+            tx
+        };
         self.kbd.focus_before_commit = self.kbd.focus.owned();
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
