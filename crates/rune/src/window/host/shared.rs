@@ -217,6 +217,7 @@ impl Host {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event,
             on_geometry: None,

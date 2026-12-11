@@ -378,7 +378,7 @@ pub use shape::{
     DiagramPathSpec, DiagramPathTransform, FillRule, Gradient as ShapeGradient, LineCap, LineJoin,
     Path, PathBackendChoice, PathBudget, PathCommand, PathFallbackReason, Shape, StrokeStyle,
 };
-pub use share::{Share, ShareError, ShareResult};
+pub use share::{Share, ShareError, ShareResult, SharedContent};
 pub use shortcuts::{
     DEFAULT_DOUBLE_PRESS_INTERVAL, DoublePress, GlobalShortcutEvent, PhysicalKeyCode, Shortcut,
     ShortcutError, ShortcutId, ShortcutModifier, ShortcutPhase, modifier_keycaps,

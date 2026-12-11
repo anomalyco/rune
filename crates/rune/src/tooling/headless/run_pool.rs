@@ -279,6 +279,7 @@ pub(super) fn run_headless_pool(
                 Kind::OpenUrl(url) => pool.windows[target_idx].app.run_open_url(url),
                 Kind::OpenFiles(paths) => pool.windows[target_idx].app.run_open_files(paths),
                 Kind::Service { message, input } => pool.windows[target_idx].app.run_service(message, input),
+                Kind::Share(content) => pool.windows[target_idx].app.run_share(content),
                 Kind::Prefer(p) => pool.apply_prefs(LivePrefs::from_prefer(*p)),
                 Kind::TextScale(s) => pool.apply_prefs(LivePrefs::from_text_scale(*s)),
                 Kind::Shortcut(shortcut) => fire_in_pool(&pool, |w| w.shortcuts_core.fire(shortcut))

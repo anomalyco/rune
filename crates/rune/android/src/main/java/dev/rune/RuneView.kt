@@ -1704,6 +1704,192 @@ open class RuneView @JvmOverloads constructor(
         return handleOpenUrl(intent.dataString)
     }
 
+    /**
+     * Extracts shared plain text, subject, HTML, MIME type, and `content://` stream URIs from an
+     * [Intent.ACTION_SEND] or [Intent.ACTION_SEND_MULTIPLE] intent and forwards them to
+     * `App::on_share`.
+     *
+     * Returns `false` for non-share intents, intents replayed from Android Recents
+     * ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]), detached views, and empty shares.
+     */
+    fun handleShareIntent(intent: Intent?): Boolean {
+        if (detached || intent == null) return false
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return false
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return false
+
+        val text = extractSharedText(intent, action)
+        val subject = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val html = try {
+            intent.getStringExtra(Intent.EXTRA_HTML_TEXT)?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        val mime = intent.type?.ifEmpty { null }
+        val uris = extractSharedContentUris(intent, action)
+
+        if (text == null && subject == null && html == null && uris.isEmpty()) {
+            return false
+        }
+
+        val uriStrings = Array(uris.size) { i -> uris[i].toString() }
+        val names = Array(uris.size) { "" }
+        val mimes = Array(uris.size) { "" }
+        val sizes = LongArray(uris.size) { -1L }
+        for (i in uris.indices) {
+            val meta = querySharedDocumentMeta(uris[i])
+            names[i] = meta.name
+            mimes[i] = meta.mime
+            sizes[i] = meta.size
+        }
+        return nativeReceiveShare(text, subject, html, mime, uriStrings, names, mimes, sizes)
+    }
+
+    private fun extractSharedText(intent: Intent, action: String): String? {
+        val single = try {
+            intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.ifEmpty { null }
+        } catch (_: Throwable) {
+            null
+        }
+        if (single != null) return single
+        if (action == Intent.ACTION_SEND_MULTIPLE) {
+            val list = try {
+                intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)
+            } catch (_: Throwable) {
+                null
+            }
+            if (list != null && list.isNotEmpty()) {
+                val joined = list.mapNotNull { it?.toString()?.ifEmpty { null } }.joinToString("\n")
+                if (joined.isNotEmpty()) return joined
+            }
+        }
+        return null
+    }
+
+    private fun extractSharedContentUris(intent: Intent, action: String): List<Uri> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<Uri>()
+        fun addUri(uri: Uri?): Boolean {
+            if (result.size >= MAX_SHARED_FILES) return false
+            if (uri == null) return true
+            val scheme = uri.scheme ?: return true
+            if (!scheme.equals("content", ignoreCase = true)) return true
+            val key = uri.toString()
+            if (key.isNotEmpty() && seen.add(key)) {
+                result.add(uri)
+            }
+            return result.size < MAX_SHARED_FILES
+        }
+
+        if (action == Intent.ACTION_SEND) {
+            val single = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            addUri(single)
+        } else {
+            val multiple = try {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+            } catch (_: Throwable) {
+                null
+            }
+            if (multiple != null && multiple.isNotEmpty()) {
+                for (uri in multiple) {
+                    if (!addUri(uri)) break
+                }
+            } else {
+                val fallbackSingle = try {
+                    if (Build.VERSION.SDK_INT >= 33) {
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableExtra(Intent.EXTRA_STREAM) as? Uri
+                    }
+                } catch (_: Throwable) {
+                    null
+                }
+                addUri(fallbackSingle)
+            }
+        }
+
+        if (result.size < MAX_SHARED_FILES) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    if (!addUri(clip.getItemAt(i)?.uri)) break
+                }
+            }
+        }
+        return result
+    }
+
+    private class SharedDocumentMeta(
+        val name: String,
+        val mime: String,
+        val size: Long,
+    )
+
+    private fun querySharedDocumentMeta(uri: Uri): SharedDocumentMeta {
+        var displayName: String? = null
+        var size = -1L
+        val resolver = context.applicationContext.contentResolver
+        try {
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0 && !cursor.isNull(nameIdx)) {
+                        val candidate = cursor.getString(nameIdx)
+                        if (!candidate.isNullOrEmpty()) {
+                            displayName = candidate
+                        }
+                    }
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) {
+                        val candidate = cursor.getLong(sizeIdx)
+                        if (candidate >= 0L) {
+                            size = candidate
+                        }
+                    }
+                }
+            }
+        } catch (_: Throwable) {
+            // Fall back to URI segment / unknown size when a provider refuses metadata queries.
+        }
+        val mime = try {
+            resolver.getType(uri).orEmpty()
+        } catch (_: Throwable) {
+            ""
+        }
+        val finalName = displayName
+            ?: uri.lastPathSegment
+                ?.substringAfterLast('/')
+                ?.substringAfterLast(':')
+                ?.ifEmpty { null }
+            ?: "document"
+        return SharedDocumentMeta(name = finalName, mime = mime, size = size)
+    }
+
     private fun findActivity(ctx: Context): Activity? {
         var cur: Context? = ctx
         while (cur is ContextWrapper) {
@@ -2218,6 +2404,16 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeFilePickError(requestId: Long, message: String)
     private external fun nativeUserPresenceResult(requestId: Long, status: Int, message: String?)
     private external fun nativeOpenUrl(url: String): Boolean
+    private external fun nativeReceiveShare(
+        text: String?,
+        subject: String?,
+        html: String?,
+        mime: String?,
+        fileUris: Array<String>,
+        fileNames: Array<String>,
+        fileMimes: Array<String>,
+        fileSizes: LongArray,
+    ): Boolean
     private external fun nativeCommitText(text: String)
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
@@ -2368,5 +2564,7 @@ open class RuneView @JvmOverloads constructor(
         private const val USER_PRESENCE_CANCELLED = 3
         private const val USER_PRESENCE_LOCKED_OUT = 4
         private const val USER_PRESENCE_FAILED = 5
+        /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
+        private const val MAX_SHARED_FILES: Int = 256
     }
 }

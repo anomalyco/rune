@@ -231,6 +231,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_clipboard_change: None,
         on_open_args: None,
         on_spotlight_open: None,
+        on_share: None,
         on_services: Default::default(),
         on_window_event: None,
         on_geometry: None,
@@ -268,6 +269,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(super) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(super) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     pub(super) on_window_event: Option<crate::input::window_event::OnWindowEvent<S>>,
     pub(super) on_geometry: Option<crate::window::geometry::OnWindowGeometry<S>>,
@@ -307,6 +309,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event: None,
             on_geometry: None,
@@ -373,6 +376,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_clipboard_change: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: Default::default(),
             on_window_event: spec.on_window_event,
             on_geometry: None,
@@ -394,6 +398,7 @@ impl<S: 'static> TypedWindowApp<S> {
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
+        let on_share = app.on_share.take();
         let on_services = std::mem::take(&mut app.on_services);
         let on_window_event = app.on_window_event;
         let on_geometry = app.on_window_geometry;
@@ -415,7 +420,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_share, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -744,6 +749,13 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
                 }
             }
         }
+        if let Some(hook) = self.on_share.as_ref() {
+            let _receiving = shortcuts.receiving();
+            for content in self.shared.core.take_shares() {
+                self.rt.update(|s, tx| hook(s, content, tx));
+                menus.drain();
+            }
+        }
     }
 
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
@@ -751,7 +763,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         menus.drain();
         let (mut had_updates, mut updated) = (false, false);
         let _receiving = shortcuts.receiving();
-        let requests = self.shared.drain_window_with_services(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), Some(&mut self.on_services), |changed| {
+        let requests = self.shared.drain_window_all(&mut self.rt, self.on_open_args.as_ref(), self.on_spotlight_open.as_ref(), Some(&mut self.on_services), self.on_share.as_ref(), |changed| {
             had_updates = true;
             updated |= changed;
             menus.drain();

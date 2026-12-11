@@ -13,10 +13,13 @@ use crate::machine::Effects;
 use crate::popup_menu::PopupAnchor;
 use crate::runtime::Waker;
 
+pub(crate) mod incoming;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_arch = "wasm32")]
 pub(crate) mod web;
+
+pub use incoming::SharedContent;
 
 /// What to share: any of a text, a link and files.
 ///

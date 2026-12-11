@@ -184,6 +184,11 @@ pub(crate) fn try_parse_script_bounded(
             out.push(Ev { t, kind: Kind::Service { message, input }, pos: Pos::Rel(0.0, 0.0) });
             continue;
         }
+        if let Some(share) = e.get("share") {
+            let content = parse_share(share)?;
+            out.push(Ev { t, kind: Kind::Share(content), pos: Pos::Rel(0.0, 0.0) });
+            continue;
+        }
         if e.get("prefer").is_some() || e.get("text_scale").is_some() {
             if let Some(obj) = e.as_object() {
                 for key in obj.keys() {
@@ -636,6 +641,96 @@ fn parse_service(spec: &Value) -> Result<(String, crate::ServiceInput), String> 
         user_data: opt_str("user_data")?,
     };
     Ok((message, input))
+}
+
+fn parse_share(spec: &Value) -> Result<crate::SharedContent, String> {
+    if let Some(text) = spec.as_str() {
+        if text.is_empty() {
+            return Err("share text string must be non-empty".to_owned());
+        }
+        return Ok(crate::SharedContent::new().with_text(text));
+    }
+    let obj = spec
+        .as_object()
+        .ok_or_else(|| "share must be a non-empty string or a JSON object".to_owned())?;
+    for key in obj.keys() {
+        if !matches!(key.as_str(), "text" | "subject" | "html" | "mime" | "files") {
+            return Err(format!("unknown share key {key:?}; expected text, subject, html, mime, or files"));
+        }
+    }
+    let opt_str = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => Ok((!s.is_empty()).then(|| s.clone())),
+            Some(_) => Err(["share.", key, " must be a string"].concat()),
+        }
+    };
+    let mut files = Vec::new();
+    match obj.get("files") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(arr)) => {
+            for entry in arr {
+                if let Some(path) = entry.as_str() {
+                    if path.is_empty() {
+                        return Err("share.files path entries must be non-empty strings".to_owned());
+                    }
+                    files.push(crate::FileHandle::from_path(path));
+                } else if let Some(file_obj) = entry.as_object() {
+                    for fkey in file_obj.keys() {
+                        if !matches!(fkey.as_str(), "name" | "bytes" | "text" | "mime") {
+                            return Err(format!("unknown share.files entry key {fkey:?}"));
+                        }
+                    }
+                    let name = file_obj
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| "share.files object entries need a non-empty \"name\" string".to_owned())?;
+                    let bytes = match (file_obj.get("bytes"), file_obj.get("text")) {
+                        (Some(_), Some(_)) => {
+                            return Err("share.files object entry cannot set both \"bytes\" and \"text\"".to_owned());
+                        }
+                        (Some(Value::Array(raw)), None) => raw
+                            .iter()
+                            .map(|v| {
+                                v.as_u64()
+                                    .and_then(|n| u8::try_from(n).ok())
+                                    .ok_or_else(|| "share.files.bytes entries must be byte integers 0..=255".to_owned())
+                            })
+                            .collect::<Result<Vec<u8>, _>>()?,
+                        (Some(_), None) => return Err("share.files.bytes must be an array of byte integers".to_owned()),
+                        (None, Some(Value::String(s))) => s.as_bytes().to_vec(),
+                        (None, Some(_)) => return Err("share.files.text must be a string".to_owned()),
+                        (None, None) => Vec::new(),
+                    };
+                    let mut handle = crate::FileHandle::from_bytes(name, bytes);
+                    match file_obj.get("mime") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::String(mime)) => {
+                            if !mime.is_empty() {
+                                handle = handle.with_mime(mime.as_str());
+                            }
+                        }
+                        Some(_) => return Err("share.files.mime must be a string".to_owned()),
+                    }
+                    files.push(handle);
+                } else {
+                    return Err("share.files entries must be path strings or {name, bytes|text, mime?} objects".to_owned());
+                }
+            }
+        }
+        Some(_) => return Err("share.files must be an array".to_owned()),
+    }
+    let mut content = crate::SharedContent::new();
+    if let Some(text) = opt_str("text")? { content = content.with_text(text); }
+    if let Some(subject) = opt_str("subject")? { content = content.with_subject(subject); }
+    if let Some(html) = opt_str("html")? { content = content.with_html(html); }
+    if let Some(mime) = opt_str("mime")? { content = content.with_mime(mime); }
+    content = content.with_files(files);
+    if content.is_empty() {
+        return Err("share must include at least one of text, subject, html, or files".to_owned());
+    }
+    Ok(content)
 }
 
 pub(crate) fn parse_prefer_event(spec: &Value) -> Result<PreferPrefs, String> {

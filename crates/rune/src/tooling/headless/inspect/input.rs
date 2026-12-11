@@ -269,6 +269,10 @@ fn dispatch_headless_input_inner(
                 pool.windows[cur_idx].app.run_service(message, input);
                 pool.windows[cur_idx].inspect.redraw = true;
             }
+            Kind::Share(content) => {
+                pool.windows[cur_idx].app.run_share(content);
+                pool.windows[cur_idx].inspect.redraw = true;
+            }
             Kind::Prefer(p) => {
                 pool.apply_prefs(LivePrefs::from_prefer(*p));
                 for w in &mut pool.windows {

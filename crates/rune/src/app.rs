@@ -139,6 +139,7 @@ pub struct App<S: 'static> {
     pub(crate) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
     pub(crate) on_open_args: Option<crate::open_url::incoming::OnOpenArgs<S>>,
     pub(crate) on_spotlight_open: Option<crate::spotlight::OnSpotlightOpen<S>>,
+    pub(crate) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(crate) on_services: service::ServiceHandlers<S>,
     #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
     pub(crate) on_remote_notification_token: Option<remote_notification::OnRemoteNotificationToken<S>>,
@@ -296,6 +297,7 @@ impl<S: 'static> App<S> {
             on_open_files: None,
             on_open_args: None,
             on_spotlight_open: None,
+            on_share: None,
             on_services: service::ServiceHandlers::default(),
             on_remote_notification_token: None,
             on_remote_notification: None,

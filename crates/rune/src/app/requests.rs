@@ -153,6 +153,9 @@ pub(crate) struct SharedCore {
     /// macOS `NSServices` invocations queued for `App::on_service`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     services: Mutex<Vec<super::service::ServiceRequest>>,
+    /// Incoming shared content queued for `App::on_share`.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    shares: Mutex<Vec<crate::SharedContent>>,
 }
 
 impl SharedCore {
@@ -172,11 +175,12 @@ impl SharedCore {
         let dropped_args = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.open_args));
         let dropped_spotlight = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.spotlight_opens));
         let dropped_services = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.services));
+        let dropped_shares = std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares));
         #[cfg(not(target_arch = "wasm32"))]
         self.close_overlays();
         #[cfg(target_arch = "wasm32")]
         drop(std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.web_overlays)));
-        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services));
+        drop((dropped_wake, dropped_requests, dropped_args, dropped_spotlight, dropped_services, dropped_shares));
     }
 
     /// Installs the event loop's wake-up and wakes it once for requests made before it existed.
@@ -476,6 +480,27 @@ impl SharedCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn has_services(&self) -> bool {
         !crate::sync::lock_unpoisoned(&self.services).is_empty()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn push_share(&self, content: crate::SharedContent) {
+        if self.is_closed() { return; }
+        {
+            let mut queue = crate::sync::lock_unpoisoned(&self.shares);
+            if self.is_closed() { return; }
+            queue.push(content);
+        }
+        self.wake();
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn take_shares(&self) -> Vec<crate::SharedContent> {
+        std::mem::take(&mut *crate::sync::lock_unpoisoned(&self.shares))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn has_shares(&self) -> bool {
+        !crate::sync::lock_unpoisoned(&self.shares).is_empty()
     }
 }
 

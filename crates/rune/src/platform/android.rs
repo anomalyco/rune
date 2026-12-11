@@ -34,6 +34,9 @@ mod ime_window_tests;
 pub(crate) mod input;
 #[cfg(test)]
 mod input_tests;
+pub(crate) mod incoming_share;
+#[cfg(test)]
+mod incoming_share_tests;
 pub(crate) mod links;
 #[cfg(test)]
 mod links_tests;

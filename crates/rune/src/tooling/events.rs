@@ -48,6 +48,8 @@ pub(crate) enum Kind {
     OpenFiles(Vec<PathBuf>),
     /// A macOS `NSServices` invocation (`App::on_service`).
     Service { message: String, input: crate::ServiceInput },
+    /// Shared content delivered to `App::on_share`.
+    Share(crate::SharedContent),
     /// `{"prefer": {...}}`: updates host accessibility preferences mid-run across every open window.
     Prefer(PreferPrefs),
     /// `{"text_scale": <f32>}`: updates the host system text-size scale factor mid-run.
@@ -123,7 +125,7 @@ impl Kind {
             Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Focus(_)
             | Kind::FocusKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange
             | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_)
-            | Kind::Service { .. } | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
+            | Kind::Service { .. } | Kind::Share(_) | Kind::Prefer(_) | Kind::TextScale(_) | Kind::Menu(_)
             | Kind::PopupMenu(_) | Kind::FileDialog(_) | Kind::FileDialogFiles(_)
             | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => false,
         }
@@ -198,7 +200,7 @@ pub(crate) fn script_input_at(
         Kind::PhysicalKey(event, k, base) => core.physical_key_input(app, event.clone(), k.clone(), *base),
         Kind::Prefer(prefs) => prefs.apply_to(core),
         Kind::TextScale(scale) => { core.set_system_text_scale(*scale); }
-        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Menu(_) | Kind::PopupMenu(_)
+        Kind::Mark(_) | Kind::SelectWindow(_) | Kind::AwaitKey { .. } | Kind::Reopen | Kind::Power(_) | Kind::ClipboardChange | Kind::CloseRequest | Kind::QuitRequest(_) | Kind::OpenUrl(_) | Kind::OpenFiles(_) | Kind::Service { .. } | Kind::Share(_) | Kind::Menu(_) | Kind::PopupMenu(_)
         | Kind::FileDialog(_) | Kind::FileDialogFiles(_) | Kind::UserPresence(_) | Kind::Shortcut(_) | Kind::Resize(..) => return false,
     }
     true
@@ -340,6 +342,7 @@ impl Ev {
             Kind::OpenUrl(url) => ScriptEvent::OpenUrl(url.clone()),
             Kind::OpenFiles(paths) => ScriptEvent::OpenFiles(paths.clone()),
             Kind::Service { message, input } => ScriptEvent::Service { message: message.clone(), input: input.clone() },
+            Kind::Share(content) => ScriptEvent::Share(content.clone()),
             Kind::Prefer(p) => ScriptEvent::Prefer { reduce_motion: p.reduce_motion, reduce_transparency: p.reduce_transparency, increase_contrast: p.increase_contrast },
             Kind::TextScale(scale) => ScriptEvent::TextScale(*scale),
             Kind::Menu(item) => ScriptEvent::Menu(item.clone()),

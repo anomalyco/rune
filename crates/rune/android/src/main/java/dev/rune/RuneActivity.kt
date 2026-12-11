@@ -115,6 +115,7 @@ open class RuneActivity : Activity() {
         actionBar?.hide()
         if (savedInstanceState == null) {
             dispatchViewIntent(intent)
+            dispatchShareIntent(intent)
         }
 
         runeView.onBackGestureInterceptChanged = { enabled ->
@@ -244,6 +245,7 @@ open class RuneActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         dispatchViewIntent(intent)
+        dispatchShareIntent(intent)
     }
 
     /**
@@ -254,6 +256,17 @@ open class RuneActivity : Activity() {
     protected open fun dispatchViewIntent(intent: Intent?): Boolean {
         if (!::runeView.isInitialized) return false
         return runeView.handleViewIntent(intent)
+    }
+
+    /**
+     * Forwards shared text, subject, HTML, and `content://` stream URIs of an
+     * [Intent.ACTION_SEND] or [Intent.ACTION_SEND_MULTIPLE] intent to `App::on_share`, skipping
+     * intents replayed from Android Recents ([Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY]) and
+     * empty shares.
+     */
+    protected open fun dispatchShareIntent(intent: Intent?): Boolean {
+        if (!::runeView.isInitialized) return false
+        return runeView.handleShareIntent(intent)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

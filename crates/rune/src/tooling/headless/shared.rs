@@ -104,6 +104,7 @@ impl HostedWindow {
             on_clipboard_change: None,
             on_open_url: None,
             on_open_files: None,
+            on_share: None,
             on_services: Default::default(),
             settle_ready: None,
         });

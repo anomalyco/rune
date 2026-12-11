@@ -95,7 +95,7 @@ impl<T: Send + 'static> Inbox<T> {
         };
     }
 
-    fn listen_sink(&'static self, glue: &dyn Glue, sink: Sink<T>) -> Option<Listening<T>> {
+    pub(crate) fn listen_sink(&'static self, glue: &dyn Glue, sink: Sink<T>) -> Option<Listening<T>> {
         let mut state = self.state.lock().unwrap();
         let (mut listeners, kept) = match std::mem::replace(&mut state.funnel, Funnel::Closed) {
             // `Listening` and `Launch` already have the handler; `Unprepared` and `Closed`
@@ -265,15 +265,16 @@ impl<T: Send + 'static> Drop for Listening<T> {
 }
 
 /// A window's place among the listeners for links (`App::on_open_url`), files
-/// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`), and
-/// CoreSpotlight opens (`App::on_spotlight_open`), held by its host; dropping it stops its
-/// deliveries.
+/// (`App::on_open_files`), forwarded secondary-instance arguments (`App::on_open_args`),
+/// CoreSpotlight opens (`App::on_spotlight_open`), and incoming shared content (`App::on_share`),
+/// held by its host; dropping it stops its deliveries.
 #[derive(Default)]
 pub(crate) struct Listeners {
     _urls: Option<Listening<String>>,
     _files: Option<Listening<Vec<PathBuf>>>,
     _args: Option<Listening<super::instance::LaunchArgs>>,
     _spotlight: Option<Listening<String>>,
+    _shares: Option<Listening<crate::SharedContent>>,
     _services: Option<crate::app::service::ServiceListening>,
 }
 
@@ -333,6 +334,7 @@ pub(crate) fn prepare() {
     FILES_INBOX.prepare(&NativeFiles);
     ARGS_INBOX.prepare(&NativeArgs);
     SPOTLIGHT_INBOX.prepare(&NativeSpotlight);
+    crate::share::incoming::prepare();
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         let (links, files) = super::instance::launch_arguments();
@@ -419,6 +421,7 @@ pub(crate) fn listen<S: 'static>(app: &App<S>) -> Listeners {
         _files: FILES_INBOX.listen_files(app, &NativeFiles),
         _args: ARGS_INBOX.listen_args(app, &NativeArgs),
         _spotlight: SPOTLIGHT_INBOX.listen_spotlight(app, &NativeSpotlight),
+        _shares: crate::share::incoming::listen(app),
         _services: crate::app::service::listen(app),
     }
 }
@@ -429,6 +432,7 @@ pub(crate) fn settle() {
     FILES_INBOX.settle(&NativeFiles);
     ARGS_INBOX.settle(&NativeArgs);
     SPOTLIGHT_INBOX.settle(&NativeSpotlight);
+    crate::share::incoming::settle();
     crate::app::service::settle();
 }
 

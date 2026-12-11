@@ -126,6 +126,30 @@ Register `App::on_open_url` in Rust and add an `ACTION_VIEW` `<intent-filter>` t
 - **Embedded hosts**: activities that host `RuneView` directly can call `runeView.handleViewIntent(intent)` (in `onCreate` when `savedInstanceState == null` and in `onNewIntent`) or `runeView.handleOpenUrl(url)`.
 - **Testing**: `adb shell am start -a android.intent.action.VIEW -d "myapp://callback?code=1"`.
 
+### Incoming shared content (`App::on_share` and `intent-filter`)
+
+Register `App::on_share` in Rust and add `ACTION_SEND` and/or `ACTION_SEND_MULTIPLE` `<intent-filter>` blocks to `dev.rune.RuneActivity` in `AndroidManifest.xml` (with `android:exported="true"` and `android:launchMode="singleTask"` or `"singleTop"` so shares delivered while the app is running route to `onNewIntent`):
+
+```xml
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="text/plain" />
+</intent-filter>
+<intent-filter>
+    <action android:name="android.intent.action.SEND" />
+    <action android:name="android.intent.action.SEND_MULTIPLE" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <data android:mimeType="image/*" />
+</intent-filter>
+```
+
+- **Payload**: `App::on_share` receives a `SharedContent` with `text` (`EXTRA_TEXT`), `subject` (`EXTRA_SUBJECT`), `html` (`EXTRA_HTML_TEXT`), `mime` (`Intent.type`), and `files: Vec<FileHandle>` (`EXTRA_STREAM` and `ClipData` `content://` URIs, deduplicated in order).
+- **Files**: each shared stream arrives as a read-only `FileHandle` backed by `ContentResolver.openFileDescriptor(uri, "r")` (with `.name()`, `.mime()`, and `.size()` populated from `ContentResolver` / `OpenableColumns`, and `.writer()` returning `io::ErrorKind::Unsupported`). Read files asynchronously (`FileHandle::read` / `read_range`) or on a worker thread rather than blocking the UI thread.
+- **Cold launch, rotation, Recents, and warm launch**: follows the exact same rules as `App::on_open_url` (`savedInstanceState == null` in `onCreate`, skipping `FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY`, delivering live shares via `onNewIntent`).
+- **Embedded hosts**: activities hosting `RuneView` directly can call `runeView.handleShareIntent(intent)` in `onCreate` (when `savedInstanceState == null`) and in `onNewIntent`.
+- **Testing**: `adb shell am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT hi <pkg>/dev.rune.RuneActivity`.
+
 ### Clipboard image copy (`RuneClipboardProvider`)
 
 Plain text, HTML, sensitive secret copy, and image paste work out of the box. To also allow `Tx::copy_image` and rich image copies on Android, declare `dev.rune.RuneClipboardProvider` inside `<application>` in your `AndroidManifest.xml` (unexported, with temporary URI grants enabled so only the pasting app can read the image):

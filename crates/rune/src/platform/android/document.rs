@@ -25,11 +25,23 @@ use super::picker::{PickAction, PickAnswer, PickRequest, PickedDocument};
 pub(super) struct Document {
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     uri: String,
+    read_only: bool,
+    mime: Option<String>,
+    size: Option<u64>,
 }
 
 impl Document {
     pub(super) fn new(bridge: Arc<Mutex<Option<ViewBridge>>>, uri: String) -> Self {
-        Self { bridge, uri }
+        Self { bridge, uri, read_only: false, mime: None, size: None }
+    }
+
+    pub(super) fn read_only(
+        bridge: Arc<Mutex<Option<ViewBridge>>>,
+        uri: String,
+        mime: Option<String>,
+        size: Option<u64>,
+    ) -> Self {
+        Self { bridge, uri, read_only: true, mime, size }
     }
 
     fn open_fd(&self, mode: &str) -> io::Result<std::fs::File> {
@@ -97,7 +109,21 @@ impl FileHandleProvider for Document {
     }
 
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
+        if self.read_only {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "shared Android document handle is read-only",
+            ));
+        }
         Ok(Box::new(self.open_fd("wt")?))
+    }
+
+    fn mime(&self) -> Option<&str> {
+        self.mime.as_deref()
+    }
+
+    fn size(&self) -> Option<u64> {
+        self.size
     }
 }
 
@@ -258,7 +284,7 @@ unsafe fn new_jstring_array(env: *mut JNIEnv, items: &[String]) -> Option<LocalR
 
 /// Decodes a Java `String[]` into Rust strings; a null or unreadable slot reads as empty, and a
 /// pending exception stops the walk so the next JNI call never runs with one outstanding.
-unsafe fn read_jstring_array(env: *mut JNIEnv, arr: jobjectArray) -> Vec<String> {
+pub(super) unsafe fn read_jstring_array(env: *mut JNIEnv, arr: jobjectArray) -> Vec<String> {
     if arr.is_null() {
         return Vec::new();
     }

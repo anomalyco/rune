@@ -28,6 +28,7 @@ pub(super) trait HeadlessApp {
     fn run_open_url(&mut self, url: &str);
     fn run_open_files(&mut self, paths: &[std::path::PathBuf]);
     fn run_service(&mut self, message: &str, input: &crate::ServiceInput);
+    fn run_share(&mut self, content: &crate::SharedContent);
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard);
     fn has_updates(&self) -> bool;
     fn has_pending_shared_windows(&self) -> bool;
@@ -147,6 +148,7 @@ pub(super) struct TypedHeadlessApp<S: 'static> {
     pub(super) on_clipboard_change: Option<crate::clipboard::watch::OnClipboardChange<S>>,
     pub(super) on_open_url: Option<crate::open_url::incoming::OnOpenUrl<S>>,
     pub(super) on_open_files: Option<crate::open_url::incoming::OnOpenFiles<S>>,
+    pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,
     pub(super) on_services: crate::app::service::ServiceHandlers<S>,
     #[allow(clippy::type_complexity)]
     pub(super) settle_ready: Option<(std::time::Duration, Box<dyn FnMut(&S) -> bool>)>,
@@ -232,10 +234,22 @@ impl<S: 'static> HeadlessApp for TypedHeadlessApp<S> {
         let on_services = &mut self.on_services;
         self.rt.update(|s, tx| on_services.dispatch(message, s, input, tx));
     }
+    fn run_share(&mut self, content: &crate::SharedContent) {
+        if let Some(f) = self.on_share.as_ref() {
+            let content = content.clone();
+            self.rt.update(|s, tx| f(s, content, tx));
+        }
+    }
     fn drain_updates(&mut self, menus: &mut crate::native_menu::MenuGuard) {
         for f in self.shared.take_updates() {
             self.rt.update_if(f);
             menus.drain();
+        }
+        if let Some(f) = self.on_share.as_ref() {
+            for content in self.shared.core.take_shares() {
+                self.rt.update(|s, tx| f(s, content, tx));
+                menus.drain();
+            }
         }
         self.rt.sync_shared_revision();
     }

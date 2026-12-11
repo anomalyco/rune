@@ -274,6 +274,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
                 Kind::OpenUrl(_) => return Err(StartError::Headless("script open_url: a link opens in a single window's run (`--script` without a desktop)".into())),
                 Kind::OpenFiles(_) => return Err(StartError::Headless("script open_files: files open in a single window's run (`--script` without a desktop)".into())),
                 Kind::Service { .. } => return Err(StartError::Headless("script service: service events run in a single window's run (`--script` without a desktop)".into())),
+                Kind::Share(_) => return Err(StartError::Headless("script share: share events run in a single window's run (`--script` without a desktop)".into())),
                 // The rest are pointer input.
                 kind => {
                     if kind.is_down() { last_down = (x, y); }

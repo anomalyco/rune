@@ -560,6 +560,29 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_spotlight_open(f: impl Fn(&mut S, String, &mut Tx) + 'static) => on_spotlight_open;
+        /// Runs on the UI thread when another app shares content with this app (for example
+        /// Android's `Intent.ACTION_SEND` or `Intent.ACTION_SEND_MULTIPLE`).
+        ///
+        /// Delivers a [`crate::SharedContent`] containing any shared plain text, subject, HTML,
+        /// MIME type, and readable [`crate::FileHandle`]s (backed on Android by read-only
+        /// `content://` descriptors via `ContentResolver`). Shares arriving during cold launch
+        /// are buffered in FIFO order and delivered before the first frame; warm shares arriving
+        /// while running wake the host and run in a normal update transaction. With several
+        /// windows whose apps have the hook, the first still running receives shares.
+        ///
+        /// Incoming content comes from outside the app: validate text, MIME types, and files
+        /// before acting, and read [`crate::SharedContent::files`] asynchronously or on a worker
+        /// thread rather than blocking the UI thread.
+        ///
+        /// ```no_run
+        /// use rune::{App, AppSpec, SharedContent, el};
+        ///
+        /// let spec = AppSpec::new("Inbox", (390.0, 844.0), Vec::<SharedContent>::new, |_, _| el());
+        /// let _app = App::new(spec).on_share(|received, content, _| {
+        ///     received.push(content);
+        /// });
+        /// ```
+        on_share(f: impl Fn(&mut S, crate::SharedContent, &mut Tx) + 'static) => on_share;
         /// iOS: runs on the UI thread with the result of registering for remote (APNs) notifications
         /// via [`Tx::register_remote_notifications`] or `rune::ios::register_remote_notifications`.
         ///
