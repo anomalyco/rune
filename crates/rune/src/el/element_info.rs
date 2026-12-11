@@ -21,6 +21,7 @@ impl Default for ElementInfo {
             test_id: None,
             role: "group",
             label: None,
+            accessible_name: None,
             text: None,
             rect: [0.0; 4],
             target: [0.0; 4],

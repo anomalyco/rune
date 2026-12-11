@@ -26,7 +26,8 @@ pub(crate) use relations::{
 };
 #[cfg(debug_assertions)]
 pub(crate) use relations::warn_nameless;
-pub(super) use relations::{content_name, in_tree, in_tree_visible};
+pub(crate) use relations::in_tree_visible;
+pub(super) use relations::{content_name, in_tree};
 
 /// Explicit author accessible name: `El::label`, else the words of `El::labelled_by`.
 pub(crate) fn acc_author_name<'a>(n: &'a Node, lookup: impl FnOnce(&str) -> Option<String>) -> Option<Cow<'a, str>> {
@@ -43,6 +44,63 @@ pub(crate) fn resolve_acc_name<'a, 'b>(
 ) -> (Option<Cow<'b, str>>, bool) where 'a: 'b {
     if let Some(name) = author.or_else(|| content.filter(|s| !s.trim().is_empty())) { return (Some(name), false); }
     match help_name(view, i) { Some(w_help) => (Some(w_help), true), None => (None, false) }
+}
+
+/// Computed accessible name for node `i`, matching what AccessKit exposes (`El::label`,
+/// `El::labelled_by`, spoken text, descendant content for content-named roles, or
+/// non-truncation `El::help` fallback). Returns `None` for secure nodes and their
+/// descendants.
+pub(crate) fn accessible_name(
+    view: SemanticView<'_>,
+    i: usize,
+    rels: &Relations<'_>,
+) -> Option<String> {
+    if view.node_is_secure(i) {
+        return None;
+    }
+    let n = view.nodes().get(i)?;
+    let input = n.input.as_deref();
+    let text_spec = n.text_spec().filter(|_| input.is_none());
+    let resolved_role = role(view, i);
+    let lookup_words = |k: &str| rels.keyed(view, i, k).map(|j| words(view, j));
+    let author = acc_author_name(n, &lookup_words);
+    let has_author = author.is_some();
+    let spoken = text_spec.map(text::spoken_text);
+    let spoken_non_blank = spoken.as_deref().filter(|s| !s.trim().is_empty());
+    let named_from_children = resolved_role
+        .is_some_and(|r| roles::named_from_content(r) || roles::named_by_accesskit(r));
+    let cname = (!has_author && text_spec.is_none() && named_from_children)
+        .then(|| content_name(view, i))
+        .filter(|s| !s.is_empty());
+    let read_through =
+        resolved_role == Some(Role::ListItem) && !view.can_focus(i) && !n.focus.selected;
+    let (acc_name, help_as_name) = resolve_acc_name(
+        view,
+        i,
+        author,
+        spoken_non_blank.or(cname.as_deref()).map(Cow::Borrowed),
+    );
+    if read_through && !has_author && !help_as_name {
+        return None;
+    }
+    acc_name.map(Cow::into_owned)
+}
+
+/// Computed accessible name for an inline text link (`El::link`), matching AccessKit
+/// (`a11y/text.rs`): explicit `Link::label` as-is (including blank labels), else the spoken slice,
+/// never falling back to `Link::help`. Returns `None` for redacted text.
+pub(crate) fn inline_link_accessible_name(
+    spec: &crate::el::TextSpec,
+    input: Option<&crate::el::InputSpec>,
+    link: &crate::text::Link,
+) -> Option<String> {
+    if spec.redacted {
+        return None;
+    }
+    Some(match link.label.as_deref() {
+        Some(label) => label.to_owned(),
+        None => text::spoken_slice_with(spec, input, link.start, link.end).into_owned(),
+    })
 }
 
 /// WAI-ARIA AccName 1.2 accessible-description cascade shared by AccessKit and the web DOM mirror:

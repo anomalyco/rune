@@ -70,6 +70,149 @@ impl<S: 'static> Runtime<S> {
         }
     }
 
+    /// All live accessible elements matching `role` and computed accessible `name`, in tree order.
+    ///
+    /// Matches canonical WAI-ARIA role names (such as `"button"`, `"link"`, `"textbox"`), explicit
+    /// Rune roles, and AccessKit role names against computed accessible names (`El::label`,
+    /// `El::labelled_by`, child text content, and non-truncation `El::help`). Works on unkeyed
+    /// controls and inline [`Link`](crate::Link) spans alike.
+    #[inline(always)]
+    pub fn find_all_by_role(&self, role: &str, name: &str) -> Vec<ElementInfo> {
+        self.core().find_all_by_role(role, name)
+    }
+
+    /// [`Self::find_all_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants. Returns an empty `Vec` when `within` matches no live element.
+    #[inline(always)]
+    pub fn find_all_by_role_in(&self, within: &str, role: &str, name: &str) -> Vec<ElementInfo> {
+        self.core().find_all_by_role_in(within, role, name)
+    }
+
+    /// The single live accessible element matching `role` and computed accessible `name`, failing
+    /// with [`RoleQueryError::NotFound`] or [`RoleQueryError::Ambiguous`] (listing every matched
+    /// candidate) otherwise.
+    #[inline(always)]
+    pub fn find_by_role(&self, role: &str, name: &str) -> Result<ElementInfo, RoleQueryError> {
+        self.core().find_by_role(role, name)
+    }
+
+    /// [`Self::find_by_role`] restricted to `within` (a live key or `/`-separated key path) and
+    /// its descendants.
+    #[inline(always)]
+    pub fn find_by_role_in(
+        &self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<ElementInfo, RoleQueryError> {
+        self.core().find_by_role_in(within, role, name)
+    }
+
+    fn try_click_by_role_within(
+        &mut self,
+        within: Option<&str>,
+        role: &str,
+        name: &str,
+    ) -> Result<(), ClickError> {
+        const DT: f64 = 1.0 / 60.0;
+        self.settle_all();
+        self.frame(DT);
+        let (x, y) = self.core().find_click_point_by_role(within, role, name)?;
+        self.pointer_move(x, y);
+        self.pointer_down(x, y);
+        self.pointer_up(x, y);
+        self.frame(DT);
+        Ok(())
+    }
+
+    /// Finishes active animations, renders a frame, and clicks the visible centre of the single
+    /// live accessible element matching `role` and computed accessible `name`.
+    ///
+    /// Returns [`Err(ClickError)`](ClickError) without sending pointer events when zero or
+    /// multiple elements match, or when the matched element has zero size or is clipped outside
+    /// visible bounds.
+    pub fn try_click_by_role(&mut self, role: &str, name: &str) -> Result<(), ClickError> {
+        self.try_click_by_role_within(None, role, name)
+    }
+
+    /// [`Self::try_click_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants.
+    pub fn try_click_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<(), ClickError> {
+        self.try_click_by_role_within(Some(within), role, name)
+    }
+
+    /// Calls [`Self::try_click_by_role`] and panics with its error message if the target cannot be
+    /// clicked.
+    #[track_caller]
+    pub fn click_by_role(&mut self, role: &str, name: &str) {
+        if let Err(err) = self.try_click_by_role(role, name) {
+            panic!("{err}");
+        }
+    }
+
+    /// Calls [`Self::try_click_by_role_in`] and panics with its error message if the target cannot
+    /// be clicked.
+    #[track_caller]
+    pub fn click_by_role_in(&mut self, within: &str, role: &str, name: &str) {
+        if let Err(err) = self.try_click_by_role_in(within, role, name) {
+            panic!("{err}");
+        }
+    }
+
+    fn try_focus_by_role_within(
+        &mut self,
+        within: Option<&str>,
+        role: &str,
+        name: &str,
+    ) -> Result<(), RoleQueryError> {
+        const DT: f64 = 1.0 / 60.0;
+        self.settle_all();
+        self.frame(DT);
+        self.core_mut().queue_focus_by_role(within, role, name)?;
+        self.frame(DT);
+        Ok(())
+    }
+
+    /// Finishes active animations, renders a frame, and moves keyboard focus to the single live
+    /// accessible element matching `role` and computed accessible `name`.
+    pub fn try_focus_by_role(&mut self, role: &str, name: &str) -> Result<(), RoleQueryError> {
+        self.try_focus_by_role_within(None, role, name)
+    }
+
+    /// [`Self::try_focus_by_role`] restricted to `within` (a live key or `/`-separated key path)
+    /// and its descendants.
+    pub fn try_focus_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+    ) -> Result<(), RoleQueryError> {
+        self.try_focus_by_role_within(Some(within), role, name)
+    }
+
+    /// Calls [`Self::try_focus_by_role`] and panics with its error message if the target cannot be
+    /// focused.
+    #[track_caller]
+    pub fn focus_by_role(&mut self, role: &str, name: &str) {
+        if let Err(err) = self.try_focus_by_role(role, name) {
+            panic!("{err}");
+        }
+    }
+
+    /// Calls [`Self::try_focus_by_role_in`] and panics with its error message if the target cannot
+    /// be focused.
+    #[track_caller]
+    pub fn focus_by_role_in(&mut self, within: &str, role: &str, name: &str) {
+        if let Err(err) = self.try_focus_by_role_in(within, role, name) {
+            panic!("{err}");
+        }
+    }
+
     #[inline(always)]
     pub fn presented(&self, key: &str) -> Option<([f32; 4], f32)> { self.core().presented(key) }
 

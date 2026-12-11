@@ -62,7 +62,7 @@ pub(super) fn spoken_slice(spec: &TextSpec, start: u32, end: u32) -> Cow<'_, str
     spoken_slice_with(spec, None, start, end)
 }
 
-pub(super) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Cow<'a, str> {
+pub(crate) fn spoken_slice_with<'a>(spec: &'a TextSpec, input: Option<&'a crate::el::InputSpec>, start: u32, end: u32) -> Cow<'a, str> {
     let content = spec.display_str(input);
     let end = end.min(content.len() as u32);
     let start = start.min(end);

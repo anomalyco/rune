@@ -33,6 +33,14 @@ pub enum ClickError {
         /// intersected with the viewport).
         visible_within: [f32; 4],
     },
+    /// More than one live element matched the selector (for example
+    /// [`Runtime::try_click_by_role`]).
+    Ambiguous {
+        /// Selector description passed to the click lookup.
+        selector: String,
+        /// Human-readable descriptions of every matching candidate.
+        candidates: Vec<String>,
+    },
 }
 
 impl std::fmt::Display for ClickError {
@@ -49,6 +57,12 @@ impl std::fmt::Display for ClickError {
                 "cannot click {key:?}: element box [{}, {}, {}, {}] (x, y, width, height) is clipped outside visible bounds [{}, {}, {}, {}]",
                 rect[0], rect[1], rect[2], rect[3],
                 visible_within[0], visible_within[1], visible_within[2], visible_within[3],
+            ),
+            Self::Ambiguous { selector, candidates } => write!(
+                f,
+                "cannot click {selector}: matched {} elements: [{}]",
+                candidates.len(),
+                candidates.join(", "),
             ),
         }
     }
@@ -163,7 +177,7 @@ impl RuntimeCore {
         Err(ClickError::NotFound { key: key.to_owned() })
     }
 
-    fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
+    pub(super) fn click_point_in_node(&self, key: &str, i: usize, r: [f32; 4]) -> Result<(f32, f32), ClickError> {
         if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
             return Err(ClickError::ZeroSize { key: key.to_owned(), rect: r });
         }

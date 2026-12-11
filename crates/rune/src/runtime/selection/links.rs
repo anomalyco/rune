@@ -706,6 +706,7 @@ impl RuntimeCore {
                 let (x0, y0) = (r[0].max(v[0]), r[1].max(v[1]));
                 let (x1, y1) = (r[2].min(v[0] + v[2]), r[3].min(v[1] + v[3]));
                 let words = (!spec.redacted).then(|| spec.inner_source_slice_with(n.input.as_deref(), l.start, l.end).map(str::to_owned)).flatten();
+                let accessible_name = crate::a11y::node::inline_link_accessible_name(spec, n.input.as_deref(), l);
                 elements.push(ElementInfo {
                     backdrop_blur: 0.0, stuck: 0.0, stuck_xy: [0.0; 2],
                     material_fallback: false,
@@ -725,6 +726,7 @@ impl RuntimeCore {
                     test_id: None,
                     role: l.role,
                     label: l.label.clone().or_else(|| words.clone()),
+                    accessible_name,
                     text: words,
                     rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],
