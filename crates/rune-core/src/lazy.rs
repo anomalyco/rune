@@ -1,7 +1,7 @@
 //! Reusable on-demand loading state machine with generation-guarded stale-reply rejection,
 //! virtual-clock deadlines, bounded exponential-backoff retries, and one-shot wake signaling.
 //!
-//! Built on [`crate::machine::{Attempt, Effects, Seq}`] with zero extra dependencies and no
+//! Built on [`crate::machine::{Attempt, Effects}`] with zero extra dependencies and no
 //! system-clock reads: every deadline and retry timestamp lives on the caller's monotonic
 //! logical clock (`f64` seconds, matching `Tx::clock` and headless virtual clocks).
 //!
@@ -27,12 +27,12 @@
 
 use std::fmt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::Waker;
-use crate::machine::{Attempt, Effects, Seq};
+use crate::machine::{Attempt, Effects};
 use crate::sync::lock_unpoisoned;
 
 mod types;
@@ -50,6 +50,7 @@ enum Phase {
     /// A fenced load attempt is actively running.
     InFlight {
         attempt: Attempt,
+        token: u64,
         deadline: Option<f64>,
         retries_used: u32,
     },
@@ -61,20 +62,29 @@ enum Phase {
 }
 
 struct Mailbox<T, E> {
-    pending: Option<(Attempt, Result<T, E>)>,
+    pending: Option<(u64, Attempt, Result<T, E>)>,
     waker: Option<Waker>,
 }
 
 struct Shared<T, E> {
-    /// Raw `u32` of the currently in-flight [`Attempt`], or `0` when no attempt is active.
-    active_attempt: AtomicU32,
+    /// Non-zero monotonic `u64` token of the currently in-flight attempt, or `0` when disarmed
+    /// (idle, settled, waiting out retry backoff, already completed, or dropped).
+    active_token: AtomicU64,
     inner: Mutex<Mailbox<T, E>>,
 }
 
-/// Issues a non-zero fencing [`Attempt`] (`0` is reserved as "no active attempt").
-fn next_attempt(seq: &mut Seq) -> Attempt {
-    let attempt = seq.next();
-    if attempt.0 == 0 { seq.next() } else { attempt }
+/// Issues a non-zero monotonic `u64` token paired with a non-zero fencing [`Attempt`]
+/// (`0` is reserved as the disarmed / "no active attempt" sentinel in both representations).
+fn next_attempt(counter: &mut u64) -> (u64, Attempt) {
+    let mut token = counter.wrapping_add(1);
+    if token == 0 {
+        token = 1;
+    }
+    if (token as u32) == 0 {
+        token = token.wrapping_add(1);
+    }
+    *counter = token;
+    (token, Attempt(token as u32))
 }
 
 /// Computes `now + deadline` on the logical clock, returning `None` if no deadline is configured
@@ -96,6 +106,9 @@ fn deadline_at(now: f64, deadline: Option<Duration>) -> Option<f64> {
 /// without mutating state or invoking the slot's [`Waker`].
 pub struct LazyCompleter<T, E> {
     attempt: Attempt,
+    /// Non-zero monotonic `u64` token bound to the in-flight attempt, or `0` when permanently
+    /// disarmed (such as for the reserved `Attempt(0)` sentinel or an inactive attempt).
+    token: u64,
     shared: Arc<Shared<T, E>>,
 }
 
@@ -109,19 +122,31 @@ impl<T, E> LazyCompleter<T, E> {
     /// Background workers can check this before expensive decode/parse steps to skip superseded
     /// work early.
     pub fn is_current(&self) -> bool {
-        self.shared.active_attempt.load(Ordering::Acquire) == self.attempt.0
+        self.attempt.0 != 0
+            && self.token != 0
+            && self.shared.active_token.load(Ordering::Acquire) == self.token
     }
 
     /// Delivers `result` for this attempt. Returns `true` if the reply was accepted and queued
     /// for the next [`LazySlot::poll`] (invoking the attached [`Waker`] once), or `false` if this
-    /// attempt was already superseded or settled (dropping `result` without waking).
+    /// attempt was invalid (`Attempt(0)`), already completed, superseded, or settled (dropping
+    /// `result` without waking).
     pub fn complete(self, result: Result<T, E>) -> bool {
+        if self.attempt.0 == 0 || self.token == 0 {
+            catch_unwind(AssertUnwindSafe(|| drop(result))).ok();
+            return false;
+        }
         let (waker, rejected) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            if self.shared.active_attempt.load(Ordering::Acquire) == self.attempt.0
-                && mailbox.pending.is_none()
+            // Atomically disarm the active attempt strictly before storing the reply or waking,
+            // so a concurrent second completer for the same attempt never enters a gap.
+            if self
+                .shared
+                .active_token
+                .compare_exchange(self.token, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
-                mailbox.pending = Some((self.attempt, result));
+                mailbox.pending = Some((self.token, self.attempt, result));
                 (mailbox.waker.clone(), None)
             } else {
                 (None, Some(result))
@@ -159,11 +184,11 @@ impl<T, E> fmt::Debug for LazyCompleter<T, E> {
 
 /// Reusable loading state machine for an on-demand feature, asset, module, or data pack.
 ///
-/// Owns its visible [`LazyState<T, LazyError<E>>`], monotonic [`Seq`] fencing generator, virtual
+/// Owns its visible [`LazyState<T, LazyError<E>>`], monotonic 64-bit fencing counter, virtual
 /// deadline / backoff timer phase, and optional [`Waker`] + off-thread completion mailbox.
 pub struct LazySlot<T, E = String> {
     options: LazyOptions,
-    seq: Seq,
+    next_gen: u64,
     state: LazyState<T, LazyError<E>>,
     phase: Phase,
     shared: Arc<Shared<T, E>>,
@@ -189,11 +214,11 @@ impl<T, E> LazySlot<T, E> {
     fn create(options: LazyOptions, waker: Option<Waker>) -> Self {
         Self {
             options,
-            seq: Seq::default(),
+            next_gen: 0,
             state: LazyState::Idle,
             phase: Phase::Settled,
             shared: Arc::new(Shared {
-                active_attempt: AtomicU32::new(0),
+                active_token: AtomicU64::new(0),
                 inner: Mutex::new(Mailbox { pending: None, waker }),
             }),
         }
@@ -329,7 +354,7 @@ impl<T, E> LazySlot<T, E> {
     /// Resets the slot to [`LazyState::Idle`], superseding any in-flight attempt, clearing queued
     /// off-thread replies, and emitting [`LazyEffect::CancelWake`] if a timer was armed.
     ///
-    /// The monotonic [`Seq`] counter is never rewound, so replies from earlier attempts remain
+    /// The monotonic attempt counter is never rewound, so replies from earlier attempts remain
     /// permanently stale.
     pub fn reset(&mut self) -> LazyStep {
         if self.state.is_idle() && matches!(self.phase, Phase::Settled) {
@@ -337,9 +362,9 @@ impl<T, E> LazySlot<T, E> {
         }
         let had_timer = self.next_wake_at().is_some();
         self.disarm();
+        self.phase = Phase::Settled;
         let old_state = std::mem::replace(&mut self.state, LazyState::Idle);
         drop(old_state);
-        self.phase = Phase::Settled;
         let effects = if had_timer {
             Effects::one(LazyEffect::CancelWake)
         } else {
@@ -349,8 +374,21 @@ impl<T, E> LazySlot<T, E> {
     }
 
     /// Creates a one-shot, thread-safe [`LazyCompleter`] bound to `attempt`.
+    ///
+    /// Explicitly rejects `Attempt(0)` (the reserved disarmed sentinel) and any attempt that is
+    /// not currently in flight, returning a permanently disarmed completer whose
+    /// [`LazyCompleter::is_current`] is `false` and whose completion methods return `false`
+    /// without mutating state or waking.
     pub fn completer(&self, attempt: Attempt) -> LazyCompleter<T, E> {
-        LazyCompleter { attempt, shared: Arc::clone(&self.shared) }
+        let token = if attempt.0 == 0 {
+            0
+        } else {
+            match self.phase {
+                Phase::InFlight { attempt: cur, token, .. } if cur == attempt => token,
+                Phase::Settled | Phase::InFlight { .. } | Phase::Backoff { .. } => 0,
+            }
+        };
+        LazyCompleter { attempt, token, shared: Arc::clone(&self.shared) }
     }
 
     /// Synchronously delivers `result` for `attempt` at logical clock `now`.
@@ -379,10 +417,47 @@ impl<T, E> LazySlot<T, E> {
     /// 3. Checks whether an automatic retry backoff timer elapsed (`now >= retry_at`), launching
     ///    the next fenced [`Attempt`].
     pub fn poll(&mut self, now: f64) -> LazyStep {
-        let pending = lock_unpoisoned(&self.shared.inner).pending.take();
-        if let Some((attempt, result)) = pending {
-            let matches_current =
-                matches!(self.phase, Phase::InFlight { attempt: cur, .. } if cur == attempt);
+        let (in_flight_token, deadline_due) = match self.phase {
+            Phase::InFlight { token, deadline: Some(due), .. } => {
+                (Some(token), now.is_finite() && now >= due)
+            }
+            Phase::InFlight { token, deadline: None, .. } => (Some(token), false),
+            Phase::Settled | Phase::Backoff { .. } => (None, false),
+        };
+
+        let (pending, timed_out) = {
+            let mut mailbox = lock_unpoisoned(&self.shared.inner);
+            if mailbox.pending.is_some() {
+                if let Some(token) = in_flight_token {
+                    // Atomically disarm strictly before taking the reply so no concurrent
+                    // completer can ever enter the gap after the mailbox is emptied.
+                    self.shared
+                        .active_token
+                        .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .ok();
+                }
+                (mailbox.pending.take(), false)
+            } else if deadline_due {
+                let disarmed = in_flight_token.is_some_and(|token| {
+                    self.shared
+                        .active_token
+                        .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                });
+                (None, disarmed)
+            } else {
+                (None, false)
+            }
+        };
+
+        if let Some((token, attempt, result)) = pending {
+            let matches_current = attempt.0 != 0
+                && token != 0
+                && matches!(
+                    self.phase,
+                    Phase::InFlight { attempt: cur_attempt, token: cur_token, .. }
+                        if cur_token == token && cur_attempt == attempt
+                );
             if matches_current {
                 return self.apply_outcome(attempt, result, now, true);
             }
@@ -392,7 +467,7 @@ impl<T, E> LazySlot<T, E> {
             return LazyStep::default();
         }
         match self.phase {
-            Phase::InFlight { deadline: Some(due), retries_used, .. } if now >= due => {
+            Phase::InFlight { deadline: Some(_), retries_used, .. } if timed_out => {
                 self.settle_failure(LazyError::TimedOut, now, retries_used, true, false)
             }
             Phase::Backoff { retry_at, retries_used } if now >= retry_at => {
@@ -407,19 +482,19 @@ impl<T, E> LazySlot<T, E> {
     fn start_attempt(&mut self, now: f64, retries_used: u32) -> LazyStep {
         let was_loading = self.state.is_loading();
         let had_timer = self.next_wake_at().is_some();
-        let attempt = next_attempt(&mut self.seq);
+        let (token, attempt) = next_attempt(&mut self.next_gen);
         let deadline = deadline_at(now, self.options.deadline);
         let stale_pending = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            self.shared.active_attempt.store(attempt.0, Ordering::Release);
+            self.shared.active_token.store(token, Ordering::Release);
             mailbox.pending.take()
         };
         if let Some(stale) = stale_pending {
             catch_unwind(AssertUnwindSafe(|| drop(stale))).ok();
         }
+        self.phase = Phase::InFlight { attempt, token, deadline, retries_used };
         let old_state = std::mem::replace(&mut self.state, LazyState::Loading);
         drop(old_state);
-        self.phase = Phase::InFlight { attempt, deadline, retries_used };
         let mut effects = Effects::one(LazyEffect::StartLoad(attempt));
         if let Some(due) = deadline {
             effects.push(LazyEffect::WakeAt(due));
@@ -436,21 +511,38 @@ impl<T, E> LazySlot<T, E> {
         now: f64,
         already_woken: bool,
     ) -> LazyStep {
-        let (had_timer, retries_used) = match self.phase {
-            Phase::InFlight { attempt: cur, deadline, retries_used } if cur == attempt => {
-                (deadline.is_some(), retries_used)
+        if attempt.0 == 0 {
+            drop(result);
+            return LazyStep::default();
+        }
+        let (token, had_timer, retries_used) = match self.phase {
+            Phase::InFlight { attempt: cur, token, deadline, retries_used } if cur == attempt => {
+                (token, deadline.is_some(), retries_used)
             }
             Phase::Settled | Phase::InFlight { .. } | Phase::Backoff { .. } => {
                 drop(result);
                 return LazyStep::default();
             }
         };
+        if !already_woken {
+            let claimed = {
+                let _mailbox = lock_unpoisoned(&self.shared.inner);
+                self.shared
+                    .active_token
+                    .compare_exchange(token, 0, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            };
+            if !claimed {
+                drop(result);
+                return LazyStep::default();
+            }
+        }
         match result {
             Ok(value) => {
                 self.disarm();
+                self.phase = Phase::Settled;
                 let old_state = std::mem::replace(&mut self.state, LazyState::Ready(value));
                 drop(old_state);
-                self.phase = Phase::Settled;
                 if !already_woken {
                     self.fire_waker();
                 }
@@ -499,9 +591,9 @@ impl<T, E> LazySlot<T, E> {
         }
 
         self.disarm();
+        self.phase = Phase::Settled;
         let old_state = std::mem::replace(&mut self.state, LazyState::Failed(err));
         drop(old_state);
-        self.phase = Phase::Settled;
         if !already_woken {
             self.fire_waker();
         }
@@ -516,7 +608,7 @@ impl<T, E> LazySlot<T, E> {
     fn disarm(&self) {
         let stale = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            self.shared.active_attempt.store(0, Ordering::Release);
+            self.shared.active_token.store(0, Ordering::Release);
             mailbox.pending.take()
         };
         if let Some(stale) = stale {
@@ -548,7 +640,7 @@ impl<T, E> Drop for LazySlot<T, E> {
     fn drop(&mut self) {
         let (stale, waker) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
-            self.shared.active_attempt.store(0, Ordering::Release);
+            self.shared.active_token.store(0, Ordering::Release);
             (mailbox.pending.take(), mailbox.waker.take())
         };
         if let Some(stale) = stale {

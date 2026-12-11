@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use super::{LazyError, LazyOptions, LazySlot, LazyState};
+use super::{LazyError, LazyOptions, LazySlot, LazyState, next_attempt};
 use crate::Waker;
+use crate::machine::Attempt;
 
 fn counting_waker() -> (Waker, Arc<AtomicUsize>) {
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -343,4 +344,193 @@ fn lazy_state_and_error_helpers_behave_consistently() {
     assert!(!load_err.is_timeout());
     assert_eq!(load_err.to_string(), "404");
     assert_eq!(load_err.into_load(), Some("404"));
+}
+
+#[test]
+fn completer_is_atomic_one_shot_and_never_double_wakes() {
+    let (waker, wakes) = counting_waker();
+    let mut slot: LazySlot<u32, &'static str> = LazySlot::with_waker(
+        LazyOptions::default().with_deadline(Some(Duration::from_secs(5))),
+        waker,
+    );
+
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    let c1 = slot.completer(a1);
+    let c2 = slot.completer(a1);
+    assert!(c1.is_current());
+    assert!(c2.is_current());
+
+    // First completer atomically disarms the active token before storing/waking.
+    assert!(c1.resolve(10));
+    assert!(!c2.is_current(), "second completer must immediately observe disarmed attempt");
+    assert!(!c2.resolve(20), "second completer for same attempt must return false");
+    assert_eq!(wakes.load(Ordering::SeqCst), 1, "must wake strictly once");
+
+    // A completer minted after completion (before poll drains mailbox) is already disarmed,
+    // and synchronous completion for the already-claimed attempt is also ignored.
+    let c3 = slot.completer(a1);
+    assert!(!c3.is_current());
+    assert!(!c3.resolve(30));
+    let sync_dup = slot.resolve(a1, 40);
+    assert!(!sync_dup.changed);
+    assert!(sync_dup.effects.is_empty());
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    let drained = slot.poll(1.0);
+    assert!(drained.changed);
+    assert!(drained.cancels_wake());
+    assert_eq!(slot.value(), Some(&10));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    // Conversely, once synchronous resolve claims the attempt, an existing completer fails.
+    let a2 = slot.reload(2.0).started_attempt().expect("attempt 2");
+    let c_bg = slot.completer(a2);
+    assert!(c_bg.is_current());
+    let sync_win = slot.resolve(a2, 99);
+    assert!(sync_win.changed);
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert!(!c_bg.is_current());
+    assert!(!c_bg.resolve(100));
+    assert_eq!(slot.value(), Some(&99));
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_completers_for_same_attempt_accept_and_wake_exactly_once() {
+    use std::sync::Barrier;
+
+    const THREADS: usize = 8;
+    for round in 0..16u32 {
+        let (waker, wakes) = counting_waker();
+        let mut slot: LazySlot<usize, &'static str> = LazySlot::with_waker(
+            LazyOptions::default().with_deadline(Some(Duration::from_secs(5))),
+            waker,
+        );
+        let attempt = slot.load(f64::from(round)).started_attempt().expect("attempt");
+        let barrier = Arc::new(Barrier::new(THREADS));
+        let mut handles = Vec::with_capacity(THREADS);
+        for idx in 0..THREADS {
+            let completer = slot.completer(attempt);
+            let gate = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                gate.wait();
+                (idx, completer.resolve(idx))
+            }));
+        }
+
+        let mut winners = Vec::new();
+        for handle in handles {
+            let (idx, accepted) = handle.join().expect("completer thread panicked");
+            if accepted {
+                winners.push(idx);
+            }
+        }
+        assert_eq!(winners.len(), 1, "exactly one concurrent completer may succeed");
+        assert_eq!(wakes.load(Ordering::SeqCst), 1, "concurrent race must wake strictly once");
+
+        let step = slot.poll(f64::from(round) + 0.5);
+        assert!(step.changed);
+        assert_eq!(slot.value(), Some(&winners[0]));
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn attempt_zero_sentinel_is_rejected_on_idle_inflight_and_dropped_slots() {
+    let (waker, wakes) = counting_waker();
+    let mut slot: LazySlot<u32, &'static str> = LazySlot::with_waker(
+        LazyOptions::default().with_deadline(Some(Duration::from_secs(5))),
+        waker,
+    );
+
+    // Idle slot has active_token == 0; Attempt(0) must never match it.
+    let c0_idle = slot.completer(Attempt(0));
+    assert_eq!(c0_idle.attempt(), Attempt(0));
+    assert!(!c0_idle.is_current());
+    assert!(!c0_idle.resolve(1));
+    assert!(!slot.complete(Attempt(0), Ok(2), 0.0).changed);
+    assert!(!slot.resolve(Attempt(0), 3).changed);
+    assert!(!slot.fail(Attempt(0), "boom", 0.0).changed);
+    assert!(!slot.poll(0.0).changed);
+    assert!(slot.is_idle());
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // In-flight slot rejects Attempt(0) without disturbing the real attempt.
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    assert_ne!(a1, Attempt(0));
+    let c0_inflight = slot.completer(Attempt(0));
+    assert!(!c0_inflight.is_current());
+    assert!(!c0_inflight.resolve(4));
+    assert!(slot.is_loading());
+    assert_eq!(slot.active_attempt(), Some(a1));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    // Dropped slot sets active_token == 0; Attempt(0) must still be rejected.
+    let c0_before_drop = slot.completer(Attempt(0));
+    drop(slot);
+    assert!(!c0_before_drop.is_current());
+    assert!(!c0_before_drop.resolve(5));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn monotonic_u64_tokens_skip_zero_and_fence_past_u32_wrap() {
+    let mut counter = 0u64;
+    assert_eq!(next_attempt(&mut counter), (1, Attempt(1)));
+
+    let mut u32_edge = u64::from(u32::MAX);
+    let (wrapped_token, wrapped_attempt) = next_attempt(&mut u32_edge);
+    assert_eq!(wrapped_token, (1u64 << 32) + 1);
+    assert_eq!(wrapped_attempt, Attempt(1));
+
+    let mut u64_edge = u64::MAX;
+    assert_eq!(next_attempt(&mut u64_edge), (1, Attempt(1)));
+
+    // Even if the 32-bit external Attempt wraps back to Attempt(1), the internal 64-bit
+    // monotonic token keeps the old completer permanently stale.
+    let (waker, wakes) = counting_waker();
+    let mut slot: LazySlot<u32, &'static str> = LazySlot::with_waker(LazyOptions::default(), waker);
+    let a1 = slot.load(0.0).started_attempt().expect("attempt 1");
+    assert_eq!(a1, Attempt(1));
+    let stale_c1 = slot.completer(a1);
+
+    slot.next_gen = u64::from(u32::MAX);
+    let a2 = slot.reload(1.0).started_attempt().expect("wrapped attempt");
+    assert_eq!(a2, Attempt(1));
+    assert!(!stale_c1.is_current());
+    assert!(!stale_c1.resolve(111));
+    assert_eq!(wakes.load(Ordering::SeqCst), 0);
+
+    let fresh_c2 = slot.completer(a2);
+    assert!(fresh_c2.is_current());
+    assert!(fresh_c2.resolve(222));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+    let step = slot.poll(1.1);
+    assert!(step.changed);
+    assert_eq!(slot.value(), Some(&222));
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn backoff_reaches_max_past_shift_30_without_stalling_or_overflow() {
+    let opts = LazyOptions::default()
+        .with_backoff(Duration::from_nanos(1), Duration::from_secs(10));
+    assert_eq!(opts.backoff_for(0), Duration::ZERO);
+    assert_eq!(opts.backoff_for(1), Duration::from_nanos(1));
+    assert_eq!(opts.backoff_for(31), Duration::from_nanos(1u64 << 30));
+    assert_eq!(opts.backoff_for(32), Duration::from_nanos(1u64 << 31));
+    assert_eq!(opts.backoff_for(34), Duration::from_nanos(1u64 << 33));
+    assert_eq!(opts.backoff_for(35), Duration::from_secs(10));
+    assert_eq!(opts.backoff_for(100), Duration::from_secs(10));
+    assert_eq!(opts.backoff_for(u32::MAX), Duration::from_secs(10));
+
+    let max_opts = LazyOptions::default()
+        .with_backoff(Duration::from_nanos(1), Duration::MAX);
+    assert_eq!(max_opts.backoff_for(u32::MAX), Duration::MAX);
+
+    let clamped = LazyOptions::default()
+        .with_backoff(Duration::from_secs(5), Duration::from_secs(1));
+    assert_eq!(clamped.backoff_for(1), Duration::from_secs(1));
 }

@@ -75,10 +75,17 @@ impl LazyOptions {
         if self.initial_backoff.is_zero() || self.max_backoff.is_zero() || retry_index == 0 {
             return Duration::ZERO;
         }
-        let shift = retry_index.saturating_sub(1).min(30);
-        let factor = 1u32 << shift;
-        let scaled = self.initial_backoff.saturating_mul(factor);
-        scaled.min(self.max_backoff)
+        let mut delay = self.initial_backoff;
+        if delay >= self.max_backoff {
+            return self.max_backoff;
+        }
+        for _ in 1..retry_index {
+            delay = delay.saturating_mul(2);
+            if delay >= self.max_backoff {
+                return self.max_backoff;
+            }
+        }
+        delay
     }
 }
 
