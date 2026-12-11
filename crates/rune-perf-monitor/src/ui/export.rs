@@ -150,6 +150,12 @@ fn write_summary_text(
                     out[start..].make_ascii_lowercase();
                     out.push(' ');
                     write_bytes_mb(out, pm.secondary_bytes, false);
+                    if pm.kind == PrimaryMemoryKind::Rss
+                        && let Some(shared) = pm.shared_bytes
+                    {
+                        out.push_str(" | shared ~");
+                        write_bytes_mb(out, Some(shared), false);
+                    }
                 }
                 out.push_str(" | heap ");
                 write_bytes_mb(out, heap_u64, false);
