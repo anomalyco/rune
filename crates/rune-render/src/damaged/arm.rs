@@ -130,7 +130,7 @@ impl Renderer {
         d.armed.extend(rects.iter().take(MAX_RECTS).copied());
         let old_runs = d.runs.take();
         d.scratch.stash_runs(old_runs);
-        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore) = (false, false, copy_dst, clear, Default::default());
+        (d.layers_reached, d.loop_armed, d.use_copy, d.clear, d.last_restore, d.last_copy_plan) = (false, false, copy_dst, clear, Default::default(), Default::default());
         d.drawn = Some(Err("drawn by the compositor"));
         #[cfg(not(target_arch = "wasm32"))]
         d.present_baseline.begin_frame();

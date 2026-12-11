@@ -1332,6 +1332,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
     ) where
         T: Iterator<Item = crate::TextureCopy>,
     {
+        let mut staged_subrects = dst.take_copy_subrects();
         let mut copies = 0u32;
 
         for r in regions {
@@ -1354,19 +1355,67 @@ impl crate::CommandEncoder for super::CommandEncoder {
                 },
             };
 
-            let src_box = make_box(&r.src_base.origin, &r.size);
+            let use_subrects = !staged_subrects.is_empty()
+                && r.src_base.mip_level == 0
+                && r.dst_base.mip_level == 0
+                && r.src_base.array_layer == 0
+                && r.dst_base.array_layer == 0
+                && r.src_base.origin == wgt::Origin3d::ZERO
+                && r.dst_base.origin == wgt::Origin3d::ZERO
+                && r.src_base.aspect == r.dst_base.aspect
+                && r.size.depth == 1
+                && r.size.width == dst.size.width
+                && r.size.height == dst.size.height
+                && r.size.width == src.size.width
+                && r.size.height == src.size.height
+                && src.format.block_dimensions() == (1, 1)
+                && dst.format.block_dimensions() == (1, 1)
+                && staged_subrects.iter().all(|&[x, y, w, h]| {
+                    w > 0
+                        && h > 0
+                        && x.checked_add(w).is_some_and(|x1| x1 <= r.size.width)
+                        && y.checked_add(h).is_some_and(|y1| y1 <= r.size.height)
+                });
 
-            unsafe {
-                list.CopyTextureRegion(
-                    &dst_location,
-                    r.dst_base.origin.x,
-                    r.dst_base.origin.y,
-                    r.dst_base.origin.z,
-                    &src_location,
-                    Some(&src_box),
-                )
-            };
-            copies = copies.saturating_add(1);
+            if use_subrects {
+                for &[x, y, w, h] in &staged_subrects {
+                    let origin = wgt::Origin3d { x, y, z: 0 };
+                    let extent = crate::CopyExtent {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    };
+                    let src_box = make_box(&origin, &extent);
+
+                    unsafe {
+                        list.CopyTextureRegion(
+                            &dst_location,
+                            x,
+                            y,
+                            0,
+                            &src_location,
+                            Some(&src_box),
+                        )
+                    };
+                    copies = copies.saturating_add(1);
+                }
+                staged_subrects.clear();
+            } else {
+                staged_subrects.clear();
+                let src_box = make_box(&r.src_base.origin, &r.size);
+
+                unsafe {
+                    list.CopyTextureRegion(
+                        &dst_location,
+                        r.dst_base.origin.x,
+                        r.dst_base.origin.y,
+                        r.dst_base.origin.z,
+                        &src_location,
+                        Some(&src_box),
+                    )
+                };
+                copies = copies.saturating_add(1);
+            }
         }
         if copies > 0 {
             self.current_submission.record_commands(copies);

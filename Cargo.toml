@@ -125,7 +125,8 @@ exclude = ["tools/rune-dev-guard", "tools/ratex-math-wasm", "tools/ratex-math-wa
 # one adapter Rune picks through DXGI, with no device made on the others, `crates/rune-gpu/src/pick.rs`), pre-`CreateSwapChainFor*` `EnumAdapterByLuid` guard in `dx12::Surface::configure` (preventing Windows 11 `dxgi!InternalGetAdapterDesc` null-deref), FXC loaded on
 # the first compile rather than with the instance without latching failed loads (Rune's uber shader is precompiled), dynamic DXC absolute-path loading with DLL-dir/app-dir/System32 dependency resolution and non-panicking IDxcVersionInfo::GetVersion 1.0 fallback, partial presents
 # (`Surface::set_present_rects`: `Present1` dirty rectangles on a sequential flip-model swap chain, reusing
-# `SwapChain::dirty` across frames, for `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
+# `SwapChain::dirty` across frames, plus `Surface::buffer_count` and `Texture::set_next_copy_subrects`
+# for ring-age sub-rect `CopyTextureRegion` restores in `render::damaged`), Windows system DLLs (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`,
 # `opengl32.dll`) loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`, a removed D3D12 device's work left
 # pending rather than read as finished (`Device::reached`; Rune sees the removal through
 # `rune_gpu::health::removed`), and GPU-written drain markers (`WriteBufferImmediate`) on software

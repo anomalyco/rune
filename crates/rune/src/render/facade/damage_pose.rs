@@ -57,6 +57,8 @@ impl Renderer {
             format: wgpu::TextureFormat, copy_dst: bool
         ) -> Result<Vec<[i32; 4]>, &'static str>;
         core pub(crate) fn damage_drawn(&self) -> rune_render::damaged::Drawn;
+        #[cfg(not(target_arch = "wasm32"))]
+        core pub(crate) fn set_damage_copy_target(&self, target: rune_render::CopyRingTarget);
         #[cfg(any(target_os = "windows", test))]
         core pub(crate) fn disarm_damage(&self);
         #[cfg(any(test, not(target_arch = "wasm32")))]

@@ -694,6 +694,73 @@ pub(crate) mod vulkan_present {
     }
 }
 
+/// Bridge into the vendored `wgpu-hal` DX12 swap-chain back-buffer count hook
+/// (`wgpu_hal::dx12::Surface::buffer_count`), using the `without_patch` trait fallback so
+/// downstream workspaces without `[patch.crates-io]` still compile and fail closed to `Whole`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+mod dx12_copy_ring {
+    // Unused when the vendored wgpu-hal's inherent `buffer_count` takes the call.
+    #[allow(unused_imports)]
+    use without_patch::BufferCount as _;
+
+    mod without_patch {
+        #[allow(dead_code)]
+        pub(super) trait BufferCount {
+            fn buffer_count(&self) -> Option<u32> {
+                None
+            }
+        }
+
+        impl BufferCount for wgpu::hal::dx12::Surface {}
+    }
+
+    pub(super) fn buffer_count(surface: &wgpu::Surface<'_>) -> Option<u8> {
+        // SAFETY: borrows the DX12 HAL surface handle only to read the swap-chain buffer count.
+        let count = unsafe { surface.as_hal::<wgpu::hal::api::Dx12>() }.and_then(|hal| {
+            let hal: &wgpu::hal::dx12::Surface = &hal;
+            hal.buffer_count()
+        })?;
+        u8::try_from(count).ok().filter(|&n| n >= 2)
+    }
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
+///
+/// Only Windows DX12 `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap chains (with a patched `wgpu-hal`
+/// reporting `buffer_count >= 2`) guarantee back-buffer content preservation across flips; all
+/// other backends, unpatched builds, and ineligible frames return `NonPreserving`.
+#[cfg(target_os = "windows")]
+#[inline]
+pub(crate) fn copy_ring_target(
+    surface: Option<&wgpu::Surface<'_>>,
+    swap_generation: u64,
+    eligible: bool,
+) -> crate::render::CopyRingTarget {
+    if eligible
+        && swap_generation != 0
+        && let Some(surface) = surface
+        && let Some(buffer_count) = dx12_copy_ring::buffer_count(surface)
+    {
+        return crate::render::CopyRingTarget::Preserving {
+            generation: swap_generation,
+            buffer_count,
+        };
+    }
+    crate::render::CopyRingTarget::NonPreserving
+}
+
+/// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
+#[inline]
+pub(crate) fn copy_ring_target(
+    _surface: Option<&wgpu::Surface<'_>>,
+    _swap_generation: u64,
+    _eligible: bool,
+) -> crate::render::CopyRingTarget {
+    crate::render::CopyRingTarget::NonPreserving
+}
+
 /// `RUNE_WHOLE_FRAMES=1`: every frame draws and presents whole, to check partial frames against.
 pub(crate) fn whole_frames() -> bool {
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

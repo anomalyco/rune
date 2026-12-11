@@ -698,6 +698,14 @@ impl Surface {
         Some(self.swap_chain.read().as_ref()?.raw.clone())
     }
 
+    /// Rune: number of back buffers in the configured `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` swap
+    /// chain, or `None` when unconfigured.
+    pub fn buffer_count(&self) -> Option<u32> {
+        let sc = self.swap_chain.read();
+        let count = sc.as_ref()?.resources.len();
+        u32::try_from(count).ok().filter(|&n| n >= 2)
+    }
+
     /// Rune: the only rectangles the next present changed, in the swap chain's pixels; the rest of
     /// the buffer holds what the frame before showed. Cleared by the present.
     pub fn set_present_rects(&self, rects: &[Foundation::RECT]) {
@@ -1659,6 +1667,13 @@ impl crate::BufferBinding<'_, Buffer> {
     }
 }
 
+/// Maximum one-shot sub-rectangles staged on a DX12 texture for partial-damage restore copies.
+const MAX_COPY_SUBRECTS: usize = 8;
+
+pub(super) fn empty_copy_subrects() -> Mutex<ArrayVec<[u32; 4], MAX_COPY_SUBRECTS>> {
+    Mutex::new(ArrayVec::new())
+}
+
 #[derive(Debug)]
 pub struct Texture {
     resource: Direct3D12::ID3D12Resource,
@@ -1673,6 +1688,9 @@ pub struct Texture {
     /// importers wrapping one plane of a multi-plane DXGI resource as a
     /// single-plane wgpu texture.
     plane_slice_override: Option<u32>,
+    /// Rune: one-shot `[x, y, width, height]` sub-rectangles restricting the next full-extent
+    /// `copy_texture_to_texture` targeting this texture. Empty copies the full requested region.
+    copy_subrects: Mutex<ArrayVec<[u32; 4], MAX_COPY_SUBRECTS>>,
 }
 
 impl Texture {
@@ -1718,6 +1736,28 @@ impl Texture {
 
     pub(super) fn plane_slice_override(&self) -> Option<u32> {
         self.plane_slice_override
+    }
+
+    /// Rune: restricts the next full-extent `copy_texture_to_texture` targeting this texture to
+    /// copy only `rects` (`[x, y, width, height]` each, at most `MAX_COPY_SUBRECTS`). Lets
+    /// `wgpu-core` treat a full-size copy into an acquired `FLIP_SEQUENTIAL` swap-chain back
+    /// buffer as `MemoryInitKind::ImplicitlyInitialized` (avoiding a full-buffer zero clear)
+    /// while D3D12 emits `CopyTextureRegion` only for the listed dirty rectangles.
+    ///
+    /// Returns `true` when `rects` were staged (`1..=MAX_COPY_SUBRECTS`); an empty or oversized
+    /// slice clears any staged override and returns `false` so the next copy fails closed to full.
+    pub fn set_next_copy_subrects(&self, rects: &[[u32; 4]]) -> bool {
+        let mut staged = self.copy_subrects.lock();
+        staged.clear();
+        if rects.is_empty() || rects.len() > MAX_COPY_SUBRECTS {
+            return false;
+        }
+        staged.extend(rects.iter().copied());
+        true
+    }
+
+    pub(super) fn take_copy_subrects(&self) -> ArrayVec<[u32; 4], MAX_COPY_SUBRECTS> {
+        mem::take(&mut *self.copy_subrects.lock())
     }
 }
 
@@ -2418,6 +2458,7 @@ impl crate::Surface for Surface {
                 sc.format.theoretical_memory_footprint(sc.size),
             ),
             plane_slice_override: None,
+            copy_subrects: empty_copy_subrects(),
         };
         Ok(crate::AcquiredSurfaceTexture {
             texture,
