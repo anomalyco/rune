@@ -4,7 +4,7 @@
 
 use super::virtual_pose_tests::{
     ACCENT, BAND_A, BAND_B, CodeBandsState, SCROLLER_BG, SCROLLER_BORDER, WIN_BG, band_height,
-    code_bands_view, scroll_y_of,
+    code_bands_view, scroll_y_of, settle_initial,
 };
 use crate::present::PosePlan;
 use crate::render::pose::StagedPoseOp;
@@ -155,7 +155,7 @@ fn render_plain_reference_at(
         Env::new(true, scale),
     );
     ref_rt.core_mut().text.atlas.outlines.set_support(outline_support);
-    let _ = ref_rt.frame(0.0);
+    settle_initial(&mut ref_rt);
     if target_offset_y > 0.0 {
         let mut cur = 0.0f64;
         while (target_offset_y - cur).abs() > 1e-4 {
@@ -215,7 +215,7 @@ fn virtual_rows_pose_scroll_multi_band_refills_reversal_and_deep_scene_origin_ma
         let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
         renderer.prepare_ui(&gpu.device, &gpu.queue, &mut rt.core_mut().text.atlas, &[], (px_w, px_h));
         let outline_support = rt.core().text.atlas.outlines.support();
-        let _ = rt.frame(0.0);
+        settle_initial(&mut rt);
 
         let target = Offscreen::new(&gpu.device, px_w, px_h);
         let _ = stage_arm_and_draw(&gpu, &mut renderer, &target, &mut rt);

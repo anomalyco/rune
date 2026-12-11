@@ -321,7 +321,6 @@ impl RuntimeCore {
             || v.has_stale_extents()
             || v.is_restored_pending()
             || self.has_unsettled_entering_rows(list_path, v)
-            || v.anchor_delta() != 0.0
             || v.mounted.is_none()
         {
             return Err(());
