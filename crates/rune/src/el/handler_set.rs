@@ -65,8 +65,6 @@ pub(crate) struct Handlers {
     pub on_secondary_press: Option<PointerFn>,
     pub on_hover: Option<PressFn>,
     pub on_hover_change: Option<WindowFocusFn>,
-    /// Seconds the pointer must stay inside, then outside, before `on_hover_change` hears it.
-    pub hover_delay: [f32; 2],
     pub press_scale: Option<f32>,
     pub press_offset: Option<[f32; 2]>,
     pub cursor: Option<Cursor>,
@@ -74,8 +72,6 @@ pub(crate) struct Handlers {
     pub no_disabled_cursor: bool,
     /// `El::press_on_down`.
     pub press_on_down: bool,
-    /// `El::hover_tracks_bounds`.
-    pub hover_tracks_bounds: bool,
 }
 
 #[cfg(target_pointer_width = "64")]
@@ -133,6 +129,10 @@ pub(crate) struct HandlersRare {
     pub on_focus_change: Option<WindowFocusFn>,
     /// `El::on_focus_within_change`: focus entered (`true`) or left (`false`) this element or a descendant.
     pub on_focus_within_change: Option<WindowFocusFn>,
+    /// Seconds the pointer must stay inside, then outside, before `on_hover_change` hears it.
+    pub hover_delay: [f32; 2],
+    /// `El::hover_tracks_bounds`.
+    pub hover_tracks_bounds: bool,
     /// `El::wheel_passes_below`.
     pub wheel_passes_below: bool,
     pub on_pointer_move: Option<PointerFn>,
@@ -328,13 +328,11 @@ impl Empty for Handlers {
         on_secondary_press: None,
         on_hover: None,
         on_hover_change: None,
-        hover_delay: [0.0; 2],
         press_scale: None,
         press_offset: None,
         cursor: None,
         no_disabled_cursor: false,
         press_on_down: false,
-        hover_tracks_bounds: false,
     };
 }
 
@@ -357,6 +355,8 @@ impl Empty for HandlersRare {
         on_pressing_change: None,
         on_focus_change: None,
         on_focus_within_change: None,
+        hover_delay: [0.0; 2],
+        hover_tracks_bounds: false,
         wheel_passes_below: false,
         on_pointer_move: None,
         pointer_lock: None,

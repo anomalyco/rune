@@ -585,8 +585,8 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
 fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
     let Handlers {
         rare, on_press, on_secondary_press, on_hover, on_hover_change,
-        hover_delay, press_scale, press_offset, cursor, no_disabled_cursor,
-        press_on_down, hover_tracks_bounds,
+        press_scale, press_offset, cursor, no_disabled_cursor,
+        press_on_down,
     } = b;
     if a.cursor != *cursor {
         return Some(diff(path, "cursor", Some(format!("{:?} -> {:?}", a.cursor, cursor))));
@@ -594,8 +594,6 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
     let hot_options = a.no_disabled_cursor == *no_disabled_cursor
         && opt_f32_eq(a.press_scale, *press_scale)
         && a.press_offset == *press_offset
-        && a.hover_delay == *hover_delay
-        && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.press_on_down == *press_on_down;
     if !hot_options {
         return Some(diff(path, "handler options", None));
@@ -618,7 +616,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
         modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
         on_middle_press, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
-        wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
+        hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
         drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis, edge_drags,
         long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag,
         app_drop, on_at_bottom, on_scroll_snap, on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows,
@@ -627,6 +625,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         on_selection_change, local_only, sites: _,
     } = b;
     let same_options = a.on_layout_exact == *on_layout_exact && a.local_only == *local_only
+        && a.hover_delay == *hover_delay && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
         && a.drag_threshold == *drag_threshold && opt_f32_eq(a.click_slop, *click_slop)
         && a.touch_at_once == *touch_at_once && a.touch_drag_axis == *touch_drag_axis

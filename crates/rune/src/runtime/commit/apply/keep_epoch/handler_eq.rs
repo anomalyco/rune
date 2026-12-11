@@ -160,8 +160,8 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
     }
     let crate::el::Handlers {
         rare, on_press, on_secondary_press, on_hover, on_hover_change,
-        hover_delay, press_scale, press_offset, cursor, no_disabled_cursor,
-        press_on_down, hover_tracks_bounds,
+        press_scale, press_offset, cursor, no_disabled_cursor,
+        press_on_down,
     } = &**b;
     // Paint inspects which handlers exist and the non-closure settings beside them, never calling
     // handler closures, so closures match by presence.
@@ -169,13 +169,11 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
         && a.on_secondary_press.is_some() == on_secondary_press.is_some()
         && a.on_hover.is_some() == on_hover.is_some()
         && a.on_hover_change.is_some() == on_hover_change.is_some()
-        && a.hover_delay == *hover_delay
         && opt_f32_bits(a.press_scale, *press_scale)
         && a.press_offset == *press_offset
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor
         && a.press_on_down == *press_on_down
-        && a.hover_tracks_bounds == *hover_tracks_bounds
         && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_handlers_rare(&a.rare, rare))
 }
 
@@ -184,7 +182,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
         on_middle_press, on_any_press, on_pressing_change, on_focus_change,
-        on_focus_within_change, wheel_passes_below, on_pointer_move, pointer_lock,
+        on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
         gestures, on_drag, drag_out, drag_threshold, click_slop, touch_at_once, touch_drag_axis, claims_drag_axis,
         edge_drags, long_press, keymap, control_click_presses, on_drag_start, on_drag_end, drop, app_drag, app_drop, on_at_bottom, on_scroll_snap,
         on_growth_settled, on_anim_complete, on_far_from_bottom, on_visible_rows, on_layout, on_layout_exact, on_screen_layout,
@@ -215,6 +213,8 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
         && a.on_pressing_change.is_some() == on_pressing_change.is_some()
         && a.on_focus_change.is_some() == on_focus_change.is_some()
         && a.on_focus_within_change.is_some() == on_focus_within_change.is_some()
+        && a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
         && a.on_pointer_move.is_some() == on_pointer_move.is_some()
         && a.pointer_lock.is_some() == pointer_lock.is_some()

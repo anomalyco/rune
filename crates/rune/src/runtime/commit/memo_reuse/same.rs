@@ -374,25 +374,21 @@ fn same_handlers(
         on_secondary_press,
         on_hover,
         on_hover_change,
-        hover_delay,
         press_scale,
         press_offset,
         cursor,
         no_disabled_cursor,
         press_on_down,
-        hover_tracks_bounds,
     } = &**b;
     opt_rc_eq(&a.on_press, on_press)
         && opt_rc_eq(&a.on_secondary_press, on_secondary_press)
         && opt_rc_eq(&a.on_hover, on_hover)
         && opt_rc_eq(&a.on_hover_change, on_hover_change)
-        && a.hover_delay == *hover_delay
         && a.press_scale == *press_scale
         && a.press_offset == *press_offset
         && a.cursor == *cursor
         && a.no_disabled_cursor == *no_disabled_cursor
         && a.press_on_down == *press_on_down
-        && a.hover_tracks_bounds == *hover_tracks_bounds
         && (crate::cold::Cold::ptr_eq(&a.rare, rare) || same_handlers_rare(&a.rare, rare))
 }
 
@@ -418,6 +414,8 @@ fn same_handlers_rare(
         on_pressing_change,
         on_focus_change,
         on_focus_within_change,
+        hover_delay,
+        hover_tracks_bounds,
         wheel_passes_below,
         on_pointer_move,
         pointer_lock,
@@ -493,6 +491,8 @@ fn same_handlers_rare(
         && opt_rc_eq(&a.on_pressing_change, on_pressing_change)
         && opt_rc_eq(&a.on_focus_change, on_focus_change)
         && opt_rc_eq(&a.on_focus_within_change, on_focus_within_change)
+        && a.hover_delay == *hover_delay
+        && a.hover_tracks_bounds == *hover_tracks_bounds
         && a.wheel_passes_below == *wheel_passes_below
         && opt_rc_eq(&a.on_pointer_move, on_pointer_move)
         && opt_rc_eq(&a.pointer_lock, pointer_lock)

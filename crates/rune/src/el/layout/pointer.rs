@@ -273,7 +273,7 @@ impl El {
     /// peeks open when the pointer rests at the window's edge uses `hover_delays(40 ms, 0)`.
     pub fn hover_delays(mut self, enter: std::time::Duration, leave: std::time::Duration) -> Self {
         let d = [enter.as_secs_f32(), leave.as_secs_f32()];
-        if d != [0.0; 2] || !self.handlers.is_empty() {
+        if d != [0.0; 2] || self.handlers.hover_delay != [0.0; 2] {
             self.handlers.hover_delay = d;
         }
         self
