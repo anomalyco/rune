@@ -83,7 +83,10 @@ pub(super) enum LinuxBoard {
     #[cfg(x11)]
     X11(X11Board),
     #[cfg(x11)]
-    Arboard(arboard::Clipboard),
+    Arboard {
+        board: arboard::Clipboard,
+        owns_selection: bool,
+    },
 }
 
 impl LinuxBoard {
@@ -110,7 +113,7 @@ impl LinuxBoard {
             #[cfg(x11)]
             SelectedBackend::X11(x) => Some(Self::X11(x)),
             #[cfg(x11)]
-            SelectedBackend::Arboard(ab) => Some(Self::Arboard(ab)),
+            SelectedBackend::Arboard(board) => Some(Self::Arboard { board, owns_selection: false }),
             #[cfg(not(x11))]
             SelectedBackend::X11(never) | SelectedBackend::Arboard(never) => match never {},
         }
@@ -124,7 +127,13 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.write(copy),
             #[cfg(x11)]
-            Self::Arboard(b) => b.write(copy),
+            Self::Arboard { board, owns_selection } => {
+                let res = board.write(copy);
+                if res.is_ok() {
+                    *owns_selection = true;
+                }
+                res
+            }
         }
     }
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
@@ -133,7 +142,13 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.write_offer(offer, secret),
             #[cfg(x11)]
-            Self::Arboard(b) => b.write_offer(offer, secret),
+            Self::Arboard { board, owns_selection } => {
+                let res = board.write_offer(offer, secret);
+                if res.is_ok() {
+                    *owns_selection = true;
+                }
+                res
+            }
         }
     }
     fn text(&mut self) -> Option<Zeroizing<String>> {
@@ -142,7 +157,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.text(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.text(),
+            Self::Arboard { board, .. } => board.text(),
         }
     }
     fn content(&mut self, all: bool) -> Option<ClipboardContent> {
@@ -151,7 +166,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.content(all),
             #[cfg(x11)]
-            Self::Arboard(b) => b.content(all),
+            Self::Arboard { board, .. } => board.content(all),
         }
     }
     fn available_formats(&mut self) -> Vec<String> {
@@ -160,7 +175,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.available_formats(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.available_formats(),
+            Self::Arboard { board, .. } => board.available_formats(),
         }
     }
     fn read_format(&mut self, mime: &str) -> Option<Vec<u8>> {
@@ -169,7 +184,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.read_format(mime),
             #[cfg(x11)]
-            Self::Arboard(b) => b.read_format(mime),
+            Self::Arboard { board, .. } => board.read_format(mime),
         }
     }
     fn primary_text(&mut self) -> Option<String> {
@@ -185,7 +200,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.primary_text(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.primary_text(),
+            Self::Arboard { board, .. } => board.primary_text(),
         }
     }
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
@@ -201,7 +216,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.read_primary_format(mime),
             #[cfg(x11)]
-            Self::Arboard(b) => b.read_primary_format(mime),
+            Self::Arboard { board, .. } => board.read_primary_format(mime),
         }
     }
     fn revision(&self) -> Option<u64> {
@@ -210,7 +225,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.revision(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.revision(),
+            Self::Arboard { board, .. } => board.revision(),
         }
     }
     fn clear(&mut self) -> Result<(), String> {
@@ -219,7 +234,10 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.clear(),
             #[cfg(x11)]
-            Self::Arboard(b) => Backend::clear(b),
+            Self::Arboard { board, owns_selection } => {
+                *owns_selection = false;
+                Backend::clear(board)
+            }
         }
     }
     fn handles_own_lost_notice(&self) -> bool {
@@ -228,7 +246,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.handles_own_lost_notice(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.handles_own_lost_notice(),
+            Self::Arboard { board, .. } => board.handles_own_lost_notice(),
         }
     }
     fn holds_selection(&self) -> bool {
@@ -237,7 +255,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.holds_selection(),
             #[cfg(x11)]
-            Self::Arboard(b) => b.holds_selection(),
+            Self::Arboard { owns_selection, .. } => *owns_selection,
         }
     }
     fn set_ownership_wake(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
@@ -246,7 +264,7 @@ impl Backend for LinuxBoard {
             #[cfg(x11)]
             Self::X11(b) => b.set_ownership_wake(wake),
             #[cfg(x11)]
-            Self::Arboard(b) => b.set_ownership_wake(wake),
+            Self::Arboard { board, .. } => board.set_ownership_wake(wake),
         }
     }
     fn is_alive(&self) -> bool {
@@ -257,8 +275,8 @@ impl Backend for LinuxBoard {
                 fallback_is_alive(b.is_alive(), b.holds_selection(), wayland::has_clipboard())
             }
             #[cfg(x11)]
-            Self::Arboard(b) => {
-                fallback_is_alive(b.is_alive(), b.holds_selection(), wayland::has_clipboard())
+            Self::Arboard { board, owns_selection } => {
+                fallback_is_alive(board.is_alive(), *owns_selection, wayland::has_clipboard())
             }
         }
     }
@@ -275,7 +293,7 @@ mod tests {
 
     use super::{SelectedBackend, fallback_is_alive, read_wayland_primary, select_backend};
     use crate::clipboard::native::WorkerSlot;
-    use crate::clipboard::{Backend, ClipboardWrite, Purpose, Reply, Request};
+    use crate::clipboard::{Backend, ClipboardOffer, ClipboardWrite, Purpose, Reply, Request};
 
     #[test]
     fn select_backend_prefers_data_control_then_window_device_then_x11_then_arboard() {
@@ -420,20 +438,32 @@ mod tests {
         kind: SelectedBackend<&'static str, &'static str, &'static str>,
         window_device_ready: Arc<AtomicBool>,
         x11_holds_selection: Arc<AtomicBool>,
-        x11_dropped: Arc<AtomicBool>,
+        arboard_owns_selection: bool,
+        fallback_dropped: Arc<AtomicBool>,
         x11_primary_text: Option<&'static str>,
     }
 
     impl Drop for MockLinuxBoard {
         fn drop(&mut self) {
-            if matches!(self.kind, SelectedBackend::X11(_)) {
-                self.x11_dropped.store(true, Ordering::Release);
+            if matches!(self.kind, SelectedBackend::X11(_) | SelectedBackend::Arboard(_)) {
+                self.fallback_dropped.store(true, Ordering::Release);
             }
         }
     }
 
     impl Backend for MockLinuxBoard {
-        fn write(&mut self, _: &ClipboardWrite) -> Result<(), String> { Ok(()) }
+        fn write(&mut self, _: &ClipboardWrite) -> Result<(), String> {
+            if matches!(self.kind, SelectedBackend::Arboard(_)) {
+                self.arboard_owns_selection = true;
+            }
+            Ok(())
+        }
+        fn write_offer(&mut self, _: &ClipboardOffer, _: bool) -> Result<(), String> {
+            if matches!(self.kind, SelectedBackend::Arboard(_)) {
+                self.arboard_owns_selection = true;
+            }
+            Ok(())
+        }
         fn text(&mut self) -> Option<Zeroizing<String>> {
             let label = match self.kind {
                 SelectedBackend::DataControl(s)
@@ -470,10 +500,16 @@ mod tests {
             }
         }
         fn revision(&self) -> Option<u64> { None }
-        fn clear(&mut self) -> Result<(), String> { Ok(()) }
+        fn clear(&mut self) -> Result<(), String> {
+            if matches!(self.kind, SelectedBackend::Arboard(_)) {
+                self.arboard_owns_selection = false;
+            }
+            Ok(())
+        }
         fn holds_selection(&self) -> bool {
             match self.kind {
                 SelectedBackend::X11(_) => self.x11_holds_selection.load(Ordering::Acquire),
+                SelectedBackend::Arboard(_) => self.arboard_owns_selection,
                 _ => false,
             }
         }
@@ -540,7 +576,8 @@ mod tests {
                 kind,
                 window_device_ready: Arc::clone(&ready_open),
                 x11_holds_selection: Arc::clone(&holds_open),
-                x11_dropped: Arc::clone(&dropped_open),
+                arboard_owns_selection: false,
+                fallback_dropped: Arc::clone(&dropped_open),
                 x11_primary_text: Some("xwayland-primary"),
             })
         });
@@ -595,7 +632,8 @@ mod tests {
                 kind,
                 window_device_ready: Arc::clone(&ready_open),
                 x11_holds_selection: Arc::clone(&holds_open),
-                x11_dropped: Arc::clone(&dropped_open),
+                arboard_owns_selection: false,
+                fallback_dropped: Arc::clone(&dropped_open),
                 x11_primary_text: None,
             })
         });
@@ -616,6 +654,57 @@ mod tests {
         assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
         assert_eq!(opens.load(Ordering::SeqCst), 2);
         assert!(x11_dropped.load(Ordering::Acquire));
+
+        slot.shutdown();
+    }
+
+    #[test]
+    fn worker_keeps_active_arboard_selection_owner_until_cleared_before_upgrade() {
+        let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(false));
+        let arboard_dropped = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let dropped_open = Arc::clone(&arboard_dropped);
+        let opens_cb = Arc::clone(&opens);
+        let slot = WorkerSlot::new(move || {
+            opens_cb.fetch_add(1, Ordering::SeqCst);
+            let ready = ready_open.load(Ordering::Acquire);
+            let kind = select_backend(
+                || None,
+                || ready.then_some("wayland-window-device"),
+                || None,
+                || Some("arboard-fallback"),
+            )?;
+            Some(MockLinuxBoard {
+                kind,
+                window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                arboard_owns_selection: false,
+                fallback_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: None,
+            })
+        });
+
+        // Early write before first window binds wl_data_device opens Arboard and takes ownership.
+        let (write, secret) =
+            ClipboardWrite::secret("arboard-fallback".to_owned(), Duration::from_secs(60));
+        slot.send_write(write, None, None);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Once wl_data_device is ready, Arboard ownership blocks premature upgrade.
+        window_device_ready.store(true, Ordering::Release);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("arboard-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(!arboard_dropped.load(Ordering::Acquire));
+
+        // Clearing releases Arboard ownership, letting the worker retire Arboard and upgrade.
+        secret.clear_now();
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(arboard_dropped.load(Ordering::Acquire));
 
         slot.shutdown();
     }
