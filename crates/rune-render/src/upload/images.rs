@@ -89,6 +89,7 @@ impl Renderer {
                     images,
                     index,
                     meta,
+                    #[cfg(not(target_arch = "wasm32"))]
                     uploader_key,
                     &mut dropped_or_replaced,
                 );
@@ -101,6 +102,7 @@ impl Renderer {
                     images,
                     index,
                     meta,
+                    #[cfg(not(target_arch = "wasm32"))]
                     uploader_key,
                     &mut dropped_or_replaced,
                 );

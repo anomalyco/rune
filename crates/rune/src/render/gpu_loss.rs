@@ -267,10 +267,10 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn mark_lost(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
-        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         fire_recover_wakes(&self.recover);
     }
 
@@ -292,10 +292,10 @@ impl GpuCallbacks {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn notify_removed(&self) {
         self.lost.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         if let Some(cache) = self.pipelines.upgrade() {
             cache.evict();
         }
-        rune_render::evict_image_uploader_by_key(self.image_uploader_key);
         let latches = self.terminal.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for latch in latches {
             let _ = latch.record_failure(
@@ -387,10 +387,10 @@ fn install_lost_callback(
         // Before anything reads it: a lost device's surface can't be configured, and wgpu
         // reports that failure nowhere (`is_lost`).
         lost_by_callback.store(true, Ordering::Release);
+        rune_render::evict_image_uploader_by_key(image_uploader_key);
         if let Some(cache) = pipelines.upgrade() {
             cache.evict();
         }
-        rune_render::evict_image_uploader_by_key(image_uploader_key);
         let destroyed = matches!(reason, wgpu::DeviceLostReason::Destroyed);
         let intentional_drop = destroyed && clean_drop.load(Ordering::Acquire);
         if !intentional_drop {

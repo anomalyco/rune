@@ -225,6 +225,15 @@ impl GpuResidentSlot {
         !in_flight_devices.into_iter().any(has_live_uploader)
     }
 
+    /// Whether an upload for `(device_key, generation)` is already queued or running.
+    pub(crate) fn is_in_flight(&self, device_key: u64, generation: u64) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .in_flight
+            .iter()
+            .any(|&(k, g)| k == device_key && g == generation)
+    }
+
     /// Marks `(device_key, generation)` in flight if not already resident or uploading.
     pub(crate) fn try_begin_upload(&self, device_key: u64, generation: u64) -> bool {
         let (started, dead) = {
@@ -503,10 +512,28 @@ pub(crate) fn dispatch_gpu_upload(state: &Arc<State>, target_device: Option<u64>
     let Some(Ok(slot)) = state.decoded.get() else {
         return false;
     };
+    let uploaders = live_uploaders(target_device);
+    if uploaders.is_empty() {
+        return false;
+    }
+    let generation = state.pixels.inner.generation.load(Ordering::Acquire);
+    let mut any_active = false;
+    let mut pending_uploaders = Vec::new();
+    for uploader in uploaders {
+        let key = uploader.device_key();
+        if state.gpu.is_resident_on(key) || state.gpu.is_in_flight(key, generation) {
+            any_active = true;
+        } else {
+            pending_uploaders.push(uploader);
+        }
+    }
+    if pending_uploaders.is_empty() {
+        return any_active;
+    }
     let (decoded, gpu_only) = match slot {
         DecodedSlot::Retained(decoded) => {
             if decoded.motion.is_some() || !decoded.is_non_empty() {
-                return false;
+                return any_active;
             }
             (Arc::clone(decoded), None)
         }
@@ -517,17 +544,11 @@ pub(crate) fn dispatch_gpu_upload(state: &Arc<State>, target_device: Option<u64>
             _ => {
                 state.gpu.note_pending_reload(target_device);
                 handle.request_reload();
-                return false;
+                return any_active;
             }
         },
     };
-    let generation = state.pixels.inner.generation.load(Ordering::Acquire);
-    let uploaders = live_uploaders(target_device);
-    if uploaders.is_empty() {
-        return false;
-    }
-    let mut any_active = false;
-    for uploader in uploaders {
+    for uploader in pending_uploaders {
         let key = uploader.device_key();
         if state.gpu.is_resident_on(key) {
             any_active = true;

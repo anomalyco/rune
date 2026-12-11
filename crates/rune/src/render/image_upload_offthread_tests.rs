@@ -2,7 +2,7 @@
 //! offload, `Image::warm()` / `Image::is_resident()`, never-half-written publication, scroll-back
 //! re-show, and zero-rewrite shelf growth (#6107).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -468,4 +468,87 @@ fn device_loss_invalidates_residency_and_cpu_painter_matches_gpu() {
         !img.is_resident_on(key),
         "device loss must immediately clear Image::is_resident"
     );
+}
+
+/// Second `warm()` on an already-resident `with_gpu_only(true)` image is a no-op that keeps
+/// `decoded_bytes() == 0`, and `CpuPainter` reloads and paints the same `with_gpu_only(true)`
+/// standalone image with exact pixel parity against the GPU.
+#[test]
+fn second_warm_keeps_gpu_only_zero_ram_and_cpu_painter_matches_gpu() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let key = gpu.device_key().as_u64();
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w = Arc::clone(&wakes);
+    let cache = ImageCache::new(Arc::new(move || {
+        w.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let color = [180u8, 70, 220, 255];
+    let png = encode_solid_png(300, 200, color);
+    let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([300, 200]));
+    assert!(
+        wait_until(Duration::from_secs(5), || wakes.load(Ordering::Acquire) >= 1),
+        "initial decode must fire cache waker"
+    );
+
+    let wakes_after_decode = wakes.load(Ordering::Acquire);
+    img.warm();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            img.is_resident_on(key)
+                && img.decoded_bytes() == 0
+                && wakes.load(Ordering::Acquire) > wakes_after_decode
+        }),
+        "warmed gpu_only image must become resident, release CPU RAM, and wake"
+    );
+
+    // Second warm() must not reload discarded CPU pixels or trigger a reload wake.
+    let wakes_after_warm = wakes.load(Ordering::Acquire);
+    img.warm();
+    assert!(img.is_resident_on(key));
+    assert_eq!(
+        img.decoded_bytes(),
+        0,
+        "second warm() on resident gpu_only image must keep decoded_bytes == 0"
+    );
+    assert_eq!(wakes.load(Ordering::Acquire), wakes_after_warm);
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut rt = Runtime::new(
+        img.clone(),
+        |img, _| el().size(64.0, 64.0).fill(Color::BLACK).pixels(img.pixels()),
+        (64.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    let target = Offscreen::with_format(&gpu.device, 64, 64, OFFSCREEN_FORMAT);
+
+    rt.frame(0.0);
+    renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
+    let gpu_out = target.read(&gpu.device);
+    let gpu_rgba = pixel_at(&gpu_out, 64, 32, 32);
+    assert_rgb_near(gpu_rgba, color, "GPU gpu_only standalone readback");
+    assert_eq!(img.decoded_bytes(), 0);
+
+    // CpuPainter falls back to read_page_rgba(), triggers async reload, and then paints exact pixels.
+    let mut painter = cpu_boot::CpuPainter::new(1);
+    let mut cpu_bgra = vec![0u8; 64 * 64 * 4];
+    let scene1 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4])
+        .srgb_blend(true);
+    painter
+        .paint(&scene1, &mut cpu_boot::Target::new(&mut cpu_bgra, 64, 64))
+        .expect("CpuPainter triggers gpu_only standalone reload");
+    assert!(
+        wait_until(Duration::from_secs(5), || img.decoded_bytes() > 0),
+        "CpuPainter read_page_rgba() must reload released gpu_only standalone image"
+    );
+    let scene2 = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (64, 64), [0.0; 4])
+        .srgb_blend(true);
+    painter
+        .paint(&scene2, &mut cpu_boot::Target::new(&mut cpu_bgra, 64, 64))
+        .expect("CpuPainter paints reloaded gpu_only standalone image");
+    let at = (32 * 64 + 32) * 4;
+    let cpu_rgba = [cpu_bgra[at + 2], cpu_bgra[at + 1], cpu_bgra[at], cpu_bgra[at + 3]];
+    assert_rgb_near(cpu_rgba, gpu_rgba, "CpuPainter gpu_only standalone parity with GPU");
 }

@@ -307,23 +307,40 @@ impl ImageAtlas {
             None => g.get_any_live_handle(generation).is_some(),
         });
         if let Some(dispatch) = block_dispatch {
-            if !pre_uploaded
+            let mut block_pre_uploaded = pre_uploaded;
+            if !block_pre_uploaded
                 && self.backing == Backing::Gpu
                 && let Some(device_key) = self.gpu_device_key
                 && crate::gpu_upload::has_live_uploader(device_key)
                 && !self.has_uploaded_block_sibling(pixels.id, generation)
+                && crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
             {
-                let _queued = crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
-                return None;
+                if pixels
+                    .gpu_slot()
+                    .is_some_and(|g| g.get_handle(device_key, generation).is_some())
+                {
+                    block_pre_uploaded = true;
+                } else {
+                    return None;
+                }
             }
             return match dispatch {
                 BlockDispatch::Retained(decoded) => {
                     let blocks = decoded.blocks.as_deref().unwrap();
                     self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
                 }
-                BlockDispatch::GpuOnly(handle, decoded, bmeta) => {
-                    self.place_block_gpu_only(pixels, drawn, filter, limit, generation, data, &handle, decoded.as_ref(), bmeta)
-                }
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => self.place_block_gpu_only(
+                    pixels,
+                    drawn,
+                    filter,
+                    limit,
+                    generation,
+                    data,
+                    &handle,
+                    decoded.as_ref(),
+                    bmeta,
+                    block_pre_uploaded,
+                ),
             };
         }
         // Standalone per-image multi-mip RGBA8 placement for decoded still images above the
@@ -357,14 +374,8 @@ impl ImageAtlas {
                 StandaloneDispatch::Retained(decoded) => {
                     let base_size = decoded.size()?;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
-                    if !pre_uploaded
-                        && self.backing == Backing::Gpu
-                        && let Some(device_key) = self.gpu_device_key
-                        && crate::gpu_upload::has_live_uploader(device_key)
-                        && !self.has_uploaded_standalone_sibling(pixels.id, generation)
-                    {
-                        let _queued =
-                            crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(
@@ -378,20 +389,14 @@ impl ImageAtlas {
                         generation,
                         decoded.gamut,
                         Some(data),
-                        pre_uploaded,
+                        pre,
                     )
                 }
                 StandaloneDispatch::GpuOnly(handle, Some(decoded)) => {
                     let base_size = handle.meta.size;
                     let (lv, mw, mh) = decoded.mips.pick_level(drawn, filter, limit);
-                    if !pre_uploaded
-                        && self.backing == Backing::Gpu
-                        && let Some(device_key) = self.gpu_device_key
-                        && crate::gpu_upload::has_live_uploader(device_key)
-                        && !self.has_uploaded_standalone_sibling(pixels.id, generation)
-                    {
-                        let _queued =
-                            crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key);
+                    let mut pre = pre_uploaded;
+                    if self.defer_standalone_upload(pixels, generation, &mut pre) {
                         return None;
                     }
                     self.place_standalone_image(
@@ -405,7 +410,7 @@ impl ImageAtlas {
                         generation,
                         decoded.gamut,
                         Some(data),
-                        pre_uploaded,
+                        pre,
                     )
                 }
                 StandaloneDispatch::GpuOnly(handle, None) => self.place_standalone_gpu_only(

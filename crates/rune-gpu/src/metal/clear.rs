@@ -573,16 +573,30 @@ pub(super) fn encode_generate_mipmaps(
 pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows: u32) -> bool {
     static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
     let (Some(src_raw), Some(dst_raw)) = (&src.raw, &dst.raw) else { return false };
+    let src_mtl = src_raw.pixelFormat();
+    let dst_mtl = dst_raw.pixelFormat();
     if !src.is_shared()
         || !dst.is_shared()
         || src.dimension != wgpu::TextureDimension::D2
         || dst.dimension != wgpu::TextureDimension::D2
+        || src.sample_count != 1
+        || dst.sample_count != 1
         || src.format != dst.format
+        || src.mtl_format != dst.mtl_format
+        || src_mtl != dst_mtl
+        || src_mtl != src.mtl_format
+        || super::format::compact_format_of_mtl(src_mtl).is_some()
         || src.format.block_dimensions() != (1, 1)
     {
         return false;
     }
-    let Some(block) = texture_block_copy_size(dst) else { return false };
+    let (Some(src_block), Some(dst_block)) = (texture_block_copy_size(src), texture_block_copy_size(dst)) else {
+        return false;
+    };
+    if src_block != dst_block {
+        return false;
+    }
+    let block = dst_block;
     let width = src_raw.width().min(dst_raw.width());
     let copy_h = (rows as usize).min(src_raw.height()).min(dst_raw.height());
     let dst_h = dst_raw.height();

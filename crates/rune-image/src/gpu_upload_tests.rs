@@ -9,7 +9,7 @@ use crate::gpu_upload::{
     GpuImageUploader, GpuResidentSlot, GpuUploadPayload, STANDALONE_IMAGE_THRESHOLD,
     register_gpu_uploader, unregister_gpu_uploader,
 };
-use crate::pixels::{Backing, ImageAtlas};
+use crate::pixels::{Backing, ImageAtlas, Pixels};
 use crate::{ImageCache, ImageLimits, take_sub_mip_builds_on_current_thread};
 
 struct MockUploader {
@@ -227,4 +227,85 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
         .expect("resident standalone image places immediately");
     assert_eq!(placed.rect, [0, 0, 300, 200]);
     assert!(atlas.page_gpu_handle(placed.page, DEV_KEY).is_some());
+}
+
+#[test]
+fn rgba_into_without_image_state_falls_back_to_sync_placement() {
+    const DEV_KEY: u64 = 0x7000_0003;
+    let (_uploader, _rx) = MockUploader::new(DEV_KEY);
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        wake_tx.send(()).ok();
+    }));
+
+    let target = Pixels::new();
+    cache.rgba_into(&target, 300, 200, [140, 80, 210, 255].repeat(300 * 200));
+    while target.size() != (300, 200) {
+        wake_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rgba_into must finish decoding");
+    }
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    atlas.set_gpu_device_key(Some(DEV_KEY));
+
+    // Off-thread enqueue returns false (no owning Image state), so place() must fall back cleanly
+    // to synchronous standalone placement instead of returning None and drawing blank.
+    let placed = atlas
+        .place(&target, [300.0, 200.0])
+        .expect("rgba_into standalone pixels must fall back to sync placement");
+    assert_eq!(placed.rect, [0, 0, 300, 200]);
+    assert!(atlas.pages[placed.page].standalone_meta().is_some());
+    assert!(atlas.take_standalone_upload(placed.page).is_some());
+}
+
+#[test]
+fn second_warm_on_resident_gpu_only_image_does_not_reload_cpu_pixels() {
+    const DEV_KEY: u64 = 0x7000_0004;
+    let (uploader, rx) = MockUploader::new(DEV_KEY);
+    let (wake_tx, wake_rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        wake_tx.send(()).ok();
+    }));
+    let png = {
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 300, 200);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().unwrap();
+        writer
+            .write_image_data(&[70, 140, 210, 255].repeat(300 * 200))
+            .unwrap();
+        drop(writer);
+        out
+    };
+    let img = cache.load_with_limits(png, ImageLimits::new().with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([300, 200]));
+    wake_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("initial decode wake");
+
+    img.warm();
+    rx.recv_timeout(Duration::from_secs(2))
+        .expect("first warm enqueues payload");
+    let payloads = uploader.take_payloads();
+    assert_eq!(payloads.len(), 1);
+    let _slot = payloads[0].publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(11u32));
+    assert!(img.is_resident_on(DEV_KEY));
+    assert_eq!(img.decoded_bytes(), 0);
+    wake_rx.try_recv().expect("publish fires wake");
+
+    // Second warm() on an already-resident gpu_only image must be a zero-reload no-op.
+    img.warm();
+    assert!(uploader.take_payloads().is_empty());
+    assert_eq!(
+        img.decoded_bytes(),
+        0,
+        "second warm() must never reload discarded gpu_only CPU pixels"
+    );
+    assert!(
+        wake_rx.try_recv().is_err(),
+        "second warm() on resident image must not trigger reload wakes"
+    );
 }

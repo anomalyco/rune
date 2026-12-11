@@ -160,10 +160,11 @@ impl Renderer {
         images: &mut ImageAtlas,
         index: usize,
         meta: StandalonePageMeta,
-        uploader_key: Option<u64>,
+        #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
         dropped_or_replaced: &mut bool,
     ) {
         let key = (meta.source_id, meta.mip_level, meta.generation);
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dev_key) = uploader_key
             && let Some(handle) = images.page_gpu_handle(index, dev_key)
             && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()
@@ -340,7 +341,7 @@ impl Renderer {
         images: &mut ImageAtlas,
         index: usize,
         meta: BlockPageMeta,
-        uploader_key: Option<u64>,
+        #[cfg(not(target_arch = "wasm32"))] uploader_key: Option<u64>,
         dropped_or_replaced: &mut bool,
     ) {
         let (bw, bh) = meta.format.block_dimensions();
@@ -368,6 +369,7 @@ impl Renderer {
 
         let key = (meta.source_id, meta.mip_level, meta.generation);
 
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(dev_key) = uploader_key
             && let Some(handle) = images.page_gpu_handle(index, dev_key)
             && let Ok(uploaded) = handle.downcast::<crate::upload::worker::UploadedImageTexture>()

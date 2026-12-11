@@ -73,7 +73,7 @@ pub(crate) fn note_texture_write() {
     });
 }
 
-#[cfg(any(test, feature = "test-hooks"))]
+#[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) fn note_texture_adopted() {
     THREAD_COUNTERS.with(|c| {
@@ -133,7 +133,7 @@ pub(super) fn lookup_half_write_hook(
 
 /// Completed multi-mip GPU texture published atomically by [`ImageUploadWorker`] into an image's
 /// [`rune_image::GpuResidentSlot`].
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct UploadedImageTexture {
     pub(crate) texture: wgpu::Texture,
     pub(crate) device_key: u64,
@@ -188,10 +188,19 @@ static WORKER_REGISTRY: Mutex<Vec<(Option<DeviceId>, Weak<ImageUploadWorker>)>> 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn for_device(device: &wgpu::Device, fallback_key: u64) -> Option<Arc<ImageUploadWorker>> {
     let id = DeviceId::of(device);
-    let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-    let mut found = None;
-    reg.retain(|(entry_id, weak)| {
-        if let Some(worker) = weak.upgrade() && worker.is_live() {
+    let (found, pruned) = {
+        let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        let mut pruned = Vec::new();
+        reg.retain(|(entry_id, weak)| {
+            let Some(worker) = weak.upgrade() else {
+                return false;
+            };
+            if !worker.is_live() {
+                worker.alive.store(false, Ordering::Release);
+                pruned.push(worker);
+                return false;
+            }
             let matched = match (id, *entry_id) {
                 (Some(a), Some(b)) => a == b,
                 _ => worker.device_key == fallback_key,
@@ -200,10 +209,12 @@ pub(crate) fn for_device(device: &wgpu::Device, fallback_key: u64) -> Option<Arc
                 found = Some(worker);
             }
             true
-        } else {
-            false
-        }
-    });
+        });
+        (found, pruned)
+    };
+    for dead in pruned {
+        dead.evict_without_join();
+    }
     found
 }
 
@@ -211,24 +222,24 @@ pub(crate) fn for_device(device: &wgpu::Device, fallback_key: u64) -> Option<Arc
 /// device loss or removal so no further uploads start and dead GPU texture handles drop immediately).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn evict_image_uploader_by_key(device_key: u64) {
-    let worker = {
+    let evicted = {
         let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
-        let mut found = None;
+        let mut evicted = Vec::new();
         reg.retain(|(_, weak)| {
-            if let Some(w) = weak.upgrade() {
-                if w.device_key == device_key {
-                    found = Some(w);
-                    false
-                } else {
-                    w.is_live()
-                }
-            } else {
+            let Some(w) = weak.upgrade() else {
+                return false;
+            };
+            if w.device_key == device_key || !w.is_live() {
+                w.alive.store(false, Ordering::Release);
+                evicted.push(w);
                 false
+            } else {
+                true
             }
         });
-        found
+        evicted
     };
-    if let Some(worker) = worker {
+    for worker in evicted {
         worker.evict_without_join();
     }
 }
@@ -357,14 +368,30 @@ impl ImageUploadWorker {
 
     fn shutdown_and_join(&self) {
         self.evict_without_join();
-        {
+        let pruned = {
             let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pruned = Vec::new();
             reg.retain(|(entry_id, weak)| {
-                (self.device_id.is_none() || *entry_id != self.device_id)
-                    && weak
-                        .upgrade()
-                        .is_some_and(|w| w.device_key != self.device_key && w.is_live())
+                let Some(w) = weak.upgrade() else {
+                    return false;
+                };
+                let drop_entry = (self.device_id.is_some() && *entry_id == self.device_id)
+                    || w.device_key == self.device_key
+                    || !w.is_live();
+                if drop_entry {
+                    w.alive.store(false, Ordering::Release);
+                    if w.device_key != self.device_key {
+                        pruned.push(w);
+                    }
+                    false
+                } else {
+                    true
+                }
             });
+            pruned
+        };
+        for dead in pruned {
+            dead.evict_without_join();
         }
         let dropped_gpu = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -374,6 +401,13 @@ impl ImageUploadWorker {
             st.gpu.take()
         };
         drop(dropped_gpu);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for ImageUploadWorker {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
     }
 }
 
@@ -388,7 +422,11 @@ impl GpuImageUploader for ImageUploadWorker {
     }
 
     fn is_live(&self) -> bool {
-        self.alive.load(Ordering::Acquire) && !self.lost.load(Ordering::Acquire)
+        if self.lost.load(Ordering::Acquire) {
+            self.alive.store(false, Ordering::Release);
+            return false;
+        }
+        self.alive.load(Ordering::Acquire)
     }
 
     fn enqueue(&self, payload: GpuUploadPayload) -> bool {
@@ -410,7 +448,8 @@ impl GpuImageUploader for ImageUploadWorker {
             }
             st.queue.push_back(payload);
             let max_workers = MAX_UPLOAD_WORKERS
-                .min(std::thread::available_parallelism().map_or(1, |n| n.get()));
+                .min(std::thread::available_parallelism().map_or(1, |n| n.get()))
+                .max(1);
             if st.active_workers < max_workers {
                 st.active_workers += 1;
                 true
@@ -423,15 +462,23 @@ impl GpuImageUploader for ImageUploadWorker {
         }
         let spawn_worker = Arc::clone(&worker);
         if rune_core::task::spawn("rune-image-gpu", move || worker_loop(spawn_worker)).is_err() {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_workers = st.active_workers.saturating_sub(1);
-            let still_has_worker = st.active_workers > 0;
-            if !still_has_worker {
-                let popped = st.queue.pop_back();
-                drop(popped);
+            let orphaned = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    self.done_cvar.notify_all();
+                    std::mem::take(&mut st.queue)
+                } else {
+                    VecDeque::new()
+                }
+            };
+            if !orphaned.is_empty() {
+                for p in orphaned {
+                    p.cancel(self.device_key);
+                }
+                return false;
             }
-            self.done_cvar.notify_all();
-            return still_has_worker;
+            return true;
         }
         true
     }
@@ -441,34 +488,52 @@ impl GpuImageUploader for ImageUploadWorker {
 fn worker_loop(worker: Arc<ImageUploadWorker>) {
     struct ActiveGuard {
         worker: Arc<ImageUploadWorker>,
+        released: bool,
     }
-    impl Drop for ActiveGuard {
-        fn drop(&mut self) {
-            let mut st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.active_workers = st.active_workers.saturating_sub(1);
-            if st.active_workers == 0 {
-                self.worker.done_cvar.notify_all();
+    impl ActiveGuard {
+        fn release_locked(&mut self, st: &mut WorkerState) {
+            if !self.released {
+                self.released = true;
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    self.worker.done_cvar.notify_all();
+                }
             }
         }
     }
-    let _active = ActiveGuard { worker: Arc::clone(&worker) };
-    let gpu = {
-        let st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+    impl Drop for ActiveGuard {
+        fn drop(&mut self) {
+            if !self.released {
+                let mut st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+                self.release_locked(&mut st);
+            }
+        }
+    }
+    let mut active = ActiveGuard {
+        worker: Arc::clone(&worker),
+        released: false,
+    };
+    let (device, queue) = {
+        let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.closed || !worker.is_live() {
+            active.release_locked(&mut st);
             return;
         }
-        st.gpu.clone()
-    };
-    let Some((device, queue)) = gpu else {
-        return;
+        let Some((device, queue)) = st.gpu.clone() else {
+            active.release_locked(&mut st);
+            return;
+        };
+        (device, queue)
     };
     loop {
         let payload = {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !worker.is_live() {
+                active.release_locked(&mut st);
                 return;
             }
             let Some(job) = st.queue.pop_front() else {
+                active.release_locked(&mut st);
                 return;
             };
             job
@@ -527,16 +592,37 @@ impl ImageUploadGuard {
             }),
             done_cvar: Condvar::new(),
         });
-        {
+        let (registered, pruned) = {
             let mut reg = WORKER_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pruned = Vec::new();
             reg.retain(|(id, w)| {
-                (device_id.is_none() || *id != device_id)
-                    && w.upgrade().is_some_and(|u| u.is_live())
+                let Some(u) = w.upgrade() else {
+                    return false;
+                };
+                if (device_id.is_some() && *id == device_id) || !u.is_live() {
+                    u.alive.store(false, Ordering::Release);
+                    pruned.push(u);
+                    false
+                } else {
+                    true
+                }
             });
-            reg.push((device_id, Arc::downgrade(&worker)));
+            if worker.lost.load(Ordering::Acquire) {
+                worker.alive.store(false, Ordering::Release);
+                worker.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+                (false, pruned)
+            } else {
+                reg.push((device_id, Arc::downgrade(&worker)));
+                (true, pruned)
+            }
+        };
+        for dead in pruned {
+            dead.evict_without_join();
         }
-        let uploader_weak = Arc::downgrade(&worker) as Weak<dyn GpuImageUploader>;
-        rune_image::register_gpu_uploader(uploader_weak);
+        if registered {
+            let uploader_weak = Arc::downgrade(&worker) as Weak<dyn GpuImageUploader>;
+            rune_image::register_gpu_uploader(uploader_weak);
+        }
         Self { worker }
     }
 

@@ -194,6 +194,9 @@ impl Image {
     /// failed decodes.
     pub fn warm(&self) {
         self.0.gpu.mark_warm_requested();
+        if self.is_resident() {
+            return;
+        }
         if self.0.decoded.get().is_some() {
             let _queued = crate::gpu_upload::dispatch_gpu_upload(&self.0, None);
         }

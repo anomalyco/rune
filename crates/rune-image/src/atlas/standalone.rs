@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use super::{Held, ImageAtlas, ImagePage, Placed};
+use super::{Backing, Held, ImageAtlas, ImagePage, Placed};
 use crate::gpu_upload::{GpuImageHandle, StandalonePageMeta};
 use crate::pixels::{FrameData, Pixels};
 use crate::place::ImageFilter;
@@ -74,6 +74,44 @@ impl ImageAtlas {
                 && p.standalone_meta()
                     .is_some_and(|m| m.source_id == source_id && m.generation == generation)
         })
+    }
+
+    /// Defers a non-resident standalone image upload to a live off-UI-thread worker when possible.
+    ///
+    /// Returns `true` when the upload was queued (or is already in flight) so placement should
+    /// return `None` until the worker publishes. Returns `false` when off-thread dispatch cannot
+    /// run (for example `ImageCache::rgba_into(Pixels::new(), ...)` without an owning `Image`
+    /// state, or no live uploader) so placement falls back cleanly to synchronous standalone
+    /// placement instead of drawing blank. If the worker published concurrently, flips
+    /// `*pre_uploaded = true` and returns `false` so this frame adopts immediately.
+    pub(super) fn defer_standalone_upload(
+        &self,
+        pixels: &Pixels,
+        generation: u64,
+        pre_uploaded: &mut bool,
+    ) -> bool {
+        if *pre_uploaded
+            || self.backing != Backing::Gpu
+            || self.has_uploaded_standalone_sibling(pixels.id, generation)
+        {
+            return false;
+        }
+        let Some(device_key) = self.gpu_device_key else {
+            return false;
+        };
+        if !crate::gpu_upload::has_live_uploader(device_key)
+            || !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key)
+        {
+            return false;
+        }
+        if pixels
+            .gpu_slot()
+            .is_some_and(|g| g.get_handle(device_key, generation).is_some())
+        {
+            *pre_uploaded = true;
+            return false;
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
