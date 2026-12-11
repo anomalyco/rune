@@ -196,6 +196,11 @@ impl RuntimeCore {
         if url.is_empty() || !self.host.set_current_url(Some(url)) {
             return false;
         }
+        if self.host.syncs_live_page_url
+            && crate::platform::web_history::live_page_url().as_deref() == Some(url)
+        {
+            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+        }
         self.commit.dirty = true;
         if app.has_on_url_change() {
             let (mut one, stall) = self.begin_update(app);

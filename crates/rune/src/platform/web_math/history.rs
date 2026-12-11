@@ -172,6 +172,152 @@ pub(crate) fn resolve_same_origin(base: Option<&str>, target: &str) -> Result<St
     Ok(format!("{scheme}://{authority}{combined}{target_suffix}"))
 }
 
+thread_local! {
+    static LIVE_PAGE_URL_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LIVE_PAGE_URL: std::cell::RefCell<Option<std::rc::Rc<str>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Monotonic generation of the thread-local live browser page URL cell.
+#[inline]
+pub(crate) fn live_page_url_gen() -> u64 {
+    LIVE_PAGE_URL_GEN.get()
+}
+
+/// Cheap `Rc<str>` clone of the thread-local live browser page URL cell, if seeded.
+pub(crate) fn live_page_url() -> Option<std::rc::Rc<str>> {
+    LIVE_PAGE_URL.with_borrow(Clone::clone)
+}
+
+/// Updates the shared live browser page URL cell synchronously (normalizing empty strings to
+/// `None`) and returns the stored `Rc<str>` when non-empty.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn set_live_page_url(url: Option<&str>) -> Option<std::rc::Rc<str>> {
+    let clean = url.filter(|u| !u.is_empty());
+    LIVE_PAGE_URL.with_borrow_mut(|slot| {
+        if slot.as_deref() == clean {
+            return slot.clone();
+        }
+        *slot = clean.map(std::rc::Rc::from);
+        LIVE_PAGE_URL_GEN.set(LIVE_PAGE_URL_GEN.get().wrapping_add(1));
+        slot.clone()
+    })
+}
+
+/// Clears the shared live browser page URL cell on web event-loop exit or test cleanup.
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) fn clear_live_page_url() {
+    LIVE_PAGE_URL.with_borrow_mut(|slot| {
+        if slot.take().is_some() {
+            LIVE_PAGE_URL_GEN.set(LIVE_PAGE_URL_GEN.get().wrapping_add(1));
+        }
+    });
+}
+
+/// Result of attempting to synchronize one live web host (`Running` primary or sibling island) to
+/// a programmatic URL change.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UrlSyncOutcome {
+    /// Host is currently borrowed (reentrant call inside a handler); caller must schedule a
+    /// deferred flush once the borrow unwinds.
+    Deferred,
+    /// Host was reached and synchronized (or was already up to date).
+    Synced,
+    /// Host was dropped/unmounted and should be pruned from the registry.
+    Gone,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+type UrlSyncFn = std::rc::Rc<dyn Fn(&str) -> UrlSyncOutcome>;
+
+/// Multi-host programmatic URL sync registry shared across the primary web app and every mounted
+/// sibling island.
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct UrlSyncHub {
+    next_id: u64,
+    hosts: Vec<(u64, UrlSyncFn)>,
+    pending_url: Option<std::rc::Rc<str>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl UrlSyncHub {
+    /// Registers a live host sync hook and returns its registration ID for removal on drop.
+    pub(crate) fn register(
+        &mut self,
+        sync: impl Fn(&str) -> UrlSyncOutcome + 'static,
+    ) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = self.next_id;
+        self.hosts.push((id, std::rc::Rc::new(sync)));
+        id
+    }
+
+    /// Removes a host sync hook when its `LocationWatch` drops.
+    pub(crate) fn unregister(&mut self, id: u64) {
+        self.hosts.retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    /// Clears all host registrations and any pending deferred URL on event-loop teardown.
+    pub(crate) fn clear(&mut self) {
+        self.hosts.clear();
+        self.pending_url = None;
+    }
+
+    /// Updates the shared live page URL cell synchronously and fans out `url` to every registered
+    /// host without holding `hub` borrowed across callbacks. Returns `true` when any host was
+    /// currently borrowed (`Deferred`) and needs a follow-up wake.
+    pub(crate) fn dispatch_cell(hub: &std::cell::RefCell<Self>, url: &str) -> bool {
+        let Some(url_rc) = set_live_page_url(Some(url)) else {
+            return false;
+        };
+        Self::notify_cell(hub, url_rc)
+    }
+
+    /// Updates the shared live page URL cell and latches a deferred sync wake when a location
+    /// callback arrived while its `Running` cell was already borrowed.
+    pub(crate) fn defer_cell(hub: &std::cell::RefCell<Self>, url: &str) -> bool {
+        let Some(url_rc) = set_live_page_url(Some(url)) else {
+            return false;
+        };
+        hub.borrow_mut().pending_url = Some(url_rc);
+        true
+    }
+
+    /// Flushes any deferred URL synchronization using the latest live URL so an older deferred
+    /// wake can never regress a newer navigation. Returns `true` if a host is still borrowed.
+    pub(crate) fn flush_cell(hub: &std::cell::RefCell<Self>) -> bool {
+        let Some(pending) = hub.borrow_mut().pending_url.take() else {
+            return false;
+        };
+        let target = live_page_url().unwrap_or(pending);
+        Self::notify_cell(hub, target)
+    }
+
+    fn notify_cell(hub: &std::cell::RefCell<Self>, url_rc: std::rc::Rc<str>) -> bool {
+        let snapshot = hub.borrow().hosts.clone();
+        let mut gone = Vec::new();
+        let mut deferred = false;
+        for (id, sync) in snapshot {
+            match sync(url_rc.as_ref()) {
+                UrlSyncOutcome::Deferred => deferred = true,
+                UrlSyncOutcome::Synced => {}
+                UrlSyncOutcome::Gone => gone.push(id),
+            }
+        }
+        let mut h = hub.borrow_mut();
+        if !gone.is_empty() {
+            h.hosts.retain(|(id, _)| !gone.contains(id));
+        }
+        if deferred {
+            h.pending_url = Some(live_page_url().unwrap_or(url_rc));
+        } else if live_page_url().as_deref() == Some(url_rc.as_ref()) {
+            h.pending_url = None;
+        }
+        deferred
+    }
+}
+
 #[cfg(test)]
 #[path = "history_tests.rs"]
 mod tests;

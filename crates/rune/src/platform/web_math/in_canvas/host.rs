@@ -547,6 +547,22 @@ impl InCanvasManager {
         }
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn sync_programmatic_url(&mut self, href: &str) -> bool {
+        let mut changed = false;
+        for slot in self.slots.iter_mut().flatten() {
+            if let Some(rt) = slot.rt_mut()
+                && rt.sync_programmatic_url(href)
+            {
+                changed = true;
+            }
+        }
+        if changed && self.has_visible() {
+            self.dirty_composite = true;
+        }
+        changed
+    }
+
     /// Updates browser tab/canvas focus. Returns whether the primary canvas should change focus.
     pub(crate) fn set_host_focused(&mut self, focused: bool) -> bool {
         self.host_focused = focused;

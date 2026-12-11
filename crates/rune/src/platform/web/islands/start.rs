@@ -247,8 +247,9 @@ impl IslandManager {
                 live_wake,
             );
             if let Some(href) = super::super::current_url() {
-                app.rt_mut().set_current_url(Some(&href));
+                crate::platform::web_history::set_live_page_url(Some(&href));
             }
+            app.rt_mut().enable_live_page_url();
             let frame_reports = crate::frame::encoded::FrameReports::with_observability(
                 on_frame_encoded,
                 observability.wants_stages(),

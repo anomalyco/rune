@@ -9,7 +9,7 @@ pub(crate) mod draw_mode;
 pub(crate) mod focus_policy;
 pub(crate) mod gpu_recovery;
 pub(crate) mod handover_machine;
-pub(crate) mod history;
+pub(crate) use super::web_history as history;
 pub(crate) mod in_canvas;
 pub(crate) mod islands;
 pub(crate) mod lifecycle;

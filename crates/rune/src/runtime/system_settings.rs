@@ -253,6 +253,14 @@ impl window_requests::HostState {
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
     }
+
+    pub(in crate::runtime) fn set_current_url_rc(&mut self, url: Option<Rc<str>>) -> bool {
+        let clean = url.filter(|u| !u.is_empty());
+        if self.current_url.as_deref() == clean.as_deref() { return false; }
+        self.current_url = clean;
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
 }
 
 impl RuntimeCore {
@@ -349,6 +357,55 @@ impl RuntimeCore {
         /// it (`false`), as [`crate::system_scroller_jumps`] reports. Native macOS windows set it from
         /// `AppleScrollerPagingBehavior`; headless runs default to paging. A change re-runs the view.
         pub fn set_system_scroller_jumps(jumps: bool);
+    }
+
+    /// Opts this live web runtime into mirroring the shared thread-local live page URL cell and
+    /// immediately seeds `current_url` from it when present.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn enable_live_page_url(&mut self) {
+        self.host.syncs_live_page_url = true;
+        self.host.live_url_gen = crate::platform::web_history::live_page_url_gen().wrapping_sub(1);
+        self.sync_live_page_url();
+    }
+
+    /// Synchronizes `host.current_url` from the shared live browser page URL cell when a
+    /// programmatic `web::push_url` / `web::replace_url` (including reentrant calls inside a
+    /// handler while `Running` is borrowed) advanced the thread-local generation.
+    #[inline]
+    pub(crate) fn sync_live_page_url(&mut self) -> bool {
+        if !self.host.syncs_live_page_url {
+            return false;
+        }
+        let url_gen = crate::platform::web_history::live_page_url_gen();
+        if self.host.live_url_gen == url_gen {
+            return false;
+        }
+        self.host.live_url_gen = url_gen;
+        let Some(live) = crate::platform::web_history::live_page_url() else {
+            return false;
+        };
+        if self.host.set_current_url_rc(Some(live)) {
+            self.commit.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    /// Synchronizes `host.current_url` to a programmatic URL update (`href`) and advances
+    /// `live_url_gen` when `href` matches the shared live URL cell. Returns `true` when
+    /// `current_url` changed.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn sync_programmatic_url(&mut self, href: &str) -> bool {
+        let changed = self.host.set_current_url(Some(href));
+        if self.host.syncs_live_page_url
+            && crate::platform::web_history::live_page_url().as_deref() == Some(href)
+        {
+            self.host.live_url_gen = crate::platform::web_history::live_page_url_gen();
+        }
+        if changed {
+            self.commit.dirty = true;
+        }
+        changed
     }
 
     core_host_settings! { @dirty_bool

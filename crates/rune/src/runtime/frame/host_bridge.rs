@@ -85,7 +85,7 @@ impl RuntimeCore {
             if link.same_tab && result.is_ok() && self.host.open_urls_natively
                 && let Some(href) = crate::platform::web::current_url()
             {
-                self.set_current_url(Some(&href));
+                self.sync_programmatic_url(&href);
             }
             if let Some(f) = link.opened.as_ref().and_then(crate::open_url::Opened::take) {
                 self.url_opened(f, result);
@@ -102,7 +102,7 @@ impl RuntimeCore {
         }
         for req in requests {
             if !self.host.open_urls_natively {
-                if let Ok(resolved) = crate::platform::web_math::history::resolve_same_origin(
+                if let Ok(resolved) = crate::platform::web_history::resolve_same_origin(
                     self.host.current_url(),
                     &req.url,
                 ) {
@@ -122,7 +122,7 @@ impl RuntimeCore {
                 };
                 match res {
                     Ok(resolved) => {
-                        self.set_current_url(Some(&resolved));
+                        self.sync_programmatic_url(&resolved);
                     }
                     Err(err) => {
                         eprintln!("{}", crate::open_url::format_failure_log(&req.url, false, &err));

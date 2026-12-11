@@ -84,6 +84,11 @@ pub(crate) struct HostState {
     /// startup and kept in sync across `popstate`, `hashchange`, `Tx::push_url`, and
     /// `Tx::replace_url`.
     pub(in crate::runtime) current_url: Option<Rc<str>>,
+    /// Whether this live web runtime mirrors the shared thread-local live page URL cell so
+    /// reentrant `web::push_url` / `web::replace_url` calls update `Cx::current_url` immediately.
+    pub(in crate::runtime) syncs_live_page_url: bool,
+    /// Last `web_history::live_page_url_gen()` synced into `current_url`.
+    pub(in crate::runtime) live_url_gen: u64,
     /// The window's title (`Tx::set_title`), from `AppSpec`'s.
     pub(crate) window_title: Title,
     /// Per-window native color scheme requested via `Tx::set_color_scheme`, taken by the host.
@@ -320,6 +325,8 @@ impl HostState {
             window_opacity: None,
             window_key: None,
             current_url: None,
+            syncs_live_page_url: false,
+            live_url_gen: 0,
             window_title: Default::default(),
             window_color_scheme: None,
             color_scheme: crate::ColorScheme::System,

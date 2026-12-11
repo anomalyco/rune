@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use crate::{
@@ -7,7 +7,10 @@ use crate::{
     text,
 };
 
-use super::{HistoryError, origins_match, parse_origin, resolve_same_origin};
+use super::{
+    HistoryError, UrlSyncHub, UrlSyncOutcome, clear_live_page_url, live_page_url, origins_match,
+    parse_origin, resolve_same_origin, set_live_page_url,
+};
 
 #[test]
 fn origin_matching_normalizes_case_default_ports_ipv6_and_userinfo() {
@@ -179,7 +182,7 @@ fn router_app(canonicalize_legacy: bool, panic_on_change: bool) -> Runtime<Route
     if panic_on_change {
         app = app.recover_panics(true);
     }
-    let (rt, _, _, _, _) = super::super::start_web_runtime(
+    let (rt, _, _, _, _) = crate::platform::web_math::start_web_runtime(
         app,
         (320.0, 200.0),
         Env::default(),
@@ -308,4 +311,195 @@ fn on_url_change_can_replace_url_without_looping_and_recovers_from_panic() {
     assert!(panic_rt.notify_url_change("https://app.example/boom"));
     assert_eq!(panic_rt.current_url(), Some("https://app.example/boom"));
     assert!(panic_rt.take_copy_request().is_none(), "panicking on_url_change must discard its Tx");
+}
+
+struct LiveUrlGuard;
+
+impl Drop for LiveUrlGuard {
+    fn drop(&mut self) {
+        clear_live_page_url();
+    }
+}
+
+fn register_test_host(
+    hub: &RefCell<UrlSyncHub>,
+    host: Weak<RefCell<Option<Runtime<Rc<DeepLinkCapture>>>>>,
+    redraws: Rc<Cell<usize>>,
+) -> u64 {
+    hub.borrow_mut().register(move |href| {
+        let Some(rc) = host.upgrade() else {
+            return UrlSyncOutcome::Gone;
+        };
+        let Ok(mut guard) = rc.try_borrow_mut() else {
+            return UrlSyncOutcome::Deferred;
+        };
+        let Some(rt) = &mut *guard else {
+            return UrlSyncOutcome::Deferred;
+        };
+        let changed = rt.core_mut().sync_programmatic_url(href);
+        if changed || rt.needs_commit() {
+            redraws.set(redraws.get() + 1);
+        }
+        UrlSyncOutcome::Synced
+    })
+}
+
+#[test]
+fn reentrant_push_url_inside_borrowed_handler_updates_cx_current_url_and_sibling_islands() {
+    clear_live_page_url();
+    let _guard = LiveUrlGuard;
+
+    let hub = Rc::new(RefCell::new(UrlSyncHub::default()));
+    set_live_page_url(Some("https://app.example/start"));
+
+    let primary_cap = Rc::new(DeepLinkCapture::default());
+    let mut primary_rt = Runtime::new(primary_cap.clone(), deep_link_view, (200.0, 80.0), Env::default());
+    primary_rt.core_mut().enable_live_page_url();
+    primary_rt.frame(0.0);
+
+    let sibling_cap = Rc::new(DeepLinkCapture::default());
+    let mut sibling_rt = Runtime::new(sibling_cap.clone(), deep_link_view, (200.0, 80.0), Env::default());
+    sibling_rt.core_mut().enable_live_page_url();
+    sibling_rt.frame(0.0);
+
+    assert_eq!(primary_cap.url.borrow().as_deref(), Some("https://app.example/start"));
+    assert_eq!(sibling_cap.url.borrow().as_deref(), Some("https://app.example/start"));
+    assert_eq!(primary_cap.memo_builds.get(), 1);
+    assert_eq!(sibling_cap.memo_builds.get(), 1);
+
+    let primary = Rc::new(RefCell::new(Some(primary_rt)));
+    let sibling = Rc::new(RefCell::new(Some(sibling_rt)));
+    let primary_redraws = Rc::new(Cell::new(0));
+    let sibling_redraws = Rc::new(Cell::new(0));
+    let _primary_id = register_test_host(&hub, Rc::downgrade(&primary), primary_redraws.clone());
+    let _sibling_id = register_test_host(&hub, Rc::downgrade(&sibling), sibling_redraws.clone());
+
+    // Simulate a handler running while the primary host's `Running` cell is mutably borrowed and
+    // calling `web::push_url` directly without mutating app state (`update_if` returns `false`).
+    {
+        let mut guard = primary.borrow_mut();
+        let rt = guard.as_mut().unwrap();
+        let hub_for_handler = hub.clone();
+        let sibling_for_handler = sibling.clone();
+        let sibling_redraws_for_handler = sibling_redraws.clone();
+
+        let stale = rt.update_if(move |_, _| {
+            let deferred = UrlSyncHub::dispatch_cell(&hub_for_handler, "https://app.example/reentrant");
+            assert!(deferred, "borrowed primary host must defer its sync callback");
+            assert_eq!(
+                live_page_url().as_deref(),
+                Some("https://app.example/reentrant"),
+                "shared live URL cell must update synchronously"
+            );
+            // Unborrowed sibling island must already be synchronized and scheduled to redraw.
+            assert_eq!(
+                sibling_for_handler.borrow().as_ref().unwrap().current_url(),
+                Some("https://app.example/reentrant")
+            );
+            assert_eq!(sibling_redraws_for_handler.get(), 1);
+            false
+        });
+
+        assert!(stale, "reentrant live URL update must mark the borrowed runtime stale");
+        assert!(rt.needs_commit());
+        assert_eq!(rt.current_url(), Some("https://app.example/reentrant"));
+
+        // Same-frame commit while `Running` is still borrowed must immediately observe the new URL
+        // in `Cx::current_url()` and rebuild memos.
+        rt.frame(1.0 / 60.0);
+        assert_eq!(primary_cap.url.borrow().as_deref(), Some("https://app.example/reentrant"));
+        assert_eq!(primary_cap.memo_builds.get(), 2);
+        assert!(!rt.needs_commit());
+    }
+
+    // Flushing the deferred `Wake::SyncUrl` after the borrow releases must not schedule a redundant
+    // redraw for the primary host that already committed the new URL in the same frame.
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary_redraws.get(), 0);
+
+    // Sibling island redraw observes the new URL and rebuilds memos.
+    sibling.borrow_mut().as_mut().unwrap().frame(1.0 / 60.0);
+    assert_eq!(sibling_cap.url.borrow().as_deref(), Some("https://app.example/reentrant"));
+    assert_eq!(sibling_cap.memo_builds.get(), 2);
+}
+
+#[test]
+fn deferred_url_sync_redraws_uncommitted_hosts_stays_monotonic_and_prunes_unmounted_islands() {
+    clear_live_page_url();
+    let _guard = LiveUrlGuard;
+
+    let hub = Rc::new(RefCell::new(UrlSyncHub::default()));
+    set_live_page_url(Some("https://app.example/home"));
+
+    let primary_cap = Rc::new(DeepLinkCapture::default());
+    let mut primary_rt = Runtime::new(primary_cap.clone(), deep_link_view, (200.0, 80.0), Env::default());
+    primary_rt.core_mut().enable_live_page_url();
+    primary_rt.frame(0.0);
+
+    let sibling_cap = Rc::new(DeepLinkCapture::default());
+    let mut sibling_rt = Runtime::new(sibling_cap.clone(), deep_link_view, (200.0, 80.0), Env::default());
+    sibling_rt.core_mut().enable_live_page_url();
+    sibling_rt.frame(0.0);
+
+    let primary = Rc::new(RefCell::new(Some(primary_rt)));
+    let sibling = Rc::new(RefCell::new(Some(sibling_rt)));
+    let primary_redraws = Rc::new(Cell::new(0));
+    let sibling_redraws = Rc::new(Cell::new(0));
+    let primary_id = register_test_host(&hub, Rc::downgrade(&primary), primary_redraws.clone());
+    let _sibling_id = register_test_host(&hub, Rc::downgrade(&sibling), sibling_redraws.clone());
+
+    // Reentrant `web::replace_url` while `Running` is borrowed outside a frame commit (e.g. inside
+    // `on_ready`): deferred flush must sync and request a redraw once the borrow unwinds.
+    {
+        let _guard = primary.borrow_mut();
+        assert!(UrlSyncHub::dispatch_cell(&hub, "https://app.example/from-on-ready"));
+        assert_eq!(sibling_redraws.get(), 1);
+    }
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary_redraws.get(), 1);
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().current_url(),
+        Some("https://app.example/from-on-ready")
+    );
+    primary.borrow_mut().as_mut().unwrap().frame(1.0 / 60.0);
+    assert_eq!(primary_cap.url.borrow().as_deref(), Some("https://app.example/from-on-ready"));
+    assert_eq!(primary_cap.memo_builds.get(), 2);
+
+    // Monotonicity: if an out-of-frame navigation lands before an earlier deferred wake flushes,
+    // flushing must never regress hosts back to the older URL.
+    {
+        let _guard = primary.borrow_mut();
+        assert!(UrlSyncHub::dispatch_cell(&hub, "https://app.example/older"));
+    }
+    assert!(!UrlSyncHub::dispatch_cell(&hub, "https://app.example/newer"));
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(primary.borrow().as_ref().unwrap().current_url(), Some("https://app.example/newer"));
+    assert_eq!(sibling.borrow().as_ref().unwrap().current_url(), Some("https://app.example/newer"));
+
+    // Dropping a sibling island prunes its entry cleanly on the next dispatch, and explicit
+    // `unregister` stops further callbacks to the unregistered host.
+    drop(sibling);
+    assert!(!UrlSyncHub::dispatch_cell(&hub, "https://app.example/after-unmount"));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().current_url(),
+        Some("https://app.example/after-unmount")
+    );
+
+    // Reentrant location deferral latches the new URL and flushes cleanly once borrows unwind.
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/deferred-popstate"));
+    assert!(!UrlSyncHub::flush_cell(&hub));
+    assert_eq!(
+        primary.borrow().as_ref().unwrap().current_url(),
+        Some("https://app.example/deferred-popstate")
+    );
+
+    let before_unreg = primary_redraws.get();
+    hub.borrow_mut().unregister(primary_id);
+    assert!(!UrlSyncHub::dispatch_cell(&hub, "https://app.example/after-unregister"));
+    assert_eq!(primary_redraws.get(), before_unreg);
+
+    // Clearing the hub drops any remaining hooks and pending URL cleanly on teardown.
+    assert!(UrlSyncHub::defer_cell(&hub, "https://app.example/teardown"));
+    hub.borrow_mut().clear();
+    assert!(!UrlSyncHub::flush_cell(&hub));
 }

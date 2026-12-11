@@ -172,6 +172,9 @@ enum Wake {
     Islands,
     /// Shared-state group mutated `S`: invalidate and redraw sibling islands in this group.
     SyncGroup(u64),
+    /// Deferred programmatic URL sync for hosts whose `Running` cell was borrowed during
+    /// `push_url` / `replace_url`.
+    SyncUrl,
     /// Microtask redraw for a specific resized island canvas.
     IslandResizeRedraw(WindowId),
 }
@@ -214,6 +217,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
     let islands = islands::IslandManager::new(None, false, true);
     islands.enqueue(first)?;
     islands.install_page_host(&proxy);
+    page::set_url_wake(proxy.clone());
     page::occupy(quitting(&shared), None);
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     proxy.send_event(Wake::Islands).ok();
@@ -269,6 +273,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     }
     windows::install_wake(&proxy);
     islands.install_page_host(&proxy);
+    page::set_url_wake(proxy.clone());
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
@@ -606,8 +611,9 @@ impl Browser {
             live_wake.clone(),
         );
         if let Some(href) = current_url() {
-            app.rt_mut().set_current_url(Some(&href));
+            crate::platform::web_history::set_live_page_url(Some(&href));
         }
+        app.rt_mut().enable_live_page_url();
         let frame_reports = crate::frame::encoded::FrameReports::with_observability(
             on_frame_encoded,
             observability.wants_stages(),
@@ -708,14 +714,6 @@ impl Browser {
         let font_proxy = self.proxy.clone();
         let _font_watch = page_fonts::FontWatch::start(move || { font_proxy.send_event(Wake::App).ok(); });
         let _location_watch = location::LocationWatch::start(Rc::downgrade(&self.running), window.clone());
-        let (sync_running, sync_window) = (Rc::downgrade(&self.running), window.clone());
-        page::set_url_sync(move |href| {
-            let Some(rc) = sync_running.upgrade() else { return };
-            let Ok(mut guard) = rc.try_borrow_mut() else { return };
-            if let Some(r) = &mut *guard && r.sync_programmatic_url(href) {
-                sync_window.request_redraw();
-            }
-        });
         let in_canvas = windows::WebWindows::new(
             "main",
             (physical.0 as f32 / scale, physical.1 as f32 / scale),

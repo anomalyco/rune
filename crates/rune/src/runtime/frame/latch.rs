@@ -192,9 +192,11 @@ impl RuntimeCore {
             if self.memory_clipboard().is_some() {
                 crate::clipboard::flush_memory(self);
             }
+            self.sync_live_page_url();
             return;
         }
         self.latch_after_picks_cold(app, tx);
+        self.sync_live_page_url();
     }
 
     #[cold]

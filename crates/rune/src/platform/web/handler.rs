@@ -203,6 +203,10 @@ impl ApplicationHandler<Wake> for Browser {
                 self.islands.sync_shared_group(group_id);
                 return;
             }
+            Wake::SyncUrl => {
+                page::flush_url_sync();
+                return;
+            }
             Wake::IslandResizeRedraw(window_id) => {
                 self.islands.resize_redraw(window_id, &self.proxy);
                 if self.islands.should_exit_loop() { event_loop.exit(); }
@@ -285,7 +289,7 @@ impl ApplicationHandler<Wake> for Browser {
                 if self.resize_redraw.fired() { self.redraw(event_loop); }
                 return;
             }
-            Wake::Islands | Wake::SyncGroup(_) | Wake::IslandResizeRedraw(_) => return,
+            Wake::Islands | Wake::SyncGroup(_) | Wake::SyncUrl | Wake::IslandResizeRedraw(_) => return,
         }
         let Some(window) = self.window.as_ref() else { return };
         let (mut should_end, mut needs_redraw, mut newly_queued) = (false, false, Vec::new());
