@@ -101,6 +101,9 @@ impl dyn HeadlessApp + '_ {
     pub(super) fn window_focus(&mut self, focused: bool) {
         self.driver(|rt, app| { rt.window_focus(app, focused); });
     }
+    pub(super) fn keys_lost(&mut self) {
+        self.driver(|rt, app| rt.keys_lost(app));
+    }
     pub(super) fn cancel_popups(&mut self) {
         self.driver(|rt, app| rt.cancel_popups(app));
     }

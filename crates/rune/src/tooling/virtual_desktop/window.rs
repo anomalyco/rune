@@ -163,6 +163,7 @@ impl dyn DesktopApp + '_ {
     }
     fn frame(&mut self, dt: f64) -> bool { self.driver(|rt, app| rt.frame(app, dt)) }
     fn window_focus(&mut self, focused: bool) { self.driver(|rt, app| rt.window_focus(app, focused)); }
+    fn keys_lost(&mut self) { self.driver(|rt, app| rt.keys_lost(app)); }
     fn script_input(&mut self, kind: &Kind, at: (f32, f32)) {
         self.driver(|rt, app| { crate::tooling::script_input(rt, app, kind, at); });
     }
@@ -529,7 +530,7 @@ impl Window {
     fn hide(&mut self) {
         if !self.life.shown() { return; }
         self.life.hide(crate::platform::reopen::stamp);
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
