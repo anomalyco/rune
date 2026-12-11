@@ -92,6 +92,19 @@ impl Default for ImeSync {
     }
 }
 
+/// Inputs driving one [`ImeSync::step_input`] transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) struct ImeStepInput {
+    pub(crate) reset: bool,
+    pub(crate) area: Option<[f32; 4]>,
+    pub(crate) purpose: crate::ImePurpose,
+    pub(crate) secure_focus: bool,
+    pub(crate) focused: bool,
+    pub(crate) scale: f32,
+    pub(crate) keep_warm: bool,
+}
+
 /// Native window IME calls needed for one frame or focus sync.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -221,7 +234,7 @@ impl ImeSync {
     }
 
     /// Advances host IME state for one sync and returns the window calls to issue.
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg(test)]
     pub(crate) fn step(
         &mut self,
         reset: bool,
@@ -231,7 +244,15 @@ impl ImeSync {
         focused: bool,
         scale: f32,
     ) -> ImeStep {
-        self.step_with_policy(reset, area, purpose, secure_focus, focused, scale, false)
+        self.step_input(ImeStepInput {
+            reset,
+            area,
+            purpose,
+            secure_focus,
+            focused,
+            scale,
+            keep_warm: false,
+        })
     }
 
     /// Advances host IME state with an optional `keep_warm` policy (used on Windows for
@@ -239,26 +260,20 @@ impl ImeSync {
     /// across non-secure internal focus hops while `focused && !secure_focus`, and immediately
     /// detaches to `ImeAllowed::Disabled` on `secure_focus`, blur, or `!keep_warm`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn step_with_policy(
-        &mut self,
-        reset: bool,
-        area: Option<[f32; 4]>,
-        purpose: crate::ImePurpose,
-        secure_focus: bool,
-        focused: bool,
-        scale: f32,
-        keep_warm: bool,
-    ) -> ImeStep {
+    pub(crate) fn step_input(&mut self, input: ImeStepInput) -> ImeStep {
         let was_enabled = self.is_enabled();
         let was_associated = self.is_os_associated();
-        let want_enabled = area.is_some() && !secure_focus && focused;
-        let want_parked = !want_enabled && keep_warm && !secure_focus && focused && was_associated;
+        let want_enabled = input.area.is_some() && !input.secure_focus && input.focused;
+        let want_parked = !want_enabled
+            && input.keep_warm
+            && !input.secure_focus
+            && input.focused
+            && was_associated;
         let want_associated = want_enabled || want_parked;
-        let active_reset = reset && (was_enabled || (want_enabled && !was_associated));
+        let active_reset = input.reset && (was_enabled || (want_enabled && !was_associated));
         let os_changed = (active_reset && want_enabled) || want_associated != was_associated;
         let mode_changed = want_enabled != was_enabled || os_changed;
-        let reset_dk = reset || mode_changed || !focused;
+        let reset_dk = input.reset || mode_changed || !input.focused;
         let cancel_dk = reset_dk && matches!(self.dead_key, dead_key::State::Pending);
         if reset_dk {
             self.dead_key.reset();
@@ -281,13 +296,13 @@ impl ImeSync {
             }
             None
         };
-        let set_purpose = (want_enabled && self.purpose != Some(purpose)).then(|| {
-            self.purpose = Some(purpose);
-            purpose
+        let set_purpose = (want_enabled && self.purpose != Some(input.purpose)).then(|| {
+            self.purpose = Some(input.purpose);
+            input.purpose
         });
-        let cursor_area = match (&mut self.allowed, area) {
-            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, scale)) => {
-                *sent = Some((a, scale));
+        let cursor_area = match (&mut self.allowed, input.area) {
+            (ImeAllowed::Enabled { sent }, Some(a)) if *sent != Some((a, input.scale)) => {
+                *sent = Some((a, input.scale));
                 Some(a)
             }
             _ => None,
@@ -509,15 +524,15 @@ pub(crate) fn ime_sync_step_with(
     } else if pointer_pressed {
         ime_state.reset_dead_key();
     }
-    let mut step = ime_state.step_with_policy(
+    let mut step = ime_state.step_input(ImeStepInput {
         reset,
         area,
-        rt.edit.ime_purpose,
-        rt.has_secure_focus(),
+        purpose: rt.edit.ime_purpose,
+        secure_focus: rt.has_secure_focus(),
         focused,
-        rt.window_scale(),
+        scale: rt.window_scale(),
         keep_warm,
-    );
+    });
     if had_pending_dead_key {
         step.cancel = true;
     }
@@ -631,8 +646,10 @@ fn windows_active_layout_uses_ime() -> bool {
 /// during an idle post-frame turn so the first keystroke avoids the `msctf.dll` activation stall.
 #[cfg(target_os = "windows")]
 pub(crate) fn prewarm_win32_ime(window: &Window, rt: &RuntimeCore, ime_state: &mut ImeSync) {
-    if !ime_state.is_enabled() {
-        crate::platform::ime::sync(window, None);
+    // Only park `HIMC` when the `RUNI` subclass is active so unfocused IME suppression and
+    // `WM_INPUTLANGCHANGE` layout-switch detachment are guaranteed.
+    if !crate::platform::ime::install(window) {
+        return;
     }
     if ime_state.is_os_associated()
         || !window.has_focus()
@@ -653,11 +670,17 @@ pub(crate) fn sync_ime(
     ime_state: &mut ImeSync,
     focused: bool,
 ) {
+    let was_associated = ime_state.is_os_associated();
+    // Only query the Win32 keyboard layout when keeping an already-associated `HIMC` parked is
+    // eligible (`was_associated && focused && rt.ime_area.is_none() && !secure`).
     #[cfg(target_os = "windows")]
-    let keep_warm = !windows_active_layout_uses_ime();
+    let keep_warm = was_associated
+        && focused
+        && rt.ime_area.is_none()
+        && !rt.has_secure_focus()
+        && !windows_active_layout_uses_ime();
     #[cfg(not(target_os = "windows"))]
     let keep_warm = false;
-    let was_associated = ime_state.is_os_associated();
     let step = ime_sync_step_with(rt, ime_state, focused, keep_warm);
     let ime_allowed = ime_state.is_enabled();
     let mut cursor_area = None;

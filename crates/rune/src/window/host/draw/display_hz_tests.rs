@@ -2,7 +2,9 @@
 
 use std::time::Duration;
 
-use super::reacquire::{DISPLAY_HZ_TTL, DisplayHzEntry, DisplayHzEvent, DisplayHzOutcome};
+use crate::window::surface::win::{
+    DISPLAY_HZ_TTL, DisplayHzEntry, DisplayHzEvent, DisplayHzOutcome,
+};
 
 #[test]
 fn display_hz_caches_within_refresh_ttl_and_resamples_after_expiry() {
@@ -122,7 +124,7 @@ fn display_hz_invalidates_immediately_on_scale_factor_change() {
 }
 
 #[test]
-fn display_hz_invalidates_on_monitor_change_and_keeps_same_monitor_warm() {
+fn display_hz_invalidates_on_monitor_change_and_explicit_invalidate() {
     let t0 = crate::time::now();
     let scale = 1.0f64.to_bits();
     let mut entry = DisplayHzEntry::default();
@@ -154,7 +156,7 @@ fn display_hz_invalidates_on_monitor_change_and_keeps_same_monitor_warm() {
         DisplayHzOutcome::Sample,
     );
 
-    // Explicit invalidation clears a fresh entry immediately.
+    // Explicit invalidation (move, resize, scale change, or WM_DISPLAYCHANGE) clears immediately.
     let _ = entry.step(DisplayHzEvent::Sampled {
         hz: Some(240.0),
         scale_bits: scale,
@@ -173,19 +175,4 @@ fn display_hz_invalidates_on_monitor_change_and_keeps_same_monitor_warm() {
         }),
         DisplayHzOutcome::Sample,
     );
-}
-
-#[test]
-fn display_hz_recency_predicate_prunes_stale_entries() {
-    let t0 = crate::time::now();
-    let mut entry = DisplayHzEntry::default();
-    assert!(!entry.is_recent(t0, Duration::from_secs(60)));
-    let _ = entry.step(DisplayHzEvent::Sampled {
-        hz: Some(60.0),
-        scale_bits: 1.0f64.to_bits(),
-        monitor_id: None,
-        now: t0,
-    });
-    assert!(entry.is_recent(t0 + Duration::from_secs(59), Duration::from_secs(60)));
-    assert!(!entry.is_recent(t0 + Duration::from_secs(60), Duration::from_secs(60)));
 }

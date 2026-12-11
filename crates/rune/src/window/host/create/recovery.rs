@@ -278,6 +278,9 @@ impl Host {
     /// visuals mark the surface invalid and request a redraw (or remain suspended while `0x0` /
     /// minimized) so normal bounded recovery rebuilds them cleanly.
     pub(in crate::window) fn revalidate_surface(&mut self) {
+        if let Some(w) = self.win.as_ref() {
+            w.invalidate_display_hz();
+        }
         let terminal_latched = self.poll_gpu_loss();
         let gpu_lost = self.gpu.as_ref().is_some_and(|(gpu, _)| gpu.is_lost());
         let (cpu_draws, minimized, inner_size, handover_valid, surface_ok) = match self.win.as_ref() {

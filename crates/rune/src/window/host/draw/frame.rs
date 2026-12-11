@@ -600,12 +600,17 @@ impl FrameHost for WindowFrame<'_> {
         drawable: wgpu::SurfaceTexture,
         info: &mut StepInfo,
     ) -> RenderPrep<PreparedWindowFrame> {
-        let prep = self.prepare_render_inner(drawable, info);
         #[cfg(target_os = "windows")]
-        if matches!(prep, RenderPrep::Abort) {
-            self.flush_deferred_win32_ime();
+        {
+            let prep = self.prepare_render_inner(drawable, info);
+            if matches!(prep, RenderPrep::Abort) {
+                self.state.frame_scope.end();
+                self.flush_deferred_win32_ime();
+            }
+            prep
         }
-        prep
+        #[cfg(not(target_os = "windows"))]
+        self.prepare_render_inner(drawable, info)
     }
 
     fn render(&mut self, prepared: &mut PreparedWindowFrame, info: &StepInfo) -> bool {

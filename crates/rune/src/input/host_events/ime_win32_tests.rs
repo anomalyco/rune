@@ -2,7 +2,10 @@
 
 use winit::keyboard::{Key as WKey, NamedKey};
 
-use super::{ImeOp, ImeStep, ImeSync, ime_core, ime_ops, ime_sync_step_with, windows_hkl_is_cjk};
+use super::{
+    ImeOp, ImeStep, ImeStepInput, ImeSync, ime_core, ime_ops, ime_sync_step_with,
+    windows_hkl_is_cjk,
+};
 use crate::{Cx, El, Env, Ime, ImePurpose, Runtime, TextEdit, TextStyle, col, el, text_input};
 
 #[test]
@@ -152,45 +155,38 @@ fn ime_sync_keep_warm_parks_across_non_secure_hops_and_avoids_set_allowed_on_fir
 #[test]
 fn ime_sync_keep_warm_immediately_detaches_on_secure_focus_blur_or_ime_layout() {
     let area = [10.0, 20.0, 2.0, 18.0];
+    let step_in = |area, purpose, secure_focus, focused, keep_warm| ImeStepInput {
+        reset: false,
+        area,
+        purpose,
+        secure_focus,
+        focused,
+        scale: 1.0,
+        keep_warm,
+    };
     let mut ime = ImeSync::default();
 
     // Cold Disabled with no text focus never spontaneously attaches even when `keep_warm` is true.
     let was = ime.is_os_associated();
-    let cold = ime.step_with_policy(false, None, ImePurpose::Normal, false, true, 1.0, true);
+    let cold = ime.step_input(step_in(None, ImePurpose::Normal, false, true, true));
     assert!(ime_ops(was, cold).is_empty());
     assert!(!ime.is_os_associated());
 
     // Focus normal field (`Disabled -> Enabled`), then hop to non-text (`Enabled -> Parked`).
     let was = ime.is_os_associated();
-    let step = ime.step_with_policy(
-        false,
-        Some(area),
-        ImePurpose::Normal,
-        false,
-        true,
-        1.0,
-        true,
-    );
+    let step = ime.step_input(step_in(Some(area), ImePurpose::Normal, false, true, true));
     assert_eq!(
         ime_ops(was, step).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(true), ImeOp::SetCursorArea(area)],
     );
     let was = ime.is_os_associated();
-    let park = ime.step_with_policy(false, None, ImePurpose::Normal, false, true, 1.0, true);
+    let park = ime.step_input(step_in(None, ImePurpose::Normal, false, true, true));
     assert!(ime_ops(was, park).is_empty());
     assert!(ime.is_parked());
 
     // Entering a password / secure field (`Parked -> Disabled`) MUST immediately detach IME.
     let was = ime.is_os_associated();
-    let secure = ime.step_with_policy(
-        false,
-        Some(area),
-        ImePurpose::Password,
-        true,
-        true,
-        1.0,
-        true,
-    );
+    let secure = ime.step_input(step_in(Some(area), ImePurpose::Password, true, true, true));
     assert_eq!(
         ime_ops(was, secure).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(false)],
@@ -200,22 +196,13 @@ fn ime_sync_keep_warm_immediately_detaches_on_secure_focus_blur_or_ime_layout() 
 
     // Leaving the password field to a non-text element stays Disabled.
     let was = ime.is_os_associated();
-    let after_secure =
-        ime.step_with_policy(false, None, ImePurpose::Normal, false, true, 1.0, true);
+    let after_secure = ime.step_input(step_in(None, ImePurpose::Normal, false, true, true));
     assert!(ime_ops(was, after_secure).is_empty());
     assert!(!ime.is_os_associated());
 
     // Returning from secure/Disabled to a normal text field re-attaches (`SetAllowed(true)`).
     let was = ime.is_os_associated();
-    let back = ime.step_with_policy(
-        false,
-        Some(area),
-        ImePurpose::Normal,
-        false,
-        true,
-        1.0,
-        true,
-    );
+    let back = ime.step_input(step_in(Some(area), ImePurpose::Normal, false, true, true));
     assert_eq!(
         ime_ops(was, back).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(true), ImeOp::SetCursorArea(area)],
@@ -223,15 +210,7 @@ fn ime_sync_keep_warm_immediately_detaches_on_secure_focus_blur_or_ime_layout() 
 
     // Direct `Enabled -> secure_focus` also immediately detaches IME.
     let was = ime.is_os_associated();
-    let direct_secure = ime.step_with_policy(
-        false,
-        Some(area),
-        ImePurpose::Password,
-        true,
-        true,
-        1.0,
-        true,
-    );
+    let direct_secure = ime.step_input(step_in(Some(area), ImePurpose::Password, true, true, true));
     assert_eq!(
         ime_ops(was, direct_secure).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(false)],
@@ -242,7 +221,7 @@ fn ime_sync_keep_warm_immediately_detaches_on_secure_focus_blur_or_ime_layout() 
     ime.park_from_disabled();
     assert!(ime.is_parked());
     let was = ime.is_os_associated();
-    let blur = ime.step_with_policy(false, None, ImePurpose::Normal, false, false, 1.0, true);
+    let blur = ime.step_input(step_in(None, ImePurpose::Normal, false, false, true));
     assert_eq!(
         ime_ops(was, blur).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(false)],
@@ -254,7 +233,7 @@ fn ime_sync_keep_warm_immediately_detaches_on_secure_focus_blur_or_ime_layout() 
     ime.park_from_disabled();
     assert!(ime.is_parked());
     let was = ime.is_os_associated();
-    let to_cjk = ime.step_with_policy(false, None, ImePurpose::Normal, false, true, 1.0, false);
+    let to_cjk = ime.step_input(step_in(None, ImePurpose::Normal, false, true, false));
     assert_eq!(
         ime_ops(was, to_cjk).into_iter().collect::<Vec<_>>(),
         vec![ImeOp::SetAllowed(false)],

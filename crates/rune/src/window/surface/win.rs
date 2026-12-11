@@ -17,6 +17,109 @@ mod presentation;
 /// hidden or its drawable never arrives. A covered or occluded window doesn't wait for it.
 pub(in crate::window) const READY_FALLBACK: Duration = Duration::from_secs(1);
 
+/// How long a sampled monitor refresh rate stays valid before re-querying the OS.
+pub(in crate::window) const DISPLAY_HZ_TTL: Duration = super::poll_pace::REFRESH_TTL;
+
+/// Explicit state machine for caching one window's monitor refresh rate across frames.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::window) enum DisplayHzEntry {
+    #[default]
+    Empty,
+    Sampled {
+        hz: Option<f64>,
+        scale_bits: u64,
+        monitor_id: Option<u64>,
+        sampled_at: crate::time::Instant,
+    },
+}
+
+/// Outcome returned by [`DisplayHzEntry::step`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::window) enum DisplayHzOutcome {
+    /// Cached refresh rate is fresh; return without querying the OS.
+    Hit(Option<f64>),
+    /// Cache is empty, expired, or invalidated; query the OS and feed [`DisplayHzEvent::Sampled`].
+    Sample,
+}
+
+/// Events driving [`DisplayHzEntry`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(in crate::window) enum DisplayHzEvent {
+    /// Looks up the cached rate for `(now, scale_bits)`. When `monitor_check` is `Some(id)`,
+    /// a mismatched monitor handle invalidates immediately even within [`DISPLAY_HZ_TTL`].
+    Query {
+        now: crate::time::Instant,
+        scale_bits: u64,
+        monitor_check: Option<Option<u64>>,
+    },
+    /// Stores an OS-sampled refresh rate (including `None`, cached for [`DISPLAY_HZ_TTL`]).
+    Sampled {
+        hz: Option<f64>,
+        scale_bits: u64,
+        monitor_id: Option<u64>,
+        now: crate::time::Instant,
+    },
+    /// Explicit invalidation on move, resize, scale change, or display change.
+    Invalidate,
+}
+
+impl DisplayHzEntry {
+    pub(in crate::window) fn step(&mut self, event: DisplayHzEvent) -> DisplayHzOutcome {
+        match event {
+            DisplayHzEvent::Query {
+                now,
+                scale_bits,
+                monitor_check,
+            } => match *self {
+                Self::Sampled {
+                    hz,
+                    scale_bits: cached_scale,
+                    monitor_id,
+                    sampled_at,
+                } if cached_scale == scale_bits
+                    && now.saturating_duration_since(sampled_at) < DISPLAY_HZ_TTL
+                    && monitor_check.is_none_or(|id| monitor_id == id) =>
+                {
+                    DisplayHzOutcome::Hit(hz)
+                }
+                _ => {
+                    *self = Self::Empty;
+                    DisplayHzOutcome::Sample
+                }
+            },
+            DisplayHzEvent::Sampled {
+                hz,
+                scale_bits,
+                monitor_id,
+                now,
+            } => {
+                *self = Self::Sampled {
+                    hz,
+                    scale_bits,
+                    monitor_id,
+                    sampled_at: now,
+                };
+                DisplayHzOutcome::Hit(hz)
+            }
+            DisplayHzEvent::Invalidate => {
+                *self = Self::Empty;
+                DisplayHzOutcome::Sample
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn platform_monitor_id(monitor: Option<&winit::monitor::MonitorHandle>) -> Option<u64> {
+    use winit::platform::windows::MonitorHandleExtWindows;
+    monitor.map(|m| m.hmonitor() as usize as u64)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn platform_monitor_id(_monitor: Option<&winit::monitor::MonitorHandle>) -> Option<u64> {
+    None
+}
+
 pub(in crate::window) use super::retries::{SURFACE_TRIES, SurfaceRetries, SurfaceStep};
 #[cfg(test)]
 pub(in crate::window) use super::retries::SURFACE_BACKOFF;
@@ -73,6 +176,8 @@ pub(in crate::window) struct Win {
     pub(in crate::window) covered_draw: CoveredDraw,
     /// Its next frame (`redraw`).
     pub(in crate::window) redraw: std::cell::Cell<Redraw>,
+    /// `1 s` TTL-cached monitor refresh rate, invalidated on move, resize, scale, or display change.
+    pub(in crate::window) display_hz: std::cell::Cell<DisplayHzEntry>,
 }
 
 #[cfg(target_os = "macos")]
@@ -112,6 +217,44 @@ pub(in crate::window) const fn user_attention_for_flash(
 }
 
 impl Win {
+    /// Clears this window's cached monitor refresh rate so the next `display_hz` query re-samples
+    /// the OS (called on move, resize, scale-factor change, and `WM_DISPLAYCHANGE`).
+    pub(in crate::window) fn invalidate_display_hz(&self) {
+        let mut entry = self.display_hz.get();
+        let _ = entry.step(DisplayHzEvent::Invalidate);
+        self.display_hz.set(entry);
+    }
+
+    /// Returns this window's monitor refresh rate in Hz using a `1 s` (`DISPLAY_HZ_TTL`) cache
+    /// invalidated on move, resize, scale-factor change, or display change, avoiding per-frame
+    /// `GetMonitorInfoW` + `EnumDisplaySettingsExW` queries.
+    pub(in crate::window) fn cached_display_hz(&self) -> Option<f64> {
+        let now = crate::time::now();
+        let scale_bits = self.window.scale_factor().to_bits();
+        let mut entry = self.display_hz.get();
+        if let DisplayHzOutcome::Hit(hz) = entry.step(DisplayHzEvent::Query {
+            now,
+            scale_bits,
+            monitor_check: None,
+        }) {
+            return hz;
+        }
+        let monitor = self.window.current_monitor();
+        let hz = monitor
+            .as_ref()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .map(|mhz| mhz as f64 / 1000.0);
+        let monitor_id = platform_monitor_id(monitor.as_ref());
+        let _ = entry.step(DisplayHzEvent::Sampled {
+            hz,
+            scale_bits,
+            monitor_id,
+            now,
+        });
+        self.display_hz.set(entry);
+        hz
+    }
+
     /// Current swap-chain configuration generation (`0` when no GPU surface is attached).
     #[inline]
     pub(in crate::window) fn swap_generation(&self) -> u64 {

@@ -1,195 +1,15 @@
 //! Post-step material/reblend reacquisition, missed-frame accounting, and GPU render/submit steps
 //! for [`WindowFrame`].
 
-use std::cell::RefCell;
-use std::time::Duration;
-
-use rustc_hash::FxHashMap;
-use winit::window::WindowId;
-
 use super::*;
 
-/// How long a sampled monitor refresh rate stays valid before re-querying the OS.
-pub(super) const DISPLAY_HZ_TTL: Duration = crate::window::surface::poll_pace::REFRESH_TTL;
-
-/// Eviction window for closed-window entries in the thread-local display-rate cache.
-const DISPLAY_HZ_EVICT: Duration = Duration::from_secs(60);
-
-/// Explicit state machine for caching one window's monitor refresh rate across frames.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(super) enum DisplayHzEntry {
+/// Explicit state for Windows GPU post-present IME deferral within a single frame.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum DeferredIme {
     #[default]
-    Empty,
-    Sampled {
-        hz: Option<f64>,
-        scale_bits: u64,
-        monitor_id: Option<u64>,
-        sampled_at: Instant,
-    },
-}
-
-/// Outcome returned by [`DisplayHzEntry::step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum DisplayHzOutcome {
-    /// Cached refresh rate is fresh; return without querying the OS.
-    Hit(Option<f64>),
-    /// Cache is empty, expired, or invalidated; query the OS and feed [`DisplayHzEvent::Sampled`].
-    Sample,
-}
-
-/// Events driving [`DisplayHzEntry`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum DisplayHzEvent {
-    /// Looks up the cached rate for `(now, scale_bits)`. When `monitor_check` is `Some(id)`
-    /// (for example after a Win32 move/resize/scale event), a mismatched monitor handle
-    /// invalidates immediately even within [`DISPLAY_HZ_TTL`].
-    Query {
-        now: Instant,
-        scale_bits: u64,
-        monitor_check: Option<Option<u64>>,
-    },
-    /// Stores an OS-sampled refresh rate (including `None`, cached for [`DISPLAY_HZ_TTL`]).
-    Sampled {
-        hz: Option<f64>,
-        scale_bits: u64,
-        monitor_id: Option<u64>,
-        now: Instant,
-    },
-    /// Explicit invalidation on monitor or display change.
-    #[cfg_attr(not(test), allow(dead_code))]
-    Invalidate,
-}
-
-impl DisplayHzEntry {
-    pub(super) fn step(&mut self, event: DisplayHzEvent) -> DisplayHzOutcome {
-        match event {
-            DisplayHzEvent::Query {
-                now,
-                scale_bits,
-                monitor_check,
-            } => match *self {
-                Self::Sampled {
-                    hz,
-                    scale_bits: cached_scale,
-                    monitor_id,
-                    sampled_at,
-                } if cached_scale == scale_bits
-                    && now.saturating_duration_since(sampled_at) < DISPLAY_HZ_TTL
-                    && monitor_check.is_none_or(|id| monitor_id == id) =>
-                {
-                    DisplayHzOutcome::Hit(hz)
-                }
-                _ => {
-                    *self = Self::Empty;
-                    DisplayHzOutcome::Sample
-                }
-            },
-            DisplayHzEvent::Sampled {
-                hz,
-                scale_bits,
-                monitor_id,
-                now,
-            } => {
-                *self = Self::Sampled {
-                    hz,
-                    scale_bits,
-                    monitor_id,
-                    sampled_at: now,
-                };
-                DisplayHzOutcome::Hit(hz)
-            }
-            DisplayHzEvent::Invalidate => {
-                *self = Self::Empty;
-                DisplayHzOutcome::Sample
-            }
-        }
-    }
-
-    pub(super) fn is_recent(self, now: Instant, max_age: Duration) -> bool {
-        match self {
-            Self::Empty => false,
-            Self::Sampled { sampled_at, .. } => now.saturating_duration_since(sampled_at) < max_age,
-        }
-    }
-}
-
-thread_local! {
-    static DISPLAY_HZ_CACHE: RefCell<FxHashMap<WindowId, DisplayHzEntry>> =
-        RefCell::new(FxHashMap::default());
-}
-
-#[cfg(target_os = "windows")]
-fn platform_monitor_id(monitor: Option<&winit::monitor::MonitorHandle>) -> Option<u64> {
-    use winit::platform::windows::MonitorHandleExtWindows;
-    monitor.map(|m| m.hmonitor() as u64)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn platform_monitor_id(_monitor: Option<&winit::monitor::MonitorHandle>) -> Option<u64> {
-    None
-}
-
-/// Invalidates a window's cached display refresh rate on Windows when a move/resize/scale/focus
-/// event (`Look::Due`) moved the window onto a different `HMONITOR`, while keeping the cache
-/// warm on same-monitor focus/resize without invoking `EnumDisplaySettingsExW`.
-#[cfg(target_os = "windows")]
-pub(super) fn check_win32_display_hz_monitor(w: &Win) {
-    if !matches!(w.native.look, crate::window::win32::look::Look::Due) {
-        return;
-    }
-    let monitor_id = platform_monitor_id(w.window.current_monitor().as_ref());
-    let now = crate::time::now();
-    let scale_bits = w.window.scale_factor().to_bits();
-    DISPLAY_HZ_CACHE.with_borrow_mut(|cache| {
-        if let Some(entry) = cache.get_mut(&w.window.id()) {
-            let _ = entry.step(DisplayHzEvent::Query {
-                now,
-                scale_bits,
-                monitor_check: Some(monitor_id),
-            });
-        }
-    });
-}
-
-/// Returns `l`'s monitor refresh rate in Hz using a `1 s` (`DISPLAY_HZ_TTL`) per-window cache
-/// invalidated on scale or monitor changes, avoiding per-frame `EnumDisplaySettingsExW` syscalls.
-pub(super) fn cached_display_hz(l: &Win) -> Option<f64> {
-    let id = l.window.id();
-    let now = crate::time::now();
-    let scale_bits = l.window.scale_factor().to_bits();
-    let hit = DISPLAY_HZ_CACHE.with_borrow_mut(|cache| {
-        cache.get_mut(&id).and_then(|entry| {
-            match entry.step(DisplayHzEvent::Query {
-                now,
-                scale_bits,
-                monitor_check: None,
-            }) {
-                DisplayHzOutcome::Hit(hz) => Some(hz),
-                DisplayHzOutcome::Sample => None,
-            }
-        })
-    });
-    if let Some(hz) = hit {
-        return hz;
-    }
-    let monitor = l.window.current_monitor();
-    let hz = monitor
-        .as_ref()
-        .and_then(|m| m.refresh_rate_millihertz())
-        .map(|mhz| mhz as f64 / 1000.0);
-    let monitor_id = platform_monitor_id(monitor.as_ref());
-    DISPLAY_HZ_CACHE.with_borrow_mut(|cache| {
-        if cache.len() >= 32 {
-            cache.retain(|_, entry| entry.is_recent(now, DISPLAY_HZ_EVICT));
-        }
-        cache.entry(id).or_default().step(DisplayHzEvent::Sampled {
-            hz,
-            scale_bits,
-            monitor_id,
-            now,
-        });
-    });
-    hz
+    None,
+    Pending,
 }
 
 impl WindowFrame<'_> {
@@ -450,16 +270,21 @@ impl WindowFrame<'_> {
         info.update_ms = update_ms;
         self.state.report_started = Some(report_started);
         self.state.profile.mark_built();
-        // On Windows, defer `sync_ime` until post-present (`WindowFrame::settle`) after the
-        // DX12 `SurfaceTexture` is released and `FrameStage::Redraw` has ended so IMM32/TSF
-        // ALPC calls never stall rendering or presentation on the first keystroke.
+        // On Windows, defer non-secure `sync_ime` until post-present (`WindowFrame::settle`)
+        // after the DX12 `SurfaceTexture` is released and `FrameStage::Redraw` has ended so
+        // IMM32/TSF ALPC calls never stall rendering or presentation on the first keystroke.
+        // Password / `secure_focus` transitions NEVER defer and detach IME immediately here.
         #[cfg(target_os = "windows")]
-        let defer_win32_ime = !self.host.ime_waits;
+        let defer_win32_ime = !self.host.ime_waits && !self.host.app.rt().has_secure_focus();
         #[cfg(not(target_os = "windows"))]
         let defer_win32_ime = false;
         #[cfg(target_os = "windows")]
         {
-            self.state.win32_ime_deferred = defer_win32_ime;
+            self.state.win32_ime = if defer_win32_ime {
+                DeferredIme::Pending
+            } else {
+                DeferredIme::None
+            };
         }
         sync_platform_core(
             l,
@@ -558,10 +383,16 @@ impl WindowFrame<'_> {
     }
 
     /// Flushes Win32 IME sync deferred out of `sync_after_step_inner` once presentation has
-    /// released the DX12 `SurfaceTexture` and exited `FrameStage::Redraw`.
+    /// released the DX12 `SurfaceTexture` and exited `FrameStage::Redraw`, discarding it on
+    /// terminal or active GPU device loss.
     #[cfg(target_os = "windows")]
     pub(super) fn flush_deferred_win32_ime(&mut self) {
-        if !std::mem::take(&mut self.state.win32_ime_deferred) {
+        if self.state.win32_ime != DeferredIme::Pending {
+            return;
+        }
+        self.state.win32_ime = DeferredIme::None;
+        if self.host.poll_gpu_loss() || self.host.gpu.as_ref().is_none_or(|(gpu, _)| gpu.is_lost())
+        {
             return;
         }
         if let Some(l) = self.host.win.as_ref() {

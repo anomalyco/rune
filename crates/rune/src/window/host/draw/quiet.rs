@@ -340,13 +340,17 @@ impl WindowFrame<'_> {
         let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
         let menu_scheme = self.host.effective_menu_scheme();
+        #[cfg(target_os = "windows")]
+        let defer_win32_ime = !self.host.ime_waits && !self.host.app.rt().has_secure_focus();
+        #[cfg(not(target_os = "windows"))]
+        let defer_win32_ime = false;
         let Some(l) = self.host.win.as_mut() else { return };
         sync_platform_core(
             l,
             self.host.app.rt_mut(),
             &mut self.host.secure_input,
             &mut self.host.ime,
-            self.host.ime_waits || cfg!(target_os = "windows"),
+            self.host.ime_waits || defer_win32_ime,
             &self.host.clipboard,
             menu_scheme,
         );
@@ -426,8 +430,9 @@ impl WindowFrame<'_> {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));
         }
         self.state.frame_scope.end();
+        self.host.frame_reports.unchanged(self.state.target);
         #[cfg(target_os = "windows")]
-        if !self.host.ime_waits
+        if defer_win32_ime
             && let Some(l) = self.host.win.as_ref()
         {
             crate::input::host_events::sync_ime(
@@ -437,7 +442,6 @@ impl WindowFrame<'_> {
                 l.window.has_focus(),
             );
         }
-        self.host.frame_reports.unchanged(self.state.target);
     }
 
     pub(super) fn prepare_quiet_draw(&mut self) {

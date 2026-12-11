@@ -299,7 +299,6 @@ impl Host {
         // Windows: a window still on the CPU renderer draws there (`cpu_frame`).
         #[cfg(target_os = "windows")]
         {
-            if let Some(w) = self.win.as_ref() { reacquire::check_win32_display_hz_monitor(w); }
             self.look();
             self.hand_over_if_done();
             if self.win.as_ref().is_some_and(|w| w.native.mode.cpu_draws()) {
@@ -389,7 +388,7 @@ struct FrameState {
     ))]
     external_wake: bool,
     #[cfg(target_os = "windows")]
-    win32_ime_deferred: bool,
+    win32_ime: reacquire::DeferredIme,
 }
 
 struct WindowFrame<'a> {
@@ -736,7 +735,7 @@ pub(in crate::window) fn display_hz(l: &Win) -> Option<f64> {
     if let Some(pacing) = &l.native.pacing {
         return Some(pacing.refresh_hz());
     }
-    reacquire::cached_display_hz(l)
+    l.cached_display_hz()
 }
 
 /// Post-step `WindowFrame::is_unchanged` predicate: a quiet timer or resting producer-only app

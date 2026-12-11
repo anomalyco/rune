@@ -68,10 +68,8 @@ impl Host {
                 self.run_ready_hooks();
                 // Pre-install the `RUNI` IME subclass off the critical path so the first keystroke
                 // never installs a Win32 subclass during a frame.
-                if !self.ime.is_enabled()
-                    && let Some(w) = &self.win
-                {
-                    crate::platform::ime::sync(&w.window, None);
+                if let Some(w) = &self.win {
+                    let _ = crate::platform::ime::install(&w.window);
                 }
                 crate::marks::span_end(begin, ("startup.hooks.begin", "startup.hooks.end"));
                 if begin.is_some() {
