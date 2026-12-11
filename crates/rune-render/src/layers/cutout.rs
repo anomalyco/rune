@@ -59,7 +59,7 @@ impl InlineCutoutDraw {
         InlineCutoutUniforms {
             layer_clip: self.layer_clip,
             layer_fade: self.layer_fade,
-            meta: [u32::from(self.hole_count), 0, 0, 0],
+            hole_meta: [u32::from(self.hole_count), 0, 0, 0],
             holes: self.holes,
         }
     }
@@ -71,7 +71,7 @@ impl InlineCutoutDraw {
 pub struct InlineCutoutUniforms {
     pub layer_clip: [f32; 4],
     pub layer_fade: [u32; 4],
-    pub meta: [u32; 4],
+    pub hole_meta: [u32; 4],
     pub holes: [[f32; 4]; MAX_INLINE_CUTOUT_HOLES],
 }
 
@@ -79,7 +79,7 @@ const _: () = {
     assert!(size_of::<InlineCutoutUniforms>() == 112);
     assert!(offset_of!(InlineCutoutUniforms, layer_clip) == 0);
     assert!(offset_of!(InlineCutoutUniforms, layer_fade) == 16);
-    assert!(offset_of!(InlineCutoutUniforms, meta) == 32);
+    assert!(offset_of!(InlineCutoutUniforms, hole_meta) == 32);
     assert!(offset_of!(InlineCutoutUniforms, holes) == 48);
 };
 

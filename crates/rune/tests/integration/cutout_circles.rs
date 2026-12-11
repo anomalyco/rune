@@ -410,10 +410,12 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
     const SIZE: f32 = 24.0;
     const W: u32 = 256;
     const H: u32 = 128;
+    const FILL_AVATAR: Color = Color { r: 0.90, g: 0.30, b: 0.25, a: 1.0 };
+    const IMAGE_AVATAR_RGBA: [u8; 4] = [40, 120, 230, 255];
 
     let photo = Pixels::new();
     // Solid royal-blue 24x24 RGBA image for the 16 image-backed avatars.
-    photo.set(24, 24, [40, 120, 230, 255].repeat(24 * 24));
+    photo.set(24, 24, IMAGE_AVATAR_RGBA.repeat(24 * 24));
 
     fn view(photo: &Pixels, _: &mut Cx<Pixels>) -> El {
         let mut root = el().size(W as f32, H as f32);
@@ -424,7 +426,7 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
                 el().absolute(x, y)
                     .size(SIZE, SIZE)
                     .radius(12.0)
-                    .fill(Color { r: 0.90, g: 0.30, b: 0.25, a: 1.0 })
+                    .fill(FILL_AVATAR)
                     .cutout_circle([20.0, 20.0], 4.0, 5.0)
             } else {
                 el().absolute(x, y)
@@ -460,7 +462,7 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
     // Reference isolated-layer pixel values for one fill avatar and one image avatar by forcing
     // isolation via a transparent sibling child inside the cutout container.
     let ref_photo = Pixels::new();
-    ref_photo.set(24, 24, [40, 120, 230, 255].repeat(24 * 24));
+    ref_photo.set(24, 24, IMAGE_AVATAR_RGBA.repeat(24 * 24));
     let mut rt_iso = Runtime::new(
         ref_photo,
         |photo: &Pixels, _: &mut Cx<Pixels>| {
@@ -469,7 +471,7 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
                     el().absolute(4.0, 4.0)
                         .size(SIZE, SIZE)
                         .radius(12.0)
-                        .fill(Color { r: 0.90, g: 0.30, b: 0.25, a: 1.0 })
+                        .fill(FILL_AVATAR)
                         .cutout_circle([20.0, 20.0], 4.0, 5.0)
                         .child(el().absolute(20.0, 20.0).size(1.0, 1.0).fill(Color::BLACK)),
                 )
@@ -494,6 +496,11 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
         .expect("CpuPainter paints forced-isolated reference avatars");
     assert_eq!(iso_painted.report.isolated_layers, 2, "forced-isolated reference uses isolated layers");
 
+    // `Color` stores linear-light channels, which `Runtime` sRGB-encodes for `srgb_blend = true`
+    // (`cpu_boot` and `OFFSCREEN_FORMAT`): `(0.90, 0.30, 0.25)` linear -> `[243, 149, 137, 255]` sRGB.
+    let want_fill_center: [u8; 4] = FILL_AVATAR
+        .premul_srgb(1.0)
+        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     let verify_avatars = |rgba_at: &dyn Fn(u32, u32) -> [u8; 4], tag: &str| {
         for idx in 0..AVATARS {
             let ax = (idx % COLS) as u32 * 32 + 4;
@@ -501,9 +508,15 @@ fn thirty_two_rounded_avatars_with_cutout_circle_allocate_zero_isolated_layers_o
             let center = rgba_at(ax + 12, ay + 12);
             assert_eq!(center[3], 255, "{tag}: avatar {idx} center must remain opaque");
             if idx % 2 == 0 {
-                assert!(center[0] > 200 && center[2] < 90, "{tag}: fill avatar {idx} center {center:?}");
+                assert!(
+                    center.iter().zip(want_fill_center).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{tag}: fill avatar {idx} center {center:?}, expected sRGB {want_fill_center:?}"
+                );
             } else {
-                assert!(center[2] > 200 && center[0] < 80, "{tag}: image avatar {idx} center {center:?}");
+                assert!(
+                    center.iter().zip(IMAGE_AVATAR_RGBA).all(|(a, b)| a.abs_diff(b) <= 1),
+                    "{tag}: image avatar {idx} center {center:?}, expected {IMAGE_AVATAR_RGBA:?}"
+                );
             }
             // Cutout circle centered at (ax + 20, ay + 20) with inner=4, outer=5 -> transparent hole.
             assert_eq!(

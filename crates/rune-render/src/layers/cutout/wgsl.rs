@@ -20,7 +20,7 @@ struct Globals {
 struct InlineCutoutUniforms {
     layer_clip: vec4<f32>,
     layer_fade: vec4<u32>,
-    meta: vec4<u32>,
+    hole_meta: vec4<u32>,
     holes: array<vec4<f32>, 4>,
 };
 
@@ -166,7 +166,7 @@ fn cutout_wrap_texel(k: i32, n: i32, mode: u32) -> i32 {
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
-    let count = min(cutout.meta.x, 4u);
+    let count = min(cutout.hole_meta.x, 4u);
     var hole = 1.0;
     if (count > 0u) { hole = hole * cutout_hole_alpha(screen, cutout.holes[0]); }
     if (count > 1u) { hole = hole * cutout_hole_alpha(screen, cutout.holes[1]); }
