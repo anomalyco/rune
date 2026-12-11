@@ -46,14 +46,7 @@
 //! changes the last block or adds blocks after it, so earlier blocks keep their keys and never
 //! remount. Give the `Markdown` root its own key when more than one is on screen.
 //!
-//! **Tables** size each column to its content. A table that doesn't fit shrinks its columns in
-//! proportion to their content (wrapping cell text), down to each column's longest word capped at
-//! [`MarkdownStyle::table_min_column`]; past that it clips. While a stream is inside a table (the
-//! last row has no newline yet and [`Markdown::streaming`] is on), the row still arriving doesn't
-//! widen columns, so columns move at most once per finished row. Otherwise the text is taken as
-//! whole, and a table ending it sizes to every row. A trailing `| a | b |` line is already drawn
-//! as the header it is about to become; while streaming, a trailing `| a` line that can't be one
-//! yet draws nothing until it is a table or the next line shows it isn't.
+//! See [`Table`] for sizing and streaming and [`TablePlan`] for virtual rows.
 //!
 //! **Diagrams** (`mermaid` feature) draw from their complete lines while the fence is still
 //! open, and the source shows as a code block only for what the subset doesn't cover. With
@@ -68,7 +61,10 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use rune::{Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row, text};
+use rune::{
+    Align, Color, Cursor, El, Family, Link, LinkPaint, Span, TextHighlight, TextStyle, Tx, col, el, icon, rich, row,
+    text,
+};
 
 use crate::Kit;
 
@@ -105,54 +101,55 @@ pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use renderers::{
-    FenceContext, FenceRenderer, FenceRendererFn, InlineMathContext, InlineMathRenderer,
-    InlineMathRendererFn, MarkdownRenderers, RendererClient, SharedFenceRenderer,
-    SharedInlineMathRenderer, has_diagram_renderer, has_fence_renderer, has_inline_math_renderer,
-    has_math_renderer, install_diagram_renderer, install_fence, install_fence_placeholder,
-    install_inline_math_renderer, install_math_renderer, renderer_generation,
-    uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder,
-    uninstall_inline_math_renderer, uninstall_math_renderer,
+    FenceContext, FenceRenderer, FenceRendererFn, InlineMathContext, InlineMathRenderer, InlineMathRendererFn,
+    MarkdownRenderers, RendererClient, SharedFenceRenderer, SharedInlineMathRenderer, has_diagram_renderer,
+    has_fence_renderer, has_inline_math_renderer, has_math_renderer, install_diagram_renderer, install_fence,
+    install_fence_placeholder, install_inline_math_renderer, install_math_renderer, renderer_generation,
+    uninstall_diagram_renderer, uninstall_fence, uninstall_fence_placeholder, uninstall_inline_math_renderer,
+    uninstall_math_renderer,
 };
 pub use style::{DiagramPaint, MarkdownStyle};
-pub use table::TableShrink;
+pub use table::{Table, TablePlan, TableShrink};
 pub use task::TaskActiveMark;
 pub use text_links::TextLink;
 pub use transform::{InputEdit, InputTransform, parse_with_transform};
 
 use crate::budget::Budget;
-use crate::syntax::{Highlighter, SyntaxTheme};
 pub use crate::syntax::Syntax;
-use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
+use crate::syntax::{Highlighter, SyntaxTheme};
 pub use cache::{
-    AppendableSource, MarkdownSource, StreamSourceKey, parse_cached, parse_cached_with,
-    parse_cached_with_transform, trim_unused,
+    AppendableSource, MarkdownSource, StreamSourceKey, parse_cached, parse_cached_with, parse_cached_with_transform,
+    trim_unused,
 };
+pub use highlight::{Highlight, HighlightItem};
+use links::{CodeLink, LinkHelp, LinkLook, LinkRing, LinkTargets, LinkWire};
 #[cfg(test)]
 use memo::{block_builds, reset_block_builds};
-pub use highlight::{Highlight, HighlightItem};
 pub use parser::{parse, parse_with};
 
 use autolink::autolink_inline;
 #[cfg(test)]
-use cache::{CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta};
 use cache::{
-    CopySourceOwner, copy_src_string, doc_cached_verified, doc_cached_with_transform,
-    stream_cached_verified, stream_cached_with_transform,
+    CACHE, PARSES, REPARSED_BLOCKS, STREAMS, doc_cached, doc_cached_with_meta, stream_cached, stream_cached_with_meta,
+};
+use cache::{
+    CopySourceOwner, copy_src_string, doc_cached_verified, doc_cached_with_transform, stream_cached_verified,
+    stream_cached_with_transform,
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
 use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
-use task::{TaskPaint, TaskState, active_box, active_mark};
-use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded_cow};
-#[cfg(test)]
-use parser::unpadded;
 #[cfg(test)]
 use parser::parse_doc;
-use render::{Renderer, hash_of, rendered_keys, source_copy};
+#[cfg(test)]
+use parser::unpadded;
+use parser::{BlockMap, CLOSE, Cut, LINK_CLOSE, PAD, ParsedDoc, Source, SpanMap, parse_doc_with, unpadded_cow};
 #[cfg(test)]
 use render::test_renderer;
+use render::{Renderer, hash_of, rendered_keys, source_copy};
 #[cfg(test)]
 use stream::parse_streaming_with;
+use task::{TaskPaint, TaskState, active_box, active_mark};
 
 /// An inline style run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -198,7 +195,10 @@ pub enum Block {
     Para(Inline),
     Heading(u8, Inline),
     Code(String),
-    List { start: Option<u64>, items: Vec<Vec<Block>> },
+    List {
+        start: Option<u64>,
+        items: Vec<Vec<Block>>,
+    },
     Quote(Vec<Block>),
     Rule,
     /// A GFM table.
@@ -210,18 +210,11 @@ pub enum Block {
     /// An image (`![alt](src "title")`) that stands as a block of its own, as `markdown.css`'s
     /// `img { display: block }` sets one: a paragraph around it splits into the text before
     /// and after it. An image inside a link or emphasis stays its alt text in the line.
-    Image { src: String, alt: String, title: String },
-}
-
-/// A GFM table. Rows may have fewer cells than there are columns.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Table {
-    /// One per column: `:--` and none are `Start`, `:-:` is `Center`, `--:` is `End`.
-    pub align: Vec<Align>,
-    pub head: Vec<Inline>,
-    pub rows: Vec<Vec<Inline>>,
-    /// The source ends inside the last row (or the header), so it may still grow.
-    pub open: bool,
+    Image {
+        src: String,
+        alt: String,
+        title: String,
+    },
 }
 
 /// Markdown source as an element. See the module docs for cost and keys.
@@ -312,12 +305,61 @@ macro_rules! markdown_setters {
 
 impl Markdown {
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: MarkdownSource::Owned(src.into()), key: None, stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
-            on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
+        Markdown {
+            src: MarkdownSource::Owned(src.into()),
+            key: None,
+            stream_key: None,
+            style: None,
+            block_keys: Vec::new(),
+            highlights: Vec::new(),
+            dialect: Dialect::default(),
+            input_transform: None,
+            reveal: -1.0,
+            reveal_unit: rune::RevealUnit::Word,
+            reveal_caret: None,
+            streaming: false,
+            streaming_motion: true,
+            on_link: None,
+            on_link_secondary: None,
+            on_link_hover: None,
+            link_keys: links::LinkMemoKeys::default(),
+            link_menu: true,
+            link_look: None,
+            link_help: None,
+            link_ring: None,
+            link_targets: None,
+            code_link: None,
+            text_links: None,
+            inline_text: None,
+            inline_text_key: None,
+            on_task: None,
+            tasks_read_only: false,
+            selectable: false,
+            copy_source: false,
+            scroll_wide: false,
+            wrap_code: false,
+            wrap_anywhere: false,
+            tentative: None,
+            highlighter: Highlighter::builtin(),
             renderers: None,
             diagram_frame: None,
             diagram_frame_key: None,
-            code_frame: None, code_frame_key: None, diff_frame: None, code_wrap: None, code_wrap_key: None, quote_frame: None, link_favicon: None, link_pill: None, emoji: None, images: None, on_image: None, missing_image: MissingImage::Glyph, trailing_last_line: None, justify: false, reveal_lines: None }
+            code_frame: None,
+            code_frame_key: None,
+            diff_frame: None,
+            code_wrap: None,
+            code_wrap_key: None,
+            quote_frame: None,
+            link_favicon: None,
+            link_pill: None,
+            emoji: None,
+            images: None,
+            on_image: None,
+            missing_image: MissingImage::Glyph,
+            trailing_last_line: None,
+            justify: false,
+            reveal_lines: None,
+        }
     }
     /// Highlight UTF-8 byte ranges of the Markdown source string (see [`find`]).
     ///
@@ -351,7 +393,9 @@ impl Markdown {
     }
     /// Default key (`"md-mark-{index}"`) for the `index`-th highlight in [`Self::highlights`]
     /// when [`Highlight::key`] was not set on it.
-    pub fn highlight_key(index: usize) -> String { format!("md-mark-{index}") }
+    pub fn highlight_key(index: usize) -> String {
+        format!("md-mark-{index}")
+    }
     /// Stable keys as `(source_byte_offset, key)` pairs. The offset is the start of the first
     /// source line of a rendered top-level block (including any indentation), not its ordinal.
     /// Recompute offsets against the current source after edits; keep the IDs themselves stable.
@@ -582,7 +626,9 @@ impl Markdown {
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    pub fn render(self, style: &MarkdownStyle) -> El { self.render_inner(style, None) }
+    pub fn render(self, style: &MarkdownStyle) -> El {
+        self.render_inner(style, None)
+    }
 
     pub(super) fn render_inner(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         let reveal_caret = self.reveal_caret.take();
@@ -598,38 +644,69 @@ impl Markdown {
             self.dialect,
             self.input_transform.as_ref(),
         );
-        let can_cache = !self.streaming && self.stream_key.is_none()
-            && self.on_link.is_none() && self.on_link_secondary.is_none() && self.on_link_hover.is_none()
-            && self.link_look.is_none() && self.link_help.is_none() && self.link_ring.is_none()
-            && self.link_targets.is_none() && self.code_link.is_none() && self.input_transform.is_none()
-            && self.text_links.is_none() && self.inline_text.is_none() && self.on_task.is_none() && !(self.selectable && self.copy_source)
-            && self.highlighter.is_builtin() && self.renderers.is_none() && self.diagram_frame.is_none()
-            && self.code_frame.is_none() && self.diff_frame.is_none()
-            && self.code_wrap.is_none() && self.quote_frame.is_none() && self.link_favicon.is_none() && self.link_pill.is_none()
-            && self.emoji.is_none() && self.images.is_none() && self.on_image.is_none()
+        let can_cache = !self.streaming
+            && self.stream_key.is_none()
+            && self.on_link.is_none()
+            && self.on_link_secondary.is_none()
+            && self.on_link_hover.is_none()
+            && self.link_look.is_none()
+            && self.link_help.is_none()
+            && self.link_ring.is_none()
+            && self.link_targets.is_none()
+            && self.code_link.is_none()
+            && self.input_transform.is_none()
+            && self.text_links.is_none()
+            && self.inline_text.is_none()
+            && self.on_task.is_none()
+            && !(self.selectable && self.copy_source)
+            && self.highlighter.is_builtin()
+            && self.renderers.is_none()
+            && self.diagram_frame.is_none()
+            && self.code_frame.is_none()
+            && self.diff_frame.is_none()
+            && self.code_wrap.is_none()
+            && self.quote_frame.is_none()
+            && self.link_favicon.is_none()
+            && self.link_pill.is_none()
+            && self.emoji.is_none()
+            && self.images.is_none()
+            && self.on_image.is_none()
             && self.trailing_last_line.is_none()
             && !(cfg!(feature = "mermaid") && src_ref.contains("mermaid"))
             && !(cfg!(feature = "math") && may_have_math)
             && !(global_renderers_active && (has_fence || may_have_math));
-        let settled_greedy_tail = !self.streaming
-            && self.justify
-            && self.reveal_lines.is_none()
-            && render::has_streamed_greedy_doc(doc_id);
+        let settled_greedy_tail =
+            !self.streaming && self.justify && self.reveal_lines.is_none() && render::has_streamed_greedy_doc(doc_id);
         let root = if can_cache {
             let renderer_gen = if has_fence || may_have_math { renderers::renderer_generation() } else { 0 };
             let h = rune::memo::digest(&(
                 (
-                    src_ref, style, root_key.as_deref(), &self.block_keys, &self.highlights,
-                    self.reveal.to_bits(), self.reveal_unit, self.dialect, renderer_gen,
+                    src_ref,
+                    style,
+                    root_key.as_deref(),
+                    &self.block_keys,
+                    &self.highlights,
+                    self.reveal.to_bits(),
+                    self.reveal_unit,
+                    self.dialect,
+                    renderer_gen,
                 ),
                 (
                     [
-                        self.streaming_motion, self.tasks_read_only, self.link_menu, self.selectable,
-                        self.scroll_wide, self.wrap_code, self.wrap_anywhere, self.justify,
+                        self.streaming_motion,
+                        self.tasks_read_only,
+                        self.link_menu,
+                        self.selectable,
+                        self.scroll_wide,
+                        self.wrap_code,
+                        self.wrap_anywhere,
+                        self.justify,
                         settled_greedy_tail,
                     ],
                     if settled_greedy_tail { doc_id } else { None },
-                    self.reveal_lines.map(f32::to_bits), self.missing_image, self.tentative,
+                    self.reveal_lines.map(f32::to_bits),
+                    self.missing_image,
+                    self.tentative,
                 ),
             ));
             rune::memo::cached(h, || self.render_uncached(style, borrowed_src, doc_id, settled_greedy_tail))
@@ -640,71 +717,47 @@ impl Markdown {
         if let Some(live) = reveal_caret { root.reveal_caret_into(&live) } else { root }
     }
 
-    fn render_uncached(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>, doc_id: Option<u64>, settled_greedy_tail: bool) -> El {
+    fn render_uncached(
+        mut self,
+        style: &MarkdownStyle,
+        borrowed_src: Option<&str>,
+        doc_id: Option<u64>,
+        settled_greedy_tail: bool,
+    ) -> El {
         #[cfg(test)]
         RENDERS.with(|n| n.set(n.get() + 1));
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
-        let transform = self.input_transform.as_ref();
-        let need_copy_backing = self.selectable && self.copy_source && borrowed_src.is_some();
-        let ((blocks, sources, tasks, starts, maps), orig_meta, orig_chunks, copy_snap) = match (self.streaming, self.stream_key) {
-            (true, Some(key)) => {
-                let (doc, meta, chunks, snap) = stream_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
-                (doc, meta, Some(chunks), snap)
-            }
-            (false, Some(key)) => {
-                let (doc, meta, snap) = doc_cached_verified(src_ref, key, self.dialect, transform, need_copy_backing);
-                (doc, meta, None, snap)
-            }
-            (true, None) => {
-                let (doc, meta, chunks) = stream_cached_with_transform(src_ref, self.dialect, transform);
-                (doc, meta, Some(chunks), None)
-            }
-            (false, None) => {
-                let (doc, meta) = doc_cached_with_transform(src_ref, self.dialect, transform);
-                (doc, meta, None, None)
-            }
-        };
-        let (blocks, maps, meta) = match &self.text_links {
-            Some(wire) => text_links::apply(&blocks, &maps, &orig_meta, wire),
-            None => (blocks, maps, orig_meta.clone()),
-        };
-        let chunks = orig_chunks.filter(|_| Rc::ptr_eq(&meta, &orig_meta) && meta.len() == blocks.len());
-        let keys = if self.block_keys.is_empty() {
-            Vec::new()
-        } else {
-            let mut by_start = std::collections::HashMap::with_capacity(self.block_keys.len());
-            for (offset, key) in &self.block_keys {
-                by_start.entry(*offset).or_insert(key.as_str());
-            }
-            starts.iter().map(|at| by_start.get(at).map_or_else(String::new, |&k| k.to_owned())).collect()
-        };
+        let ((blocks, sources, tasks, starts, maps), meta, chunks, copy_snap, keys) =
+            self.prepare_document(src_ref, self.selectable && self.copy_source && borrowed_src.is_some());
         let dirs = bidi::Dirs::default();
-        let root_dir = chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
-        let code_frame = (self.code_frame.is_some() || self.code_wrap.is_some() || self.wrap_code).then(|| CodeWire {
-            frame: self.code_frame.clone(), frame_key: self.code_frame_key,
-            wrap: self.code_wrap.clone(), wrap_key: self.code_wrap_key, wrap_default: self.wrap_code,
-        });
+        let root_dir =
+            chunks.as_deref().map_or_else(|| meta.iter().find_map(|p| p.dir), |c| c.root_dir(&meta)).or(self.tentative);
         if blocks.is_empty() && (self.streaming || settled_greedy_tail) {
             render::clear_streamed_greedy_doc(doc_id);
         }
+        let trailing_last_line = RefCell::new(self.trailing_last_line.take());
         let r = Renderer {
-            trailing_last_line: RefCell::new(self.trailing_last_line.take()),
-            cfg: &self, src: src_ref, s: style, sources,
-            next_source: Cell::new(0), next_diff: Cell::new(0),
-            tasks, next_task: Cell::new(0),
-            current_block_key: RefCell::new("b0".into()), current_top_block: Cell::new(0),
-            doc_id, code_frame, flow: Cell::default(), settled_greedy_tail,
+            trailing_last_line,
+            doc_id,
+            settled_greedy_tail,
+            ..self.renderer(src_ref, style, sources, tasks)
         };
         let chunked = self.streaming && keys.is_empty() && blocks.len() > render::LEAF_SIZE && chunks.is_some();
         // The document reads the way its first words do; until any arrive, the way it was asked.
         let root = memo::with_renderer(&r, || {
-            bidi::directed(r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs), root_dir).selection_group(self.selectable)
+            bidi::directed(
+                r.blocks_with_chunks(&blocks, Some(&meta), chunks.as_deref(), &maps, &keys, true, &dirs),
+                root_dir,
+            )
+            .selection_group(self.selectable)
         });
         let root = if self.streaming && !self.streaming_motion { root.instant_changes() } else { root };
-        if !(self.selectable && self.copy_source) { return root; }
+        if !(self.selectable && self.copy_source) {
+            return root;
+        }
         let names = if chunked { Vec::new() } else { rendered_keys(blocks.len(), &keys) };
         let copy_src = match (borrowed_src, copy_snap) {
-            (_, Some(snap)) => CopySourceOwner::Epoch(snap),
+            (_, Some(owner)) => owner,
             (None, None) => CopySourceOwner::Source(self.src),
             (Some(s), None) => CopySourceOwner::Owned(copy_src_string(s)),
         };
