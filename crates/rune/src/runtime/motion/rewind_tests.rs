@@ -2,11 +2,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::*;
+use crate::edit::{Key, KeyEvent};
 use crate::frame::stage::{FrameStage, StageBoundary, new_host_observability};
 use crate::rewind::Rewind;
 use crate::{
-    App, AppSpec, Color, Cx, El, Env, Runtime, TextEdit, TextStyle, Transition, col, el, memo,
-    text, text_input,
+    App, AppSpec, Color, Cx, El, Env, Mods, Runtime, TextEdit, TextStyle, Transition, col, el,
+    memo, text, text_input,
 };
 
 #[test]
@@ -18,14 +19,17 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
     fn form_view(s: &FormState, _: &mut Cx<FormState>) -> El {
         let mut redacted_parent = text("masked-parent").key("redacted-parent");
         redacted_parent.static_text_mut().unwrap().redacted = true;
-        let redacted_parent = redacted_parent.child(
-            el().key("redacted-child")
-                .child(el().key("redacted-grandchild").trace_name("redacted_leaf")),
-        );
+        let redacted_parent = redacted_parent
+            .child(
+                el().key("redacted-child")
+                    .child(el().key("redacted-grandchild").trace_name("redacted_leaf")),
+            )
+            .portal_to("portal-host", el().key("redacted-portal-child"));
 
         col()
             .key("root")
             .size(320.0, 240.0)
+            .child(el().key("portal-host").overlay_target("portal-host"))
             .child(
                 el().key("public-branch")
                     .child(el().key("public-leaf").trace_name("public_leaf")),
@@ -65,7 +69,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
             .unwrap_or_else(|| panic!("missing key {k}"))
     };
 
-    for public_key in ["root", "public-branch", "public-leaf"] {
+    for public_key in ["root", "portal-host", "public-branch", "public-leaf"] {
         let idx = by_key(&rt, public_key);
         assert!(
             !rt.tree.nodes[idx].in_secure(),
@@ -82,6 +86,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
         "redacted-parent",
         "redacted-child",
         "redacted-grandchild",
+        "redacted-portal-child",
         "secure-input",
     ] {
         let idx = by_key(&rt, secure_key);
@@ -95,40 +100,52 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
 }
 
 #[test]
-fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secured_parent() {
+fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_toggled_parent() {
     struct SecState {
         secure: bool,
+        show_vault: bool,
         show_child: bool,
         tick: u32,
         rewind: Rewind,
     }
 
     fn sec_view(s: &SecState, _: &mut Cx<SecState>) -> El {
-        let mut vault = col().key("vault").size(160.0, 80.0);
-        if s.secure {
-            vault = vault.secure();
-        }
-        if s.show_child {
-            vault = vault.child(
-                el().key("departing-secret")
-                    .trace_name("departing_secret_trace")
-                    .size(120.0, 24.0)
-                    .fill(Color::WHITE)
-                    .transition(Transition::opacity()),
-            );
-        }
-        col()
+        let mut root = col()
             .key("root")
             .size(240.0, 160.0)
-            .child(memo("memo-slot", s.tick, || {
-                el().key("memo-public").size(80.0, 20.0).fill(Color::WHITE)
-            }))
-            .child(vault)
+            .child(el().key("public-peer").size(80.0, 20.0).fill(Color::WHITE));
+        if s.show_vault {
+            let mut vault = col().key("vault").size(160.0, 100.0).child(memo(
+                "vault-memo-slot",
+                s.tick,
+                || {
+                    el().key("memo-inside-vault")
+                        .trace_name("memo_inside_vault_trace")
+                        .size(80.0, 20.0)
+                        .fill(Color::WHITE)
+                },
+            ));
+            if s.secure {
+                vault = vault.secure();
+            }
+            if s.show_child {
+                vault = vault.child(
+                    el().key("departing-secret")
+                        .trace_name("departing_secret_trace")
+                        .size(120.0, 24.0)
+                        .fill(Color::WHITE)
+                        .transition(Transition::opacity()),
+                );
+            }
+            root = root.child(vault);
+        }
+        root
     }
 
     let mut rt = Runtime::new(
         SecState {
             secure: false,
+            show_vault: true,
             show_child: true,
             tick: 0,
             rewind: Rewind::new(),
@@ -147,11 +164,17 @@ fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secure
         before
             .names
             .iter()
+            .any(|n| n.as_str() == "memo_inside_vault_trace")
+    );
+    assert!(
+        before
+            .names
+            .iter()
             .any(|n| n.as_str() == "departing_secret_trace")
     );
 
-    // Turn `vault` secure in the same commit that starts `departing-secret`'s exit animation:
-    // the exiting tail node must inherit `IN_SECURE` and scrub its previously interned tape name.
+    // Turn `vault` secure while keeping `s.tick == 0` (testing memoized child inside `vault`) and
+    // starting `departing-secret`'s exit animation in the same commit.
     rt.update(|s, _| {
         s.secure = true;
         s.show_child = false;
@@ -159,17 +182,19 @@ fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secure
     rt.frame(1.0 / 60.0);
     assert!(rt.tree.has_secure_nodes);
     assert!(rt.motion.has_secure_nodes);
-    let departing_idx = rt
-        .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("departing-secret"))
-        .expect("departing child stays mounted while exiting");
-    assert!(rt.is_exiting(rt.tree.nodes[departing_idx].id));
-    assert!(
-        rt.tree.nodes[departing_idx].in_secure(),
-        "exiting child under newly secured parent must receive IN_SECURE"
-    );
+    for key in ["vault", "memo-inside-vault", "departing-secret"] {
+        let idx = rt
+            .tree
+            .nodes
+            .iter()
+            .position(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("expected {key} in tree"));
+        assert!(
+            rt.tree.nodes[idx].in_secure(),
+            "{key} must have IN_SECURE under newly secured vault"
+        );
+        assert!(rt.tree.node_is_secure(idx));
+    }
     for i in 0..rt.tree.nodes.len() {
         assert_eq!(
             rt.tree.node_is_secure(i),
@@ -178,16 +203,19 @@ fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secure
         );
     }
     let mid_exit = rt.state.rewind.snapshot_clip();
-    assert!(mid_exit.names.iter().any(|n| n.as_str() == "memo-public"));
+    assert!(mid_exit.names.iter().any(|n| n.as_str() == "public-peer"));
     assert!(
         mid_exit.names.iter().all(|n| {
-            !n.as_str().contains("vault") && !n.as_str().contains("departing_secret_trace")
+            !n.as_str().contains("vault")
+                && !n.as_str().contains("memo_inside_vault_trace")
+                && !n.as_str().contains("departing_secret_trace")
         }),
-        "exiting child under newly secured parent must be scrubbed from Rewind: {:?}",
+        "memo child and exiting child under newly secured parent must be scrubbed: {:?}",
         mid_exit.names
     );
 
-    // Unmount `.secure()` and advance until exits prune: `has_secure_nodes` clears back to false.
+    // Toggle `vault` back to non-secure with `s.tick == 0`: memo child must lose `IN_SECURE`,
+    // then unmount `vault` and let exits finish so `has_secure_nodes` clears.
     rt.update(|s, _| s.secure = false);
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
@@ -200,8 +228,128 @@ fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secure
             break;
         }
     }
+    let memo_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("memo-inside-vault"))
+        .unwrap();
+    assert!(!rt.tree.nodes[memo_idx].in_secure());
     assert!(!rt.tree.has_secure_nodes);
     assert!(!rt.motion.has_secure_nodes);
+
+    rt.update(|s, _| s.show_vault = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.tree.has_secure_nodes);
+}
+
+#[test]
+fn in_place_focus_sync_promotes_secure_input_without_commit_and_invalidates_prev_summary() {
+    struct FocusSecState {
+        first: TextEdit,
+        second: TextEdit,
+        tick: u32,
+        rewind: Rewind,
+    }
+
+    fn focus_sec_view(s: &FocusSecState, _: &mut Cx<FocusSecState>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .key("root")
+            .size(280.0, 140.0)
+            .child(
+                text_input(&s.first, style)
+                    .key("plain-first")
+                    .size(200.0, 28.0)
+                    .local_only()
+                    .on_edit(|st: &mut FocusSecState| &mut st.first),
+            )
+            .child(memo("second-slot", s.tick, || {
+                // Rebuilt only when `s.tick` changes; initial mount is non-secure.
+                el().key("memo-wrap").size(220.0, 36.0)
+            }))
+            .child(
+                text_input(&s.second, style)
+                    .key("promoted-second")
+                    .size(200.0, 28.0)
+                    .local_only()
+                    .on_edit(|st: &mut FocusSecState| &mut st.second),
+            )
+    }
+
+    let mut first = TextEdit::new("alpha");
+    first.focused = true;
+    let second = TextEdit::new("hunter2");
+    let mut rt = Runtime::new(
+        FocusSecState {
+            first,
+            second,
+            tick: 0,
+            rewind: Rewind::new(),
+        },
+        focus_sec_view,
+        (280.0, 140.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|s, tx| tx.record_rewind(Some(&s.rewind)));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.tree.has_secure_nodes);
+    assert!(!rt.motion.has_secure_nodes);
+    assert!(
+        rt.state
+            .rewind
+            .snapshot_clip()
+            .names
+            .iter()
+            .any(|n| n.as_str() == "promoted-second")
+    );
+
+    let commits_before = rt.stats.commits;
+    // Mutate `second` to secure in app state WITHOUT marking a commit dirty, then Tab focus into
+    // `promoted-second` (which is `local_only()`, so `sync_input_focus` mutates the mounted `Node`
+    // in place with zero rebuild commits!).
+    rt.state.second.set_secure(true);
+    rt.key_down(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    assert_eq!(
+        rt.stats.commits, commits_before,
+        "local_only Tab focus move must not run a commit"
+    );
+
+    let second_idx = rt
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some("promoted-second"))
+        .unwrap();
+    let second_path = rt.tree.nodes[second_idx].path.to_string();
+    assert!(rt.tree.has_secure_nodes);
+    assert!(rt.motion.has_secure_nodes);
+    assert!(rt.tree.nodes[second_idx].in_secure());
+    assert!(rt.tree.node_is_secure(second_idx));
+    assert!(rt.element_is_secure(&second_path));
+
+    // Recording a frame without committing scrubs the newly secured input's interned tape name.
+    rt.record_rewind();
+    assert!(
+        rt.state
+            .rewind
+            .snapshot_clip()
+            .names
+            .iter()
+            .all(|n| !n.as_str().contains("promoted-second")),
+        "in-place secure promotion must scrub Rewind immediately without waiting for commit"
+    );
+
+    // A subsequent commit keeps `has_secure_nodes == true` because `prev_summary` was invalidated.
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.tree.has_secure_nodes);
+    assert!(rt.motion.has_secure_nodes);
+    assert!(rt.element_is_secure(&second_path));
 }
 
 #[test]

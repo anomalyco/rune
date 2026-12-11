@@ -227,6 +227,20 @@ impl RuntimeCore {
         (bits & F_LOOP) != 0
     }
 
+    /// Repairs `NodeFlags::IN_SECURE`, `has_secure_nodes`, and `prev_summary` whenever an
+    /// in-place focus sync (`sync_input_focus`) promotes a mounted input node to secure without a
+    /// full `flatten`/`apply` pass.
+    pub(in crate::runtime) fn note_in_place_secure_transition(&mut self) {
+        let preorder = self
+            .tree
+            .fresh_input_indices()
+            .is_some_and(|ix| ix.preorder);
+        propagate_secure_flags(&mut self.tree.nodes, preorder);
+        self.tree.has_secure_nodes = true;
+        self.motion.set_has_secure_nodes(true);
+        self.commit.apply_scratch.prev_summary.invalidate();
+    }
+
     pub(in crate::runtime) fn prune_detached_tables(&mut self, prune_paths: bool) -> bool {
         self.prune_detached_tables_inner(prune_paths, None)
     }

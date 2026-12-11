@@ -1,37 +1,39 @@
+use super::super::removal::PostedTracker;
 use super::*;
 
 #[test]
-fn preboot_history_state_queries_action_center_once_and_reuses_reconciled_groups() {
-    let app = "com.example.app".to_owned();
-    let mut state = PrebootHistoryState::default();
-    assert_eq!(state, PrebootHistoryState::Unprobed);
+fn preboot_history_tracker_isolates_aumids_and_prunes_known_pairs_from_reconciled() {
+    let app_a = "com.example.alpha".to_owned();
+    let app_b = "com.example.beta".to_owned();
+    let mut tracker = PrebootHistoryTracker::default();
+    assert_eq!(HISTORY_OPEN_MAX_RETRIES, 3);
 
-    // Known in-process removal never queries Action Center history.
+    // Known in-process removal before probing never queries Action Center history.
     let known_effects = step_preboot_history(
-        &mut state,
+        &mut tracker,
         RemovalEvent::Remove {
-            app: app.clone(),
+            app: app_a.clone(),
             seq: 1,
             known_pairs: vec![("in-mem".to_owned(), "g:chat".to_owned())],
             unresolved_tags: Vec::new(),
         },
     );
-    assert_eq!(state, PrebootHistoryState::Unprobed);
+    assert_eq!(tracker.state_for(&app_a), Some(&AppPrebootState::Unprobed));
     assert_eq!(
         known_effects,
         vec![RemovalEffect::RemoveGroupedTag {
-            app: app.clone(),
+            app: app_a.clone(),
             seq: 1,
             tag: "in-mem".to_owned(),
             group: "g:chat".to_owned(),
         }]
     );
 
-    // First unknown-tag batch transitions to `Probing` and requests a single `QueryHistory`.
-    let first_unknown = step_preboot_history(
-        &mut state,
+    // First unknown-tag batch on `app_a` enters `Probing` without disturbing `app_b`.
+    let first_a = step_preboot_history(
+        &mut tracker,
         RemovalEvent::Remove {
-            app: app.clone(),
+            app: app_a.clone(),
             seq: 2,
             known_pairs: Vec::new(),
             unresolved_tags: vec![
@@ -42,133 +44,122 @@ fn preboot_history_state_queries_action_center_once_and_reuses_reconciled_groups
         },
     );
     assert_eq!(
-        state,
-        PrebootHistoryState::Probing {
-            app: app.clone(),
-            pending_tags: vec![("tab-alpha".to_owned(), 2), ("preboot-1".to_owned(), 2)],
-        }
-    );
-    assert_eq!(
-        first_unknown,
+        first_a,
         vec![
             RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
+                app: app_a.clone(),
                 seq: 2,
                 tag: "tab-alpha".to_owned(),
                 group: DEFAULT_GROUP.to_owned(),
             },
             RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
+                app: app_a.clone(),
                 seq: 2,
                 tag: "preboot-1".to_owned(),
                 group: DEFAULT_GROUP.to_owned(),
             },
-            RemovalEffect::QueryHistory { app: app.clone() },
+            RemovalEffect::QueryHistory { app: app_a.clone() },
         ]
     );
 
-    // A second unknown-tag event arriving before `HistoryLoaded` coalesces into `pending_tags`
-    // without issuing a second `QueryHistory`.
-    let queued_while_probing = step_preboot_history(
-        &mut state,
+    // Concurrent `app_b` probe does NOT overwrite `app_a`'s `Probing` state.
+    let first_b = step_preboot_history(
+        &mut tracker,
         RemovalEvent::Remove {
-            app: app.clone(),
+            app: app_b.clone(),
             seq: 3,
             known_pairs: Vec::new(),
-            unresolved_tags: vec!["tab-beta".to_owned()],
+            unresolved_tags: vec!["b-tag".to_owned()],
         },
     );
-    assert_eq!(
-        queued_while_probing,
-        vec![RemovalEffect::RemoveGroupedTag {
-            app: app.clone(),
-            seq: 3,
-            tag: "tab-beta".to_owned(),
-            group: DEFAULT_GROUP.to_owned(),
-        }]
-    );
+    assert!(first_b.contains(&RemovalEffect::QueryHistory { app: app_b.clone() }));
+    assert!(matches!(
+        tracker.state_for(&app_a),
+        Some(AppPrebootState::Probing { .. })
+    ));
+    assert!(matches!(
+        tracker.state_for(&app_b),
+        Some(AppPrebootState::Probing { .. })
+    ));
 
-    // `HistoryLoaded` resolves `preboot-1`'s custom group immediately and retains `preboot-2`
-    // and `preboot-group-only` for future removals.
-    let loaded_effects = step_preboot_history(
-        &mut state,
+    // `HistoryLoaded` for `app_a` resolves `preboot-1` and retains `preboot-2`, `preboot-known`, and `preboot-grp`.
+    let loaded_a = step_preboot_history(
+        &mut tracker,
         RemovalEvent::HistoryLoaded {
-            app: app.clone(),
+            app: app_a.clone(),
             entries: vec![
                 ("preboot-1".to_owned(), "g:alerts".to_owned()),
                 ("preboot-2".to_owned(), "g:threads".to_owned()),
-                ("preboot-group-only".to_owned(), "g:room-7".to_owned()),
-                ("tab-alpha".to_owned(), DEFAULT_GROUP.to_owned()),
+                ("preboot-known".to_owned(), "g:known".to_owned()),
+                ("preboot-grp".to_owned(), "g:room-7".to_owned()),
             ],
         },
     );
     assert_eq!(
-        loaded_effects,
+        loaded_a,
         vec![RemovalEffect::RemoveGroupedTag {
-            app: app.clone(),
+            app: app_a.clone(),
             seq: 2,
             tag: "preboot-1".to_owned(),
             group: "g:alerts".to_owned(),
         }]
     );
+    // `app_b` is still `Probing` independently.
+    assert!(matches!(
+        tracker.state_for(&app_b),
+        Some(AppPrebootState::Probing { .. })
+    ));
+
+    // Removing `preboot-known` via `known_pairs` (e.g. re-posted in-session then removed) prunes it
+    // from `Reconciled.entries` so later unknown-tag calls don't re-emit a stale entry.
+    let known_prune = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::Remove {
+            app: app_a.clone(),
+            seq: 4,
+            known_pairs: vec![("preboot-known".to_owned(), "g:known".to_owned())],
+            unresolved_tags: Vec::new(),
+        },
+    );
+    assert_eq!(known_prune.len(), 1);
     assert_eq!(
-        state,
-        PrebootHistoryState::Reconciled {
-            app: app.clone(),
+        tracker.state_for(&app_a),
+        Some(&AppPrebootState::Reconciled {
             entries: vec![
                 ("preboot-2".to_owned(), "g:threads".to_owned()),
-                ("preboot-group-only".to_owned(), "g:room-7".to_owned()),
+                ("preboot-grp".to_owned(), "g:room-7".to_owned()),
             ],
-        }
+        })
     );
 
-    // Subsequent unknown-tag tab switches never emit `QueryHistory` again, while still resolving
-    // remaining preboot custom groups in O(1).
-    let repeat_tab_switch = step_preboot_history(
-        &mut state,
+    // Subsequent unknown-tag tab switches never emit `QueryHistory` again, while resolving `preboot-2`.
+    let repeat = step_preboot_history(
+        &mut tracker,
         RemovalEvent::Remove {
-            app: app.clone(),
-            seq: 4,
+            app: app_a.clone(),
+            seq: 5,
             known_pairs: Vec::new(),
             unresolved_tags: vec!["tab-gamma".to_owned(), "preboot-2".to_owned()],
         },
     );
     assert!(
-        !repeat_tab_switch
+        !repeat
             .iter()
-            .any(|e| matches!(e, RemovalEffect::QueryHistory { .. })),
-        "reconciled worker must never re-scan GetHistoryWithId"
+            .any(|e| matches!(e, RemovalEffect::QueryHistory { .. }))
     );
-    assert_eq!(
-        repeat_tab_switch,
-        vec![
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 4,
-                tag: "tab-gamma".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 4,
-                tag: "preboot-2".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 4,
-                tag: "preboot-2".to_owned(),
-                group: "g:threads".to_owned(),
-            },
-        ]
-    );
+    assert!(repeat.contains(&RemovalEffect::RemoveGroupedTag {
+        app: app_a.clone(),
+        seq: 5,
+        tag: "preboot-2".to_owned(),
+        group: "g:threads".to_owned(),
+    }));
 
     // `RemoveGroup` drains matching preboot entries into `detached_tags`.
     let group_effects = step_preboot_history(
-        &mut state,
+        &mut tracker,
         RemovalEvent::RemoveGroup {
-            app: app.clone(),
-            seq: 5,
+            app: app_a.clone(),
+            seq: 6,
             group: "g:room-7".to_owned(),
             detached_tags: vec!["live-in-room-7".to_owned()],
         },
@@ -176,150 +167,310 @@ fn preboot_history_state_queries_action_center_once_and_reuses_reconciled_groups
     assert_eq!(
         group_effects,
         vec![RemovalEffect::RemoveGroup {
-            app: app.clone(),
-            seq: 5,
+            app: app_a.clone(),
+            seq: 6,
             group: "g:room-7".to_owned(),
-            detached_tags: vec!["live-in-room-7".to_owned(), "preboot-group-only".to_owned(),],
+            detached_tags: vec!["live-in-room-7".to_owned(), "preboot-grp".to_owned()],
         }]
     );
     assert_eq!(
-        state,
-        PrebootHistoryState::Reconciled {
-            app,
+        tracker.state_for(&app_a),
+        Some(&AppPrebootState::Reconciled {
             entries: Vec::new(),
-        }
+        })
     );
 }
 
 #[test]
-fn preboot_history_retry_on_failure_and_batch_coalescing_preserve_causal_seq() {
-    let app = "com.example.retry".to_owned();
-    let mut state = PrebootHistoryState::default();
+fn preboot_history_preserves_pending_across_retries_caps_at_give_up_and_resolves_superseded_groups()
+{
+    let app = "com.example.superseded".to_owned();
+    let mut tracker = PrebootHistoryTracker::default();
 
-    let first = step_preboot_history(
-        &mut state,
-        RemovalEvent::Remove {
+    // `ResolveSupersededGroup` before `Reconciled` triggers `QueryHistory` and records `pending_groups`.
+    let sup_effects = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::ResolveSupersededGroup {
             app: app.clone(),
-            seq: 1,
-            known_pairs: Vec::new(),
-            unresolved_tags: vec!["tag-1".to_owned()],
+            seq: 10,
+            group: "g:chat".to_owned(),
         },
     );
-    assert!(first.contains(&RemovalEffect::QueryHistory { app: app.clone() }));
+    assert_eq!(
+        sup_effects,
+        vec![RemovalEffect::QueryHistory { app: app.clone() }]
+    );
 
-    // Transient `GetHistoryWithId` failure resets to `Unprobed` so the next call retries.
+    // Also queue an unresolved tag while probing.
+    let _ = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::Remove {
+            app: app.clone(),
+            seq: 11,
+            known_pairs: Vec::new(),
+            unresolved_tags: vec!["missed-tag".to_owned()],
+        },
+    );
+
+    // Failure #1 transitions to `RetryWait` while preserving BOTH `pending_tags` and `pending_groups`.
     assert!(
         step_preboot_history(
-            &mut state,
+            &mut tracker,
             RemovalEvent::HistoryLoadFailed { app: app.clone() }
         )
         .is_empty()
     );
-    assert_eq!(state, PrebootHistoryState::Unprobed);
+    assert_eq!(
+        tracker.state_for(&app),
+        Some(&AppPrebootState::RetryWait {
+            pending_tags: vec![("missed-tag".to_owned(), 11)],
+            pending_groups: vec![("g:chat".to_owned(), 10)],
+            failures: 1,
+        })
+    );
 
-    // Batch coalescing merges duplicate unprocessed `(app, tag, group)` removals using max `seq`
-    // without touching already-processed prefix entries (`0..from_idx`).
-    let mut batch = vec![RemovalEffect::RemoveGroupedTag {
-        app: app.clone(),
-        seq: 1,
-        tag: "already-executed".to_owned(),
-        group: DEFAULT_GROUP.to_owned(),
-    }];
-    coalesce_removal_effects(
-        &mut batch,
-        1,
-        vec![
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 2,
-                tag: "already-executed".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 3,
-                tag: "dup-tab".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 7,
-                tag: "dup-tab".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::QueryHistory { app: app.clone() },
-            RemovalEffect::QueryHistory { app: app.clone() },
-        ],
+    // Next removal promotes `RetryWait -> Probing` and re-emits `QueryHistory`; when `HistoryLoaded`
+    // succeeds, BOTH the preserved `missed-tag` AND preboot entries in `g:chat` are emitted!
+    let retry_effects = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::Remove {
+            app: app.clone(),
+            seq: 12,
+            known_pairs: vec![("known-only".to_owned(), DEFAULT_GROUP.to_owned())],
+            unresolved_tags: Vec::new(),
+        },
+    );
+    assert!(retry_effects.contains(&RemovalEffect::QueryHistory { app: app.clone() }));
+
+    let resolved = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::HistoryLoaded {
+            app: app.clone(),
+            entries: vec![
+                ("missed-tag".to_owned(), "g:custom".to_owned()),
+                ("preboot-chat-old".to_owned(), "g:chat".to_owned()),
+                ("kept-other".to_owned(), "g:other".to_owned()),
+            ],
+        },
     );
     assert_eq!(
-        batch,
+        resolved,
         vec![
             RemovalEffect::RemoveGroupedTag {
                 app: app.clone(),
-                seq: 1,
-                tag: "already-executed".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
+                seq: 11,
+                tag: "missed-tag".to_owned(),
+                group: "g:custom".to_owned(),
             },
             RemovalEffect::RemoveGroupedTag {
                 app: app.clone(),
-                seq: 2,
-                tag: "already-executed".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
+                seq: 10,
+                tag: "preboot-chat-old".to_owned(),
+                group: "g:chat".to_owned(),
             },
-            RemovalEffect::RemoveGroupedTag {
-                app: app.clone(),
-                seq: 7,
-                tag: "dup-tab".to_owned(),
-                group: DEFAULT_GROUP.to_owned(),
-            },
-            RemovalEffect::QueryHistory { app },
         ]
+    );
+
+    // Verify retry cap (`PREBOOT_PROBE_MAX_RETRIES = 3`) transitions permanently to `GiveUp`.
+    let broken_app = "com.example.broken".to_owned();
+    for attempt in 1..=PREBOOT_PROBE_MAX_RETRIES {
+        let ev = step_preboot_history(
+            &mut tracker,
+            RemovalEvent::Remove {
+                app: broken_app.clone(),
+                seq: u64::from(attempt),
+                known_pairs: Vec::new(),
+                unresolved_tags: vec!["u".to_owned()],
+            },
+        );
+        assert!(ev.contains(&RemovalEffect::QueryHistory {
+            app: broken_app.clone()
+        }));
+        let _ = step_preboot_history(
+            &mut tracker,
+            RemovalEvent::HistoryLoadFailed {
+                app: broken_app.clone(),
+            },
+        );
+    }
+    assert_eq!(
+        tracker.state_for(&broken_app),
+        Some(&AppPrebootState::GiveUp)
+    );
+    let after_give_up = step_preboot_history(
+        &mut tracker,
+        RemovalEvent::Remove {
+            app: broken_app.clone(),
+            seq: 99,
+            known_pairs: Vec::new(),
+            unresolved_tags: vec!["u2".to_owned()],
+        },
+    );
+    assert!(
+        !after_give_up
+            .iter()
+            .any(|e| matches!(e, RemovalEffect::QueryHistory { .. })),
+        "GiveUp must stop re-querying GetHistoryWithId"
     );
 }
 
 #[test]
-fn posted_tracker_plan_remove_preserves_evicted_custom_groups_and_post_after_remove_seq() {
-    let mut tracker = PostedTracker::new();
-    let (applied, _) = tracker.set_limit(2);
-    assert_eq!(applied, 2);
-
-    // Insert 3 custom-group toasts so `t-old` is evicted from click-handler retention.
-    tracker.insert_grouped("id-old".into(), "t-old".into(), "g:custom".into(), 10i64);
-    tracker.insert_grouped("id-keep".into(), "t-keep".into(), "g:custom".into(), 20i64);
-    let evicted = tracker.insert_grouped("id-new".into(), "t-new".into(), "g:other".into(), 30i64);
-    assert_eq!(evicted.len(), 1);
-    assert_eq!(evicted[0].tag, "t-old");
-
-    // `plan_remove` resolves both live `t-keep` and evicted `t-old` without classifying either as unresolved.
-    let (remove_seq, removed, known_pairs, unresolved) =
-        tracker.plan_remove(&["t-old", "t-keep", "t-keep", "never-posted"]);
-    assert_eq!(removed.len(), 1);
-    assert_eq!(removed[0].tag, "t-keep");
+fn worker_gate_backoff_and_bounded_queue_coalescer_bound_failures_and_memory() {
+    let mut gate = WorkerGateState::default();
     assert_eq!(
-        known_pairs,
+        step_worker_gate(&mut gate, WorkerGateEvent::AcquireForSend),
+        WorkerGateDecision::SpawnNow { prior_failures: 0 }
+    );
+    step_worker_gate(
+        &mut gate,
+        WorkerGateEvent::SpawnFailed { prior_failures: 0 },
+    );
+    assert_eq!(
+        gate,
+        WorkerGateState::Cooldown {
+            remaining_skips: WORKER_SPAWN_COOLDOWN_CALLS,
+            failures: 1,
+        }
+    );
+    for _ in 0..WORKER_SPAWN_COOLDOWN_CALLS {
+        assert_eq!(
+            step_worker_gate(&mut gate, WorkerGateEvent::AcquireForSend),
+            WorkerGateDecision::DropDisabled
+        );
+    }
+    assert_eq!(
+        step_worker_gate(&mut gate, WorkerGateEvent::AcquireForSend),
+        WorkerGateDecision::SpawnNow { prior_failures: 1 }
+    );
+
+    // Apartment failure immediately marks `Disabled` so no further threads spawn.
+    step_worker_gate(&mut gate, WorkerGateEvent::SpawnSucceeded);
+    assert_eq!(gate, WorkerGateState::Active);
+    step_worker_gate(&mut gate, WorkerGateEvent::ApartmentFailed);
+    assert_eq!(gate, WorkerGateState::Disabled);
+    assert_eq!(
+        step_worker_gate(&mut gate, WorkerGateEvent::AcquireForSend),
+        WorkerGateDecision::DropDisabled
+    );
+
+    // Queue & effect coalescers merge same-app bursts and bound length to `REMOVAL_QUEUE_CAP`.
+    let mut overflow = Vec::new();
+    for i in 0..(REMOVAL_QUEUE_CAP + 10) {
+        coalesce_queued_event(
+            &mut overflow,
+            RemovalEvent::Remove {
+                app: "com.example.app".to_owned(),
+                seq: i as u64,
+                known_pairs: Vec::new(),
+                unresolved_tags: vec![format!("tab-{i}")],
+            },
+            4,
+        );
+    }
+    assert_eq!(overflow.len(), 1);
+    coalesce_queued_event(
+        &mut overflow,
+        RemovalEvent::RemoveGroup {
+            app: "com.example.app".to_owned(),
+            seq: 500,
+            group: "g:one".to_owned(),
+            detached_tags: vec!["a".to_owned()],
+        },
+        2,
+    );
+    coalesce_queued_event(
+        &mut overflow,
+        RemovalEvent::RemoveGroup {
+            app: "com.example.app".to_owned(),
+            seq: 501,
+            group: "g:one".to_owned(),
+            detached_tags: vec!["b".to_owned()],
+        },
+        2,
+    );
+    assert_eq!(overflow.len(), 2);
+
+    let mut effects = Vec::new();
+    coalesce_removal_effects(
+        &mut effects,
+        0,
         vec![
-            ("t-old".to_owned(), "g:custom".to_owned()),
-            ("t-keep".to_owned(), "g:custom".to_owned()),
-        ]
+            RemovalEffect::RemoveGroup {
+                app: "com.example.app".to_owned(),
+                seq: 1,
+                group: "g:one".to_owned(),
+                detached_tags: vec!["a".to_owned()],
+            },
+            RemovalEffect::RemoveGroup {
+                app: "com.example.app".to_owned(),
+                seq: 3,
+                group: "g:one".to_owned(),
+                detached_tags: vec!["b".to_owned()],
+            },
+        ],
     );
-    assert_eq!(unresolved, vec!["never-posted".to_owned()]);
-    assert!(!tracker.has_tag_posted_after("t-keep", "g:custom", remove_seq));
-
-    // Re-posting `t-keep` after `plan_remove` advances its causal sequence above `remove_seq`,
-    // protecting the newly posted toast from a delayed background removal.
-    tracker.insert_grouped(
-        "id-keep-2".into(),
-        "t-keep".into(),
-        "g:custom".into(),
-        40i64,
+    assert_eq!(
+        effects,
+        vec![RemovalEffect::RemoveGroup {
+            app: "com.example.app".to_owned(),
+            seq: 3,
+            group: "g:one".to_owned(),
+            detached_tags: vec!["a".to_owned(), "b".to_owned()],
+        }]
     );
-    assert!(tracker.has_tag_posted_after("t-keep", "g:custom", remove_seq));
-    assert!(tracker.has_group_posted_after("g:custom", remove_seq));
-    assert!(!tracker.has_group_posted_after("g:other", remove_seq));
+}
 
-    let (group_seq, group_removed, detached_tags) = tracker.plan_remove_group("g:custom");
-    assert!(group_seq > remove_seq);
-    assert_eq!(group_removed.len(), 1);
-    assert_eq!(detached_tags, vec!["t-keep".to_owned()]);
-    assert!(!tracker.has_group_posted_after("g:custom", group_seq));
+#[test]
+fn posted_tracker_reserves_pre_show_seq_survives_retention_eviction_and_tracks_cross_group_replace()
+{
+    let mut tracker = PostedTracker::new();
+    let (applied, _) = tracker.set_limit(1);
+    assert_eq!(applied, 1);
+
+    // 1. Cross-group same-tag replacement: ungrouped `"same-tag"` replaced by `"g:team"` keeps
+    //    `("same-tag", "rune")` in `known_pairs` when `plan_remove` later runs.
+    tracker.insert("id-1".into(), "same-tag".into(), 1i64);
+    let displaced =
+        tracker.insert_grouped("id-1b".into(), "same-tag".into(), "g:team".into(), 2i64);
+    assert_eq!(displaced.len(), 1);
+    assert_eq!(displaced[0].group, DEFAULT_GROUP);
+
+    let (remove_seq, removed, known_pairs, unresolved) = tracker.plan_remove(&["same-tag"]);
+    assert_eq!(removed.len(), 1);
+    assert!(unresolved.is_empty());
+    assert!(known_pairs.contains(&("same-tag".to_owned(), "g:team".to_owned())));
+    assert!(known_pairs.contains(&("same-tag".to_owned(), DEFAULT_GROUP.to_owned())));
+
+    // 2. Pre-Show sequence reservation protects in-flight `Show` and rolls back cleanly on error.
+    let failed_seq = tracker.reserve_post_seq("same-tag", "g:team");
+    assert!(tracker.has_tag_posted_after("same-tag", "g:team", remove_seq));
+    tracker.cancel_reserved_post(failed_seq, "same-tag", "g:team");
+    assert!(!tracker.has_tag_posted_after("same-tag", "g:team", remove_seq));
+
+    // 3. Committed post sequence survives `set_limit(1)` handle eviction (`post_ledger` is independent).
+    let committed_seq = tracker.reserve_post_seq("same-tag", "g:team");
+    let _ = tracker.commit_post(
+        committed_seq,
+        "id-2".into(),
+        "same-tag".into(),
+        "g:team".into(),
+        3i64,
+    );
+    // Evict `"same-tag"` from `entries` by inserting another toast at `limit == 1`.
+    let evicted = tracker.insert_grouped(
+        "id-other".into(),
+        "other-tag".into(),
+        "g:other".into(),
+        4i64,
+    );
+    assert_eq!(evicted.len(), 1);
+    assert_eq!(evicted[0].tag, "same-tag");
+    assert_eq!(tracker.id_for_tag("same-tag"), None);
+    // Despite handle eviction from `entries`, `post_ledger` still protects `"same-tag"` > `remove_seq`!
+    assert!(tracker.has_tag_posted_after("same-tag", "g:team", remove_seq));
+    assert!(tracker.has_group_posted_after("g:team", remove_seq));
+
+    let (grp_seq, _, detached_tags) = tracker.plan_remove_group("g:team");
+    assert_eq!(detached_tags, vec!["same-tag".to_owned()]);
+    assert!(!tracker.has_group_posted_after("g:team", grp_seq));
 }

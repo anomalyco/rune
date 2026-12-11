@@ -1,5 +1,5 @@
-//! Windows toast click-handler retention, causal removal sequencing, and background pre-boot
-//! Action Center history reconciliation state machine.
+//! Windows toast click-handler retention, cross-group displacement tracking, and bounded causal
+//! post-sequence ledger.
 
 use std::collections::VecDeque;
 
@@ -41,15 +41,29 @@ pub(crate) struct TrackedToast<T> {
     pub(crate) handle: T,
 }
 
-/// Bounded FIFO store of active Windows toast handles kept alive for their `Activated` callbacks.
+/// Bounded causal sequence entry for `(tag, group)` retained independently of [`PostedTracker`]'s
+/// click-handler cap (`set_click_retention`) so evicting a COM `ToastHandle` never loses the post
+/// sequence that protects a newly shown toast against an older queued removal.
+#[derive(Debug)]
+struct PostLedgerEntry {
+    tag: String,
+    group: String,
+    prev_seq: u64,
+    seq: u64,
+    reserved: bool,
+}
+
+/// Bounded FIFO store of active Windows toast handles kept alive for their `Activated` callbacks,
+/// paired with a bounded `(tag, group) -> post_seq` ledger and displaced-group index.
 ///
 /// Mutating operations return displaced [`TrackedToast`] values instead of dropping them in place
 /// so callers release mutex locks before invoking WinRT `RemoveActivated` / COM release (avoiding
 /// deadlocks with in-flight `Activated` callbacks).
 #[derive(Debug)]
 pub(crate) struct PostedTracker<T> {
-    entries: VecDeque<(u64, TrackedToast<T>)>,
+    entries: VecDeque<TrackedToast<T>>,
     evicted_groups: VecDeque<(String, String)>,
+    post_ledger: VecDeque<PostLedgerEntry>,
     limit: usize,
     next_seq: u64,
 }
@@ -59,6 +73,7 @@ impl<T> PostedTracker<T> {
         Self {
             entries: VecDeque::new(),
             evicted_groups: VecDeque::new(),
+            post_ledger: VecDeque::new(),
             limit: DEFAULT_CLICK_RETENTION,
             next_seq: 1,
         }
@@ -80,8 +95,8 @@ impl<T> PostedTracker<T> {
         seq
     }
 
-    fn record_evicted_group(&mut self, tag: &str, group: &str) {
-        if group == DEFAULT_GROUP {
+    fn record_displaced_group(&mut self, tag: &str, group: &str, include_default: bool) {
+        if !include_default && group == DEFAULT_GROUP {
             return;
         }
         self.evicted_groups
@@ -109,17 +124,120 @@ impl<T> PostedTracker<T> {
         matched
     }
 
+    /// Reserves a causal post sequence number for `(tag, group)` **before** `ToastNotifier::Show`
+    /// runs so any removal queued before `Show` sees `has_tag_posted_after == true`.
+    ///
+    /// Pair with [`Self::commit_post`] on `Show` success or [`Self::cancel_reserved_post`] on
+    /// `Show` failure.
+    pub(crate) fn reserve_post_seq(&mut self, tag: &str, group: &str) -> u64 {
+        let seq = self.alloc_seq();
+        let mut prev_seq = 0;
+        if let Some(pos) = self
+            .post_ledger
+            .iter()
+            .position(|e| e.tag == tag && e.group == group)
+        {
+            if let Some(old) = self.post_ledger.remove(pos) {
+                prev_seq = old.seq;
+            }
+        } else if self.post_ledger.len() >= MAX_CLICK_RETENTION {
+            self.post_ledger.pop_front();
+        }
+        self.post_ledger.push_back(PostLedgerEntry {
+            tag: tag.to_owned(),
+            group: group.to_owned(),
+            prev_seq,
+            seq,
+            reserved: true,
+        });
+        seq
+    }
+
+    /// Rolls back a [`Self::reserve_post_seq`] reservation when `ToastNotifier::Show` fails.
+    pub(crate) fn cancel_reserved_post(&mut self, seq: u64, tag: &str, group: &str) {
+        if let Some(pos) = self
+            .post_ledger
+            .iter()
+            .position(|e| e.tag == tag && e.group == group && e.seq == seq && e.reserved)
+        {
+            let prev_seq = self.post_ledger[pos].prev_seq;
+            if prev_seq == 0 {
+                self.post_ledger.remove(pos);
+            } else {
+                self.post_ledger[pos].seq = prev_seq;
+                self.post_ledger[pos].reserved = false;
+            }
+        }
+    }
+
+    /// Commits a shown toast under its pre-reserved `seq`, recording any cross-group displaced
+    /// entries so subsequent `remove(&[id])` calls still remove older groups in Action Center.
+    pub(crate) fn commit_post(
+        &mut self,
+        seq: u64,
+        id: String,
+        tag: String,
+        group: String,
+        handle: T,
+    ) -> Vec<TrackedToast<T>> {
+        if let Some(pos) = self
+            .post_ledger
+            .iter()
+            .position(|e| e.tag == tag && e.group == group)
+        {
+            if let Some(mut entry) = self.post_ledger.remove(pos) {
+                let applied = entry.seq.max(seq);
+                entry.seq = applied;
+                entry.prev_seq = applied;
+                entry.reserved = false;
+                self.post_ledger.push_back(entry);
+            }
+        } else {
+            if self.post_ledger.len() >= MAX_CLICK_RETENTION {
+                self.post_ledger.pop_front();
+            }
+            self.post_ledger.push_back(PostLedgerEntry {
+                tag: tag.clone(),
+                group: group.clone(),
+                prev_seq: seq,
+                seq,
+                reserved: false,
+            });
+        }
+
+        let mut displaced = self.remove_tag(&tag);
+        for old in &displaced {
+            if old.group != group {
+                self.record_displaced_group(&old.tag, &old.group, true);
+            }
+        }
+        self.evicted_groups
+            .retain(|(t, g)| !(t == &tag && g == &group));
+        while self.entries.len() >= self.limit {
+            if let Some(old) = self.entries.pop_front() {
+                self.record_displaced_group(&old.tag, &old.group, false);
+                displaced.push(old);
+            }
+        }
+        self.entries.push_back(TrackedToast {
+            id,
+            tag,
+            group,
+            handle,
+        });
+        displaced
+    }
+
     /// Updates the retention cap (clamped to `1..=MAX_CLICK_RETENTION`) and returns any oldest
     /// entries evicted by shrinking the cap, in FIFO eviction order.
     pub(crate) fn set_limit(&mut self, limit: usize) -> (usize, Vec<TrackedToast<T>>) {
         let clamped = clamp_click_retention(limit);
         self.limit = clamped;
-        // The oldest entries past the cap, front first, collected into an exact-size `Vec`.
         let excess = self.entries.len().saturating_sub(clamped);
         let mut evicted = Vec::with_capacity(excess);
         for _ in 0..excess {
-            if let Some((_, old)) = self.entries.pop_front() {
-                self.record_evicted_group(&old.tag, &old.group);
+            if let Some(old) = self.entries.pop_front() {
+                self.record_displaced_group(&old.tag, &old.group, false);
                 evicted.push(old);
             }
         }
@@ -139,6 +257,7 @@ impl<T> PostedTracker<T> {
 
     /// Inserts a newly posted toast with its Windows `group`, replacing any existing entry with
     /// the same `tag` before enforcing the retention cap.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert_grouped(
         &mut self,
         id: String,
@@ -146,26 +265,8 @@ impl<T> PostedTracker<T> {
         group: String,
         handle: T,
     ) -> Vec<TrackedToast<T>> {
-        let mut displaced = self.remove_tag(&tag);
-        self.evicted_groups
-            .retain(|(t, g)| !(t == &tag && g == &group));
-        while self.entries.len() >= self.limit {
-            if let Some((_, old)) = self.entries.pop_front() {
-                self.record_evicted_group(&old.tag, &old.group);
-                displaced.push(old);
-            }
-        }
-        let seq = self.alloc_seq();
-        self.entries.push_back((
-            seq,
-            TrackedToast {
-                id,
-                tag,
-                group,
-                handle,
-            },
-        ));
-        displaced
+        let seq = self.reserve_post_seq(&tag, &group);
+        self.commit_post(seq, id, tag, group, handle)
     }
 
     /// Removes and returns all tracked entries matching `tag`.
@@ -173,8 +274,8 @@ impl<T> PostedTracker<T> {
         let mut removed = Vec::new();
         let mut idx = 0;
         while idx < self.entries.len() {
-            if self.entries[idx].1.tag == tag {
-                if let Some((_, old)) = self.entries.remove(idx) {
+            if self.entries[idx].tag == tag {
+                if let Some(old) = self.entries.remove(idx) {
                     removed.push(old);
                 }
             } else {
@@ -189,8 +290,8 @@ impl<T> PostedTracker<T> {
         let mut removed = Vec::new();
         let mut idx = 0;
         while idx < self.entries.len() {
-            if self.entries[idx].1.group == group {
-                if let Some((_, old)) = self.entries.remove(idx) {
+            if self.entries[idx].group == group {
+                if let Some(old) = self.entries.remove(idx) {
                     removed.push(old);
                 }
             } else {
@@ -260,369 +361,39 @@ impl<T> PostedTracker<T> {
         (seq, removed, detached_tags)
     }
 
-    /// Whether a toast with `(tag, group)` was posted after causal sequence `seq`.
+    /// Whether a toast with `(tag, group)` reserved or committed a post sequence after `seq`,
+    /// independent of click-handler retention eviction.
     pub(crate) fn has_tag_posted_after(&self, tag: &str, group: &str, seq: u64) -> bool {
-        self.entries
+        self.post_ledger
             .iter()
-            .any(|(entry_seq, entry)| *entry_seq > seq && entry.tag == tag && entry.group == group)
+            .any(|e| e.seq > seq && e.tag == tag && e.group == group)
     }
 
-    /// Whether any toast in `group` was posted after causal sequence `seq`.
+    /// Whether any toast in `group` reserved or committed a post sequence after `seq`,
+    /// independent of click-handler retention eviction.
     pub(crate) fn has_group_posted_after(&self, group: &str, seq: u64) -> bool {
-        self.entries
+        self.post_ledger
             .iter()
-            .any(|(entry_seq, entry)| *entry_seq > seq && entry.group == group)
+            .any(|e| e.seq > seq && e.group == group)
     }
 
     /// Resolves the original notification `id` for `tag`, if still tracked.
     pub(crate) fn id_for_tag(&self, tag: &str) -> Option<&str> {
         self.entries
             .iter()
-            .find(|(_, entry)| entry.tag == tag)
-            .map(|(_, entry)| entry.id.as_str())
+            .find(|entry| entry.tag == tag)
+            .map(|entry| entry.id.as_str())
     }
 }
 
-fn push_unique_string(out: &mut Vec<String>, s: String) {
+pub(super) fn push_unique_string(out: &mut Vec<String>, s: String) {
     if !out.iter().any(|existing| existing == &s) {
         out.push(s);
     }
 }
 
-fn push_unique_pair(out: &mut Vec<(String, String)>, tag: String, group: String) {
+pub(super) fn push_unique_pair(out: &mut Vec<(String, String)>, tag: String, group: String) {
     if !out.iter().any(|(t, g)| t == &tag && g == &group) {
         out.push((tag, group));
     }
 }
-
-/// Explicit state machine tracking pre-launch Windows Action Center toast history on the
-/// background removal worker so `ToastNotificationHistory::GetHistoryWithId` runs at most once per
-/// `AppUserModelID`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) enum PrebootHistoryState {
-    /// Action Center history has not been queried yet for any `AppUserModelID`.
-    #[default]
-    Unprobed,
-    /// Waiting for the one-time `GetHistoryWithId` snapshot for `app` to resolve `pending_tags`.
-    Probing {
-        app: String,
-        pending_tags: Vec<(String, u64)>,
-    },
-    /// Pre-launch `(tag, group)` entries remaining in Action Center for `app`.
-    Reconciled {
-        app: String,
-        entries: Vec<(String, String)>,
-    },
-}
-
-/// Events driving [`PrebootHistoryState`] via [`step_preboot_history`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RemovalEvent {
-    Remove {
-        app: String,
-        seq: u64,
-        known_pairs: Vec<(String, String)>,
-        unresolved_tags: Vec<String>,
-    },
-    RemoveGroup {
-        app: String,
-        seq: u64,
-        group: String,
-        detached_tags: Vec<String>,
-    },
-    HistoryLoaded {
-        app: String,
-        entries: Vec<(String, String)>,
-    },
-    HistoryLoadFailed {
-        app: String,
-    },
-}
-
-/// Side effects returned by [`step_preboot_history`] for the background WinRT worker to run.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum RemovalEffect {
-    RemoveGroupedTag {
-        app: String,
-        seq: u64,
-        tag: String,
-        group: String,
-    },
-    RemoveGroup {
-        app: String,
-        seq: u64,
-        group: String,
-        detached_tags: Vec<String>,
-    },
-    QueryHistory {
-        app: String,
-    },
-}
-
-fn push_remove_tag_effect(
-    effects: &mut Vec<RemovalEffect>,
-    app: &str,
-    seq: u64,
-    tag: String,
-    group: String,
-) {
-    for effect in effects.iter_mut() {
-        if let RemovalEffect::RemoveGroupedTag {
-            app: e_app,
-            seq: e_seq,
-            tag: e_tag,
-            group: e_group,
-        } = effect
-            && e_app == app
-            && e_tag == &tag
-            && e_group == &group
-        {
-            *e_seq = (*e_seq).max(seq);
-            return;
-        }
-    }
-    effects.push(RemovalEffect::RemoveGroupedTag {
-        app: app.to_owned(),
-        seq,
-        tag,
-        group,
-    });
-}
-
-/// Pure state transition for [`PrebootHistoryState`], returning WinRT side effects without
-/// performing any I/O or COM calls.
-pub(crate) fn step_preboot_history(
-    state: &mut PrebootHistoryState,
-    event: RemovalEvent,
-) -> Vec<RemovalEffect> {
-    let mut effects = Vec::new();
-    match event {
-        RemovalEvent::Remove {
-            app,
-            seq,
-            known_pairs,
-            unresolved_tags,
-        } => {
-            for (tag, group) in known_pairs {
-                push_remove_tag_effect(&mut effects, &app, seq, tag, group);
-            }
-            let mut unique_unresolved = Vec::with_capacity(unresolved_tags.len());
-            for tag in unresolved_tags {
-                push_unique_string(&mut unique_unresolved, tag);
-            }
-            if unique_unresolved.is_empty() {
-                return effects;
-            }
-            for tag in &unique_unresolved {
-                push_remove_tag_effect(
-                    &mut effects,
-                    &app,
-                    seq,
-                    tag.clone(),
-                    DEFAULT_GROUP.to_owned(),
-                );
-            }
-            match state {
-                PrebootHistoryState::Reconciled {
-                    app: cur_app,
-                    entries,
-                } if *cur_app == app => {
-                    let mut idx = 0;
-                    while idx < entries.len() {
-                        if unique_unresolved.iter().any(|t| t == &entries[idx].0) {
-                            let (tag, group) = entries.remove(idx);
-                            if group != DEFAULT_GROUP {
-                                push_remove_tag_effect(&mut effects, &app, seq, tag, group);
-                            }
-                        } else {
-                            idx += 1;
-                        }
-                    }
-                }
-                PrebootHistoryState::Probing {
-                    app: cur_app,
-                    pending_tags,
-                } if *cur_app == app => {
-                    for tag in unique_unresolved {
-                        if let Some((_, existing_seq)) =
-                            pending_tags.iter_mut().find(|(t, _)| t == &tag)
-                        {
-                            *existing_seq = (*existing_seq).max(seq);
-                        } else {
-                            pending_tags.push((tag, seq));
-                        }
-                    }
-                }
-                PrebootHistoryState::Unprobed
-                | PrebootHistoryState::Probing { .. }
-                | PrebootHistoryState::Reconciled { .. } => {
-                    let pending_tags = unique_unresolved
-                        .into_iter()
-                        .map(|tag| (tag, seq))
-                        .collect();
-                    *state = PrebootHistoryState::Probing {
-                        app: app.clone(),
-                        pending_tags,
-                    };
-                    effects.push(RemovalEffect::QueryHistory { app });
-                }
-            }
-        }
-        RemovalEvent::RemoveGroup {
-            app,
-            seq,
-            group,
-            mut detached_tags,
-        } => {
-            if let PrebootHistoryState::Reconciled {
-                app: cur_app,
-                entries,
-            } = state
-                && *cur_app == app
-            {
-                let mut idx = 0;
-                while idx < entries.len() {
-                    if entries[idx].1 == group {
-                        let (tag, _) = entries.remove(idx);
-                        push_unique_string(&mut detached_tags, tag);
-                    } else {
-                        idx += 1;
-                    }
-                }
-            }
-            effects.push(RemovalEffect::RemoveGroup {
-                app,
-                seq,
-                group,
-                detached_tags,
-            });
-        }
-        RemovalEvent::HistoryLoaded { app, entries } => {
-            if let PrebootHistoryState::Probing {
-                app: cur_app,
-                pending_tags,
-            } = state
-                && *cur_app == app
-            {
-                let pending = std::mem::take(pending_tags);
-                let mut remaining = Vec::new();
-                for (tag, group) in entries {
-                    if tag.is_empty() || group.is_empty() {
-                        continue;
-                    }
-                    if let Some(&(_, seq)) = pending.iter().find(|(t, _)| t == &tag) {
-                        if group != DEFAULT_GROUP {
-                            push_remove_tag_effect(&mut effects, &app, seq, tag, group);
-                        }
-                    } else {
-                        push_unique_pair(&mut remaining, tag, group);
-                    }
-                }
-                *state = PrebootHistoryState::Reconciled {
-                    app,
-                    entries: remaining,
-                };
-            }
-        }
-        RemovalEvent::HistoryLoadFailed { app } => {
-            if matches!(
-                state,
-                PrebootHistoryState::Probing { app: cur_app, .. } if *cur_app == app
-            ) {
-                *state = PrebootHistoryState::Unprobed;
-            }
-        }
-    }
-    effects
-}
-
-/// Appends `incoming` onto `out`, deduplicating unprocessed effects in `out[from_idx..]` so rapid
-/// tab-switch bursts issue at most one WinRT removal RPC per `(app, tag, group)`.
-pub(crate) fn coalesce_removal_effects(
-    out: &mut Vec<RemovalEffect>,
-    from_idx: usize,
-    incoming: Vec<RemovalEffect>,
-) {
-    for next in incoming {
-        match next {
-            RemovalEffect::RemoveGroupedTag {
-                app,
-                seq,
-                tag,
-                group,
-            } => {
-                let mut merged = false;
-                for existing in &mut out[from_idx..] {
-                    if let RemovalEffect::RemoveGroupedTag {
-                        app: e_app,
-                        seq: e_seq,
-                        tag: e_tag,
-                        group: e_group,
-                    } = existing
-                        && *e_app == app
-                        && *e_tag == tag
-                        && *e_group == group
-                    {
-                        *e_seq = (*e_seq).max(seq);
-                        merged = true;
-                        break;
-                    }
-                }
-                if !merged {
-                    out.push(RemovalEffect::RemoveGroupedTag {
-                        app,
-                        seq,
-                        tag,
-                        group,
-                    });
-                }
-            }
-            RemovalEffect::RemoveGroup {
-                app,
-                seq,
-                group,
-                mut detached_tags,
-            } => {
-                let mut merged = false;
-                for existing in &mut out[from_idx..] {
-                    if let RemovalEffect::RemoveGroup {
-                        app: e_app,
-                        seq: e_seq,
-                        group: e_group,
-                        detached_tags: e_tags,
-                    } = existing
-                        && *e_app == app
-                        && *e_group == group
-                    {
-                        *e_seq = (*e_seq).max(seq);
-                        for tag in std::mem::take(&mut detached_tags) {
-                            push_unique_string(e_tags, tag);
-                        }
-                        merged = true;
-                        break;
-                    }
-                }
-                if !merged {
-                    out.push(RemovalEffect::RemoveGroup {
-                        app,
-                        seq,
-                        group,
-                        detached_tags,
-                    });
-                }
-            }
-            RemovalEffect::QueryHistory { app } => {
-                let already_queued = out[from_idx..].iter().any(|existing| {
-                    matches!(existing, RemovalEffect::QueryHistory { app: e_app } if *e_app == app)
-                });
-                if !already_queued {
-                    out.push(RemovalEffect::QueryHistory { app });
-                }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-#[path = "removal_tests.rs"]
-mod tests;

@@ -554,20 +554,12 @@ impl types::TreeState {
     /// by one), matching accessibility subtree suppression.
     #[inline]
     pub(crate) fn node_is_secure(&self, i: usize) -> bool {
-        let Some(n) = self.nodes.get(i) else {
-            return false;
-        };
-        if n.in_secure() || n.is_secure() {
-            return true;
-        }
-        if let Some(ix) = self.fresh_input_indices()
-            && !ix.inputs.iter().any(|&k| {
-                self.nodes
-                    .get(k)
-                    .is_some_and(|inp| inp.is_secure() && !inp.in_secure())
-            })
-        {
-            return false;
+        if self.input_indices.is_fresh(self.nodes_gen, &self.nodes) {
+            return self.has_secure_nodes
+                && self
+                    .nodes
+                    .get(i)
+                    .is_some_and(|n| n.in_secure() || n.is_secure());
         }
         Self::node_is_secure_in(&self.nodes, i)
     }
