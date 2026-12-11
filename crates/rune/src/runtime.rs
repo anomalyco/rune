@@ -200,7 +200,7 @@ pub(crate) use scroll::reveal::ScrollReveal;
 pub use commit::path::{child_path, path_segment};
 #[doc(hidden)]
 pub use scroll::watch::scroll_watch_state;
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) use scroll::x::LINE_POINTS;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use scroll::trackpad::NATIVE_DEFAULT as NATIVE_TRACKPAD_MOMENTUM;

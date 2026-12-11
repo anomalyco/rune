@@ -549,7 +549,7 @@ fn client_notification_flood_is_bounded_and_overflow_gets_overloaded() {
     std::fs::remove_file(&sock_path).ok();
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_arch = "wasm32")))]
 #[test]
 fn allowed_root_symlink_alias_permits_children_but_refuses_symlinks_inside_root() {
     use std::os::unix::fs::symlink;

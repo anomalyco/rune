@@ -417,7 +417,7 @@ fn check_output_target_inner(
     check_output_target_with_roots(path, method, canon_cwd.as_deref(), &roots)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
 pub(crate) fn check_output_target_with_roots_for_test(
     path: &Path,
     method: &str,
