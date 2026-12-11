@@ -452,10 +452,10 @@ impl RuntimeCore {
     }
 
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
-    /// `complementary`, `form`, `search`, a labelled `region`) that has a focusable entry, onto
+    /// `complementary`, `form`, `search`, a labelled `region`) that owns a focusable entry, onto
     /// the control focused last inside it, else its [`crate::El::landmark_entry`] control, else
-    /// its first Tab stop, as browsers and Windows apps cycle panes. Inside a modal it does
-    /// nothing: the modal is the only pane.
+    /// its first owned Tab stop, skipping wrapper landmarks with no owned controls. Inside a modal
+    /// it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
@@ -466,8 +466,7 @@ impl RuntimeCore {
                     .iter()
                     .copied()
                     .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
-                    .or_else(|| self.landmark_entry_in(i, &order))
-                    .or_else(|| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)))?;
+                    .or_else(|| self.landmark_entry_in(i, &order))?;
                 Some((i, first))
             })
             .collect();

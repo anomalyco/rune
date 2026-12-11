@@ -375,7 +375,9 @@ fn nested_landmark_before_outer_tab_stop_falls_back_to_outer_own_button() {
     f6(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("main-btn"));
 
-    // 3. Only when outer has no direct Tab stop of its own does F6 fall into the nested landmark.
+    // 3. When outer has no owned focusables or entry controls of its own, F6 skips the wrapper
+    //    landmark and enters the nested search landmark via its designated entry (never landing on
+    //    search-clear).
     let mut rt = Runtime::new(
         State { outer_has_own_button: false, outer_has_disabled_entry: false },
         view,
@@ -385,7 +387,92 @@ fn nested_landmark_before_outer_tab_stop_falls_back_to_outer_own_button() {
     rt.frame(0.0);
 
     f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+}
+
+#[test]
+fn wrapper_landmark_with_no_owned_controls_is_skipped_by_f6() {
+    struct State {
+        search_has_entry: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut search_input = btn("search-input");
+        if s.search_has_entry {
+            search_input = search_input.landmark_entry();
+        }
+        col().size(320.0, 320.0)
+            .child(
+                col().key("nav").role("navigation").size(300.0, 60.0)
+                    .child(btn("nav-btn")),
+            )
+            .child(
+                // Wrapper main landmark owns zero controls; only its nested search landmark does.
+                col().key("main").role("main").size(300.0, 140.0).child(
+                    col().key("search").role("search").size(260.0, 80.0)
+                        .child(btn("search-clear"))
+                        .child(search_input),
+                ),
+            )
+            .child(
+                col().key("aside").role("complementary").size(300.0, 60.0)
+                    .child(btn("aside-btn")),
+            )
+    }
+
+    // 1. With search-input designated as landmark_entry: F6 advances cleanly nav -> search-input
+    //    -> aside -> nav in both directions without ever landing on search-clear.
+    let mut rt = Runtime::new(
+        State { search_has_entry: true },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aside-btn"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
+
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aside-btn"));
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
+
+    // 2. Without landmark_entry on search: F6 visits search-clear once per cycle in both
+    //    directions instead of selecting search-clear twice for outer main + inner search.
+    let mut rt = Runtime::new(
+        State { search_has_entry: false },
+        view,
+        (320.0, 320.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
+    f6(&mut rt);
     assert_eq!(focused_key(&rt).as_deref(), Some("search-clear"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aside-btn"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
+
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("aside-btn"));
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-clear"));
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("nav-btn"));
 }
 
 #[test]
