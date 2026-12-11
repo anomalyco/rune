@@ -650,28 +650,24 @@ pub(crate) fn run(
             } else {
                 let r = view.drawn()[i];
                 let (dx, dy) = if pages { (f64::from(r[2]) * 0.9, f64::from(r[3]) * 0.9) } else { (LINE, LINE) };
-                let next_x = if x != 0 {
+                let delta_x = if x != 0 {
                     if !axes.x() { return false; }
-                    let raw = st.x.offset + st.x.toward(-dx * f64::from(x));
-                    if !raw.is_finite() { return false; }
-                    Some(clamp_scroll_offset(raw))
+                    let d = st.x.toward(-dx * f64::from(x));
+                    if !d.is_finite() { return false; }
+                    Some(d)
                 } else {
                     None
                 };
-                let next_y = if y != 0 {
+                let delta_y = if y != 0 {
                     if !axes.y() { return false; }
-                    let raw = st.offset + dy * f64::from(y);
-                    if !raw.is_finite() { return false; }
-                    Some(clamp_scroll_offset(raw))
+                    let d = dy * f64::from(y);
+                    if !d.is_finite() { return false; }
+                    Some(d)
                 } else {
                     None
                 };
-                match (next_x, next_y) {
-                    (Some(nx), Some(ny)) => tx.scroll_to_instant_f64(path, nx, ny),
-                    (Some(nx), None) => tx.scroll_to_x_f64(path, nx),
-                    (None, Some(ny)) => tx.scroll_to_y_f64(path, ny),
-                    (None, None) => return false,
-                }
+                if delta_x.is_none() && delta_y.is_none() { return false; }
+                tx.scroll_by_f64(path, delta_x, delta_y);
             }
             true
         }

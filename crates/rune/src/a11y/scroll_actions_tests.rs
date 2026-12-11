@@ -537,59 +537,59 @@ fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
     let mut rt = multi_viewport_runtime();
     let wakes = Arc::new(AtomicUsize::new(0));
     let wakes_cb = Arc::clone(&wakes);
-    let mut link = crate::a11y::AccessibilityLink::with_wake(Arc::new(move || {
-        wakes_cb.fetch_add(1, Ordering::Relaxed);
-    }));
+    let mut link = crate::a11y::AccessibilityLink::with_wake(Arc::new(move || { wakes_cb.fetch_add(1, Ordering::Relaxed); }));
     link.activate();
     let initial = link.service(&mut rt, "Scroll").expect("initial AccessKit tree");
-    let board_id = initial
-        .nodes
-        .iter()
-        .find(|(_, n)| n.author_id() == Some("board"))
-        .map(|(id, _)| *id)
-        .expect("board node");
-    let req = |action, data| ActionRequest {
-        action,
-        target_tree: TreeId::ROOT,
-        target_node: board_id,
-        data,
-    };
+    let board_id = initial.nodes.iter().find(|(_, n)| n.author_id() == Some("board")).map(|(id, _)| *id).expect("board node");
+    let req = |action, data| ActionRequest { action, target_tree: TreeId::ROOT, target_node: board_id, data };
     let item = || Some(ActionData::ScrollUnit(ScrollUnit::Item));
     let page = || Some(ActionData::ScrollUnit(ScrollUnit::Page));
 
-    link.queue_action(req(
-        Ak::SetScrollOffset,
-        Some(ActionData::SetScrollOffset(Point { x: 200.0, y: 300.0 })),
-    ));
+    link.queue_action(req(Ak::SetScrollOffset, Some(ActionData::SetScrollOffset(Point { x: 200.0, y: 300.0 }))));
     assert!(link.receive_core(rt.core_mut(), "Scroll"));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_offset_f64("board"), Some((200.0, 300.0)));
     let _ = link.service(&mut rt, "Scroll");
 
-    // Each two-axis UIA Scroll enqueues both axes under one inbox lock with a single host wake,
-    // and ONE single frame drains and updates BOTH axes immediately (not only after settle()).
-    for (horiz, vert, expected) in [
-        // Item X (-40) + Page Y (+144)
+    // Two-axis UIA Scroll enqueues both axes under one lock with a single host wake, and two
+    // sequential same-axis Scroll calls in one frame accumulate both increments (not overwrite).
+    for (first, second, expected) in [
         (req(Ak::ScrollLeft, item()), req(Ak::ScrollDown, page()), (160.0, 444.0)),
-        // Page X (200 * 0.9 = +180) + Item Y (-40)
         (req(Ak::ScrollRight, page()), req(Ak::ScrollUp, item()), (340.0, 404.0)),
-        // Item X (-40) + Item Y (+40)
         (req(Ak::ScrollLeft, item()), req(Ak::ScrollDown, item()), (300.0, 444.0)),
-        // Page X (-180) + Page Y (-144)
         (req(Ak::ScrollLeft, page()), req(Ak::ScrollUp, page()), (120.0, 300.0)),
+        (req(Ak::ScrollRight, item()), req(Ak::ScrollRight, item()), (200.0, 300.0)),
+        (req(Ak::ScrollDown, item()), req(Ak::ScrollDown, item()), (200.0, 380.0)),
+        (req(Ak::ScrollLeft, item()), req(Ak::ScrollLeft, item()), (120.0, 380.0)),
+        (req(Ak::ScrollRight, page()), req(Ak::ScrollRight, page()), (480.0, 380.0)),
     ] {
         let before_wakes = wakes.load(Ordering::Relaxed);
-        link.queue_actions([horiz, vert]);
-        assert_eq!(
-            wakes.load(Ordering::Relaxed),
-            before_wakes + 1,
-            "two-axis scroll batch must wake the host once"
-        );
+        link.queue_actions([first, second]);
+        assert_eq!(wakes.load(Ordering::Relaxed), before_wakes + 1, "scroll batch must wake host once");
         assert!(link.receive_core(rt.core_mut(), "Scroll"));
         rt.frame(1.0 / 60.0);
         assert_eq!(rt.scroll_offset_f64("board"), Some(expected));
         let _ = link.service(&mut rt, "Scroll");
     }
+
+    // Two separate sequential Scroll calls before the next frame accumulate both increments.
+    link.queue_action(req(Ak::ScrollUp, item()));
+    link.queue_action(req(Ak::ScrollUp, item()));
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((480.0, 300.0)));
+    let _ = link.service(&mut rt, "Scroll");
+
+    // Incremental Scroll mid-glide starts from the animated target (100, 200), not the drawn offset.
+    rt.update(|_, tx| tx.scroll_to("board", 100.0, 200.0));
+    assert!(rt.frame(1.0 / 60.0));
+    let (mid_x, mid_y) = rt.scroll_offset_f64("board").expect("mid-glide offset");
+    assert!(mid_x > 100.0 && mid_y > 200.0, "glide still in flight: ({mid_x}, {mid_y})");
+    let _ = link.service(&mut rt, "Scroll");
+    link.queue_actions([req(Ak::ScrollRight, item()), req(Ak::ScrollDown, item())]);
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((140.0, 240.0)));
 }
 
 #[test]
