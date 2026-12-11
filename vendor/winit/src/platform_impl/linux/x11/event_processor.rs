@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::raw::{c_char, c_int, c_long, c_ulong};
 use std::slice;
 use std::sync::{Arc, Mutex};
@@ -72,7 +72,7 @@ pub struct EventProcessor {
     // delivered at near the same time.
     pub xfiltered_modifiers: VecDeque<u8>,
     pub xmodmap: util::ModifierKeymap,
-    pub is_composing: bool,
+    pub composing_windows: HashSet<XWindow>,
 }
 
 impl EventProcessor {
@@ -97,13 +97,18 @@ impl EventProcessor {
                     ime.send_xim_spot(window_id, x, y);
                 },
                 ImeRequest::Allow(window_id, allowed) => {
+                    if !allowed {
+                        self.composing_windows.remove(&window_id);
+                    }
                     ime.set_ime_allowed(window_id, allowed);
                 },
             }
         }
 
         if handled {
-            let _ = window_target.xconn.flush_requests();
+            if let Err(err) = window_target.xconn.flush_requests() {
+                tracing::warn!("failed to flush X11 IME requests: {err:?}");
+            }
         }
 
         while let Ok(item) = self.ime_event_receiver.try_recv() {
@@ -123,26 +128,44 @@ impl EventProcessor {
             let Some((window, event)) = self.pending_ime_events.pop_front() else {
                 break;
             };
+            let is_focused = self.active_window == Some(window as xproto::Window);
+            let is_allowed = Self::window_target(&self.target)
+                .ime
+                .as_ref()
+                .is_some_and(|ime| ime.borrow().is_ime_allowed(window));
             let window_id = mkwid(window as xproto::Window);
             let event = match event {
                 ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
                 ImeEvent::Start => {
-                    self.is_composing = true;
-                    WindowEvent::Ime(Ime::Preedit("".to_owned(), None))
+                    if !is_focused || !is_allowed {
+                        self.composing_windows.remove(&window);
+                        continue;
+                    }
+                    self.composing_windows.insert(window);
+                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
                 },
-                ImeEvent::Update(text, position) if self.is_composing => {
+                ImeEvent::Update(text, position) => {
+                    if !is_focused || !is_allowed {
+                        self.composing_windows.remove(&window);
+                        continue;
+                    }
+                    if !self.composing_windows.contains(&window) {
+                        continue;
+                    }
                     WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
                 },
                 ImeEvent::End => {
-                    self.is_composing = false;
+                    self.composing_windows.remove(&window);
+                    if !is_focused || !is_allowed {
+                        continue;
+                    }
                     // Issue empty preedit on `Done`.
                     WindowEvent::Ime(Ime::Preedit(String::new(), None))
                 },
                 ImeEvent::Disabled => {
-                    self.is_composing = false;
+                    self.composing_windows.remove(&window);
                     WindowEvent::Ime(Ime::Disabled)
                 },
-                _ => continue,
             };
 
             callback(&self.target, Event::WindowEvent { window_id, event });
@@ -882,7 +905,7 @@ impl EventProcessor {
         callback(&self.target, event);
     }
 
-    fn destroy_notify<T: 'static, F>(&self, xev: &XDestroyWindowEvent, mut callback: F)
+    fn destroy_notify<T: 'static, F>(&mut self, xev: &XDestroyWindowEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
     {
@@ -890,6 +913,7 @@ impl EventProcessor {
 
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
+        self.composing_windows.remove(&(window as XWindow));
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
@@ -1039,7 +1063,8 @@ impl EventProcessor {
             self.update_mods_from_core_event(window_id, xev.state as u16, &mut callback);
         }
 
-        if keycode != 0 && !self.is_composing {
+        let xwindow = window as XWindow;
+        if keycode != 0 && !self.composing_windows.contains(&xwindow) {
             // Don't alter the modifiers state from replaying.
             if replay {
                 self.send_synthic_modifier_from_core(window_id, xev.state as u16, &mut callback);
@@ -1065,7 +1090,7 @@ impl EventProcessor {
         let wt = Self::window_target(&self.target);
 
         if let Some(ic) =
-            wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
+            wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(xwindow))
         {
             let written = wt.xconn.lookup_utf8(ic, xev);
             if !written.is_empty() {
@@ -1078,7 +1103,7 @@ impl EventProcessor {
                 let event =
                     Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(written)) };
 
-                self.is_composing = false;
+                self.composing_windows.remove(&xwindow);
                 callback(&self.target, event);
             }
         }
@@ -1393,6 +1418,7 @@ impl EventProcessor {
             return;
         }
 
+        self.composing_windows.remove(&xev.event);
         if let Some(ime) = wt.ime.as_ref() {
             ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
         }

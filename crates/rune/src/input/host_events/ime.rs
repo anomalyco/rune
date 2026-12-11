@@ -237,7 +237,7 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn note_ime(&mut self, ime: &Ime) {
         match ime {
-            Ime::Preedit(s, ..) => self.set_composing(!s.is_empty()),
+            Ime::Preedit(s, cur, ..) => self.set_composing(!s.is_empty() || cur.is_some()),
             Ime::Commit(_) | Ime::Disabled => self.set_composing(false),
             Ime::Enabled | Ime::Select(_) => {}
         }
@@ -379,15 +379,50 @@ pub(crate) fn ime_event_core(
     select: Option<Range<usize>>,
     event: Ime,
 ) -> ImeOutcome {
+    let visible_composing = rt.has_visible_or_queued_ime_composition();
     let composing = ime_state.composing() || rt.has_active_or_queued_ime_composition();
     match &event {
-        Ime::Preedit(s, ..) | Ime::Commit(s) if s.is_empty() && select.is_none() => {
+        Ime::Preedit(s, cur, ..) if s.is_empty() && select.is_none() => {
+            if cur.is_some() {
+                ime_state.set_composing(true);
+                rt.edit.ime_empty_preedit = true;
+                if visible_composing {
+                    ime_state.reset_dead_key();
+                    ime_core(rt, None, event);
+                    return ImeOutcome {
+                        redraw: true,
+                        sync_area: false,
+                    };
+                }
+                return ImeOutcome::default();
+            }
+            rt.edit.ime_empty_preedit = false;
             if !composing {
                 ime_state.set_composing(false);
                 return ImeOutcome::default();
             }
+            ime_state.set_composing(false);
+            if !visible_composing {
+                return ImeOutcome::default();
+            }
             ime_state.reset_dead_key();
-            ime_state.note_ime(&event);
+            ime_core(rt, None, event);
+            ImeOutcome {
+                redraw: true,
+                sync_area: false,
+            }
+        }
+        Ime::Commit(s) if s.is_empty() && select.is_none() => {
+            rt.edit.ime_empty_preedit = false;
+            if !composing {
+                ime_state.set_composing(false);
+                return ImeOutcome::default();
+            }
+            ime_state.set_composing(false);
+            if !visible_composing {
+                return ImeOutcome::default();
+            }
+            ime_state.reset_dead_key();
             ime_core(rt, None, event);
             ImeOutcome {
                 redraw: true,
@@ -395,6 +430,7 @@ pub(crate) fn ime_event_core(
             }
         }
         Ime::Preedit(..) | Ime::Commit(_) | Ime::Select(_) => {
+            rt.edit.ime_empty_preedit = false;
             ime_state.reset_dead_key();
             ime_state.platform = PlatformIme::Enabled;
             ime_state.note_ime(&event);
@@ -428,11 +464,12 @@ pub(crate) fn ime_event_core(
         Ime::Disabled => {
             let changed = ime_state.platform != PlatformIme::Disabled;
             ime_state.platform = PlatformIme::Disabled;
+            rt.edit.ime_empty_preedit = false;
             if changed {
                 ime_state.reset_dead_key();
                 ime_state.invalidate_area();
             }
-            if composing || (changed && has_on_ime) {
+            if visible_composing || (changed && has_on_ime) {
                 ime_state.reset_dead_key();
                 ime_state.note_ime(&event);
                 ime_core(rt, None, event);
@@ -509,7 +546,7 @@ pub(crate) fn ime_sync_step(
     ime_state: &mut ImeSync,
     focused: bool,
 ) -> ImeStep {
-    ime_sync_step_with(rt, ime_state, focused, false)
+    ime_sync_step_inner(rt, ime_state, focused, false, false)
 }
 
 /// Computes the IME sync step for `rt` with explicit `keep_warm` policy and advances `ime_state`.
@@ -520,16 +557,42 @@ pub(crate) fn ime_sync_step_with(
     focused: bool,
     keep_warm: bool,
 ) -> ImeStep {
+    ime_sync_step_inner(rt, ime_state, focused, keep_warm, false)
+}
+
+/// Computes the IME sync step for `rt` and advances `ime_state`, also accounting for native
+/// host-side XKB compose state (such as Wayland layer-shell's `xkb::compose::State`) that tracks
+/// dead keys outside `winit::event::KeyEvent`.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn ime_sync_step_with_compose(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+    native_compose_active: bool,
+) -> ImeStep {
+    ime_sync_step_inner(rt, ime_state, focused, false, native_compose_active)
+}
+
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn ime_sync_step_inner(
+    rt: &mut RuntimeCore,
+    ime_state: &mut ImeSync,
+    focused: bool,
+    keep_warm: bool,
+    native_compose_active: bool,
+) -> ImeStep {
     let (mut reset, area) = ime_sync_state(rt);
     let pointer_pressed = std::mem::take(&mut rt.edit.dead_key_reset);
     let focus_gen = rt.focus_gen();
     let focus_moved = ime_state
         .replace_focus_gen(focus_gen)
         .is_some_and(|prev| prev != focus_gen);
-    let had_pending_dead_key =
-        (focus_moved || pointer_pressed) && matches!(ime_state.dead_key, dead_key::State::Pending);
+    let had_pending_dead_key = ((focus_moved || pointer_pressed)
+        && matches!(ime_state.dead_key, dead_key::State::Pending))
+        || ((focus_moved || pointer_pressed || !focused) && native_compose_active);
     if focus_moved {
-        reset |= ime_state.composing();
+        reset |= ime_state.composing() || rt.edit.ime_empty_preedit;
+        rt.edit.ime_empty_preedit = false;
         ime_state.reset_dead_key();
     } else if pointer_pressed {
         ime_state.reset_dead_key();
@@ -546,9 +609,14 @@ pub(crate) fn ime_sync_step_with(
     if had_pending_dead_key {
         step.cancel = true;
     }
+    if step.cancel || step.set_allowed.is_some() {
+        rt.edit.ime_empty_preedit = false;
+    }
     ime_state.set_composing(
         ime_state.is_enabled()
-            && (rt.focused_preedit().is_some() || rt.edit.app_preedit().is_some()),
+            && (rt.focused_preedit().is_some()
+                || rt.edit.app_preedit().is_some()
+                || rt.edit.ime_empty_preedit),
     );
     step
 }

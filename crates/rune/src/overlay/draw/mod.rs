@@ -280,7 +280,8 @@ impl OverlayCore {
             Backing::Layer(layer) => {
                 layer.set_secure_focus(app.rt().has_secure_focus());
                 let focused = layer.has_keyboard_focus();
-                sync_layer_ime(app.rt_mut(), &mut self.ime, focused, |step| layer.sync_ime(step))
+                let compose_active = layer.has_pending_compose();
+                sync_layer_ime(app.rt_mut(), &mut self.ime, focused, compose_active, |step| layer.sync_ime(step))
             }
             #[cfg(x11)]
             Backing::Xwayland(_) => false,

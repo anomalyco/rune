@@ -24,6 +24,7 @@ pub(crate) struct ImeInner {
     pub potential_input_methods: PotentialInputMethods,
     pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
     pub focused_windows: HashSet<ffi::Window>,
+    pub allowed_windows: HashSet<ffi::Window>,
     // WARNING: this is initially zeroed!
     pub destroy_callback: ffi::XIMCallback,
     pub event_sender: ImeEventSender,
@@ -45,6 +46,7 @@ impl ImeInner {
             potential_input_methods,
             contexts: HashMap::new(),
             focused_windows: HashSet::new(),
+            allowed_windows: HashSet::new(),
             destroy_callback: unsafe { mem::zeroed() },
             event_sender,
             is_destroyed: false,

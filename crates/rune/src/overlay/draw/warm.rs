@@ -99,9 +99,15 @@ pub(super) fn sync_layer_ime(
     rt: &mut RuntimeCore,
     ime_sync: &mut crate::input::host_events::ImeSync,
     focused: bool,
+    compose_active: bool,
     apply: impl FnOnce(crate::input::host_events::ImeStep) -> Option<crate::Ime>,
 ) -> bool {
-    let step = crate::input::host_events::ime_sync_step(rt, ime_sync, focused);
+    let step = crate::input::host_events::ime_sync_step_with_compose(
+        rt,
+        ime_sync,
+        focused,
+        compose_active,
+    );
     if let Some(ime) = apply(step) {
         ime_sync.note_ime(&ime);
         crate::input::host_events::ime_core(rt, None, ime);

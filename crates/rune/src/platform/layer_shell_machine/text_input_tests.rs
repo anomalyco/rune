@@ -222,6 +222,7 @@ fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
     assert_eq!(
         collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(true), set_purpose: None, cursor_area: Some([80.0, 100.0, 2.0, 18.0]) })),
         vec![
+            Effect::ResetCompose,
             Effect::Disable,
             Effect::Commit,
             Effect::Enable,
@@ -234,10 +235,10 @@ fn cancel_reset_commits_disable_before_batched_reenable_and_clears_pending() {
     // Neither stale pending preedit nor old composing flag survives reset.
     assert_eq!(collect(&mut state, Event::Done), Vec::<Effect>::new());
 
-    // Cancel while moving to non-editable element only disables once.
+    // Cancel while moving to non-editable element resets compose and disables once.
     assert_eq!(
         collect(&mut state, Event::Sync(ImeStep { cancel: true, set_allowed: Some(false), set_purpose: None, cursor_area: None })),
-        vec![Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
+        vec![Effect::ResetCompose, Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
     );
 }
 

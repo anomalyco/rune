@@ -265,7 +265,8 @@ impl RuntimeCore {
         let (keep_entry, sync_all) = pass.flags();
         self.edit.on_input_focus_change(path.as_deref());
         let moved = self.kbd.focus.path() != path.as_deref();
-        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app));
+        let had_empty_preedit = moved && std::mem::take(&mut self.edit.ime_empty_preedit);
+        let had_composition = moved && (self.composing(app) || self.app_ime_composing(app) || had_empty_preedit);
         // A field left mid-composition keeps what it showed, as a browser's does (Tab the input
         // method let through, a click on another control, `Tx::focus`).
         if had_composition && self.focused_input().is_some() {

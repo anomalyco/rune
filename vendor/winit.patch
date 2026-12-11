@@ -3890,9 +3890,16 @@ index 691e40a..6ea55cc 100644
 +    }
 +}
 diff --git a/src/platform_impl/linux/x11/event_processor.rs b/src/platform_impl/linux/x11/event_processor.rs
-index 79f5c11..f060883 100644
+index 79f5c11..b64015a 100644
 --- a/src/platform_impl/linux/x11/event_processor.rs
 +++ b/src/platform_impl/linux/x11/event_processor.rs
+@@ -1,5 +1,5 @@
+ use std::cell::{Cell, RefCell};
+-use std::collections::{HashMap, VecDeque};
++use std::collections::{HashMap, HashSet, VecDeque};
+ use std::os::raw::{c_char, c_int, c_long, c_ulong};
+ use std::slice;
+ use std::sync::{Arc, Mutex};
 @@ -48,6 +48,7 @@ pub struct EventProcessor {
      pub dnd: Dnd,
      pub ime_receiver: ImeReceiver,
@@ -3901,7 +3908,12 @@ index 79f5c11..f060883 100644
      pub randr_event_offset: u8,
      pub devices: RefCell<HashMap<DeviceId, Device>>,
      pub xi2ext: ExtensionInformation,
-@@ -75,16 +76,17 @@ pub struct EventProcessor {
+@@ -71,20 +72,21 @@ pub struct EventProcessor {
+     // delivered at near the same time.
+     pub xfiltered_modifiers: VecDeque<u8>,
+     pub xmodmap: util::ModifierKeymap,
+-    pub is_composing: bool,
++    pub composing_windows: HashSet<XWindow>,
  }
  
  impl EventProcessor {
@@ -3924,14 +3936,24 @@ index 79f5c11..f060883 100644
              let ime = match window_target.ime.as_mut() {
                  Some(ime) => ime,
                  None => continue,
-@@ -100,8 +102,27 @@ impl EventProcessor {
+@@ -95,37 +97,94 @@ impl EventProcessor {
+                     ime.send_xim_spot(window_id, x, y);
+                 },
+                 ImeRequest::Allow(window_id, allowed) => {
++                    if !allowed {
++                        self.composing_windows.remove(&window_id);
++                    }
+                     ime.set_ime_allowed(window_id, allowed);
+                 },
              }
          }
  
 -        // Drain IME events.
 -        while let Ok((window, event)) = self.ime_event_receiver.try_recv() {
 +        if handled {
-+            let _ = window_target.xconn.flush_requests();
++            if let Err(err) = window_target.xconn.flush_requests() {
++                tracing::warn!("failed to flush X11 IME requests: {err:?}");
++            }
 +        }
 +
 +        while let Ok(item) = self.ime_event_receiver.try_recv() {
@@ -3951,10 +3973,51 @@ index 79f5c11..f060883 100644
 +            let Some((window, event)) = self.pending_ime_events.pop_front() else {
 +                break;
 +            };
++            let is_focused = self.active_window == Some(window as xproto::Window);
++            let is_allowed = Self::window_target(&self.target)
++                .ime
++                .as_ref()
++                .is_some_and(|ime| ime.borrow().is_ime_allowed(window));
              let window_id = mkwid(window as xproto::Window);
              let event = match event {
                  ImeEvent::Enabled => WindowEvent::Ime(Ime::Enabled),
-@@ -126,6 +147,21 @@ impl EventProcessor {
+                 ImeEvent::Start => {
+-                    self.is_composing = true;
+-                    WindowEvent::Ime(Ime::Preedit("".to_owned(), None))
++                    if !is_focused || !is_allowed {
++                        self.composing_windows.remove(&window);
++                        continue;
++                    }
++                    self.composing_windows.insert(window);
++                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))
+                 },
+-                ImeEvent::Update(text, position) if self.is_composing => {
++                ImeEvent::Update(text, position) => {
++                    if !is_focused || !is_allowed {
++                        self.composing_windows.remove(&window);
++                        continue;
++                    }
++                    if !self.composing_windows.contains(&window) {
++                        continue;
++                    }
+                     WindowEvent::Ime(Ime::Preedit(text, Some((position, position))))
+                 },
+                 ImeEvent::End => {
+-                    self.is_composing = false;
++                    self.composing_windows.remove(&window);
++                    if !is_focused || !is_allowed {
++                        continue;
++                    }
+                     // Issue empty preedit on `Done`.
+                     WindowEvent::Ime(Ime::Preedit(String::new(), None))
+                 },
+                 ImeEvent::Disabled => {
+-                    self.is_composing = false;
++                    self.composing_windows.remove(&window);
+                     WindowEvent::Ime(Ime::Disabled)
+                 },
+-                _ => continue,
+             };
  
              callback(&self.target, Event::WindowEvent { window_id, event });
          }
@@ -3976,7 +4039,7 @@ index 79f5c11..f060883 100644
      }
  
      /// XFilterEvent tells us when an event has been discarded by the input method.
-@@ -451,7 +487,26 @@ impl EventProcessor {
+@@ -451,7 +510,26 @@ impl EventProcessor {
              return;
          }
  
@@ -4003,7 +4066,7 @@ index 79f5c11..f060883 100644
              let source_window = xev.data.get_long(0) as xproto::Window;
              let flags = xev.data.get_long(1);
              let version = flags >> 24;
-@@ -530,9 +585,10 @@ impl EventProcessor {
+@@ -530,9 +608,10 @@ impl EventProcessor {
                  }
              }
  
@@ -4015,7 +4078,7 @@ index 79f5c11..f060883 100644
                      .expect("Failed to send `XdndStatus` message.");
              }
              return;
-@@ -540,6 +596,7 @@ impl EventProcessor {
+@@ -540,6 +619,7 @@ impl EventProcessor {
  
          if xev.message_type == atoms[XdndDrop] as c_ulong {
              let (source_window, state) = if let Some(source_window) = self.dnd.source_window {
@@ -4023,7 +4086,7 @@ index 79f5c11..f060883 100644
                  if let Some(Ok(ref path_list)) = self.dnd.result {
                      for path in path_list {
                          let event = Event::WindowEvent {
-@@ -549,7 +606,7 @@ impl EventProcessor {
+@@ -549,7 +629,7 @@ impl EventProcessor {
                          callback(&self.target, event);
                      }
                  }
@@ -4032,7 +4095,7 @@ index 79f5c11..f060883 100644
              } else {
                  // `source_window` won't be part of our DND state if we already rejected the drop in
                  // our `XdndPosition` handler.
-@@ -593,8 +650,8 @@ impl EventProcessor {
+@@ -593,8 +673,8 @@ impl EventProcessor {
  
          // This is where we receive data from drag and drop
          self.dnd.result = None;
@@ -4043,7 +4106,7 @@ index 79f5c11..f060883 100644
              if let Ok(ref path_list) = parse_result {
                  for path in path_list {
                      let event = Event::WindowEvent {
-@@ -780,6 +837,10 @@ impl EventProcessor {
+@@ -780,6 +860,10 @@ impl EventProcessor {
              let _ = window.set_cursor_hittest(true);
          }
  
@@ -4054,7 +4117,24 @@ index 79f5c11..f060883 100644
          if resized {
              callback(&self.target, Event::WindowEvent {
                  window_id,
-@@ -857,6 +918,18 @@ impl EventProcessor {
+@@ -821,7 +905,7 @@ impl EventProcessor {
+         callback(&self.target, event);
+     }
+ 
+-    fn destroy_notify<T: 'static, F>(&self, xev: &XDestroyWindowEvent, mut callback: F)
++    fn destroy_notify<T: 'static, F>(&mut self, xev: &XDestroyWindowEvent, mut callback: F)
+     where
+         F: FnMut(&RootAEL, Event<T>),
+     {
+@@ -829,6 +913,7 @@ impl EventProcessor {
+ 
+         let window = xev.window as xproto::Window;
+         let window_id = mkwid(window);
++        self.composing_windows.remove(&(window as XWindow));
+ 
+         // In the event that the window's been destroyed without being dropped first, we
+         // cleanup again here.
+@@ -857,6 +942,18 @@ impl EventProcessor {
              || atom == atoms[_XSETTINGS_SETTINGS]
          {
              self.process_dpi_change(&mut callback);
@@ -4073,25 +4153,78 @@ index 79f5c11..f060883 100644
          }
      }
  
+@@ -966,7 +1063,8 @@ impl EventProcessor {
+             self.update_mods_from_core_event(window_id, xev.state as u16, &mut callback);
+         }
+ 
+-        if keycode != 0 && !self.is_composing {
++        let xwindow = window as XWindow;
++        if keycode != 0 && !self.composing_windows.contains(&xwindow) {
+             // Don't alter the modifiers state from replaying.
+             if replay {
+                 self.send_synthic_modifier_from_core(window_id, xev.state as u16, &mut callback);
+@@ -992,7 +1090,7 @@ impl EventProcessor {
+         let wt = Self::window_target(&self.target);
+ 
+         if let Some(ic) =
+-            wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(window as XWindow))
++            wt.ime.as_ref().and_then(|ime| ime.borrow().get_context(xwindow))
+         {
+             let written = wt.xconn.lookup_utf8(ic, xev);
+             if !written.is_empty() {
+@@ -1005,7 +1103,7 @@ impl EventProcessor {
+                 let event =
+                     Event::WindowEvent { window_id, event: WindowEvent::Ime(Ime::Commit(written)) };
+ 
+-                self.is_composing = false;
++                self.composing_windows.remove(&xwindow);
+                 callback(&self.target, event);
+             }
+         }
+@@ -1320,6 +1418,7 @@ impl EventProcessor {
+             return;
+         }
+ 
++        self.composing_windows.remove(&xev.event);
+         if let Some(ime) = wt.ime.as_ref() {
+             ime.borrow_mut().unfocus(xev.event).expect("Failed to unfocus input context");
+         }
 diff --git a/src/platform_impl/linux/x11/ime/callbacks.rs b/src/platform_impl/linux/x11/ime/callbacks.rs
-index fa0fa5c..c8fd773 100644
+index fa0fa5c..f806f95 100644
 --- a/src/platform_impl/linux/x11/ime/callbacks.rs
 +++ b/src/platform_impl/linux/x11/ime/callbacks.rs
-@@ -139,6 +139,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+@@ -119,9 +119,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+     for (window, old_context) in unsafe { (*inner).contexts.iter() } {
+         let spot = old_context.as_ref().map(|old_context| old_context.ic_spot);
+ 
+-        // Check if the IME was allowed on that context.
+-        let is_allowed =
+-            old_context.as_ref().map(|old_context| old_context.is_allowed()).unwrap_or_default();
++        // Read the requested IME permission independently of XIC existence so IM reconnects
++        // after `set_ime_allowed(false)` never re-enable IME on a secure field.
++        let is_allowed = unsafe { (*inner).allowed_windows.contains(window) };
+ 
+         let new_context = {
+             let result = unsafe {
+@@ -139,6 +139,11 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
              }
              result.map_err(ReplaceImError::ContextCreationFailed)?
          };
 +        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {
-+            let _ = new_context.focus(xconn);
++            if let Err(err) = new_context.focus(xconn) {
++                tracing::warn!("failed to focus rebuilt X11 input context: {err:?}");
++            }
 +        }
          new_contexts.insert(*window, Some(new_context));
      }
  
-@@ -151,6 +154,7 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
+@@ -151,6 +156,9 @@ unsafe fn replace_im(inner: *mut ImeInner) -> Result<(), ReplaceImError> {
          (*inner).is_destroyed = false;
          (*inner).is_fallback = is_fallback;
      }
-+    let _ = xconn.flush_requests();
++    if let Err(err) = xconn.flush_requests() {
++        tracing::warn!("failed to flush rebuilt X11 input contexts: {err:?}");
++    }
      Ok(())
  }
  
@@ -4141,7 +4274,7 @@ index 2c6c075..71b00a5 100644
      // are being used. Certain IMEs do show selection window, but it's placed in bottom left of the
      // window and couldn't be changed.
 diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs
-index da1ccf4..8918686 100644
+index da1ccf4..d42b744 100644
 --- a/src/platform_impl/linux/x11/ime/inner.rs
 +++ b/src/platform_impl/linux/x11/ime/inner.rs
 @@ -1,4 +1,4 @@
@@ -4150,27 +4283,47 @@ index da1ccf4..8918686 100644
  use std::mem;
  use std::sync::Arc;
  
-@@ -23,6 +23,7 @@ pub(crate) struct ImeInner {
+@@ -23,6 +23,8 @@ pub(crate) struct ImeInner {
      pub im: Option<InputMethod>,
      pub potential_input_methods: PotentialInputMethods,
      pub contexts: HashMap<ffi::Window, Option<ImeContext>>,
 +    pub focused_windows: HashSet<ffi::Window>,
++    pub allowed_windows: HashSet<ffi::Window>,
      // WARNING: this is initially zeroed!
      pub destroy_callback: ffi::XIMCallback,
      pub event_sender: ImeEventSender,
-@@ -43,6 +44,7 @@ impl ImeInner {
+@@ -43,6 +45,8 @@ impl ImeInner {
              im: None,
              potential_input_methods,
              contexts: HashMap::new(),
 +            focused_windows: HashSet::new(),
++            allowed_windows: HashSet::new(),
              destroy_callback: unsafe { mem::zeroed() },
              event_sender,
              is_destroyed: false,
 diff --git a/src/platform_impl/linux/x11/ime/mod.rs b/src/platform_impl/linux/x11/ime/mod.rs
-index 0a419c8..204fbf1 100644
+index 0a419c8..1644065 100644
 --- a/src/platform_impl/linux/x11/ime/mod.rs
 +++ b/src/platform_impl/linux/x11/ime/mod.rs
-@@ -146,13 +146,14 @@ impl Ime {
+@@ -114,6 +114,12 @@ impl Ime {
+         window: ffi::Window,
+         with_ime: bool,
+     ) -> Result<bool, ImeContextCreationError> {
++        if with_ime {
++            self.inner.allowed_windows.insert(window);
++        } else {
++            self.inner.allowed_windows.remove(&window);
++        }
++
+         let context = if self.is_destroyed() {
+             // Create empty entry in map, so that when IME is rebuilt, this window has a context.
+             None
+@@ -142,17 +148,19 @@ impl Ime {
+     }
+ 
+     pub fn get_context(&self, window: ffi::Window) -> Option<ffi::XIC> {
+-        if self.is_destroyed() {
++        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
              return None;
          }
          if let Some(Some(context)) = self.inner.contexts.get(&window) {
@@ -4183,15 +4336,17 @@ index 0a419c8..204fbf1 100644
  
      pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
 +        self.inner.focused_windows.remove(&window);
++        self.inner.allowed_windows.remove(&window);
          if let Some(Some(context)) = self.inner.contexts.remove(&window) {
              unsafe {
                  self.inner.destroy_ic_if_necessary(context.ic)?;
-@@ -164,17 +165,24 @@ impl Ime {
+@@ -164,17 +172,24 @@ impl Ime {
      }
  
      pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
+-        if self.is_destroyed() {
 +        self.inner.focused_windows.insert(window);
-         if self.is_destroyed() {
++        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
              return Ok(false);
          }
          if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
@@ -4200,7 +4355,7 @@ index 0a419c8..204fbf1 100644
 +                return Ok(false);
 +            }
 +            context.focus(&self.xconn)?;
-+            let _ = self.xconn.flush_requests();
++            self.xconn.flush_requests()?;
 +            Ok(true)
          } else {
              Ok(false)
@@ -4212,7 +4367,27 @@ index 0a419c8..204fbf1 100644
          if self.is_destroyed() {
              return Ok(false);
          }
-@@ -199,17 +207,63 @@ impl Ime {
+@@ -195,25 +210,103 @@ impl Ime {
+     }
+ 
+     pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool) {
++        let was_allowed = self.inner.allowed_windows.contains(&window);
++        if allowed {
++            self.inner.allowed_windows.insert(window);
++        } else {
++            self.inner.allowed_windows.remove(&window);
++        }
++
+         if self.is_destroyed() {
++            if let Some(Some(context)) = self.inner.contexts.get_mut(&window) {
++                context.set_allowed(allowed);
++            }
++            if was_allowed && !allowed {
++                self.inner
++                    .event_sender
++                    .send((window, ImeEvent::Disabled))
++                    .expect("Failed to send disabled event");
++            }
              return;
          }
  
@@ -4231,14 +4406,22 @@ index 0a419c8..204fbf1 100644
 +                if allowed {
 +                    context.set_allowed(true);
 +                    if was_focused {
-+                        let _ = context.focus(&self.xconn);
++                        if let Err(err) = context.focus(&self.xconn) {
++                            tracing::warn!("failed to focus X11 input context: {err:?}");
++                        }
 +                    }
 +                } else {
-+                    let _ = context.reset(&self.xconn);
-+                    let _ = context.unfocus(&self.xconn);
 +                    context.set_allowed(false);
++                    if let Err(err) = context.reset(&self.xconn) {
++                        tracing::warn!("failed to reset X11 input context: {err:?}");
++                    }
++                    if let Err(err) = context.unfocus(&self.xconn) {
++                        tracing::warn!("failed to unfocus X11 input context: {err:?}");
++                    }
 +                }
-+                let _ = self.xconn.flush_requests();
++                if let Err(err) = self.xconn.flush_requests() {
++                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
++                }
 +                let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
 +                self.inner
 +                    .event_sender
@@ -4256,33 +4439,46 @@ index 0a419c8..204fbf1 100644
 +            },
 +            _ => None,
 +        };
-+
-+        // Remove context for that window without dropping its focus tracking.
-+        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
-+            unsafe {
-+                let _ = self.inner.destroy_ic_if_necessary(context.ic);
-+            }
-+        }
  
 -        // Create new context supporting IME input.
 -        let _ = self.create_context(window, allowed);
++        // Remove context for that window without dropping its focus or allowed tracking.
++        if let Some(Some(context)) = self.inner.contexts.remove(&window) {
++            if let Err(err) = unsafe { self.inner.destroy_ic_if_necessary(context.ic) } {
++                tracing::warn!("failed to destroy X11 input context: {err:?}");
++            }
++        }
++
 +        // Create new context supporting IME input and restore focus/spot immediately so the
 +        // replacement XIC is active before the next KeyPress arrives.
-+        if self.create_context(window, allowed).is_ok() {
-+            if let Some(spot) = prev_spot {
-+                self.send_xim_spot(window, spot.x, spot.y);
-+            }
-+            if was_focused {
-+                let _ = self.focus(window);
-+            } else {
-+                let _ = self.xconn.flush_requests();
-+            }
++        match self.create_context(window, allowed) {
++            Ok(_) => {
++                if let Some(spot) = prev_spot {
++                    self.send_xim_spot(window, spot.x, spot.y);
++                }
++                if was_focused {
++                    if let Err(err) = self.focus(window) {
++                        tracing::warn!("failed to focus X11 input context: {err:?}");
++                    }
++                } else if let Err(err) = self.xconn.flush_requests() {
++                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
++                }
++            },
++            Err(err) => {
++                self.inner.contexts.insert(window, None);
++                tracing::warn!("failed to recreate X11 input context: {err:?}");
++            },
 +        }
      }
  
      pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
+-        if self.is_destroyed() {
++        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
+             false
+         } else if let Some(Some(context)) = self.inner.contexts.get(&window) {
+             context.is_allowed()
 diff --git a/src/platform_impl/linux/x11/mod.rs b/src/platform_impl/linux/x11/mod.rs
-index f29b314..b0658e0 100644
+index f29b314..81683f2 100644
 --- a/src/platform_impl/linux/x11/mod.rs
 +++ b/src/platform_impl/linux/x11/mod.rs
 @@ -129,6 +129,7 @@ pub struct ActiveEventLoop {
@@ -4317,6 +4513,15 @@ index f29b314..b0658e0 100644
              xi2ext,
              xfiltered_modifiers: VecDeque::with_capacity(MAX_MOD_REPLAY_LEN),
              xmodmap,
+@@ -328,7 +332,7 @@ impl<T: 'static> EventLoop<T> {
+             first_touch: None,
+             active_window: None,
+             modifiers: Default::default(),
+-            is_composing: false,
++            composing_windows: Default::default(),
+         };
+ 
+         // Register for device hotplug events
 @@ -436,6 +440,7 @@ impl<T: 'static> EventLoop<T> {
  
      fn has_pending(&mut self) -> bool {

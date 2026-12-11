@@ -114,6 +114,12 @@ impl Ime {
         window: ffi::Window,
         with_ime: bool,
     ) -> Result<bool, ImeContextCreationError> {
+        if with_ime {
+            self.inner.allowed_windows.insert(window);
+        } else {
+            self.inner.allowed_windows.remove(&window);
+        }
+
         let context = if self.is_destroyed() {
             // Create empty entry in map, so that when IME is rebuilt, this window has a context.
             None
@@ -142,7 +148,7 @@ impl Ime {
     }
 
     pub fn get_context(&self, window: ffi::Window) -> Option<ffi::XIC> {
-        if self.is_destroyed() {
+        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
             return None;
         }
         if let Some(Some(context)) = self.inner.contexts.get(&window) {
@@ -154,6 +160,7 @@ impl Ime {
 
     pub fn remove_context(&mut self, window: ffi::Window) -> Result<bool, XError> {
         self.inner.focused_windows.remove(&window);
+        self.inner.allowed_windows.remove(&window);
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
             unsafe {
                 self.inner.destroy_ic_if_necessary(context.ic)?;
@@ -166,7 +173,7 @@ impl Ime {
 
     pub fn focus(&mut self, window: ffi::Window) -> Result<bool, XError> {
         self.inner.focused_windows.insert(window);
-        if self.is_destroyed() {
+        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
             return Ok(false);
         }
         if let Some(&mut Some(ref mut context)) = self.inner.contexts.get_mut(&window) {
@@ -174,7 +181,7 @@ impl Ime {
                 return Ok(false);
             }
             context.focus(&self.xconn)?;
-            let _ = self.xconn.flush_requests();
+            self.xconn.flush_requests()?;
             Ok(true)
         } else {
             Ok(false)
@@ -203,7 +210,23 @@ impl Ime {
     }
 
     pub fn set_ime_allowed(&mut self, window: ffi::Window, allowed: bool) {
+        let was_allowed = self.inner.allowed_windows.contains(&window);
+        if allowed {
+            self.inner.allowed_windows.insert(window);
+        } else {
+            self.inner.allowed_windows.remove(&window);
+        }
+
         if self.is_destroyed() {
+            if let Some(Some(context)) = self.inner.contexts.get_mut(&window) {
+                context.set_allowed(allowed);
+            }
+            if was_allowed && !allowed {
+                self.inner
+                    .event_sender
+                    .send((window, ImeEvent::Disabled))
+                    .expect("Failed to send disabled event");
+            }
             return;
         }
 
@@ -221,14 +244,22 @@ impl Ime {
                 if allowed {
                     context.set_allowed(true);
                     if was_focused {
-                        let _ = context.focus(&self.xconn);
+                        if let Err(err) = context.focus(&self.xconn) {
+                            tracing::warn!("failed to focus X11 input context: {err:?}");
+                        }
                     }
                 } else {
-                    let _ = context.reset(&self.xconn);
-                    let _ = context.unfocus(&self.xconn);
                     context.set_allowed(false);
+                    if let Err(err) = context.reset(&self.xconn) {
+                        tracing::warn!("failed to reset X11 input context: {err:?}");
+                    }
+                    if let Err(err) = context.unfocus(&self.xconn) {
+                        tracing::warn!("failed to unfocus X11 input context: {err:?}");
+                    }
                 }
-                let _ = self.xconn.flush_requests();
+                if let Err(err) = self.xconn.flush_requests() {
+                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                }
                 let event = if allowed { ImeEvent::Enabled } else { ImeEvent::Disabled };
                 self.inner
                     .event_sender
@@ -245,29 +276,37 @@ impl Ime {
             _ => None,
         };
 
-        // Remove context for that window without dropping its focus tracking.
+        // Remove context for that window without dropping its focus or allowed tracking.
         if let Some(Some(context)) = self.inner.contexts.remove(&window) {
-            unsafe {
-                let _ = self.inner.destroy_ic_if_necessary(context.ic);
+            if let Err(err) = unsafe { self.inner.destroy_ic_if_necessary(context.ic) } {
+                tracing::warn!("failed to destroy X11 input context: {err:?}");
             }
         }
 
         // Create new context supporting IME input and restore focus/spot immediately so the
         // replacement XIC is active before the next KeyPress arrives.
-        if self.create_context(window, allowed).is_ok() {
-            if let Some(spot) = prev_spot {
-                self.send_xim_spot(window, spot.x, spot.y);
-            }
-            if was_focused {
-                let _ = self.focus(window);
-            } else {
-                let _ = self.xconn.flush_requests();
-            }
+        match self.create_context(window, allowed) {
+            Ok(_) => {
+                if let Some(spot) = prev_spot {
+                    self.send_xim_spot(window, spot.x, spot.y);
+                }
+                if was_focused {
+                    if let Err(err) = self.focus(window) {
+                        tracing::warn!("failed to focus X11 input context: {err:?}");
+                    }
+                } else if let Err(err) = self.xconn.flush_requests() {
+                    tracing::warn!("failed to flush X11 IME requests: {err:?}");
+                }
+            },
+            Err(err) => {
+                self.inner.contexts.insert(window, None);
+                tracing::warn!("failed to recreate X11 input context: {err:?}");
+            },
         }
     }
 
     pub fn is_ime_allowed(&self, window: ffi::Window) -> bool {
-        if self.is_destroyed() {
+        if self.is_destroyed() || !self.inner.allowed_windows.contains(&window) {
             false
         } else if let Some(Some(context)) = self.inner.contexts.get(&window) {
             context.is_allowed()

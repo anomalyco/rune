@@ -384,6 +384,10 @@ impl LayerSurface {
 
     pub fn has_keyboard_focus(&self) -> bool { self.state.keyboard_focus.focused() }
 
+    /// Whether the surface's native XKB compose state currently holds an unfinished dead-key or
+    /// Compose sequence.
+    pub fn has_pending_compose(&self) -> bool { self.state.compose.is_composing() }
+
     /// Synchronizes `zwp_text_input_v3` enablement and cursor rectangle with `step`.
     pub fn sync_ime(&mut self, step: crate::input::host_events::ImeStep) -> Option<crate::Ime> {
         if self.is_ending() { return None; }

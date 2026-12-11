@@ -74,6 +74,10 @@ pub(crate) struct TextInputState {
     pub(crate) ime_purpose: crate::ImePurpose,
     /// The shell cancels native composition before enabling the new text focus.
     pub(crate) ime_reset: bool,
+    /// The platform opened an active IME composition before its first non-empty preedit string
+    /// (for example X11 `ImeEvent::Start` -> `Ime::Preedit("", Some((0, 0)))`), so a focus move
+    /// or blur still resets the input method instead of carrying composition into the next field.
+    pub(crate) ime_empty_preedit: bool,
     /// A pointer press landed since the last host IME sync, so XKB/host dead-key tracking clears
     /// pending accents even when keyboard focus stayed on the same target.
     pub(crate) dead_key_reset: bool,
@@ -152,6 +156,7 @@ impl TextInputState {
             ime_option_as_alt: crate::OptionAsAlt::None,
             ime_purpose: crate::ImePurpose::Normal,
             ime_reset: false,
+            ime_empty_preedit: false,
             dead_key_reset: false,
             field_tap: false,
             spell_watch: None,

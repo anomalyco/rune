@@ -1,4 +1,7 @@
-use super::{ImeOp, ImeStep, ImeSync, ime_core, ime_ops, ime_sync_step};
+use super::{
+    ImeOp, ImeOutcome, ImeStep, ImeSync, ime_core, ime_event_core, ime_ops, ime_sync_step,
+    ime_sync_step_with_compose,
+};
 use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
 use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, el, text_input};
 
@@ -258,83 +261,259 @@ fn secure_field_non_field_blur_and_window_focus_loss_disable_ime_strictly() {
 }
 
 #[test]
-fn layer_shell_dead_key_cancel_resets_compose_without_disabling_text_input() {
-    let mut state = text_input::State::default();
-    let _ = text_input::step(&mut state, Event::Enter { ours: true });
-    let _ = text_input::step(
-        &mut state,
-        Event::Sync(ImeStep {
-            cancel: false,
-            set_allowed: Some(true),
-            set_purpose: None,
-            cursor_area: Some([10.0, 20.0, 2.0, 16.0]),
-        }),
-    );
+fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_clears_on_end() {
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .child(
+                text_input(&s.first, st)
+                    .key("first")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.first),
+            )
+            .child(
+                text_input(&s.second, st)
+                    .key("second")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.second),
+            )
+    }
 
-    // Dead-key-only cancel (cancel: true, set_allowed: None) resets XKB compose and updates
-    // cursor rectangle without issuing Disable/Enable on zwp_text_input_v3.
-    let effects: Vec<_> = text_input::step(
-        &mut state,
-        Event::Sync(ImeStep {
-            cancel: true,
-            set_allowed: None,
-            set_purpose: None,
-            cursor_area: Some([40.0, 20.0, 2.0, 16.0]),
-        }),
-    )
-    .into_iter()
-    .collect();
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+    let mut ime = ImeSync::default();
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+
+    // X11 ImeEvent::Start emits Preedit("", Some((0, 0))) before the first non-empty draw callback.
+    let start = Ime::Preedit(String::new(), Some((0, 0)), Vec::new());
+    let outcome = ime_event_core(rt.core_mut(), false, &mut ime, None, start.clone());
+    assert_eq!(outcome, ImeOutcome { redraw: false, sync_area: false });
+    assert!(rt.core().edit.ime_empty_preedit);
+
+    // An intermediate steady frame preserves the open Start session while focus stays on field 1.
+    rt.frame(0.0);
     assert_eq!(
-        effects,
+        ime_sync_step(rt.core_mut(), &mut ime, true),
+        ImeStep { cancel: false, set_allowed: None, set_purpose: None, cursor_area: None },
+    );
+    assert!(rt.core().edit.ime_empty_preedit);
+
+    // Switching fields right after Start (before any non-empty preedit text arrives) MUST emit the
+    // full Cancel + SetAllowed(false -> true) reset so composition never carries into field 2.
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    assert!(rt.core().edit.ime_reset, "field switch after X11 Start must set ime_reset");
+    assert!(!rt.core().edit.ime_empty_preedit);
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let second_area = step.cursor_area.expect("second cursor area");
+    assert_eq!(
+        ime_ops(was, step).into_iter().collect::<Vec<_>>(),
         vec![
-            Effect::ResetCompose,
-            Effect::SetCursorRectangle(CursorRect { x: 40, y: 20, width: 2, height: 16 }),
-            Effect::Commit,
+            ImeOp::Cancel,
+            ImeOp::SetAllowed(false),
+            ImeOp::SetAllowed(true),
+            ImeOp::SetCursorArea(second_area),
         ],
     );
 
-    // Dead-key-only cancel with unchanged rect emits only ResetCompose (no empty Commit).
-    let idle_cancel: Vec<_> = text_input::step(
-        &mut state,
-        Event::Sync(ImeStep {
-            cancel: true,
-            set_allowed: None,
-            set_purpose: None,
-            cursor_area: None,
-        }),
-    )
-    .into_iter()
-    .collect();
-    assert_eq!(idle_cancel, vec![Effect::ResetCompose]);
-
-    // Dead-key-only cancel while EnteredDisabled also emits only ResetCompose.
-    let _ = text_input::step(
-        &mut state,
-        Event::Sync(ImeStep {
-            cancel: false,
-            set_allowed: Some(false),
-            set_purpose: None,
-            cursor_area: None,
-        }),
+    // Start followed immediately by End (Preedit("", None)) clears the session cleanly so a later
+    // idle field switch does NOT toggle SetAllowed on desktop.
+    let _ = ime_event_core(rt.core_mut(), false, &mut ime, None, start.clone());
+    assert!(rt.core().edit.ime_empty_preedit);
+    let end = Ime::Preedit(String::new(), None, Vec::new());
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, end),
+        ImeOutcome { redraw: false, sync_area: false },
     );
-    let disabled_cancel: Vec<_> = text_input::step(
-        &mut state,
-        Event::Sync(ImeStep {
-            cancel: true,
-            set_allowed: None,
-            set_purpose: None,
-            cursor_area: None,
-        }),
-    )
-    .into_iter()
-    .collect();
-    assert_eq!(disabled_cancel, vec![Effect::ResetCompose]);
+    assert!(!rt.core().edit.ime_empty_preedit);
+
+    rt.update(|_, tx| tx.focus("first", false));
+    rt.frame(0.0);
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let first_area = step.cursor_area.expect("first cursor area");
+    if !cfg!(target_os = "android") {
+        assert_eq!(
+            ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+            vec![ImeOp::SetCursorArea(first_area)],
+        );
+    }
+
+    // Direct runtime delivery of Start + window blur (`keys_lost`) also sets `ime_reset`.
+    rt.ime(start);
+    rt.frame(0.0);
+    assert!(rt.core().edit.ime_empty_preedit);
+    rt.keys_lost();
+    assert!(rt.core().edit.ime_reset, "keys_lost after X11 Start must set ime_reset");
+    rt.frame(0.0);
+    assert!(!rt.core().edit.ime_empty_preedit);
 }
 
-/// Structural seam guard for Linux X11 XIM (`fcitx5`): vendored winit must preserve a window's
-/// preedit-capable XIC across `set_ime_allowed(false/true)` transitions (resetting + unfocusing
-/// instead of calling `XDestroyIC`/`XCreateIC`), gate `Ime::focus` and `Ime::get_context` on
-/// `is_allowed()`, and record every hunk in `vendor/winit.patch`.
+#[test]
+fn layer_shell_programmatic_field_switch_resets_native_compose_without_disabling_text_input() {
+    #[derive(Default)]
+    struct S {
+        first: TextEdit,
+        second: TextEdit,
+        secret: TextEdit,
+        swap_same_rect: bool,
+        replacement: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        let top = if s.swap_same_rect {
+            text_input(&s.replacement, st)
+                .key("replacement")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.replacement)
+        } else {
+            text_input(&s.first, st)
+                .key("first")
+                .size(200.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.first)
+        };
+        col()
+            .size(240.0, 180.0)
+            .child(top)
+            .child(
+                text_input(&s.second, st)
+                    .key("second")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.second),
+            )
+            .child(
+                text_input(&s.secret, st)
+                    .key("secret")
+                    .secure()
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut S| &mut s.secret),
+            )
+            .child(el().key("btn_a").size(160.0, 24.0).focusable(true))
+            .child(el().key("btn_b").size(160.0, 24.0).focusable(true))
+    }
+
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 180.0), Env::default());
+    rt.frame(0.0);
+
+    let mut ime = ImeSync::default();
+    let mut ti = text_input::State::default();
+    let mut native_compose_active = false;
+    let run_sync = |rt: &mut Runtime<S>,
+                    ime: &mut ImeSync,
+                    ti: &mut text_input::State,
+                    compose_active: &mut bool|
+     -> (ImeStep, Vec<Effect>) {
+        let step = ime_sync_step_with_compose(rt.core_mut(), ime, true, *compose_active);
+        let effects: Vec<_> = text_input::step(ti, Event::Sync(step)).into_iter().collect();
+        if effects.contains(&Effect::ResetCompose) {
+            *compose_active = false;
+        }
+        (step, effects)
+    };
+
+    // Enter zwp_text_input_v3 and enable on field 1.
+    let _ = text_input::step(&mut ti, Event::Enter { ours: true });
+    let (init_step, _) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    let first_rect = CursorRect::from_logical(init_step.cursor_area.expect("first area"));
+
+    // 1. Native layer-shell compose is active (no winit dead-key event seen by ImeSync);
+    //    programmatic field switch to `second` MUST emit Effect::ResetCompose + cursor update
+    //    WITHOUT Disable/Enable on desktop.
+    native_compose_active = true;
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    let second_rect = CursorRect::from_logical(step.cursor_area.expect("second area"));
+    assert!(step.cancel, "programmatic field switch with active native compose must set cancel");
+    assert!(!native_compose_active, "Effect::ResetCompose must clear native compose state");
+    if !cfg!(target_os = "android") {
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(
+            effects,
+            vec![Effect::ResetCompose, Effect::SetCursorRectangle(second_rect), Effect::Commit],
+        );
+    }
+
+    // 2. Idle programmatic field switch back to `first` (native_compose_active == false) emits
+    //    only the cursor rectangle update (no ResetCompose, no Disable/Enable).
+    rt.update(|_, tx| tx.focus("first", false));
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    if !cfg!(target_os = "android") {
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(effects, vec![Effect::SetCursorRectangle(first_rect), Effect::Commit]);
+    }
+
+    // 3. Programmatic unmount/remount at the SAME cursor coordinates while native compose is
+    //    active emits ONLY Effect::ResetCompose (no empty Commit, no Disable/Enable).
+    native_compose_active = true;
+    rt.update(|s, _| {
+        s.swap_same_rect = true;
+        s.first.focused = false;
+        s.replacement.focused = true;
+    });
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    assert!(step.cancel);
+    assert!(!native_compose_active);
+    if !cfg!(target_os = "android") {
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(effects, vec![Effect::ResetCompose]);
+    }
+
+    // 4. Programmatic switch to a `.secure()` password field while native compose is active
+    //    resets compose AND disables text_input.
+    native_compose_active = true;
+    rt.update(|_, tx| tx.focus("secret", false));
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    assert!(step.cancel);
+    assert_eq!(step.set_allowed, Some(false));
+    assert!(!native_compose_active);
+    assert_eq!(
+        effects,
+        vec![Effect::ResetCompose, Effect::Disable, Effect::Commit, Effect::Ime(Ime::Disabled)],
+    );
+
+    // 5. Programmatic focus move while EnteredDisabled (between non-input controls) with active
+    //    native compose emits only Effect::ResetCompose.
+    native_compose_active = true;
+    rt.update(|_, tx| tx.focus("btn_a", false));
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    assert!(step.cancel);
+    assert_eq!(step.set_allowed, None);
+    assert_eq!(effects, vec![Effect::ResetCompose]);
+
+    // 6. Programmatic focus move while Outside (before zwp_text_input_v3.enter) with active
+    //    native compose still emits Effect::ResetCompose.
+    let _ = text_input::step(&mut ti, Event::Leave { ours: true });
+    native_compose_active = true;
+    rt.update(|_, tx| tx.focus("btn_b", false));
+    rt.frame(0.0);
+    let (step, effects) = run_sync(&mut rt, &mut ime, &mut ti, &mut native_compose_active);
+    assert!(step.cancel);
+    assert_eq!(effects, vec![Effect::ResetCompose]);
+}
+
+/// Structural seam guard for Linux X11 XIM (`fcitx5`): vendored winit must preserve per-window
+/// `allowed_windows` independently of XIC existence, reuse a window's preedit-capable XIC across
+/// `set_ime_allowed(false/true)`, gate `focus`/`get_context`/`replace_im` and late preedit
+/// callbacks on focus + `is_ime_allowed`, track `composing_windows` per window, emit
+/// `Preedit("", Some((0, 0)))` on `ImeEvent::Start`, avoid `let _ =` in patched hunks, and
+/// record every hunk in `vendor/winit.patch`.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches() {
@@ -344,6 +523,12 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
             .unwrap_or_else(|e| panic!("read {rel}: {e}"))
             .replace("\r\n", "\n")
     };
+
+    let inner_rs = read_lf("../../vendor/winit/src/platform_impl/linux/x11/ime/inner.rs");
+    assert!(
+        inner_rs.contains("pub allowed_windows: HashSet<ffi::Window>,"),
+        "X11 ImeInner must store per-window allowed_windows independently of XIC existence",
+    );
 
     let ctx_rs = read_lf("../../vendor/winit/src/platform_impl/linux/x11/ime/context.rs");
     assert!(
@@ -362,14 +547,23 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
         .nth(1)
         .and_then(|s| s.split("pub fn is_ime_allowed").next())
         .expect("set_ime_allowed body");
+    let allowed_update_pos = set_allowed
+        .find("self.inner.allowed_windows.remove(&window)")
+        .expect("allowed_windows update");
+    let destroyed_pos = set_allowed.find("if self.is_destroyed()").expect("is_destroyed check");
+    assert!(
+        allowed_update_pos < destroyed_pos,
+        "set_ime_allowed must persist allowed_windows before returning on is_destroyed()",
+    );
     assert!(
         set_allowed.contains("if context.has_preedit_style()")
             && set_allowed.contains("context.reset(&self.xconn)")
             && set_allowed.contains("context.unfocus(&self.xconn)")
             && set_allowed.contains("context.focus(&self.xconn)")
             && set_allowed.contains("context.set_allowed(true)")
-            && set_allowed.contains("context.set_allowed(false)"),
-        "X11 Ime::set_ime_allowed must reuse preedit-capable XIC without destroying it",
+            && set_allowed.contains("context.set_allowed(false)")
+            && !set_allowed.contains("let _ ="),
+        "X11 Ime::set_ime_allowed must reuse preedit-capable XIC without silent let _ = drops",
     );
 
     let focus_body = mod_rs
@@ -378,8 +572,10 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
         .and_then(|s| s.split("pub fn unfocus(").next())
         .expect("focus body");
     assert!(
-        focus_body.contains("if !context.is_allowed()"),
-        "X11 Ime::focus must not call XSetICFocus when IME is disallowed",
+        focus_body.contains("!self.inner.allowed_windows.contains(&window)")
+            && focus_body.contains("if !context.is_allowed()")
+            && !focus_body.contains("let _ ="),
+        "X11 Ime::focus must guard on allowed_windows and is_allowed() without let _ =",
     );
 
     let get_ctx_body = mod_rs
@@ -388,32 +584,49 @@ fn vendored_winit_x11_ime_preserves_xic_across_set_ime_allowed_and_patch_matches
         .and_then(|s| s.split("pub fn remove_context(").next())
         .expect("get_context body");
     assert!(
-        get_ctx_body.contains("context.is_allowed().then_some(context.ic)"),
+        get_ctx_body.contains("!self.inner.allowed_windows.contains(&window)")
+            && get_ctx_body.contains("context.is_allowed().then_some(context.ic)"),
         "X11 Ime::get_context must only expose XIC when IME is allowed",
     );
 
     let cb_rs = read_lf("../../vendor/winit/src/platform_impl/linux/x11/ime/callbacks.rs");
     assert!(
-        cb_rs.contains("if is_allowed && unsafe { (*inner).focused_windows.contains(window) }"),
-        "X11 replace_im must only focus rebuilt XIC when IME is allowed",
+        cb_rs.contains("let is_allowed = unsafe { (*inner).allowed_windows.contains(window) };")
+            && cb_rs.contains("if is_allowed && unsafe { (*inner).focused_windows.contains(window) }"),
+        "X11 replace_im must read allowed_windows independently of old XIC and only focus when allowed",
+    );
+
+    let ev_rs = read_lf("../../vendor/winit/src/platform_impl/linux/x11/event_processor.rs");
+    assert!(
+        ev_rs.contains("pub composing_windows: HashSet<XWindow>,")
+            && !ev_rs.contains("is_composing")
+            && ev_rs.contains("let is_focused = self.active_window == Some(window as xproto::Window);")
+            && ev_rs.contains("ime.borrow().is_ime_allowed(window)")
+            && ev_rs.contains("WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))"),
+        "X11 EventProcessor must track composing_windows per window, gate preedit on focus + is_ime_allowed, and mark Start with Some((0, 0))",
     );
 
     let patch = read_lf("../../vendor/winit.patch");
     for needle in [
+        "diff --git a/src/platform_impl/linux/x11/ime/inner.rs b/src/platform_impl/linux/x11/ime/inner.rs",
+        "+    pub allowed_windows: HashSet<ffi::Window>,",
         "diff --git a/src/platform_impl/linux/x11/ime/context.rs b/src/platform_impl/linux/x11/ime/context.rs",
         "+    has_preedit_style: bool,",
         "+    pub(crate) fn reset(&self, xconn: &Arc<XConnection>) -> Result<(), XError> {",
         "+            let committed = (xconn.xlib.Xutf8ResetIC)(self.ic);",
         "+            if context.has_preedit_style() {",
-        "+                    let _ = context.reset(&self.xconn);",
-        "+                    let _ = context.unfocus(&self.xconn);",
+        "+                    if let Err(err) = context.reset(&self.xconn) {",
+        "+                    if let Err(err) = context.unfocus(&self.xconn) {",
         "+            if !context.is_allowed() {",
         "+            context.is_allowed().then_some(context.ic)",
+        "+        let is_allowed = unsafe { (*inner).allowed_windows.contains(window) };",
         "+        if is_allowed && unsafe { (*inner).focused_windows.contains(window) } {",
+        "+    pub composing_windows: HashSet<XWindow>,",
+        "+                    WindowEvent::Ime(Ime::Preedit(String::new(), Some((0, 0))))",
     ] {
         assert!(
             patch.contains(needle),
-            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves X11 XIC preservation",
+            "vendor/winit.patch must record `{needle}` so scripts/vendor-winit.sh preserves X11 IME hardening",
         );
     }
 }
