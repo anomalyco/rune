@@ -250,7 +250,9 @@ impl WindowFrame<'_> {
         {
             self.state.frame_time = Some(at);
         }
-        if self.host.flush_edr_for_frame() {
+        let edr_changed = self.host.flush_edr_for_frame();
+        let shaders_changed = self.host.flush_element_shader_statuses();
+        if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(
@@ -373,6 +375,9 @@ impl WindowFrame<'_> {
             menu_scheme,
         );
         crate::haptics::flush_live(self.host.app.rt_mut(), !self.state.hidden);
+        if let Some((gpu, renderer)) = &mut self.host.gpu {
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, self.host.app.rt_mut());
+        }
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
         self.host.sync_wayland_drop();
         let now = self.state.now.unwrap_or_else(crate::time::now);

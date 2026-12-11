@@ -578,6 +578,7 @@ impl Host {
         {
             let rt = self.app.rt_mut();
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.reset_shader_statuses();
             if permanently_failed {
                 rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
             }

@@ -267,9 +267,11 @@ pub(in crate::overlay) fn apply_attached_cpu_renderer(rt: &mut RuntimeCore) {
     rt.set_render_tier(Some(crate::RenderTier::SoftwareCpu));
 }
 
-/// Clears an overlay's settled `RenderTier` once its native surface detaches or is refused.
+/// Clears an overlay's settled `RenderTier` and custom element shader statuses once its native
+/// surface or GPU renderer detaches, parks, fails, or closes.
 pub(in crate::overlay) fn clear_detached_render_tier(rt: &mut RuntimeCore) {
     rt.set_render_tier(None);
+    rt.reset_shader_statuses();
 }
 
 impl Drop for OverlayCore {

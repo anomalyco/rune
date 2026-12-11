@@ -30,6 +30,7 @@ use std::{
 };
 
 pub mod disk;
+mod element_shaders;
 pub mod types;
 pub use types::*;
 
@@ -80,6 +81,11 @@ impl<K: PartialEq, V: Clone, const CAP: usize> BoundedLru<K, V, CAP> {
         };
         self.entries.push_back((key, value));
         evicted
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let pos = self.entries.iter().position(|(k, _)| k == key)?;
+        self.entries.remove(pos).map(|(_, v)| v)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -152,6 +158,8 @@ struct Store {
     compact_glyph_pipelines: BoundedList<(UberKey, wgpu::TextureFormat), wgpu::RenderPipeline>,
     element_shader_base: Option<ElementShaderBase>,
     element_shader_pipelines: BoundedLru<ElementShaderPipelineKey, wgpu::RenderPipeline, MAX_SHADER_PIPELINES>,
+    element_shader_failed: BoundedLru<ElementShaderPipelineKey, (), MAX_SHADER_PIPELINES>,
+    element_shader_watchers: Vec<(ElementShaderPipelineKey, Vec<std::sync::Weak<rune_core::live::Wake>>)>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     disk_cache: Option<super::vulkan_cache::DeviceDiskCache>,
 }
@@ -381,29 +389,6 @@ impl DevicePipelineCache {
         drop(dropped);
     }
 
-    /// Retrieves a validated custom `El::shader` pipeline from the per-device LRU cache,
-    /// refreshing its recency.
-    pub fn get_element_shader_pipeline(
-        &self,
-        key: ElementShaderPipelineKey,
-    ) -> Option<wgpu::RenderPipeline> {
-        self.write(|s| s.element_shader_pipelines.get(&key)).flatten()
-    }
-
-    /// Inserts a validated custom `El::shader` pipeline into the per-device LRU cache, dropping
-    /// any displaced, evicted, or post-eviction handle outside `store`'s lock.
-    pub fn put_element_shader_pipeline(
-        &self,
-        key: ElementShaderPipelineKey,
-        value: wgpu::RenderPipeline,
-    ) {
-        let mut value = Some(value);
-        let displaced = self.write(|s| {
-            s.element_shader_pipelines.insert(key, value.take().expect("value taken once"))
-        });
-        drop((displaced, value));
-    }
-
     /// Returns the per-device coordinator that deduplicates and serializes background pinned-
     /// pipeline builds onto one on-demand worker thread.
     #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux"))]
@@ -502,13 +487,6 @@ impl DevicePipelineCache {
         { self.store.borrow().uber_pipelines.len() }
     }
 
-    #[cfg(any(test, feature = "test-hooks"))]
-    pub fn element_shader_pipeline_count(&self) -> usize {
-        #[cfg(not(target_arch = "wasm32"))]
-        { self.store.lock().unwrap_or_else(|e| e.into_inner()).element_shader_pipelines.len() }
-        #[cfg(target_arch = "wasm32")]
-        { self.store.borrow().element_shader_pipelines.len() }
-    }
 }
 
 /// RAII owner held on [`super::super::Gpu`] (declared ahead of `Gpu::device`) so dropping the

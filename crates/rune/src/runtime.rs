@@ -69,7 +69,7 @@ mod commit;
 mod core_prefix;
 use core_prefix::runtime_core_fields;
 mod cx;
-pub(crate) use cx::{PrimaryPointer, viewport::ViewportMetrics};
+pub(crate) use cx::{PrimaryPointer, shader_status::{ShaderStatusCell, note_shader_read}, viewport::ViewportMetrics};
 mod drag_out_host;
 mod edge_pump;
 pub(crate) mod elements;

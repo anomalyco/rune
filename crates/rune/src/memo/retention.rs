@@ -99,7 +99,8 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | super::reads::Read::UnoccludedViewportSize(_)
             | super::reads::Read::KeyboardResizesViewport(_)
             | super::reads::Read::PopupOpen(..)
-            | super::reads::Read::EdrHeadroom(..) => 0,
+            | super::reads::Read::EdrHeadroom(..)
+            | super::reads::Read::ShaderStatus(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);
     }

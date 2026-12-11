@@ -50,6 +50,7 @@ pub struct Queued<J> {
 
 pub struct InFlight {
     pub key: ElementShaderPipelineKey,
+    pub priority: Priority,
     pub wake: Option<Arc<rune_core::live::Wake>>,
     pub worker_id: u64,
 }

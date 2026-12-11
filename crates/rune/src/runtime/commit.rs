@@ -20,6 +20,7 @@ macro_rules! measurement {
             popup_fallback_open: $core.host.popup_fallback_open.clone(),
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),
+            shader_statuses: $core.host.shader_statuses.clone(),
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,

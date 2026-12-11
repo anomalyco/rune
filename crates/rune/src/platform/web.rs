@@ -408,6 +408,7 @@ struct Running {
     clipboard: crate::clipboard::Client,
     frame_capture: crate::frame::capture::CaptureClient,
     in_canvas: windows::WebWindows,
+    prewarm_shaders: Vec<crate::ShaderSpec>,
 }
 
 impl Running {
@@ -634,7 +635,7 @@ impl Browser {
         let wake = self.app_woken.waker(move || proxy.send_event(Wake::App).is_ok());
         let live_proxy = self.proxy.clone();
         let live_wake: crate::Waker = Arc::new(move || { live_proxy.send_event(Wake::Live).ok(); });
-        let app::StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability } = pending.start(
+        let app::StartedWebApp { mut app, menus, shortcuts, fonts: spec_fonts, observability, prewarm_shaders } = pending.start(
             fonts,
             (size.width as f32 / scale, size.height as f32 / scale),
             Env::new(dark, scale),
@@ -781,7 +782,7 @@ impl Browser {
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
-            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts });
+            late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
         if !queued_shared.is_empty() {
             for island in queued_shared {
                 if let Err(err) = self.islands.enqueue(island) {

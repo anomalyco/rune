@@ -180,11 +180,20 @@ impl WebWindows {
         self.staged = Vec::new();
     }
 
+    pub(super) fn poll_gpu_checks(&mut self, gpu: &crate::render::Gpu) -> bool {
+        let mut settled = false;
+        for slot in self.gpu.iter_mut().flatten() {
+            settled |= slot.renderer.poll_breaker_checks(&gpu.device);
+        }
+        settled
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {
             crate::window::cpu_takes_atlases_back(rt);
             rt.set_renderer_kind(crate::RendererKind::Cpu);
+            rt.reset_shader_statuses();
         });
     }
 
@@ -282,6 +291,10 @@ impl WebWindows {
             }
             slot_gpu.renderer.upload_images(&side.gpu.device, &side.gpu.queue, &mut rt.images);
             slot_gpu.renderer.set_frame_wake(rt.live_wake());
+            for spec in rt.take_prewarm_shaders() {
+                slot_gpu.renderer.prewarm_shader(&side.gpu.device, &spec);
+            }
+            crate::frame::host_step::watch_element_shaders(&mut slot_gpu.renderer, &side.gpu, rt);
             build_window_instances(&rt.instances, style, staged);
             if staged.is_empty() {
                 return;

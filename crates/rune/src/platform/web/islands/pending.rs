@@ -176,6 +176,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
             shortcuts,
             fonts: spec_fonts,
             observability: crate::frame::stage::new_host_observability(Default::default(), None),
+            prewarm_shaders: Vec::new(),
         }
     });
     PendingIsland {

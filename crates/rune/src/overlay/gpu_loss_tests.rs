@@ -443,3 +443,46 @@ fn dropping_an_overlay_leaves_an_already_failed_latch_and_its_first_reason() {
     assert!(latch.is_failed());
     assert_eq!(latch.reason().as_deref(), Some("first"));
 }
+
+
+#[test]
+fn overlay_teardown_clears_settled_shader_statuses_and_rebuilds_pending() {
+    fn shader_view(spec: &crate::ShaderSpec, cx: &mut Cx<crate::ShaderSpec>) -> El {
+        let key = if cx.is_shader_ready(spec) { "ov-ready" } else { "ov-pending" };
+        el().key(key).size(40.0, 20.0)
+    }
+
+    let spec = crate::ShaderSpec::new(
+        "@fragment fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> { return rune_sample(in.uv); }",
+    );
+    let app = AppSpec::new("ov-shader", (80.0, 40.0), || (), |_: &(), _| el());
+    let configured = OverlaySpec::new("ov-shader", app.size, shader_view)
+        .options(OverlayOptions::default());
+    let (mut overlay, _handle) = Overlay::new(configured, spec.clone(), &app);
+    let latch = GpuLossLatch::new();
+    overlay.core.terminal_loss.set_latch(Some(Arc::clone(&latch)));
+
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.find("ov-pending").is_some());
+
+    overlay.rt.set_shader_status(&spec, crate::ShaderStatus::Ready);
+    overlay.rt.frame(1.0 / 60.0);
+    assert_eq!(overlay.rt.shader_status(&spec), crate::ShaderStatus::Ready);
+    assert!(overlay.rt.find("ov-ready").is_some());
+
+    // Terminal GPU loss teardown clears settled shader statuses and marks the overlay view dirty.
+    assert!(latch.record_device_lost(false, "overlay GPU lost"));
+    assert!(overlay.poll_terminal_gpu_loss());
+    assert_eq!(overlay.rt.shader_status(&spec), crate::ShaderStatus::Pending);
+    assert!(!overlay.rt.is_shader_ready(&spec));
+    overlay.rt.frame(1.0 / 60.0);
+    assert!(overlay.rt.find("ov-pending").is_some());
+
+    // Explicit overlay detach/close also clears settled shader statuses.
+    overlay.rt.set_shader_status(&spec, crate::ShaderStatus::Ready);
+    assert_eq!(overlay.rt.shader_status(&spec), crate::ShaderStatus::Ready);
+    crate::overlay::surface::clear_detached_render_tier(overlay.rt.core_mut());
+    assert_eq!(overlay.rt.shader_status(&spec), crate::ShaderStatus::Pending);
+    overlay.rt.frame(1.0 / 60.0);
+    assert!(overlay.rt.find("ov-pending").is_some());
+}

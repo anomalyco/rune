@@ -200,7 +200,19 @@ impl Renderer {
         );
         core pub fn prewarm_shaders(&self) -> &[crate::ShaderSpec];
         core_mut pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &crate::ShaderSpec);
-        #[cfg(not(target_arch = "wasm32"))]
+        core pub fn shader_status(&self, device: &wgpu::Device, spec: &crate::ShaderSpec) -> crate::ShaderStatus;
+        core_mut pub(crate) fn sync_element_shader_statuses(
+            &mut self,
+            device: &wgpu::Device,
+            watched: &[u64],
+            report: &mut dyn FnMut(u64, crate::ShaderStatus)
+        );
+        core_mut pub(crate) fn watch_element_shaders(
+            &mut self,
+            device: &wgpu::Device,
+            watched: &[u64],
+            report: &mut dyn FnMut(u64, crate::ShaderStatus)
+        );
         core_mut pub(crate) fn warm_element_shaders(&mut self, device: &wgpu::Device);
         core_mut pub(crate) fn set_sync_element_shaders(&mut self, sync: bool);
         #[doc(hidden)]

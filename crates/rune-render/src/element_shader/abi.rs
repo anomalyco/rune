@@ -385,6 +385,48 @@ pub enum ShaderPending {
     Hidden = 1,
 }
 
+/// Compilation readiness status of a custom element [`ShaderSpec`] on a window's or overlay's GPU
+/// renderer.
+///
+/// Unseen specs, specs queued for prewarming, and specs currently compiling asynchronously all
+/// report [`Self::Pending`]. Once compilation settles, the status transitions to [`Self::Ready`]
+/// or [`Self::Failed`].
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShaderStatus {
+    /// Pipeline is not yet compiled (unseen, queued, or compiling asynchronously).
+    #[default]
+    Pending = 0,
+    /// Pipeline compiled and validated; drawing with this spec shades on the next frame.
+    Ready = 1,
+    /// Compilation or validation failed; drawing with this spec falls back unshaded.
+    Failed = 2,
+}
+
+impl ShaderStatus {
+    /// Whether this shader has not finished compiling yet.
+    #[inline]
+    pub const fn is_pending(self) -> bool {
+        matches!(self, Self::Pending)
+    }
+
+    /// Whether this shader's pipeline is compiled and ready to shade without fallback.
+    #[inline]
+    pub const fn is_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+
+    /// Whether compiling or validating this shader failed.
+    #[inline]
+    pub const fn is_failed(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+}
+
+const _: () = {
+    assert!(size_of::<ShaderStatus>() == 1);
+};
+
 /// Resolved per-frame auxiliary `Pixels` texture slot on [`ElementShaderDraw`].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ElementShaderTexture {

@@ -520,6 +520,7 @@ pub(super) fn prepare_gpu_frame(
     #[cfg(feature = "web-video")]
     side.renderer.prepare_surfaces(&side.gpu.device, &side.gpu.queue, &rt.surfaces, size);
     side.renderer.set_frame_wake(rt.live_wake());
+    crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // A loop-only step (`runtime/paint/cycle.rs`) writes only the dots it changed; any other frame
     // diffs against the previous instance list (`Damage::plan`) and redraws only changed regions
     // into the renderer's retained texture, then copies or blits it to the canvas.

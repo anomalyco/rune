@@ -305,6 +305,38 @@ pub(crate) fn prepare_gpu_resources_with(
     if async_surfaces {
         renderer.set_frame_wake(rt.live_wake());
     }
+    watch_element_shaders(renderer, gpu, rt);
+}
+
+/// Polls settled async element-shader compilations on `renderer` and syncs their statuses into
+/// `rt` before a frame's view runs. Returns `true` when at least one shader watched by the last
+/// committed view changed status (marking `rt` dirty and disabling loop-only stepping).
+#[inline]
+pub(crate) fn flush_element_shader_statuses(
+    renderer: &mut Renderer,
+    gpu: &Gpu,
+    rt: &mut RuntimeCore,
+) -> bool {
+    rt.sync_shader_statuses_from(|watched, report| {
+        renderer.sync_element_shader_statuses(&gpu.device, watched, report);
+    })
+}
+
+/// Registers `rt`'s watched shader hashes on `renderer` so queued or in-flight background
+/// prewarm compiles wake `rt.live_wake()` on settlement, and notifies `rt` immediately if any
+/// newly watched shader is already cached (`Ready`) or known `Failed`.
+#[inline]
+pub(crate) fn watch_element_shaders(
+    renderer: &mut Renderer,
+    gpu: &Gpu,
+    rt: &mut RuntimeCore,
+) {
+    let changed = rt.sync_shader_statuses_from(|watched, report| {
+        renderer.watch_element_shaders(&gpu.device, watched, report);
+    });
+    if changed {
+        rt.live_wake().notify();
+    }
 }
 
 /// Syncs per-frame shader, mask, motion-blur, scroll-fade-blur, and backdrop-filter slices from

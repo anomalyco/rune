@@ -464,7 +464,6 @@ impl RuntimeCore {
 
     /// Drains any custom [`ShaderSpec`](crate::ShaderSpec)s queued via [`Tx::prewarm_shader`] or
     /// [`Tx::prewarm_shaders`].
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(crate) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
         self.host.companion.take_prewarm_shaders()
