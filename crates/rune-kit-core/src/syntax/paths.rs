@@ -1,23 +1,91 @@
 //! The language Desktop's diffs and file views colour a file as, from its name.
 
-/// The Highlights language name for the file at `path` (`/` or `\` separated), as Desktop picks
-/// it: the whole file name (`Makefile`, `CMakeLists.txt`), else a two-part extension
-/// (`component.ts`), else the extension, matched case-sensitively. `None` when Desktop draws
-/// the file plain: an unknown name, or a language Highlights has no lexer for (`.m` is Wolfram
-/// there, `.pl` Prolog).
+/// The Highlights language name for the file at `path` (`/` or `\` separated): the whole file
+/// name (`Makefile`, `CMakeLists.txt`), else a two-part extension (`component.ts`), else the
+/// extension, matched case-insensitively against Desktop's path table and Highlights' dedicated
+/// language aliases (`.svg`, `.xsd`, `.cu`, `.c3`, `.zon`, `.gradle`, `.sbt`, `.edn`, ...),
+/// falling back to `"auto"` (`Lang::AUTO`) for unrecognized code-like file extensions (`.blood`,
+/// `.mojo`, `.odin`, `.lean`, `.prisma`, `.cue`, `.nu`, `.v`, `.kdl`, `.ron`, `.wit`, ...).
+///
+/// Returns `None` for extensionless or license prose files (`LICENSE`, `LICENSE.MIT`,
+/// `COPYING.LESSER`, `README`, `AUTHORS`, `CHANGELOG`, `CODEOWNERS`), editor backups (`foo.rs~`),
+/// dotfiles without a base name (`.gitignore`, `.env`), and plain-text, subtitle, mail, tabular,
+/// lock, flat-config, or binary extensions (`.txt`, `.log`, `.srt`, `.vtt`, `.eml`, `.ps`, `.csv`,
+/// `.tsv`, `.lock`, `.ini`, `.cfg`, `.conf`, ...).
 pub fn lang_for_path(path: &str) -> Option<&'static str> {
     let name = path.rsplit(['/', '\\']).next()?;
-    let found = lookup(name).or_else(|| {
-        // The extension after the name's first dot, when it has two parts (`a.component.ts`).
-        let (_, rest) = name.split_once('.')?;
-        rest.contains('.').then(|| lookup(rest)).flatten()
-    });
-    let found = found.or_else(|| lookup(name.rsplit_once('.')?.1))?;
-    Some(found).filter(|l| !l.is_empty())
+    if name.is_empty() || name.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(".env.")) {
+        return None;
+    }
+    if let Some(found) = lookup_name(name) {
+        return (!found.is_empty()).then_some(found);
+    }
+    let trimmed = name.strip_prefix('.').unwrap_or(name);
+    let (stem, rest) = trimmed.split_once('.')?;
+    if stem.is_empty() {
+        return None;
+    }
+    if rest.contains('.')
+        && let Some(found) = lookup_lower(rest)
+        && !found.is_empty()
+    {
+        return Some(found);
+    }
+    let ext = rest.rsplit_once('.').map_or(rest, |(_, e)| e);
+    match lookup_lower(ext) {
+        Some(found) if !found.is_empty() => return Some(found),
+        None if is_code_extension(ext) => {
+            if let Some(dedicated) = dedicated_lang_for_ext(ext) {
+                return Some(dedicated);
+            }
+        }
+        _ => {}
+    }
+    (!is_prose_stem(stem) && is_code_extension(ext)).then_some("auto")
 }
 
-fn lookup(key: &str) -> Option<&'static str> {
-    PATHS.binary_search_by(|(k, _)| (*k).cmp(key)).ok().map(|i| PATHS[i].1)
+fn lookup_name(name: &str) -> Option<&'static str> {
+    PATHS
+        .binary_search_by(|(k, _)| (*k).cmp(name))
+        .ok()
+        .map(|i| PATHS[i].1)
+        .or_else(|| {
+            PATHS[1..23]
+                .iter()
+                .find(|(k, _)| k.len() > 1 && k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| *v)
+        })
+}
+
+fn lookup_lower(key: &str) -> Option<&'static str> {
+    let lower = || key.bytes().map(|b| b.to_ascii_lowercase());
+    PATHS.binary_search_by(|(k, _)| k.bytes().cmp(lower())).ok().map(|i| PATHS[i].1)
+}
+
+fn dedicated_lang_for_ext(ext: &str) -> Option<&'static str> {
+    #[cfg(feature = "syntax")]
+    {
+        let lang = rune_highlights::Lang::from_name(ext)?;
+        (lang != rune_highlights::Lang::PLAIN).then(|| lang.name())
+    }
+    #[cfg(not(feature = "syntax"))]
+    {
+        let _ = ext;
+        None
+    }
+}
+
+#[inline]
+fn is_prose_stem(stem: &str) -> bool {
+    stem.eq_ignore_ascii_case("license") || stem.eq_ignore_ascii_case("copying")
+}
+
+fn is_code_extension(ext: &str) -> bool {
+    if ext.is_empty() || ext.ends_with('~') || ext.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let lower = || ext.bytes().map(|b| b.to_ascii_lowercase());
+    NON_CODE_EXTENSIONS.binary_search_by(|k| k.bytes().cmp(lower())).is_err()
 }
 
 /// File names and extensions Desktop's diffs and file views name a language by (Pierre's
@@ -96,3 +164,29 @@ const PATHS: [(&str, &str); 357] = [
     ("xslt", ""), ("yaml", "yaml"), ("yml", "yml"), ("zig", "zig"), ("zs", ""),
     ("zsh", "zsh"), ("🔥", ""),
 ];
+
+#[cfg(all(test, feature = "syntax"))]
+pub(super) fn non_code_extensions() -> &'static [&'static str] {
+    &NON_CODE_EXTENSIONS
+}
+
+const NON_CODE_EXTENSIONS: [&str; 187] = [
+    "7z", "a", "aac", "adoc", "ai", "apk", "arrow", "asc", "asciidoc", "avi", "avif", "avro",
+    "bak", "bib", "bin", "bmp", "bz2", "cer", "cfg", "changelog", "citation", "class", "conf",
+    "config", "copying", "crt", "csv", "dat", "db", "deb", "der", "desktop", "device", "dist",
+    "dll", "dmg", "doc", "dockerignore", "docx", "ds_store", "dta", "dylib", "editorconfig",
+    "eml", "env", "eot", "eps", "epub", "err", "eslintignore", "example", "exe", "feather",
+    "feature", "flac", "gif", "gitattributes", "gitignore", "gitkeep", "gitmodules", "gpg", "gz",
+    "htaccess", "http", "icns", "ico", "ignore", "ini", "ipa", "iso", "jar", "jpeg", "jpg",
+    "key", "lib", "license", "local", "lock", "lockb", "log", "logs", "lz4", "m4a", "m4v",
+    "mailmap", "man", "mbox", "mdc", "mediawiki", "mkv", "mov", "mp3", "mp4", "msi", "news",
+    "notice", "npmignore", "o", "obj", "ogg", "old", "opus", "orc", "org", "orig", "otf", "out",
+    "p12", "parquet", "patents", "path", "pdf", "pem", "pfx", "pkg", "plain", "plist", "png",
+    "po", "pod", "pot", "potx", "ppt", "pptx", "prettierignore", "properties", "ps", "psd", "psv",
+    "pub", "pyc", "pyd", "pyo", "qmldir", "rar", "readme", "reg", "rej", "rest", "rlib", "rmeta",
+    "rpm", "rst", "rtf", "sample", "service", "sha256", "sha512", "sig", "snap", "so", "socket",
+    "sqlite", "sqlite3", "srt", "ssv", "sum", "swo", "swp", "tar", "target", "temp", "texi",
+    "text", "tgz", "tif", "tiff", "timer", "tmp", "todo", "tsv", "ttf", "txt", "vtt", "war",
+    "wav", "webm", "webp", "whl", "wiki", "woff", "woff2", "xls", "xlsx", "xz", "zip", "zst",
+];
+

@@ -83,7 +83,18 @@ fn builtin_knows_its_languages_and_leaves_the_rest_plain() {
         assert!(known(name), "{name}");
         assert!(!uncached(Some(name), code).is_empty(), "{name}");
     }
-    for lang in [None, Some("brainfuck"), Some(""), Some("text")] {
+    for lang in ["blood", "mojo", "odin", "lean", "prisma", "cue", "nu", "v", "auto"] {
+        assert!(known(lang), "{lang}");
+        assert!(!uncached(Some(lang), "pub fn greet(x: u32) -> bool { true }").is_empty(), "{lang}");
+    }
+    for lang in [
+        None, Some(""), Some("   "), Some("text"), Some("txt"), Some("plain"), Some("log"),
+        Some("csv"), Some("math"), Some("MATH"), Some("console"), Some("terminal"), Some("adoc"),
+        Some("asciidoc"), Some("org"), Some("rst"),
+    ] {
+        if let Some(tag) = lang {
+            assert!(!known(tag), "{tag:?}");
+        }
         assert!(uncached(lang, "let x = 1").is_empty(), "{lang:?}");
     }
 }
@@ -111,7 +122,9 @@ fn default_token_colours_are_distinct_in_both_themes() {
 
 #[cfg(feature = "syntax")]
 fn reference_builtin(lang: Option<&str>, code: &str) -> Vec<Highlight> {
-    let Some(lang) = lang.and_then(Lang::from_name) else { return Vec::new() };
+    let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+        return Vec::new();
+    };
     let code = &code[..coloured_len(code)];
     let mut h = rune_highlights::Highlighter::new();
     let tokens = h.highlight(lang, code);
@@ -147,6 +160,10 @@ const STREAM_SAMPLES: &[(&str, &str)] = &[
     ("c", "#define M(a) \\\n    ((a) + 1)\n/* open\n * ∑ */ int main(void) { return M(2); }\n"),
     ("html", "<p class=\"a\">hé</p>\n<script>\nconst x = `a\n${1}`; /* c\n */\n</script>\n<style>\np { color: red; }\n</style>\n"),
     ("markdown", "# Title ✨\n\nSome *em* and `code`.\n\n```rust\nlet a = \"b\nc\";\n```\n\n> quote\n"),
+    (
+        "blood",
+        "/// Blood doc\n/* outer /* nested 🎉 */ end */\n@derive(Clone)\npub fn run<'a>(s: &'a str) -> Option<u32> {\n    handle { perform Io.log(\"hi\\n\"); Some(0xFF) }\n}\n",
+    ),
 ];
 
 #[cfg(feature = "syntax")]
@@ -906,8 +923,8 @@ fn shared_spans_reuses_cache_rc_str_without_double_counting_source_bytes() {
         CACHE.with_borrow_mut(Budget::rest);
         assert!(weak_rev.upgrade().is_none());
 
-        // Builtin highlighter skips caching unknown/plain languages in SHARED_SPAN_CACHE.
-        for lang in [None, Some("plain"), Some("not-a-language")] {
+        // Builtin highlighter skips caching plain/non-code tags in SHARED_SPAN_CACHE.
+        for lang in [None, Some(""), Some("plain"), Some("text"), Some("log"), Some("csv")] {
             assert!(Highlighter::builtin().shared_spans(lang, &src, &dark, 0).is_empty());
         }
         assert_eq!(SHARED_SPAN_CACHE.with_borrow(|c| c.keys().count()), 0);

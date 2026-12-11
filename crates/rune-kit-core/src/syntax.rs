@@ -31,10 +31,10 @@
 //! Pierre's Highlights ([`rune_highlights`]), 80 hand-written lexers translated to Rust at
 //! build time, under the same names and aliases (see [`known`]): C, C++, C#, Java, Kotlin, Go,
 //! Rust, Swift, Python, Ruby, PHP, Lua, shell, PowerShell, SQL, the web languages and their
-//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. [`lang_for_path`]
-//! names a file's language as Desktop's diffs and file views do. Anything else, and code with
-//! no language, stays plain: a fence without a language is as often program output or prose as
-//! code, so guessing would colour text that isn't code.
+//! frameworks, data and config formats, Dockerfiles and Makefiles, and more. Unrecognized
+//! non-empty code tags and code file extensions (`.blood`, `.mojo`, `.odin`, `.lean`, `.prisma`,
+//! `.cue`, `.nu`, `.v`, ...) fall back to `"auto"` (`Lang::AUTO`), while bare fences and explicit
+//! plain/data tags (`text`, `plain`, `log`, `csv`, ...) stay plain.
 //!
 //! **Kinds.** Each lexer token (a Zed capture name such as `keyword.control`) maps to the
 //! [`Syntax`] kind whose colour Desktop's theme gives it ([`kind`]), so a theme that colours
@@ -159,14 +159,16 @@ const MAX_SOURCE: usize = 128 * 1024;
 pub(crate) const MAX_TOKENS: usize = 32 * 1024;
 
 /// Whether the built-in highlighter colours `lang`, a fence's language name or alias
-/// (case-insensitive): `rust`/`rs`, `ts`/`typescript`, `c++`/`cpp`, `c#`/`cs`, `kotlin`/`kt`,
-/// `rb`, `php`, `lua`, `sh`/`bash`/`zsh`, `ps1`, `dockerfile`, `makefile`, `yml` and the rest
-/// of Highlights' 211 names. Not `text` or `plain`. Returns `false` when the `syntax` feature is
-/// disabled.
+/// (case-insensitive): Highlights' 80 dedicated lexers (`rust`/`rs`, `ts`/`typescript`,
+/// `c++`/`cpp`, `kotlin`/`kt`, `sh`/`bash`/`zsh`, `dockerfile`, `makefile`, `yml`, ...) plus any
+/// other non-plain code tag via [`Lang::AUTO`] (`blood`, `mojo`, `odin`, `lean`, `prisma`, ...).
+/// Empty tags and explicit plain/data tags (`text`, `txt`, `plain`, `plaintext`, `log`, `csv`,
+/// `tsv`, `raw`, `none`, `output`, `ansi`) return `false`. Returns `false` when the `syntax`
+/// feature is disabled.
 pub fn known(lang: &str) -> bool {
     #[cfg(feature = "syntax")]
     {
-        Lang::from_name(lang).is_some_and(|l| l != Lang::PLAIN)
+        Lang::from_name_or_auto(lang) != Lang::PLAIN
     }
     #[cfg(not(feature = "syntax"))]
     {
@@ -179,7 +181,7 @@ pub fn known(lang: &str) -> bool {
 /// without inserting into [`CACHE`], `LEXERS.last`, or streaming sessions.
 #[cfg(feature = "syntax")]
 pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range<usize>, Token)> {
-    let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else {
+    let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
         return Vec::new();
     };
     let code = coloured_prefix(code);
@@ -194,7 +196,7 @@ pub(crate) fn lex_builtin_uncached(lang: Option<&str>, code: &str) -> Vec<(Range
 fn builtin_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     #[cfg(feature = "syntax")]
     {
-        let Some(lang) = lang.and_then(Lang::from_name).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
+        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else { return Rc::from([]) };
         if code.is_empty() {
             return Rc::from([]);
         }
