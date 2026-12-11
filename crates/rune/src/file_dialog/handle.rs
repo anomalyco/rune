@@ -515,6 +515,10 @@ pub(crate) fn read_file_range(
         return Ok(Vec::new());
     }
     let cap = match file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) {
+        // Pseudo-files like Linux `/proc/self/status` report `is_file() == true` and
+        // `st_size == 0` while still being readable from offset 0. Only short-circuit
+        // before seeking when `file_len > 0 && offset >= file_len` or `file_len == 0 && offset > 0`.
+        Some(0) if offset == 0 => 0,
         Some(file_len) if offset >= file_len => return Ok(Vec::new()),
         Some(file_len) => {
             let remaining = file_len - offset;

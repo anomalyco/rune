@@ -461,6 +461,49 @@ fn path_handle_read_range_at_i64_max_on_short_file_returns_empty() {
 }
 
 #[test]
+fn path_handle_zero_len_file_handles_offset_zero_vs_nonzero() {
+    let path = temp_path("zero-len");
+    let handle = FileHandle::from_path(&path);
+    handle.write_bytes(&[]).unwrap();
+
+    // `st_size == 0` with `offset == 0` falls through to `read` (preserving Linux
+    // `/proc/self/status` pseudo-files) and yields empty on a truly empty regular file.
+    assert!(handle.read_range_bytes(0, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(0, 16)).unwrap().is_empty());
+
+    // `st_size == 0` with `offset > 0` (including `i64::MAX`) short-circuits before seeking.
+    assert!(handle.read_range_bytes(1, 16).unwrap().is_empty());
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_self_status_reads_at_offset_zero_and_short_circuits_nonzero_offsets() {
+    let path = Path::new("/proc/self/status");
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), 0);
+
+    let handle = FileHandle::from_path(path);
+    // `st_size == 0` with `offset == 0` must not short-circuit so procfs pseudo-files still read.
+    let head = handle.read_range_bytes(0, 64).unwrap();
+    assert!(!head.is_empty());
+    assert!(head.len() <= 64);
+    let async_head = pollster::block_on(handle.read_range(0, 64)).unwrap();
+    assert!(!async_head.is_empty());
+    assert!(async_head.len() <= 64);
+
+    // `st_size == 0` with `offset > 0` short-circuits before seeking.
+    assert!(handle.read_range_bytes(1, 64).unwrap().is_empty());
+    assert!(handle.read_range_bytes(i64::MAX as u64, 64).unwrap().is_empty());
+}
+
+#[test]
 fn web_slice_bounds_rejects_len_above_isize_max() {
     let err_over_isize = handle::web_slice_bounds(0, (isize::MAX as usize) + 1).unwrap_err();
     assert_eq!(err_over_isize.kind(), io::ErrorKind::InvalidInput);
