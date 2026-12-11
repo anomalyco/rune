@@ -399,7 +399,13 @@ impl Renderer {
             }
         }
         #[cfg(feature = "media")]
-        if let Some(s) = &mut self.surfaces { s.add_format(device, format); }
+        if let Some(s) = &mut self.surfaces {
+            let compiled = s.add_format(device, format);
+            #[cfg(any(test, feature = "test-hooks"))]
+            if compiled { self.uploads.surface_format_compiles += 1; }
+            #[cfg(not(any(test, feature = "test-hooks")))]
+            let _ = compiled;
+        }
     }
 
     fn ensure_extra_pipeline(
