@@ -736,6 +736,6 @@ pub(super) unsafe extern "system" fn native_network_status(
             constrained != JNI_FALSE,
             kind_code,
         );
-        drop(dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut()));
+        _ = dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut());
     })
 }

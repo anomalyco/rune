@@ -248,7 +248,7 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_keyboard_inset(self.keyboard_inset);
             rt.set_display_features(self.display_features.iter().copied());
             if let Some(status) = self.network_status {
-                drop(rt.set_network_status(status));
+                _ = rt.set_network_status(status);
             }
             rt.set_edr_headroom(self.edr_headroom);
         }

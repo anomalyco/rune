@@ -218,8 +218,7 @@ impl Drop for LinuxNetworkWatch {
             let byte = 1u8;
             // SAFETY: `write_fd.0` is an open non-blocking pipe write end; writing 1 byte wakes
             // `poll` immediately, and dropping `write_fd` closes the write end (EOF).
-            let written = unsafe { libc::write(write_fd.0, (&raw const byte).cast(), 1) };
-            drop(written);
+            _ = unsafe { libc::write(write_fd.0, (&raw const byte).cast(), 1) };
             drop(write_fd);
         }
         if let Some(thread) = self.thread.take() {

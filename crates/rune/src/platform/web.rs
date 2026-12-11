@@ -763,7 +763,7 @@ impl Browser {
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
             input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty, preserve_host_focus: self.preserve_host_focus });
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
-        drop(app.set_network_status(network::current_status()));
+        _ = app.set_network_status(network::current_status());
         let lifecycle = lifecycle::Guard::install(confirm_leave, Rc::downgrade(&self.running));
         let net_window = window.clone();
         let _network = network::Guard::install(Rc::downgrade(&self.running), move || {

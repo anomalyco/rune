@@ -159,7 +159,7 @@ impl<S: 'static> TypedPage<S> {
         }
         if let Some(status) = env.network_status {
             rt.with_driver(&mut |core, app| {
-                drop(core.set_network_status(app, status));
+                _ = core.set_network_status(app, status);
             });
         }
         #[cfg(target_os = "android")]
@@ -197,7 +197,7 @@ impl<S: 'static> TypedPage<S> {
             }
             if let Some(status) = env.network_status {
                 rt.with_driver(&mut |core, app| {
-                    drop(core.set_network_status(app, status));
+                    _ = core.set_network_status(app, status);
                 });
             }
         }

@@ -53,7 +53,12 @@ const PACK_KIND_SHIFT: u32 = 4;
 const PACK_KIND_MASK: u32 = 0xF;
 
 /// Losslessly packs an `Option<NetworkStatus>` into a single `u32` for wait-free atomic sharing.
-#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+#[cfg(any(
+    test,
+    target_os = "macos",
+    target_os = "windows",
+    target_os = "linux",
+))]
 #[inline]
 pub(crate) const fn pack_status(status: Option<NetworkStatus>) -> u32 {
     let Some(raw) = status else {
@@ -82,7 +87,7 @@ pub(crate) const fn pack_status(status: Option<NetworkStatus>) -> u32 {
     bits
 }
 
-/// Unpacks a `u32` produced by [`pack_status`].
+/// Unpacks a `u32` produced by `pack_status`.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[inline]
 pub(crate) const fn unpack_status(bits: u32) -> Option<NetworkStatus> {
@@ -564,11 +569,11 @@ impl NetworkWatch {
 
     fn start_platform(
         &mut self,
-        proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
+        _proxy: &winit::event_loop::EventLoopProxy<crate::window::WakeEvent>,
     ) {
         #[cfg(target_os = "macos")]
         {
-            let wake_proxy = proxy.clone();
+            let wake_proxy = _proxy.clone();
             let latest = Arc::clone(&self.latest);
             let emit: NetworkEmit = Arc::new(move |status| {
                 latest.store(pack_status(Some(status)), Ordering::Release);
@@ -585,7 +590,7 @@ impl NetworkWatch {
         }
         #[cfg(target_os = "windows")]
         {
-            let wake_proxy = proxy.clone();
+            let wake_proxy = _proxy.clone();
             let latest = Arc::clone(&self.latest);
             let emit: NetworkEmit = Arc::new(move |status| {
                 latest.store(pack_status(Some(status)), Ordering::Release);
@@ -602,7 +607,7 @@ impl NetworkWatch {
         }
         #[cfg(target_os = "linux")]
         {
-            let wake_proxy = proxy.clone();
+            let wake_proxy = _proxy.clone();
             let latest = Arc::clone(&self.latest);
             let emit: NetworkEmit = Arc::new(move |status| {
                 latest.store(pack_status(Some(status)), Ordering::Release);
@@ -616,10 +621,6 @@ impl NetworkWatch {
             if let Some(watch) = linux::LinuxNetworkWatch::new(emit) {
                 self.platform = PlatformNetworkWatch::Linux(watch);
             }
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-        {
-            drop(proxy);
         }
     }
 

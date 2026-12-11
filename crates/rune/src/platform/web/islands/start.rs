@@ -333,7 +333,7 @@ impl IslandManager {
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
-            drop(app.set_network_status(super::super::network::current_status()));
+            _ = app.set_network_status(super::super::network::current_status());
             let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
             let net_window = slot.window.clone();
             let _network = super::super::network::Guard::install(Rc::downgrade(&slot.running), move || {
