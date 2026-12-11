@@ -187,7 +187,7 @@ fn movable_header_cursor_resets_on_cancel_and_unmount() {
     rt.frame(0.048);
     rt.pointer_move(grab_x + 260.0, grab_y);
     rt.frame(0.064);
-    assert_eq!(rt.state.at, [260.0, 0.0]);
+    assert_eq!(rt.state.at, [164.0, 0.0], "drag past right edge clamps to layer margin");
     assert_eq!(rt.cursor(), Cursor::Grabbing);
     rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
     rt.frame(0.080);
