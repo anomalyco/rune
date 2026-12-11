@@ -331,7 +331,7 @@ impl<K: Hash + Eq, V> Budget<K, V> {
                 fresh.then_some((s.used, s.bytes))
             })
             .collect();
-        cold.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        cold.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
         let mut kept_bytes = 0usize;
         let mut min_kept_used: Option<u64> = None;
         for (used, b) in cold {
