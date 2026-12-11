@@ -99,7 +99,7 @@ pub use clipboard::{
     ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardSubscription, ClipboardWrite,
     CopyError, CopyImageError, SecretCopy, SecretState, WebFile,
 };
-pub use color::{Color, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
+pub use color::{Color, hex, oklch, oklch_mapped, oklch_wide, oklcha, oklcha_mapped, oklcha_wide};
 pub use compose::{
     Compositor, EffectCompositor, EffectPainter, EffectRegistry, EffectSlot, Frame, GpuHandle,
     OffscreenUpdate, PaintBuffers, PaintFrame, ScaledPaint, StatelessCompositor,
@@ -479,4 +479,17 @@ macro_rules! android_main {
             }
         };
     };
+}
+
+#[cfg(test)]
+mod color_reexport_tests {
+    #[test]
+    fn crate_root_hex_matches_color_srgb_constructors() {
+        assert_eq!(crate::hex("#000000"), Some(crate::Color::BLACK));
+        assert_eq!(crate::hex("#ffffff"), Some(crate::Color::WHITE));
+        assert_eq!(crate::hex("#808080"), Some(crate::Color::srgb(0x808080)));
+        assert_eq!(crate::hex("#3b63fb"), Some(crate::Color::srgb_u8(0x3b, 0x63, 0xfb)));
+        assert_eq!(crate::hex("#ff880080"), Some(crate::Color::srgba(0xff880080)));
+        assert_eq!(crate::hex("#ff880080"), Some(crate::Color::srgba_u8(0xff, 0x88, 0x00, 0x80)));
+    }
 }

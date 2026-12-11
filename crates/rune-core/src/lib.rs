@@ -39,6 +39,7 @@ pub mod vector;
 pub use back_gesture::{BackGestureEvent, BackSwipeEdge};
 pub use blend_mode::BlendMode;
 pub use color::Color;
+pub use color::hex;
 pub use color::oklch;
 pub use color::oklch_mapped;
 pub use color::oklch_wide;
