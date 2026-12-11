@@ -528,6 +528,8 @@ impl Frames {
         self.conn.flush().is_ok()
     }
 
+    pub(super) fn stride(&self) -> usize { self.size.0 as usize * 4 }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if self.size.0 == 0 || self.size.1 == 0 {
@@ -538,12 +540,12 @@ impl Frames {
         } else {
             put
         };
-        match effective_put {
-            Put::All => {
+        match effective_put.present_rects() {
+            None => {
                 self.plan_buf.clear();
                 self.plan_buf.push([0, 0, self.size.0, self.size.1]);
             }
-            Put::Rects(rects) => {
+            Some(rects) => {
                 upload::plan_rects(rects, self.size, &mut self.plan_buf);
             }
         }

@@ -133,8 +133,8 @@ impl Slots {
                 slot.busy = true;
                 continue;
             }
-            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put) {
-                (Stale::Rects(mut missed), Put::Rects(rects)) if missed.len() + rects.len() <= MISSED => {
+            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put.present_rects()) {
+                (Stale::Rects(mut missed), Some(rects)) if missed.len() + rects.len() <= MISSED => {
                     missed.extend_from_slice(rects);
                     Stale::Rects(missed)
                 }
@@ -282,16 +282,18 @@ impl Frames {
         Some(Canvas { bytes, stride: pool.stride, kept })
     }
 
+    pub(super) fn stride(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.stride) }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };
-        if matches!(put, Put::Rects([])) {
+        if put.is_empty() {
             pool.slots.painted(at);
             return false;
         }
         self.surface.attach(Some(&pool.buffers[at]), 0, 0);
         let whole = [0, 0, pool.size.0, pool.size.1];
-        let rects = match put { Put::Rects(rects) => rects, Put::All => std::slice::from_ref(&whole) };
+        let rects = put.present_rects().unwrap_or(std::slice::from_ref(&whole));
         for r in rects {
             let (x, y, w, h) = (r[0] as i32, r[1] as i32, r[2].saturating_sub(r[0]) as i32, r[3].saturating_sub(r[1]) as i32);
             // In buffer pixels where the surface can say so (version 4); before, in surface

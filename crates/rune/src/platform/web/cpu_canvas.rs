@@ -267,7 +267,7 @@ impl CpuCanvas {
                             f64::from(b.height),
                         )
                         .is_ok() => plan.uploads,
-            _ => &painted.rects,
+            _ => plan.present_rects,
         };
         let measure = stats_wanted();
         let mut px = 0u64;
@@ -292,7 +292,7 @@ impl CpuCanvas {
                 px += u64::from(upload.rw) * u64::from(upload.rh);
             }
         }
-        rt.record_presented_damage_u32(rects);
+        rt.record_presented_damage_u32(plan.present_rects);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {

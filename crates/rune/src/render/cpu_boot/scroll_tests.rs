@@ -1,9 +1,12 @@
 use bytemuck::Zeroable;
 
-use super::{Prev, key, movable, moved_by, plan};
-use crate::render::cpu_boot::{Scene, bin::Bins, image_stamps::ImageStamps, raster::Spawn};
+use super::{Prev, ScrollBlit, UploadPlan, blit_for, key, movable, moved_by, plan};
 use crate::pixels::ImageAtlas;
-use crate::render::{Instance, KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE, Kind};
+use crate::render::cpu_boot::{CpuPainter, Scene, Target, bin::Bins, image_stamps::ImageStamps, paint, raster::Spawn};
+use crate::render::{
+    Instance, KIND_BACKDROP_BLUR, KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, KIND_SEGMENT,
+    KIND_TRIANGLE, Kind, NO_CLIP,
+};
 use crate::text::Atlas;
 
 fn at(kind: f32) -> Instance {
@@ -97,7 +100,9 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     let images = ImageAtlas::default();
     let old_insts = build(0.0);
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts };
+    let mut image_hashes = Vec::new();
+    Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
     for i in &prev.instances {
         let mut moved = *i;
         moved.translate_geometry(0.0, -24.0);
@@ -171,7 +176,9 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     let images = ImageAtlas::default();
     let old_insts = build(0.0);
     let old_scene = Scene::new(&old_insts, &atlas, &images, size, [0.0; 4]);
-    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts };
+    let mut image_hashes = Vec::new();
+    Prev::collect_image_hashes(&old_scene, &ImageStamps::default(), &mut image_hashes);
+    let prev = Prev { bins: Bins::of(&old_scene), instances: old_insts, image_hashes };
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
@@ -190,4 +197,563 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
         plan(&prev, &stale_scene, &Bins::of(&stale_scene), &ImageStamps::default(), &Spawn(1)).is_none(),
         "outline glyphs with stale pen_y must not vote for a scroll shift"
     );
+}
+
+const PARITY_CLEAR: [f32; 4] = [0.07, 0.08, 0.11, 1.0];
+
+fn box_inst(rect: [f32; 4], fill: [f32; 4], clip: [f32; 4]) -> Instance {
+    Instance {
+        rect,
+        fill,
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip,
+        ..Instance::zeroed()
+    }
+}
+
+fn blur_inst(rect: [f32; 4], sigma: f32, alpha: f32) -> Instance {
+    Instance {
+        rect,
+        radii: [6.0; 4],
+        fill: [0.0, 0.0, 0.0, alpha],
+        params: [sigma, KIND_BACKDROP_BLUR, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    }
+}
+
+fn area_of(rects: &[[u32; 4]]) -> u64 {
+    rects.iter().map(|r| u64::from(r[2].saturating_sub(r[0])) * u64::from(r[3].saturating_sub(r[1]))).sum()
+}
+
+fn rect_covered_by_any(target: [u32; 4], cover: &[[u32; 4]]) -> bool {
+    cover.iter().any(|c| c[0] <= target[0] && c[1] <= target[1] && c[2] >= target[2] && c[3] >= target[3])
+}
+
+/// Applies a validated scroll-copy plan (`blit` self-copy + `uploads`) to a separate retained
+/// BGRA surface with row pitch `stride`, asserting bounds and conservative `present_rects` coverage.
+fn apply_scroll_plan(
+    surface: &mut [u8],
+    cpu_buf: &[u8],
+    size: (u32, u32),
+    stride: usize,
+    plan: &UploadPlan<'_>,
+) -> u64 {
+    for &r in plan.present_rects {
+        assert!(r[0] <= r[2] && r[2] <= size.0 && r[1] <= r[3] && r[3] <= size.1, "present rect OOB: {r:?} in {size:?}");
+    }
+    if let Some(b) = plan.blit {
+        assert!(b.is_valid_for(size), "invalid scroll blit {b:?} for {size:?}");
+        assert!(
+            rect_covered_by_any(b.dst_rect(), plan.present_rects),
+            "present_rects {:?} must conservatively cover blit dst {:?}",
+            plan.present_rects,
+            b.dst_rect(),
+        );
+        let snap = surface.to_vec();
+        let row_bytes = b.width as usize * 4;
+        for row in 0..b.height as usize {
+            let src = (b.src_y as usize + row) * stride + b.src_x as usize * 4;
+            let dst = (b.dst_y as usize + row) * stride + b.dst_x as usize * 4;
+            surface[dst..dst + row_bytes].copy_from_slice(&snap[src..src + row_bytes]);
+        }
+    }
+    let mut uploaded = 0u64;
+    for &r in plan.uploads {
+        assert!(r[0] <= r[2] && r[2] <= size.0 && r[1] <= r[3] && r[3] <= size.1, "upload rect OOB: {r:?} in {size:?}");
+        assert!(
+            rect_covered_by_any(r, plan.present_rects),
+            "present_rects {:?} must cover upload rect {r:?}",
+            plan.present_rects,
+        );
+        let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
+        if rw == 0 || rh == 0 { continue; }
+        let row_bytes = rw as usize * 4;
+        for y in r[1]..r[3] {
+            let at = y as usize * stride + r[0] as usize * 4;
+            surface[at..at + row_bytes].copy_from_slice(&cpu_buf[at..at + row_bytes]);
+        }
+        uploaded += u64::from(rw) * u64::from(rh);
+    }
+    uploaded
+}
+
+/// Applies only conservative `present_rects` (no self-copy), modelling current desktop presenters.
+fn apply_present_rects(
+    surface: &mut [u8],
+    cpu_buf: &[u8],
+    size: (u32, u32),
+    stride: usize,
+    rects: &[[u32; 4]],
+) {
+    for &r in rects {
+        assert!(r[0] <= r[2] && r[2] <= size.0 && r[1] <= r[3] && r[3] <= size.1, "present rect OOB: {r:?} in {size:?}");
+        let (rw, rh) = (r[2] - r[0], r[3] - r[1]);
+        if rw == 0 || rh == 0 { continue; }
+        let row_bytes = rw as usize * 4;
+        for y in r[1]..r[3] {
+            let at = y as usize * stride + r[0] as usize * 4;
+            surface[at..at + row_bytes].copy_from_slice(&cpu_buf[at..at + row_bytes]);
+        }
+    }
+}
+
+fn reference_frame(instances: &[Instance], size: (u32, u32), stride: usize) -> Vec<u8> {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let scene = Scene::new(instances, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true);
+    let mut out = vec![0u8; stride * size.1 as usize];
+    paint(&scene, &mut Target::with_stride(&mut out, size.0, size.1, stride), 1)
+        .expect("reference full-frame CPU paint must succeed");
+    out
+}
+
+fn parity_list_scene(size: (u32, u32), clip: [f32; 4], scroll_y: f32) -> Vec<Instance> {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    let mut out = vec![box_inst([0.0, 0.0, w, h], PARITY_CLEAR, NO_CLIP)];
+    // Static header above the scroll clip.
+    if clip[1] > 0.0 {
+        out.push(box_inst([0.0, 0.0, w, clip[1]], [0.11, 0.13, 0.17, 1.0], NO_CLIP));
+        out.push(box_inst([12.0, 8.0, 88.0, (clip[1] - 16.0).max(4.0)], [0.24, 0.56, 0.88, 1.0], NO_CLIP));
+    }
+    let card_x = clip[0] + 8.0;
+    let card_w = (clip[2] - clip[0] - 16.0).max(32.0);
+    for row in 0..48u32 {
+        let y = clip[1] + 6.0 + row as f32 * 36.0 - scroll_y;
+        let fill = [
+            0.16 + ((row * 29) % 60) as f32 / 100.0,
+            0.20 + ((row * 43) % 55) as f32 / 100.0,
+            0.24 + ((row * 61) % 55) as f32 / 100.0,
+            1.0,
+        ];
+        out.push(box_inst([card_x, y, card_w, 28.0], fill, clip));
+        let accent = [1.0 - fill[0], 0.35 + (row % 5) as f32 * 0.12, fill[1], 1.0];
+        out.push(box_inst([card_x + 10.0, y + 6.0, 44.0 + (row % 7) as f32 * 18.0, 12.0], accent, clip));
+    }
+    out
+}
+
+#[test]
+fn scroll_blit_validation_rejects_empty_zero_shift_oob_and_overflow() {
+    let size = (384, 320);
+    let ok = ScrollBlit { src_x: 0, src_y: 48, dst_x: 0, dst_y: 32, width: 384, height: 256 };
+    assert!(ok.is_valid_for(size));
+    assert_eq!(ok.src_rect(), [0, 48, 384, 304]);
+    assert_eq!(ok.dst_rect(), [0, 32, 384, 288]);
+
+    assert!(!ScrollBlit { width: 0, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { height: 0, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { src_y: ok.dst_y, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { dst_x: 1, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { width: 385, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { src_y: 65, ..ok }.is_valid_for(size));
+    assert!(!ScrollBlit { src_y: u32::MAX, height: 2, ..ok }.is_valid_for(size));
+    assert_eq!(blit_for(Some(([0, 16, 384, 304], 0)), size), None);
+    assert_eq!(blit_for(Some(([0, 16, 384, 304], 32)), size), None);
+    assert_eq!(blit_for(Some(([0, 16, 400, 304], -16)), size), None);
+}
+
+#[test]
+fn multi_frame_integer_scroll_plan_parity_over_alternating_sweeps_and_padded_stride() {
+    let size = (384u32, 320u32);
+    // Padded desktop-DIB-like stride (> size.0 * 4).
+    let stride = 416usize * 4;
+    let clip = [0.0, 32.0, 384.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    let mut scroll_y = 256.0f32;
+    let first = parity_list_scene(size, clip, scroll_y);
+    let p0 = painter
+        .paint(&Scene::new(&first, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut cpu_buf, size.0, size.1, stride))
+        .expect("initial paint");
+    let plan0 = painter.upload_plan_for(&p0, size, stride);
+    assert!(plan0.blit.is_none(), "initial frame must not emit scroll blit");
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan0);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan0.present_rects);
+    let ref0 = reference_frame(&first, size, stride);
+    assert_eq!(cpu_buf, ref0);
+    assert_eq!(blit_surface, ref0);
+    assert_eq!(present_surface, ref0);
+
+    // 32 alternating ±16 device-pixel scroll steps across tile boundaries.
+    for step in 0..32u32 {
+        let delta = if (step / 8) % 2 == 0 { 16.0 } else { -16.0 };
+        scroll_y += delta;
+        let insts = parity_list_scene(size, clip, scroll_y);
+        let p = painter
+            .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut cpu_buf, size.0, size.1, stride))
+            .expect("scroll paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        assert!(plan.blit.is_some(), "step {step}: expected validated scroll blit");
+        let uploaded = apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+        let present_area = area_of(plan.present_rects);
+        assert!(
+            uploaded * 3 < present_area,
+            "step {step}: upload strips ({uploaded}) must stay far smaller than full present footprint ({present_area})",
+        );
+        let expected = reference_frame(&insts, size, stride);
+        assert_eq!(cpu_buf, expected, "step {step}: cpu buffer diverged from reference");
+        assert_eq!(blit_surface, expected, "step {step}: scroll-copy surface diverged from reference");
+        assert_eq!(present_surface, expected, "step {step}: conservative present surface diverged from reference");
+    }
+}
+
+#[test]
+fn sticky_header_and_floating_overlay_scroll_plan_parity() {
+    let size = (384u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [0.0, 48.0, 384.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    let build = |scroll_y: f32, with_floating: bool| -> Vec<Instance> {
+        let mut out = parity_list_scene(size, clip, scroll_y);
+        // Full-width sticky section header pinned inside the top of the scroll clip.
+        out.push(box_inst([0.0, 48.0, 384.0, 36.0], [0.14, 0.16, 0.22, 1.0], clip));
+        out.push(box_inst([14.0, 58.0, 96.0, 14.0], [0.92, 0.72, 0.20, 1.0], clip));
+        if with_floating {
+            // Partial-width sticky badge floating in the middle of the scroll viewport.
+            out.push(box_inst([140.0, 168.0, 104.0, 28.0], [0.85, 0.20, 0.42, 1.0], NO_CLIP));
+        }
+        out
+    };
+
+    for with_floating in [false, true] {
+        let mut painter = CpuPainter::new(2);
+        let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+        let mut blit_surface = vec![0u8; stride * size.1 as usize];
+        let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+        for (idx, sy) in [180.0f32, 196.0, 220.0, 204.0, 180.0].into_iter().enumerate() {
+            let insts = build(sy, with_floating);
+            let p = painter
+                .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+                .expect("sticky scroll paint");
+            let plan = painter.upload_plan_for(&p, size, stride);
+            if idx > 0 {
+                let blit = plan.blit.expect("clean rows below sticky header should still scroll-blit");
+                assert!(blit.dst_rect()[1] >= 84, "scroll blit dst must stay below full-width sticky header: {blit:?}");
+            }
+            apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+            apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+            let expected = reference_frame(&insts, size, stride);
+            assert_eq!(cpu_buf, expected, "floating={with_floating} frame {idx}: cpu_buf mismatch");
+            assert_eq!(blit_surface, expected, "floating={with_floating} frame {idx}: scroll-copy surface mismatch");
+            assert_eq!(present_surface, expected, "floating={with_floating} frame {idx}: present_rects surface mismatch");
+        }
+    }
+}
+
+#[test]
+fn backdrop_blur_overlapping_scroll_falls_back_cleanly_while_disjoint_blur_keeps_blit() {
+    let size = (384u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    // 1. Overlapping BackdropBlur in the middle of the scroll viewport -> must fall back to
+    // normal dirty rects (blit == None) both while present and on the transition frame after removal.
+    let clip_full = [0.0, 32.0, 384.0, 320.0];
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    for (idx, (sy, has_blur)) in [(180.0f32, true), (196.0, true), (212.0, false), (228.0, false)].into_iter().enumerate() {
+        let mut insts = parity_list_scene(size, clip_full, sy);
+        if has_blur {
+            insts.push(blur_inst([112.0, 120.0, 160.0, 80.0], 6.0, 0.9));
+            insts.push(box_inst([112.0, 120.0, 160.0, 80.0], [0.25, 0.12, 0.18, 0.35], NO_CLIP));
+        }
+        let p = painter
+            .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+            .expect("blur scroll paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        if idx <= 2 {
+            assert!(plan.blit.is_none(), "frame {idx} (has_blur={has_blur}) must fall back without scroll blit");
+            assert_eq!(plan.uploads, plan.present_rects);
+        } else {
+            assert!(plan.blit.is_some(), "frame {idx} after blur cleared should resume scroll blit");
+        }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+        let expected = reference_frame(&insts, size, stride);
+        assert_eq!(cpu_buf, expected, "overlap blur frame {idx}: cpu_buf mismatch");
+        assert_eq!(blit_surface, expected, "overlap blur frame {idx}: scroll-copy surface mismatch");
+        assert_eq!(present_surface, expected, "overlap blur frame {idx}: present_rects surface mismatch");
+    }
+
+    // 2. Disjoint BackdropBlur in a right-hand sidebar outside the left scroll clip still allows blit.
+    let clip_left = [0.0, 32.0, 256.0, 320.0];
+    let mut painter2 = CpuPainter::new(2);
+    let mut cpu_buf2 = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface2 = vec![0u8; stride * size.1 as usize];
+    for (idx, sy) in [180.0f32, 196.0, 212.0].into_iter().enumerate() {
+        let mut insts = parity_list_scene(size, clip_left, sy);
+        insts.push(box_inst([256.0, 32.0, 128.0, 288.0], [0.10, 0.14, 0.22, 1.0], NO_CLIP));
+        insts.push(blur_inst([288.0, 80.0, 80.0, 112.0], 4.0, 0.85));
+        let p = painter2
+            .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf2, size.0, size.1))
+            .expect("disjoint blur scroll paint");
+        let plan = painter2.upload_plan_for(&p, size, stride);
+        if idx > 0 {
+            assert!(plan.blit.is_some(), "disjoint sidebar blur frame {idx} should still scroll-blit");
+        }
+        apply_scroll_plan(&mut blit_surface2, &cpu_buf2, size, stride, &plan);
+        assert_eq!(blit_surface2, reference_frame(&insts, size, stride), "disjoint blur frame {idx} mismatch");
+    }
+}
+
+#[test]
+fn fractional_scroll_offsets_fall_back_cleanly_and_resume_on_integer_steps() {
+    let size = (384u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [0.0, 32.0, 384.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    let mut painter = CpuPainter::new(1);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    for (idx, (sy, expect_blit)) in [(180.0f32, false), (180.5, false), (193.0, false), (209.0, true), (208.25, false), (224.25, true)].into_iter().enumerate() {
+        let insts = parity_list_scene(size, clip, sy);
+        let p = painter
+            .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+            .expect("fractional scroll paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        assert_eq!(plan.blit.is_some(), expect_blit, "frame {idx} (scroll_y={sy}) blit expectation");
+        if !expect_blit {
+            assert_eq!(plan.uploads, plan.present_rects);
+        }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
+        let expected = reference_frame(&insts, size, stride);
+        assert_eq!(cpu_buf, expected, "fractional frame {idx}: cpu_buf mismatch");
+        assert_eq!(blit_surface, expected, "fractional frame {idx}: scroll-copy surface mismatch");
+        assert_eq!(present_surface, expected, "fractional frame {idx}: present_rects surface mismatch");
+    }
+}
+
+#[test]
+fn resize_stride_change_forget_and_stale_generation_fall_back_to_dirty_rects() {
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(1);
+
+    // Phase 1: retained scroll at (384, 320), tight stride.
+    let size1 = (384u32, 320u32);
+    let stride1 = size1.0 as usize * 4;
+    let clip1 = [0.0, 32.0, 384.0, 320.0];
+    let mut buf1 = vec![0u8; stride1 * size1.1 as usize];
+    let mut surf1 = vec![0u8; stride1 * size1.1 as usize];
+
+    let f0 = parity_list_scene(size1, clip1, 180.0);
+    let p0 = painter.paint(&Scene::new(&f0, &atlas, &images, size1, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf1, size1.0, size1.1, stride1)).unwrap();
+    apply_scroll_plan(&mut surf1, &buf1, size1, stride1, &painter.upload_plan_for(&p0, size1, stride1));
+
+    let f1 = parity_list_scene(size1, clip1, 196.0);
+    let p1 = painter.paint(&Scene::new(&f1, &atlas, &images, size1, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf1, size1.0, size1.1, stride1)).unwrap();
+    assert!(painter.upload_plan_for(&p1, size1, stride1).blit.is_some());
+    // Mismatched stride or size must refuse the scroll blit and fall back cleanly.
+    assert!(painter.upload_plan_for(&p1, size1, stride1 + 16).blit.is_none());
+    assert!(painter.upload_plan_for(&p1, (384, 300), stride1).blit.is_none());
+    assert!(painter.upload_plan_for(&p0, size1, stride1).blit.is_none(), "stale generation must not emit scroll blit");
+    apply_scroll_plan(&mut surf1, &buf1, size1, stride1, &painter.upload_plan_for(&p1, size1, stride1));
+    assert_eq!(surf1, reference_frame(&f1, size1, stride1));
+
+    // Phase 2: resize to (416, 352) while scrolling -> must fall back, then recover next frame.
+    let size2 = (416u32, 352u32);
+    let stride2 = size2.0 as usize * 4;
+    let clip2 = [0.0, 32.0, 416.0, 352.0];
+    let mut buf2 = vec![0u8; stride2 * size2.1 as usize];
+    let mut surf2 = vec![0u8; stride2 * size2.1 as usize];
+
+    let f2 = parity_list_scene(size2, clip2, 212.0);
+    let p2 = painter.paint(&Scene::new(&f2, &atlas, &images, size2, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf2, size2.0, size2.1, stride2)).unwrap();
+    let plan2 = painter.upload_plan_for(&p2, size2, stride2);
+    assert!(plan2.blit.is_none(), "resize frame must not emit scroll blit");
+    assert_eq!(plan2.uploads, plan2.present_rects);
+    assert!(painter.upload_plan_for(&p1, size1, stride1).blit.is_none(), "pre-resize Painted must fail generation check");
+    apply_scroll_plan(&mut surf2, &buf2, size2, stride2, &plan2);
+    assert_eq!(surf2, reference_frame(&f2, size2, stride2));
+
+    let f3 = parity_list_scene(size2, clip2, 228.0);
+    let p3 = painter.paint(&Scene::new(&f3, &atlas, &images, size2, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf2, size2.0, size2.1, stride2)).unwrap();
+    let plan3 = painter.upload_plan_for(&p3, size2, stride2);
+    assert!(plan3.blit.is_some(), "post-resize steady scroll must emit scroll blit");
+    apply_scroll_plan(&mut surf2, &buf2, size2, stride2, &plan3);
+    assert_eq!(surf2, reference_frame(&f3, size2, stride2));
+
+    // Phase 3: stride change at identical size -> must fall back, then recover on steady padded stride.
+    let stride3 = 448usize * 4;
+    let mut buf3 = vec![0u8; stride3 * size2.1 as usize];
+    let mut surf3 = vec![0u8; stride3 * size2.1 as usize];
+
+    let f4 = parity_list_scene(size2, clip2, 244.0);
+    let p4 = painter.paint(&Scene::new(&f4, &atlas, &images, size2, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf3, size2.0, size2.1, stride3)).unwrap();
+    let plan4 = painter.upload_plan_for(&p4, size2, stride3);
+    assert!(plan4.blit.is_none(), "stride-change frame must not emit scroll blit");
+    apply_scroll_plan(&mut surf3, &buf3, size2, stride3, &plan4);
+    assert_eq!(surf3, reference_frame(&f4, size2, stride3));
+
+    let f5 = parity_list_scene(size2, clip2, 260.0);
+    let p5 = painter.paint(&Scene::new(&f5, &atlas, &images, size2, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf3, size2.0, size2.1, stride3)).unwrap();
+    let plan5 = painter.upload_plan_for(&p5, size2, stride3);
+    assert!(plan5.blit.is_some(), "steady padded stride scroll must emit scroll blit");
+    apply_scroll_plan(&mut surf3, &buf3, size2, stride3, &plan5);
+    assert_eq!(surf3, reference_frame(&f5, size2, stride3));
+
+    // Phase 4: forget() invalidates both prior Painted and next frame's scroll blit.
+    painter.forget();
+    assert!(painter.upload_plan_for(&p5, size2, stride3).blit.is_none(), "forget() must reject prior Painted");
+    let f6 = parity_list_scene(size2, clip2, 276.0);
+    let p6 = painter.paint(&Scene::new(&f6, &atlas, &images, size2, PARITY_CLEAR).srgb_blend(true), &mut Target::with_stride(&mut buf3, size2.0, size2.1, stride3)).unwrap();
+    let plan6 = painter.upload_plan_for(&p6, size2, stride3);
+    assert!(plan6.blit.is_none(), "first frame after forget() must not emit scroll blit");
+    apply_scroll_plan(&mut surf3, &buf3, size2, stride3, &plan6);
+    assert_eq!(surf3, reference_frame(&f6, size2, stride3));
+}
+
+#[test]
+fn scrolling_animated_image_repaints_mutated_texels_at_unchanged_uvs_and_keeps_static_image_clean() {
+    let size = (384u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [0.0, 32.0, 384.0, 320.0];
+    let atlas = Atlas::new();
+    let mut images = ImageAtlas::default();
+
+    let red = [255u8, 0, 0, 255];
+    let blue = [0u8, 0, 255, 255];
+    let green = [0u8, 255, 0, 255];
+    let yellow = [255u8, 255, 0, 255];
+
+    let img_px = crate::Pixels::from_rgba(8, 8, red.repeat(64));
+    let slot = images.place(&img_px, [32.0, 32.0]).expect("place animated image");
+
+    let rewrite_slot = |images: &mut ImageAtlas, rgba: [u8; 4], mark_dirty: bool| {
+        let page = &mut images.pages[slot.page];
+        let pw = page.width as usize;
+        let data = page.data_mut();
+        for y in slot.rect[1] as usize..(slot.rect[1] + slot.rect[3]) as usize {
+            for x in slot.rect[0] as usize..(slot.rect[0] + slot.rect[2]) as usize {
+                let at = (y * pw + x) * 4;
+                data[at..at + 4].copy_from_slice(&rgba);
+            }
+        }
+        page.dirty = mark_dirty.then_some((slot.rect[1], slot.rect[1] + slot.rect[3]));
+    };
+
+    let build = |scroll_y: f32| -> Vec<Instance> {
+        let mut out = parity_list_scene(size, clip, scroll_y);
+        // Animated image inside the scrolling viewport at unchanged atlas UVs.
+        out.push(Instance {
+            rect: [128.0, 360.0 - scroll_y, 32.0, 32.0],
+            fill: [1.0; 4],
+            uv: slot.rect.map(|v| v as f32),
+            clip,
+            params: [slot.page as f32, KIND_IMAGE, 0.0, 1.0],
+            ..Instance::zeroed()
+        });
+        out
+    };
+
+    let ref_with_images = |insts: &[Instance], images: &ImageAtlas| -> Vec<u8> {
+        let scene = Scene::new(insts, &atlas, images, size, PARITY_CLEAR).srgb_blend(true);
+        let mut out = vec![0u8; stride * size.1 as usize];
+        paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("reference paint");
+        out
+    };
+
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    // Frame 0: initial paint with red image at y = 180.
+    let f0 = build(180.0);
+    let p0 = painter
+        .paint(&Scene::new(&f0, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 0");
+    let plan0 = painter.upload_plan_for(&p0, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan0);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan0.present_rects);
+    let r0 = ref_with_images(&f0, &images);
+    assert_eq!(cpu_buf, r0);
+    assert_eq!(blit_surface, r0);
+    assert_eq!(present_surface, r0);
+
+    // Frame 1: scroll by +16 while rewriting the animated image to blue at identical atlas UVs.
+    // The scroll blit may still shift clean cards, but the animated image tile MUST repaint blue.
+    rewrite_slot(&mut images, blue, true);
+    let f1 = build(196.0);
+    let p1 = painter
+        .paint(&Scene::new(&f1, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 1");
+    let plan1 = painter.upload_plan_for(&p1, size, stride);
+    assert!(plan1.blit.is_some(), "surrounding list rows should still scroll-blit");
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan1);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan1.present_rects);
+    let r1 = ref_with_images(&f1, &images);
+    assert_eq!(cpu_buf, r1, "frame 1: cpu_buf kept stale animated image pixels across scroll");
+    assert_eq!(blit_surface, r1, "frame 1: scroll-copy surface kept stale animated image pixels");
+    assert_eq!(present_surface, r1, "frame 1: present_rects surface diverged");
+
+    // Frame 2: scroll by +16 while image stays blue (even with ImagePage::dirty still set, as on
+    // CPU-only windows): unchanged image texels stay clean and produce exact parity.
+    assert!(images.pages[slot.page].dirty.is_some());
+    let f2 = build(212.0);
+    let p2 = painter
+        .paint(&Scene::new(&f2, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 2");
+    let plan2 = painter.upload_plan_for(&p2, size, stride);
+    assert!(plan2.blit.is_some(), "frame 2: static image scroll should still emit scroll blit");
+    assert!(p2.dirty_tiles < p1.dirty_tiles, "frame 2: unchanged image tile should stay clean");
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan2);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan2.present_rects);
+    let r2 = ref_with_images(&f2, &images);
+    assert_eq!(cpu_buf, r2);
+    assert_eq!(blit_surface, r2);
+    assert_eq!(present_surface, r2);
+
+    // Frame 3: scroll by +16 while mutating texels to green with dirty cleared (e.g. after a GPU
+    // upload cleared ImagePage::dirty): content hash still catches the mutation and repaints green.
+    rewrite_slot(&mut images, green, false);
+    let f3 = build(228.0);
+    let p3 = painter
+        .paint(&Scene::new(&f3, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 3");
+    let plan3 = painter.upload_plan_for(&p3, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan3);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan3.present_rects);
+    let r3 = ref_with_images(&f3, &images);
+    assert_eq!(cpu_buf, r3, "frame 3: mutated image with cleared dirty flag must still repaint");
+    assert_eq!(blit_surface, r3);
+    assert_eq!(present_surface, r3);
+
+    // Frame 4: stationary recoloured update to yellow (no scroll), then Frame 5 scrolls while
+    // reverting back to green: Prev must track Frame 4's yellow hash so Frame 5 repaints green.
+    rewrite_slot(&mut images, yellow, true);
+    let p4 = painter
+        .paint(&Scene::new(&f3, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 4");
+    let plan4 = painter.upload_plan_for(&p4, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan4);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan4.present_rects);
+    assert_eq!(blit_surface, ref_with_images(&f3, &images));
+
+    rewrite_slot(&mut images, green, true);
+    let f5 = build(244.0);
+    let p5 = painter
+        .paint(&Scene::new(&f5, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
+        .expect("frame 5");
+    let plan5 = painter.upload_plan_for(&p5, size, stride);
+    apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan5);
+    apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan5.present_rects);
+    let r5 = ref_with_images(&f5, &images);
+    assert_eq!(cpu_buf, r5, "frame 5: scrolling after recoloured update must repaint reverted pixels");
+    assert_eq!(blit_surface, r5);
+    assert_eq!(present_surface, r5);
 }

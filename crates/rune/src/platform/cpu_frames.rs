@@ -15,6 +15,7 @@
 //! 24.1 to 25.2, kept until the Vulkan surface is destroyed; `wsi_wl_surface_create_swapchain` in
 //! 26, kept until the swap chain is).
 
+use crate::render::cpu_boot::{ScrollBlit, UploadPlan};
 #[cfg(target_os = "linux")]
 use winit::raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -38,13 +39,76 @@ pub(crate) struct Canvas<'a> {
     pub(crate) kept: bool,
 }
 
+/// Validated scroll-copy presentation plan passed to a desktop CPU frame presenter.
+///
+/// The CPU buffer already holds the moved rows and repainted dirty strips (`CpuPainter::paint`
+/// moved them once; never re-move the CPU buffer). Presenters that maintain a separate retained
+/// surface can self-copy `blit` on that surface and upload only `uploads`, while presenters that
+/// copy directly from the CPU buffer (or track missed-slot damage) use `present_rects`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScrollPut<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) blit: ScrollBlit,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) uploads: &'a [[u32; 4]],
+    pub(crate) present_rects: &'a [[u32; 4]],
+}
+
 /// What of a painted frame goes to the screen.
 #[derive(Clone, Copy)]
 pub(crate) enum Put<'a> {
     /// Only these rectangles changed, `[x0, y0, x1, y1)`; none: nothing goes.
     Rects(&'a [[u32; 4]]),
+    /// Validated integer scroll-copy plan carrying the self-copy blit, dirty upload strips, and
+    /// conservative full changed footprint.
+    Scroll(ScrollPut<'a>),
     /// The whole frame.
     All,
+}
+
+impl<'a> Put<'a> {
+    /// Builds a [`Put`] from a validated [`UploadPlan`], falling back to [`Put::All`] when a
+    /// full present is owed (resize, exposure, or unretained buffer).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    pub(crate) fn from_plan(plan: UploadPlan<'a>, owed: bool) -> Self {
+        if owed {
+            return Self::All;
+        }
+        match plan.blit {
+            Some(blit) => Self::Scroll(ScrollPut {
+                blit,
+                uploads: plan.uploads,
+                present_rects: plan.present_rects,
+            }),
+            None => Self::Rects(plan.present_rects),
+        }
+    }
+
+    /// Conservative changed rectangles covering the full moved footprint plus dirty strips, or
+    /// `None` when [`Put::All`] requests the entire frame.
+    pub(crate) fn present_rects(&self) -> Option<&'a [[u32; 4]]> {
+        match self {
+            Self::Rects(rects) => Some(rects),
+            Self::Scroll(scroll) => Some(scroll.present_rects),
+            Self::All => None,
+        }
+    }
+
+    /// Validated scroll-copy plan (`blit` + dirty `uploads`), when this frame scrolled cleanly
+    /// and a full present is not owed.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn scroll_copy(&self) -> Option<(ScrollBlit, &'a [[u32; 4]])> {
+        match self {
+            Self::Scroll(scroll) => Some((scroll.blit, scroll.uploads)),
+            Self::Rects(_) | Self::All => None,
+        }
+    }
+
+    /// Whether this update carries zero changed rectangles.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self.present_rects(), Some([]))
+    }
 }
 
 /// A window's CPU frames on their way to the screen.
@@ -172,6 +236,20 @@ impl Frames {
             Frames::MacOs(frames) => frames.begin(size),
             #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.begin(size),
+        }
+    }
+
+    /// Current row stride in bytes of the buffer acquired by [`Self::begin`], or `0` if none.
+    pub(crate) fn stride(&self) -> usize {
+        match self {
+            #[cfg(target_os = "linux")]
+            Frames::Wayland(frames) => frames.stride(),
+            #[cfg(all(target_os = "linux", x11))]
+            Frames::X11(frames) => frames.stride(),
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.stride(),
+            #[cfg(all(test, target_os = "linux"))]
+            Frames::Fake(frames) => frames.stride(),
         }
     }
 

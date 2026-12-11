@@ -669,7 +669,7 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
     let f1 = build(100.0);
     let p1 = painter.paint(&Scene::new(&f1, &atlas, &images, size, clear).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1)).unwrap();
     apply_upload_plan(&mut blit_surface, &cpu_buf, size, &painter.upload_plan(&p1, size));
-    apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p1.rects });
+    apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p1.rects, present_rects: &p1.rects });
 
     // Scroll snapped to whole device pixels at DPR 2.625 (e.g. 10pt * 2.625 = 26.25 -> 26px).
     for scroll_y in [126.0f32, 100.0, 152.0] {
@@ -681,7 +681,7 @@ fn scroll_upload_plan_handles_fractional_dpr_and_straddling_tiles() {
         apply_upload_plan(&mut blit_surface, &cpu_buf, size, &plan);
         assert_eq!(blit_surface, expected, "scroll blit surface diverged at scroll_y={scroll_y}");
         // Fallback / Win32 path (no self-blit, upload painted.rects) must also match byte for byte.
-        apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects });
+        apply_upload_plan(&mut rects_surface, &cpu_buf, size, &super::UploadPlan { blit: None, uploads: &p.rects, present_rects: &p.rects });
         assert_eq!(rects_surface, expected, "painted.rects fallback surface diverged at scroll_y={scroll_y}");
     }
 }
