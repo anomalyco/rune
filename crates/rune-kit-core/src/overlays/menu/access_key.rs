@@ -8,7 +8,7 @@ use std::rc::Rc;
 use rune::{Color, El, Key, KeyEvent, Modifier, Mods, Span, TextStyle, Tx, text};
 
 use super::super::overlay::trigger_key;
-use super::menubar::{OpenChangeFn, focus_slot_menu};
+use super::menubar::{MenubarShared, OpenChangeFn, focus_slot_menu};
 use super::{AnyState, Bind, Closers, KeyFn, Menu, MenuEntry, close_submenus};
 
 /// Precomputed keys and focus targets for one enabled [`super::MenubarMenu`] slot.
@@ -356,8 +356,7 @@ pub(super) fn handle_menubar_activation_key(
     tx: &mut Tx,
     menubar_key: &str,
     slots: &[EnabledSlot],
-    live_open: &Cell<Option<usize>>,
-    closers: &Closers,
+    shared: &MenubarShared,
     set: &OpenChangeFn,
     allow_lone_alt: bool,
 ) -> bool {
@@ -368,8 +367,8 @@ pub(super) fn handle_menubar_activation_key(
         if tx.key_repeat() {
             return true;
         }
-        if live_open.replace(None).is_some() {
-            close_submenus(closers, s);
+        if shared.live_open.replace(None).is_some() {
+            shared.close_submenus(s);
             set(s, None, tx);
             tx.set_keyboard_cues(false);
             tx.restore_menu_return_focus();
@@ -387,17 +386,17 @@ pub(super) fn handle_menubar_activation_key(
     }
     if is_alt_mnemonic_chord(ev, tx)
         && let Some(ch) = single_char_key(ev, tx.key_base())
-        && let Some(target) = find_matching_slot(slots, live_open.get(), ch)
+        && let Some(target) = find_matching_slot(slots, shared.live_open.get(), ch)
     {
         if tx.key_repeat() {
             return true;
         }
-        if live_open.get().is_none() && !tx.focus_within(menubar_key) {
+        if shared.live_open.get().is_none() && !tx.focus_within(menubar_key) {
             tx.save_menu_return_focus();
         }
         tx.set_keyboard_cues(true);
-        if live_open.replace(Some(target.slot_idx)) != Some(target.slot_idx) {
-            close_submenus(closers, s);
+        if shared.live_open.replace(Some(target.slot_idx)) != Some(target.slot_idx) {
+            shared.close_submenus(s);
             set(s, Some(&target.key), tx);
         }
         focus_slot_menu(tx, target, true, false);
