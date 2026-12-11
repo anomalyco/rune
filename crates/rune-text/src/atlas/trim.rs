@@ -245,6 +245,8 @@ impl Atlas {
         }
         self.sparse.clear_and_free();
         self.page0_gen = self.alloc_page_gen();
+        self.page0_rev = 0;
+        self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
         self.outline_fills = false;
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);

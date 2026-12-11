@@ -313,7 +313,9 @@ impl RuntimeCore {
                 gradient::LinearSampler::new(grad, grad_box, srgb)
             });
             let base = premul(color, o, srgb);
-            let cacheable = quads.is_some() && !has_grad && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let all_alpha_atlas = !has_grad
+                && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let cacheable = quads.is_some() && all_alpha_atlas;
             let mut any_culled = false;
             let mut cull = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
             let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
@@ -336,9 +338,7 @@ impl RuntimeCore {
                     spans.get(idx).and_then(|sp| sp.color)
                 }
             };
-            let plain_alpha_glyphs = !lands
-                && !has_grad
-                && self.paint.glyph_scratch.iter().all(|q| q.color == 0 && q.outline.is_none());
+            let plain_alpha_glyphs = !lands && all_alpha_atlas;
             let counter_cull = if plain_alpha_glyphs {
                 self.paint
                     .keep
@@ -350,6 +350,8 @@ impl RuntimeCore {
             };
             let cull_clip = counter_cull.unwrap_or(clip);
             let outer_culled = counter_cull.is_some();
+            let base_exp = if cacheable { self.text.coverage_exponent(base) } else { 1.0 };
+            let mut cached_ink: (u32, [f32; 4], f32) = (0, base, base_exp);
             for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
@@ -358,12 +360,22 @@ impl RuntimeCore {
                 let out = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
                 self.paint.keep.cycles.glyph_with([x0, y0, x1, y1], !out, outer_culled);
                 if cacheable {
-                    let mut f = base;
-                    if let Some(c) = span_color(q.ink) {
-                        f = premul(c, o, srgb);
-                    }
+                    let (f, exp) = if q.ink == cached_ink.0 {
+                        (cached_ink.1, cached_ink.2)
+                    } else if q.ink == 0 {
+                        cached_ink = (0, base, base_exp);
+                        (base, base_exp)
+                    } else if let Some(c) = span_color(q.ink) {
+                        let f = premul(c, o, srgb);
+                        let exp = self.text.coverage_exponent(f);
+                        cached_ink = (q.ink, f, exp);
+                        (f, exp)
+                    } else {
+                        cached_ink = (q.ink, base, base_exp);
+                        (base, base_exp)
+                    };
                     let mut g = blend::glyph(q, f, clip, fade);
-                    g.params[3] = self.text.coverage_exponent(f);
+                    g.params[3] = exp;
                     let g = zoom_glyph(g, origin, r_origin, zoom);
                     cull = [cull[0].min(x1), cull[1].min(y1), cull[2].max(x0), cull[3].max(y0)];
                     bounds = [bounds[0].min(x0), bounds[1].min(y0), bounds[2].max(x1), bounds[3].max(y1)];

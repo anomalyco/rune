@@ -660,6 +660,10 @@ impl RuntimeCore {
         let leaf_cycle_eligible = !recorded_plain_rect && !rot_has_children && !isolate && !in_cache
             && !skip_paint && loop_vis && !turned && cover.is_none() && !layered && !apart
             && focus_ring.is_none() && overlay == [0.0; 4];
+        let rotated = turn_index
+            .checked_sub(1)
+            .and_then(|k| self.paint.turn_scratch.get(k as usize))
+            .is_some_and(|t| !t.axis_aligned_scale);
         let text_start = self.paint_content(
             i,
             paint_content::LeafBox {
@@ -675,6 +679,7 @@ impl RuntimeCore {
                 origin_pt,
                 shape_size,
                 direct_turn: direct_shape_turn,
+                rotated,
                 rigid,
                 rigid_shift: eff_shift,
                 rigid_gliding: pcold.rigid_gliding[0] || pcold.rigid_gliding[1],

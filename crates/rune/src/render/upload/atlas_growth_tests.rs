@@ -1,0 +1,252 @@
+//! GPU-to-GPU glyph atlas row copy on growth for non-outlined sparse atlases and multi-renderer
+//! per-page revision isolation.
+
+use super::*;
+use crate::Icon;
+use crate::text::{ATLAS_SIZE, TextSystem, outline::{OutlineStore, WIDTH}};
+
+const SIZE: (u32, u32) = (64, 32);
+
+const ICON: Icon = Icon {
+    name: "box",
+    view: 16.0,
+    body: r#"<rect x="2" y="2" width="12" height="12" fill="currentColor"/>"#,
+};
+
+fn staged_rect_bytes(w: u64, h: u64, direct: bool) -> u64 {
+    let row = if direct {
+        w
+    } else {
+        w.next_multiple_of(u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT))
+    };
+    row * h
+}
+
+fn read_page(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+    let rows = texture.height();
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("atlas growth readback"),
+        size: u64::from(ATLAS_SIZE) * u64::from(rows),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(ATLAS_SIZE),
+                rows_per_image: Some(rows),
+            },
+        },
+        wgpu::Extent3d { width: ATLAS_SIZE, height: rows, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    let slice = buffer.slice(..);
+    slice.map_async(wgpu::MapMode::Read, |_| {});
+    device.poll(wgpu::PollType::wait_indefinitely()).expect("poll");
+    let out = slice.get_mapped_range().expect("mapped").to_vec();
+    buffer.unmap();
+    out
+}
+
+fn assert_page_matches(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    texture: &wgpu::Texture,
+    atlas: &crate::text::Atlas,
+    page: usize,
+    what: &str,
+) {
+    let rows = atlas.page_rows(page) as usize * ATLAS_SIZE as usize;
+    let gpu = read_page(device, queue, texture);
+    let cpu = atlas.read_page_alpha(page);
+    assert!(gpu[..rows] == cpu[..rows], "{what}: page {page}'s texels differ from reconstructed page");
+}
+
+/// Non-outlined GPU-backed sparse atlas pages (ClearType / DirectWrite / grayscale masks with
+/// zero `Residency::GpuMask` entries) preserve already-uploaded rows via GPU-to-GPU
+/// `copy_texture_rows` on growth when `COPY_SRC` is enabled, uploading only the newly placed
+/// mask; on non-`COPY_SRC` backends (e.g. macOS Classic `MTLStorageMode::Shared`) growth falls
+/// back cleanly to a full sparse resend without attempting `COPY_SRC` readback.
+#[test]
+fn sparse_atlas_page_zero_growth_copies_gpu_rows_without_resending_prior_masks() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 96, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 84, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) <= ATLAS_START_ROWS);
+    assert!(!text.atlas.has_gpu_masks_on_page(0));
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+    let before = renderer.uploads.stats();
+
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    renderer.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let now = renderer.uploads.stats();
+    assert_eq!(renderer.atlas.height(), ATLAS_START_ROWS * 2);
+
+    let direct = now.direct > before.direct;
+    let new_only = staged_rect_bytes(300 + 4, 300 + 4, direct);
+    let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
+        + staged_rect_bytes(84 + 4, 84 + 4, direct)
+        + new_only;
+    if renderer.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        assert_eq!(
+            now.bytes - before.bytes,
+            new_only,
+            "COPY_SRC page-0 growth must preserve prior sparse masks GPU-to-GPU without re-uploading them",
+        );
+        renderer.submit_uploads();
+        if gpu.backend() != wgpu::Backend::Noop {
+            assert_page_matches(
+                device,
+                queue,
+                &renderer.atlas,
+                &text.atlas,
+                0,
+                "sparse page 0 after GPU-copied growth",
+            );
+        }
+    } else {
+        assert_eq!(
+            now.bytes - before.bytes,
+            full_resend,
+            "non-COPY_SRC page-0 growth must resend all live sparse masks",
+        );
+        renderer.submit_uploads();
+    }
+}
+
+/// A second renderer sharing the same `Atlas` must never treat masks already drained by renderer A
+/// as resident on its own GPU texture: growing page 0 on renderer B must fall back to a full
+/// sparse resend instead of copying blank rows, after which renderer B is synced and subsequent
+/// growth on renderer B uses GPU-to-GPU `copy_texture_rows`.
+#[test]
+fn second_renderer_resends_prior_masks_on_growth_when_first_renderer_drained_them() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer_a = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut renderer_b = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+
+    // Renderer A drains Frame 1's masks and migrates the atlas to GPU-backed sparse storage.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 96, [0.0, 0.0]).is_some());
+    assert!(text.icon_quad(&ICON, 84, [0.0, 0.0]).is_some());
+    renderer_a.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    assert_eq!(text.atlas.backing(), crate::text::AtlasBacking::Gpu);
+
+    // Renderer B runs a quiet frame (0 pending writes); its `(epoch, rev)` must stay unsynced.
+    renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let before_b = renderer_b.uploads.stats();
+
+    // Frame 2 grows page 0 (256 -> 512) on Renderer B: must full-resend all 3 live sparse masks.
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let after_b = renderer_b.uploads.stats();
+    assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS * 2);
+
+    let direct = after_b.direct > before_b.direct;
+    let full_resend = staged_rect_bytes(96 + 4, 96 + 4, direct)
+        + staged_rect_bytes(84 + 4, 84 + 4, direct)
+        + staged_rect_bytes(300 + 4, 300 + 4, direct);
+    assert_eq!(
+        after_b.bytes - before_b.bytes,
+        full_resend,
+        "unsynced second renderer must full-resend all live sparse masks on page growth",
+    );
+    renderer_b.submit_uploads();
+    if gpu.backend() != wgpu::Backend::Noop
+        && renderer_b.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC)
+    {
+        assert_page_matches(
+            device,
+            queue,
+            &renderer_b.atlas,
+            &text.atlas,
+            0,
+            "second renderer page 0 after forced full resend",
+        );
+    }
+
+    // Now Renderer B is synced to `(epoch, rev)`: next growth (512 -> 1024) copies GPU-to-GPU.
+    let before_b2 = renderer_b.uploads.stats();
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 520, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS * 2);
+    renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    let after_b2 = renderer_b.uploads.stats();
+    assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS * 4);
+    if renderer_b.atlas.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        let direct2 = after_b2.direct > before_b2.direct;
+        assert_eq!(
+            after_b2.bytes - before_b2.bytes,
+            staged_rect_bytes(520 + 4, 520 + 4, direct2),
+            "synced second renderer must copy prior rows GPU-to-GPU on subsequent growth",
+        );
+    }
+    renderer_b.submit_uploads();
+}
+
+/// Promoted `Residency::GpuMask` entries resident on renderer A must never cause renderer B to
+/// copy blank rows on page growth: `can_copy_grown_atlas_page` checks per-renderer `(epoch, rev)`
+/// unconditionally before trusting `has_gpu_masks_on_page`.
+#[test]
+fn second_renderer_does_not_copy_blank_rows_for_first_renderers_promoted_gpu_masks() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let (device, queue) = (&gpu.device, &gpu.queue);
+    let mut renderer_a = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut renderer_b = Renderer::new(device, OFFSCREEN_FORMAT);
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(crate::text::FontSmoothing::WindfoilChromium);
+    text.atlas.outlines = OutlineStore::from_texels(vec![[0; 4]; (WIDTH * 5) as usize]);
+
+    // Warm both renderers onto Windfoil outlines on empty atlas, then populate & promote on A.
+    let mut empty = crate::text::Atlas::new();
+    empty.outlines = OutlineStore::from_texels(vec![[0; 4]; WIDTH as usize]);
+    renderer_b.prepare(device, queue, &mut empty, &[], SIZE);
+    renderer_a.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer_a.submit_uploads();
+
+    let layout = text.layout_rich("ABCabc123", &[], crate::TextStyle::new(16.0, 400.0), 1.0, None);
+    let mut quads = Vec::new();
+    text.begin_frame();
+    text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    renderer_a.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer_a.submit_uploads();
+
+    text.rest();
+    assert!(text.atlas.has_gpu_masks_on_page(0));
+    assert_eq!(renderer_a.atlas.height(), ATLAS_START_ROWS);
+    assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS);
+
+    // Growing page 0 on Renderer B must NOT trust Renderer A's promoted GpuMasks; it falls back
+    // to `resend_page(0)`, which safely evicts unrecoverable GpuMasks instead of copying blanks.
+    let clock_before = text.atlas.clock();
+    text.begin_frame();
+    assert!(text.icon_quad(&ICON, 300, [0.0, 0.0]).is_some());
+    assert!(text.atlas.page_rows(0) > ATLAS_START_ROWS);
+    renderer_b.prepare(device, queue, &mut text.atlas, &[], SIZE);
+    renderer_b.submit_uploads();
+    assert_eq!(renderer_b.atlas.height(), ATLAS_START_ROWS * 2);
+    assert!(
+        !text.atlas.has_gpu_masks_on_page(0),
+        "unsynced second renderer must not retain another renderer's unrecoverable GpuMasks across growth",
+    );
+    assert!(
+        text.atlas.clock() > clock_before,
+        "evicting unrecoverable GpuMasks on unsynced second-renderer growth must advance atlas clock",
+    );
+}

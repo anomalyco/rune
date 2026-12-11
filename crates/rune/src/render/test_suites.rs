@@ -346,6 +346,8 @@ mod upload_suite {
     use rune_render::BatchBind;
     use rune_render::upload::*;
     use rune_staging::Staging;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod atlas_growth_tests;
     mod atlas_tests;
     mod block_hash_tests;
     mod image_fast_tests;

@@ -59,31 +59,44 @@ fn sidebar_view(x: &f32, _: &mut Cx<f32>) -> El {
     )
 }
 
-/// Sliding text (such as a spring-animated sidebar) under `Emit::Atlas` (`Support::MasksOnly`
-/// Windfoil modes, `WindfoilRgb` RGB/BGR, `DirectWrite`, `ClearType`, and `On`) warms and hits
-/// `TextQuads` across quantized glide phases without Parley re-walk while producing pixel-exact
-/// glyph coordinates bit-for-bit identical to uncached emission.
+/// Sliding text (such as a spring-animated sidebar) under `Emit::Atlas` (both GPU
+/// `Support::Drawn` and CPU `Support::MasksOnly` Windfoil modes, `WindfoilRgb` RGB/BGR,
+/// `DirectWrite`, `ClearType`, and `On`) warms and hits `TextQuads` across quantized glide
+/// phases without Parley re-walk while producing pixel-exact glyph coordinates bit-for-bit
+/// identical to uncached emission and keeping grayscale GPU Windfoil on 24 B compact glyphs.
 #[test]
 fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
+    use crate::text::outline::Support;
+    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+
     note_dual_source(true);
-    let configs: &[(FontSmoothing, SubpixelOrder, bool, f32)] = &[
-        (FontSmoothing::WindfoilChromium, SubpixelOrder::Rgb, true, 1.0),
-        (FontSmoothing::Windfoil, SubpixelOrder::Rgb, true, 1.5),
-        (FontSmoothing::WindfoilRgb, SubpixelOrder::Rgb, true, 1.5),
-        (FontSmoothing::WindfoilRgb, SubpixelOrder::Bgr, true, 1.5),
-        (FontSmoothing::ClearType, SubpixelOrder::Rgb, false, 1.0),
-        (FontSmoothing::DirectWrite, SubpixelOrder::Rgb, false, 1.5),
-        (FontSmoothing::On, SubpixelOrder::Rgb, false, 1.5),
+    let configs: &[(FontSmoothing, SubpixelOrder, Option<Support>, f32)] = &[
+        (FontSmoothing::WindfoilChromium, SubpixelOrder::Rgb, Some(Support::Drawn), 1.0),
+        (FontSmoothing::Windfoil, SubpixelOrder::Rgb, Some(Support::Drawn), 1.5),
+        (FontSmoothing::WindfoilRgb, SubpixelOrder::Rgb, Some(Support::Drawn), 1.5),
+        (FontSmoothing::WindfoilRgb, SubpixelOrder::Bgr, Some(Support::Drawn), 1.5),
+        (FontSmoothing::WindfoilChromium, SubpixelOrder::Rgb, Some(Support::MasksOnly), 1.0),
+        (FontSmoothing::Windfoil, SubpixelOrder::Rgb, Some(Support::MasksOnly), 1.5),
+        (FontSmoothing::WindfoilRgb, SubpixelOrder::Rgb, Some(Support::MasksOnly), 1.5),
+        (FontSmoothing::WindfoilRgb, SubpixelOrder::Bgr, Some(Support::MasksOnly), 1.5),
+        (FontSmoothing::ClearType, SubpixelOrder::Rgb, None, 1.0),
+        (FontSmoothing::DirectWrite, SubpixelOrder::Rgb, None, 1.5),
+        (FontSmoothing::On, SubpixelOrder::Rgb, None, 1.5),
     ];
 
-    for &(mode, order, masks_only, scale) in configs {
+    for &(mode, order, support, scale) in configs {
         let mut cached = Runtime::new(-90.0f32, sidebar_view, (320.0, 200.0), Env::new(true, scale));
         let mut uncached = Runtime::new(-90.0f32, sidebar_view, (320.0, 200.0), Env::new(true, scale));
         for rt in [&mut cached, &mut uncached] {
             rt.set_system_reduced_motion(false);
             let _c = rt.text.set_respect_user_font_smoothing(false);
-            if masks_only {
-                attach_text(&mut rt.text.atlas);
+            match support {
+                Some(Support::MasksOnly) => attach_text(&mut rt.text.atlas),
+                Some(s) => {
+                    rt.text.atlas.outlines.set_support(s);
+                    rt.set_outline_gliding(false);
+                }
+                None => {}
             }
             rt.set_font_smoothing(mode);
             let _o = rt.text.set_subpixel_order(order);
@@ -104,6 +117,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
         let mut painter = CpuPainter::new(2);
         let (pw, ph) = ((320.0 * scale).round() as u32, (200.0 * scale).round() as u32);
         let mut buf = vec![0u8; (pw * ph * 4) as usize];
+        let expect_compact = matches!(mode, FontSmoothing::Windfoil | FontSmoothing::WindfoilChromium);
 
         for step in 1..=36 {
             let before_hits = cached.paint.quads_copied();
@@ -112,15 +126,24 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
                 rt.frame(1.0 / 120.0);
             }
             let glyphs: Vec<_> = cached.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
-            assert!(!glyphs.is_empty(), "{mode:?}/{order:?} step={step}: must emit glyphs");
+            assert!(!glyphs.is_empty(), "{mode:?}/{order:?}/{support:?} step={step}: must emit glyphs");
             assert!(
                 glyphs.iter().all(|g| g.radii[3] == 0.0),
-                "{mode:?}/{order:?} step={step}: must stay on Emit::Atlas"
+                "{mode:?}/{order:?}/{support:?} step={step}: must stay on Emit::Atlas"
             );
+            if expect_compact {
+                assert!(
+                    glyphs.iter().all(|g| matches!(
+                        classify_glyph_instance(g, Some(g.params[2] as u32)),
+                        GlyphInstanceClass::EligibleGrayGlyph(_)
+                    )),
+                    "{mode:?}/{support:?} step={step}: sliding grayscale Windfoil must stay eligible for 24 B compact glyphs"
+                );
+            }
             assert_instances_draw_bits_eq(
                 &cached,
                 &uncached,
-                &format!("{mode:?}/{order:?} scale={scale} step={step}"),
+                &format!("{mode:?}/{order:?}/{support:?} scale={scale} step={step}"),
             );
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
 
@@ -129,7 +152,7 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
             }
             total_hits += cached.paint.quads_copied() - before_hits;
 
-            if masks_only {
+            if support == Some(Support::MasksOnly) {
                 let _rep = painter.fill_masks(&mut cached.text.atlas);
                 let scene = Scene::new(&cached.instances, &cached.text.atlas, &cached.images, (pw, ph), cached.clear_color())
                     .lcd(cached.text.atlas.lcd);
@@ -142,21 +165,25 @@ fn sliding_atlas_text_hits_text_quads_across_quantized_glide_phases() {
 
         assert!(
             glided_frames > 0,
-            "{mode:?}/{order:?} scale={scale}: expected active quantized glide phase entries"
+            "{mode:?}/{order:?}/{support:?} scale={scale}: expected active quantized glide phase entries"
         );
         // After warming at most 4 phases per text leaf, subsequent frames hit TextQuads directly.
         assert!(
             total_hits >= 20,
-            "{mode:?}/{order:?} scale={scale}: expected warm TextQuads hits across slide, got {total_hits}"
+            "{mode:?}/{order:?}/{support:?} scale={scale}: expected warm TextQuads hits across slide, got {total_hits}"
         );
     }
 }
 
-/// Fractional vertical scroll glide under `Support::MasksOnly` and `ClearType` / `DirectWrite`
-/// hits `TextQuads` across quantized y-glide phases, matches uncached emission bit-for-bit, and
-/// produces zero `PaintKeep` mismatches.
+/// Fractional vertical scroll glide under GPU `Support::Drawn` Windfoil, CPU `Support::MasksOnly`
+/// Windfoil, and `ClearType` / `DirectWrite` / `On` hits `TextQuads` across quantized y-glide
+/// phases, matches uncached emission bit-for-bit, stays eligible for 24 B compact glyphs on
+/// grayscale Windfoil, and produces zero `PaintKeep` mismatches.
 #[test]
 fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_cleartype() {
+    use crate::text::outline::Support;
+    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+
     fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .key("scroll")
@@ -169,21 +196,29 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
             }))
     }
 
-    for &(mode, masks_only) in &[
-        (FontSmoothing::WindfoilChromium, true),
-        (FontSmoothing::ClearType, false),
-        (FontSmoothing::On, false),
+    for &(mode, support) in &[
+        (FontSmoothing::WindfoilChromium, Some(Support::Drawn)),
+        (FontSmoothing::Windfoil, Some(Support::Drawn)),
+        (FontSmoothing::WindfoilChromium, Some(Support::MasksOnly)),
+        (FontSmoothing::ClearType, None),
+        (FontSmoothing::On, None),
     ] {
         let mut cached = Runtime::new((), scroll_view, (220.0, 160.0), Env::new(true, 1.5));
         let mut uncached = Runtime::new((), scroll_view, (220.0, 160.0), Env::new(true, 1.5));
         for rt in [&mut cached, &mut uncached] {
             rt.set_system_reduced_motion(false);
             let _c = rt.text.set_respect_user_font_smoothing(false);
-            if masks_only {
-                attach_text(&mut rt.text.atlas);
+            match support {
+                Some(Support::MasksOnly) => attach_text(&mut rt.text.atlas),
+                Some(s) => {
+                    rt.text.atlas.outlines.set_support(s);
+                    rt.set_outline_gliding(false);
+                }
+                None => {}
             }
             rt.set_font_smoothing(mode);
         }
+        let expect_compact = matches!(mode, FontSmoothing::Windfoil | FontSmoothing::WindfoilChromium);
         uncached.paint.text_quads.set_limits(0, 0);
 
         cached.frame(0.0);
@@ -198,13 +233,27 @@ fn vertical_fractional_scroll_glide_hits_text_quads_under_masks_only_and_clearty
                 rt.paint.keep.off_once = true;
                 rt.frame(1.0 / 160.0);
             }
-            assert_instances_draw_bits_eq(&cached, &uncached, &format!("{mode:?} scroll step={step}"));
+            assert_instances_draw_bits_eq(&cached, &uncached, &format!("{mode:?}/{support:?} scroll step={step}"));
             assert_eq!(cached.stats.glyphs, uncached.stats.glyphs);
+            if expect_compact {
+                assert!(
+                    cached
+                        .instances
+                        .iter()
+                        .filter(|i| i.params[1] == KIND_GLYPH)
+                        .all(|g| g.radii[3] == 0.0
+                            && matches!(
+                                classify_glyph_instance(g, Some(g.params[2] as u32)),
+                                GlyphInstanceClass::EligibleGrayGlyph(_)
+                            )),
+                    "{mode:?}/{support:?} scroll step={step}: GPU/CPU Windfoil scroll must emit 24 B compact-eligible atlas glyphs"
+                );
+            }
             total_hits += cached.paint.quads_copied() - before;
         }
         assert!(
             total_hits >= 40,
-            "{mode:?}: expected TextQuads hits across fractional vertical scroll glide, got {total_hits}"
+            "{mode:?}/{support:?}: expected TextQuads hits across fractional vertical scroll glide, got {total_hits}"
         );
 
         // Re-enable PaintKeep and verify zero mismatches during continued fractional scroll.
@@ -499,5 +548,164 @@ fn signed_zero_negative_pen_y_with_nonnegative_origin_and_neg_glide_matches_fres
             (-0.0f32).to_bits(),
             "glyph[{idx}]: fresh rect[1] must never emit -0.0"
         );
+    }
+}
+
+/// Under GPU `Support::Drawn` (`Windfoil` and `WindfoilChromium`), active scaling/zooming and
+/// rotated text (both moving and settled) emit per-pixel `Emit::Outline` (`radii[3] > 0.0`),
+/// while upright settled text (at 1:1 or settled 1:1-rasterized static scale) lands cleanly on
+/// 24 B compact-eligible `Emit::Atlas`.
+#[test]
+fn gpu_windfoil_scale_zoom_and_rotation_keep_emit_outline_while_upright_rest_uses_compact_atlas() {
+    use crate::live::Live;
+    use crate::text::outline::Support;
+    use rune_render::draw::classify::{GlyphInstanceClass, classify_glyph_instance};
+
+    fn press_view(pressed: &u32, _: &mut Cx<u32>) -> El {
+        let _ = pressed;
+        col().size(240.0, 120.0).child(
+            el().key("card")
+                .size(180.0, 60.0)
+                .press_scale(0.85)
+                .on_press(|n: &mut u32| *n += 1)
+                .child(text("Scale motion").font(TextStyle::new(14.0, 500.0)).color(Color::WHITE)),
+        )
+    }
+
+    struct ZoomRotState {
+        zoom: Live<f32>,
+        angle: f32,
+    }
+
+    fn zoom_rot_view(s: &ZoomRotState, _: &mut Cx<ZoomRotState>) -> El {
+        col().size(260.0, 140.0).child(
+            el().key("zoom-card")
+                .absolute(40.0, 30.0)
+                .size(160.0, 50.0)
+                .rotate(s.angle)
+                .live_scale(&s.zoom)
+                .child(text("Zoomed rotated").font(TextStyle::new(14.0, 500.0)).color(Color::WHITE)),
+        )
+    }
+
+    for mode in [FontSmoothing::Windfoil, FontSmoothing::WindfoilChromium] {
+        // 1. ScaleMotion::Moving via El::press_scale emits Emit::Outline during motion and settles
+        //    cleanly back to compact-eligible Emit::Atlas at rest.
+        let mut press_rt = Runtime::new(0u32, press_view, (240.0, 120.0), Env::new(true, 1.5));
+        press_rt.set_system_reduced_motion(false);
+        let _c1 = press_rt.text.set_respect_user_font_smoothing(false);
+        press_rt.set_font_smoothing(mode);
+        press_rt.text.atlas.outlines.set_support(Support::Drawn);
+        press_rt.frame(0.0);
+
+        let rest_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!rest_g.is_empty());
+        assert!(
+            rest_g.iter().all(|g| g.radii[3] == 0.0
+                && matches!(
+                    classify_glyph_instance(g, Some(g.params[2] as u32)),
+                    GlyphInstanceClass::EligibleGrayGlyph(_)
+                )),
+            "{mode:?}: resting press_scale text must emit compact-eligible Emit::Atlas"
+        );
+
+        press_rt.pointer_move(60.0, 30.0);
+        press_rt.pointer_down(60.0, 30.0);
+        press_rt.frame(1.0 / 120.0);
+        let moving_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!moving_g.is_empty());
+        assert!(
+            moving_g.iter().all(|g| g.radii[3] > 0.0),
+            "{mode:?}: active ScaleMotion::Moving must keep Emit::Outline (radii[3] > 0.0)"
+        );
+
+        press_rt.pointer_up(60.0, 30.0);
+        for _ in 0..150 {
+            if !press_rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let landed_g: Vec<_> = press_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!landed_g.is_empty());
+        assert!(
+            landed_g.iter().all(|g| g.radii[3] == 0.0
+                && matches!(
+                    classify_glyph_instance(g, Some(g.params[2] as u32)),
+                    GlyphInstanceClass::EligibleGrayGlyph(_)
+                )),
+            "{mode:?}: settled press_scale text must land back on compact-eligible Emit::Atlas"
+        );
+        assert_eq!(press_rt.paint_keep_mismatches(), 0);
+
+        // 2. Settled and zooming rotated text keeps Emit::Outline; returning upright (angle = 0.0)
+        //    and settling transitions cleanly to 24 B compact-eligible Emit::Atlas (both at 1:1
+        //    and at settled 1.35x where glyphs rasterize 1:1 at the scaled size).
+        let zoom = Live::new(1.0f32);
+        let mut zr_rt = Runtime::new(
+            ZoomRotState { zoom: zoom.clone(), angle: 0.25 },
+            zoom_rot_view,
+            (260.0, 140.0),
+            Env::new(true, 1.5),
+        );
+        zr_rt.set_system_reduced_motion(false);
+        let _c2 = zr_rt.text.set_respect_user_font_smoothing(false);
+        zr_rt.set_font_smoothing(mode);
+        zr_rt.text.atlas.outlines.set_support(Support::Drawn);
+        zr_rt.set_outline_gliding(false);
+        zr_rt.frame(0.0);
+
+        let rot_rest: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!rot_rest.is_empty());
+        assert!(
+            rot_rest.iter().all(|g| g.radii[3] > 0.0),
+            "{mode:?}: settled rotated text must preserve Emit::Outline (radii[3] > 0.0)"
+        );
+
+        zoom.set(1.35);
+        zr_rt.frame(1.0 / 120.0);
+        let rot_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!rot_zoom.is_empty() && rot_zoom.iter().all(|g| g.radii[3] > 0.0));
+
+        for _ in 0..60 {
+            if !zr_rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let rot_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(
+            !rot_settled.is_empty() && rot_settled.iter().all(|g| g.radii[3] > 0.0),
+            "{mode:?}: settled rotated + zoomed text must remain on Emit::Outline"
+        );
+
+        // Return upright at settled 1.35x: lands cleanly on 1:1-rasterized compact Emit::Atlas.
+        zr_rt.update(|s, tx| {
+            s.angle = 0.0;
+            tx.instant();
+        });
+        for _ in 0..30 {
+            if !zr_rt.frame(1.0 / 120.0) {
+                break;
+            }
+        }
+        let upright_settled: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(!upright_settled.is_empty());
+        assert!(
+            upright_settled.iter().all(|g| g.radii[3] == 0.0
+                && matches!(
+                    classify_glyph_instance(g, Some(g.params[2] as u32)),
+                    GlyphInstanceClass::EligibleGrayGlyph(_)
+                )),
+            "{mode:?}: upright settled text must land cleanly on compact-eligible Emit::Atlas"
+        );
+
+        // Unrotated live_scale zoom still emits Emit::Outline while changing.
+        zoom.set(1.75);
+        zr_rt.frame(1.0 / 120.0);
+        let upright_zoom: Vec<_> = zr_rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+        assert!(
+            !upright_zoom.is_empty() && upright_zoom.iter().all(|g| g.radii[3] > 0.0),
+            "{mode:?}: active unrotated ScaleMotion::Live zoom must keep Emit::Outline"
+        );
+        assert_eq!(zr_rt.paint_keep_mismatches(), 0);
     }
 }

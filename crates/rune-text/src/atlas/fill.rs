@@ -199,6 +199,7 @@ impl Atlas {
                 data[line + ax as usize - 1..line + (ax + w + 1) as usize].fill(0);
             }
         }
+        self.bump_page_rev(page);
         self.rasterized += 1;
         self.touch(page as u16, w * h);
         let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.is_lcd());
@@ -362,7 +363,12 @@ impl Atlas {
                     for _ in entry.step(ran) {}
                 }
             }
-            if !fills.is_empty() { out.push((page, fills)); }
+            if !fills.is_empty() {
+                out.push((page, fills));
+            }
+            if matches!(ran, ResidencyEvent::FillRan) {
+                self.maybe_mark_page_drained(page);
+            }
         }
         #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
         super::fill_bench::record(&self.outlines, &out);
