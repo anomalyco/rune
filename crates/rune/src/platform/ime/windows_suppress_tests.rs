@@ -7,11 +7,11 @@ use windows_sys::Win32::UI::Input::Ime::{
     ISC_SHOWUICOMPOSITIONWINDOW, ISC_SHOWUIGUIDELINE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_SETCONTEXT,
     WM_IME_STARTCOMPOSITION, WM_NCDESTROY,
 };
 
-use super::{should_suppress_ime_message, strip_unfocused_ime_setcontext};
+use super::should_suppress_ime_message;
 
 #[test]
 fn runi_subclass_suppresses_stray_ime_popups_only_when_no_text_field_is_focused() {
@@ -33,7 +33,12 @@ fn runi_subclass_suppresses_stray_ime_popups_only_when_no_text_field_is_focused(
         false
     ));
 
-    // Close-candidate, end-composition, IME requests, and window teardown always pass through.
+    // WM_IME_SETCONTEXT, close-candidate, end-composition, IME requests, and window teardown
+    // always pass through so the OS Default IME window never latches candidate-UI suppression.
+    assert!(!should_suppress_ime_message(WM_IME_SETCONTEXT, 1, false));
+    assert!(!should_suppress_ime_message(WM_IME_SETCONTEXT, 0, false));
+    assert!(!should_suppress_ime_message(WM_IME_SETCONTEXT, 1, true));
+    assert!(!should_suppress_ime_message(WM_IME_SETCONTEXT, 0, true));
     assert!(!should_suppress_ime_message(
         WM_IME_NOTIFY,
         IMN_CLOSECANDIDATE,
@@ -71,11 +76,13 @@ fn runi_subclass_suppresses_stray_ime_popups_only_when_no_text_field_is_focused(
 }
 
 #[test]
-fn strip_unfocused_ime_setcontext_clears_composition_and_candidate_ui_bits() {
-    let stripped = strip_unfocused_ime_setcontext(ISC_SHOWUIALL as isize) as usize;
-    assert_eq!(stripped & (ISC_SHOWUICOMPOSITIONWINDOW as usize), 0);
-    assert_eq!(stripped & (ISC_SHOWUICANDIDATEWINDOW as usize), 0);
-    assert_eq!(stripped & (ISC_SHOWUIALLCANDIDATEWINDOW as usize), 0);
-    // Unrelated flags (such as guideline) are preserved.
-    assert_ne!(stripped & (ISC_SHOWUIGUIDELINE as usize), 0);
+fn winit_wm_ime_setcontext_mask_hides_only_composition_window_and_keeps_candidates() {
+    let masked = ((ISC_SHOWUIALL as isize) & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)) as u32;
+    assert_eq!(masked & ISC_SHOWUICOMPOSITIONWINDOW, 0);
+    assert_eq!(masked & ISC_SHOWUICANDIDATEWINDOW, ISC_SHOWUICANDIDATEWINDOW);
+    assert_eq!(
+        masked & ISC_SHOWUIALLCANDIDATEWINDOW,
+        ISC_SHOWUIALLCANDIDATEWINDOW
+    );
+    assert_eq!(masked & ISC_SHOWUIGUIDELINE, ISC_SHOWUIGUIDELINE);
 }

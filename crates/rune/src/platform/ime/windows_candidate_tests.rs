@@ -227,3 +227,104 @@ fn windows_ime_candidate_placement_wiring_and_winit_patch_stay_in_sync() {
         );
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn runi_preserves_wm_ime_setcontext_candidate_ui_and_sync_ime_publishes_area_before_set_allowed() {
+    const ISC_SHOWUICANDIDATEWINDOW: u32 = 0x0000_0001;
+    const ISC_SHOWUIALLCANDIDATEWINDOW: u32 = 0x0000_000F;
+    const ISC_SHOWUIGUIDELINE: u32 = 0x4000_0000;
+    const ISC_SHOWUICOMPOSITIONWINDOW: u32 = 0x8000_0000;
+    const ISC_SHOWUIALL: u32 = 0xC000_000F;
+
+    // Winit's WM_IME_SETCONTEXT mask hides only the OS floating composition window while keeping
+    // all four candidate-window flags intact across 32-bit and 64-bit isize.
+    let masked = ((ISC_SHOWUIALL as isize) & !(ISC_SHOWUICOMPOSITIONWINDOW as isize)) as u32;
+    assert_eq!(masked & ISC_SHOWUICOMPOSITIONWINDOW, 0);
+    assert_eq!(masked & ISC_SHOWUICANDIDATEWINDOW, ISC_SHOWUICANDIDATEWINDOW);
+    assert_eq!(
+        masked & ISC_SHOWUIALLCANDIDATEWINDOW,
+        ISC_SHOWUIALLCANDIDATEWINDOW
+    );
+    assert_eq!(masked & ISC_SHOWUIGUIDELINE, ISC_SHOWUIGUIDELINE);
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let read_lf = |rel: &str| match std::fs::read_to_string(root.join(rel)) {
+        Ok(s) => s.replace("\r\n", "\n"),
+        Err(err) => panic!("read {rel}: {err}"),
+    };
+
+    // RUNI must never intercept WM_IME_SETCONTEXT or strip ISC_SHOWUIALLCANDIDATEWINDOW:
+    // Win32's Default IME / TSF CUAS latches candidate-UI visibility for the active context,
+    // so stripping it suppresses the candidate window for Microsoft Pinyin, WeType, and others.
+    let win_ime = read_lf("crates/rune/src/platform/ime/windows.rs");
+    let win_ime_code: String = win_ime
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !win_ime_code.contains("WM_IME_SETCONTEXT"),
+        "platform/ime/windows.rs must not intercept WM_IME_SETCONTEXT",
+    );
+    assert!(
+        !win_ime_code.contains("ISC_SHOWUIALLCANDIDATEWINDOW")
+            && !win_ime_code.contains("ISC_SHOWUICANDIDATEWINDOW"),
+        "platform/ime/windows.rs must never strip candidate UI flags",
+    );
+    assert!(
+        win_ime_code.contains("should_suppress_ime_message")
+            && win_ime_code.contains("WM_IME_STARTCOMPOSITION =>")
+            && win_ime_code.contains("WM_INPUTLANGCHANGE =>"),
+        "platform/ime/windows.rs must keep unfocused per-message suppression and WM_INPUTLANGCHANGE",
+    );
+
+    // Vendored winit must strip only ISC_SHOWUICOMPOSITIONWINDOW in WM_IME_SETCONTEXT.
+    let winit_el = read_lf("vendor/winit/src/platform_impl/windows/event_loop.rs");
+    let setctx = winit_el
+        .split("WM_IME_SETCONTEXT => {")
+        .nth(1)
+        .and_then(|s| s.split("WM_SYSCOMMAND => {").next())
+        .expect("winit WM_IME_SETCONTEXT handler");
+    assert!(
+        setctx.contains("let lparam = lparam & !(ISC_SHOWUICOMPOSITIONWINDOW as isize);")
+            && setctx.contains("DefWindowProcW(window, msg, wparam, lparam)")
+            && !setctx.contains("ISC_SHOWUIALLCANDIDATEWINDOW")
+            && !setctx.contains("ISC_SHOWUICANDIDATEWINDOW"),
+        "vendored winit WM_IME_SETCONTEXT must preserve candidate window flags",
+    );
+
+    // sync_ime must publish RUNI cursor_area and ime_text BEFORE calling window.set_ime_allowed
+    // (which synchronously sends WM_IME_SETCONTEXT / WM_IME_NOTIFY / WM_IME_REQUEST via
+    // ImmAssociateContextEx), while still calling window.set_ime_cursor_area AFTER set_ime_allowed.
+    let host_ime = read_lf("crates/rune/src/input/host_events/ime.rs");
+    let sync_code: String = host_ime
+        .split("pub(crate) fn sync_ime(")
+        .nth(1)
+        .and_then(|s| s.split("#[cfg(test)]").next())
+        .expect("sync_ime body")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let sync_area_pos = sync_code
+        .find("crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())))")
+        .expect("sync_cursor_area(Some) in sync_ime");
+    let sync_text_pos = sync_code
+        .find("crate::platform::ime::sync(window, rt.ime_text())")
+        .expect("platform::ime::sync(rt.ime_text()) in sync_ime");
+    let set_allowed_pos = sync_code
+        .find("ImeOp::SetAllowed(allowed) => window.set_ime_allowed(allowed)")
+        .expect("ImeOp::SetAllowed in sync_ime");
+    let winit_area_pos = sync_code
+        .find("window.set_ime_cursor_area(")
+        .expect("window.set_ime_cursor_area in sync_ime");
+    assert!(
+        sync_area_pos < set_allowed_pos && sync_text_pos < set_allowed_pos,
+        "sync_ime must publish RUNI cursor_area and ime_text before window.set_ime_allowed",
+    );
+    assert!(
+        set_allowed_pos < winit_area_pos,
+        "sync_ime must call window.set_ime_cursor_area after window.set_ime_allowed attaches HIMC",
+    );
+}

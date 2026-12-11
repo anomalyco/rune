@@ -588,6 +588,20 @@ pub(crate) fn sync_ime(
     let keep_warm = false;
     let step = ime_sync_step_with(rt, ime_state, focused, keep_warm);
     let ime_allowed = ime_state.is_enabled();
+    // On Windows, `window.set_ime_allowed(true)` synchronously invokes
+    // `ImmAssociateContextEx(hwnd, 0, IACE_DEFAULT)`, which can immediately dispatch
+    // `WM_IME_SETCONTEXT`, `WM_IME_NOTIFY`, and `WM_IME_REQUEST` (`IMR_QUERYCHARPOSITION`,
+    // `IMR_DOCUMENTFEED`) to the `RUNI` subclass before returning. Publish `cursor_area` (which
+    // marks `text_focused(hwnd) == true`) and `ime_text` BEFORE `set_ime_allowed(true)` so those
+    // synchronous messages see the focused text field and valid caret geometry, while still
+    // calling `window.set_ime_cursor_area(...)` AFTER `set_ime_allowed(true)` once `HIMC` is live.
+    if ime_allowed && let Some(a) = step.cursor_area {
+        crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())));
+    }
+    #[cfg(target_os = "windows")]
+    if ime_allowed {
+        crate::platform::ime::sync(window, rt.ime_text());
+    }
     let mut cursor_area = None;
     for op in ime_ops(was_associated, step) {
         match op {
@@ -605,11 +619,13 @@ pub(crate) fn sync_ime(
             window.set_option_as_alt(want);
         }
     }
+    #[cfg(not(target_os = "windows"))]
     crate::platform::ime::sync(window, if ime_allowed { rt.ime_text() } else { None });
     if !ime_allowed {
+        #[cfg(target_os = "windows")]
+        crate::platform::ime::sync(window, None);
         crate::platform::ime::sync_cursor_area(window, None);
     } else if let Some(a) = cursor_area {
-        crate::platform::ime::sync_cursor_area(window, Some((a, window.scale_factor())));
         window.set_ime_cursor_area(
             LogicalPosition::new(a[0] as f64, a[1] as f64),
             LogicalSize::new(a[2] as f64, a[3] as f64),

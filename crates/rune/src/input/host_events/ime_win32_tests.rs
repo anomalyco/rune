@@ -303,3 +303,87 @@ fn ime_sync_note_os_detached_reattaches_himc_when_text_field_focuses_before_wake
     assert!(ime.is_enabled());
     assert!(ime.is_os_associated());
 }
+
+#[test]
+fn ime_sync_cjk_composition_at_150_percent_scale_updates_cursor_area_without_set_allowed_churn() {
+    #[derive(Default)]
+    struct S {
+        composer: TextEdit,
+    }
+    fn view(s: &S, _: &mut Cx<S>) -> El {
+        col().size(320.0, 120.0).child(
+            text_input(&s.composer, TextStyle::new(14.0, 400.0))
+                .key("composer")
+                .size(280.0, 32.0)
+                .on_edit(|s: &mut S| &mut s.composer),
+        )
+    }
+
+    // 150% Windows DPI scaling (144 DPI) with CJK layout (keep_warm == false).
+    let mut rt = Runtime::new(S::default(), view, (320.0, 120.0), Env::new(true, 1.5));
+    rt.frame(0.0);
+
+    let mut ime = ImeSync::default();
+    let (cx, cy) = rt.find("composer").unwrap();
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.0);
+
+    // Focusing a text field under a CJK IME attaches HIMC once and publishes the initial area.
+    let was = ime.is_os_associated();
+    let focus_step = ime_sync_step_with(rt.core_mut(), &mut ime, true, false);
+    let area0 = focus_step.cursor_area.expect("initial 150% cursor area");
+    assert_eq!(
+        ime_ops(was, focus_step).into_iter().collect::<Vec<_>>(),
+        vec![ImeOp::SetAllowed(true), ImeOp::SetCursorArea(area0)],
+    );
+
+    // Typing Pinyin preedit letters ("n" -> "ni" -> "nihao") updates cursor_area smoothly with
+    // ZERO SetAllowed or Cancel churn that would close or hide the candidate window.
+    let mut prev_x = area0[0];
+    for preedit in ["n", "ni", "nihao"] {
+        let len = preedit.len();
+        ime_core(
+            rt.core_mut(),
+            None,
+            Ime::Preedit(preedit.into(), Some((len, len)), Vec::new()),
+        );
+        rt.frame(0.0);
+        let was = ime.is_os_associated();
+        let step = ime_sync_step_with(rt.core_mut(), &mut ime, true, false);
+        assert!(!step.cancel, "active preedit {preedit:?} must not cancel");
+        assert_eq!(
+            step.set_allowed, None,
+            "active preedit {preedit:?} must not toggle SetAllowed",
+        );
+        let ops: Vec<_> = ime_ops(was, step).into_iter().collect();
+        if let Some(area) = step.cursor_area {
+            assert_eq!(ops, vec![ImeOp::SetCursorArea(area)]);
+            assert!(
+                area.iter().all(|v| v.is_finite()),
+                "cursor area must remain finite at 150% DPI",
+            );
+            assert!(
+                area[0] >= prev_x,
+                "cursor area x should advance with growing preedit",
+            );
+            prev_x = area[0];
+        } else {
+            assert!(ops.is_empty());
+        }
+    }
+
+    // Committing the chosen candidate ("你好") also never toggles SetAllowed.
+    ime_core(rt.core_mut(), None, Ime::Commit("你好".into()));
+    rt.frame(0.0);
+    let was = ime.is_os_associated();
+    let commit_step = ime_sync_step_with(rt.core_mut(), &mut ime, true, false);
+    assert!(!commit_step.cancel);
+    assert_eq!(commit_step.set_allowed, None);
+    assert!(ime.is_enabled());
+    assert!(
+        ime_ops(was, commit_step)
+            .into_iter()
+            .all(|op| matches!(op, ImeOp::SetCursorArea(_))),
+    );
+}
