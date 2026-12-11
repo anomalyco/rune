@@ -672,7 +672,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             |_: &(), _| el(),
         )
     });
-    let expected_virtual_rows = (std::mem::size_of::<crate::el::ElCold>()
+    let expected_virtual_rows = (std::mem::size_of::<crate::el::ElColdSlotInner>()
         + 2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()

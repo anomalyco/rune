@@ -380,16 +380,18 @@ impl El {
     /// Call after adding children. Useful for static disabled styling; animation and hit-test
     /// opacity still belong to `opacity` / `live_opacity`.
     pub fn dim(mut self, alpha: f32) -> Self {
+        let alpha = alpha.clamp(0.0, 1.0);
+        if !alpha.is_finite() || alpha >= 1.0 {
+            return self;
+        }
         fn apply(e: &mut El, alpha: f32) {
             e.expand_memo();
-            if alpha < 1.0 || e.vis.cold.rare_get().is_some() {
-                e.vis.cold_mut().paint_alpha *= alpha;
-            }
+            e.vis.cold_mut().paint_alpha *= alpha;
             for child in &mut e.children {
                 apply(child, alpha);
             }
         }
-        apply(&mut self, alpha.clamp(0.0, 1.0));
+        apply(&mut self, alpha);
         self
     }
 
@@ -403,9 +405,10 @@ impl El {
     /// (and `layerOpacity` in `--tree` JSON).
     pub fn layer_opacity(mut self, alpha: f32) -> Self {
         let alpha = alpha.clamp(0.0, 1.0);
-        if alpha < 1.0 || self.vis.cold.rare_get().is_some() {
-            self.vis.cold_mut().layer_opacity *= alpha;
+        if !alpha.is_finite() || alpha >= 1.0 {
+            return self;
         }
+        self.vis.cold_mut().layer_opacity *= alpha;
         self
     }
 

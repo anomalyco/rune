@@ -182,7 +182,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
 }
 
 fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
-    let mut bytes = std::mem::size_of_val(c)
+    let mut bytes = std::mem::size_of::<crate::el::ElColdSlotInner>()
         .saturating_add(opt_box_bytes(&c.transition));
     if let Some(f) = c.focus.get() {
         bytes = bytes.saturating_add(std::mem::size_of_val(f));

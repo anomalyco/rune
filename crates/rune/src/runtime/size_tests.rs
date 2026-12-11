@@ -439,18 +439,29 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
     let rare_vis = hot_vis.backdrop_blur(4.0);
     assert!(rare_vis.vis.cold.rare_get().is_some(), "backdrop_blur allocates VisualRare");
 
-    // 3. ElCold: plain help and scroll each stay in ElCold without allocating ElRare, and
-    // no-op rare modifiers keep ElRare unallocated.
-    let help_only = el().label("help-btn").help("tip").help_anchor("").aspect_fit(0.0);
+    // 3. ElCold: plain help and scroll each stay in ElCold without allocating ElRare (except
+    // debug-only scroll_source recording), and no-op rare modifiers keep ElRare unallocated.
+    let help_only = el()
+        .label("help-btn")
+        .help("tip")
+        .help_anchor("")
+        .aspect_fit(0.0)
+        .anchored_margin(4.0);
     assert!(!help_only.cold.is_empty());
-    assert!(help_only.cold.rare_get().is_none(), "plain label/help must not allocate ElRare");
+    assert!(help_only.cold.rare_get().is_none(), "plain label/help and unanchored margin must not allocate ElRare");
 
     let scroll_only = el()
         .scroll(ScrollSpec::stick_bottom())
         .anchored_margin(4.0);
     assert!(!scroll_only.cold.is_empty());
+    #[cfg(debug_assertions)]
+    assert!(
+        scroll_only.cold.rare_get().is_some_and(|r| r.scroll_source.is_some()),
+        "debug scroll records caller location in ElRare::scroll_source"
+    );
+    #[cfg(not(debug_assertions))]
     assert!(scroll_only.cold.rare_get().is_none(), "plain scroll and unanchored margin must not allocate ElRare");
-    let rare_cold = scroll_only.anchored("host", Side::Bottom, Align::Start, 4.0);
+    let rare_cold = help_only.anchored("host", Side::Bottom, Align::Start, 4.0);
     assert!(rare_cold.cold.rare_get().is_some(), "anchored allocates ElRare");
 }
 
@@ -505,11 +516,13 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
         })
         .collect();
 
-    // Regression: `measure_content()` followed by `rest()` and a follow-up frame must never
-    // invalidate any present node's `taffy` handle.
+    // Regression: `measure_content()` on a mutated view state followed by `rest()` and a
+    // follow-up frame must never invalidate any present node's `taffy` handle.
     #[cfg(not(target_arch = "wasm32"))]
     {
+        rt.state.show_middle = true;
         let _ = rt.measure_content();
+        rt.state.show_middle = false;
     }
     rt.rest();
     for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
@@ -519,14 +532,19 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
             n.key.as_deref()
         );
     }
-    for (k, id, expected_box) in before {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
-        assert_eq!(n.id, id);
-        assert_eq!(rt.commit.layout.box_layout(n.taffy), expected_box, "{k} layout box must stay exact");
-    }
 
     rt.set_viewport((320.0, 400.0), 1.0);
     rt.frame(2.0 / 60.0);
-    let root = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("root")).unwrap();
-    assert_eq!(rt.commit.layout.box_layout(root.taffy).w, 320.0);
+    for (k, id, expected_box) in before {
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
+        assert_eq!(n.id, id);
+        assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle stays valid");
+        let got = rt.commit.layout.box_layout(n.taffy);
+        if k == "root" {
+            assert_eq!(got.w, 320.0);
+            assert_eq!(got.h, expected_box.h);
+        } else {
+            assert_eq!(got, expected_box, "{k} layout box must stay exact after relayout");
+        }
+    }
 }
