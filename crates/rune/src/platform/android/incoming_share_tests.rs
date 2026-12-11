@@ -462,6 +462,9 @@ fn sanitize_shared_uri_and_mime_enforce_bounds() {
     assert!(sanitize_mime("/png").is_none());
     assert!(sanitize_mime("image/").is_none());
     assert!(sanitize_mime("image/png\r\n").is_none());
+    assert!(sanitize_mime("\r\nimage/png").is_none());
+    assert!(sanitize_mime("\timage/png").is_none());
+    assert!(sanitize_mime("image/png\t").is_none());
 }
 
 #[cfg(target_pointer_width = "64")]

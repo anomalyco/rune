@@ -104,11 +104,14 @@ pub(crate) fn sanitize_shared_uri(raw: &str) -> Option<String> {
 /// Validates and trims a MIME type string (such as `"text/plain"`, `"image/png"`, or `"image/*"`).
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) fn sanitize_mime(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim_matches(' ');
     if trimmed.is_empty() || trimmed.len() > MAX_SHARED_MIME_LEN {
         return None;
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.chars().any(char::is_whitespace) {
         return None;
     }
     let (ty, sub) = trimmed.split_once('/')?;

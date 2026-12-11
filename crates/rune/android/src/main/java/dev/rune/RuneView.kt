@@ -1632,14 +1632,16 @@ open class RuneView @JvmOverloads constructor(
     private fun extractSharedContentUris(intent: Intent, action: String): List<Uri> {
         val seen = LinkedHashSet<String>()
         val result = ArrayList<Uri>()
-        fun addUri(uri: Uri?) {
-            if (uri == null) return
-            val scheme = uri.scheme ?: return
-            if (!scheme.equals("content", ignoreCase = true)) return
+        fun addUri(uri: Uri?): Boolean {
+            if (result.size >= MAX_SHARED_FILES) return false
+            if (uri == null) return true
+            val scheme = uri.scheme ?: return true
+            if (!scheme.equals("content", ignoreCase = true)) return true
             val key = uri.toString()
             if (key.isNotEmpty() && seen.add(key)) {
                 result.add(uri)
             }
+            return result.size < MAX_SHARED_FILES
         }
 
         if (action == Intent.ACTION_SEND) {
@@ -1667,7 +1669,7 @@ open class RuneView @JvmOverloads constructor(
             }
             if (multiple != null && multiple.isNotEmpty()) {
                 for (uri in multiple) {
-                    addUri(uri)
+                    if (!addUri(uri)) break
                 }
             } else {
                 val fallbackSingle = try {
@@ -1684,10 +1686,12 @@ open class RuneView @JvmOverloads constructor(
             }
         }
 
-        val clip = intent.clipData
-        if (clip != null) {
-            for (i in 0 until clip.itemCount) {
-                addUri(clip.getItemAt(i)?.uri)
+        if (result.size < MAX_SHARED_FILES) {
+            val clip = intent.clipData
+            if (clip != null) {
+                for (i in 0 until clip.itemCount) {
+                    if (!addUri(clip.getItemAt(i)?.uri)) break
+                }
             }
         }
         return result
@@ -2365,5 +2369,7 @@ open class RuneView @JvmOverloads constructor(
         private const val USER_PRESENCE_CANCELLED = 3
         private const val USER_PRESENCE_LOCKED_OUT = 4
         private const val USER_PRESENCE_FAILED = 5
+        /** Upper bound on stream URIs accepted from a single share intent (matches Rust `MAX_SHARED_FILES`). */
+        private const val MAX_SHARED_FILES: Int = 256
     }
 }
