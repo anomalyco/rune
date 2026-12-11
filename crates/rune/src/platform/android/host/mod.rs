@@ -14,6 +14,7 @@
 #![allow(unsafe_code)]
 
 use std::cell::RefCell;
+use std::ffi::CStr;
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -23,7 +24,7 @@ use crate::app::App;
 use crate::runtime::Waker;
 use crate::windows::{AnyWindowSpec, Display, WindowSpec};
 
-use super::bridge::{self, jni_delete_global_ref};
+use super::bridge::{self, jni_clear_exception, jni_delete_global_ref};
 use super::machine::{State, Surface};
 use super::stack::PageStack;
 use super::surface::AndroidSurface;
@@ -77,6 +78,94 @@ pub(super) struct ViewBridge {
 unsafe impl Send for ViewBridge {}
 // SAFETY: all mutations/destruction are synchronized by the owning `Mutex`.
 unsafe impl Sync for ViewBridge {}
+
+impl ViewBridge {
+    unsafe fn bind(env: *mut JNIEnv, view: jobject) -> Option<Self> {
+        // SAFETY: `env` and `view` are valid JNI handles passed to `nativeInit`/`nativeReattach`.
+        unsafe {
+            let get_class = (**env).GetObjectClass?;
+            let new_global = (**env).NewGlobalRef?;
+            let cls = get_class(env, view);
+            if cls.is_null() {
+                jni_clear_exception(env);
+                return None;
+            }
+            // `method_id` clears each failed lookup's exception before the next lookup runs.
+            let get_method = |name: &CStr, sig: &CStr| bridge::method_id(env, cls, name, sig);
+            let schedule_frame = get_method(c"scheduleFrame", c"()V");
+            let cancel_frame = get_method(c"cancelFrame", c"()V");
+            let schedule_wake_after = get_method(c"scheduleWakeAfter", c"(J)V");
+            let post_wake = get_method(c"postWake", c"()V");
+            let perform_haptic = get_method(c"performHaptic", c"(I)V");
+            let set_ime_state = get_method(c"setImeState", c"(ZZIILjava/lang/String;ZIIII)V");
+            let update_ime_selection = get_method(c"updateImeSelection", c"(IIII)V");
+            let schedule_a11y_wake_after = get_method(c"scheduleA11yWakeAfter", c"(JJ)V");
+            let cancel_a11y_wake = get_method(c"cancelA11yWake", c"()V");
+            let start_document_pick = get_method(
+                c"startDocumentPick",
+                c"(JZZLjava/lang/String;Ljava/lang/String;[Ljava/lang/String;)V",
+            );
+            let open_document_fd =
+                get_method(c"openDocumentFd", c"(Ljava/lang/String;Ljava/lang/String;)I");
+            if schedule_frame.is_null()
+                || cancel_frame.is_null()
+                || schedule_wake_after.is_null()
+                || post_wake.is_null()
+                || perform_haptic.is_null()
+                || set_ime_state.is_null()
+                || update_ime_selection.is_null()
+                || schedule_a11y_wake_after.is_null()
+                || cancel_a11y_wake.is_null()
+                || start_document_pick.is_null()
+                || open_document_fd.is_null()
+            {
+                if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+                return None;
+            }
+            let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
+            let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
+            let update_selection_ui =
+                get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
+            let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+            let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
+            let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
+            let start_user_presence =
+                get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
+            let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
+            if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
+            if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
+            if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+            super::pipeline_cache::capture_cache_dir_from_view(env, view);
+            let global = new_global(env, view);
+            if global.is_null() {
+                jni_clear_exception(env);
+                return None;
+            }
+            let api_level = super::haptics::read_sdk_int(env);
+            Some(Self {
+                obj: global,
+                schedule_frame,
+                cancel_frame,
+                schedule_wake_after,
+                post_wake,
+                perform_haptic,
+                set_ime_state,
+                update_ime_selection,
+                schedule_a11y_wake_after,
+                cancel_a11y_wake,
+                api_level,
+                start_document_pick,
+                start_user_presence,
+                open_document_fd,
+                update_selection_ui,
+                set_surface_translucent,
+                set_exclude_from_capture,
+                set_pointer_icon,
+                target_refresh_hz,
+            })
+        }
+    }
+}
 
 pub(super) struct Host {
     state: State,
