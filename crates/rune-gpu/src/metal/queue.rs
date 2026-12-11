@@ -89,13 +89,17 @@ impl QueueInterface for MetalQueue {
                 } else {
                     Event::WritePartial(range)
                 };
-                for effect in lazy.step(event) {
-                    if let Effect::ClearSubresource(sub) = effect {
-                        zero_shared_subresource(&self.0, &texture, sub);
+                lazy.step_with(event, |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(sub) = effect {
+                            zero_shared_subresource(&self.0, &texture, sub);
+                        }
                     }
-                }
+                    replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
+                });
+            } else {
+                replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             }
-            replace_texture(&texture, dst.mip_level, dst.origin, data, span, size);
             return;
         }
         let data = &data[span.bytes()];
@@ -120,15 +124,6 @@ impl QueueInterface for MetalQueue {
         } else {
             data
         };
-        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
-            let range = copy_range(&texture, dst.mip_level, dst.origin, size);
-            let event = if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
-                Event::WriteFull(range)
-            } else {
-                Event::WritePartial(range)
-            };
-            self.0.clear_effects(&texture, lazy.step(event));
-        }
         let Some(staging) = BufferRaw::with_bytes(&self.0, data, Some("rune metal write_texture")) else {
             self.0.report(
                 wgpu::ErrorFilter::OutOfMemory,
@@ -136,6 +131,18 @@ impl QueueInterface for MetalQueue {
             );
             return;
         };
+        if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
+            let range = copy_range(&texture, dst.mip_level, dst.origin, size);
+            if is_full_mip(&texture, dst.mip_level, dst.origin, size) {
+                let effects = lazy.step(Event::WriteFull(range));
+                debug_assert!(effects.is_empty());
+            } else {
+                let needed = lazy.uninit_in(range);
+                if !needed.is_empty() {
+                    self.0.lazy_clear_subresources(&texture, &needed);
+                }
+            }
+        }
         let staging = Arc::new(staging);
         let uses = texture.uses.clone();
         self.0.upload(
@@ -152,10 +159,11 @@ impl QueueInterface for MetalQueue {
             self.0.commit_clears(&mut st);
             self.0.commit_uploads(&mut st);
             for buffer in command_buffers {
-                let Some(recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
+                let Some(mut recorded) = buffer.as_custom::<MetalCommandBuffer>().and_then(MetalCommandBuffer::take) else { continue };
                 self.0.flush_held(&mut st);
                 let drawable = recorded.drawable;
                 let has_external_wait = recorded.has_external_wait;
+                recorded.commit_pending_inits();
                 let (cb, keep) = recorded.close();
                 st.last += 1;
                 let value = st.last;

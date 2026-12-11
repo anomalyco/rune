@@ -52,10 +52,53 @@ pub(crate) struct SubresourceRange {
     pub layers: u32,
 }
 
-#[cfg(test)]
 impl SubresourceRange {
     pub(crate) fn single(mip: u32, layer: u32) -> Self {
         Self { base_mip: mip, mips: 1, base_layer: layer, layers: 1 }
+    }
+
+    pub(crate) fn contains(self, sub: Subresource) -> bool {
+        sub.mip >= self.base_mip
+            && sub.mip < self.base_mip.saturating_add(self.mips)
+            && sub.layer >= self.base_layer
+            && sub.layer < self.base_layer.saturating_add(self.layers)
+    }
+
+    /// Splits `self` into up to 4 non-overlapping sub-ranges excluding `sub`.
+    pub(crate) fn without(self, sub: Subresource) -> impl Iterator<Item = SubresourceRange> {
+        let end_mip = self.base_mip.saturating_add(self.mips);
+        let end_layer = self.base_layer.saturating_add(self.layers);
+        let parts = if !self.contains(sub) {
+            [Some(self), None, None, None]
+        } else {
+            [
+                (sub.layer > self.base_layer).then_some(Self {
+                    base_mip: self.base_mip,
+                    mips: self.mips,
+                    base_layer: self.base_layer,
+                    layers: sub.layer - self.base_layer,
+                }),
+                (sub.layer + 1 < end_layer).then_some(Self {
+                    base_mip: self.base_mip,
+                    mips: self.mips,
+                    base_layer: sub.layer + 1,
+                    layers: end_layer - (sub.layer + 1),
+                }),
+                (sub.mip > self.base_mip).then_some(Self {
+                    base_mip: self.base_mip,
+                    mips: sub.mip - self.base_mip,
+                    base_layer: sub.layer,
+                    layers: 1,
+                }),
+                (sub.mip + 1 < end_mip).then_some(Self {
+                    base_mip: sub.mip + 1,
+                    mips: end_mip - (sub.mip + 1),
+                    base_layer: sub.layer,
+                    layers: 1,
+                }),
+            ]
+        };
+        parts.into_iter().flatten()
     }
 }
 
@@ -300,16 +343,55 @@ impl LazyInit {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).is_uninit(sub)
     }
 
-    pub(crate) fn step(&self, event: Event) -> Effects<Effect> {
+    /// Returns every `(mip, layer)` subresource in `range` that is currently uninitialized,
+    /// without mutating state.
+    pub(crate) fn uninit_in(&self, range: SubresourceRange) -> Vec<Subresource> {
         if !self.has_uninit() {
-            return Effects::none();
+            return Vec::new();
+        }
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let State::Uninitialized { shape, uninit } = &*state else {
+            return Vec::new();
+        };
+        let end_layer = range.base_layer.saturating_add(range.layers).min(shape.layers);
+        let end_mip = range.base_mip.saturating_add(range.mips).min(shape.mips);
+        let mut out = Vec::new();
+        for layer in range.base_layer..end_layer {
+            for mip in range.base_mip..end_mip {
+                let sub = Subresource { mip, layer };
+                if let Some(idx) = shape.index(sub) && uninit.get(idx) {
+                    out.push(sub);
+                }
+            }
+        }
+        out
+    }
+
+    /// Transitions `event` while holding the per-texture state lock and runs `on_effects` before
+    /// publishing `any_uninit = false` or releasing the lock, so concurrent readers cannot observe
+    /// an initialized state before CPU zeroing or `replaceRegion` writes complete.
+    ///
+    /// Callers must only perform leaf operations inside `on_effects` (never acquiring `Rec`,
+    /// `Shared::state`, or another texture's `LazyInit` lock).
+    pub(crate) fn step_with<R>(
+        &self,
+        event: Event,
+        on_effects: impl FnOnce(Effects<Effect>) -> R,
+    ) -> R {
+        if !self.has_uninit() {
+            return on_effects(Effects::none());
         }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let effects = step(&mut state, event);
+        let out = on_effects(effects);
         if matches!(*state, State::Initialized) {
             self.any_uninit.store(false, Ordering::Release);
         }
-        effects
+        out
+    }
+
+    pub(crate) fn step(&self, event: Event) -> Effects<Effect> {
+        self.step_with(event, |effects| effects)
     }
 }
 

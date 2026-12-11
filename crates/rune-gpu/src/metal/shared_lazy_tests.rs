@@ -696,3 +696,91 @@ fn partial_encoder_copy_into_shared_texture_zeroes_on_cpu() {
         }
     }
 }
+
+/// Dropping an unfinished `CommandEncoder` or finished unsubmitted `CommandBuffer` after recording
+/// a full `copy_buffer_to_texture` or `copy_texture_to_texture` into a Shared texture must leave
+/// the mip uninitialized so a later read still zeroes it; submitting commits the deferred init.
+#[test]
+fn dropped_full_copy_encoder_and_cb_still_zero_shared_texture_on_read() {
+    let (device, queue) = gpu();
+    if !enable_shared_textures(&device) {
+        return;
+    }
+    let harness = LoadHarness::new(&device);
+    let color = [11u8, 22, 33, 255];
+    let src_bytes = fill_rgba(64, 4, color);
+    let src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("full copy src"),
+        size: src_bytes.len() as u64,
+        usage: wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&src_buf, 0, &src_bytes);
+    let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(4) };
+    let buf_copy = || wgpu::TexelCopyBufferInfo { buffer: &src_buf, layout };
+
+    // 1. Drop unfinished encoder and finished unsubmitted command buffer after full buffer->texture copy.
+    let tex = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST);
+    let raw = &tex.as_custom::<MetalTexture>().unwrap().raw;
+    pollute_subresource(&tex, 0, 0, 0xCD);
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_texture(buf_copy(), tex.as_image_copy(), tex.size());
+        assert!(raw.lazy_init.as_ref().unwrap().has_uninit(), "unsubmitted full copy must defer init");
+        assert_eq!(raw.zero_count(), 0);
+    }
+    assert!(raw.lazy_init.as_ref().unwrap().has_uninit(), "dropping encoder leaves mip uninitialized");
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_texture(buf_copy(), tex.as_image_copy(), tex.size());
+        let cb = enc.finish();
+        assert!(raw.lazy_init.as_ref().unwrap().has_uninit(), "finished unsubmitted cb defers init");
+        drop(cb);
+    }
+    assert!(raw.lazy_init.as_ref().unwrap().has_uninit(), "dropping cb leaves mip uninitialized");
+
+    // 2. Drop finished unsubmitted command buffer after full texture->texture copy.
+    let src_tex = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::COPY_SRC | U::COPY_DST);
+    queue.write_texture(src_tex.as_image_copy(), &src_bytes, layout, src_tex.size());
+    let tex2 = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST);
+    let raw2 = &tex2.as_custom::<MetalTexture>().unwrap().raw;
+    pollute_subresource(&tex2, 0, 0, 0xAB);
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_texture(src_tex.as_image_copy(), tex2.as_image_copy(), tex2.size());
+        let cb = enc.finish();
+        assert!(raw2.lazy_init.as_ref().unwrap().has_uninit());
+        drop(cb);
+    }
+    assert!(raw2.lazy_init.as_ref().unwrap().has_uninit());
+
+    // Later reads on both textures must still zero them on the CPU and observe exact zeros.
+    for (label, t, r) in [("buffer_to_texture", &tex, raw), ("texture_to_texture", &tex2, raw2)] {
+        let target = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
+        let view = target.create_view(&Default::default());
+        let group = harness.bind_mip(&device, t, 0);
+        let mut enc = device.create_command_encoder(&Default::default());
+        harness.draw(&mut enc, &view, &group);
+        queue.submit([enc.finish()]);
+        assert_eq!(r.zero_count(), 1, "{label}: read after dropped copy must zero once");
+        assert!(!r.lazy_init.as_ref().unwrap().has_uninit());
+        assert!(read_rgba_texture(&device, &queue, &target).iter().all(|&b| b == 0), "{label}: must read zeros");
+    }
+
+    // 3. Submitting a full copy + same-encoder read skips CPU zeroing, commits init on submit, and reads copied bytes.
+    let tex3 = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::TEXTURE_BINDING | U::COPY_DST);
+    let raw3 = &tex3.as_custom::<MetalTexture>().unwrap().raw;
+    pollute_subresource(&tex3, 0, 0, 0xEF);
+    let target3 = make_2d(&device, (64, 4), 1, wgpu::TextureFormat::Rgba8Unorm, U::RENDER_ATTACHMENT | U::COPY_SRC);
+    let view3 = target3.create_view(&Default::default());
+    let group3 = harness.bind_mip(&device, &tex3, 0);
+    let mut enc = device.create_command_encoder(&Default::default());
+    enc.copy_buffer_to_texture(buf_copy(), tex3.as_image_copy(), tex3.size());
+    harness.draw(&mut enc, &view3, &group3);
+    assert!(raw3.lazy_init.as_ref().unwrap().has_uninit(), "deferred until submit");
+    assert_eq!(raw3.zero_count(), 0, "same-encoder read after full copy must not CPU-zero");
+    queue.submit([enc.finish()]);
+    assert!(!raw3.lazy_init.as_ref().unwrap().has_uninit(), "submit commits deferred full-copy init");
+    assert_eq!(raw3.zero_count(), 0);
+    assert_eq!(read_rgba_texture(&device, &queue, &target3), src_bytes);
+}

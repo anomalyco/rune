@@ -45,6 +45,7 @@ fn retain_view(keep: &mut Keep, target: Arc<ViewRaw>) {
 }
 
 fn resolve_lazy_load_op<V>(
+    rec: &Mutex<Rec>,
     target: &ViewRaw,
     mut load_op: wgpu::LoadOp<V>,
     store_op: wgpu::StoreOp,
@@ -52,7 +53,15 @@ fn resolve_lazy_load_op<V>(
 ) -> wgpu::LoadOp<V> {
     if let Some(tex) = &target.texture && let Some(lazy) = &tex.lazy_init {
         let sub = Subresource { mip: target.range.base_mip, layer: target.range.base_layer };
-        if lazy.has_uninit() {
+        let pending = {
+            let mut rec_guard = rec.lock();
+            let pending = rec_guard.has_pending_init(tex, sub);
+            if pending && store_op == wgpu::StoreOp::Discard {
+                rec_guard.cancel_pending_init(tex, sub);
+            }
+            pending
+        };
+        if !pending && lazy.has_uninit() {
             let load = match load_op {
                 wgpu::LoadOp::Clear(_) => LoadKind::Clear,
                 wgpu::LoadOp::Load => LoadKind::Load,
@@ -119,7 +128,7 @@ impl MetalPass {
             color.setTexture(target.raw.as_deref());
             if let Some(slice) = attachment.depth_slice { color.setDepthPlane(slice as usize); }
             if let Some(resolve) = &resolve { color.setResolveTexture(resolve.raw.as_deref()); }
-            let load_op = resolve_lazy_load_op(&target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
+            let load_op = resolve_lazy_load_op(&rec, &target, attachment.ops.load, attachment.ops.store, wgpu::Color::TRANSPARENT);
             color.setLoadAction(load_action(load_op, |c| color.setClearColor(MTLClearColor { red: c.r, green: c.g, blue: c.b, alpha: c.a })));
             color.setStoreAction(store_action(attachment.ops.store, resolve.is_some()));
             drawable |= target.drawable;
@@ -146,7 +155,7 @@ impl MetalPass {
             let has_stencil = target.format.has_stencil_aspect() && target.aspect != wgpu::TextureAspect::DepthOnly;
             if has_depth {
                 let (load_op, store_op) = ds.depth_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
-                let load_op = resolve_lazy_load_op(&target, load_op, store_op, 0.0);
+                let load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0.0);
                 let depth = d.depthAttachment();
                 depth.setTexture(target.raw.as_deref());
                 depth.setLoadAction(load_action(load_op, |v| depth.setClearDepth(f64::from(v))));
@@ -154,7 +163,7 @@ impl MetalPass {
             }
             if has_stencil {
                 let (mut load_op, store_op) = ds.stencil_ops.map_or((wgpu::LoadOp::Load, wgpu::StoreOp::Store), |o| (o.load, o.store));
-                if !has_depth { load_op = resolve_lazy_load_op(&target, load_op, store_op, 0); }
+                if !has_depth { load_op = resolve_lazy_load_op(&rec, &target, load_op, store_op, 0); }
                 let stencil = d.stencilAttachment();
                 stencil.setTexture(target.raw.as_deref());
                 stencil.setLoadAction(load_action(load_op, |v| stencil.setClearStencil(v)));

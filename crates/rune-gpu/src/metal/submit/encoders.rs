@@ -14,10 +14,9 @@ use objc2_metal::{
     MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLComputeCommandEncoder,
     MTLComputePassDescriptor, MTLEvent, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
 };
-use rune_core::machine::Effects;
 use wgpu::custom::BlasCompactCallback;
 
-use crate::lazy_init::{Effect, Subresource};
+use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 
 use super::super::encode::{clear_subresource, zero_shared_subresource};
 use super::super::ray_query::BlasRaw;
@@ -223,22 +222,50 @@ impl Shared {
         self.commit_uploads(st);
     }
 
-    /// Encodes lazy clear-only render passes into the pre-submit clears command buffer.
-    pub(in super::super) fn clear_effects(
+    /// Zeroes uninitialized `subresources` of `texture` and marks them initialized.
+    ///
+    /// For CPU-zeroed `MTLStorageMode::Shared` textures, `zero_shared_subresource` runs while
+    /// holding `texture.lazy_init`'s leaf lock before publishing the initialized state so
+    /// concurrent readers cannot observe unzeroed memory.
+    pub(in super::super) fn lazy_clear_subresources(
         &self,
         texture: &Arc<TextureRaw>,
-        effects: Effects<Effect>,
+        subresources: &[Subresource],
     ) {
-        if effects.is_empty() {
+        if subresources.is_empty() {
             return;
         }
-        self.clear_subresources(
-            texture,
-            effects.into_iter().filter_map(|effect| match effect {
-                Effect::ClearSubresource(sub) => Some(sub),
-                Effect::PromoteLoadToClear => None,
-            }),
-        );
+        let Some(lazy) = &texture.lazy_init else {
+            return;
+        };
+        if !lazy.has_uninit() {
+            return;
+        }
+        if texture.is_valid()
+            && texture.is_shared()
+            && (texture.wait_idle(self)
+                || !texture.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+        {
+            for &sub in subresources {
+                lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
+                    for effect in effects {
+                        if let Effect::ClearSubresource(s) = effect {
+                            zero_shared_subresource(self, texture, s);
+                        }
+                    }
+                });
+            }
+            return;
+        }
+        let mut to_clear = Vec::new();
+        for &sub in subresources {
+            for effect in lazy.step(Event::Read(SubresourceRange::single(sub.mip, sub.layer))) {
+                if let Effect::ClearSubresource(s) = effect {
+                    to_clear.push(s);
+                }
+            }
+        }
+        self.clear_subresources(texture, to_clear);
     }
 
     /// Zeroes `subresources` before subsequent GPU work: `MTLStorageMode::Shared` textures zero

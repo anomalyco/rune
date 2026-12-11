@@ -16,14 +16,14 @@ use objc2_metal::{
 };
 use wgpu::custom::DispatchTexture;
 
-use crate::lazy_init::{Event, SubresourceRange};
+use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use crate::mipmap::{MipmapError, validate_metal_blit};
 use crate::texture_clear::{
     ClearAspect, ClearMode, ClearTarget, buffer_copy_layout, mip_extent, plan_clear_texture,
 };
 
 use super::device::{MetalDevice, Shared};
-use super::encode::{MetalEncoder, ZEROS, clear_on_encoder};
+use super::encode::{MetalEncoder, Rec, ZEROS, zero_shared_subresource};
 use super::resource::{MetalTexture, TextureRaw};
 
 /// Clears the requested `aspect` of one `(mip, layer)` of a `RenderTarget` texture to zero via a
@@ -79,6 +79,66 @@ pub(super) fn clear_subresource_aspect(
     #[cfg(debug_assertions)]
     pass.setLabel(Some(&NSString::from_str("rune metal clear")));
     pass.endEncoding();
+    true
+}
+
+/// Zeroes uninitialized subresources in `range` not already covered by `rec.pending_inits`.
+///
+/// Idle or non-`RENDER_ATTACHMENT` `Shared` textures zero on the CPU while holding `lazy_init`'s
+/// leaf lock before publishing the initialized state. GPU clear passes defer `lazy_init`
+/// publication via `rec.pending_inits` when `defer_gpu_init` is `true`, so dropping an unsubmitted
+/// command buffer leaves those subresources uninitialized.
+pub(super) fn lazy_prepare_subresources(
+    rec: &mut Rec,
+    tex: &Arc<TextureRaw>,
+    range: SubresourceRange,
+    defer_gpu_init: bool,
+) -> bool {
+    let Some(lazy) = &tex.lazy_init else { return true };
+    if !lazy.has_uninit() {
+        return true;
+    }
+    let needed: Vec<Subresource> = lazy
+        .uninit_in(range)
+        .into_iter()
+        .filter(|&sub| !rec.has_pending_init(tex, sub))
+        .collect();
+    if needed.is_empty() {
+        return true;
+    }
+    let shared = rec.shared_arc();
+    if tex.is_shared()
+        && (tex.wait_idle(&shared) || !tex.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+    {
+        for sub in needed {
+            lazy.step_with(Event::Read(SubresourceRange::single(sub.mip, sub.layer)), |effects| {
+                for effect in effects {
+                    if let Effect::ClearSubresource(s) = effect {
+                        zero_shared_subresource(&shared, tex, s);
+                    }
+                }
+            });
+        }
+        return true;
+    }
+    let Some(cb) = rec.pass_buffer() else { return false };
+    let aspect = ClearAspect::for_format_all(tex.format);
+    for &sub in &needed {
+        if !clear_subresource_aspect(&shared, cb, tex, sub.mip, sub.layer, aspect) {
+            rec.poison("Metal could not create a clear render encoder");
+            return false;
+        }
+    }
+    for sub in needed {
+        let sub_range = SubresourceRange::single(sub.mip, sub.layer);
+        if defer_gpu_init {
+            rec.record_pending_init(tex, sub_range);
+        } else {
+            let effects = lazy.step(Event::WriteFull(sub_range));
+            debug_assert!(effects.is_empty());
+        }
+    }
+    rec.keep.push(tex.clone());
     true
 }
 
@@ -320,18 +380,14 @@ pub(super) fn encode_generate_mipmaps(
         return Ok(true);
     }
     enc.with_rec(|rec| {
-        if let Some(lazy) = &tex.lazy_init
-            && lazy.has_uninit()
-        {
-            let effects = lazy.step(Event::Read(SubresourceRange {
-                base_mip: 0,
-                mips: 1,
-                base_layer: 0,
-                layers: tex.layers,
-            }));
-            if !clear_on_encoder(rec, &tex, effects) {
-                return;
-            }
+        let mip0 = SubresourceRange {
+            base_mip: 0,
+            mips: 1,
+            base_layer: 0,
+            layers: tex.layers,
+        };
+        if !lazy_prepare_subresources(rec, &tex, mip0, false) {
+            return;
         }
         let Some(blit) = rec.blit("generate_mipmaps") else { return };
         blit.generateMipmapsForTexture(raw);
