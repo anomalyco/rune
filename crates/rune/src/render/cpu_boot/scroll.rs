@@ -83,10 +83,117 @@ fn image_same(prev: &Prev, new_images: &[(u32, u64)], n: u32, m: u32) -> bool {
 
 /// Rows `rect` of the new frame come from `dy` rows up of the old buffer (down when negative);
 /// `clean[t]` says tile `t` needs nothing more.
-pub(super) struct Shift {
+pub(super) struct Shift<'a> {
     pub rect: [u32; 4],
     pub dy: i32,
-    pub clean: Vec<bool>,
+    pub clean: &'a [bool],
+}
+
+/// Reusable scratch buffers for [`plan`], retained on [`CpuPainter`](super::CpuPainter) so
+/// steady scrolling frames avoid per-frame allocations and release memory on trim/rest.
+#[derive(Default)]
+pub(super) struct ScrollScratch {
+    by_key: Vec<(u64, u32)>,
+    votes: Vec<((i32, [u32; 4]), u32)>,
+    new_images: Vec<(u32, u64)>,
+    clean_atomic: Vec<AtomicBool>,
+    clean_bool: Vec<bool>,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    used_since_trim: bool,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_by_key: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_votes: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_new_images: usize,
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    peak_tiles: usize,
+}
+
+impl ScrollScratch {
+    /// Clears contents while keeping warm capacity across buffer swaps (`CpuPainter::forget`).
+    pub(super) fn clear(&mut self) {
+        self.by_key.clear();
+        self.votes.clear();
+        self.new_images.clear();
+        self.clean_atomic.clear();
+        self.clean_bool.clear();
+    }
+
+    /// Periodic soft trim during active drawing: drops buffers to empty when unused since the
+    /// previous trim, otherwise shrinks post-burst slack using 2× hysteresis against recent peaks.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn trim_unused(&mut self) {
+        if !self.used_since_trim {
+            self.release_all();
+            return;
+        }
+        self.used_since_trim = false;
+        super::shrink_hysteresis(&mut self.by_key, self.peak_by_key);
+        super::shrink_hysteresis(&mut self.votes, self.peak_votes);
+        super::shrink_hysteresis(&mut self.new_images, self.peak_new_images);
+        super::shrink_hysteresis(&mut self.clean_atomic, self.peak_tiles);
+        super::shrink_hysteresis(&mut self.clean_bool, self.peak_tiles);
+        self.peak_by_key = 0;
+        self.peak_votes = 0;
+        self.peak_new_images = 0;
+        self.peak_tiles = 0;
+    }
+
+    /// Releases every retained scratch allocation to zero capacity on window rest.
+    #[cfg_attr(
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
+        allow(dead_code)
+    )]
+    pub(super) fn release_all(&mut self) {
+        super::clear_and_release(&mut self.by_key);
+        super::clear_and_release(&mut self.votes);
+        super::clear_and_release(&mut self.new_images);
+        super::clear_and_release(&mut self.clean_atomic);
+        super::clear_and_release(&mut self.clean_bool);
+        self.used_since_trim = false;
+        self.peak_by_key = 0;
+        self.peak_votes = 0;
+        self.peak_new_images = 0;
+        self.peak_tiles = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.by_key.capacity() * std::mem::size_of::<(u64, u32)>()
+            + self.votes.capacity() * std::mem::size_of::<((i32, [u32; 4]), u32)>()
+            + self.new_images.capacity() * std::mem::size_of::<(u32, u64)>()
+            + self.clean_atomic.capacity() * std::mem::size_of::<AtomicBool>()
+            + self.clean_bool.capacity() * std::mem::size_of::<bool>()
+    }
+
+    #[cfg(test)]
+    pub(super) fn capacities(&self) -> (usize, usize, usize, usize) {
+        (
+            self.by_key.capacity(),
+            self.votes.capacity(),
+            self.clean_atomic.capacity(),
+            self.clean_bool.capacity(),
+        )
+    }
 }
 
 /// One validated self-copy on a retained surface: copy `width × height` pixels from `(src_x, src_y)`
@@ -224,70 +331,128 @@ fn movable(kind: Option<Kind>) -> bool {
 
 /// The shift that explains this frame, if one does: the whole-pixel `dy` most of the moved
 /// instances agree on, inside the clip they share.
-pub(super) fn plan(prev: &Prev, scene: &Scene<'_>, bins: &Bins, stamps: &ImageStamps, exec: &dyn super::raster::Exec) -> Option<Shift> {
+pub(super) fn plan<'a>(
+    prev: &Prev,
+    scene: &Scene<'_>,
+    bins: &Bins,
+    stamps: &ImageStamps,
+    exec: &dyn super::raster::Exec,
+    scratch: &'a mut ScrollScratch,
+) -> Option<Shift<'a>> {
+    scratch.used_since_trim = true;
     let old = &prev.instances;
     let voter = |i: &Instance| matches!(i.kind(), Some(Kind::Glyph | Kind::Rect));
     // The old voters by key, sorted: those with one key are a run.
-    let mut by_key: Vec<(u64, u32)> = old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key(i), m as u32)).collect();
-    by_key.sort_unstable();
+    scratch.by_key.clear();
+    scratch.by_key.extend(
+        old.iter().enumerate().filter(|(_, i)| voter(i)).map(|(m, i)| (key(i), m as u32)),
+    );
+    scratch.peak_by_key = scratch.peak_by_key.max(scratch.by_key.len());
+    scratch.by_key.sort_unstable();
     // Votes for (dy, the clip the content stayed inside); a frame has a handful of each.
-    let mut votes: Vec<((i32, [u32; 4]), u32)> = Vec::new();
+    scratch.votes.clear();
     for i in scene.instances.iter().filter(|i| voter(i)) {
         let k = key(i);
-        let at = by_key.partition_point(|e| e.0 < k);
+        let at = scratch.by_key.partition_point(|e| e.0 < k);
         // One vote each, for the smallest move that explains it: repeated glyphs (a column of
         // the same letter in code) match other lines too, and staying put (0) beats them.
-        let dy = by_key[at..].iter().take_while(|e| e.0 == k).map(|e| &old[e.1 as usize])
+        let dy = scratch.by_key[at..]
+            .iter()
+            .take_while(|e| e.0 == k)
+            .map(|e| &old[e.1 as usize])
             .filter(|o| i.clip == o.clip)
             .filter_map(|o| {
                 let dy = i.rect[1] - o.rect[1];
-                (dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32 && moved_by(i, o, dy as i32)).then_some(dy)
+                (dy.fract() == 0.0 && dy.abs() < scene.size.1 as f32 && moved_by(i, o, dy as i32))
+                    .then_some(dy)
             })
             .min_by(|a, b| a.abs().total_cmp(&b.abs()));
         let Some(dy) = dy else { continue };
         let vote = (dy as i32, i.clip.map(f32::to_bits));
-        match votes.iter_mut().find(|v| v.0 == vote) {
+        match scratch.votes.iter_mut().find(|v| v.0 == vote) {
             Some(v) => v.1 += 1,
-            None => votes.push((vote, 1)),
+            None => scratch.votes.push((vote, 1)),
         }
     }
+    scratch.peak_votes = scratch.peak_votes.max(scratch.votes.len());
     // The move most agree on, if more in its clip moved by it than stayed put.
-    let &((dy, clip_bits), count) = votes.iter().filter(|v| v.0.0 != 0).max_by_key(|v| v.1)?;
-    if count < 8 || votes.iter().any(|v| v.0 == (0, clip_bits) && v.1 >= count) { return None; }
+    let &((dy, clip_bits), count) =
+        scratch.votes.iter().filter(|v| v.0.0 != 0).max_by_key(|v| v.1)?;
+    if count < 8 || scratch.votes.iter().any(|v| v.0 == (0, clip_bits) && v.1 >= count) {
+        return None;
+    }
     let clip = clip_bits.map(f32::from_bits);
     // Rows whose centres are where the clip is whole, now and `dy` rows back.
     let c = Clip::of(&Instance { clip, ..bytemuck::Zeroable::zeroed() });
     let inset = c.inset();
     let (w, h) = (scene.size.0 as f32, scene.size.1 as f32);
-    let whole = [(clip[0] + inset[0]).max(0.0), (clip[1] + inset[1]).max(0.0), (clip[2] - inset[2]).min(w), (clip[3] - inset[3]).min(h)];
+    let whole = [
+        (clip[0] + inset[0]).max(0.0),
+        (clip[1] + inset[1]).max(0.0),
+        (clip[2] - inset[2]).min(w),
+        (clip[3] - inset[3]).min(h),
+    ];
     let y0 = whole[1].max(whole[1] + dy as f32);
     let y1 = whole[3].min(whole[3] + dy as f32);
-    let rect = [(whole[0] - 0.5).ceil().max(0.0) as u32, (y0 - 0.5).ceil().max(0.0) as u32, ((whole[2] - 0.5).floor() + 1.0).max(0.0) as u32, ((y1 - 0.5).floor() + 1.0).max(0.0) as u32];
-    if rect[2] <= rect[0] || rect[3] <= rect[1] { return None; }
+    let rect = [
+        (whole[0] - 0.5).ceil().max(0.0) as u32,
+        (y0 - 0.5).ceil().max(0.0) as u32,
+        ((whole[2] - 0.5).floor() + 1.0).max(0.0) as u32,
+        ((y1 - 0.5).floor() + 1.0).max(0.0) as u32,
+    ];
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return None;
+    }
     // A backdrop blur's pixels never move: its record is in place in the old tiles that held it,
     // so no tile drawn from them counts as moved.
-    if prev.bins.cols != bins.cols { return None; }
+    if prev.bins.cols != bins.cols {
+        return None;
+    }
     // Precompute current-frame texel hashes once per `Kind::Image` instance when any page stamp
     // changed or is untracked, so `same` verifies pixel content in O(log K) per tile without
     // re-hashing an image across every tile it spans.
-    let mut new_images = Vec::new();
+    scratch.new_images.clear();
     if !prev.image_hashes.is_empty() && !stamps.pages_unchanged(scene) {
-        Prev::collect_image_hashes(scene, stamps, &mut new_images);
+        Prev::collect_image_hashes(scene, stamps, &mut scratch.new_images);
     }
+    scratch.peak_new_images = scratch.peak_new_images.max(scratch.new_images.len());
+    let new_images: &[(u32, u64)] = &scratch.new_images;
     // Any tile may have moved whole: instance for instance is the test, not the rect. Tile rows
     // go to threads.
-    let clean: Vec<AtomicBool> = (0..bins.tile_count()).map(|_| AtomicBool::new(false)).collect();
+    let tile_count = bins.tile_count();
+    scratch.peak_tiles = scratch.peak_tiles.max(tile_count);
+    if scratch.clean_atomic.len() < tile_count {
+        for a in &mut scratch.clean_atomic {
+            *a.get_mut() = false;
+        }
+        scratch.clean_atomic.resize_with(tile_count, || AtomicBool::new(false));
+    } else {
+        scratch.clean_atomic.truncate(tile_count);
+        for a in &mut scratch.clean_atomic {
+            *a.get_mut() = false;
+        }
+    }
+    let clean_atomic: &[AtomicBool] = &scratch.clean_atomic;
     let next = AtomicU32::new(0);
     exec.run(&|| loop {
         let ty = next.fetch_add(1, Ordering::Relaxed);
         if ty >= bins.rows { break; }
         for tx in 0..bins.cols {
             let t = (ty * bins.cols + tx) as usize;
-            let r = [tx * TILE_W, ty * TILE_H, ((tx + 1) * TILE_W).min(scene.size.0), ((ty + 1) * TILE_H).min(scene.size.1)];
-            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, &new_images, t, r, dy) { clean[t].store(true, Ordering::Relaxed); }
+            let r = [
+                tx * TILE_W,
+                ty * TILE_H,
+                ((tx + 1) * TILE_W).min(scene.size.0),
+                ((ty + 1) * TILE_H).min(scene.size.1),
+            ];
+            if !bins.quiet[t] && tile_moved(prev, scene, bins, stamps, new_images, t, r, dy) {
+                clean_atomic[t].store(true, Ordering::Relaxed);
+            }
         }
     });
-    Some(Shift { rect, dy, clean: clean.into_iter().map(AtomicBool::into_inner).collect() })
+    scratch.clean_bool.clear();
+    scratch.clean_bool.extend(scratch.clean_atomic.iter_mut().map(|a| *a.get_mut()));
+    Some(Shift { rect, dy, clean: &scratch.clean_bool })
 }
 
 /// Whether tile `t` (pixels `r`) draws what the old frame drew `dy` rows back.

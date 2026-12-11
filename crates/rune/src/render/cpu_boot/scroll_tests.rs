@@ -1,6 +1,6 @@
 use bytemuck::Zeroable;
 
-use super::{Prev, ScrollBlit, UploadPlan, blit_for, key, movable, moved_by, plan};
+use super::{Prev, ScrollBlit, ScrollScratch, UploadPlan, blit_for, key, movable, moved_by, plan};
 use crate::pixels::ImageAtlas;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target, bin::Bins, image_stamps::ImageStamps, paint, raster::Spawn};
 use crate::render::{
@@ -110,11 +110,12 @@ fn rect_and_atlas_glyph_scroll_votes_stay_unchanged() {
     }
     // Identical scene produces no scroll shift.
     let same_scene = Scene::new(&prev.instances, &atlas, &images, size, [0.0; 4]);
-    assert!(plan(&prev, &same_scene, &Bins::of(&same_scene), &ImageStamps::default(), &Spawn(1)).is_none());
+    let mut scratch = ScrollScratch::default();
+    assert!(plan(&prev, &same_scene, &Bins::of(&same_scene), &ImageStamps::default(), &Spawn(1), &mut scratch).is_none());
     // Scrolled scene produces dy = -24 with clean moved tiles.
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
-    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1)).expect("rect+atlas scroll shift");
+    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1), &mut scratch).expect("rect+atlas scroll shift");
     assert_eq!(shift.dy, -24);
     assert!(shift.clean.iter().any(|&c| c), "at least one moved tile should be clean");
 }
@@ -182,7 +183,8 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
 
     let new_insts = build(-24.0);
     let new_scene = Scene::new(&new_insts, &atlas, &images, size, [0.0; 4]);
-    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1))
+    let mut scratch = ScrollScratch::default();
+    let shift = plan(&prev, &new_scene, &Bins::of(&new_scene), &ImageStamps::default(), &Spawn(1), &mut scratch)
         .expect("outline glyphs must vote for vertical scroll shift");
     assert_eq!(shift.dy, -24);
     assert!(shift.clean.iter().any(|&c| c), "moved outline-glyph tiles should be marked clean");
@@ -194,7 +196,7 @@ fn outline_glyphs_vote_for_a_vertical_scroll_shift() {
     }
     let stale_scene = Scene::new(&stale_insts, &atlas, &images, size, [0.0; 4]);
     assert!(
-        plan(&prev, &stale_scene, &Bins::of(&stale_scene), &ImageStamps::default(), &Spawn(1)).is_none(),
+        plan(&prev, &stale_scene, &Bins::of(&stale_scene), &ImageStamps::default(), &Spawn(1), &mut scratch).is_none(),
         "outline glyphs with stale pen_y must not vote for a scroll shift"
     );
 }
@@ -756,4 +758,95 @@ fn scrolling_animated_image_repaints_mutated_texels_at_unchanged_uvs_and_keeps_s
     assert_eq!(cpu_buf, r5, "frame 5: scrolling after recoloured update must repaint reverted pixels");
     assert_eq!(blit_surface, r5);
     assert_eq!(present_surface, r5);
+}
+
+#[test]
+fn scroll_scratch_reuses_buffers_shrinks_with_hysteresis_and_releases_on_rest() {
+    let size = (256u32, 320u32);
+    let clip = [0.0, 16.0, 256.0, 304.0];
+    let build = |rows: u32, dy: f32| -> Vec<Instance> {
+        (0..rows)
+            .map(|row| Instance {
+                rect: [8.0 + (row % 8) as f32 * 24.0, 32.0 + (row / 8) as f32 * 16.0 + dy, 20.0, 12.0],
+                radii: [2.0; 4],
+                fill: [0.1 + row as f32 * 0.003, 0.3, 0.5, 1.0],
+                params: [0.0, KIND_RECT, 0.0, 0.0],
+                clip,
+                ..Instance::zeroed()
+            })
+            .collect()
+    };
+    let atlas = Atlas::new();
+    let images = ImageAtlas::default();
+    let stamps = ImageStamps::default();
+    let mut scratch = ScrollScratch::default();
+    assert_eq!(scratch.retained_bytes(), 0);
+
+    // 1. Burst scroll populates high-capacity `by_key` and tile arrays.
+    let burst_old = build(240, 0.0);
+    let burst_prev = Prev {
+        bins: Bins::of(&Scene::new(&burst_old, &atlas, &images, size, [0.0; 4])),
+        instances: burst_old,
+        image_hashes: Vec::new(),
+    };
+    let burst_new = build(240, -16.0);
+    let burst_scene = Scene::new(&burst_new, &atlas, &images, size, [0.0; 4]);
+    let burst_bins = Bins::of(&burst_scene);
+    let mut fresh = ScrollScratch::default();
+    let expected_burst =
+        plan(&burst_prev, &burst_scene, &burst_bins, &stamps, &Spawn(1), &mut fresh)
+            .expect("burst scroll shift");
+    let got_burst =
+        plan(&burst_prev, &burst_scene, &burst_bins, &stamps, &Spawn(1), &mut scratch)
+            .expect("reused burst scroll shift");
+    assert_eq!((got_burst.rect, got_burst.dy), (expected_burst.rect, expected_burst.dy));
+    assert_eq!(got_burst.clean, expected_burst.clean);
+    let burst_caps = scratch.capacities();
+    assert!(burst_caps.0 >= 240);
+    assert!(scratch.retained_bytes() > 0);
+
+    // First trim keeps peak from the burst window warm (capacity <= 2 * peak).
+    scratch.trim_unused();
+    assert!(scratch.retained_bytes() > 0);
+
+    // 2. Smaller steady scrolling reuses buffers without growing and matches fresh scratch.
+    let small_old = build(24, 0.0);
+    let small_prev = Prev {
+        bins: Bins::of(&Scene::new(&small_old, &atlas, &images, size, [0.0; 4])),
+        instances: small_old,
+        image_hashes: Vec::new(),
+    };
+    let small_new = build(24, -16.0);
+    let small_scene = Scene::new(&small_new, &atlas, &images, size, [0.0; 4]);
+    let small_bins = Bins::of(&small_scene);
+    let caps_before = scratch.capacities();
+    for _ in 0..3 {
+        let mut fresh_small = ScrollScratch::default();
+        let expected =
+            plan(&small_prev, &small_scene, &small_bins, &stamps, &Spawn(1), &mut fresh_small)
+                .expect("fresh small scroll");
+        let got = plan(&small_prev, &small_scene, &small_bins, &stamps, &Spawn(1), &mut scratch)
+            .expect("reused small scroll");
+        assert_eq!((got.rect, got.dy), (expected.rect, expected.dy));
+        assert_eq!(got.clean, expected.clean);
+    }
+    assert_eq!(scratch.capacities(), caps_before, "steady scrolls must not grow scratch capacity");
+
+    // 3. Active trim after smaller window shrinks `by_key` via 2× hysteresis while staying warm.
+    scratch.trim_unused();
+    let shrunk_caps = scratch.capacities();
+    assert!(shrunk_caps.0 < burst_caps.0, "2× hysteresis must shrink burst by_key slack");
+    assert!(scratch.retained_bytes() > 0);
+
+    // 4. Active trim with zero scroll usage since previous trim drops all buffers to empty.
+    scratch.trim_unused();
+    assert_eq!(scratch.retained_bytes(), 0);
+
+    // 5. Rest release_all drops active buffers immediately to zero bytes.
+    assert!(
+        plan(&small_prev, &small_scene, &small_bins, &stamps, &Spawn(1), &mut scratch).is_some()
+    );
+    assert!(scratch.retained_bytes() > 0);
+    scratch.release_all();
+    assert_eq!(scratch.retained_bytes(), 0);
 }

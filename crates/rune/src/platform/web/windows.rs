@@ -133,6 +133,22 @@ impl WebWindows {
 
     /// Releases every per-window GPU `Renderer` (on GPU loss, fallback to CPU, or teardown) and
     /// hands each live window's glyph/image atlases back to the CPU painter.
+    /// Releases retained CPU painter caches and scratch buffers on every live in-canvas
+    /// window/overlay slot when the browser tab is hidden.
+    pub(super) fn give_back_cpu(&mut self) {
+        let mut resident = std::collections::HashMap::new();
+        let mut dropped_active = false;
+        for slot in self.cpu.iter_mut().flatten() {
+            dropped_active |= slot.painter.give_back(true, &mut resident);
+        }
+        if dropped_active {
+            self.manager.for_each_rt_mut(|rt| {
+                rt.text.atlas.resident_caches.clear();
+                rt.invalidate();
+            });
+        }
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {

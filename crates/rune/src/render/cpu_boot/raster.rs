@@ -16,8 +16,7 @@ mod shapes;
 mod surface;
 mod turn;
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use glyph::Pow;
 use scratch::Scratch;
@@ -44,13 +43,20 @@ use crate::render::{Instance, Kind};
 
 const TILE_PX: usize = (TILE_W * TILE_H) as usize;
 
-/// Paints tiles on exec's threads; backdrop blurs, taken between phases, go on wide's.
-pub(super) fn run(scene: &Scene<'_>, bins: &Bins, target: &mut Target<'_>, tiles: &[u32], exec: &dyn Exec, wide: &dyn Exec) -> Report {
-    run_with_cache(scene, bins, target, tiles, exec, wide, None)
+/// Optional persistent state shared with [`run_with_cache`] across frames.
+#[derive(Default)]
+pub(super) struct RunScratch<'a> {
+    pub cached: Option<&'a LayerCache>,
+    pub blur: Option<&'a mut backdrop::BlurScratch>,
 }
 
-/// Paints tiles on `exec`'s threads, compositing any resident `El::cache()` bitmaps from
-/// `cached` instead of re-rasterizing their inner primitives.
+/// Paints tiles on exec's threads; backdrop blurs, taken between phases, go on wide's.
+pub(super) fn run(scene: &Scene<'_>, bins: &Bins, target: &mut Target<'_>, tiles: &[u32], exec: &dyn Exec, wide: &dyn Exec) -> Report {
+    run_with_cache(scene, bins, target, tiles, exec, wide, RunScratch::default())
+}
+
+/// Paints tiles on `exec`'s threads, compositing any resident `El::cache()` bitmaps and reusing
+/// persistent backdrop-blur scratch when provided in `ctx`.
 pub(super) fn run_with_cache(
     scene: &Scene<'_>,
     bins: &Bins,
@@ -58,24 +64,32 @@ pub(super) fn run_with_cache(
     tiles: &[u32],
     exec: &dyn Exec,
     wide: &dyn Exec,
-    cached: Option<&LayerCache>,
+    ctx: RunScratch<'_>,
 ) -> Report {
+    let RunScratch { cached, blur } = ctx;
     let surface = Surface { base: target.pixels.as_mut_ptr(), len: target.pixels.len(), stride: target.stride };
     let clear = scene.clear.map(|c| c.clamp(0.0, 1.0) * 255.0);
     let clear = [q(clear[2]), q(clear[1]), q(clear[0]), q(clear[3])];
     let mut report = Report { threads: exec.threads(), ..Report::default() };
     if tiles.is_empty() { return report; }
     let turned = turn::prerender(scene, bins, tiles, exec, wide);
-    // Each record's blur, or None when no tile painted this frame shows it.
-    let mut blurred: Vec<Option<backdrop::Blurred>> = Vec::with_capacity(bins.blurs.len());
+    let mut local_blur = backdrop::BlurScratch::default();
+    let blur = blur.unwrap_or(&mut local_blur);
+    if !bins.blurs.is_empty() {
+        blur.begin_frame();
+    }
     // A backdrop blur splits the frame: what's under it is painted everywhere first.
     let mut from = 0;
     let scratch_pool = exec.scratch_pool();
     for phase in 0..=bins.blurs.len() {
         let until = bins.blurs.get(phase).map_or(u32::MAX, |(n, _)| *n);
         let next = AtomicUsize::new(0);
-        let done = &blurred;
-        let sums = Mutex::new(Report::default());
+        let done = blur.results();
+        let sum_span_px = AtomicU64::new(0);
+        let sum_shaded_px = AtomicU64::new(0);
+        let sum_glyph_px = AtomicU64::new(0);
+        let sum_cleared = AtomicUsize::new(0);
+        let sum_slowest_tile_ns = AtomicU64::new(0);
         let worker = |slot: usize| {
             let mut stats = Report::default();
             {
@@ -139,20 +153,18 @@ pub(super) fn run_with_cache(
                 scratch.breaks = breaks;
                 scratch.segs = segs;
             }
-            let mut s = sums.lock().unwrap_or_else(|e| e.into_inner());
-            s.span_px += stats.span_px;
-            s.shaded_px += stats.shaded_px;
-            s.glyph_px += stats.glyph_px;
-            s.cleared += stats.cleared;
-            s.slowest_tile_ns = s.slowest_tile_ns.max(stats.slowest_tile_ns);
+            sum_span_px.fetch_add(stats.span_px, Ordering::Relaxed);
+            sum_shaded_px.fetch_add(stats.shaded_px, Ordering::Relaxed);
+            sum_glyph_px.fetch_add(stats.glyph_px, Ordering::Relaxed);
+            sum_cleared.fetch_add(stats.cleared, Ordering::Relaxed);
+            sum_slowest_tile_ns.fetch_max(stats.slowest_tile_ns, Ordering::Relaxed);
         };
         exec.run_indexed(&worker);
-        let s = sums.into_inner().unwrap_or_else(|e| e.into_inner());
-        report.span_px += s.span_px;
-        report.shaded_px += s.shaded_px;
-        report.glyph_px += s.glyph_px;
-        report.cleared += s.cleared;
-        report.slowest_tile_ns = report.slowest_tile_ns.max(s.slowest_tile_ns);
+        report.span_px += sum_span_px.into_inner();
+        report.shaded_px += sum_shaded_px.into_inner();
+        report.glyph_px += sum_glyph_px.into_inner();
+        report.cleared += sum_cleared.into_inner();
+        report.slowest_tile_ns = report.slowest_tile_ns.max(sum_slowest_tile_ns.into_inner());
         if let Some((n, rec)) = bins.blurs.get(phase) {
             let px: &[u8] = &*target.pixels;
             let stride = target.stride;
@@ -162,13 +174,18 @@ pub(super) fn run_with_cache(
                 ((tx * TILE_W) as i32) < b[2] && (((tx + 1) * TILE_W) as i32) > b[0] && ((ty * TILE_H) as i32) < b[3] && (((ty + 1) * TILE_H) as i32) > b[1]
             });
             let began = crate::time::now();
-            blurred.push(shown.then(|| backdrop::blur(rec, scene.size, wide, |x, y| {
-                let at = y as usize * stride + x as usize * 4;
-                [px[at + 2] as f32 / 255.0, px[at + 1] as f32 / 255.0, px[at] as f32 / 255.0, px[at + 3] as f32 / 255.0]
-            })));
+            if shown {
+                blur.compute(phase, rec, scene.size, wide, |x, y| {
+                    let at = y as usize * stride + x as usize * 4;
+                    [px[at + 2] as f32 / 255.0, px[at + 1] as f32 / 255.0, px[at] as f32 / 255.0, px[at + 3] as f32 / 255.0]
+                });
+            }
             report.blur_ns += super::ns(began.elapsed());
         }
         from = until;
+    }
+    if !bins.blurs.is_empty() {
+        blur.end_frame();
     }
     report
 }
@@ -199,7 +216,7 @@ struct Painter<'p, 's> {
     breaks: Vec<u32>,
     segs: Vec<Segment>,
     /// The blurs of the frame's backdrop blur records painted so far, in order.
-    blurred: &'p [Option<backdrop::Blurred>],
+    blurred: &'p [backdrop::BlurredSlot],
     /// Each turned layer's upright contents, by plan (`turn::prerender`).
     turned: &'p [Option<turn::Turned>],
     /// Retained offscreen bitmaps for `El::cache()` layers (`cache::LayerCache`).
@@ -429,7 +446,7 @@ impl Painter<'_, '_> {
     /// A `KIND_BACKDROP_BLUR`'s composite, from the blur painted before it.
     fn backdrop(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(at) = self.bins.blurs.iter().position(|(n, _)| *n == self.n) else { return };
-        let Some(Some(b)) = self.blurred.get(at) else { return };
+        let Some(b) = self.blurred.get(at).and_then(backdrop::BlurredSlot::get) else { return };
         let filter = (i.params[2] == crate::render::BACKDROP_FILTER_PARAM)
             .then(|| self.scene.backdrop_filter_at(self.n))
             .flatten();

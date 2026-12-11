@@ -563,7 +563,8 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
     assert_eq!(painter.next.capacity(), 0);
     assert_eq!(painter.each.capacity(), 0);
     assert_eq!(painter.dirty.capacity(), 0);
-    assert_eq!(painter.dirty_rects.capacity(), 0);
+    assert!(painter.dirty_rects.is_empty());
+    assert_eq!(painter.rect_scratch.capacity(), 0);
     assert_eq!(painter.changed.capacity(), 0);
     assert_eq!(painter.marked.capacity(), 0);
     assert_eq!(painter.spare_bins.bounds.capacity(), 0);
@@ -591,4 +592,138 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
     let restored = painter.paint(&scene3, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
     assert_eq!(restored.dirty_tiles, tiles);
     assert_eq!(buf, full_frame(&f3, size));
+}
+
+#[test]
+fn cpu_painter_reuses_layer_scroll_blur_recolour_and_fill_scratch_and_reclaims_on_trim_and_rest() {
+    use crate::FontSmoothing;
+    use crate::render::LayerSpec;
+    use crate::text::TextSystem;
+    use crate::tok::TextStyle;
+
+    let size = (384u32, 320u32); // 6x10 = 60 tiles
+    // Keep scroll clip strictly disjoint from the blur at x = 264 (sigma = 6 -> 21 px reach down to x = 243).
+    let clip = [0.0, 0.0, 192.0, 320.0];
+    let images = ImageAtlas::default();
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    super::super::attach_text(&mut text.atlas);
+
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let mut resident = std::collections::HashMap::new();
+
+    // 1. Fill glyph masks through CpuPainter::fill_masks -> populates fill_scratch.
+    text.begin_frame();
+    let style = TextStyle::new(14.0, 400.0);
+    let layout = text.layout_rich("Steady CPU scratch reuse", &[], style, 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    let fill_rep = painter.fill_masks(&mut text.atlas);
+    assert!(fill_rep.masks > 0);
+    assert!(painter.fill_scratch.get_mut().unwrap().retained_bytes() > 0);
+    // Calling fill_masks with no pending fills is a zero-work early-out.
+    assert_eq!(painter.fill_masks(&mut text.atlas).masks, 0);
+
+    // 2. Scene combining nested Show::Render translucent layers, scrollable rows, and cascading
+    // backdrop blurs exercises worker_scratch, scroll_scratch, blur_scratch, and flats reuse.
+    let make_scene = |scroll_y: f32, badge_fill: [f32; 4]| -> Vec<Instance> {
+        let mut out = vec![rect([0.0, 0.0, 384.0, 320.0], [0.12, 0.14, 0.18, 1.0])];
+        for row in 0..24 {
+            let y = row as f32 * 24.0 + scroll_y;
+            let shade = [0.12 + row as f32 * 0.035, 0.20 + (row % 5) as f32 * 0.14, 0.90 - row as f32 * 0.03, 1.0];
+            out.push(rect_clipped([8.0, y, 160.0, 16.0], shade, clip));
+        }
+        // Nested Show::Render translucent layers (depth 2).
+        out.push(Instance::begin_layer([260.0, 12.0, 112.0, 56.0], NO_CLIP, LayerSpec { opacity: 0.75, ..LayerSpec::default() }));
+        out.push(rect([264.0, 16.0, 104.0, 48.0], [0.25, 0.45, 0.85, 1.0]));
+        out.push(Instance::begin_layer([272.0, 20.0, 88.0, 36.0], NO_CLIP, LayerSpec { opacity: 0.6, ..LayerSpec::default() }));
+        out.push(rect([276.0, 24.0, 80.0, 28.0], badge_fill));
+        out.push(Instance::end_layer());
+        out.push(Instance::end_layer());
+        // Static backdrop + overlapping frosted blur panels.
+        for x in (256..384).step_by(8) {
+            let fill = if (x / 8) % 2 == 0 { [0.92, 0.82, 0.12, 1.0] } else { [0.14, 0.20, 0.82, 1.0] };
+            out.push(rect([x as f32, 80.0, 8.0, 120.0], fill));
+        }
+        out.push(blur([264.0, 96.0, 56.0, 80.0], 6.0, 0.90));
+        out.push(blur([312.0, 96.0, 56.0, 80.0], 6.0, 0.88));
+        out
+    };
+
+    // Frame 0: initial paint populates worker scratch (including layer tiles) and blur scratch.
+    let f0 = make_scene(0.0, [0.95, 0.35, 0.15, 1.0]);
+    painter
+        .paint(&Scene::new(&f0, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("frame 0");
+    assert_eq!(buf, full_frame(&f0, size));
+    assert!(painter.blur_scratch.retained_bytes() > 0);
+
+    // Frame 1 & 2: scroll shifts populate and reuse scroll_scratch with bit-exact pixels.
+    for sy in [-32.0f32, -64.0] {
+        let fs = make_scene(sy, [0.95, 0.35, 0.15, 1.0]);
+        let painted = painter
+            .paint(&Scene::new(&fs, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+            .expect("scroll frame");
+        assert!(painted.scrolled.is_some(), "expected scroll shift at sy={sy}");
+        assert_eq!(buf, full_frame(&fs, size), "scrolled frame drifted at sy={sy}");
+    }
+    assert!(painter.scroll_scratch.retained_bytes() > 0);
+
+    // Frame 3: recoloured fast path updates badge inside a Show::Render layer, reusing `flats` in
+    // `damage::rehash` and keeping pixels identical to full_frame.
+    let f_recol = make_scene(-64.0, [0.15, 0.95, 0.35, 1.0]);
+    let p_recol = painter
+        .paint(&Scene::new(&f_recol, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("recoloured frame");
+    assert_eq!(p_recol.report.binned, 0, "expected recoloured() fast path");
+    assert_eq!(buf, full_frame(&f_recol, size));
+
+    // 3. Periodic active trim: first tick closes the active window; second tick with no scroll,
+    // blur, or fill activity reclaims all three auxiliary scratch pools cleanly to 0 bytes.
+    painter.trim_unused(&mut resident);
+    painter.trim_unused(&mut resident);
+    assert_eq!(painter.scroll_scratch.retained_bytes(), 0);
+    assert_eq!(painter.blur_scratch.retained_bytes(), 0);
+    assert_eq!(painter.fill_scratch.get_mut().unwrap().retained_bytes(), 0);
+
+    // Re-populate scroll and blur scratch, then verify rest `give_back(false)` and `give_back(true)`
+    // release every transient scratch allocation cleanly to 0 bytes.
+    let f_next = make_scene(-96.0, [0.15, 0.95, 0.35, 1.0]);
+    painter
+        .paint(&Scene::new(&f_next, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("post-trim scroll frame");
+    assert_eq!(buf, full_frame(&f_next, size));
+    assert!(painter.scroll_scratch.retained_bytes() > 0);
+
+    painter.give_back(false, &mut resident);
+    assert_eq!(painter.scroll_scratch.retained_bytes(), 0);
+    assert_eq!(painter.blur_scratch.retained_bytes(), 0);
+    assert_eq!(painter.fill_scratch.get_mut().unwrap().retained_bytes(), 0);
+    assert_eq!(painter.dirty.capacity(), 0);
+    assert_eq!(painter.rect_scratch.capacity(), 0);
+    assert_eq!(painter.changed.capacity(), 0);
+    assert_eq!(painter.marked.capacity(), 0);
+    assert_eq!(painter.flats.capacity(), 0);
+    assert_eq!(painter.redo.capacity(), 0);
+    assert_eq!(painter.next.capacity(), 0);
+
+    // Frame after rest still paints bit-for-bit identically; dirtying under the blur repopulates
+    // blur_scratch so we can verify forget() (used when hiding overlays) releases it immediately.
+    let mut f_wake = make_scene(-128.0, [0.90, 0.20, 0.70, 1.0]);
+    let blur_insert = f_wake.len() - 2;
+    f_wake.insert(blur_insert, rect([272.0, 104.0, 16.0, 16.0], [0.95, 0.10, 0.85, 1.0]));
+    painter
+        .paint(&Scene::new(&f_wake, &text.atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("post-rest wake frame");
+    assert_eq!(buf, full_frame(&f_wake, size));
+    assert!(painter.blur_scratch.retained_bytes() > 0);
+    painter.forget();
+    assert_eq!(painter.blur_scratch.retained_bytes(), 0);
+
+    painter.give_back(true, &mut resident);
+    assert_eq!(painter.scratch_stats().retained_bytes, 0);
+    assert_eq!(painter.scroll_scratch.retained_bytes(), 0);
+    assert_eq!(painter.blur_scratch.retained_bytes(), 0);
+    assert_eq!(painter.fill_scratch.get_mut().unwrap().retained_bytes(), 0);
 }
