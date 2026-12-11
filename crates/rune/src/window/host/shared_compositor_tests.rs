@@ -318,7 +318,8 @@ fn shared_window_compositor_renders_effect_slots_and_reports_frame_window_key() 
         *prim_rec.sites.lock().unwrap(),
         vec![(TERM_MARK, [1.0, 2.0, 3.0, 1.0]), (TERM_MARK, [7.0, 2.0, 3.0, 1.0])],
     );
-    assert_eq!(prim_rec.device_keys.lock().unwrap()[0], prim_rec.device_keys.lock().unwrap()[1]);
+    let keys = prim_rec.device_keys.lock().unwrap();
+    assert_eq!(keys[0], keys[1]);
 }
 
 #[test]
