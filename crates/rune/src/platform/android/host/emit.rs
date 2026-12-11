@@ -186,6 +186,10 @@ pub(super) fn dispatch_with_target(
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
+    #[cfg(feature = "media")]
+    if matches!(event, Event::Stopped) {
+        crate::video::android_bridge::pause_all_android_players();
+    }
     let is_suspend = matches!(
         event,
         Event::Paused

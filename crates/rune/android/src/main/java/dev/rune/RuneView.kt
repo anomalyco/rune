@@ -255,6 +255,7 @@ open class RuneView @JvmOverloads constructor(
 
     init {
         System.loadLibrary(libName)
+        RuneMediaPlayer.init(context)
         clipboard = RuneClipboard.getOrCreate(context)
         credentials = RuneCredentials.getOrCreate(context)
         selectionOverlay = RuneSelectionOverlay(

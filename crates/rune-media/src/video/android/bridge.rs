@@ -1,0 +1,197 @@
+//! Cross-crate bridge between `rune-media`'s Android playback backend and `crates/rune`'s JNI
+//! host (`dev.rune.RuneMediaPlayer`).
+//!
+//! Keeping the JNI implementation in `crates/rune` (which already carries `jni-sys`) keeps
+//! `rune-media` free of JNI dependencies while letting Android apps play video and audio through
+//! hardware `MediaCodec` + `MediaExtractor` + `AudioTrack`, pause cleanly on `Activity.onStop`,
+//! and deterministically release codec instances on `Drop` or `Activity.onDestroy`.
+
+use super::super::MediaStream;
+#[cfg(target_os = "android")]
+use super::super::Shared;
+#[cfg(target_os = "android")]
+use crate::lock::lock;
+pub use super::yuv::{
+    check_plane_bounds, color_info_from_media_format, validate_frame_dimensions,
+};
+use crate::native_surface::ColorInfo;
+#[cfg(target_os = "android")]
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+#[cfg(not(target_os = "android"))]
+use std::sync::Arc;
+
+/// Decoded video frame payload delivered across the Android JNI boundary.
+#[derive(Clone, Debug)]
+pub enum AndroidFramePixels {
+    /// Separate `YUV_420_888` plane byte arrays and strides from Android's `ImageReader`.
+    Yuv420 {
+        y: Vec<u8>,
+        y_row_stride: usize,
+        u: Vec<u8>,
+        u_row_stride: usize,
+        u_pixel_stride: usize,
+        v: Vec<u8>,
+        v_row_stride: usize,
+        v_pixel_stride: usize,
+    },
+    /// Packed `RGBA_8888` pixel buffer with explicit row stride.
+    Rgba8 {
+        data: Vec<u8>,
+        row_stride: usize,
+    },
+}
+
+/// One decoded video frame transferred from Android `MediaCodec` to Rune.
+#[derive(Clone, Debug)]
+pub struct AndroidDecodedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub rotation_degrees: i32,
+    pub pts_us: i64,
+    pub color: ColorInfo,
+    pub full_range: bool,
+    pub pixels: AndroidFramePixels,
+}
+
+/// Snapshot of a live Android `RuneMediaPlayer` session's playback state.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AndroidSessionStatus {
+    pub ready: bool,
+    pub ended: bool,
+    pub seeking: bool,
+    pub error: Option<String>,
+    pub duration_us: i64,
+    pub position_us: i64,
+    pub width: u32,
+    pub height: u32,
+    pub rotation_degrees: i32,
+    pub fps: f32,
+    pub has_audio: bool,
+}
+
+/// Resolved media source handed to the Android JNI player bridge.
+#[derive(Clone, Debug)]
+pub enum AndroidSourceSpec {
+    FilePath(String),
+    Uri(String),
+    Stream(MediaStream),
+}
+
+/// Configuration passed when opening a live Android `MediaExtractor` + `MediaCodec` + `AudioTrack`
+/// player session.
+#[derive(Clone)]
+pub struct AndroidOpenSpec {
+    pub source: AndroidSourceSpec,
+    pub headers: Vec<(String, String)>,
+    pub video_enabled: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// Handle to one live Android playback session.
+///
+/// Implementations must stop the background decode thread and release `MediaCodec`,
+/// `MediaExtractor`, `AudioTrack`, and `ImageReader` deterministically in [`close`](Self::close)
+/// and `Drop`.
+pub trait AndroidPlayerSession: Send + Sync {
+    fn status(&self) -> AndroidSessionStatus;
+    fn set_rate(&self, rate: f32);
+    fn set_volume(&self, volume: f32);
+    fn set_muted(&self, muted: bool);
+    fn seek_to(&self, position_us: i64, exact: bool);
+    fn restart(&self, rate: f32);
+    fn take_frame(&self) -> Option<AndroidDecodedFrame>;
+    fn pause_for_background(&self);
+    fn close(&self);
+}
+
+/// Factory registered by `crates/rune`'s Android host during `nativeInit` / `JNI_OnLoad`.
+pub trait AndroidPlayerFactory: Send + Sync {
+    fn open(&self, spec: AndroidOpenSpec) -> Result<Box<dyn AndroidPlayerSession>, String>;
+    fn probe_metadata(
+        &self,
+        spec: &AndroidSourceSpec,
+        headers: &[(String, String)],
+        video_enabled: bool,
+    ) -> Result<AndroidSessionStatus, String>;
+    fn decode_still(
+        &self,
+        spec: &AndroidSourceSpec,
+        headers: &[(String, String)],
+        at_us: i64,
+    ) -> Result<AndroidDecodedFrame, String>;
+}
+
+#[cfg(target_os = "android")]
+static FACTORY: OnceLock<Arc<dyn AndroidPlayerFactory>> = OnceLock::new();
+
+#[cfg(target_os = "android")]
+static ACTIVE_PLAYERS: Mutex<Vec<Weak<Shared>>> = Mutex::new(Vec::new());
+
+/// Installs the process-wide Android JNI media player factory (first install wins).
+#[cfg(target_os = "android")]
+pub fn install_android_player_factory(factory: Arc<dyn AndroidPlayerFactory>) {
+    if FACTORY.set(factory).is_err() {
+        // Already installed during an earlier view attachment; keep the live factory.
+    }
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn factory() -> Result<&'static Arc<dyn AndroidPlayerFactory>, String> {
+    FACTORY.get().ok_or_else(|| "Android media playback bridge is not initialized".to_owned())
+}
+
+#[cfg(target_os = "android")]
+pub(super) fn register_player(shared: &Arc<Shared>) {
+    let mut list = lock(&ACTIVE_PLAYERS);
+    list.retain(|w| w.strong_count() > 0);
+    if !list.iter().any(|w| std::ptr::eq(w.as_ptr(), Arc::as_ptr(shared))) {
+        list.push(Arc::downgrade(shared));
+    }
+}
+
+#[cfg(target_os = "android")]
+fn live_players() -> Vec<Arc<Shared>> {
+    let mut list = lock(&ACTIVE_PLAYERS);
+    list.retain(|w| w.strong_count() > 0);
+    list.iter().filter_map(Weak::upgrade).collect()
+}
+
+/// Pauses every active Android [`Player`](super::super::Player) when the hosting `Activity`
+/// enters `onStop`, releasing audio focus and halting decode work in the background.
+#[cfg(target_os = "android")]
+pub fn pause_all_android_players() {
+    for shared in live_players() {
+        let should_pause = {
+            let mut ctl = lock(&shared.ctl);
+            if ctl.playing() {
+                super::super::phases::step(&mut ctl, super::super::phases::Event::Pause);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(session) = lock(&shared.native).session.as_ref() {
+            session.pause_for_background();
+        }
+        if should_pause {
+            shared.settle(true);
+        }
+    }
+}
+
+/// Deterministically closes and releases all active Android media sessions (invoked when the
+/// hosting `Activity` is permanently destroyed).
+#[cfg(target_os = "android")]
+pub fn release_all_android_players() {
+    for shared in live_players() {
+        let session = lock(&shared.native).session.take();
+        if let Some(session) = session {
+            session.close();
+        }
+        let mut ctl = lock(&shared.ctl);
+        super::super::phases::step(&mut ctl, super::super::phases::Event::Release);
+    }
+    lock(&ACTIVE_PLAYERS).clear();
+}

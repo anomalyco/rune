@@ -7,11 +7,11 @@
 //! [`Player`](super::Player) or image generator.
 
 use super::MediaSource;
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android", test))]
 use super::Meta;
 use rune_image::ColorGamut;
 
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android")))]
 pub(super) const UNSUPPORTED: &str = "media probing isn't supported on this platform yet";
 
 /// Container metadata returned by [`MediaInfo::probe`] (and [`probe_media`]) without creating a
@@ -77,7 +77,7 @@ impl MediaInfo {
         probe_with_headers(&source, &[])
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test))]
+    #[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android", test))]
     pub(super) fn from_meta(meta: Meta, gamut: ColorGamut) -> Self {
         Self {
             duration: normalize_duration(meta.duration),
@@ -112,19 +112,23 @@ pub(super) fn probe_with_headers(source: &MediaSource, headers: &[(String, Strin
     {
         super::windows::probe_info(source, headers)
     }
-    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows")))]
+    #[cfg(target_os = "android")]
+    {
+        super::android::probe_info(source, headers)
+    }
+    #[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android")))]
     {
         let _ = (source, headers);
         Err(UNSUPPORTED.into())
     }
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android", test))]
 fn normalize_duration(seconds: f64) -> Option<f64> {
     (seconds.is_finite() && seconds > 0.0).then_some(seconds)
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", test))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "android", test))]
 fn normalize_frame_duration(seconds: Option<f64>) -> Option<f64> {
     seconds.filter(|s| s.is_finite() && *s > 0.0)
 }

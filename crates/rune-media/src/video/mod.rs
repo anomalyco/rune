@@ -32,12 +32,21 @@
 //! install `gstreamer1.0` and `gst-plugins-base`/`good`/`bad`/`libav` at runtime for codec
 //! support. Missing runtime libraries fail cleanly with [`PlayerState::Failed`].
 //!
+//! On Android, `MediaExtractor` + hardware `MediaCodec` + `ImageReader` (`YUV_420_888`) decode
+//! video frames into [`NativeSurface`] and `AudioTrack` plays audio (`android`), bridged through
+//! `dev.rune.RuneMediaPlayer`.
+//!
 //! On the web, with `web-video`, the browser handles decoding and audio output, and a detached
 //! `<video>` feeds decoded pictures to the GPU. Same-origin or CORS-enabled URLs are supported;
 //! custom headers are not, and audible playback typically needs a user gesture.
 //!
 //! Other platforms report [`PlayerState::Failed`] and draw a neutral placeholder for video.
 
+#[cfg(any(target_os = "android", test))]
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod android;
+#[cfg(target_os = "android")]
+use self::android as backend;
 mod control;
 #[cfg(all(target_os = "macos", feature = "macos-media", feature = "ogg-audio"))]
 mod foreign;
@@ -68,9 +77,9 @@ mod thumbnails;
 mod turn;
 #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
 mod virtual_plan;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 mod unsupported;
-#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
 use unsupported as backend;
 mod waker;
 #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
@@ -108,6 +117,9 @@ pub use thumbnails::ThumbnailPrecision;
 pub use thumbnails::ThumbnailRequest;
 pub use thumbnails::Thumbnails;
 pub(crate) use waker::WakerSlot;
+#[cfg(target_os = "android")]
+#[doc(hidden)]
+pub use self::android::bridge as android_bridge;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use self::windows::{LayerStatus, LayerSurface};
@@ -146,7 +158,8 @@ pub(crate) struct VirtualFrameRequest {
     not(any(
         all(target_os = "macos", feature = "macos-media"),
         target_os = "windows",
-        target_os = "linux"
+        target_os = "linux",
+        target_os = "android"
     )),
     allow(dead_code)
 )]

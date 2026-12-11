@@ -1,0 +1,1379 @@
+package dev.rune
+
+import android.content.Context
+import android.graphics.ImageFormat
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.Image
+import android.media.ImageReader
+import android.media.MediaCodec
+import android.media.MediaDataSource
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.PlaybackParams
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import java.io.File
+import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+/**
+ * Android hardware-accelerated video and audio player built on [MediaExtractor], [MediaCodec],
+ * [ImageReader] (`YUV_420_888`), and [AudioTrack] (API 26+, AndroidX-free).
+ *
+ * Enforces strict frame-dimension and buffer bounds before configuring [MediaCodec] or
+ * [ImageReader], manages [AudioManager] focus, supports `file://`, local paths, `content://`,
+ * `http(s)://`, and in-memory [MediaDataSource] streams, and deterministically stops the decode
+ * worker and releases all hardware codec/audio/extractor handles on [close].
+ */
+class RuneMediaPlayer private constructor(
+    private val sourceKind: Int,
+    private val source: String,
+    private val headers: Map<String, String>,
+    private val streamHandle: Long,
+    private val videoEnabled: Boolean,
+    initialMuted: Boolean,
+    initialVolume: Float,
+    private val wakeHandle: Long,
+) {
+    private val stateLock = ReentrantLock()
+    private val stateChanged = stateLock.newCondition()
+    private val closed = AtomicBoolean(false)
+    private val resourceLock = Any()
+    private val resourcesReleased = AtomicBoolean(false)
+
+    private var activeExtractor: MediaExtractor? = null
+    private var activePfd: ParcelFileDescriptor? = null
+    private var activeDataSource: NativeStreamDataSource? = null
+    private var activeVideoCodec: MediaCodec? = null
+    private var activeAudioCodec: MediaCodec? = null
+    private var activeImageReader: ImageReader? = null
+    private var activeAudioTrack: AudioTrack? = null
+
+    @Volatile private var ready = false
+    @Volatile private var ended = false
+    @Volatile private var seeking = false
+    @Volatile private var errorMessage: String? = null
+    @Volatile private var durationUs: Long = 0L
+    @Volatile private var positionUs: Long = 0L
+    @Volatile private var videoWidth: Int = 0
+    @Volatile private var videoHeight: Int = 0
+    @Volatile private var rotationDegrees: Int = 0
+    @Volatile private var fps: Float = 0f
+    @Volatile private var hasAudioTrack = false
+    @Volatile private var colorStandard: Int = 1 // COLOR_STANDARD_BT709
+    @Volatile private var colorRange: Int = 2 // COLOR_RANGE_LIMITED
+    @Volatile private var colorTransfer: Int = 3 // COLOR_TRANSFER_SDR_VIDEO
+
+    @Volatile private var targetRate: Float = 0f
+    @Volatile private var muted: Boolean = initialMuted
+    @Volatile private var volume: Float = initialVolume.coerceIn(0f, 1f)
+    @Volatile private var duckFactor: Float = 1f
+    @Volatile private var pendingSeekUs: Long = -1L
+    @Volatile private var pendingSeekExact: Boolean = true
+    @Volatile private var pendingRestart: Boolean = false
+    @Volatile private var audioDirty: Boolean = true
+    @Volatile private var latestFrame: Array<Any>? = null
+
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var hasAudioFocus = false
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> {
+                stateLock.withLock {
+                    targetRate = 0f
+                    stateChanged.signalAll()
+                }
+                notifyNative()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                stateLock.withLock {
+                    duckFactor = 0.2f
+                    audioDirty = true
+                    stateChanged.signalAll()
+                }
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                stateLock.withLock {
+                    duckFactor = 1f
+                    audioDirty = true
+                    stateChanged.signalAll()
+                }
+            }
+        }
+    }
+
+    private val workerThread: Thread = Thread(
+        { runWorker() },
+        "rune-media-player",
+    ).apply {
+        isDaemon = true
+        start()
+    }
+
+    fun getStatusLongs(): LongArray {
+        var flags = 0L
+        if (ready) flags = flags or FLAG_READY
+        if (ended) flags = flags or FLAG_ENDED
+        if (seeking) flags = flags or FLAG_SEEKING
+        if (hasAudioTrack) flags = flags or FLAG_HAS_AUDIO
+        if (errorMessage != null) flags = flags or FLAG_HAS_ERROR
+        return longArrayOf(
+            flags,
+            durationUs,
+            positionUs,
+            videoWidth.toLong(),
+            videoHeight.toLong(),
+            rotationDegrees.toLong(),
+            fps.toRawBits().toLong() and 0xFFFF_FFFFL,
+        )
+    }
+
+    fun getError(): String? = errorMessage
+
+    fun setRate(rate: Float) {
+        val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 0f
+        stateLock.withLock {
+            if (closed.get()) return
+            targetRate = clean
+            if (clean > 0f && ended) {
+                ended = false
+                pendingSeekUs = 0L
+                pendingSeekExact = true
+                seeking = true
+            }
+            audioDirty = true
+            stateChanged.signalAll()
+        }
+    }
+
+    fun setVolume(value: Float) {
+        val clean = if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+        stateLock.withLock {
+            if (closed.get()) return
+            volume = clean
+            audioDirty = true
+            stateChanged.signalAll()
+        }
+    }
+
+    fun setMuted(value: Boolean) {
+        stateLock.withLock {
+            if (closed.get()) return
+            muted = value
+            audioDirty = true
+            stateChanged.signalAll()
+        }
+    }
+
+    fun seekTo(targetUs: Long, exact: Boolean) {
+        val clamped = targetUs.coerceAtLeast(0L)
+        stateLock.withLock {
+            if (closed.get()) return
+            pendingSeekUs = clamped
+            pendingSeekExact = exact
+            ended = false
+            seeking = true
+            positionUs = clamped
+            stateChanged.signalAll()
+        }
+    }
+
+    fun restart(rate: Float) {
+        val clean = if (rate.isFinite() && rate > 0f) rate.coerceIn(0.01f, 64f) else 1f
+        stateLock.withLock {
+            if (closed.get()) return
+            pendingRestart = true
+            pendingSeekUs = 0L
+            pendingSeekExact = true
+            targetRate = clean
+            ended = false
+            seeking = true
+            positionUs = 0L
+            audioDirty = true
+            stateChanged.signalAll()
+        }
+    }
+
+    fun pauseForBackground() {
+        stateLock.withLock {
+            if (closed.get()) return
+            targetRate = 0f
+            audioDirty = true
+            stateChanged.signalAll()
+        }
+    }
+
+    fun takeFrame(): Array<Any>? {
+        return stateLock.withLock {
+            val f = latestFrame
+            latestFrame = null
+            f
+        }
+    }
+
+    fun close() {
+        if (!closed.compareAndSet(false, true)) {
+            return
+        }
+        stateLock.withLock {
+            latestFrame = null
+            targetRate = 0f
+            stateChanged.signalAll()
+        }
+        workerThread.interrupt()
+        if (Thread.currentThread() !== workerThread) {
+            try {
+                workerThread.join(1500L)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        // Always release MediaCodec, MediaExtractor, AudioTrack, and ImageReader cleanly even if
+        // workerThread.join(1500L) timed out or was interrupted; resourceLock + resourcesReleased
+        // guarantees neither close() nor an exiting worker ever double-releases a handle.
+        releaseResources()
+    }
+
+    private fun isClosedOrReleased(): Boolean =
+        synchronized(resourceLock) { closed.get() || resourcesReleased.get() }
+
+    private fun registerOpenedExtractor(opened: OpenedExtractor): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeExtractor = opened.extractor
+                activePfd = opened.pfd
+                activeDataSource = opened.dataSource
+                true
+            }
+        }
+        if (!accepted) {
+            try { opened.extractor.release() } catch (_: Throwable) {}
+            try { opened.pfd?.close() } catch (_: Throwable) {}
+            try { opened.dataSource?.close() } catch (_: Throwable) {}
+        }
+        return accepted
+    }
+
+    private fun registerImageReader(reader: ImageReader): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeImageReader = reader
+                true
+            }
+        }
+        if (!accepted) {
+            try { reader.close() } catch (_: Throwable) {}
+        }
+        return accepted
+    }
+
+    private fun registerVideoCodec(codec: MediaCodec): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeVideoCodec = codec
+                true
+            }
+        }
+        if (!accepted) {
+            safeReleaseCodec(codec)
+        }
+        return accepted
+    }
+
+    private fun registerAudioCodec(codec: MediaCodec): Boolean {
+        val accepted = synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                false
+            } else {
+                activeAudioCodec = codec
+                true
+            }
+        }
+        if (!accepted) {
+            safeReleaseCodec(codec)
+        }
+        return accepted
+    }
+
+    private fun replaceAudioTrack(next: AudioTrack?): AudioTrack? {
+        var previous: AudioTrack? = null
+        var rejected = false
+        synchronized(resourceLock) {
+            if (resourcesReleased.get() || closed.get()) {
+                rejected = true
+            } else {
+                previous = activeAudioTrack
+                activeAudioTrack = next
+            }
+        }
+        safeReleaseAudioTrack(previous)
+        if (rejected) {
+            safeReleaseAudioTrack(next)
+            return null
+        }
+        return next
+    }
+
+    private fun releaseResources() {
+        val vCodec: MediaCodec?
+        val aCodec: MediaCodec?
+        val track: AudioTrack?
+        val reader: ImageReader?
+        val ext: MediaExtractor?
+        val fd: ParcelFileDescriptor?
+        val ds: NativeStreamDataSource?
+        synchronized(resourceLock) {
+            if (!resourcesReleased.compareAndSet(false, true)) {
+                return
+            }
+            vCodec = activeVideoCodec
+            activeVideoCodec = null
+            aCodec = activeAudioCodec
+            activeAudioCodec = null
+            track = activeAudioTrack
+            activeAudioTrack = null
+            reader = activeImageReader
+            activeImageReader = null
+            ext = activeExtractor
+            activeExtractor = null
+            fd = activePfd
+            activePfd = null
+            ds = activeDataSource
+            activeDataSource = null
+        }
+        abandonAudioFocus()
+        safeReleaseCodec(vCodec)
+        safeReleaseCodec(aCodec)
+        safeReleaseAudioTrack(track)
+        try { reader?.close() } catch (_: Throwable) {}
+        try { ext?.release() } catch (_: Throwable) {}
+        try { fd?.close() } catch (_: Throwable) {}
+        try { ds?.close() } catch (_: Throwable) {}
+    }
+
+    private fun notifyNative() {
+        if (!closed.get() && wakeHandle != 0L) {
+            try {
+                nativeOnEvent(wakeHandle)
+            } catch (_: Throwable) {
+                // Native host may already be detaching.
+            }
+        }
+    }
+
+    private fun effectiveGain(): Float = if (muted) 0f else (volume * duckFactor).coerceIn(0f, 1f)
+
+    private fun requestAudioFocusIfNeeded() {
+        if (closed.get() || resourcesReleased.get() || !hasAudioTrack || muted) return
+        val ctx = appContext ?: return
+        val am = synchronized(resourceLock) {
+            if (hasAudioFocus || closed.get() || resourcesReleased.get()) return
+            audioManager ?: (ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager)?.also {
+                audioManager = it
+            }
+        } ?: return
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+            .setAudioAttributes(attrs)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(focusListener)
+            .build()
+        val result = try {
+            am.requestAudioFocus(req)
+        } catch (_: Throwable) {
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
+        }
+        if (result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            val keep = synchronized(resourceLock) {
+                if (closed.get() || resourcesReleased.get()) {
+                    false
+                } else {
+                    focusRequest = req
+                    hasAudioFocus = true
+                    true
+                }
+            }
+            if (!keep) {
+                try {
+                    am.abandonAudioFocusRequest(req)
+                } catch (_: Throwable) {
+                    // Ignore teardown races.
+                }
+            }
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am: AudioManager?
+        val req: AudioFocusRequest?
+        synchronized(resourceLock) {
+            if (!hasAudioFocus) return
+            am = audioManager
+            req = focusRequest
+            hasAudioFocus = false
+            focusRequest = null
+        }
+        if (am != null && req != null) {
+            try {
+                am.abandonAudioFocusRequest(req)
+            } catch (_: Throwable) {
+                // Ignore teardown races.
+            }
+        }
+    }
+
+    private fun runWorker() {
+        var videoCodec: MediaCodec? = null
+        var audioCodec: MediaCodec? = null
+        var imageReader: ImageReader? = null
+        var audioTrack: AudioTrack? = null
+
+        try {
+            if (isClosedOrReleased()) return
+            val opened = openExtractorWithRegistration(
+                sourceKind,
+                source,
+                headers,
+                streamHandle,
+            ) { registerOpenedExtractor(it) } ?: return
+            if (isClosedOrReleased()) return
+            val extractor = opened.extractor
+
+            val tracks = selectTracks(extractor, videoEnabled)
+            if (tracks.videoIndex < 0 && tracks.audioIndex < 0) {
+                throw IOException("no playable audio or video track found")
+            }
+            if (videoEnabled && tracks.videoIndex < 0) {
+                throw IOException("no playable video track found")
+            }
+
+            durationUs = tracks.durationUs
+            rotationDegrees = tracks.rotationDegrees
+            fps = tracks.fps
+            hasAudioTrack = tracks.audioIndex >= 0
+            colorStandard = tracks.colorStandard
+            colorRange = tracks.colorRange
+            colorTransfer = tracks.colorTransfer
+
+            val vFmt = tracks.videoFormat
+            if (tracks.videoIndex >= 0 && vFmt != null) {
+                val w = getIntOrDefault(vFmt, MediaFormat.KEY_WIDTH, 0)
+                val h = getIntOrDefault(vFmt, MediaFormat.KEY_HEIGHT, 0)
+                validateDimensions(w, h)
+                videoWidth = w
+                videoHeight = h
+                val vMime = vFmt.getString(MediaFormat.KEY_MIME)
+                    ?: throw IOException("video track missing MIME type")
+                extractor.selectTrack(tracks.videoIndex)
+                val reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 3)
+                if (!registerImageReader(reader)) return
+                imageReader = reader
+                val vCodec = MediaCodec.createDecoderByType(vMime)
+                if (!registerVideoCodec(vCodec)) return
+                videoCodec = vCodec
+                vCodec.configure(vFmt, reader.surface, null, 0)
+                vCodec.start()
+            }
+
+            val aFmt = tracks.audioFormat
+            if (tracks.audioIndex >= 0 && aFmt != null) {
+                val aMime = aFmt.getString(MediaFormat.KEY_MIME)
+                    ?: throw IOException("audio track missing MIME type")
+                extractor.selectTrack(tracks.audioIndex)
+                val aCodec = MediaCodec.createDecoderByType(aMime)
+                if (!registerAudioCodec(aCodec)) return
+                audioCodec = aCodec
+                aCodec.configure(aFmt, null, null, 0)
+                aCodec.start()
+                audioTrack = replaceAudioTrack(buildAudioTrack(aFmt)) ?: return
+            }
+
+            ready = true
+            notifyNative()
+
+            var inputEos = false
+            var videoEos = videoCodec == null
+            var audioEos = audioCodec == null
+            var audioPlaying = false
+            var appliedSpeed = 1f
+            var clockAnchorWallMs = SystemClock.elapsedRealtime()
+            var clockAnchorMediaUs = 0L
+            var seekDropUntilUs = -1L
+            var deliveredInitialFrame = videoCodec == null
+            val videoInfo = MediaCodec.BufferInfo()
+            val audioInfo = MediaCodec.BufferInfo()
+
+            while (!closed.get()) {
+                var rateSnapshot = 0f
+                var seekTarget = -1L
+                var seekExact = true
+                var needAudioSync = false
+
+                stateLock.withLock {
+                    if (pendingSeekUs >= 0L || pendingRestart) {
+                        seekTarget = if (pendingSeekUs >= 0L) pendingSeekUs else 0L
+                        seekExact = pendingSeekExact
+                        pendingSeekUs = -1L
+                        pendingRestart = false
+                    }
+                    rateSnapshot = targetRate
+                    needAudioSync = audioDirty
+                    audioDirty = false
+                }
+
+                if (seekTarget >= 0L) {
+                    if (audioPlaying) {
+                        audioTrack?.pause()
+                        audioPlaying = false
+                    }
+                    audioTrack?.flush()
+                    val mode = if (seekExact) {
+                        MediaExtractor.SEEK_TO_PREVIOUS_SYNC
+                    } else {
+                        MediaExtractor.SEEK_TO_CLOSEST_SYNC
+                    }
+                    extractor.seekTo(seekTarget, mode)
+                    videoCodec?.flush()
+                    audioCodec?.flush()
+                    inputEos = false
+                    videoEos = videoCodec == null
+                    audioEos = audioCodec == null
+                    seekDropUntilUs = if (seekExact) seekTarget else -1L
+                    clockAnchorMediaUs = seekTarget
+                    clockAnchorWallMs = SystemClock.elapsedRealtime()
+                    positionUs = seekTarget
+                    deliveredInitialFrame = videoCodec == null
+                    if (videoCodec == null) {
+                        seeking = false
+                        notifyNative()
+                    }
+                }
+
+                val isPlaying = rateSnapshot > 0f && !ended
+
+                if (needAudioSync || (isPlaying != audioPlaying)) {
+                    val track = audioTrack
+                    if (track != null) {
+                        track.setVolume(effectiveGain())
+                        if (isPlaying) {
+                            requestAudioFocusIfNeeded()
+                            if (appliedSpeed != rateSnapshot) {
+                                applyAudioSpeed(track, rateSnapshot)
+                                appliedSpeed = rateSnapshot
+                            }
+                            if (!audioPlaying) {
+                                track.play()
+                                audioPlaying = true
+                            }
+                        } else {
+                            if (audioPlaying) {
+                                track.pause()
+                                audioPlaying = false
+                            }
+                            abandonAudioFocus()
+                        }
+                    }
+                    clockAnchorMediaUs = positionUs
+                    clockAnchorWallMs = SystemClock.elapsedRealtime()
+                }
+
+                if (!isPlaying && deliveredInitialFrame && !seeking) {
+                    var interrupted = false
+                    stateLock.withLock {
+                        if (!closed.get() && targetRate <= 0f && pendingSeekUs < 0L && !pendingRestart) {
+                            try {
+                                stateChanged.await(200L, TimeUnit.MILLISECONDS)
+                            } catch (_: InterruptedException) {
+                                interrupted = true
+                            }
+                        }
+                    }
+                    if (interrupted) break
+                    continue
+                }
+
+                if (!inputEos) {
+                    val sampleTrack = extractor.sampleTrackIndex
+                    if (sampleTrack < 0) {
+                        queueEos(videoCodec)
+                        queueEos(audioCodec)
+                        inputEos = true
+                    } else if (sampleTrack == tracks.videoIndex && videoCodec != null) {
+                        val inIdx = videoCodec.dequeueInputBuffer(2_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = videoCodec.getInputBuffer(inIdx)
+                            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                            if (sampleSize < 0) {
+                                videoCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                            } else {
+                                videoCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    sampleSize,
+                                    extractor.sampleTime.coerceAtLeast(0L),
+                                    extractor.sampleFlags,
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    } else if (sampleTrack == tracks.audioIndex && audioCodec != null) {
+                        val inIdx = audioCodec.dequeueInputBuffer(2_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = audioCodec.getInputBuffer(inIdx)
+                            val sampleSize = if (inBuf != null) extractor.readSampleData(inBuf, 0) else -1
+                            if (sampleSize < 0) {
+                                audioCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                            } else {
+                                audioCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    sampleSize,
+                                    extractor.sampleTime.coerceAtLeast(0L),
+                                    extractor.sampleFlags,
+                                )
+                                extractor.advance()
+                            }
+                        }
+                    } else {
+                        extractor.advance()
+                    }
+                }
+
+                if (audioCodec != null && !audioEos) {
+                    val outIdx = audioCodec.dequeueOutputBuffer(audioInfo, 2_000L)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val newFmt = audioCodec.outputFormat
+                        replaceAudioTrack(null)
+                        audioTrack = replaceAudioTrack(buildAudioTrack(newFmt))
+                        audioPlaying = false
+                        audioDirty = true
+                        if (audioTrack == null) break
+                    } else if (outIdx >= 0) {
+                        val pts = audioInfo.presentationTimeUs.coerceAtLeast(0L)
+                        val skipForSeek = seekDropUntilUs >= 0L && pts + 1_000L < seekDropUntilUs
+                        if (audioInfo.size > 0 && !skipForSeek && isPlaying) {
+                            val outBuf = audioCodec.getOutputBuffer(outIdx)
+                            val track = audioTrack
+                            if (outBuf != null && track != null) {
+                                outBuf.position(audioInfo.offset)
+                                outBuf.limit(audioInfo.offset + audioInfo.size)
+                                val pcm = ByteArray(audioInfo.size)
+                                outBuf.get(pcm)
+                                track.write(pcm, 0, pcm.size)
+                                if (videoCodec == null) {
+                                    positionUs = pts
+                                }
+                            }
+                        }
+                        audioCodec.releaseOutputBuffer(outIdx, false)
+                        if ((audioInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            audioEos = true
+                        }
+                    }
+                }
+
+                if (videoCodec != null && !videoEos) {
+                    val outIdx = videoCodec.dequeueOutputBuffer(videoInfo, 4_000L)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = videoCodec.outputFormat
+                        colorStandard = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_STANDARD, colorStandard)
+                        colorRange = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_RANGE, colorRange)
+                        colorTransfer = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_TRANSFER, colorTransfer)
+                    } else if (outIdx >= 0) {
+                        val pts = videoInfo.presentationTimeUs.coerceAtLeast(0L)
+                        val isEosFrame = (videoInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val skipForSeek = seekDropUntilUs >= 0L && pts + 1_000L < seekDropUntilUs && !isEosFrame
+                        if (skipForSeek) {
+                            videoCodec.releaseOutputBuffer(outIdx, false)
+                        } else {
+                            if (isPlaying && deliveredInitialFrame && !seeking) {
+                                val elapsedWallUs = (SystemClock.elapsedRealtime() - clockAnchorWallMs) * 1_000L
+                                val mediaClockUs = clockAnchorMediaUs + (elapsedWallUs * rateSnapshot.toDouble()).toLong()
+                                val aheadUs = pts - mediaClockUs
+                                if (aheadUs > 2_000L) {
+                                    val sleepMs = ((aheadUs.toDouble() / rateSnapshot.toDouble()) / 1_000.0)
+                                        .toLong()
+                                        .coerceIn(1L, 100L)
+                                    var interrupted = false
+                                    stateLock.withLock {
+                                        if (!closed.get() && pendingSeekUs < 0L && targetRate > 0f) {
+                                            try {
+                                                stateChanged.await(sleepMs, TimeUnit.MILLISECONDS)
+                                            } catch (_: InterruptedException) {
+                                                interrupted = true
+                                            }
+                                        }
+                                    }
+                                    if (interrupted) {
+                                        videoCodec.releaseOutputBuffer(outIdx, false)
+                                        break
+                                    }
+                                }
+                            }
+                            videoCodec.releaseOutputBuffer(outIdx, true)
+                            val image = imageReader?.acquireLatestImage()
+                            if (image != null) {
+                                try {
+                                    val packet = extractYuvFramePacket(
+                                        image,
+                                        rotationDegrees,
+                                        pts,
+                                        colorStandard,
+                                        colorRange,
+                                        colorTransfer,
+                                    )
+                                    stateLock.withLock {
+                                        latestFrame = packet
+                                    }
+                                    positionUs = pts
+                                    if (!deliveredInitialFrame || seeking) {
+                                        deliveredInitialFrame = true
+                                        seekDropUntilUs = -1L
+                                        seeking = false
+                                        clockAnchorMediaUs = pts
+                                        clockAnchorWallMs = SystemClock.elapsedRealtime()
+                                    }
+                                    notifyNative()
+                                } finally {
+                                    image.close()
+                                }
+                            }
+                        }
+                        if (isEosFrame) {
+                            videoEos = true
+                        }
+                    }
+                }
+
+                if (videoEos && audioEos) {
+                    if (audioPlaying) {
+                        audioTrack?.pause()
+                        audioPlaying = false
+                    }
+                    abandonAudioFocus()
+                    if (durationUs > 0L) {
+                        positionUs = durationUs
+                    }
+                    seeking = false
+                    ended = true
+                    notifyNative()
+                }
+            }
+        } catch (t: Throwable) {
+            if (!closed.get()) {
+                errorMessage = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+                seeking = false
+                notifyNative()
+            }
+        } finally {
+            releaseResources()
+        }
+    }
+
+    private class OpenedExtractor(
+        val extractor: MediaExtractor,
+        val pfd: ParcelFileDescriptor?,
+        val dataSource: NativeStreamDataSource?,
+    )
+
+    private class TrackSelection(
+        val videoIndex: Int,
+        val videoFormat: MediaFormat?,
+        val audioIndex: Int,
+        val audioFormat: MediaFormat?,
+        val durationUs: Long,
+        val rotationDegrees: Int,
+        val fps: Float,
+        val colorStandard: Int,
+        val colorRange: Int,
+        val colorTransfer: Int,
+    )
+
+    private class NativeStreamDataSource(
+        private val handle: Long,
+    ) : MediaDataSource() {
+        private val closedFlag = AtomicBoolean(false)
+
+        override fun getSize(): Long {
+            if (closedFlag.get()) return -1L
+            return nativeStreamSize(handle)
+        }
+
+        override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+            if (closedFlag.get() || size <= 0) return 0
+            val bounded = size.coerceAtMost(buffer.size - offset).coerceAtMost(1024 * 1024)
+            if (bounded <= 0) return 0
+            return nativeStreamRead(handle, position, buffer, offset, bounded)
+        }
+
+        override fun close() {
+            if (closedFlag.compareAndSet(false, true)) {
+                try {
+                    nativeStreamClose(handle)
+                } catch (_: Throwable) {
+                    // Native side may already have released the stream registry entry.
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val SOURCE_FILE_PATH = 0
+        private const val SOURCE_URI = 1
+        private const val SOURCE_STREAM = 2
+
+        private const val FLAG_READY = 1L shl 0
+        private const val FLAG_ENDED = 1L shl 1
+        private const val FLAG_SEEKING = 1L shl 2
+        private const val FLAG_HAS_AUDIO = 1L shl 3
+        private const val FLAG_HAS_ERROR = 1L shl 4
+
+        private const val MAX_VIDEO_DIM = 16384
+        private const val MAX_FRAME_PIXELS = 33_554_432L
+        private const val MAX_PLANE_BYTES = 67_108_864
+
+        @Volatile
+        private var appContext: Context? = null
+
+        @JvmStatic
+        fun init(context: Context) {
+            appContext = context.applicationContext
+        }
+
+        @JvmStatic
+        fun open(
+            sourceKind: Int,
+            source: String,
+            headerKeys: Array<String>,
+            headerValues: Array<String>,
+            streamHandle: Long,
+            videoEnabled: Boolean,
+            muted: Boolean,
+            volume: Float,
+            wakeHandle: Long,
+        ): RuneMediaPlayer {
+            return RuneMediaPlayer(
+                sourceKind = sourceKind,
+                source = source,
+                headers = buildHeaderMap(headerKeys, headerValues),
+                streamHandle = streamHandle,
+                videoEnabled = videoEnabled,
+                initialMuted = muted,
+                initialVolume = volume,
+                wakeHandle = wakeHandle,
+            )
+        }
+
+        @JvmStatic
+        fun probeMetadata(
+            sourceKind: Int,
+            source: String,
+            headerKeys: Array<String>,
+            headerValues: Array<String>,
+            streamHandle: Long,
+            videoEnabled: Boolean,
+        ): LongArray {
+            val opened = openExtractor(sourceKind, source, buildHeaderMap(headerKeys, headerValues), streamHandle)
+            try {
+                val tracks = selectTracks(opened.extractor, videoEnabled)
+                if (tracks.videoIndex < 0 && tracks.audioIndex < 0) {
+                    throw IOException("no playable audio or video track found")
+                }
+                var width = 0
+                var height = 0
+                val vFmt = tracks.videoFormat
+                if (vFmt != null) {
+                    width = getIntOrDefault(vFmt, MediaFormat.KEY_WIDTH, 0)
+                    height = getIntOrDefault(vFmt, MediaFormat.KEY_HEIGHT, 0)
+                    validateDimensions(width, height)
+                }
+                var flags = FLAG_READY
+                if (tracks.audioIndex >= 0) flags = flags or FLAG_HAS_AUDIO
+                return longArrayOf(
+                    flags,
+                    tracks.durationUs,
+                    0L,
+                    width.toLong(),
+                    height.toLong(),
+                    tracks.rotationDegrees.toLong(),
+                    tracks.fps.toRawBits().toLong() and 0xFFFF_FFFFL,
+                )
+            } finally {
+                try { opened.extractor.release() } catch (_: Throwable) {}
+                try { opened.pfd?.close() } catch (_: Throwable) {}
+                try { opened.dataSource?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        @JvmStatic
+        fun decodeStill(
+            sourceKind: Int,
+            source: String,
+            headerKeys: Array<String>,
+            headerValues: Array<String>,
+            streamHandle: Long,
+            atUs: Long,
+        ): Array<Any>? {
+            val opened = openExtractor(sourceKind, source, buildHeaderMap(headerKeys, headerValues), streamHandle)
+            var videoCodec: MediaCodec? = null
+            var reader: ImageReader? = null
+            try {
+                val tracks = selectTracks(opened.extractor, true)
+                val vFmt = tracks.videoFormat
+                if (tracks.videoIndex < 0 || vFmt == null) {
+                    throw IOException("no playable video track found")
+                }
+                val w = getIntOrDefault(vFmt, MediaFormat.KEY_WIDTH, 0)
+                val h = getIntOrDefault(vFmt, MediaFormat.KEY_HEIGHT, 0)
+                validateDimensions(w, h)
+                val vMime = vFmt.getString(MediaFormat.KEY_MIME)
+                    ?: throw IOException("video track missing MIME type")
+                opened.extractor.selectTrack(tracks.videoIndex)
+                val targetUs = atUs.coerceAtLeast(0L)
+                if (targetUs > 0L) {
+                    opened.extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                }
+                reader = ImageReader.newInstance(w, h, ImageFormat.YUV_420_888, 2)
+                videoCodec = MediaCodec.createDecoderByType(vMime)
+                videoCodec.configure(vFmt, reader.surface, null, 0)
+                videoCodec.start()
+
+                val info = MediaCodec.BufferInfo()
+                var inputDone = false
+                var colorStd = tracks.colorStandard
+                var colorRng = tracks.colorRange
+                var colorXfer = tracks.colorTransfer
+                var lastPacket: Array<Any>? = null
+                var iterations = 0
+
+                while (iterations < 600) {
+                    iterations++
+                    if (!inputDone) {
+                        val inIdx = videoCodec.dequeueInputBuffer(5_000L)
+                        if (inIdx >= 0) {
+                            val buf = videoCodec.getInputBuffer(inIdx)
+                            val size = if (buf != null) opened.extractor.readSampleData(buf, 0) else -1
+                            if (size < 0) {
+                                videoCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM,
+                                )
+                                inputDone = true
+                            } else {
+                                videoCodec.queueInputBuffer(
+                                    inIdx,
+                                    0,
+                                    size,
+                                    opened.extractor.sampleTime.coerceAtLeast(0L),
+                                    opened.extractor.sampleFlags,
+                                )
+                                opened.extractor.advance()
+                            }
+                        }
+                    }
+                    val outIdx = videoCodec.dequeueOutputBuffer(info, 5_000L)
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = videoCodec.outputFormat
+                        colorStd = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_STANDARD, colorStd)
+                        colorRng = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_RANGE, colorRng)
+                        colorXfer = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_TRANSFER, colorXfer)
+                    } else if (outIdx >= 0) {
+                        val pts = info.presentationTimeUs.coerceAtLeast(0L)
+                        val isEos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                        val reached = pts + 1_000L >= targetUs || isEos
+                        videoCodec.releaseOutputBuffer(outIdx, reached)
+                        if (reached) {
+                            val image = reader.acquireLatestImage()
+                            if (image != null) {
+                                try {
+                                    lastPacket = extractYuvFramePacket(
+                                        image,
+                                        tracks.rotationDegrees,
+                                        pts,
+                                        colorStd,
+                                        colorRng,
+                                        colorXfer,
+                                    )
+                                } finally {
+                                    image.close()
+                                }
+                                break
+                            }
+                        }
+                        if (isEos) break
+                    }
+                }
+                return lastPacket
+            } finally {
+                safeReleaseCodec(videoCodec)
+                try { reader?.close() } catch (_: Throwable) {}
+                try { opened.extractor.release() } catch (_: Throwable) {}
+                try { opened.pfd?.close() } catch (_: Throwable) {}
+                try { opened.dataSource?.close() } catch (_: Throwable) {}
+            }
+        }
+
+        private fun buildHeaderMap(keys: Array<String>, values: Array<String>): Map<String, String> {
+            val count = minOf(keys.size, values.size)
+            if (count == 0) return emptyMap()
+            val map = LinkedHashMap<String, String>(count)
+            for (i in 0 until count) {
+                map[keys[i]] = values[i]
+            }
+            return map
+        }
+
+        private fun openExtractor(
+            sourceKind: Int,
+            source: String,
+            headers: Map<String, String>,
+            streamHandle: Long,
+        ): OpenedExtractor =
+            openExtractorWithRegistration(sourceKind, source, headers, streamHandle, null)
+                ?: throw IOException("media extractor initialization aborted")
+
+        private fun openExtractorWithRegistration(
+            sourceKind: Int,
+            source: String,
+            headers: Map<String, String>,
+            streamHandle: Long,
+            registerBeforeSetDataSource: ((OpenedExtractor) -> Boolean)?,
+        ): OpenedExtractor? {
+            var extractor: MediaExtractor? = null
+            var pfd: ParcelFileDescriptor? = null
+            var dataSource: NativeStreamDataSource? = null
+            var registered = false
+            try {
+                var isHttp = false
+                when (sourceKind) {
+                    SOURCE_FILE_PATH -> {
+                        val file = File(source)
+                        if (!file.isFile) {
+                            throw IOException("no such file: $source")
+                        }
+                        pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                    }
+                    SOURCE_URI -> {
+                        val uri = Uri.parse(source)
+                        when (uri.scheme?.lowercase(Locale.ROOT)) {
+                            "content" -> {
+                                val ctx = appContext
+                                    ?: throw IOException("Android Context is unavailable for content:// URI")
+                                pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
+                                    ?: throw IOException("ContentResolver returned null descriptor")
+                            }
+                            "file" -> {
+                                val host = uri.host
+                                if (!host.isNullOrEmpty() && !host.equals("localhost", ignoreCase = true)) {
+                                    throw IOException("unsupported remote file:// host")
+                                }
+                                val path = uri.path ?: throw IOException("file:// URI has no path")
+                                pfd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
+                            }
+                            "http", "https" -> {
+                                isHttp = true
+                            }
+                            else -> throw IOException("unsupported media URI scheme")
+                        }
+                    }
+                    SOURCE_STREAM -> {
+                        if (streamHandle == 0L) {
+                            throw IOException("invalid native media stream handle")
+                        }
+                        dataSource = NativeStreamDataSource(streamHandle)
+                    }
+                    else -> throw IOException("unknown media source kind: $sourceKind")
+                }
+
+                val createdExtractor = MediaExtractor()
+                extractor = createdExtractor
+                val opened = OpenedExtractor(createdExtractor, pfd, dataSource)
+                if (registerBeforeSetDataSource != null) {
+                    if (!registerBeforeSetDataSource(opened)) {
+                        // Registration callback already released opened handles on rejection.
+                        return null
+                    }
+                    registered = true
+                }
+
+                val localPfd = opened.pfd
+                val localDataSource = opened.dataSource
+                when {
+                    localPfd != null -> createdExtractor.setDataSource(localPfd.fileDescriptor)
+                    isHttp -> createdExtractor.setDataSource(source, headers)
+                    localDataSource != null -> createdExtractor.setDataSource(localDataSource)
+                    else -> throw IOException("no media data source configured")
+                }
+                return opened
+            } catch (t: Throwable) {
+                if (!registered) {
+                    try { extractor?.release() } catch (_: Throwable) {}
+                    try { pfd?.close() } catch (_: Throwable) {}
+                    try { dataSource?.close() } catch (_: Throwable) {}
+                }
+                throw t
+            }
+        }
+
+        private fun selectTracks(extractor: MediaExtractor, wantVideo: Boolean): TrackSelection {
+            var videoIndex = -1
+            var videoFormat: MediaFormat? = null
+            var audioIndex = -1
+            var audioFormat: MediaFormat? = null
+            var durationUs = 0L
+            var rotation = 0
+            var fps = 0f
+            var colorStd = 1
+            var colorRng = 2
+            var colorXfer = 3
+
+            val count = extractor.trackCount
+            for (i in 0 until count) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+                    val d = try { fmt.getLong(MediaFormat.KEY_DURATION) } catch (_: Throwable) { 0L }
+                    if (d > durationUs) durationUs = d
+                }
+                if (wantVideo && videoIndex < 0 && mime.startsWith("video/")) {
+                    videoIndex = i
+                    videoFormat = fmt
+                    rotation = getIntOrDefault(fmt, MediaFormat.KEY_ROTATION, 0)
+                    fps = readFrameRate(fmt)
+                    colorStd = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_STANDARD, 1)
+                    colorRng = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_RANGE, 2)
+                    colorXfer = getIntOrDefault(fmt, MediaFormat.KEY_COLOR_TRANSFER, 3)
+                } else if (audioIndex < 0 && mime.startsWith("audio/")) {
+                    audioIndex = i
+                    audioFormat = fmt
+                }
+            }
+
+            return TrackSelection(
+                videoIndex = videoIndex,
+                videoFormat = videoFormat,
+                audioIndex = audioIndex,
+                audioFormat = audioFormat,
+                durationUs = durationUs,
+                rotationDegrees = rotation,
+                fps = fps,
+                colorStandard = colorStd,
+                colorRange = colorRng,
+                colorTransfer = colorXfer,
+            )
+        }
+
+        private fun validateDimensions(width: Int, height: Int) {
+            if (width <= 0 || height <= 0 || width > MAX_VIDEO_DIM || height > MAX_VIDEO_DIM) {
+                throw IllegalArgumentException("video dimensions ${width}x${height} exceed limit")
+            }
+            val pixels = width.toLong() * height.toLong()
+            if (pixels > MAX_FRAME_PIXELS) {
+                throw IllegalArgumentException("video frame ${width}x${height} exceeds pixel limit")
+            }
+        }
+
+        private fun buildAudioTrack(format: MediaFormat): AudioTrack {
+            val sampleRate = getIntOrDefault(format, MediaFormat.KEY_SAMPLE_RATE, 48_000)
+                .coerceIn(4_000, 384_000)
+            val channels = getIntOrDefault(format, MediaFormat.KEY_CHANNEL_COUNT, 2)
+                .coerceIn(1, 8)
+            val encoding = getIntOrDefault(
+                format,
+                MediaFormat.KEY_PCM_ENCODING,
+                AudioFormat.ENCODING_PCM_16BIT,
+            )
+            val pcmEncoding = when (encoding) {
+                AudioFormat.ENCODING_PCM_8BIT,
+                AudioFormat.ENCODING_PCM_16BIT,
+                AudioFormat.ENCODING_PCM_FLOAT,
+                -> encoding
+                else -> AudioFormat.ENCODING_PCM_16BIT
+            }
+            val channelMask = when (channels) {
+                1 -> AudioFormat.CHANNEL_OUT_MONO
+                2 -> AudioFormat.CHANNEL_OUT_STEREO
+                4 -> AudioFormat.CHANNEL_OUT_QUAD
+                6 -> AudioFormat.CHANNEL_OUT_5POINT1
+                8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+                else -> AudioFormat.CHANNEL_OUT_STEREO
+            }
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, pcmEncoding)
+            val bufferBytes = if (minBuf > 0) maxOf(minBuf * 2, 4096) else 16384
+            val attrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                .build()
+            val audioFormat = AudioFormat.Builder()
+                .setSampleRate(sampleRate)
+                .setEncoding(pcmEncoding)
+                .setChannelMask(channelMask)
+                .build()
+            return AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(audioFormat)
+                .setBufferSizeInBytes(bufferBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+        }
+
+        private fun applyAudioSpeed(track: AudioTrack, speed: Float) {
+            try {
+                val params = PlaybackParams().setSpeed(speed.coerceIn(0.25f, 4.0f))
+                track.playbackParams = params
+            } catch (_: Throwable) {
+                // Some devices reject extreme AudioTrack speeds; keep audio running cleanly.
+            }
+        }
+
+        private fun extractYuvFramePacket(
+            image: Image,
+            rotationDegrees: Int,
+            ptsUs: Long,
+            colorStandard: Int,
+            colorRange: Int,
+            colorTransfer: Int,
+        ): Array<Any> {
+            val w = image.width
+            val h = image.height
+            validateDimensions(w, h)
+            val planes = image.planes
+            if (planes.size < 3) {
+                throw IOException("YUV_420_888 image missing chroma planes")
+            }
+            val yPlane = planes[0]
+            val uPlane = planes[1]
+            val vPlane = planes[2]
+            val yBytes = readBoundedPlane(yPlane)
+            val uBytes = readBoundedPlane(uPlane)
+            val vBytes = readBoundedPlane(vPlane)
+            val meta = longArrayOf(
+                w.toLong(),
+                h.toLong(),
+                rotationDegrees.toLong(),
+                ptsUs,
+                colorStandard.toLong(),
+                colorRange.toLong(),
+                colorTransfer.toLong(),
+                yPlane.rowStride.toLong(),
+                uPlane.rowStride.toLong(),
+                uPlane.pixelStride.toLong(),
+                vPlane.rowStride.toLong(),
+                vPlane.pixelStride.toLong(),
+            )
+            return arrayOf<Any>(meta, yBytes, uBytes, vBytes)
+        }
+
+        private fun readBoundedPlane(plane: Image.Plane): ByteArray {
+            val buf = plane.buffer
+            val remaining = buf.remaining()
+            if (remaining < 0 || remaining > MAX_PLANE_BYTES) {
+                throw IOException("video plane buffer size ($remaining) exceeds limit")
+            }
+            val out = ByteArray(remaining)
+            buf.get(out)
+            return out
+        }
+
+        private fun queueEos(codec: MediaCodec?) {
+            if (codec == null) return
+            try {
+                val idx = codec.dequeueInputBuffer(5_000L)
+                if (idx >= 0) {
+                    codec.queueInputBuffer(idx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                }
+            } catch (_: Throwable) {
+                // Ignore if codec is already stopping.
+            }
+        }
+
+        private fun safeReleaseCodec(codec: MediaCodec?) {
+            if (codec == null) return
+            try { codec.stop() } catch (_: Throwable) {}
+            try { codec.release() } catch (_: Throwable) {}
+        }
+
+        private fun safeReleaseAudioTrack(track: AudioTrack?) {
+            if (track == null) return
+            try { track.pause() } catch (_: Throwable) {}
+            try { track.flush() } catch (_: Throwable) {}
+            try { track.release() } catch (_: Throwable) {}
+        }
+
+        private fun getIntOrDefault(format: MediaFormat, key: String, default: Int): Int {
+            if (!format.containsKey(key)) return default
+            return try {
+                format.getInteger(key)
+            } catch (_: Throwable) {
+                default
+            }
+        }
+
+        private fun readFrameRate(format: MediaFormat): Float {
+            if (!format.containsKey(MediaFormat.KEY_FRAME_RATE)) return 0f
+            return try {
+                format.getFloat(MediaFormat.KEY_FRAME_RATE)
+            } catch (_: Throwable) {
+                try {
+                    format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                } catch (_: Throwable) {
+                    0f
+                }
+            }
+        }
+
+        @JvmStatic
+        private external fun nativeOnEvent(wakeHandle: Long)
+
+        @JvmStatic
+        private external fun nativeStreamSize(streamHandle: Long): Long
+
+        @JvmStatic
+        private external fun nativeStreamRead(
+            streamHandle: Long,
+            position: Long,
+            buffer: ByteArray,
+            offset: Int,
+            size: Int,
+        ): Int
+
+        @JvmStatic
+        private external fun nativeStreamClose(streamHandle: Long)
+    }
+}
