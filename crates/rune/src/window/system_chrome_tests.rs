@@ -1,6 +1,8 @@
+use std::cell::Cell;
+
 use super::*;
 use crate::window::{WakeEvent, WindowHandle};
-use crate::{App, AppSpec, Cx, Env, Runtime, Tx, WindowSpec, el};
+use crate::{App, AppSpec, Cx, El, Env, Runtime, Tx, WindowSpec, col, el, memo, region};
 
 #[test]
 fn orientations_bitflags_combine_intersect_and_truncate() {
@@ -303,4 +305,144 @@ fn runtime_tx_cx_and_handle_track_system_chrome_state_and_deduplicate() {
     )
     .system_chrome(portrait_locked);
     assert_eq!(spec.app.system_chrome, portrait_locked);
+}
+
+#[test]
+fn memo_and_region_rebuild_when_system_chrome_changes_leaving_unrelated_memos_cached() {
+    struct S {
+        tick: u32,
+        memo_builds: Cell<u32>,
+        region_builds: Cell<u32>,
+        static_builds: Cell<u32>,
+        seen_memo: Cell<SystemChrome>,
+        seen_region: Cell<SystemChrome>,
+    }
+
+    fn count_real_build(counter: &Cell<u32>) {
+        if !crate::memo::is_verifying() {
+            counter.set(counter.get() + 1);
+        }
+    }
+
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let chrome_memo = memo("chrome-memo", 0u32, || {
+            s.memo_builds.set(s.memo_builds.get() + 1);
+            let chrome = cx.system_chrome();
+            s.seen_memo.set(chrome);
+            let key = if chrome.status_bar_hidden { "m-hidden" } else { "m-shown" };
+            col().child(el().key(key).size(10.0, 10.0))
+        });
+        let chrome_region = region("chrome-region", || {
+            count_real_build(&s.region_builds);
+            let chrome = cx.system_chrome();
+            s.seen_region.set(chrome);
+            let key = if chrome.home_indicator_auto_hidden { "r-auto-hide" } else { "r-visible" };
+            col().child(el().key(key).size(10.0, 10.0))
+        });
+        let static_memo = memo("chrome-static", 0u32, || {
+            s.static_builds.set(s.static_builds.get() + 1);
+            col().child(el().key("static-inner").size(10.0, 10.0))
+        });
+        col()
+            .key(format!("root-{}", s.tick))
+            .child(chrome_memo)
+            .child(chrome_region)
+            .child(static_memo)
+    }
+
+    let warnings_before = crate::memo::region_warnings().len();
+    let mut rt = Runtime::new(
+        S {
+            tick: 0,
+            memo_builds: Cell::new(0),
+            region_builds: Cell::new(0),
+            static_builds: Cell::new(0),
+            seen_memo: Cell::new(SystemChrome::default()),
+            seen_region: Cell::new(SystemChrome::default()),
+        },
+        view,
+        (200.0, 100.0),
+        Env::default(),
+    );
+
+    rt.frame(0.0);
+    assert_eq!(
+        (rt.state.memo_builds.get(), rt.state.region_builds.get(), rt.state.static_builds.get()),
+        (1, 1, 1)
+    );
+    assert_eq!(rt.state.seen_memo.get(), SystemChrome::default());
+    assert_eq!(rt.state.seen_region.get(), SystemChrome::default());
+    assert!(rt.find("m-shown").is_some());
+    assert!(rt.find("r-visible").is_some());
+
+    // Unrelated root rebuild reuses all three memos/regions.
+    rt.update(|s, _| s.tick += 1);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        (rt.state.memo_builds.get(), rt.state.region_builds.get(), rt.state.static_builds.get()),
+        (1, 1, 1)
+    );
+
+    // Repeating the current preferences is a no-op.
+    assert!(!rt.set_system_chrome(SystemChrome::default()));
+    rt.frame(2.0 / 60.0);
+    assert_eq!(
+        (rt.state.memo_builds.get(), rt.state.region_builds.get(), rt.state.static_builds.get()),
+        (1, 1, 1)
+    );
+
+    // Runtime::set_system_chrome invalidates ONLY scopes that read Cx::system_chrome().
+    let fullscreen = SystemChrome::new()
+        .orientations(Orientations::ALL)
+        .status_bar_hidden(true)
+        .status_bar_style(StatusBarStyle::Light)
+        .home_indicator_auto_hidden(true);
+    assert!(rt.set_system_chrome(fullscreen));
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        (rt.state.memo_builds.get(), rt.state.region_builds.get(), rt.state.static_builds.get()),
+        (2, 2, 1)
+    );
+    assert_eq!(rt.state.seen_memo.get(), fullscreen);
+    assert_eq!(rt.state.seen_region.get(), fullscreen);
+    assert!(rt.find("m-hidden").is_some());
+    assert!(rt.find("r-auto-hide").is_some());
+
+    // Tx::set_system_chrome also updates the live cell and invalidates reading scopes only.
+    let portrait = SystemChrome::new()
+        .orientations(Orientations::PORTRAIT)
+        .status_bar_hidden(false)
+        .status_bar_style(StatusBarStyle::Dark)
+        .home_indicator_auto_hidden(false);
+    rt.update(|_, tx| tx.set_system_chrome(portrait));
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        (rt.state.memo_builds.get(), rt.state.region_builds.get(), rt.state.static_builds.get()),
+        (3, 3, 1)
+    );
+    assert_eq!(rt.state.seen_memo.get(), portrait);
+    assert_eq!(rt.state.seen_region.get(), portrait);
+    assert!(rt.find("m-shown").is_some());
+    assert!(rt.find("r-visible").is_some());
+    assert_eq!(
+        crate::memo::region_warnings().len(),
+        warnings_before,
+        "system_chrome read must not warn in region"
+    );
+
+    // Seeding initial host preferences keeps Cx::system_chrome() in sync before frame 1.
+    let mut seeded = Runtime::new(
+        (),
+        |_: &(), cx: &mut Cx<()>| {
+            memo("seeded-chrome", 0u32, || {
+                let key = if cx.system_chrome() == fullscreen { "seeded-ok" } else { "seeded-miss" };
+                col().child(el().key(key).size(10.0, 10.0))
+            })
+        },
+        (200.0, 100.0),
+        Env::default(),
+    );
+    seeded.core_mut().seed_system_chrome(fullscreen);
+    seeded.frame(0.0);
+    assert!(seeded.find("seeded-ok").is_some());
 }

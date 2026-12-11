@@ -285,7 +285,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
-            rt.core_mut().host.system_chrome.seed(self.system_chrome);
+            rt.core_mut().seed_system_chrome(self.system_chrome);
             rt.set_wide_color_depth(self.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;

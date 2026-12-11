@@ -131,6 +131,8 @@ pub(crate) struct HostState {
     pub(crate) confirm_leave: Latched<bool>,
     /// Per-screen mobile system chrome (`App::system_chrome`, `Tx::set_system_chrome`, `WindowHandle::set_system_chrome`).
     pub(crate) system_chrome: Latched<crate::SystemChrome>,
+    /// Live cell mirroring `system_chrome` for per-read `memo` / `region` invalidation (`Cx::system_chrome`).
+    pub(in crate::runtime) system_chrome_cell: Rc<std::cell::Cell<crate::SystemChrome>>,
     /// How the root fits its content (`App::fit_content_height` sets `ContentSizing::FitHeight`;
     /// `OverlaySpec::sizing` / `fit_content_height` sets any `ContentSizing` mode).
     pub(crate) content_sizing: crate::ContentSizing,
@@ -365,6 +367,7 @@ impl HostState {
             document_edited: Default::default(),
             confirm_leave: Default::default(),
             system_chrome: Default::default(),
+            system_chrome_cell: Rc::new(std::cell::Cell::new(crate::SystemChrome::default())),
             content_sizing: crate::ContentSizing::Fixed,
             content_limits: (None, None),
             fit: Default::default(),

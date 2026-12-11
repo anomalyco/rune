@@ -481,7 +481,7 @@ impl Host {
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
-        app.rt_mut().host.system_chrome.seed(system_chrome);
+        app.rt_mut().seed_system_chrome(system_chrome);
         native_handle.seed_system_chrome(system_chrome);
         if fit_height {
             let size = args.size.unwrap_or(geometry.size);

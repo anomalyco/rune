@@ -17,7 +17,7 @@ mod dep_scratch;
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_clock_generation, read_edr_headroom,
     read_field_selection, read_keyboard_resizes_viewport, read_layout, read_layout_with,
-    read_network_status, read_popup_open, read_selection, read_shader_status,
+    read_network_status, read_popup_open, read_selection, read_shader_status, read_system_chrome,
     read_unoccluded_viewport_size, read_visible_viewport, read_wall_wake, read_window_size,
 };
 pub use api::{
@@ -63,6 +63,8 @@ pub(super) enum Read {
     /// armed wall-clock deadline (nanoseconds since `UNIX_EPOCH`). Holds until wall time reaches
     /// the deadline, and replays the deadline toward the enclosing view on memo reuse.
     WallWake(Rc<Cell<i128>>, i128),
+    /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
+    SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
 }
 
 impl PartialEq for Read {
@@ -83,6 +85,7 @@ impl PartialEq for Read {
             (Read::NetworkStatus(a, x), Read::NetworkStatus(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::ClockGeneration(a, x), Read::ClockGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -115,6 +118,7 @@ impl Seen {
             Read::NetworkStatus(cell, value) => cell.get() == *value,
             Read::ClockGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
+            Read::SystemChrome(cell, value) => cell.get() == *value,
         }
     }
 }
@@ -153,6 +157,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
                     None => *deadline_ns,
                 });
             }
+            Read::SystemChrome(..) => {}
         }
     }
 }
@@ -332,7 +337,8 @@ impl Reads {
                 | Read::ShaderStatus(..)
                 | Read::NetworkStatus(..)
                 | Read::ClockGeneration(..)
-                | Read::WallWake(..) => {}
+                | Read::WallWake(..)
+                | Read::SystemChrome(..) => {}
             }
         }
     }

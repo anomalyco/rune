@@ -517,11 +517,19 @@ impl RuntimeCore {
         self.host.system_chrome.current().copied().unwrap_or_default()
     }
 
+    /// Seeds initial [`SystemChrome`] preferences at host creation without queueing a change.
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    pub(crate) fn seed_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.host.system_chrome.seed(chrome);
+        self.host.system_chrome_cell.set(self.system_chrome());
+    }
+
     /// Updates [`Cx::system_chrome`] and latches the pending host update; returns `true` when
     /// the stored preferences changed.
     pub(crate) fn set_system_chrome(&mut self, chrome: crate::SystemChrome) -> bool {
         if self.system_chrome() == chrome { return false; }
         self.host.system_chrome.set(chrome);
+        self.host.system_chrome_cell.set(chrome);
         self.commit.dirty = true;
         true
     }

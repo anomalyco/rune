@@ -103,7 +103,8 @@ fn reads_heap_bytes(r: &super::Reads) -> u64 {
             | super::reads::Read::ShaderStatus(..)
             | super::reads::Read::NetworkStatus(..)
             | super::reads::Read::ClockGeneration(..)
-            | super::reads::Read::WallWake(..) => 0,
+            | super::reads::Read::WallWake(..)
+            | super::reads::Read::SystemChrome(..) => 0,
         };
         bytes = bytes.saturating_add(cap as u64);
     }

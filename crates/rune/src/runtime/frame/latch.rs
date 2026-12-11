@@ -435,6 +435,7 @@ impl RuntimeCore {
             } else {
                 self.host.system_chrome.set(chrome);
             }
+            self.host.system_chrome_cell.set(self.system_chrome());
         }
         let announcements = tx.take_cold(|cold| &mut cold.announcements);
         if !announcements.is_empty() {

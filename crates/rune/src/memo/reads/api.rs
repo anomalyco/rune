@@ -59,6 +59,14 @@ pub(crate) fn read_wall_wake(cell: &Rc<Cell<i128>>, deadline_ns: i128) {
     record(|| Read::WallWake(Rc::clone(cell), deadline_ns));
 }
 
+/// Records a `Cx::system_chrome` read for the memo building, if any.
+pub(crate) fn read_system_chrome(
+    cell: &Rc<Cell<crate::SystemChrome>>,
+    value: crate::SystemChrome,
+) {
+    record(|| Read::SystemChrome(Rc::clone(cell), value));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));
