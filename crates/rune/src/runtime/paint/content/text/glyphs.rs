@@ -327,13 +327,24 @@ impl RuntimeCore {
                     spans.get(idx).and_then(|sp| sp.color)
                 }
             };
+            let counter_cull = if lands {
+                None
+            } else {
+                self.paint
+                    .keep
+                    .cycles
+                    .open_counter_outer_clip(self.paint.glyph_scratch.len())
+                    .map(|outer| [outer[0], clip[1], outer[2], clip[3]])
+            };
+            let cull_clip = counter_cull.unwrap_or(clip);
+            let outer_culled = counter_cull.is_some();
             for q in if lands { &[][..] } else { &self.paint.glyph_scratch[..] } {
                 let [x0, y0] = if zoom == 1.0 && origin == r_origin { [q.rect[0], q.rect[1]] } else {
                     std::array::from_fn(|k| origin[k] + (q.rect[k] - r_origin[k]) * zoom)
                 };
                 let (x1, y1) = (x0 + q.rect[2] * zoom, y0 + q.rect[3] * zoom);
-                let out = y0 > clip[3] || y1 < clip[1] || x0 > clip[2] || x1 < clip[0];
-                self.paint.keep.cycles.glyph([x0, y0, x1, y1], !out);
+                let out = y0 > cull_clip[3] || y1 < cull_clip[1] || x0 > cull_clip[2] || x1 < cull_clip[0];
+                self.paint.keep.cycles.glyph_with([x0, y0, x1, y1], !out, outer_culled);
                 if cacheable {
                     let mut f = base;
                     if let Some(c) = span_color(q.ink) {

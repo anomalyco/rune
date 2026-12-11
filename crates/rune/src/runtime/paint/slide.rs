@@ -17,6 +17,10 @@ use super::*;
 #[path = "slide/marquee.rs"]
 mod marquee;
 
+/// Maximum recorded glyphs inside a `SlideKind::Counter` eligible for stationary outer-clip
+/// culling (still carrying the moving sheen `clip` and `fade` per glyph).
+pub(in crate::runtime::paint) const COUNTER_SLIDE_MAX_GLYPHS: usize = 128;
+
 pub(in crate::runtime) struct Slide {
     pub(super) window: usize,
     /// One past the recorded subtree, in node order.
@@ -100,6 +104,12 @@ impl Slide {
             SlideKind::Counter { counter, .. } => self.window == i || counter == i,
             SlideKind::Marquee { .. } => self.window == i,
         }
+    }
+
+    /// Stationary outer clip `[x0, y0, x1, y1]` when this slide is a `SlideKind::Counter`.
+    #[inline]
+    pub(super) fn counter_outer_clip(&self) -> Option<[f32; 4]> {
+        matches!(self.kind, SlideKind::Counter { .. }).then_some(self.outer[0])
     }
 
     /// Whether `apply_slides` can update `paint.drawn` bit-identically to a full `build()` pass.
@@ -529,6 +539,7 @@ impl paint_state::PaintState {
         sl: &Slide,
         shown: &[([f32; 4], bool)],
         glyphs: &[([f32; 4], bool)],
+        glyph_outer: &[bool],
         ow: [f32; 2],
     ) -> Option<([f32; 4], [u32; 4])> {
         let SlideKind::Counter { rect, offset, y, k, size, own, axes, .. } = sl.kind else { return None };
@@ -538,7 +549,13 @@ impl paint_state::PaintState {
         let (mut fade, mut origin) = (sl.outer[1], sl.outer[2]);
         inherit_fade(&mut fade, &mut origin, clip, r, own);
         if shown[sl.shown.clone()].iter().any(|&(at, was)| shows(at, clip, sl.vp) != was) { return None; }
-        if glyphs[sl.glyphs.clone()].iter().any(|&(q, drew)| (q[1] > clip[3] || q[3] < clip[1] || q[0] > clip[2] || q[2] < clip[0]) == drew) { return None; }
+        let outer_cull = [sl.outer[0][0], clip[1], sl.outer[0][2], clip[3]];
+        if glyphs[sl.glyphs.clone()].iter().zip(&glyph_outer[sl.glyphs.clone()]).any(|(&(q, drew), &use_outer)| {
+            let c = if use_outer { outer_cull } else { clip };
+            (q[1] > c[3] || q[3] < c[1] || q[0] > c[2] || q[2] < c[0]) == drew
+        }) {
+            return None;
+        }
         Some((clip, crate::render::pack_fade(fade, origin, clip)))
     }
 
@@ -589,7 +606,7 @@ impl paint_state::PaintState {
                     if rewind_active && counter_has_rewind_target && (dx_err > 1e-5 || dy_err > 1e-5) {
                         return Err("rewind: slide");
                     }
-                    let (clip, fade) = Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, ow)
+                    let (clip, fade) = Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, ow)
                         .ok_or("a slide shows or hides something")?;
                     SlidePose::Counter { clip, fade, ow_x: ow[0] }
                 }
@@ -612,7 +629,7 @@ impl paint_state::PaintState {
         let range = sl.instances.clone();
         let ok = range.end <= instances.len() && match sl.kind {
             SlideKind::Counter { .. } => {
-                Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, sl.painted).is_some_and(|(clip, fade)| {
+                Self::counter_pose(sl, &c.slide_shown, &c.slide_glyphs, &c.slide_glyph_outer, sl.painted).is_some_and(|(clip, fade)| {
                     let here = &instances[range.clone()];
                     here.iter().all(|q| q.clip == clip && q.fade == fade && q.params[1] != crate::render::KIND_LAYER && q.params[1] != crate::render::KIND_LAYER_END)
                         && here.iter().filter(|q| q.params[1] == KIND_GLYPH).count() == c.slide_glyphs[sl.glyphs.clone()].iter().filter(|g| g.1).count()
@@ -755,6 +772,9 @@ impl paint_state::PaintState {
                 }
                 _ => {}
             }
+        }
+        for range in &c.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
         }
     }
 }

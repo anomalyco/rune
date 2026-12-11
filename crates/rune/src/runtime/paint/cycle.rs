@@ -25,7 +25,13 @@ pub(in crate::runtime) struct CyclePaint {
     pub(super) slides: Vec<super::slide::Slide>,
     pub(super) slide_shown: Vec<([f32; 4], bool)>,
     pub(super) slide_glyphs: Vec<([f32; 4], bool)>,
+    pub(super) slide_glyph_outer: Vec<bool>,
     pub(super) slide_poses: Vec<super::slide::SlidePose>,
+    /// Composited instance ranges spliced in place by `apply_loop_shape_splices` since the last
+    /// full paint (`begin`) or `bump_paint`. Re-appended to `patched` on every subsequent
+    /// `loop_step` so a missed drawable never desyncs `held` vs `instances` while preserving
+    /// `held_paint` for `arm_loop_inline`.
+    pub(super) spliced_shape_ranges: Vec<std::ops::Range<u32>>,
     pub(in crate::runtime::paint) icons: Vec<IconSlot>,
     track_slots: Vec<fast::OpacityTrackSlot>,
     scrolls: Vec<scroll::ScrollSlot>,
@@ -401,6 +407,17 @@ impl CyclePaint {
     #[inline]
     pub(in crate::runtime) fn bump_paint(&mut self) {
         self.paint = self.paint.wrapping_add(1);
+        self.spliced_shape_ranges.clear();
+    }
+
+    /// Records a composited instance range spliced in place by `apply_loop_shape_splices` so
+    /// subsequent `loop_step` frames keep including it in `patched` (missed-drawable safe without
+    /// invalidating `held_paint`).
+    #[inline]
+    pub(in crate::runtime::paint) fn record_spliced_shape_range(&mut self, range: std::ops::Range<u32>) {
+        if !range.is_empty() && !self.spliced_shape_ranges.contains(&range) {
+            self.spliced_shape_ranges.push(range);
+        }
     }
 
     pub(in crate::runtime) fn rest(&mut self) {
@@ -412,7 +429,9 @@ impl CyclePaint {
         shrink_vec(&mut self.slides, 16);
         shrink_vec(&mut self.slide_shown, 64);
         shrink_vec(&mut self.slide_glyphs, 256);
+        shrink_vec(&mut self.slide_glyph_outer, 256);
         shrink_vec(&mut self.slide_poses, 16);
+        shrink_vec(&mut self.spliced_shape_ranges, 8);
         shrink_vec(&mut self.icons, 16);
         shrink_vec(&mut self.track_slots, 16);
         shrink_vec(&mut self.scrolls, 8);
@@ -435,7 +454,9 @@ impl CyclePaint {
         self.slides.clear();
         self.slide_shown.clear();
         self.slide_glyphs.clear();
+        self.slide_glyph_outer.clear();
         self.slide_poses.clear();
+        self.spliced_shape_ranges.clear();
         self.icons.clear();
         self.track_slots.clear();
         self.scrolls.clear();
@@ -626,10 +647,31 @@ impl CyclePaint {
         self.icons.push(slot);
     }
 
+    /// Stationary outer clip `[x0, y0, x1, y1]` when painting inside an open `SlideKind::Counter`
+    /// whose total recorded glyphs (including `piece_glyphs`) stays within
+    /// `COUNTER_SLIDE_MAX_GLYPHS`.
+    #[inline]
+    pub(in crate::runtime::paint) fn open_counter_outer_clip(&self, piece_glyphs: usize) -> Option<[f32; 4]> {
+        let k = self.open?;
+        let sl = &self.slides[k];
+        let recorded = sl.glyphs.end.saturating_sub(sl.glyphs.start);
+        if recorded.saturating_add(piece_glyphs) > super::slide::COUNTER_SLIDE_MAX_GLYPHS {
+            return None;
+        }
+        sl.counter_outer_clip()
+    }
+
     /// A glyph at `quad` (x0, y0, x1, y1), drawn or left out: a sliding window over it notes it.
     pub(in crate::runtime) fn glyph(&mut self, quad: [f32; 4], drawn: bool) {
+        self.glyph_with(quad, drawn, false);
+    }
+
+    /// Like [`Self::glyph`], noting whether `drawn` was culled against a `SlideKind::Counter`'s
+    /// stationary outer clip rather than its moving sheen window.
+    pub(in crate::runtime) fn glyph_with(&mut self, quad: [f32; 4], drawn: bool, outer_culled: bool) {
         if let Some(k) = self.open {
             self.slide_glyphs.push((quad, drawn));
+            self.slide_glyph_outer.push(outer_culled);
             self.slides[k].glyphs.end = self.slide_glyphs.len();
         }
     }

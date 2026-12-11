@@ -285,8 +285,10 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         "spliced shape instances must match ordinary paint bit-for-bit"
     );
 
-    // 2. Real `loop_step`: splices in place, bumps `paint_count` for missed-drawable safety,
-    //    skips full `build()` (`build_gen` unchanged), and matches ordinary paint byte-for-byte.
+    // 2. Real `loop_step`: splices in place, preserves `paint_count` so `arm_loop_inline` stays
+    //    matched with `held_paint` (missed-drawable safety is preserved by keeping spliced shape
+    //    ranges in subsequent `patched` lists until the next full paint), skips full `build()`
+    //    (`build_gen` unchanged), and matches ordinary paint byte-for-byte.
     let (mut fast, rev_f, extra_f, builds_f) = make();
     let (mut ordinary, rev_o, _, _) = make();
     fast.core_mut().wall_start = Some(crate::time::now());
@@ -306,8 +308,8 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
     );
     assert_eq!(
         fast.core().paint_count(),
-        paints0 + 1,
-        "shape splice must bump paint_id for missed-drawable safety"
+        paints0,
+        "shape splice must preserve paint_id so arm_loop_inline keeps matching held_paint"
     );
     assert!(
         !fast.core().has_dirty_versioned_shape(),
@@ -341,9 +343,18 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
             .any(|q| q.params[1] == KIND_GLYPH)
     );
 
-    // A subsequent clean spinner tick does NOT bump `paint_count`.
-    assert!(fast.core_mut().loop_step(DT).is_ok());
-    assert_eq!(fast.core().paint_count(), paints0 + 1);
+    // A subsequent clean spinner tick keeps `paint_count` unchanged AND still includes the
+    // previously spliced shape indices in `patched` so a missed drawable on the splice frame
+    // still uploads them on the next tick.
+    let next_patched = fast
+        .core_mut()
+        .loop_step(DT)
+        .expect("clean spinner tick after shape splice");
+    assert_eq!(fast.core().paint_count(), paints0);
+    assert_eq!(
+        next_patched, patched,
+        "sticky spliced shape range must stay in patched until next full paint"
+    );
 
     // 3. Length-changing rev bump declines atomically without evicting `ShapeBuilder`'s rev-1 cache.
     let instances_before = fast.core().instances.clone();
@@ -374,9 +385,99 @@ fn versioned_shape_same_length_splices_in_loop_step_and_hold_decline_is_atomic()
         "Hold pass after declined splice must still hit rev-1 ShapeBuilder cache"
     );
     fast.frame(DT);
+    let post_build_patched = fast
+        .core_mut()
+        .loop_step(DT)
+        .expect("loop_step resumes after full paint");
+    assert_eq!(
+        post_build_patched.len(),
+        1,
+        "full paint must clear sticky spliced shape ranges so clean ticks patch only the spinner"
+    );
+}
+
+#[test]
+fn quiet_zero_shift_shape_splice_with_active_loop_avoids_double_build_and_keeps_loop_step() {
+    const DT: f64 = 1.0 / 60.0;
+    struct QuietLoopState {
+        rev: Rc<Cell<u64>>,
+    }
+    fn view(s: &QuietLoopState, _: &mut Cx<QuietLoopState>) -> El {
+        let rev_c = Rc::clone(&s.rev);
+        col()
+            .size(200.0, 100.0)
+            .child(
+                icon(&TEST_SPINNER, 16.0)
+                    .key("spin")
+                    .color(Color::WHITE)
+                    .looping(rune_motion::LoopSpec::rotation(1.0)),
+            )
+            .child(el().key("chart").size(160.0, 40.0).shape_with_rev(
+                Rc::clone(&s.rev),
+                move |[_w, h], _, sh| {
+                    let r = rev_c.get() as f32;
+                    sh.rect([0.0, 4.0, 12.0 + r * 6.0, h - 8.0], BAR_A)
+                        .rect([40.0, 8.0, 10.0 + r * 4.0, h - 12.0], BAR_B)
+                },
+            ))
+    }
+
+    let make = || {
+        let rev = Rc::new(Cell::new(0u64));
+        let mut rt = Runtime::new(
+            QuietLoopState {
+                rev: Rc::clone(&rev),
+            },
+            view,
+            (200.0, 100.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        (rt, rev)
+    };
+
+    let (mut rt, rev) = make();
+    let (mut reference, rev_ref) = make();
+    rt.core_mut().wall_start = Some(crate::time::now());
+
+    // Simulate a fallback quiet draw in Hold mode with an active spinner + dirty fixed-arity chart.
+    rev.set(1);
+    rev_ref.set(1);
+    RuntimeCore::with_passive_shape_mode_in(
+        &mut rt,
+        Runtime::core_mut,
+        PassiveShapeMode::Hold,
+        |r| {
+            r.frame(0.1);
+        },
+    );
+    let build_gen_after_hold = rt.core().tree.build_gen;
+    assert!(rt.core().has_dirty_versioned_shape());
+
+    // Quiet promotion must splice in place without running a second full `self.build()`,
+    // matching a fresh Live pass byte-for-byte while preserving `CyclePaint` slots for `loop_step`.
+    assert!(rt.core_mut().repaint_dirty_versioned_shapes());
     assert!(
-        fast.core_mut().loop_step(DT).is_ok(),
-        "loop_step resumes after full paint"
+        rt.core().last_repaint_spliced(),
+        "zero-shift dirty passive shape beside active loop must splice in place"
+    );
+    assert_eq!(
+        rt.core().tree.build_gen,
+        build_gen_after_hold,
+        "quiet promotion must not run a second full build"
+    );
+
+    reference.core_mut().set_loop_check_clock(rt.core().clock);
+    reference.frame(0.1);
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&reference.core().instances),
+        "quiet spliced instances must match full Live paint bit-for-bit"
+    );
+    assert!(
+        rt.core_mut().loop_step(DT).is_ok(),
+        "CyclePaint loop slots must stay intact for loop_step immediately after quiet splice"
     );
 }
 

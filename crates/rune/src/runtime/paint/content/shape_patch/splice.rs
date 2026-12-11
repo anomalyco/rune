@@ -45,7 +45,8 @@ impl RuntimeCore {
     /// `self.build()` starts cleanly.
     pub(in crate::runtime::paint::content) fn try_splice_dirty_versioned_shapes(&mut self) -> bool {
         let retained_active = self.paint.has_active_retained_layers();
-        if !self.splice_frame_preconditions() {
+        let has_loops = self.paint.fast.had_painted_loop || self.paint.animated_icons_shown();
+        if !self.quiet_splice_frame_preconditions() {
             return false;
         }
         let base_len = if retained_active {
@@ -145,7 +146,10 @@ impl RuntimeCore {
             } else {
                 (base_start, base_end)
             };
-            if self.scene.get(n.id, P_TRIM) != slot.emit.trim {
+            if (has_loops
+                && self.paint.keep.cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end))
+                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+            {
                 ok = false;
                 break;
             }
@@ -175,6 +179,10 @@ impl RuntimeCore {
             }
             let new_len = scratch_end - scratch_start;
             if new_len != old_len {
+                if has_loops {
+                    ok = false;
+                    break;
+                }
                 if slot.in_open_layer && (old_len <= 1 || new_len <= 1) {
                     ok = false;
                     break;
@@ -307,8 +315,12 @@ impl RuntimeCore {
             self.paint.fast.invalidate_idle();
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
-        // pre-splice paint id. Safe because `had_painted_loop` and `animated_icons_shown` are false.
-        self.paint.keep.cycles.begin(self.commit.commits);
+        // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
+        if has_loops {
+            self.paint.keep.cycles.bump_paint();
+        } else {
+            self.paint.keep.cycles.begin(self.commit.commits);
+        }
         self.paint.fast.invalidate_upload_prefix();
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
