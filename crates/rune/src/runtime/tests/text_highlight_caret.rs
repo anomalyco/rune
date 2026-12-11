@@ -65,6 +65,7 @@ fn size_invariants_and_caret_builder_sanitization() {
     let caret = TextHighlight::caret(5, RED);
     assert!(caret.is_caret());
     assert_eq!(caret.range(), 5..5);
+    assert_eq!(caret.authored_range(), 5..5);
     assert_eq!(caret.caret_width, TextHighlight::DEFAULT_CARET_WIDTH);
     assert_eq!(caret.caret_inset, 0.0);
     assert_eq!(caret.radius, 0.0);
@@ -91,6 +92,7 @@ fn size_invariants_and_caret_builder_sanitization() {
 
     let widened = TextHighlight::caret(5, RED).with_range(5..8);
     assert!(!widened.is_caret(), "non-collapsed range is not a caret");
+    assert_eq!(widened.authored_range(), 5..8);
 }
 
 #[test]
@@ -622,4 +624,114 @@ fn batched_field_highlight_read_reports_authored_offsets_across_preedit_and_conc
     assert_eq!(conceal_word.range, 6..11);
     assert!(conceal_peer.viewport_rect[0] < base_peer.viewport_rect[0] - 10.0);
     assert!(conceal_word.viewport_rect[0] < base_word.viewport_rect[0] - 10.0);
+}
+
+#[test]
+fn concealed_interior_caret_preserves_exact_authored_offset_on_field_and_static_text() {
+    struct App {
+        edit: TextEdit,
+        conceal_static: bool,
+        batch: Option<HighlightLayoutBatch>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut static_line = text("hello world")
+            .key("static-doc")
+            .font(font())
+            .w(280.0)
+            .text_highlight(TextHighlight::caret(2, RED).key("static-inside"));
+        if s.conceal_static {
+            static_line = static_line.conceal([0..4]);
+        }
+        col()
+            .key("scroll")
+            .size(300.0, 120.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                text_input(&s.edit, font())
+                    .key("field")
+                    .size(280.0, 32.0)
+                    .on_edit(|s: &mut App| &mut s.edit)
+                    .text_highlight(TextHighlight::caret(2, RED).key("inside"))
+                    .text_highlight(TextHighlight::caret(0, BLUE).key("lead"))
+                    .text_highlight(TextHighlight::caret(4, GREEN).key("trail")),
+            )
+            .child(static_line)
+    }
+
+    let edit = TextEdit::new("hello world");
+    let mut rt = Runtime::new(
+        App { edit, conceal_static: false, batch: None },
+        view,
+        (300.0, 120.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Conceal 0..4 ("hell") on both the field and static text: authored caret 2..2 collapses to
+    // display byte 0, yet both pre-commit anchor and post-layout readback must report exact 2..2
+    // (never 4..4 or 0..0 from display->source inversion).
+    rt.update(|s, tx| {
+        s.edit.set_concealed([0..4]);
+        s.conceal_static = true;
+        let q = HighlightLayoutQuery::new("scroll", ["inside", "lead", "trail", "static-inside"])
+            .previous_key("inside");
+        tx.read_highlights_after_layout_with(q, |s: &mut App, batch, tx| {
+            s.batch = Some(batch);
+            tx.live_only();
+        });
+    });
+    rt.frame(0.0);
+    let concealed = rt.state.batch.take().expect("concealed interior caret batch");
+    assert_eq!(concealed.previous_anchor.as_ref().map(|a| a.range.clone()), Some(2..2));
+    assert_eq!(concealed.matched_previous, Some(0), "previous_key matches concealed-interior caret 2..2");
+    let c_inside = concealed.highlights[0].as_ref().expect("field concealed-interior caret");
+    let c_lead = concealed.highlights[1].as_ref().expect("field concealed leading-edge caret");
+    let c_trail = concealed.highlights[2].as_ref().expect("field concealed trailing-edge caret");
+    let c_static = concealed.highlights[3].as_ref().expect("static text concealed-interior caret");
+    assert_eq!(c_inside.range, 2..2, "field caret inside concealed 0..4 must report authored 2..2");
+    assert_eq!(c_lead.range, 0..0, "field caret at concealed start 0..0 must report authored 0..0");
+    assert_eq!(c_trail.range, 4..4, "field caret at concealed end 4..4 must report authored 4..4");
+    assert_eq!(c_static.range, 2..2, "static caret inside concealed 0..4 must report authored 2..2");
+    assert!(
+        (c_inside.viewport_rect[0] - c_lead.viewport_rect[0]).abs() < 1e-4
+            && (c_inside.viewport_rect[0] - c_trail.viewport_rect[0]).abs() < 1e-4,
+        "all three concealed carets render at display byte 0: inside={:?} lead={:?} trail={:?}",
+        c_inside.viewport_rect,
+        c_lead.viewport_rect,
+        c_trail.viewport_rect,
+    );
+
+    // Unconceal back to the full string: pre-commit anchor captured from the concealed state must
+    // still be 2..2 and match the unconcealed 2..2 caret on both field and static text.
+    rt.update(|s, tx| {
+        s.edit.set_concealed(std::iter::empty());
+        s.conceal_static = false;
+        let q = HighlightLayoutQuery::new("scroll", ["inside", "lead", "trail", "static-inside"])
+            .previous_key("static-inside");
+        tx.read_highlights_after_layout_with(q, |s: &mut App, batch, tx| {
+            s.batch = Some(batch);
+            tx.live_only();
+        });
+    });
+    rt.frame(0.0);
+    let restored = rt.state.batch.take().expect("unconcealed batch");
+    assert_eq!(restored.previous_anchor.as_ref().map(|a| a.range.clone()), Some(2..2));
+    assert_eq!(restored.matched_previous, Some(3), "static concealed-interior anchor matches after unconceal");
+    let r_inside = restored.highlights[0].as_ref().expect("restored field inside caret");
+    let r_lead = restored.highlights[1].as_ref().expect("restored field lead caret");
+    let r_trail = restored.highlights[2].as_ref().expect("restored field trail caret");
+    let r_static = restored.highlights[3].as_ref().expect("restored static inside caret");
+    assert_eq!(r_inside.range, 2..2);
+    assert_eq!(r_lead.range, 0..0);
+    assert_eq!(r_trail.range, 4..4);
+    assert_eq!(r_static.range, 2..2);
+    assert!(
+        r_lead.viewport_rect[0] < r_inside.viewport_rect[0]
+            && r_inside.viewport_rect[0] < r_trail.viewport_rect[0],
+        "unconcealed carets spread across 0 < 2 < 4: lead={:?} inside={:?} trail={:?}",
+        r_lead.viewport_rect,
+        r_inside.viewport_rect,
+        r_trail.viewport_rect,
+    );
 }

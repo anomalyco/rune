@@ -538,6 +538,8 @@ impl El {
             if h.is_caret() {
                 let model_at = inp.edit.text.floor_char_boundary((h.start as usize).min(inp.edit.text.len()));
                 let disp = map.model_to_display(model_at) as u32;
+                // Keep `authored_start..authored_end` via `..h.clone()` so carets inside concealed
+                // or replaced spans preserve their exact authored byte offset on readback.
                 highlights.push(crate::text::TextHighlight { start: disp, end: disp, ..h.clone() });
             } else {
                 inp.edit.for_each_display_range_in(

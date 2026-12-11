@@ -69,6 +69,8 @@ fn f32_hash_bits(x: f32) -> u32 {
 fn hash_highlight<H: Hasher>(item: &TextHighlight, state: &mut H) {
     item.start.hash(state);
     item.end.hash(state);
+    item.authored_start.hash(state);
+    item.authored_end.hash(state);
     item.bg.hash(state);
     item.fg.hash(state);
     item.ring.map(|(c, w)| (c, f32_hash_bits(w))).hash(state);

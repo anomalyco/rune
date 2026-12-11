@@ -442,6 +442,10 @@ pub struct TextHighlight {
     #[doc(hidden)]
     pub end: u32,
     #[doc(hidden)]
+    pub authored_start: u32,
+    #[doc(hidden)]
+    pub authored_end: u32,
+    #[doc(hidden)]
     pub bg: Color,
     #[doc(hidden)]
     pub fg: Option<Color>,
@@ -475,9 +479,13 @@ impl TextHighlight {
 
     /// Bytes `range` of the text, painted with a rounded `bg` fill behind each line's glyphs.
     pub fn new(range: std::ops::Range<usize>, bg: Color) -> TextHighlight {
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
         TextHighlight {
-            start: range.start.min(u32::MAX as usize) as u32,
-            end: range.end.min(u32::MAX as usize) as u32,
+            start,
+            end,
+            authored_start: start,
+            authored_end: end,
             bg,
             fg: None,
             ring: None,
@@ -502,6 +510,8 @@ impl TextHighlight {
         TextHighlight {
             start: at,
             end: at,
+            authored_start: at,
+            authored_end: at,
             bg: color,
             fg: None,
             ring: None,
@@ -598,10 +608,22 @@ impl TextHighlight {
     pub fn range(&self) -> std::ops::Range<usize> {
         self.start as usize..self.end as usize
     }
+    /// The original authored UTF-8 byte range of this highlight before display remapping
+    /// (`El::conceal`, `El::replace_range`, `El::text_case`, `El::isolate`, or `text_input`
+    /// preedit/display transforms).
+    #[doc(hidden)]
+    #[inline]
+    pub fn authored_range(&self) -> std::ops::Range<usize> {
+        self.authored_start as usize..self.authored_end as usize
+    }
     /// Returns this highlight with its UTF-8 byte range replaced by `range`.
     pub fn with_range(mut self, range: std::ops::Range<usize>) -> Self {
-        self.start = range.start.min(u32::MAX as usize) as u32;
-        self.end = range.end.min(u32::MAX as usize) as u32;
+        let start = range.start.min(u32::MAX as usize) as u32;
+        let end = range.end.min(u32::MAX as usize) as u32;
+        self.start = start;
+        self.end = end;
+        self.authored_start = start;
+        self.authored_end = end;
         self
     }
 }

@@ -7,37 +7,12 @@ mod types;
 
 pub use types::*;
 
-/// Maps a display-space [`TextHighlight`](crate::TextHighlight) range on node `n` back to its
-/// authored/model UTF-8 byte range, inverting active `text_input` display transforms or IME
-/// preedit and any static [`TextSpec`] display projection.
-fn authored_highlight_range(
-    n: &Node,
-    spec: &TextSpec,
-    h: &crate::text::TextHighlight,
-) -> std::ops::Range<usize> {
-    if let Some(inp) = n.input.as_deref()
-        && (inp.edit.has_display_transforms() || inp.edit.preedit().is_some())
-    {
-        let map = inp.edit.display_map_cow();
-        if h.is_caret() {
-            let at = map.display_to_model(h.start as usize);
-            return at..at;
-        }
-        let start = map.display_to_model(h.start as usize);
-        let end = map.display_to_model_start(h.end as usize).max(start);
-        return start..end;
-    }
-    if let Some(src) = spec.cold.source.as_deref() {
-        if h.is_caret() {
-            if let Some((a, _)) = src.inner_source_range(h.start, h.start) {
-                let at = a as usize;
-                return at..at;
-            }
-        } else if let Some((a, b)) = src.inner_source_range(h.start, h.end) {
-            return a as usize..b as usize;
-        }
-    }
-    h.start as usize..h.end as usize
+/// Returns the authored/model UTF-8 byte range preserved directly on `h` before any
+/// `text_input` display transform / IME preedit or static [`TextSpec`] display projection
+/// remapped its display `start..end`, so concealed-interior carets keep their exact authored byte.
+#[inline]
+fn authored_highlight_range(h: &crate::text::TextHighlight) -> std::ops::Range<usize> {
+    h.authored_range()
 }
 
 /// Whether node `i` is inside scroll viewport `viewport` without crossing an `El::above` overlay
@@ -125,13 +100,13 @@ impl RuntimeCore {
                     };
                     return visible.then(|| HighlightAnchor {
                         node: n.id,
-                        range: authored_highlight_range(n, spec, h),
+                        range: authored_highlight_range(h),
                     });
                 }
                 let (da, db) = super::links::drawn(n, h.start, h.end);
                 ((da as usize).min(len) < (db as usize).min(len)).then(|| HighlightAnchor {
                     node: n.id,
-                    range: authored_highlight_range(n, spec, h),
+                    range: authored_highlight_range(h),
                 })
             })
         };
@@ -298,7 +273,7 @@ impl RuntimeCore {
             }
             for (slot, r) in boxes {
                 let hit = &hits[slot];
-                let range = authored_highlight_range(n, spec, hit.highlight);
+                let range = authored_highlight_range(hit.highlight);
                 let wx0 = r[0] + dx;
                 let wy0 = r[1] + dy;
                 let wx1 = r[2] + dx;

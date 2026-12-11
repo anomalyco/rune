@@ -173,10 +173,22 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
                     let in_para = (a32 <= h.start && h.start <= b32) || (last && h.start > b32);
                     in_para.then(|| {
                         let at = h.start.min(b32) - a32;
-                        crate::text::TextHighlight { start: at, end: at, ..h.clone() }
+                        crate::text::TextHighlight {
+                            start: at,
+                            end: at,
+                            authored_start: at,
+                            authored_end: at,
+                            ..h.clone()
+                        }
                     })
                 } else {
-                    clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight { start, end, ..h.clone() })
+                    clip(h.start, h.end).map(|(start, end)| crate::text::TextHighlight {
+                        start,
+                        end,
+                        authored_start: start,
+                        authored_end: end,
+                        ..h.clone()
+                    })
                 }
             }).collect();
             rare.line_fills = src_rare.line_fills.iter().filter_map(|f| clip(f.start, f.end).map(|(start, end)| crate::el::LineFill { start, end, ..*f })).collect();
