@@ -318,6 +318,9 @@ impl TextField {
     }
 
     /// Creates a new headless multi-line field (`key("input")`) over `edit`.
+    ///
+    /// Multi-line layout does not imply newline insertion on `Return`; editors should call
+    /// [`.return_inserts_newline(true)`](Self::return_inserts_newline).
     pub fn area(edit: &TextEdit, style: TextStyle) -> Self {
         Self::wrap(text_input(edit, style).key("input"))
     }

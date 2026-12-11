@@ -10,9 +10,11 @@ pub(crate) fn key_named(name: &str) -> Option<Key> {
     })
 }
 
-/// A script step's modifier flags. `"cmd"` is the primary shortcut modifier, held as the shell
-/// reports it: with Super on macOS and with Ctrl elsewhere, so a script's "mod+k" works on every
-/// platform.
+/// Parses a script step's boolean modifier flags (`shift`, `ctrl`, `alt`, `logo`, `cmd`).
+///
+/// `"cmd": true` is the portable primary shortcut modifier (Command/`logo` on macOS/iOS, Control/`ctrl`
+/// on Linux and Windows, with `Mods::cmd` set). `"ctrl": true` sets only physical Control
+/// (`Mods::ctrl` without `Mods::cmd`) and does not trigger primary-command shortcuts on Linux or Windows.
 pub(crate) fn script_mods(e: &serde_json::Value) -> crate::Mods {
     let flag = |k: &str| e[k].as_bool().unwrap_or(false);
     key_table::mods_from_script(flag("shift"), flag("ctrl"), flag("alt"), flag("logo"), flag("cmd"))

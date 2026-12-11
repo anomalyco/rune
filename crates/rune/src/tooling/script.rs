@@ -1,4 +1,10 @@
 //! Parsing a `--script`'s JSON into input events.
+//!
+//! Key input rules:
+//! - `"type"` steps send character key events to the currently focused element and ignore `"key"`
+//!   as a typing target; focus the element first with `"tap"` or `"focus_key"`.
+//! - `"key"` and `"key-up"` steps use `"cmd": true` for cross-platform primary shortcuts
+//!   (Command on macOS/iOS, Control on Linux/Windows) and `"ctrl": true` for physical Control only.
 
 use super::*;
 
@@ -377,6 +383,8 @@ pub(crate) fn try_parse_script_bounded(
                 };
                 out.push(Ev { t: t + dur + 0.02, kind: up, pos: end_pos });
             }
+            // Sends character key events to whichever element currently holds focus.
+            // Does not focus or target `pos` / `"key"`; scripts must `"tap"` or `"focus_key"` first.
             "type" => {
                 let text = e["text"].as_str().unwrap_or("");
                 let every = script_secs(&e, "every", 0.035)?;

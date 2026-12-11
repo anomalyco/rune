@@ -63,7 +63,9 @@ See rustdoc on each builder and `examples/kit-gallery` for every option and scen
 - **Text inputs & forms:** `TextInput` and `TextArea` wrap `rune::TextEdit` (single-line,
   auto-growing, or scrolling; rich `Mark`s, `Mark::Pill` chips, line fills, `.plain()` composer
   mode, `.read_only(true)`, and `on_change` / `on_submit` / `on_blur` hooks; see
-  [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Wrap inputs or `Select` in `Field` for a
+  [`crates/rune-kit/examples/rich_editor.rs`](examples/rich_editor.rs)). Multi-line layout does
+  not imply newline insertion on Return: `TextArea` defaults to submit-on-Return for chat
+  composers, so document editors should opt in with `.return_inserts_newline(true)`. Wrap inputs or `Select` in `Field` for a
   visible label, wrapped `.prefix()` / `.suffix()` help text, and assertive `.error()` / `.error_opt()` validation messages (passing `.label(..)`
   on the inner editor for screen readers; prefer `Field` + `TextInput` over legacy `TextField`).
 - **Overlays & menus:** `Dialog` (modal or non-modal, pinned footer band, draggable header, and corner resizing), `Popover`, `HoverCard` (all 12 Floating UI `Placement`s),
