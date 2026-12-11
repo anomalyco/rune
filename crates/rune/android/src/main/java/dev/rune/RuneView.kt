@@ -30,6 +30,7 @@ import android.view.ViewConfiguration
 import android.view.ViewStructure
 import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeProvider
@@ -41,6 +42,7 @@ import android.view.inputmethod.InputMethodManager
 import java.io.IOException
 import java.util.Locale
 import java.util.function.Consumer
+import org.json.JSONObject
 
 /**
  * Native Android [SurfaceView] hosting one Rune [LayerHost], driven on demand by [Choreographer].
@@ -119,7 +121,7 @@ open class RuneView @JvmOverloads constructor(
             if (virtualViewId == HOST_VIEW_ID) {
                 makeRootPassive(info)
             } else {
-                applyNodeFlags(info)
+                applyNodeSemantics(info, virtualViewId, A11Y_FOCUS_NONE)
             }
             return info
         }
@@ -127,7 +129,7 @@ open class RuneView @JvmOverloads constructor(
         override fun findFocus(focus: Int): AccessibilityNodeInfo? {
             if (detached) return null
             val info = nativeA11yFindFocus(focus) ?: return null
-            applyNodeFlags(info)
+            applyNodeSemantics(info, A11Y_UNKNOWN_VIRTUAL_VIEW_ID, focus)
             return info
         }
 
@@ -299,15 +301,12 @@ open class RuneView @JvmOverloads constructor(
         info.contentDescription = null
     }
 
-    private fun applyNodeFlags(info: AccessibilityNodeInfo) {
-        if (Build.VERSION.SDK_INT < 28) return
+    private fun applyNodeSemantics(
+        info: AccessibilityNodeInfo,
+        virtualViewId: Int,
+        focusType: Int,
+    ) {
         val cls = info.className?.toString() ?: return
-        if (cls != "android.widget.TextView" &&
-            cls != "android.view.View" &&
-            cls != "android.widget.ImageView"
-        ) {
-            return
-        }
         tmpRect.setEmpty()
         info.getBoundsInScreen(tmpRect)
         val hasBounds =
@@ -315,7 +314,9 @@ open class RuneView @JvmOverloads constructor(
         getLocationOnScreen(tmpLocation)
         val clickable =
             info.actionList.contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_CLICK)
-        val flags = nativeA11yNodeFlags(
+        val payload = nativeA11yNodeSemantics(
+            virtualViewId,
+            focusType,
             cls,
             tmpRect.left - tmpLocation[0],
             tmpRect.top - tmpLocation[1],
@@ -327,12 +328,58 @@ open class RuneView @JvmOverloads constructor(
             info.childCount,
             info.isFocusable,
             clickable,
-        )
-        if ((flags and FLAG_SCREEN_READER_FOCUSABLE) != 0) {
-            info.isScreenReaderFocusable = true
+        ) ?: return
+        val obj = try {
+            JSONObject(payload)
+        } catch (_: Exception) {
+            return
         }
-        if ((flags and FLAG_HEADING) != 0) {
-            info.isHeading = true
+        if (Build.VERSION.SDK_INT >= 28) {
+            val flags = obj.optInt("f", 0)
+            if ((flags and FLAG_SCREEN_READER_FOCUSABLE) != 0) {
+                info.isScreenReaderFocusable = true
+            }
+            if ((flags and FLAG_HEADING) != 0) {
+                info.isHeading = true
+            }
+            val paneTitle = obj.optString("p", "")
+            if (paneTitle.isNotEmpty()) {
+                info.paneTitle = paneTitle
+            }
+        }
+        val collection = obj.optJSONArray("c")
+        if (collection != null && collection.length() >= 4) {
+            @Suppress("DEPRECATION")
+            info.collectionInfo = AccessibilityNodeInfo.CollectionInfo.obtain(
+                collection.optInt(0, 0),
+                collection.optInt(1, 0),
+                collection.optBoolean(2, false),
+                collection.optInt(3, AccessibilityNodeInfo.CollectionInfo.SELECTION_MODE_NONE),
+            )
+        }
+        val item = obj.optJSONArray("i")
+        if (item != null && item.length() >= 6) {
+            @Suppress("DEPRECATION")
+            info.collectionItemInfo = AccessibilityNodeInfo.CollectionItemInfo.obtain(
+                item.optInt(0, 0),
+                item.optInt(1, 1),
+                item.optInt(2, 0),
+                item.optInt(3, 1),
+                item.optBoolean(4, false),
+                item.optBoolean(5, false),
+            )
+        }
+        val customActions = obj.optJSONArray("a")
+        if (customActions != null) {
+            for (idx in 0 until customActions.length()) {
+                val pair = customActions.optJSONArray(idx) ?: continue
+                if (pair.length() < 2) continue
+                val actionId = pair.optInt(0, 0)
+                val label = pair.optString(1, "")
+                if (actionId != 0 && label.isNotEmpty()) {
+                    info.addAction(AccessibilityNodeInfo.AccessibilityAction(actionId, label))
+                }
+            }
         }
     }
 
@@ -1133,6 +1180,30 @@ open class RuneView @JvmOverloads constructor(
         a11yWakeRunnable = null
     }
 
+    /** Called by Rust (UI thread) when a titled pane (dialog, sheet, or page) changes on API 28+. */
+    fun sendA11yPaneEvent(
+        virtualViewId: Int,
+        changeType: Int,
+        title: String?,
+        className: String?,
+    ) {
+        if (detached || Build.VERSION.SDK_INT < 28) return
+        if (accessibilityManager?.isEnabled != true) return
+        val viewParent = parent ?: return
+        @Suppress("DEPRECATION")
+        val event = AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)
+        event.packageName = context.packageName
+        if (!className.isNullOrEmpty()) {
+            event.className = className
+        }
+        event.setSource(this, virtualViewId)
+        event.contentChangeTypes = changeType
+        if (!title.isNullOrEmpty()) {
+            event.text.add(title)
+        }
+        viewParent.requestSendAccessibilityEvent(this, event)
+    }
+
     /** Called by Rust from any thread (via JNI) when a [Waker] or [AppHandle] wakes the app. */
     fun postWake() {
         if (!detached) {
@@ -1731,7 +1802,9 @@ open class RuneView @JvmOverloads constructor(
     ): Boolean
     private external fun nativeA11yHover(action: Int, x: Float, y: Float): Boolean
     private external fun nativeA11yWake(attempt: Long)
-    private external fun nativeA11yNodeFlags(
+    private external fun nativeA11yNodeSemantics(
+        virtualViewId: Int,
+        focusType: Int,
         className: String,
         left: Int,
         top: Int,
@@ -1743,7 +1816,7 @@ open class RuneView @JvmOverloads constructor(
         childCount: Int,
         focusable: Boolean,
         clickable: Boolean,
-    ): Int
+    ): String?
     private external fun nativeSelectionHandleGrab(kind: Int, xPx: Float, yPx: Float)
     private external fun nativeSelectionHandleMove(xPx: Float, yPx: Float)
     private external fun nativeSelectionHandleRelease()
@@ -1833,6 +1906,8 @@ open class RuneView @JvmOverloads constructor(
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0
         private const val FLAG_HEADING = 1 shl 1
+        private const val A11Y_UNKNOWN_VIRTUAL_VIEW_ID = -2
+        private const val A11Y_FOCUS_NONE = 0
         private const val USER_PRESENCE_OK = 0
         private const val USER_PRESENCE_UNAVAILABLE = 1
         private const val USER_PRESENCE_NOT_ENROLLED = 2
