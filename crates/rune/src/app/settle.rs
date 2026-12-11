@@ -26,6 +26,11 @@ impl<S: 'static> App<S> {
     /// stderr logs each timed-out frame plus an end-of-run timeout summary.
     /// Ignored when `--settle` is not passed and in windowed or web runs.
     ///
+    /// When waiting on a [`Latest`](crate::Latest), check `!state.results.is_busy()` rather than
+    /// `!state.results.is_pending()` so `--settle` also waits for
+    /// [`AppSpec::poll`](crate::AppSpec::poll) to consume an already-landed answer with
+    /// [`Latest::take`](crate::Latest::take) and rebuild the view.
+    ///
     /// ```no_run
     /// use std::time::Duration;
     /// use rune::{App, AppSpec, el};
