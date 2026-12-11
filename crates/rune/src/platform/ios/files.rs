@@ -119,6 +119,11 @@ impl FileHandleProvider for SecurityScopedProvider {
         })))
     }
 
+    fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(self.guard.path())?;
+        crate::file_dialog::read_file_range(&mut file, offset, len)
+    }
+
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         let file = std::fs::File::create(self.guard.path())?;
         Ok(Box::new(BufWriter::new(ScopedFile {

@@ -91,6 +91,11 @@ impl FileHandleProvider for Document {
         Ok(Box::new(self.open_fd("r")?))
     }
 
+    fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let mut file = self.open_fd("r")?;
+        crate::file_dialog::read_file_range(&mut file, offset, len)
+    }
+
     fn writer(&self) -> io::Result<Box<dyn Write + Send>> {
         Ok(Box::new(self.open_fd("wt")?))
     }
