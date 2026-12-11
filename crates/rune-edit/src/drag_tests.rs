@@ -132,3 +132,33 @@ fn drag_slice_full_fit_checks_budget_and_over_budget_same_field_move_is_noop() {
     assert_eq!(over.text, "hello world");
     assert_eq!((over.anchor, over.focus), (6, 11));
 }
+
+#[test]
+fn rich_drag_with_preceding_soft_break_does_not_underflow() {
+    let mut e = TextEdit::from_parts("one\ntwo\nthree\nfour", vec![], vec![Block::Paragraph; 4])
+        .with_soft_breaks(vec![1, 3]);
+    e.clear_history();
+
+    // Single-line selection after an earlier soft break (idx < line_a).
+    e.set_selection(8, 13);
+    let single = e.extract_drag_slice().expect("single-line slice");
+    assert_eq!(single.plain(), "three");
+    assert!(single.soft_breaks.is_empty());
+
+    // Multi-line selection with both a preceding soft break (line 1) and an internal one (line 3).
+    e.set_selection(8, 18);
+    let multi = e.extract_drag_slice().expect("multi-line slice");
+    assert_eq!(multi.plain(), "three\nfour");
+    assert_eq!(multi.soft_breaks, vec![1]);
+
+    assert!(e.drag_selection_to(0, false));
+    assert_eq!(e.text, "three\nfourone\ntwo\n");
+    assert_eq!((e.anchor, e.focus), (0, 10));
+    assert_eq!(e.soft_breaks(), &[1, 2]);
+    assert_eq!(e.history_len(), (1, 0));
+
+    e.undo();
+    assert_eq!(e.text, "one\ntwo\nthree\nfour");
+    assert_eq!((e.anchor, e.focus), (8, 18));
+    assert_eq!(e.soft_breaks(), &[1, 3]);
+}

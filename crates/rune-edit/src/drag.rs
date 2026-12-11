@@ -101,7 +101,7 @@ impl TextEdit {
             .iter()
             .filter_map(|&sb| {
                 let idx = sb as usize;
-                (idx > line_a && idx <= line_end).then_some((idx - line_a) as u32)
+                (idx > line_a && idx <= line_end).then(|| (idx - line_a) as u32)
             })
             .collect();
         Some(DraggedSlice { plain, marks, blocks, soft_breaks, rich: true })
