@@ -22,7 +22,7 @@ pub(crate) use path_guard::{
 pub(crate) use path_guard::{
     PrivateStagingDir, check_output_target, open_new_guarded_file, prepare_guarded_output_path,
 };
-#[cfg(all(test, unix))]
+#[cfg(all(test, unix, not(target_arch = "wasm32")))]
 pub(crate) use path_guard::check_output_target_with_roots_for_test;
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(any(target_os = "android", not(any(feature = "tooling", feature = "hot", debug_assertions, test))), allow(unused_imports))]
