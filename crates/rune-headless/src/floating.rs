@@ -119,6 +119,13 @@ impl FloatingPlacement {
         self
     }
 
+    /// Updates the preferred [`Placement`] while preserving gap, margin, collision flags, fit,
+    /// rounding, and boundary.
+    pub(crate) fn set_placement(mut self, placement: Placement) -> Self {
+        self.placement = placement;
+        self
+    }
+
     /// Returns the configured preferred [`Placement`].
     pub const fn placement(&self) -> Placement {
         self.placement

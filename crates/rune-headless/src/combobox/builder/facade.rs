@@ -36,7 +36,7 @@ impl<S: 'static> Combobox<S> {
 
     delegate_builder_methods!(
         0 => "ErasedCombobox";
-        ((impl Into<String>): label, placeholder, search_label)
+        ((impl Into<String>): label, placeholder, search_label, boundary)
         ((Option<&str>): current, current_label)
         ((bool): external_filter, disabled, modal_wheel_outside, controls, wire_trigger_role, multiple, close_on_choose)
         ((El): trigger, search_input, surface, list_container, empty_content, footer)

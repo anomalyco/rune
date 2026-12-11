@@ -49,6 +49,7 @@ pub struct Popover {
     open: bool,
     placement: Placement,
     gutter: f32,
+    boundary: Option<String>,
     padding: f32,
     min_width: Option<f32>,
     max_width: Option<f32>,
@@ -80,6 +81,7 @@ impl Popover {
             open: false,
             placement: Placement::Bottom,
             gutter: 4.0,
+            boundary: None,
             padding: 12.0,
             min_width: None,
             max_width: None,
@@ -154,6 +156,26 @@ impl Popover {
     }
     pub fn gutter(mut self, g: f32) -> Self {
         self.gutter = g;
+        self
+    }
+    /// Keeps the open popover inside the element keyed `key` (intersected with the window) when it
+    /// flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)) — for example
+    /// a pane, split region, or safe area left free by system bars and an on-screen keyboard.
+    ///
+    /// Passing an empty string clears any previously configured boundary and returns to clamping
+    /// against the full window (matching [`Menu::boundary`](crate::Menu::boundary) and
+    /// [`PopupList::boundary`](crate::PopupList::boundary)). Falls back to the window when no
+    /// element with `key` is mounted.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::Popover;
+    ///
+    /// let _popover = Popover::new("share").boundary("safe-area");
+    /// ```
+    pub fn boundary(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        self.boundary = (!key.is_empty()).then_some(key);
         self
     }
     /// Draws a decorative pointer arrow (`.a11y_hidden()`) on the popover edge facing its anchor
@@ -412,7 +434,10 @@ impl Popover {
         }
 
         let effective_gap = self.gutter + active_arrow.unwrap_or(0.0);
-        let floating = crate::headless::FloatingPlacement::new(self.placement).gap(effective_gap);
+        let mut floating = crate::headless::FloatingPlacement::new(self.placement).gap(effective_gap);
+        if let Some(boundary) = self.boundary {
+            floating = floating.boundary(boundary);
+        }
         layer.push(floating.apply(surface, &anchor_key));
     }
 
