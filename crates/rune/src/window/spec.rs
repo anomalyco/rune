@@ -709,7 +709,16 @@ impl<S: 'static> WindowSpec<S> {
         self.app.placement.override_from_options(&self.options);
         self
     }
-    pub fn state(mut self, state: S) -> Self { self.app = self.app.init(move || state); self }
+    /// Build this window's initial state with `f` instead of [`AppSpec::init`], like [`App::init`].
+    pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
+        self.app = self.app.init(f);
+        self
+    }
+    /// Seed this window with an already-constructed initial `state`, like [`App::with_state`].
+    pub fn state(mut self, state: S) -> Self {
+        self.app = self.app.with_state(state);
+        self
+    }
     pub fn on_created(mut self, callback: impl FnOnce(crate::window::WindowHandle) + 'static) -> Self {
         self.on_created = Some(Box::new(callback));
         self

@@ -9,7 +9,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -22,10 +21,6 @@ use rune_perf_monitor::ui::{
     StageBreakdown, VerdictKind, WindowMetrics, format_summary_json, format_summary_text,
 };
 use rune_perf_monitor::{Activity, CacheCounts, Capture, Control, Readiness};
-
-thread_local! {
-    static INIT_PANEL: RefCell<Option<PerfPanelState>> = const { RefCell::new(None) };
-}
 
 const DEMO_SPANS: &[PerfSpanEntry<'static>] = &[
     PerfSpanEntry::new("scene.cull", 420)
@@ -56,11 +51,8 @@ struct DemoState {
 }
 
 impl DemoState {
-    fn init() -> Self {
+    fn with_panel(mut perf: PerfPanelState) -> Self {
         let mut feed = PerfProcessFeed::new();
-        let mut perf = INIT_PANEL
-            .with(|slot| slot.borrow_mut().take())
-            .unwrap_or_else(|| PerfPanelState::default().with_layout(PerfLayout::BottomFull));
         let initial = perf.show(&mut feed, rune::time::now(), 0.0);
         Self {
             feed,
@@ -509,7 +501,6 @@ fn main() {
     let panel = PerfPanelState::default().with_layout(PerfLayout::BottomFull);
     let observer = panel.observer();
     let gate = observer.gate();
-    INIT_PANEL.with(|slot| *slot.borrow_mut() = Some(panel));
 
     let spec = AppSpec::<DemoState> {
         scenes: &[
@@ -530,15 +521,10 @@ fn main() {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new(
-            "Rune PerfPanel Demo",
-            (1_040.0, 680.0),
-            DemoState::init,
-            view,
-        )
+        ..AppSpec::without_init("Rune PerfPanel Demo", (1_040.0, 680.0), view)
     };
 
-    App::new(spec)
+    App::new_with(spec, move || DemoState::with_panel(panel))
         .on_frame_observation_when(gate, move |ev| observer.observe(ev))
         .on_rest(on_rest)
         .on_close(on_close)
