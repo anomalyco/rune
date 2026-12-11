@@ -88,6 +88,7 @@ mod native {
     use objc2_foundation::{NSBundle, NSDictionary, NSString};
 
     use crate::app::App;
+    use crate::platform::ios::chrome;
     use crate::platform::ios::driver::{BoxedApp, IosApp};
     use crate::platform::ios::links;
     use crate::platform::ios::remote_notification;
@@ -605,13 +606,13 @@ mod native {
         app: Box<dyn IosApp>,
         bounds: CGRect,
     ) -> Option<Retained<AnyObject>> {
-        let vc_cls = AnyClass::get(c"UIViewController")?;
+        let initial_chrome = app.current_system_chrome();
         // SAFETY: called on UIKit's main thread with a live `UIWindow`.
         unsafe {
-            let vc: Retained<AnyObject> = msg_send![vc_cls, new];
+            let vc = chrome::new_root_view_controller(initial_chrome)?;
             let rune_view = create_rune_view(app, bounds);
-            let _: () = msg_send![&*vc, setView: &*rune_view];
-            let _: () = msg_send![window, setRootViewController: &*vc];
+            let () = msg_send![&*vc, setView: &*rune_view];
+            let () = msg_send![window, setRootViewController: &*vc];
             Some(rune_view)
         }
     }

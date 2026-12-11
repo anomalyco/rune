@@ -86,6 +86,7 @@ pub(super) struct HostInit {
     pub(super) windows_window: crate::WindowsWindowOptions,
     pub(super) exclude_from_capture: Option<bool>,
     pub(super) keep_awake: bool,
+    pub(super) system_chrome: crate::SystemChrome,
     pub(super) color_scheme: crate::ColorScheme,
     pub(super) window_backdrop: crate::WindowBackdrop,
     pub(super) resize_anchor: crate::ResizeAnchor,
@@ -196,6 +197,7 @@ impl Host {
         let windows_window = std::mem::take(&mut app.windows_window);
         let exclude_from_capture = app.exclude_from_capture;
         let keep_awake = app.keep_awake;
+        let system_chrome = app.system_chrome;
         let color_scheme = app.color_scheme;
         let window_backdrop = app.window_backdrop;
         let resize_anchor = app.resize_anchor;
@@ -328,6 +330,7 @@ impl Host {
             windows_window,
             exclude_from_capture,
             keep_awake,
+            system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
@@ -402,6 +405,7 @@ impl Host {
             windows_window,
             exclude_from_capture,
             keep_awake,
+            system_chrome,
             color_scheme,
             window_backdrop,
             resize_anchor,
@@ -477,6 +481,8 @@ impl Host {
         app.rt_mut().host.set_resize_anchor(resize_anchor);
         app.rt_mut().host.keep_awake = keep_awake;
         native_handle.seed_keep_awake(keep_awake);
+        app.rt_mut().host.system_chrome.seed(system_chrome);
+        native_handle.seed_system_chrome(system_chrome);
         if fit_height {
             let size = args.size.unwrap_or(geometry.size);
             geometry.min_size = options.fit_min_size(geometry.min_size);

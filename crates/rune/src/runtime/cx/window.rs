@@ -365,6 +365,12 @@ impl<S> Cx<S> {
     /// [`WindowHandle::set_keep_awake`](crate::WindowHandle::set_keep_awake)).
     #[inline(always)]
     pub fn keep_awake(&self) -> bool { self.core.keep_awake() }
+    /// Active per-screen mobile system chrome preferences
+    /// ([`App::system_chrome`](crate::App::system_chrome),
+    /// [`Tx::set_system_chrome`](crate::Tx::set_system_chrome),
+    /// [`WindowHandle::set_system_chrome`](crate::WindowHandle::set_system_chrome)).
+    #[inline(always)]
+    pub fn system_chrome(&self) -> crate::SystemChrome { self.core.system_chrome() }
     /// The whole-window system backdrop material currently active behind this window or overlay,
     /// as confirmed by the operating system.
     ///

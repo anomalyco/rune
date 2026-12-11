@@ -279,6 +279,8 @@ tx_cold_fields! {
             window_aspect_ratio: Option<Option<(f32, f32)>>,
             /// `Tx::set_keep_awake`: requests keeping the display awake while this window is shown.
             keep_awake: Option<bool>,
+            /// `Tx::set_system_chrome`: updates mobile system chrome (orientations, status bar, home indicator).
+            system_chrome: Option<crate::SystemChrome>,
             /// `Tx::set_represented_file`: `Some(Some(path))` sets, `Some(None)` clears.
             represented_file: Option<Option<std::path::PathBuf>>,
             /// `Tx::set_document_edited`.

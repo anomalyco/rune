@@ -34,6 +34,8 @@ pub(super) struct NativeWindow {
     pub(super) non_winit_placement: Mutex<Option<(crate::windows::WindowPlacement, (f32, f32))>>,
     /// Requested keep-awake state (`0` = unset, `1` = false, `2` = true).
     pub(super) keep_awake: std::sync::atomic::AtomicU8,
+    /// Requested mobile system chrome (`0` = unset/default; bit 15 = seeded/set, bits 0..=12 = packed `SystemChrome`).
+    pub(super) system_chrome: std::sync::atomic::AtomicU16,
     /// Whether pointer hit-testing is disabled (`set_click_through`).
     pub(super) click_through: AtomicBool,
     /// Whether the window is concealed (`set_concealed`): invisible, click-through, still key.

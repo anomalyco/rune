@@ -593,6 +593,11 @@ impl Window {
         {
             h.set_keep_awake_state(keep_awake);
         }
+        if let Some(chrome) = self.app.rt_mut().host.system_chrome.take_change().copied()
+            && let Some(h) = &self.handle
+        {
+            h.set_system_chrome_state(chrome);
+        }
         self.take_desktop_opacity(start);
         let rt = self.app.rt_mut();
         rt.host.fit.take_held();

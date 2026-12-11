@@ -509,6 +509,18 @@ impl Tx {
         self.cold_mut().keep_awake = Some(keep_awake);
     }
 
+    /// Updates per-screen mobile system chrome preferences (supported orientations, status bar
+    /// visibility and style, home indicator auto-hide, and deferred system-gesture edges); the
+    /// last call in a turn wins.
+    ///
+    /// Applied immediately on iOS via `UIViewController` appearance and orientation refresh hooks;
+    /// tracked in [`Cx::system_chrome`](crate::Cx::system_chrome) and
+    /// [`Runtime::system_chrome`](crate::Runtime::system_chrome) as a zero-overhead no-op on
+    /// desktop and web.
+    pub fn set_system_chrome(&mut self, chrome: crate::SystemChrome) {
+        self.cold_mut().system_chrome = Some(chrome);
+    }
+
     /// Resize this window's content to `size` points, as an onboarding window changes height
     /// per step. The edge selected by [`App::resize_anchor`](crate::App::resize_anchor)
     /// (default [`ResizeAnchor::TopLeft`](crate::ResizeAnchor::TopLeft)) stays put, and both

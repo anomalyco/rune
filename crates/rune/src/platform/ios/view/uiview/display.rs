@@ -9,7 +9,9 @@ use objc2_core_foundation::{CGFloat, CGRect, CGSize};
 use crate::platform::ios::machine::{Event, Surface};
 use crate::platform::ios::{insets, presses};
 
-use super::super::{cell_ptr, lifecycle, retain_live_view, scale, step_view_retained, tint};
+use super::super::{
+    cell_ptr, lifecycle, read_view_system_chrome, retain_live_view, scale, step_view_retained, tint,
+};
 use super::text_responder_is_first;
 
 /// ABI-compatible layout for UIKit's `UIEdgeInsets`.
@@ -309,6 +311,8 @@ pub(super) extern "C" fn did_move_to_window(this: *mut AnyObject, _cmd: Sel) {
                     safe_area,
                 },
             );
+            let chrome = read_view_system_chrome(&*view);
+            crate::platform::ios::chrome::sync_view_controller_chrome(&*view, chrome);
             if !text_responder_is_first(&*view) {
                 presses::ensure_first_responder(Retained::as_ptr(&view).cast_mut());
             }

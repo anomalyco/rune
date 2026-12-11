@@ -75,6 +75,19 @@ pub unsafe extern "C" fn rune_ios_view_scroll_to_top(view_ptr: *mut c_void) {
     unsafe { view::dispatch_scroll_to_top(view_ptr) };
 }
 
+/// Reads the current [`crate::SystemChrome`] preferences for `view` as a UIKit-ready C struct.
+/// Must be called on the main thread.
+///
+/// # Safety
+/// `view` must be null or a live `RuneView *` on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rune_ios_view_system_chrome(
+    view_ptr: *mut c_void,
+) -> super::chrome::FfiSystemChrome {
+    // SAFETY: caller upholds the main-thread pointer contract.
+    super::chrome::FfiSystemChrome::from_chrome(unsafe { view::read_system_chrome(view_ptr) })
+}
+
 /// Tears down a `RuneView`'s display link and Metal surface and releases the owned +1 reference
 /// returned by [`crate::ios::view`] / [`crate::ios::view_app`]. Must be called on the main thread.
 ///
