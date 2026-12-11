@@ -458,7 +458,7 @@ impl CachedHourCycle {
     fn get_or_init_notifying(&'static self, read: fn() -> Option<HourCycle>, on_late: fn()) -> HourCycle {
         let encoded = self.0.get_or_init_with(
             "rune-hour-cycle",
-            crate::platform::preferences::CachedPref::<u8>::FIRST_ANSWER,
+            std::time::Duration::ZERO,
             move || read().map_or(ENCODED_H24, encode),
             on_late,
         );

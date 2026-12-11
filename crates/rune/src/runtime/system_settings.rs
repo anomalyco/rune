@@ -222,6 +222,17 @@ impl window_requests::HostState {
         true
     }
 
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) without
+    /// marking an explicit override and without trusting a shared platform cache when this
+    /// runtime has not yet recorded its own hour cycle.
+    pub(super) fn set_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.system_hour_cycle_override { return false; }
+        if self.system_hour_cycle == Some(cycle) { return false; }
+        self.system_hour_cycle = Some(cycle);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
     #[inline]
     pub(crate) fn safe_area(&self) -> [f32; 4] {
         self.safe_area.unwrap_or_else(crate::runtime::cx::safe_area_insets)
@@ -678,6 +689,18 @@ impl RuntimeCore {
     pub(crate) fn sync_os_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
         if self.host.system_hour_cycle_override { return false; }
         let changed = self.host.set_os_hour_cycle(cycle);
+        if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) unless
+    /// overridden via [`Self::set_system_hour_cycle`]. Unlike [`Self::sync_os_hour_cycle`], an
+    /// unseeded runtime always treats the first delivered event as a transition so updating a
+    /// process-wide cache can never swallow it.
+    #[inline]
+    pub(crate) fn apply_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.host.system_hour_cycle_override { return false; }
+        let changed = self.host.set_os_hour_cycle_event(cycle);
         if changed { self.commit.dirty = true; }
         changed
     }

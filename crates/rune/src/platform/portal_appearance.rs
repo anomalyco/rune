@@ -470,8 +470,14 @@ mod dbus {
 
     /// The desktop's configured clock format (`org.gnome.desktop.interface` `clock-format`),
     /// cached from the Settings portal or a one-shot off-UI-thread fallback, or `None` when
-    /// unanswered.
-    pub(crate) fn hour_cycle() -> Option<crate::HourCycle> { read_pref(None, || stored_clock_format(CLOCK_FORMAT.load(Ordering::Relaxed))) }
+    /// unanswered. Never blocks the UI thread: starts the background portal/GSettings worker if
+    /// needed and returns the cached value immediately; when the worker resolves a clock format,
+    /// `redraw_windows` wakes tracked windows so views re-sync reactively.
+    pub(crate) fn hour_cycle() -> Option<crate::HourCycle> {
+        if left_to_app() { return None; }
+        start_worker_once(&WATCH, false, start);
+        stored_clock_format(CLOCK_FORMAT.load(Ordering::Relaxed))
+    }
 
     /// The desktop's configured caret blink timing (`org.gnome.desktop.interface` `cursor-blink`
     /// and `cursor-blink-time`), or `None` when neither the portal nor fallback has answered.

@@ -14,7 +14,10 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject};
 use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::NSString;
+use objc2_foundation::{
+    NSCurrentLocaleDidChangeNotification, NSNotificationName, NSString,
+    NSSystemClockDidChangeNotification,
+};
 use winit::window::Window;
 
 use rune_core::HourCycle;
@@ -101,7 +104,7 @@ fn refresh_and_notify() {
 
 fn register_observer(
     center: &AnyObject,
-    name: &str,
+    name: &NSNotificationName,
     queue: *const AnyObject,
 ) -> Option<Retained<AnyObject>> {
     let block = RcBlock::new(|_: *mut AnyObject| {
@@ -109,14 +112,13 @@ fn register_observer(
             eprintln!("rune: Apple hour-cycle notification callback panicked");
         }
     });
-    let ns_name = NSString::from_str(name);
     // SAFETY: `center` is a live `NSNotificationCenter`, `queue` is either null or a live
-    // `NSOperationQueue`, `ns_name` is a valid `NSString`, and
+    // `NSOperationQueue`, `name` is an immutable Foundation `NSNotificationName`, and
     // `addObserverForName:object:queue:usingBlock:` copies `block` and returns a retained token.
     unsafe {
         msg_send![
             center,
-            addObserverForName: &*ns_name,
+            addObserverForName: name,
             object: std::ptr::null::<AnyObject>(),
             queue: queue,
             usingBlock: &*block
@@ -144,10 +146,16 @@ fn ensure_observers() {
         let queue_ptr = main_queue
             .as_deref()
             .map_or(std::ptr::null(), std::ptr::from_ref);
-        for name in [
-            "NSCurrentLocaleDidChangeNotification",
-            "NSSystemClockDidChangeNotification",
-        ] {
+        // SAFETY: Foundation exports immutable, process-lifetime `NSNotificationName` globals
+        // whose runtime values (such as `kCFLocaleCurrentLocaleDidChangeNotification`) can differ
+        // from their symbol names.
+        let names = unsafe {
+            [
+                NSCurrentLocaleDidChangeNotification,
+                NSSystemClockDidChangeNotification,
+            ]
+        };
+        for name in names {
             if let Some(token) = register_observer(&center, name, queue_ptr) {
                 std::mem::forget(token);
             }

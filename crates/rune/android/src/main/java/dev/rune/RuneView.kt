@@ -2712,6 +2712,7 @@ open class RuneView @JvmOverloads constructor(
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)
+    private external fun nativeSetHourCycle(is24Hour: Boolean)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()

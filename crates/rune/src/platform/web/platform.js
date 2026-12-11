@@ -1055,10 +1055,15 @@ export function viewport(canvas, callback, embedded) {
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
+    let lastHourCycle = null;
     const languageChange = () => {
+        if (disposed) return;
         callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
         const hourCycle = systemHourCycle();
-        if (hourCycle) callback(JSON.stringify({ kind: 'hour_cycle', hourCycle }));
+        if (hourCycle && hourCycle !== lastHourCycle) {
+            lastHourCycle = hourCycle;
+            callback(JSON.stringify({ kind: 'hour_cycle', hourCycle }));
+        }
     };
     const CLOCK_DRIFT_THRESHOLD_MS = 2000;
     const sampleClock = () => ({

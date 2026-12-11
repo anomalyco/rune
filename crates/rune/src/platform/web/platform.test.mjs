@@ -354,6 +354,74 @@ test('systemHourCycle reads Intl.DateTimeFormat resolvedOptions hourCycle and ho
     }
 });
 
+test('unseeded viewports each receive their first languagechange hour_cycle transition and dedupe repeats per runtime', async () => {
+    const origIntl = globalThis.Intl;
+    const origNav = globalThis.navigator;
+    let currentHourCycle = 'h12';
+    try {
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hourCycle: currentHourCycle }) };
+            },
+        };
+        Object.defineProperty(globalThis, 'navigator', {
+            value: { languages: ['en-US'], language: 'en-US' },
+            configurable: true,
+        });
+
+        // Pre-querying systemHourCycle() must not prevent unseeded viewports from receiving their
+        // first languagechange hour_cycle event.
+        assert.equal(platform.systemHourCycle(), 'h12');
+
+        const { doc, win, body } = installDom();
+        const canvasA = doc.createElement('canvas');
+        const canvasB = doc.createElement('canvas');
+        body.append(canvasA, canvasB);
+        const eventsA = [];
+        const eventsB = [];
+        const disposeA = platform.viewport(canvasA, msg => eventsA.push(JSON.parse(msg)), false);
+        const disposeB = platform.viewport(canvasB, msg => eventsB.push(JSON.parse(msg)), true);
+        await Promise.resolve();
+
+        assert.equal(eventsA.some(e => e.kind === 'hour_cycle'), false, 'mount leaves viewport A unseeded');
+        assert.equal(eventsB.some(e => e.kind === 'hour_cycle'), false, 'mount leaves viewport B unseeded');
+
+        // First languagechange delivers hour_cycle to both unseeded runtimes even if the value
+        // matches an earlier systemHourCycle() read.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h12' }]);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h12' }]);
+
+        // Repeated languagechange with the same hourCycle does not emit duplicate hour_cycle events.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), []);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), []);
+
+        // Transitioning to h23 delivers the update to every live viewport.
+        currentHourCycle = 'h23';
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h23' }]);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h23' }]);
+
+        // Disposing viewport A stops its updates while viewport B still receives new transitions.
+        eventsA.length = 0;
+        eventsB.length = 0;
+        disposeA();
+        currentHourCycle = 'h11';
+        win.dispatchEvent({ type: 'languagechange' });
+        assert.deepEqual(eventsA, []);
+        assert.deepEqual(eventsB.filter(e => e.kind === 'hour_cycle'), [{ kind: 'hour_cycle', hourCycle: 'h11' }]);
+        disposeB();
+    } finally {
+        globalThis.Intl = origIntl;
+        Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+    }
+});
+
 async function decodeTestPng(png) {
     // Verify PNG signature, parse IHDR/sRGB/IDAT/IEND chunks and CRCs, inflate IDAT, unfilter Sub rows.
     assert.deepEqual(png.slice(0, 8), new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));

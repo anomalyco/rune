@@ -428,7 +428,7 @@ fn is_stale_view(env: *mut JNIEnv, this: jobject) -> bool {
 }
 
 unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
-    jni_guard((), || dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut()))
+    jni_guard((), || { let _ = dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_set_locales(env: *mut JNIEnv, this: jobject, language_tags: jstring) {
@@ -451,11 +451,11 @@ unsafe extern "system" fn native_set_hour_cycle(env: *mut JNIEnv, this: jobject,
 }
 
 unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || dispatch(env, this, Event::Started, ptr::null_mut()))
+    jni_guard((), || { let _ = dispatch(env, this, Event::Started, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || dispatch(env, this, Event::Resumed, ptr::null_mut()))
+    jni_guard((), || { let _ = dispatch(env, this, Event::Resumed, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {

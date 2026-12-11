@@ -99,12 +99,20 @@ fn motion_contrast_languages_and_focus_short_circuit_unchanged_values() {
     assert_eq!(parse_hour_cycle(&json!("h12")), Some(crate::HourCycle::H12));
     assert_eq!(parse_hour_cycle(&json!("unknown")), None);
     assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "" })));
-    let _initial_applied = apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h12" }));
+    assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h12" })));
     assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H12);
     assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h11" })));
     assert!(apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
     assert_eq!(rt.system_hour_cycle(), crate::HourCycle::H24);
     assert!(!apply_hour_cycle(rt.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h24" })));
+    // A second unseeded runtime still sees its first languagechange transition even after another
+    // runtime already updated the process cache, while an explicit override keeps winning.
+    let (mut unseeded, _, _) = test_runtime();
+    assert!(apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H24);
+    unseeded.set_system_hour_cycle(crate::HourCycle::H12);
+    assert!(!apply_hour_cycle(unseeded.core_mut(), &json!({ "kind": "hour_cycle", "hourCycle": "h23" })));
+    assert_eq!(unseeded.system_hour_cycle(), crate::HourCycle::H12);
 
     // Focus transitions None -> Some(true) once, then no-ops on duplicate true, then flips to false.
     {

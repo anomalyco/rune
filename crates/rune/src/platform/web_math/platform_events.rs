@@ -124,9 +124,10 @@ pub(crate) fn parse_hour_cycle(value: &serde_json::Value) -> Option<crate::HourC
 
 pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
     let Some(cycle) = parse_hour_cycle(&event["hourCycle"]) else { return false };
+    let changed = rt.apply_os_hour_cycle_event(cycle);
     #[cfg(target_arch = "wasm32")]
     crate::platform::hour_cycle::store_web_cached(cycle);
-    rt.sync_os_hour_cycle(cycle)
+    changed
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

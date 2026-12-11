@@ -11,7 +11,10 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSString, NSSystemClockDidChangeNotification,
+};
 
 use crate::platform::main_queue;
 
@@ -188,6 +191,15 @@ pub(super) unsafe fn register_observers(
             // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
             LifecycleNotification::ReducedTransparencyChanged => unsafe {
                 UIAccessibilityReduceTransparencyStatusDidChangeNotification
+            },
+            // SAFETY: immutable Foundation `NSNotificationName` global (runtime string value is
+            // `kCFLocaleCurrentLocaleDidChangeNotification`, not the symbol name).
+            LifecycleNotification::LocaleChanged => unsafe {
+                NSCurrentLocaleDidChangeNotification
+            },
+            // SAFETY: immutable Foundation `NSNotificationName` global.
+            LifecycleNotification::SystemClockChanged => unsafe {
+                NSSystemClockDidChangeNotification
             },
             _ => {
                 ns_name_owned = NSString::from_str(name);
