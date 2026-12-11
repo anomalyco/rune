@@ -12,15 +12,25 @@ use crate::el::{KeymapSnapshot, KeymapTxOp};
 use crate::input::keymap::machine::{
     BufferedKey, ChordEffect, ChordEvent, ChordMachine, PendingScope,
 };
-use crate::input::keymap::{KeyContext, KeySequence, Keymap};
+use crate::input::keymap::{ActionScope, KeyContext, KeySequence, Keymap};
 
 mod route;
 
 use super::*;
 
+/// `(node_id, action_id)` pairs whose action handler already ran and declined for a single key
+/// event so neither duplicate candidates nor a follow-up `ActionScope::WindowFallback` pass can
+/// invoke the same handler twice for that keystroke.
+pub(in crate::runtime) type TriedKeymapHandlers = Vec<(NodeId, String)>;
+
 /// Queued keymap work carried in `Action::Keymap`.
 pub(in crate::runtime) enum KeymapAction {
-    Replay { keys: Vec<BufferedKey>, exact_len: Option<usize> },
+    Replay {
+        keys: Vec<BufferedKey>,
+        exact_len: Option<usize>,
+        scope: ActionScope,
+        first_tried: TriedKeymapHandlers,
+    },
     Dispatch(String),
 }
 
@@ -70,6 +80,8 @@ impl KeymapCxCell {
 pub(in crate::runtime) struct KeymapRuntime {
     keymap: Option<Rc<Keymap>>,
     machine: ChordMachine,
+    pending_scope: ActionScope,
+    pending_first_tried: TriedKeymapHandlers,
     tree_has_keymap: bool,
     last_read_mask: u8,
     last_view_snapshot: Option<Rc<KeymapSnapshot>>,
@@ -88,6 +100,8 @@ impl KeymapRuntime {
         Self {
             keymap: None,
             machine: ChordMachine::default(),
+            pending_scope: ActionScope::FocusLocal,
+            pending_first_tried: TriedKeymapHandlers::new(),
             tree_has_keymap: false,
             last_read_mask: 0,
             last_view_snapshot: None,
@@ -220,6 +234,8 @@ impl RuntimeCore {
         if !self.kbd.keymap.machine.is_pending() {
             return false;
         }
+        self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
+        self.kbd.keymap.pending_first_tried.clear();
         let effects = self.kbd.keymap.machine.step(ChordEvent::Cancel);
         self.apply_chord_side_effects(effects);
         true
@@ -333,19 +349,31 @@ impl RuntimeCore {
         if !self.kbd.keymap.pending_due(self.clock) {
             return;
         }
-        let scope = self.current_keymap_scope(self.active_layer_scope());
+        let pending_scope = self.kbd.keymap.pending_scope;
+        let scope = self.current_keymap_scope_for(self.active_layer_scope(), pending_scope);
         let scope_matches = self.kbd.keymap.machine.pending_scope() == Some(&scope);
         let effects = self.kbd.keymap.machine.step(ChordEvent::Due {
             attempt,
             now: self.clock,
             scope_matches,
         });
+        let mut first_tried = if !self.kbd.keymap.machine.is_pending() {
+            self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
+            std::mem::take(&mut self.kbd.keymap.pending_first_tried)
+        } else {
+            TriedKeymapHandlers::new()
+        };
         for effect in effects {
             match effect {
                 ChordEffect::WakeAt(_) => {}
                 ChordEffect::PendingChanged => self.note_pending_changed(),
                 ChordEffect::Flush { keys, exact_len } => {
-                    self.frame.queue.push(Action::Keymap(KeymapAction::Replay { keys, exact_len }));
+                    self.frame.queue.push(Action::Keymap(KeymapAction::Replay {
+                        keys,
+                        exact_len,
+                        scope: pending_scope,
+                        first_tried: std::mem::take(&mut first_tried),
+                    }));
                 }
             }
         }
@@ -356,15 +384,12 @@ impl RuntimeCore {
         self.active_key_layer().filter(|&l| self.focus_inside_layer(l))
     }
 
-    /// Active focus chain ordered **innermost-to-root**, bounded by modal/inert reachability and
-    /// `layer_scope`.
-    fn keymap_focus_chain(&self, layer_scope: Option<usize>) -> Vec<usize> {
+    fn keymap_chain_start(&self) -> Option<usize> {
         let len = self.tree.nodes.len();
         if len == 0 {
-            return Vec::new();
+            return None;
         }
-        let layer_scope = layer_scope.filter(|&l| l < len);
-        let start = if let Some(i) = self.focused_index().filter(|&i| i < len) {
+        if let Some(i) = self.focused_index().filter(|&i| i < len) {
             (self.allowed(i) && !self.subtree_exiting(i)).then_some(i)
         } else if self.focused_input().is_some() {
             self.kbd.focus.path().and_then(|path| {
@@ -383,8 +408,15 @@ impl RuntimeCore {
                     (root < len).then_some(root)
                 })
                 .filter(|&i| self.allowed(i) && !self.subtree_exiting(i))
-        };
-        let Some(start) = start else { return Vec::new() };
+        }
+    }
+
+    /// Active focus chain ordered **innermost-to-root**, bounded by modal/inert reachability and
+    /// `layer_scope`.
+    fn keymap_focus_chain(&self, layer_scope: Option<usize>) -> Vec<usize> {
+        let len = self.tree.nodes.len();
+        let layer_scope = layer_scope.filter(|&l| l < len);
+        let Some(start) = self.keymap_chain_start() else { return Vec::new() };
         let mut chain = Vec::new();
         let mut cur = Some(start);
         while let Some(j) = cur {
@@ -400,6 +432,46 @@ impl RuntimeCore {
             cur = self.tree.nodes.get(j).and_then(|n| n.parent());
         }
         chain
+    }
+
+    /// Ancestor chain ordered **innermost-to-root** for [`ActionScope::WindowFallback`] dispatch,
+    /// crossing active modal and `El::key_layer` boundaries within this window up to `app_root`
+    /// while still stopping at explicit `El::inert`, exiting, out-of-bounds, or cyclic links.
+    fn keymap_window_fallback_chain(&self) -> Vec<usize> {
+        let len = self.tree.nodes.len();
+        let Some(start) = self.keymap_chain_start() else { return Vec::new() };
+        let app_root = self.app_root();
+        let mut chain = Vec::new();
+        let mut cur = Some(start);
+        while let Some(j) = cur {
+            if j >= len
+                || self.tree.nodes[j].inert()
+                || self.subtree_exiting(j)
+                || chain.contains(&j)
+            {
+                break;
+            }
+            chain.push(j);
+            if j == app_root {
+                break;
+            }
+            cur = self.tree.nodes.get(j).and_then(|n| n.parent());
+        }
+        if app_root < len
+            && !self.tree.nodes[app_root].inert()
+            && !self.subtree_exiting(app_root)
+            && !chain.contains(&app_root)
+        {
+            chain.push(app_root);
+        }
+        chain
+    }
+
+    fn keymap_chain_for_scope(&self, layer_scope: Option<usize>, scope: ActionScope) -> Vec<usize> {
+        match scope {
+            ActionScope::FocusLocal => self.keymap_focus_chain(layer_scope),
+            ActionScope::WindowFallback => self.keymap_window_fallback_chain(),
+        }
     }
 
     /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
@@ -421,8 +493,12 @@ impl RuntimeCore {
         (resolved, root_to_leaf)
     }
 
-    fn current_keymap_scope(&self, layer_scope: Option<usize>) -> PendingScope {
-        let chain = self.keymap_focus_chain(layer_scope);
+    fn current_keymap_scope_for(
+        &self,
+        layer_scope: Option<usize>,
+        scope: ActionScope,
+    ) -> PendingScope {
+        let chain = self.keymap_chain_for_scope(layer_scope, scope);
         let (context, _) = self.resolve_chain_contexts(&chain);
         PendingScope {
             focus_gen: self.kbd.focus_gen,
@@ -431,6 +507,11 @@ impl RuntimeCore {
             modal_top: self.kbd.modal_focus.top().map(str::to_owned),
             context,
         }
+    }
+
+    #[cfg(test)]
+    fn current_keymap_scope(&self, layer_scope: Option<usize>) -> PendingScope {
+        self.current_keymap_scope_for(layer_scope, ActionScope::FocusLocal)
     }
 
     /// Resolves the active focus [`KeyContext`] (innermost-to-root).
@@ -492,6 +573,10 @@ impl RuntimeCore {
     }
 
     fn apply_chord_side_effects(&mut self, effects: crate::machine::Effects<ChordEffect>) -> Option<(Vec<BufferedKey>, Option<usize>)> {
+        if !self.kbd.keymap.machine.is_pending() {
+            self.kbd.keymap.pending_scope = ActionScope::FocusLocal;
+            self.kbd.keymap.pending_first_tried.clear();
+        }
         let mut flush = None;
         for effect in effects {
             match effect {
@@ -511,3 +596,7 @@ mod tests;
 #[cfg(test)]
 #[path = "keymap/focus_chain_tests.rs"]
 mod focus_chain_tests;
+
+#[cfg(test)]
+#[path = "keymap/window_fallback_tests.rs"]
+mod window_fallback_tests;

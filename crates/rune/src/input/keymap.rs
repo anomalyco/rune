@@ -10,12 +10,14 @@ use std::time::Duration;
 use crate::{Chord, Key, KeyEvent, KeyModifierState, KeyPlatform, PhysicalKeyCode};
 
 mod analysis;
+mod binding;
 mod bindings;
 pub(crate) mod machine;
 mod predicate;
 mod sequence;
 
 pub use analysis::{ChordContinuation, KeyConflict, KeyConflictKind};
+pub use binding::{ActionScope, KeyBinding};
 pub use bindings::{KeyBindings, fold_ctrl_char, fold_ctrl_char_on, types_character};
 pub use machine::{
     BufferedKey, ChordEffect, ChordEvent, ChordMachine, ChordState, MAX_PENDING_STROKES,
@@ -65,114 +67,6 @@ impl fmt::Display for KeymapError {
 }
 
 impl std::error::Error for KeymapError {}
-
-/// One entry in a [`Keymap`]: maps a [`KeySequence`] to a string command ID (or explicit unbind),
-/// optionally guarded by a [`KeyPredicate`], target [`KeyPlatform`], and explicit `priority`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct KeyBinding {
-    sequence: KeySequence,
-    action: Option<String>,
-    when: Option<KeyPredicate>,
-    platform: Option<KeyPlatform>,
-    priority: i32,
-    /// Zero-based position inside a contiguous alternative group pushed via
-    /// [`KeyBindings`], used by [`Keymap::shortcut_label`] so the first unshadowed alternative is
-    /// preferred over later alternatives in the same group.
-    alt_rank: u32,
-}
-
-impl KeyBinding {
-    /// Creates a binding from `sequence` to command ID `action`.
-    pub fn new(sequence: KeySequence, action: impl Into<String>) -> Self {
-        Self {
-            sequence,
-            action: Some(action.into()),
-            when: None,
-            platform: None,
-            priority: 0,
-            alt_rank: 0,
-        }
-    }
-
-    /// Creates an explicit unbind entry that suppresses lower-precedence bindings for `sequence`
-    /// in matching contexts.
-    pub fn unbind(sequence: KeySequence) -> Self {
-        Self {
-            sequence,
-            action: None,
-            when: None,
-            platform: None,
-            priority: 0,
-            alt_rank: 0,
-        }
-    }
-
-    #[inline]
-    fn with_alt_rank(mut self, rank: usize) -> Self {
-        self.alt_rank = u32::try_from(rank).unwrap_or(u32::MAX);
-        self
-    }
-
-    /// Guards this binding with `predicate`.
-    pub fn when(mut self, predicate: KeyPredicate) -> Self {
-        self.when = Some(predicate);
-        self
-    }
-
-    /// Parses and attaches a [`KeyPredicate`] expression.
-    pub fn when_str(mut self, expr: &str) -> Result<Self, KeymapError> {
-        self.when = Some(KeyPredicate::parse(expr)?);
-        Ok(self)
-    }
-
-    /// Restricts this binding to `platform`.
-    pub fn platform(mut self, platform: KeyPlatform) -> Self {
-        self.platform = Some(platform);
-        self
-    }
-
-    /// Sets an explicit precedence priority (default `0`). Higher values win over lower values
-    /// regardless of context depth or registration order.
-    pub fn priority(mut self, priority: i32) -> Self {
-        self.priority = priority;
-        self
-    }
-
-    /// The chord sequence bound by this entry.
-    #[inline]
-    pub fn sequence(&self) -> &KeySequence {
-        &self.sequence
-    }
-
-    /// Command ID bound by this entry, or `None` for an explicit unbind.
-    #[inline]
-    pub fn action(&self) -> Option<&str> {
-        self.action.as_deref()
-    }
-
-    /// Optional context predicate guarding this binding.
-    #[inline]
-    pub fn predicate(&self) -> Option<&KeyPredicate> {
-        self.when.as_ref()
-    }
-
-    /// Optional target platform filter.
-    #[inline]
-    pub fn target_platform(&self) -> Option<KeyPlatform> {
-        self.platform
-    }
-
-    /// Explicit precedence priority (default `0`).
-    #[inline]
-    pub fn priority_value(&self) -> i32 {
-        self.priority
-    }
-
-    #[inline]
-    fn active_on(&self, platform: KeyPlatform) -> bool {
-        self.platform.is_none_or(|p| p == platform)
-    }
-}
 
 /// Precedence key comparing two bindings whose predicates both match the resolved context.
 /// Higher tuples win.
@@ -467,11 +361,11 @@ impl Keymap {
     /// Replaces all existing bindings targeting `action` with `bindings` in place (reclaiming
     /// replaced entries without leaking memory).
     ///
-    /// Preserves `when`, `platform`, and `priority` from the first existing entry targeting
-    /// `action` that is active on [`Self::effective_platform`] (falling back to the first entry
-    /// for `action`, or unconditional global priority `0` when `action` was not previously bound)
-    /// so rebinding a context-scoped command never leaks it globally. Passing an empty
-    /// [`KeyBindings`] removes every entry targeting `action`. Use
+    /// Preserves `when`, `platform`, `priority`, and `scope` from the first existing entry
+    /// targeting `action` that is active on [`Self::effective_platform`] (falling back to the
+    /// first entry for `action`, or unconditional focus-local priority `0` when `action` was not
+    /// previously bound) so rebinding a scoped command preserves its isolation and fallback
+    /// metadata. Passing an empty [`KeyBindings`] removes every entry targeting `action`. Use
     /// [`Self::replace_action_bindings_with`] to supply explicit metadata.
     pub fn replace_action_bindings(&mut self, action: &str, bindings: KeyBindings) -> &mut Self {
         let platform = self.effective_platform();
@@ -484,10 +378,11 @@ impl Keymap {
                     .iter()
                     .find(|b| b.action.as_deref() == Some(action))
             })
-            .map(|b| (b.when.clone(), b.platform, b.priority));
-        let (when, target_platform, priority) = template.unwrap_or((None, None, 0));
+            .map(|b| (b.when.clone(), b.platform, b.priority, b.scope));
+        let (when, target_platform, priority, scope) =
+            template.unwrap_or((None, None, 0, ActionScope::FocusLocal));
         self.replace_action_bindings_with(action, bindings, |mut entry| {
-            entry = entry.priority(priority);
+            entry = entry.priority(priority).scope(scope);
             if let Some(pred) = &when {
                 entry = entry.when(pred.clone());
             }
@@ -570,6 +465,14 @@ impl Keymap {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.bindings.is_empty()
+    }
+
+    /// Whether this keymap registers at least one [`ActionScope::WindowFallback`] binding.
+    #[inline]
+    pub(crate) fn has_window_fallback(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.scope == ActionScope::WindowFallback)
     }
 
     /// Pending chord timeout duration.
@@ -692,7 +595,27 @@ impl Keymap {
         root_to_leaf: &[&KeyContext],
         suppress_first: impl Fn(Chord) -> bool,
     ) -> StrokeMatch {
-        self.match_strokes_filtered_inner(strokes, resolved, root_to_leaf, &suppress_first)
+        self.match_strokes_filtered_inner(strokes, resolved, root_to_leaf, None, &suppress_first)
+    }
+
+    /// Matches `strokes` restricted to bindings participating in `scope`, applying
+    /// `suppress_first` on initial strokes (`strokes.len() == 1`).
+    #[inline]
+    pub(crate) fn match_strokes_scoped(
+        &self,
+        strokes: &[StrokeRef<'_>],
+        resolved: &KeyContext,
+        root_to_leaf: &[&KeyContext],
+        scope: ActionScope,
+        suppress_first: impl Fn(Chord) -> bool,
+    ) -> StrokeMatch {
+        self.match_strokes_filtered_inner(
+            strokes,
+            resolved,
+            root_to_leaf,
+            Some(scope),
+            &suppress_first,
+        )
     }
 
     fn match_strokes_filtered_inner(
@@ -700,6 +623,7 @@ impl Keymap {
         strokes: &[StrokeRef<'_>],
         resolved: &KeyContext,
         root_to_leaf: &[&KeyContext],
+        scope: Option<ActionScope>,
         suppress_first: &dyn Fn(Chord) -> bool,
     ) -> StrokeMatch {
         let n = strokes.len();
@@ -713,7 +637,10 @@ impl Keymap {
         let mut exact: Vec<(Precedence, Option<String>, Chord)> = Vec::new();
         let mut longer: Vec<(Precedence, &KeyBinding)> = Vec::new();
         for (idx, binding) in self.bindings.iter().enumerate() {
-            if !binding.active_on(platform) || binding.sequence.len() < n {
+            if !binding.active_on(platform)
+                || scope.is_some_and(|s| !binding.matches_scope(s))
+                || binding.sequence.len() < n
+            {
                 continue;
             }
             let chords = binding.sequence.chords();

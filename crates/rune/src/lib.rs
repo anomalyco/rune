@@ -190,10 +190,10 @@ pub use input::canvas_input::{
 pub use input::chord::{Chord, ChordError, ChordKey, ChordMod, KeyPlatform, Keybind};
 pub use input::key_table::{dom_code, dom_key, key_from_dom, physical_key_from_dom};
 pub use input::keymap::{
-    Action, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine, ChordState,
-    DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind, KeyContext,
-    KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope, StrokeMatch,
-    StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
+    Action, ActionScope, BufferedKey, ChordContinuation, ChordEffect, ChordEvent, ChordMachine,
+    ChordState, DEFAULT_CHORD_TIMEOUT_SECS, KeyBinding, KeyBindings, KeyConflict, KeyConflictKind,
+    KeyContext, KeyPredicate, KeySequence, Keymap, KeymapError, MAX_PENDING_STROKES, PendingScope,
+    StrokeMatch, StrokeRef, fold_ctrl_char, fold_ctrl_char_on, types_character,
 };
 pub use input::physical_input::{KeyFallback, PhysicalInput};
 pub use input::pointer_input::{
