@@ -156,15 +156,9 @@ fn paragraph(t: &TextSpec, k: usize, (a, b): (usize, usize), last: bool, e: &mut
                 let (cs, ce) = (b.start < a32, b.end > b32);
                 let mut style = b.style;
                 if cs || ce {
-                    let c = style.corner_radii();
                     style = style
                         .pad_x(if cs { 0.0 } else { style.pad_left() }, if ce { 0.0 } else { style.pad_right() })
-                        .corners([
-                            if cs { 0.0 } else { c[0] },
-                            if ce { 0.0 } else { c[1] },
-                            if ce { 0.0 } else { c[2] },
-                            if cs { 0.0 } else { c[3] },
-                        ]);
+                        .with_open_edges(cs, ce);
                 }
                 Some(crate::text::SpanBoxRun { start, end, style })
             }).collect();

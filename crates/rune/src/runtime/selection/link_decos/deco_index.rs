@@ -99,7 +99,7 @@ fn apply_bg_matches(
         return None;
     }
     let idx = out.len();
-    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, corners: None, pattern: None, byte, line_index });
+    out.push(PaintedDeco { deco: Deco { rect, color: p.bg.unwrap_or(Color::TRANSPARENT), radius: 4.0 * s }, ring, ring_sides: None, corners: None, pattern: None, byte, line_index });
     Some(idx)
 }
 

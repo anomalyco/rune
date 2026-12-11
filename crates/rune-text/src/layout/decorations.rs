@@ -46,6 +46,9 @@ impl DecoPattern {
 pub struct PaintedDeco {
     pub deco: Deco,
     pub ring: Option<(Color, f32)>,
+    /// Optional per-side ring widths `[top, right, bottom, left]` in device px. When `Some`,
+    /// overrides the uniform `ring` width (`ring`'s width carries the widest side).
+    pub ring_sides: Option<[f32; 4]>,
     /// Optional per-corner radii `[tl, tr, br, bl]` in device px (takes precedence over `deco.radius`).
     pub corners: Option<[f32; 4]>,
     /// Optional analytic 1-quad line pattern (dotted/dashed/wavy) in device px.
@@ -59,12 +62,19 @@ pub struct PaintedDeco {
 impl PaintedDeco {
     #[doc(hidden)]
     pub fn with_corners(deco: Deco, ring: Option<(Color, f32)>, corners: [f32; 4], byte: u32) -> Self {
-        Self { deco, ring, corners: Some(corners), pattern: None, byte, line_index: 0 }
+        Self { deco, ring, ring_sides: None, corners: Some(corners), pattern: None, byte, line_index: 0 }
     }
 
     #[doc(hidden)]
     pub fn with_pattern(deco: Deco, pattern: DecoPattern, byte: u32) -> Self {
-        Self { deco, ring: None, corners: None, pattern: Some(pattern), byte, line_index: 0 }
+        Self { deco, ring: None, ring_sides: None, corners: None, pattern: Some(pattern), byte, line_index: 0 }
+    }
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn with_ring_sides(mut self, sides: [f32; 4]) -> Self {
+        self.ring_sides = Some(sides);
+        self
     }
 
     #[doc(hidden)]
@@ -99,7 +109,7 @@ impl Decoration for Deco {
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (self, None) }
 }
 impl Decoration for PaintedDeco {
-    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, corners: None, pattern: None, byte, line_index: 0 } }
+    fn new(deco: Deco, ring: Option<(Color, f32)>, byte: u32) -> Self { Self { deco, ring, ring_sides: None, corners: None, pattern: None, byte, line_index: 0 } }
     fn set_line(&mut self, line_index: u32) { self.line_index = line_index; }
     fn paint(&mut self) -> (&mut Deco, Option<(Color, f32)>) { (&mut self.deco, self.ring) }
     fn extend_to(&mut self, byte: u32) { self.byte = self.byte.max(byte); }

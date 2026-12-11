@@ -106,8 +106,8 @@ pub fn span_box_decorations_in_lines(
                 let m = line.metrics();
                 (m.baseline - size * scale * 0.95, m.baseline + size * scale * 0.25)
             };
-            let top = (origin[1] + ry0 - 1.0 * scale).round();
-            let bot = (origin[1] + ry1 + 1.0 * scale).round();
+            let top = (origin[1] + ry0 - sb.style.pad_top() * scale).round();
+            let bot = (origin[1] + ry1 + sb.style.pad_bottom() * scale).round();
             let l = (origin[0] + x0).round();
             let r = (origin[0] + x1).round();
             let rect = [l, top, (r - l).max(0.0), (bot - top).max(0.0)];
@@ -115,8 +115,8 @@ pub fn span_box_decorations_in_lines(
                 continue;
             }
             let lr = line.text_range();
-            let has_start = lr.start <= a && a < lr.end;
-            let has_end = lr.start < b && b <= lr.end;
+            let has_start = !sb.style.is_open_start() && lr.start <= a && a < lr.end;
+            let has_end = !sb.style.is_open_end() && lr.start < b && b <= lr.end;
             let rtl = layout.is_rtl();
             let (keep_left, keep_right) = if has_start && has_end {
                 (true, true)
@@ -132,13 +132,26 @@ pub fn span_box_decorations_in_lines(
                 if keep_right { raw_corners[2].min(half) } else { 0.0 },
                 if keep_left { raw_corners[3].min(half) } else { 0.0 },
             ];
+            let ring_sides = ring.and_then(|(_, w)| {
+                (!keep_left || !keep_right).then_some([
+                    w,
+                    if keep_right { w } else { 0.0 },
+                    w,
+                    if keep_left { w } else { 0.0 },
+                ])
+            });
             let byte = lr.end.min(b).saturating_sub(1) as u32;
-            out.push(PaintedDeco::with_corners(
+            let mut deco = PaintedDeco::with_corners(
                 Deco { rect, color: fill, radius: 0.0 },
                 ring,
                 corners,
                 byte,
-            ).with_line(line_idx as u32));
+            )
+            .with_line(line_idx as u32);
+            if let Some(sides) = ring_sides {
+                deco = deco.with_ring_sides(sides);
+            }
+            out.push(deco);
         }
     }
 }

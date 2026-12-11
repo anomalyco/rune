@@ -311,8 +311,12 @@ impl NodePrint {
                     b.style.bg_color(),
                     b.style.pad_left().to_bits(),
                     b.style.pad_right().to_bits(),
+                    b.style.pad_top().to_bits(),
+                    b.style.pad_bottom().to_bits(),
                     b.style.corner_radii().map(f32::to_bits),
                     b.style.border_ring().map(|(c, w)| (c, w.to_bits())),
+                    b.style.is_open_start(),
+                    b.style.is_open_end(),
                 ).hash(h);
             }), None),
             ("inline boxes", |t| key(|h| for b in &t.cold.inline_boxes {

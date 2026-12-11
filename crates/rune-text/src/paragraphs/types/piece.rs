@@ -277,13 +277,7 @@ pub(in crate::paragraphs) fn span_boxes_in<'s>(span_boxes: &'s [SpanBoxRun], a: 
         if clip_start || clip_end {
             let pl = if clip_start { 0.0 } else { style.pad_left() };
             let pr = if clip_end { 0.0 } else { style.pad_right() };
-            let c = style.corner_radii();
-            style = style.pad_x(pl, pr).corners([
-                if clip_start { 0.0 } else { c[0] },
-                if clip_end { 0.0 } else { c[1] },
-                if clip_end { 0.0 } else { c[2] },
-                if clip_start { 0.0 } else { c[3] },
-            ]);
+            style = style.pad_x(pl, pr).with_open_edges(clip_start, clip_end);
         }
         SpanBoxRun { start, end, style }
     })

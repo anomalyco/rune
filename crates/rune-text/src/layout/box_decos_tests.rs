@@ -188,19 +188,194 @@ fn span_box_rtl_grows_width_and_slices_corners_in_visual_order() {
     assert_eq!(out[0].corners, Some([4.0, 6.0, 6.0, 4.0]));
     assert!(out[0].rect[2] >= 12.0);
 
-    // Wrapped RTL span box: line 0 gets visual-right corners, last line gets visual-left corners.
+    // Wrapped RTL span box: line 0 gets visual-right corners & open left border,
+    // middle lines get top+bottom border only, last line gets visual-left corners & open right border.
+    let rtl_long = "مرحبا بالعالم الجميل الرائع السعيد";
     let whole = vec![SpanBoxRun {
         start: 0,
-        end: src.len() as u32,
-        style: SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]),
+        end: rtl_long.len() as u32,
+        style: SpanBox::new().bg(KEY_BG).pad(4.0).corners([2.0, 5.0, 6.0, 3.0]).border(RING, 1.0),
     }];
-    let wrapped = layout_with_boxes(&mut ts, src, &whole, style, 1.0, Some(70.0), TextDir::Fixed(Flow::Rtl));
-    if wrapped.len() >= 2 {
-        let mut wout = Vec::new();
-        span_box_decorations(&wrapped, &whole, style.size, 1.0, [0.0, 0.0], &mut wout);
-        assert!(wout.len() >= 2);
-        assert_eq!(wout.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
-        assert_eq!(wout.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    let rtl_flat = layout_with_boxes(&mut ts, rtl_long, &whole, style, 1.0, None, TextDir::Fixed(Flow::Rtl));
+    let wrapped = layout_with_boxes(
+        &mut ts,
+        rtl_long,
+        &whole,
+        style,
+        1.0,
+        Some((rtl_flat.full_width() * 0.45).max(1.0)),
+        TextDir::Fixed(Flow::Rtl),
+    );
+    assert!(wrapped.len() >= 2, "expected wrapped RTL lines, got {}", wrapped.len());
+    let mut wout = Vec::new();
+    span_box_decorations(&wrapped, &whole, style.size, 1.0, [0.0, 0.0], &mut wout);
+    assert!(wout.len() >= 2);
+    assert_eq!(wout.first().unwrap().corners, Some([0.0, 5.0, 6.0, 0.0]));
+    assert_eq!(wout.first().unwrap().ring_sides, Some([1.0, 1.0, 1.0, 0.0]));
+    for mid in &wout[1..wout.len() - 1] {
+        assert_eq!(mid.corners, Some([0.0; 4]));
+        assert_eq!(mid.ring_sides, Some([1.0, 0.0, 1.0, 0.0]));
+    }
+    assert_eq!(wout.last().unwrap().corners, Some([2.0, 0.0, 0.0, 3.0]));
+    assert_eq!(wout.last().unwrap().ring_sides, Some([1.0, 0.0, 1.0, 1.0]));
+}
+
+#[test]
+fn span_box_wrapped_border_omits_broken_vertical_edges_on_two_and_three_lines() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let scale = 2.0;
+    let ring_px = 1.5 * scale;
+    let chip_style = SpanBox::new()
+        .bg(KEY_BG)
+        .pad(4.0)
+        .corners([4.0, 5.0, 6.0, 7.0])
+        .border(RING, 1.5);
+
+    // 1. Single-line unbroken box keeps full 4-sided uniform border (ring_sides == None).
+    let single_src = "hello token world";
+    let s0 = single_src.find("token").unwrap();
+    let s1 = s0 + "token".len();
+    let single_boxes = [SpanBoxRun { start: s0 as u32, end: s1 as u32, style: chip_style }];
+    let single_layout = layout_with_boxes(&mut ts, single_src, &single_boxes, style, scale, None, TextDir::Auto);
+    let mut single_out = Vec::new();
+    span_box_decorations(&single_layout, &single_boxes, style.size, scale, [0.0, 0.0], &mut single_out);
+    assert_eq!(single_out.len(), 1);
+    assert_eq!(single_out[0].ring, Some((RING, ring_px)));
+    assert_eq!(single_out[0].ring_sides, None, "single-line unbroken box keeps uniform 4-sided border");
+
+    // 2. Two-line wrapped box: first fragment omits right edge, second fragment omits left edge.
+    let two_src = "alpha beta gamma delta";
+    let two_boxes = [SpanBoxRun { start: 0, end: two_src.len() as u32, style: chip_style }];
+    let two_flat = layout_with_boxes(&mut ts, two_src, &two_boxes, style, scale, None, TextDir::Auto);
+    let two_layout = layout_with_boxes(
+        &mut ts,
+        two_src,
+        &two_boxes,
+        style,
+        scale,
+        Some(two_flat.full_width() * 0.62),
+        TextDir::Auto,
+    );
+    assert_eq!(two_layout.len(), 2, "expected 2-line wrap, got {}", two_layout.len());
+    let mut two_out = Vec::new();
+    span_box_decorations(&two_layout, &two_boxes, style.size, scale, [0.0, 0.0], &mut two_out);
+    assert_eq!(two_out.len(), 2);
+    assert_eq!(two_out[0].ring, Some((RING, ring_px)));
+    assert_eq!(two_out[0].ring_sides, Some([ring_px, 0.0, ring_px, ring_px]));
+    assert_eq!(two_out[1].ring, Some((RING, ring_px)));
+    assert_eq!(two_out[1].ring_sides, Some([ring_px, ring_px, ring_px, 0.0]));
+
+    // 3. Three-line wrapped box: middle fragment omits BOTH vertical edges (top + bottom only).
+    let three_src = "alpha beta gamma delta epsilon zeta";
+    let three_boxes = [SpanBoxRun { start: 0, end: three_src.len() as u32, style: chip_style }];
+    let three_flat = layout_with_boxes(&mut ts, three_src, &three_boxes, style, scale, None, TextDir::Auto);
+    let three_layout = layout_with_boxes(
+        &mut ts,
+        three_src,
+        &three_boxes,
+        style,
+        scale,
+        Some(three_flat.full_width() * 0.40),
+        TextDir::Auto,
+    );
+    assert!(three_layout.len() >= 3, "expected >= 3-line wrap, got {}", three_layout.len());
+    let mut three_out = Vec::new();
+    span_box_decorations(&three_layout, &three_boxes, style.size, scale, [0.0, 0.0], &mut three_out);
+    assert!(three_out.len() >= 3);
+    assert_eq!(three_out.first().unwrap().ring_sides, Some([ring_px, 0.0, ring_px, ring_px]));
+    for mid in &three_out[1..three_out.len() - 1] {
+        assert_eq!(mid.ring_sides, Some([ring_px, 0.0, ring_px, 0.0]));
+        assert_eq!(mid.corners, Some([0.0; 4]));
+    }
+    assert_eq!(three_out.last().unwrap().ring_sides, Some([ring_px, ring_px, ring_px, 0.0]));
+
+    // 4. Paragraph-clipped open edges omit the clipped vertical border even on a single-line piece.
+    for (open_start, open_end, want_sides) in [
+        (false, true, [ring_px, 0.0, ring_px, ring_px]),
+        (true, true, [ring_px, 0.0, ring_px, 0.0]),
+        (true, false, [ring_px, ring_px, ring_px, 0.0]),
+    ] {
+        let clipped = [SpanBoxRun {
+            start: s0 as u32,
+            end: s1 as u32,
+            style: chip_style.with_open_edges(open_start, open_end),
+        }];
+        let mut cout = Vec::new();
+        span_box_decorations(&single_layout, &clipped, style.size, scale, [0.0, 0.0], &mut cout);
+        assert_eq!(cout.len(), 1);
+        assert_eq!(cout[0].ring_sides, Some(want_sides));
+    }
+}
+
+#[test]
+fn span_box_pad_y_and_vpad_control_vertical_bounds_and_default_matches_legacy() {
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0).lh(24.0);
+    let src = "inline_chip";
+    let base_key = shape_key(src, &[], style, 1.0, false, &[]);
+
+    let default_box = SpanBox::new().bg(KEY_BG);
+    assert_eq!((default_box.pad_top(), default_box.pad_bottom()), (1.0, 1.0));
+    assert_eq!(default_box, SpanBox::new().bg(KEY_BG).pad_y(1.0, 1.0));
+    assert_eq!(default_box, SpanBox::new().bg(KEY_BG).vpad(1.0));
+
+    // Vertical padding does not alter horizontal shaping key.
+    let custom = SpanBox::new().bg(KEY_BG).pad_y(3.0, 2.0);
+    assert_eq!(
+        mix_span_boxes(base_key, &[SpanBoxRun { start: 0, end: src.len() as u32, style: custom }]),
+        base_key,
+    );
+
+    // Invalid inputs sanitize cleanly to 0.0.
+    let bad = SpanBox::new().pad_y(-2.0, f32::NAN);
+    assert_eq!((bad.pad_top(), bad.pad_bottom()), (0.0, 0.0));
+    let bad_v = SpanBox::new().vpad(f32::INFINITY);
+    assert_eq!((bad_v.pad_top(), bad_v.pad_bottom()), (0.0, 0.0));
+
+    for scale in [1.0_f32, 2.0] {
+        let layout = layout_with_boxes(&mut ts, src, &[], style, scale, None, TextDir::Auto);
+        let emit = |sb: SpanBox| -> [f32; 4] {
+            let mut out = Vec::new();
+            span_box_decorations(
+                &layout,
+                &[SpanBoxRun { start: 0, end: src.len() as u32, style: sb }],
+                style.size,
+                scale,
+                [10.0, 20.0],
+                &mut out,
+            );
+            assert_eq!(out.len(), 1);
+            out[0].rect
+        };
+        let def_r = emit(default_box);
+        let eq_r = emit(SpanBox::new().bg(KEY_BG).pad_y(1.0, 1.0));
+        assert_eq!(def_r, eq_r, "explicit pad_y(1.0, 1.0) matches legacy default at scale {scale}");
+
+        let tall_r = emit(custom);
+        assert_eq!(tall_r[0], def_r[0]);
+        assert_eq!(tall_r[2], def_r[2]);
+        assert!(
+            ((def_r[1] - tall_r[1]) - 2.0 * scale).abs() <= 0.01,
+            "pad_top=3 grows upward by 2*scale over default 1: def={def_r:?} tall={tall_r:?}",
+        );
+        let def_bot = def_r[1] + def_r[3];
+        let tall_bot = tall_r[1] + tall_r[3];
+        assert!(
+            ((tall_bot - def_bot) - 1.0 * scale).abs() <= 0.01,
+            "pad_bottom=2 grows downward by 1*scale over default 1: def={def_r:?} tall={tall_r:?}",
+        );
+
+        let zero_r = emit(SpanBox::new().bg(KEY_BG).vpad(0.0));
+        assert!(
+            ((zero_r[1] - def_r[1]) - 1.0 * scale).abs() <= 0.01,
+            "vpad(0) moves top down by 1*scale: def={def_r:?} zero={zero_r:?}",
+        );
+        let zero_bot = zero_r[1] + zero_r[3];
+        assert!(
+            ((def_bot - zero_bot) - 1.0 * scale).abs() <= 0.01,
+            "vpad(0) moves bottom up by 1*scale: def={def_r:?} zero={zero_r:?}",
+        );
     }
 }
 
