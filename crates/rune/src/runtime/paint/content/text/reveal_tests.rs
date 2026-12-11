@@ -926,21 +926,22 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
     }
 }
 
-/// Painting a plain `text_input` (`TextFlags::INPUT_PLAIN_CONTENT`) — both default single-line
-/// fields (where `piece.end == usize::MAX`) and `.reveal(...)` fields — reads its bytes through
-/// `TextSpec::display_str` rather than `TextSpec::content_str`, so debug builds never hit the
-/// `INPUT_PLAIN_CONTENT` assertion and glyph quads emit normally.
+/// Painting a plain single-line `text_input` (`TextFlags::INPUT_PLAIN_CONTENT`,
+/// `TextLayout::Single`, `piece.end == usize::MAX`) reads `text_str = spec.display_str(...)` for
+/// `piece_bytes` (the `INPUT_PLAIN_CONTENT` panic path; `is_settled_reveal_piece` already requires
+/// `n.input.is_none()`), and a non-input `.reveal(...)` sibling fades normally alongside it.
 #[test]
 fn plain_text_input_paints_without_input_plain_content_panic() {
     #[derive(Clone)]
-    struct InputDoc {
+    struct Doc {
         plain: TextEdit,
-        revealed: TextEdit,
+        revealed_input: TextEdit,
+        revealed_text: String,
     }
-    fn view(s: &InputDoc, _: &mut Cx<InputDoc>) -> El {
+    fn view(s: &Doc, _: &mut Cx<Doc>) -> El {
         col()
             .w(300.0)
-            .h(160.0)
+            .h(180.0)
             .child(
                 text_input(&s.plain, TextStyle::new(14.0, 400.0))
                     .key("plain")
@@ -948,46 +949,51 @@ fn plain_text_input_paints_without_input_plain_content_panic() {
                     .single_line(),
             )
             .child(
-                text_input(&s.revealed, TextStyle::new(14.0, 400.0))
-                    .key("revealed")
+                text_input(&s.revealed_input, TextStyle::new(14.0, 400.0))
+                    .key("revealed_input")
                     .w_full()
                     .single_line()
                     .reveal(0.20),
             )
+            .child(
+                text(s.revealed_text.clone())
+                    .key("revealed_text")
+                    .w_full()
+                    .font(TextStyle::new(14.0, 400.0))
+                    .reveal(0.20),
+            )
     }
 
-    let init = InputDoc {
+    let init = Doc {
         plain: TextEdit::new("Search settings"),
-        revealed: TextEdit::new("Appearance"),
+        revealed_input: TextEdit::new("Appearance"),
+        revealed_text: "Theme".to_owned(),
     };
-    let mut rt = Runtime::new(init, view, (320.0, 180.0), Env::new(true, 2.0));
+    let mut rt = Runtime::new(init, view, (320.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    for key in ["plain", "revealed"] {
+    for key in ["plain", "revealed_input"] {
         let node = rt
             .tree
             .nodes
             .iter()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node `{key}`"));
-        let spec = node.text().expect("text_input must carry TextSpec");
-        assert!(
-            spec.is_input_plain_content(),
-            "`{key}` must use INPUT_PLAIN_CONTENT"
-        );
-        assert!(
-            matches!(node.text_layout(), Some(crate::text::TextLayout::Single(_))),
-            "`{key}` single-line field must lay out as a whole piece (`piece.end == usize::MAX`)"
-        );
+        assert!(node.text().expect("TextSpec").is_input_plain_content());
+        assert!(matches!(
+            node.text_layout(),
+            Some(crate::text::TextLayout::Single(_))
+        ));
     }
-    assert!(
-        rt.stats.glyphs > 0,
-        "plain text_input fields must emit glyphs"
-    );
+    assert!(rt.stats.glyphs > 0);
 
-    // Appending text to the `.reveal(...)` field drives the active reveal fade path too.
-    rt.update(|s, _| s.revealed.text.push_str(" theme"));
+    rt.update(|s, _| {
+        s.revealed_input.text.push_str(" theme");
+        s.revealed_text.push_str(" preview");
+    });
     rt.paint.keep.off_once = true;
     rt.frame(1.0 / 120.0);
+    let rev_id = node_id_by_key(&rt, "revealed_text");
+    assert!(rt.motion.reveal_fading(rev_id));
     assert!(rt.stats.glyphs > 0);
 }

@@ -115,7 +115,7 @@ pub use device::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use device::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+pub(crate) use device::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(target_os = "linux")]
 pub(crate) use device::set_linux_display_handle;
 pub(crate) use device::{choose_gpu_backend, discard_prewarm};

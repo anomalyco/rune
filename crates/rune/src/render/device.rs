@@ -10,7 +10,7 @@ pub use policy::{
     set_gpu_memory_policy, set_gpu_power_preference, set_pipeline_cache,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) use policy::{cancel_prewarm, reopen_prewarm, shutdown_prewarm};
+pub(crate) use policy::{cancel_prewarm, prewarm_gpu_for, reopen_prewarm, shutdown_prewarm};
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(unused_imports))]
 pub(in crate::render) use policy::should_skip_macos_prewarm;

@@ -87,7 +87,7 @@ pub(crate) struct LaunchActivation {
     pub(crate) inactive: bool,
     /// Whether to configure `ActivationPolicy::Accessory` and suppress winit's default menu
     /// bar (omitting the Dock icon and app menu). Only set for `App::accessory()` /
-    /// `RunOptions::new().accessory(true)`; `App::open_inactive()` and `RUNE_OPEN_INACTIVE`
+    /// `RunOptions { accessory: true }`; `App::open_inactive()` and `RUNE_OPEN_INACTIVE`
     /// preserve the regular Dock icon and default menu bar.
     pub(crate) accessory_policy: bool,
     /// Whether to configure `ActivationPolicy::Prohibited` (`--inspect-background`) so neither

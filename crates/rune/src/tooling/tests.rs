@@ -695,7 +695,7 @@ fn reopen_case(script: &str, accessory: bool, windows: impl FnOnce() -> Vec<crat
     std::fs::write(&script_path, script).unwrap();
     let args = ["--desktop", backdrop.to_str().unwrap(), "--script", script_path.to_str().unwrap(),
         "--scale", "2", "--fps", "10", "--tree", tree.to_str().unwrap()];
-    let options = crate::RunOptions::new().accessory(accessory);
+    let options = crate::RunOptions { accessory };
     let run = crate::try_run_windows_with_args_report(options, args.map(String::from), move |_| windows()).unwrap().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     run

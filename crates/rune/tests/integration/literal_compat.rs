@@ -15,9 +15,9 @@
 #[cfg(feature = "media")]
 use rune::native_surface::{ByteFrame, ColorInfo, Format, ImageFilter, NativeSurface, SurfaceDraw, SurfaceFit, SurfacePlace};
 use rune::render::{Blend, ClipCurve, LayerSpec};
-use rune::{Color, CpuFirst, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
+use rune::{Color, Family, OpticalSize, RunOptions, ScrollSpec, Span, TextStyle};
 
-const RUN_OPTIONS: RunOptions = RunOptions { accessory: true, cpu_first: CpuFirst::Only };
+const RUN_OPTIONS: RunOptions = RunOptions { accessory: true };
 
 const SCROLL_SPEC: ScrollSpec = ScrollSpec { stick_bottom: true };
 
@@ -58,11 +58,8 @@ const LAYER_SPEC: LayerSpec = LayerSpec {
 
 #[test]
 fn run_options_exhaustive_literal_compiles() {
-    let RunOptions { accessory, cpu_first } = RUN_OPTIONS;
+    let RunOptions { accessory } = RUN_OPTIONS;
     assert!(accessory);
-    assert_eq!(cpu_first, CpuFirst::Only);
-    assert_eq!(RunOptions::new().accessory(true).cpu_first(CpuFirst::Only), RUN_OPTIONS);
-    assert_eq!(RunOptions::default(), RunOptions::new());
 }
 
 #[test]

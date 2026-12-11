@@ -25,6 +25,11 @@ pub fn prewarm_gpu() {
     prewarm::start();
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn prewarm_gpu_for(mode: crate::CpuFirst) {
+    prewarm::start_for(mode);
+}
+
 /// Chooses `backend` (as `App::gpu_backend` does), then starts `prewarm_gpu`'s thread on it, so an
 /// app that picks a backend other than the default never prewarms on the default and restarts.
 /// `App::gpu_backend` with the same backend afterwards changes nothing. On iOS it only chooses: call
@@ -34,19 +39,20 @@ pub fn prewarm_gpu_on(backend: crate::GpuBackend) {
     choose_then_start(backend, choose_gpu_backend, prewarm::start);
 }
 
-/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start`) should skip
-/// spawning a background GPU thread because the process will open on `CpuPainter` (`RUNE_CPU_FIRST=only`
-/// or no Metal device under `Policy::Automatic`). Never invokes `has_metal_device` when
-/// `RUNE_CPU_FIRST=only`, `RUNE_CPU_FIRST=off`, or `Policy::Pinned`.
+/// Whether speculative macOS startup prewarm (`prewarm_gpu` / `prewarm::start_for`) should skip
+/// spawning a background GPU thread because the process will open on `CpuPainter`
+/// (`CpuFirst::Only`, `RUNE_CPU_FIRST=only`, or no Metal device under `CpuFirst::Auto` +
+/// `Policy::Automatic`). Never invokes `has_metal_device` when the resolved mode is
+/// `CpuFirst::Only`, `CpuFirst::Off`, or when `Policy::Pinned` is active.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(in crate::render) fn should_skip_macos_prewarm(
+    mode: crate::window::CpuFirst,
     cpu_first_env: Option<&str>,
     policy: crate::gpu::fallback::Policy,
     has_metal_device: impl FnOnce() -> bool,
 ) -> bool {
-    crate::window::CpuFirst::Auto
-        .resolve(cpu_first_env)
+    mode.resolve(cpu_first_env)
         .macos_opens_on_cpu_lazy(policy, false, has_metal_device)
 }
 

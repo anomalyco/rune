@@ -321,7 +321,7 @@ fn main() {
         });
         return;
     }
-    rune::run_windows_with(RunOptions::new().accessory(true), |displays| {
+    rune::run_windows_with(RunOptions { accessory: true }, |displays| {
         let cpu_overlay = std::env::args().any(|a| a == "--cpu");
         let candidates_mode = std::env::args().any(|a| a == "--candidates");
         let overlay_renderer = if cpu_overlay { RendererKind::Cpu } else { RendererKind::Gpu };

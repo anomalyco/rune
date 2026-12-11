@@ -108,7 +108,7 @@ mod mac {
     }
 
     pub fn run() {
-        rune::run_windows_with(RunOptions::new().accessory(true), |_| {
+        rune::run_windows_with(RunOptions { accessory: true }, |_| {
             let init = || State { glass: true, ..Default::default() };
             let mut app = App::new(AppSpec::new("Material check", (400.0, 300.0), init, view)).args(vec![]);
             let options = |x: f32, size: (f64, f64), prewarm| OverlayOptions {

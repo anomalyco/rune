@@ -55,7 +55,7 @@ fn arm(s: &mut State, tx: &mut Tx) {
 fn updates() -> bool { std::env::var_os("OCCLUDED_TIMER_UPDATE").is_some() }
 
 fn main() {
-    rune::run_windows_with(RunOptions::new().accessory(true), |_| {
+    rune::run_windows_with(RunOptions { accessory: true }, |_| {
         let window = std::env::var_os("OCCLUDED_TIMER_WINDOW").is_some();
         let spec = AppSpec { poll: window.then_some(poll as fn(&mut State, f64, &mut Tx) -> bool), ..AppSpec::new("Occluded timer", (420.0, 400.0), State::default, view) };
         let mut app = App::new(spec);

@@ -78,7 +78,7 @@ handle.open();
 The macOS panel takes keys without activating its application. `show()` does not take
 keys; `open()`/`focus()` do. Hiding lets AppKit return keys to the prior application.
 For a single-window app use `App::macos_window(...)`. Use `App::accessory()` or
-`run_windows_with(RunOptions::new().accessory(true), ...)` to prevent launch activation too.
+`run_windows_with(RunOptions { accessory: true }, ...)` to prevent launch activation too.
 Panel policy is ignored on other platforms; poll, scenes, on_key and headless tooling
 remain ordinary-window features.
 
