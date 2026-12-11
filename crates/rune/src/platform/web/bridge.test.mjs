@@ -8277,3 +8277,85 @@ test('announceA11y exposes polite status and assertive alert live regions and dr
         else delete globalThis.requestAnimationFrame;
     }
 });
+
+test('syncMods skips getModifierState on touch pointer events while preserving mouse and keyboard modifiers', () => {
+    const { h, win, canvas, events } = setup();
+    try {
+        let touchModCalls = 0;
+        for (const type of ['pointerdown', 'pointermove', 'pointerup', 'pointerover', 'pointerout']) {
+            win.dispatchEvent({
+                type,
+                target: canvas,
+                pointerType: 'touch',
+                pointerId: 5,
+                shiftKey: true,
+                getModifierState: () => { touchModCalls++; return true; },
+            });
+        }
+        assert.equal(touchModCalls, 0, 'touch pointer events must skip 5x getModifierState in syncMods');
+        assert.equal(events.filter(e => e.kind === 'mods').length, 0);
+
+        let mouseModCalls = 0;
+        win.dispatchEvent({
+            type: 'pointerdown',
+            target: canvas,
+            pointerType: 'mouse',
+            pointerId: 1,
+            shiftKey: true,
+            getModifierState: name => { mouseModCalls++; return name === 'CapsLock'; },
+        });
+        assert.equal(mouseModCalls, 5);
+        const mods = events.filter(e => e.kind === 'mods');
+        assert.equal(mods.length, 1);
+        assert.equal(mods[0].shift, true);
+        assert.equal(mods[0].capsLock, true);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch FIFO order and wraparound', () => {
+    const { win, canvas, h } = setup();
+    const origPerf = globalThis.performance;
+    Object.defineProperty(globalThis, 'performance', {
+        value: { now: () => 5000 },
+        configurable: true,
+    });
+    const out = new Float64Array(10);
+    try {
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 11, pressure: 0.25, width: 12, height: 14, timeStamp: 100 });
+        win.dispatchEvent({ type: 'pointerdown', target: canvas, pointerType: 'touch', pointerId: 22, pressure: 0.5, width: 18, height: 20, timeStamp: 110 });
+        win.dispatchEvent({
+            type: 'pointermove',
+            target: canvas,
+            pointerType: 'touch',
+            pointerId: 11,
+            button: -1,
+            timeStamp: 130,
+            getCoalescedEvents: () => [
+                { pressure: 0.35, width: 13, height: 15, timeStamp: 115 },
+                { pressure: 0.45, width: 14, height: 16, timeStamp: 125 },
+            ],
+        });
+
+        // Popping pointer 22 from the middle leaves pointer 11's FIFO samples intact.
+        assert.equal(bridge.takeTouchTelemetry(h, 22, out), 110);
+        assert.equal(out[0], 1);
+        assert.equal(out[1], 22);
+        assert.equal(out[2], 0.5);
+        assert.equal(out[6], 18);
+        assert.equal(out[7], 20);
+
+        assert.equal(bridge.takeTouchTelemetry(h, 11, out), 100);
+        assert.equal(out[2], 0.25);
+        assert.equal(bridge.takeTouchTelemetry(h, 11, out), 115);
+        assert.equal(out[2], 0.35);
+        assert.equal(bridge.takeTouchTelemetry(h, 11, out), 125);
+        assert.equal(out[2], 0.45);
+        assert.ok(Number.isNaN(bridge.takeTouchTelemetry(h, 11, out)));
+        assert.ok(Number.isNaN(out[0]));
+    } finally {
+        Object.defineProperty(globalThis, 'performance', { value: origPerf, configurable: true });
+        bridge.destroy(h);
+    }
+});

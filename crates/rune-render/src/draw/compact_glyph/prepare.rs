@@ -49,7 +49,6 @@ impl Renderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn reset_compact_glyphs_to_inactive(&mut self) {
         self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
     }
@@ -258,25 +257,26 @@ impl Renderer {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_compact_glyph_cpu_shadow(
         &mut self,
         quiet_now: Option<rune_core::time::Instant>,
     ) {
+        #[cfg(not(target_arch = "wasm32"))]
         self.compact_glyph_draining.reap_finished();
         match &mut self.compact_glyphs {
             CompactGlyphState::Active(cg) => cg.trim_cpu_shadow(quiet_now),
+            #[cfg(not(target_arch = "wasm32"))]
             CompactGlyphState::ActiveBuilding { gpu, building } => {
                 gpu.trim_cpu_shadow(quiet_now);
                 building.plan.shrink_oversized();
             }
             CompactGlyphState::Inactive(plan) => plan.shrink_oversized(),
+            #[cfg(not(target_arch = "wasm32"))]
             CompactGlyphState::Building(job) => job.plan.shrink_oversized(),
             CompactGlyphState::Unsupported => {}
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_compact_glyphs_if_oversized(&mut self, device: &wgpu::Device) -> bool {
         let Some(cg) = self.compact_glyphs.active_mut() else {
             return false;

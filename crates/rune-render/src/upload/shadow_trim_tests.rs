@@ -286,3 +286,54 @@ fn hashes_wake_skips_one_noop_expose_and_restores_shadow_on_second_or_mutation()
         "any mutated or resized UI frame restores Baseline::Shadow immediately",
     );
 }
+
+#[test]
+fn give_back_rect_and_instances_release_all_upload_scratch_and_baseline() {
+    let mut uploads = Uploads::default();
+    uploads.atlas_rect = vec![7u8; 4_096];
+    uploads.lists = vec![rect_inst(0.0, 0.0); 128];
+    uploads.promoted = Vec::with_capacity(64);
+    uploads.dirty_spans = vec![(0..8, SpanImageScan::Unknown)];
+    uploads.baseline = Baseline::shadow(vec![rect_inst(1.0, 2.0); 32], Some(9));
+    let gen_before = uploads.buffer_gen;
+
+    uploads.give_back_rect();
+    assert_eq!(uploads.atlas_rect.capacity(), 0);
+    assert_eq!(uploads.lists.capacity(), 0);
+    assert_eq!(uploads.promoted_capacity(), 0);
+    assert_eq!(uploads.dirty_spans.capacity(), 0);
+
+    uploads.give_back_instances();
+    assert!(matches!(uploads.baseline, Baseline::Empty));
+    assert_eq!(uploads.shadow_capacity(), 0);
+    assert_ne!(uploads.buffer_gen, gen_before);
+    uploads.trim();
+    uploads.trim_oversized();
+    assert!(!uploads.has_oversized_in_flight());
+}
+
+#[test]
+fn reclamation_entry_points_exist_across_native_and_wasm32() {
+    type GiveBackFn = fn(
+        &mut crate::Renderer,
+        bool,
+        &mut std::collections::HashMap<u64, u64>,
+        &crate::ImageAtlas,
+    ) -> bool;
+    type TrimUnusedFn =
+        fn(&mut crate::Renderer, &mut std::collections::HashMap<u64, u64>, &crate::ImageAtlas);
+    let _give_back: GiveBackFn = crate::Renderer::give_back;
+    let _trim_unused: TrimUnusedFn = crate::Renderer::trim_unused;
+    let _trim_uploads: fn(&crate::Renderer) = crate::Renderer::trim_uploads;
+    let _drop_shaders: fn(&mut crate::Renderer) = crate::Renderer::drop_shader_modules;
+    let _clear_images: fn(&mut crate::Renderer) -> bool = crate::Renderer::clear_images;
+    let _prune_images: fn(&mut crate::Renderer, &crate::ImageAtlas) -> bool =
+        crate::Renderer::prune_images;
+    let _sync_outlines: fn(&mut crate::Renderer, u32) = crate::Renderer::sync_outline_used_rows;
+    let _blur_give_back: fn(&mut crate::backdrop_blur::BackdropBlur) =
+        crate::backdrop_blur::BackdropBlur::give_back;
+    let _blur_drop_shader: fn(&mut crate::backdrop_blur::BackdropBlur) =
+        crate::backdrop_blur::BackdropBlur::drop_shader_module;
+    let _trim_spare_aged: fn(&mut crate::layers::Layers, u64, u64, usize, u64) =
+        crate::layers::Layers::trim_spare_aged;
+}

@@ -76,7 +76,6 @@ impl AllocatedSlab {
         self.mark_all_valid_dirty();
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[cold]
     #[inline(never)]
     pub(super) fn shrink(&mut self, device: &wgpu::Device, new_cap: u32, needed: u32, free_slots: &[u32]) {

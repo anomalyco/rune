@@ -266,17 +266,13 @@ impl Renderer {
             let diff = {
                 let Baseline::Shadow {
                     instances: held,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                     ..
                 } = &mut self.uploads.baseline
                 else {
                     unreachable!()
                 };
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 if touches_compact {
                     block_hash::write_patched_slots_with(
                         held,
@@ -441,16 +437,12 @@ impl Renderer {
                 Baseline::Shadow {
                     instances: held,
                     held_paint,
-                    #[cfg(not(target_arch = "wasm32"))]
                     last_used,
                 },
                 true,
             ) => {
                 *held_paint = next_paint;
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    *last_used = rune_core::time::now();
-                }
+                *last_used = rune_core::time::now();
                 let prev_len = held.len();
                 shadow_prev_len = Some(prev_len);
                 occ_empty_valid = self.uploads.occlusion.is_valid_empty_for(prev_len);

@@ -149,6 +149,26 @@ impl WebWindows {
         }
     }
 
+    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and upload staging
+    /// chunks on every live in-canvas window/overlay slot when the browser tab is hidden.
+    pub(super) fn give_back_gpu(&mut self) {
+        if !self.gpu.iter().any(Option::is_some) {
+            return;
+        }
+        self.manager.for_each_rt_mut(|rt| {
+            rt.text.atlas.resident_caches.clear();
+            rt.drop_images();
+            rt.rest();
+        });
+        let mut resident = std::collections::HashMap::new();
+        let empty_images = crate::pixels::ImageAtlas::default();
+        for slot in self.gpu.iter_mut().flatten() {
+            let _ = slot.renderer.give_back(true, &mut resident, &empty_images);
+            slot.renderer.trim_uploads();
+        }
+        self.staged = Vec::new();
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {

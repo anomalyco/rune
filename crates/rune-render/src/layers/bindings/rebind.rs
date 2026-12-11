@@ -35,7 +35,6 @@ impl Renderer {
     /// Refreshes active layer composites (root, nested parent-slab, tiled, and scroll-fade-blur)
     /// after an out-of-frame atlas/outline shrink so a subsequent `layers_kept` or loop-only frame
     /// never draws a nested layer with a cleared `composite_parent` or stale texture binding.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rebind_active_composites(&mut self, device: &wgpu::Device) {
         let slab_gen = self.layers.slabs.generation();
         for index in 0..self.layers.plan.len() {
@@ -68,7 +67,6 @@ impl Renderer {
     /// Drops stale texture views held by warm spare layer targets after an atlas/outline shrink
     /// during `trim_unused`, without changing `t.binding` or `layers.binds`, so the old oversized
     /// texture is released immediately rather than pinned by parked spares.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn rebind_spare_targets_for_shrink(&mut self, device: &wgpu::Device) {
         let layers = &mut self.layers;
         let (layout, globals, outlines, atlas, sampler, slabs) = (
@@ -89,7 +87,6 @@ impl Renderer {
     /// scratch and shrinks oversized GPU slabs (4× hysteresis with 2× headroom), uploading
     /// surviving slab bytes and rebinding targets so the old slab buffers free immediately and
     /// an immediate `draw()` without another `prepare()` renders accurately.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn trim_layer_slabs(&mut self) {
         if !self.layers.has_any_targets() {
             self.layers.slabs.clear();

@@ -196,7 +196,6 @@ impl Occlusion {
     }
 
     /// Releases heap buffers when the renderer rests (`Renderer::give_back(true)`).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self) {
         self.valid = false;
         self.culled_count = 0;

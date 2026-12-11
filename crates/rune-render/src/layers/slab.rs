@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use super::descriptor::{DescriptorCommit, DescriptorCtx, SlotMeta};
 use crate::{Globals, Instance};
 
-#[cfg(not(target_arch = "wasm32"))]
 mod maintenance;
 mod storage;
 

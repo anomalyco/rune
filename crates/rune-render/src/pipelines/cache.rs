@@ -448,7 +448,6 @@ impl DevicePipelineCache {
 
     /// Releases retained `wgpu::ShaderModule` handles while keeping compiled `RenderPipeline`s and layouts.
     /// Drops happen outside `store`'s lock so wgpu drop paths cannot invert lock order.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&self) {
         let mut dropped_shaders = Vec::new();
         let mut dropped_modules = Vec::new();
@@ -461,6 +460,7 @@ impl DevicePipelineCache {
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(m) = s.csd_corners_shader.take() { dropped_modules.push(m); }
         });
         drop((dropped_shaders, dropped_modules));

@@ -205,7 +205,6 @@ impl Target {
     }
 
     /// Drops only image page bind groups while preserving capacity.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_bound_images(&mut self) {
         self.images.clear();
         self.bound_images.clear();
@@ -312,7 +311,6 @@ impl Layers {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_images(&mut self) {
         self.page_bindings.image_versions.clear();
         self.page_bindings.image_content_versions.clear();

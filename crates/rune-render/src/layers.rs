@@ -108,7 +108,6 @@ impl Layers {
         !self.retained.is_empty() || self.targets.iter().any(Option::is_some) || self.tiled.has_targets() || self.scroll_fade_blur.has_targets() || self.drop_shadow.has_targets()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     pub fn has_any_targets(&self) -> bool {
         self.has_targets() || !self.spare.is_empty()
@@ -116,7 +115,6 @@ impl Layers {
 
     /// Drops retained `wgpu::ShaderModule` handles held by lazy layer effect pipeline caches
     /// while keeping compiled `RenderPipeline`s and uniform slabs warm.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_effect_shader_modules(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }

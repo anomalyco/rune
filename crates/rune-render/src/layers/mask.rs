@@ -408,7 +408,6 @@ impl MaskPipelines {
         self.upload_meta.is_confirmed_for(ctx)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
     }

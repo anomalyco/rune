@@ -592,7 +592,6 @@ impl Renderer {
             }
             atlas_mutated |= wrote;
         }
-        #[cfg(not(target_arch = "wasm32"))]
         self.sync_atlas_used_rows(atlas);
         if !retain_cpu {
             atlas.release_cpu_pages();
