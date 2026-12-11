@@ -120,12 +120,15 @@ else
             CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-fat} \
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
             CARGO_PROFILE_RELEASE_PANIC=${CARGO_PROFILE_RELEASE_PANIC:-abort} \
-            CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+            CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0} \
+            CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
     else
         # Defaults for size; set any of these to override, e.g. CARGO_PROFILE_RELEASE_LTO=fat for a smaller, slower build.
         export CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-s} \
-            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
-            CARGO_PROFILE_RELEASE_DEBUG=0 CARGO_PROFILE_RELEASE_STRIP=debuginfo
+            CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO:-thin} \
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1} \
+            CARGO_PROFILE_RELEASE_DEBUG=${CARGO_PROFILE_RELEASE_DEBUG:-0} \
+            CARGO_PROFILE_RELEASE_STRIP=${CARGO_PROFILE_RELEASE_STRIP:-debuginfo}
     fi
     # Panic messages carry source paths; keep the builder's home folder out of a wasm meant for the public.
     # rustc applies the last matching prefix, so the narrower cargo home comes after the home folder.
@@ -566,12 +569,12 @@ build_once() {
     local report_named=""
     if $need_named_copy; then
         report_named="$out/.wasm-size-report.named.wasm"
-        cp "$next/app_bg.wasm" "$report_named"
-        strip_wasm_name_section "$report_named" "$next/app_bg.wasm" || { rm -f "$report_named"; return 1; }
+        cp "$next/app_bg.wasm" "$report_named" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+        strip_wasm_name_section "$report_named" "$next/app_bg.wasm" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     fi
-    copy_inter_faces "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
-    copy_math_assets "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
-    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { rm -f "$report_named"; return 1; }
+    copy_inter_faces "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_math_assets "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
+    copy_highlights_wasm "${artifact%.wasm}.d" "$next" || { [[ -n ${report_named:-} ]] && rm -f "$report_named"; return 1; }
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then
@@ -584,7 +587,11 @@ build_once() {
         if [[ ! -e $out/index.html ]] || grep -qF "$marker" "$out/index.html"; then
             write_html
         else
-            echo "Kept $out/index.html: it has no generated-by marker."
+            if [[ $report_format == json ]]; then
+                echo "Kept $out/index.html: it has no generated-by marker." >&2
+            else
+                echo "Kept $out/index.html: it has no generated-by marker."
+            fi
         fi
     fi
     if $watch; then
@@ -614,7 +621,7 @@ JS
     if $size_report; then
         local report_src="${report_named:-$out/app_bg.wasm}" report_rc=0
         run_size_report "$out/app_bg.wasm" "$report_src" "$report_format" || report_rc=$?
-        [[ -n $report_named ]] && rm -f "$report_named"
+        [[ -n ${report_named:-} ]] && rm -f "$report_named"
         (( report_rc == 0 )) || return "$report_rc"
         if [[ $report_format == json ]]; then
             echo "Built $profile in $((SECONDS - start)) s. Static folder: $out" >&2

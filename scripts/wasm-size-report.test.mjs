@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -17,6 +17,7 @@ import {
 } from './wasm-size-report.mjs';
 
 const CLI = resolve(fileURLToPath(new URL('./wasm-size-report.mjs', import.meta.url)));
+const PY_TESTS = resolve(fileURLToPath(new URL('./wasm_size_report_tests.py', import.meta.url)));
 
 function encodeU32(n) {
     const out = [];
@@ -274,4 +275,15 @@ test('CLI supports --strip-name, text output, and --json output', () => {
     } finally {
         rmSync(dir, { recursive: true, force: true });
     }
+});
+
+test('Python fallback passes crate aggregation and truncated/malformed import unit tests', (t) => {
+    const probe = spawnSync('python3', ['-c', 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'], {
+        encoding: 'utf8',
+    });
+    if (probe.status !== 0) {
+        t.skip('python3 >= 3.10 not available');
+        return;
+    }
+    execFileSync('python3', [PY_TESTS, '-v'], { encoding: 'utf8' });
 });

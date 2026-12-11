@@ -407,6 +407,25 @@ cp "$in_file" "$out_file"
         execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], { cwd: ws.dir, env: cleanEnv });
         const optArgs = readFileSync(optLog, 'utf8');
         assert.match(optArgs, /^-Oz$/m);
+
+        // Caller overrides for CARGO_PROFILE_RELEASE_* must be honored in both default and --size builds.
+        const customEnv = {
+            ...cleanEnv,
+            CARGO_PROFILE_RELEASE_DEBUG: '2',
+            CARGO_PROFILE_RELEASE_STRIP: 'none',
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4',
+        };
+        execFileSync('bash', [SCRIPT, 'demo', '--no-html', '--out', ws.out], { cwd: ws.dir, env: customEnv });
+        const defaultOverrideEnv = readFileSync(cargoEnvLog, 'utf8');
+        assert.match(defaultOverrideEnv, /CARGO_PROFILE_RELEASE_DEBUG=2/);
+        assert.match(defaultOverrideEnv, /CARGO_PROFILE_RELEASE_STRIP=none/);
+        assert.match(defaultOverrideEnv, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4/);
+
+        execFileSync('bash', [SCRIPT, 'demo', '--size', '--no-html', '--out', ws.out], { cwd: ws.dir, env: customEnv });
+        const sizeOverrideEnv = readFileSync(cargoEnvLog, 'utf8');
+        assert.match(sizeOverrideEnv, /CARGO_PROFILE_RELEASE_DEBUG=2/);
+        assert.match(sizeOverrideEnv, /CARGO_PROFILE_RELEASE_STRIP=none/);
+        assert.match(sizeOverrideEnv, /CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4/);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
@@ -473,16 +492,19 @@ cp "${fixturePath}" "$out_dir/\${out_name}_bg.wasm"
         assert.equal(parseWasm(shipped).hasNameSection, false);
         assert.equal(existsSync(join(ws.out, '.wasm-size-report.named.wasm')), false);
 
-        // --report-json emits pure parseable JSON on stdout.
+        // --report-json emits pure parseable JSON on stdout even when preserving a custom index.html.
+        const customHtml = '<!doctype html><title>Custom</title>';
+        writeFileSync(join(ws.out, 'index.html'), customHtml);
         const jsonOut = execFileSync(
             'bash',
-            [SCRIPT, 'demo', '--report-json', '--no-html', '--out', ws.out],
-            { cwd: ws.dir, env: ws.env, encoding: 'utf8' },
+            [SCRIPT, 'demo', '--report-json', '--out', ws.out],
+            { cwd: ws.dir, env: ws.env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
         );
         const parsed = JSON.parse(jsonOut);
         assert.equal(parsed.sizes.raw, shipped.length);
         assert.equal(parsed.crates[0].crate, 'rune');
         assert.equal(parsed.has_name_section, true);
+        assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), customHtml);
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }

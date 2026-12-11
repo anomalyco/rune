@@ -48,6 +48,28 @@ def validate_header(buf: bytes) -> None:
         raise ValueError("Invalid WebAssembly binary header")
 
 
+def skip_val_type(buf: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError(f"Truncated WebAssembly value type at offset {pos}")
+    tag = buf[pos]
+    pos += 1
+    if tag in (0x63, 0x64):
+        return skip_leb(buf, pos, end, 5)
+    return pos
+
+
+def skip_limits(buf: bytes, pos: int, end: int) -> int:
+    if pos >= end:
+        raise ValueError(f"Truncated WebAssembly limits at offset {pos}")
+    flags = buf[pos]
+    pos += 1
+    max_leb = 10 if (flags & 0x04) else 5
+    pos = skip_leb(buf, pos, end, max_leb)
+    if flags & 0x01:
+        pos = skip_leb(buf, pos, end, max_leb)
+    return pos
+
+
 def strip_name_section(buf: bytes) -> bytes:
     validate_header(buf)
     out = bytearray(buf[:8])
@@ -115,35 +137,34 @@ def parse_wasm(buf: bytes) -> dict:
         elif sid == 2:
             cnt, q = read_u32(buf, ps, pe)
             for _ in range(cnt):
-                ml, q = read_u32(buf, q, pe)
-                q += ml
-                fl, q = read_u32(buf, q, pe)
-                q += fl
+                ml, ms = read_u32(buf, q, pe)
+                q = ms + ml
+                if q > pe:
+                    raise ValueError(f"Truncated WebAssembly import module name at offset {ms}")
+                fl, fs = read_u32(buf, q, pe)
+                q = fs + fl
+                if q >= pe:
+                    raise ValueError(f"Truncated WebAssembly import field at offset {fs}")
                 kind = buf[q]
                 q += 1
-                if kind == 0:
+                if kind == 0x00:
                     imported_funcs += 1
                     _, q = read_u32(buf, q, pe)
-                elif kind in (1, 2):
-                    if kind == 1:
-                        t = buf[q]
-                        q += 1
-                        if t in (0x63, 0x64):
-                            q = skip_leb(buf, q, pe, 5)
-                    flags = buf[q]
+                elif kind == 0x01:
+                    q = skip_limits(buf, skip_val_type(buf, q, pe), pe)
+                elif kind == 0x02:
+                    q = skip_limits(buf, q, pe)
+                elif kind == 0x03:
+                    q = skip_val_type(buf, q, pe)
+                    if q >= pe:
+                        raise ValueError(f"Truncated WebAssembly global mutability at offset {q}")
                     q += 1
-                    max_leb = 10 if (flags & 4) else 5
-                    q = skip_leb(buf, q, pe, max_leb)
-                    if flags & 1:
-                        q = skip_leb(buf, q, pe, max_leb)
-                elif kind == 3:
-                    t = buf[q]
-                    q += 1
-                    if t in (0x63, 0x64):
-                        q = skip_leb(buf, q, pe, 5)
-                    q += 1
-                elif kind == 4:
+                elif kind == 0x04:
+                    if q >= pe:
+                        raise ValueError(f"Truncated WebAssembly tag attribute at offset {q}")
                     _, q = read_u32(buf, q + 1, pe)
+                else:
+                    raise ValueError(f"Unknown WebAssembly import kind 0x{kind:x} at offset {q - 1}")
         elif sid == 10:
             code_bytes += pe - start
             cnt, q = read_u32(buf, ps, pe)
@@ -179,6 +200,9 @@ def demangle(sym: str) -> str:
                 parts = []
                 break
             ln = int(sym[a:p])
+            if p + ln > end:
+                parts = []
+                break
             parts.append(sym[p : p + ln])
             p += ln
         if parts:
@@ -228,30 +252,42 @@ def brotli_size(data: bytes) -> int | None:
 def main(argv: list[str]) -> int:
     if len(argv) >= 3 and argv[0] == "--strip-name":
         raw = pathlib.Path(argv[1]).read_bytes()
-        pathlib.Path(argv[2]).write_bytes(strip_name_section(raw))
+        try:
+            stripped = strip_name_section(raw)
+        except ValueError as err:
+            sys.stderr.write(f"error: {err}\n")
+            return 1
+        pathlib.Path(argv[2]).write_bytes(stripped)
         return 0
     wasm_path = named_path = None
     as_json = False
+    use_twiggy = True
     i = 0
     while i < len(argv):
-        if argv[i] == "--wasm":
+        if argv[i] == "--wasm" and i + 1 < len(argv):
             wasm_path = argv[i + 1]; i += 2
-        elif argv[i] == "--named":
+        elif argv[i] == "--named" and i + 1 < len(argv):
             named_path = argv[i + 1]; i += 2
         elif argv[i] == "--json":
             as_json = True; i += 1
+        elif argv[i] == "--no-twiggy":
+            use_twiggy = False; i += 1
         else:
             sys.stderr.write(f"unknown option: {argv[i]}\n")
             return 2
     if not wasm_path:
-        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--json]\n")
+        sys.stderr.write("usage: wasm-size-report.py --wasm FILE [--named FILE] [--json] [--no-twiggy]\n")
         return 2
 
     sb = pathlib.Path(wasm_path).read_bytes()
     eff_named = named_path or wasm_path
     nb = sb if eff_named == wasm_path else pathlib.Path(eff_named).read_bytes()
-    shipped = parse_wasm(sb)
-    named = shipped if nb is sb else parse_wasm(nb)
+    try:
+        shipped = parse_wasm(sb)
+        named = shipped if nb is sb else parse_wasm(nb)
+    except ValueError as err:
+        sys.stderr.write(f"error: {err}\n")
+        return 1
     gz = len(gzip.compress(sb, mtime=0))
     br = brotli_size(sb)
 
@@ -309,7 +345,7 @@ def main(argv: list[str]) -> int:
         for c in report["crates"]:
             print(f"  {c['crate']:<28} {c['bytes']:>12,} {c['share'] * 100:>6.1f}% {c['functions']:>7,}")
     twiggy_printed = False
-    if shutil.which("twiggy"):
+    if use_twiggy and shutil.which("twiggy"):
         for cmd, label in (("top", "Twiggy top (shallow size):"), ("dominators", "Twiggy dominators (retained size):")):
             r = subprocess.run(["twiggy", cmd, "-n", "15", eff_named], capture_output=True, text=True)
             if r.returncode == 0 and r.stdout.strip():
