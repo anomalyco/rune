@@ -37,6 +37,18 @@ pub(super) struct LayerSink<'a> {
     pub(super) glyph_count: &'a mut usize,
 }
 
+/// Outer/inner split deferred from `p.mask` or `row_mask` until `open_node_layers` emits any
+/// `backdrop_blur` ahead of the isolating layer.
+#[derive(Clone, Copy)]
+pub(super) struct MixedMaskFade {
+    pub(super) outer_clip: [f32; 4],
+    pub(super) outer_fade: [f32; 4],
+    pub(super) outer_origin: [f32; 4],
+    pub(super) inner_clip: [f32; 4],
+    pub(super) inner_fade: [f32; 4],
+    pub(super) inner_origin: [f32; 4],
+}
+
 /// Everything `RuntimeCore::open_node_layers` reads and updates when opening one node's paint
 /// scopes: its pose, opacity, cache/clip state and the build loop's open layers and active cache.
 pub(super) struct NodeLayers<'a> {
@@ -80,6 +92,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) fade_origin: &'a mut [f32; 4],
     pub(super) rounded: &'a mut Option<([f32; 4], [f32; 4])>,
     pub(super) isolate: &'a mut bool,
+    pub(super) mixed_mask_fade: Option<MixedMaskFade>,
     pub(super) layers: &'a mut Vec<(usize, usize, usize)>,
     pub(super) active_cache: &'a mut Option<ActiveCache>,
 }
@@ -196,7 +209,7 @@ impl RuntimeCore {
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache, own_turn, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
-            layers, active_cache,
+            mixed_mask_fade, layers, active_cache,
         } = node;
         let n = &self.tree.nodes[i];
         let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
@@ -324,6 +337,26 @@ impl RuntimeCore {
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                 (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
         let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
+        if let Some(mf) = mixed_mask_fade
+            && !skip_paint
+            && paint_visible_alpha
+            && clip[2] > clip[0]
+            && clip[3] > clip[1]
+            && mf.outer_clip[2] > mf.outer_clip[0]
+            && mf.outer_clip[3] > mf.outer_clip[1]
+        {
+            let mut marker = Instance::begin_layer([r[0], r[1], w, h], mf.outer_clip, Default::default());
+            marker.fade = crate::render::pack_fade(mf.outer_fade, mf.outer_origin, mf.outer_clip);
+            if let Some((mask, radii)) = *rounded && mask == mf.outer_clip {
+                marker.round_clip_corners(radii);
+                *rounded = None;
+            }
+            layers.push((i, self.instances.len(), self.surfaces.len()));
+            self.instances.push(marker);
+            *clip = mf.inner_clip;
+            *fade = mf.inner_fade;
+            *fade_origin = mf.inner_origin;
+        }
         // Drop a redundant ancestor rounded mask when a nested rounded clip is geometrically
         // contained inside it (or disjoint from it) before checking rectangular cuts or opening
         // an isolating layer.
@@ -475,12 +508,15 @@ impl RuntimeCore {
                 let parent = next.is_some_and(|j| self.tree.nodes[j].parent() == Some(i));
                 paints >= 2 || (paints == 1 && parent)
             };
-        *isolate |= soft_fade_isolate;
+        let text_fade_isolate = visible && effective_opacity > 0.001
+            && fade.iter().any(|&f| f < 0.0 || f > crate::render::STOP_FADE_BIAS)
+            && self.text_truncate_fade_mixed(i, (r, r_exact), sc, *clip, *fade, *fade_origin);
+        *isolate |= soft_fade_isolate || text_fade_isolate;
         // A backdrop effect slot whose compositor applies `EffectSite::opacity` itself emits ahead
         // of this element's own opacity-only layer (and ahead of its own fill, border and shadows),
         // matching `El::backdrop_blur`: self-fades keep seeing the real backdrop, while fading
         // ancestors still isolate as Backdrop Roots.
-        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || shader_isolate || blend_mode_isolate;
+        let own_layer_is_non_opacity = p.blur > 0.0 || dissolve || additive_parent || open_cache || rounded_isolate || soft_fade_isolate || text_fade_isolate || shader_isolate || blend_mode_isolate;
         let mut effect_emitted = false;
         if !own_layer_is_non_opacity
             && let Some(effect) = n.vis.effect
@@ -528,7 +564,7 @@ impl RuntimeCore {
                     blur: p.blur * sc * s, clip_radius: 0.0, clip_curve: crate::render::ClipCurve::Circular });
             if blend_mode_isolate { marker = marker.with_blend_mode(own_blend_mode); }
             let keep_border_round_inside = !had_outer_round && p.blur == 0.0 && !dissolve && !additive_parent
-                && !rounded_isolate && !soft_fade_isolate && !shader_isolate && !blend_mode_isolate
+                && !rounded_isolate && !soft_fade_isolate && !text_fade_isolate && !shader_isolate && !blend_mode_isolate
                 && *fade == [0.0; 4] && n.vis.border_width() > 0.0 && radii != [0.0; 4]
                 && !n.vis.cold.get().is_some_and(|c| c.clip_in_scroll)
                 && own_round.is_some_and(|(mr, _)| mr == r) && *rounded == own_round;

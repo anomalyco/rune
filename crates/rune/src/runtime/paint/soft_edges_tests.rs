@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::el::{El, GrowthSpec, ScrollSpec, col, el, row, text};
-use crate::render::{KIND_GLYPH, NO_CLIP, STOP_FADE_BIAS, pack_fade, unpack_fade};
+use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_LAYER_END, KIND_RECT, NO_CLIP, STOP_FADE_BIAS, pack_fade, unpack_fade};
 use crate::runtime::{Env, Runtime};
 use crate::{Color, Cx, Spring};
 
@@ -177,12 +177,22 @@ fn nested_scroll_edge_fade_keeps_partial_ramp_while_inner_wheel_mask_is_rejected
     for _ in 0..30 {
         rt.frame(1.0 / 120.0);
         let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cmd")).map(|e| e.rect[3]).unwrap_or(0.0);
-        let glyphs: Vec<f32> = rt
-            .instances
-            .iter()
-            .filter(|i| i.params[1] == KIND_GLYPH)
-            .map(|i| unpack_fade(i.fade).0[3])
-            .collect();
+        // Track enclosing `KIND_LAYER` smoothstep bottom fades: when the inner linear wheel fade
+        // overlaps the outer smoothstep growth feather, mixed-curve isolation moves the outer
+        // smoothstep feather onto an enclosing layer so both ramps compose without clobbering.
+        let mut layer_bottoms = Vec::new();
+        let mut glyphs = Vec::new();
+        for inst in &rt.instances {
+            if inst.params[1] == KIND_LAYER {
+                layer_bottoms.push(unpack_fade(inst.fade).0[3]);
+            } else if inst.params[1] == KIND_LAYER_END {
+                layer_bottoms.pop();
+            } else if inst.params[1] == KIND_GLYPH {
+                let own_b = unpack_fade(inst.fade).0[3];
+                let outer_smooth = layer_bottoms.iter().copied().fold(own_b, f32::max);
+                glyphs.push(outer_smooth);
+            }
+        }
         if (12.0..24.5).contains(&h) && !glyphs.is_empty() {
             saw_overflow = true;
             assert!(
@@ -610,4 +620,172 @@ fn inherit_fade_is_continuous_for_mixed_linear_and_smoothstep_curves() {
     inherit_fade(&mut width, &mut origin, past_clip, past_clip, [-30.0; 4]);
     assert_eq!(width, [-30.0; 4]);
     assert_eq!(origin, past_clip);
+}
+
+fn eval_clip_alpha_2d(px: f32, py: f32, clip: [f32; 4], packed: [u32; 4]) -> f32 {
+    if !(clip[2] > clip[0] && clip[3] > clip[1]) {
+        return 0.0;
+    }
+    let (widths, offsets) = unpack_fade(packed);
+    let hard = [px - clip[0], py - clip[1], clip[2] - px, clip[3] - py];
+    let mut alpha = 1.0_f32;
+    for edge in 0..4 {
+        let off_u = (packed[2] >> (edge * 8)) & 0x7f;
+        let a = if off_u >= 127 {
+            eval_ramp(hard[edge], 0.0)
+        } else if off_u > 0 {
+            let shifted = hard[edge] + offsets[edge] * widths[edge].abs();
+            eval_ramp(hard[edge], 0.0).min(eval_ramp(shifted, widths[edge]))
+        } else {
+            eval_ramp(hard[edge], widths[edge])
+        };
+        alpha *= a;
+    }
+    alpha
+}
+
+fn eval_white_rect_stack_alpha(instances: &[Instance], px: f32, py: f32) -> (f32, usize, [f32; 4]) {
+    let mut stack: Vec<&Instance> = Vec::new();
+    for inst in instances {
+        if inst.params[1] == KIND_LAYER {
+            stack.push(inst);
+        } else if inst.params[1] == KIND_LAYER_END {
+            stack.pop();
+        } else if inst.params[1] == KIND_RECT && inst.fill[3] > 0.99 {
+            let mut alpha = eval_clip_alpha_2d(px, py, inst.clip, inst.fade);
+            for layer in &stack {
+                alpha *= eval_clip_alpha_2d(px, py, layer.clip, layer.fade);
+            }
+            return (alpha, stack.len(), inst.clip);
+        }
+    }
+    panic!("expected white KIND_RECT instance");
+}
+
+#[test]
+fn mixed_curve_overlap_isolates_layer_and_stays_continuous_across_d_out_boundary() {
+    // Sweeping a 20 px smoothstep inner fade across a 20 px linear outer fade (and vice versa)
+    // from `d_out = 0.0` through `19.99 -> 20.00 -> 20.01..21.0` must isolate the outer fade onto
+    // an enclosing `KIND_LAYER` while `d_out < 20.0` so both curves evaluate independently as
+    // `alpha_outer(x) * alpha_inner(x)` with zero jump at `d_out == 20.0`, then drop back to
+    // zero layers once `d_out >= 20.0`. Same-curve overlaps must remain zero-layer throughout.
+    #[derive(Clone, Copy)]
+    struct Case {
+        outer_linear: bool,
+        inner_linear: bool,
+        edge: usize,
+        d_out: f32,
+    }
+
+    fn view(c: &Case, _: &mut Cx<Case>) -> El {
+        let mut inner = match c.edge {
+            0 => el().absolute(0.0, 30.0).offset(c.d_out, 0.0),
+            1 => el().absolute(30.0, 0.0).offset(0.0, c.d_out),
+            2 => el().absolute(60.0, 30.0).offset(-c.d_out, 0.0),
+            _ => el().absolute(30.0, 60.0).offset(0.0, -c.d_out),
+        }
+        .size(140.0, 140.0)
+        .child(el().w_full().h_full().fill(Color::WHITE));
+        inner = if c.inner_linear {
+            inner.clip_fade_linear(20.0, 20.0, 20.0, 20.0)
+        } else {
+            inner.clip_fade(20.0, 20.0, 20.0, 20.0)
+        };
+        let outer = el().pixel_snap(false).size(200.0, 200.0).child(inner);
+        if c.outer_linear {
+            outer.clip_fade_linear(20.0, 20.0, 20.0, 20.0)
+        } else {
+            outer.clip_fade(20.0, 20.0, 20.0, 20.0)
+        }
+    }
+
+    const DOUT_SWEEP: [f32; 11] = [0.0, 0.5, 5.0, 10.0, 15.0, 19.5, 19.99, 20.0, 20.01, 20.5, 21.0];
+    const SAMPLES: [f32; 7] = [0.005, 0.5, 2.0, 5.0, 10.0, 15.0, 19.5];
+
+    for (outer_linear, inner_linear) in [(true, false), (false, true)] {
+        let w_out = if outer_linear { -20.0_f32 } else { 20.0_f32 };
+        let w_in = if inner_linear { -20.0_f32 } else { 20.0_f32 };
+        for edge in 0..4 {
+            let mut prev = [-1.0_f32; SAMPLES.len()];
+            let mut at_1999 = [0.0_f32; SAMPLES.len()];
+            let mut at_2000 = [0.0_f32; SAMPLES.len()];
+            let mut at_2001 = [0.0_f32; SAMPLES.len()];
+
+            for d_out in DOUT_SWEEP {
+                let case = Case { outer_linear, inner_linear, edge, d_out };
+                let mut rt = Runtime::new(case, view, (200.0, 200.0), Env::new(true, 1.0));
+                rt.frame(0.0);
+
+                for (si, &s_in) in SAMPLES.iter().enumerate() {
+                    let (px, py) = match edge {
+                        0 => (d_out + s_in, 100.0),
+                        1 => (100.0, d_out + s_in),
+                        2 => (200.0 - d_out - s_in, 100.0),
+                        _ => (100.0, 200.0 - d_out - s_in),
+                    };
+                    let (got, depth, inner_clip) = eval_white_rect_stack_alpha(&rt.instances, px, py);
+                    let want_edge = if edge < 2 { d_out } else { 200.0 - d_out };
+                    assert!(
+                        (inner_clip[edge] - want_edge).abs() < 1e-3,
+                        "edge {edge} d_out={d_out}: fractional inner clip must not snap, got {inner_clip:?}"
+                    );
+                    let want_depth = usize::from(d_out < 20.0);
+                    assert_eq!(
+                        depth, want_depth,
+                        "({outer_linear},{inner_linear}) edge {edge} d_out={d_out}: expected layer depth {want_depth}, got {depth}"
+                    );
+                    let want = eval_ramp(d_out + s_in, w_out) * eval_ramp(s_in, w_in);
+                    assert!(
+                        (got - want).abs() < 1e-3,
+                        "({outer_linear},{inner_linear}) edge {edge} d_out={d_out} s={s_in}: got {got}, want {want}"
+                    );
+                    assert!(
+                        got + 1e-4 >= prev[si],
+                        "({outer_linear},{inner_linear}) edge {edge} d_out={d_out} s={s_in}: non-monotonic {got} < {}",
+                        prev[si]
+                    );
+                    prev[si] = got;
+                    if (d_out - 19.99).abs() < 1e-6 { at_1999[si] = got; }
+                    if (d_out - 20.0).abs() < 1e-6 { at_2000[si] = got; }
+                    if (d_out - 20.01).abs() < 1e-6 { at_2001[si] = got; }
+                }
+            }
+
+            for (si, &s_in) in SAMPLES.iter().enumerate() {
+                assert!(
+                    (at_2000[si] - at_1999[si]).abs() < 1e-4 && (at_2001[si] - at_2000[si]).abs() < 1e-4,
+                    "({outer_linear},{inner_linear}) edge {edge} s={s_in}: jump across d_out=20 ({} -> {} -> {})",
+                    at_1999[si], at_2000[si], at_2001[si]
+                );
+            }
+            // Specifically verify the 5 px quarter-depth point stays at the inner curve's exact value
+            // (`0.15625` for smoothstep inner, `0.25` for linear inner) across `19.99 -> 20.00`.
+            let want_quarter = if inner_linear { 0.25_f32 } else { 0.15625_f32 };
+            assert!(
+                (at_1999[3] - want_quarter).abs() < 1e-4 && (at_2000[3] - want_quarter).abs() < 1e-4,
+                "({outer_linear},{inner_linear}) edge {edge}: s=5 quarter-depth mismatch ({} -> {}, want {want_quarter})",
+                at_1999[3], at_2000[3]
+            );
+        }
+    }
+
+    // Same-curve overlaps stay fast and zero-layer throughout.
+    for (outer_linear, inner_linear) in [(true, true), (false, false)] {
+        for d_out in [0.0_f32, 10.0, 19.99, 20.0] {
+            let case = Case { outer_linear, inner_linear, edge: 0, d_out };
+            let mut rt = Runtime::new(case, view, (200.0, 200.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            let (_, depth, _) = eval_white_rect_stack_alpha(&rt.instances, d_out + 5.0, 100.0);
+            assert_eq!(depth, 0, "same-curve ({outer_linear},{inner_linear}) d_out={d_out} must stay zero-layer");
+        }
+    }
+
+    // Direct predicate checks for explicit-stop, boundary, and non-finite inputs.
+    let clip = [20.0, 20.0, 180.0, 180.0];
+    assert!(mixed_fade_overlap([STOP_FADE_BIAS + 20.0; 4], clip, clip, clip, [-20.0; 4]));
+    assert!(mixed_fade_overlap([STOP_FADE_BIAS + 20.0; 4], clip, clip, clip, [20.0; 4]));
+    assert!(!mixed_fade_overlap([STOP_FADE_BIAS + 20.0; 4], clip, clip, clip, [STOP_FADE_BIAS + 10.0; 4]));
+    assert!(!mixed_fade_overlap([-20.0; 4], [0.0, 0.0, 200.0, 200.0], clip, clip, [20.0; 4]));
+    assert!(!mixed_fade_overlap([-20.0; 4], clip, clip, [0.0, 0.0, 200.0, 200.0], [20.0; 4]));
+    assert!(!mixed_fade_overlap([f32::NAN; 4], clip, clip, clip, [20.0; 4]));
 }

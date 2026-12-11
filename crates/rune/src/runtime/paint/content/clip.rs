@@ -239,6 +239,33 @@ impl RuntimeCore {
         inside_rounded(ink, mask, radii)
     }
 
+    /// Whether text leaf `i`'s horizontal `truncate_fade` smoothstep ramp overlaps an active
+    /// ancestor soft fade with a different curve tag (linear or explicit stops).
+    pub(in crate::runtime) fn text_truncate_fade_mixed(
+        &self,
+        i: usize,
+        (r, r_exact): ([f32; 4], [f32; 4]),
+        sc: f32,
+        clip: [f32; 4],
+        fade: [f32; 4],
+        fade_origin: [f32; 4],
+    ) -> bool {
+        let Some(spec) = &self.tree.nodes[i].text() else { return false };
+        if !spec.truncate_fade { return false; }
+        let Some((text_clip, bounds, true)) = self.text_clip(i, (r, r_exact), sc, clip) else { return false };
+        let width = (spec.style.size * spec.cold.fade_em * sc * self.env.scale)
+            .min((bounds[2] - bounds[0]).max(0.0))
+            .clamp(0.0, 65504.0);
+        if width <= 0.0 { return false; }
+        let line = self.tree.nodes[i].text_layout().and_then(TextLayout::single).map_or(crate::el::Flow::Ltr, |l| crate::el::Flow::of_layout(l));
+        let own = if (spec.align == Align::End) != (line == crate::el::Flow::Rtl) {
+            [width, 0.0, 0.0, 0.0]
+        } else {
+            [0.0, 0.0, width, 0.0]
+        };
+        crate::runtime::paint::soft_edges::mixed_fade_overlap(fade, fade_origin, text_clip, bounds, own)
+    }
+
     /// Text-only clipping leaves the box's fill/border and descendants untouched, while clipping
     /// and fading every primitive emitted by the text leaf itself (glyphs, selection highlights,
     /// marks, decorations, inline images/icons, and carets).
