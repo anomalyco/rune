@@ -68,7 +68,6 @@ fn apply_keyed_wake(
         if removed_mono {
             *mutations += 1;
         }
-        #[cfg(not(test))]
         _ = removed_mono;
         wall.set_keyed(
             wake.key,
@@ -95,7 +94,6 @@ fn apply_keyed_wake(
         if removed_wall || removed_mono {
             *mutations += 1;
         }
-        #[cfg(not(test))]
         _ = (removed_wall, removed_mono);
         return;
     };
@@ -103,7 +101,6 @@ fn apply_keyed_wake(
     if removed_wall {
         *mutations += 1;
     }
-    #[cfg(not(test))]
     _ = removed_wall;
 
     let order = |entry: &KeyedWakeDeadline, d: f64, k: crate::WakeKey| {
