@@ -61,4 +61,10 @@ extern "C" {
     pub(crate) fn print_html(html: &str) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = printRgbaPages)]
     pub(crate) fn print_rgba_pages(dims: &js_sys::Uint32Array, buffers: &js_sys::Array, css: &str, title: &str) -> Result<bool, JsValue>;
+    #[wasm_bindgen(catch, js_name = writeStaticSnapshot)]
+    pub(crate) fn write_static_snapshot(key: &str, value: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = readStaticSnapshot)]
+    pub(crate) fn read_static_snapshot(key: &str) -> Option<String>;
+    #[wasm_bindgen(js_name = clearStaticSnapshot)]
+    pub(crate) fn clear_static_snapshot(key: &str);
 }

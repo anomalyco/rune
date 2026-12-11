@@ -663,6 +663,9 @@ impl RuntimeCore {
                 crate::el::PickRead::Anchor { key, f } => if let Some(f) = f.take() {
                     ran_cb = true; let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out);
                 },
+                crate::el::PickRead::StaticHtml { opts, f } => if let Some(f) = f.take() {
+                    ran_cb = true; let snap = this.snapshot_static_html(opts); f(app.states(), snap, out);
+                },
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);

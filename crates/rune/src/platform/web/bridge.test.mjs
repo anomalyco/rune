@@ -9625,3 +9625,99 @@ test('enterkeyhint stays consistent across automation textboxes, parkHiddenField
         bridge.destroy(ctx.h);
     }
 });
+
+test('presented hands off [data-rune-static] in web_document and full-window modes, strips data-rune-scroll-y, and transfers focus', () => {
+    // 1. web_document mode: focus inside static snapshot moves to matching live mirror anchor.
+    {
+        const { doc, body, win, h } = setup({ page: true });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            win.scrollY = 0;
+            h.lastScrollAt = -1000;
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('main');
+            staticRoot.setAttribute('data-rune-static', '');
+            staticRoot.setAttribute('data-rune-scroll-y', '240');
+            const staticLink = doc.createElement('a');
+            staticLink.id = 'docs-link';
+            staticRoot.append(staticLink);
+            body.append(staticStyle, staticRoot);
+            staticLink.focus();
+            assert.equal(doc.activeElement, staticLink);
+
+            bridge.syncA11y(h, JSON.stringify([
+                { k: 'link', p: '#0/docs-link', r: [0, 20, 120, 24], t: 'Docs', h: '/docs', i: 'docs-link' },
+            ]));
+            const liveLink = h.a11y.querySelector('#docs-link');
+            assert.ok(liveLink, 'live mirror must contain matching anchor');
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-scroll-y'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, liveLink, 'focus must transfer from static snapshot to live mirror anchor');
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+
+    // 2. Full-window app mode (!page): cached static snapshot still hands off on presented() and focuses canvas.
+    {
+        const { doc, body, canvas, h } = setup({ page: false });
+        const rafQueue = [];
+        const savedRaf = globalThis.requestAnimationFrame;
+        const savedCustomEvent = globalThis.CustomEvent;
+        Object.defineProperty(globalThis, 'requestAnimationFrame', {
+            value: fn => { rafQueue.push(fn); return rafQueue.length; },
+            configurable: true,
+            writable: true,
+        });
+        Object.defineProperty(globalThis, 'CustomEvent', {
+            value: class CustomEvent { constructor(type, init) { this.type = type; this.bubbles = !!init?.bubbles; } },
+            configurable: true,
+            writable: true,
+        });
+        try {
+            doc.append(body);
+            const staticStyle = doc.createElement('style');
+            staticStyle.setAttribute('data-rune-static', '');
+            const staticRoot = doc.createElement('div');
+            staticRoot.setAttribute('data-rune-static', '');
+            const staticBtn = doc.createElement('button');
+            staticRoot.append(staticBtn);
+            body.append(staticStyle, staticRoot);
+            staticBtn.focus();
+
+            bridge.presented(h);
+            while (rafQueue.length) rafQueue.shift()();
+
+            assert.equal(staticStyle.parentElement, null);
+            assert.equal(staticRoot.hasAttribute('data-rune-static'), false);
+            assert.equal(staticRoot.hasAttribute('data-rune-static-hidden'), true);
+            assert.equal(doc.activeElement, canvas, 'full-window app mode falls back focus to canvas');
+        } finally {
+            Object.defineProperty(globalThis, 'requestAnimationFrame', { value: savedRaf, configurable: true, writable: true });
+            Object.defineProperty(globalThis, 'CustomEvent', { value: savedCustomEvent, configurable: true, writable: true });
+            bridge.destroy(h);
+        }
+    }
+});

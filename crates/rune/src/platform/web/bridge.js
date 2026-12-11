@@ -5072,7 +5072,8 @@ export function presented(h) {
     if (h.disposed || h.presented) return;
     h.presented = true;
     h.canvas.dispatchEvent(new CustomEvent('runepresent', { bubbles: true }));
-    if (h.page) requestAnimationFrame(() => requestAnimationFrame(() => { if (!h.disposed) dropStatic(h); }));
+    const raf = globalThis.requestAnimationFrame;
+    if (typeof raf === 'function') raf(() => raf(() => { if (!h.disposed) dropStatic(h); }));
 }
 
 // CSSOM `CSS.escape` for `#id` selectors (leading digits, `-<digit>`, lone `-`, etc.).
@@ -5112,18 +5113,36 @@ function dropStatic(h) {
     if (h.disposed || h.swapped) return;
     const parts = [...document.querySelectorAll('[data-rune-static]')];
     const exported = parts.find((el) => el.tagName !== 'STYLE');
-    if (!exported) { h.swapped = true; return; }
+    if (!exported) {
+        for (const el of parts) {
+            if (el.tagName === 'STYLE') el.remove();
+        }
+        h.swapped = true;
+        return;
+    }
     // A finger is down, or the page is still coasting: hiding the export would take it out of the
     // page's flow under a scroll that is under way, and iOS stops momentum dead when the scroll
     // position moves underneath it. The touchend or the next scroll arms the retry.
-    if (h.touchDown) return;
-    if (performance.now() - h.lastScrollAt < 120) { deferStatic(h); return; }
+    if (h.page) {
+        if (h.touchDown) return;
+        if (performance.now() - h.lastScrollAt < 120) { deferStatic(h); return; }
+    }
     h.swapped = true;
     let anchor = null, offset = 0;
-    if (window.scrollY > 0) {
+    if (h.page && window.scrollY > 0) {
         for (const el of exported.querySelectorAll('[id]')) {
             const r = el.getBoundingClientRect();
             if (r.bottom > 0) { anchor = el.id; offset = r.top; break; }
+        }
+    }
+    let focusedId = null;
+    let focusedInsideStatic = false;
+    const active = document.activeElement;
+    if (active && active !== document.body && exported.contains?.(active)) {
+        focusedInsideStatic = true;
+        for (let cur = active; cur && cur !== exported.parentElement; cur = cur.parentElement) {
+            if (cur.id) { focusedId = cur.id; break; }
+            if (cur === exported) break;
         }
     }
     for (const el of parts) {
@@ -5135,6 +5154,7 @@ function dropStatic(h) {
         el.removeAttribute('id');
         for (const named of el.querySelectorAll('[id]')) named.removeAttribute('id');
         el.removeAttribute('data-rune-static');
+        el.removeAttribute('data-rune-scroll-y');
         el.setAttribute('data-rune-static-hidden', '');
     }
     const live = anchor && h.a11y.querySelector(`#${cssEscape(anchor)}`);
@@ -5143,6 +5163,14 @@ function dropStatic(h) {
         // The export's CSS and the live layout differ by a pixel or two here and there; taking the
         // page's scroll for that would stop a flick for nothing.
         if (Math.abs(delta) > 2) window.scrollTo({ top: window.scrollY + delta, behavior: 'instant' });
+    }
+    if (focusedInsideStatic) {
+        const target = focusedId && h.a11y.querySelector(`#${cssEscape(focusedId)}`);
+        if (target && typeof target.focus === 'function') {
+            target.focus({ preventScroll: true });
+        } else if (!h.page && typeof h.canvas?.focus === 'function') {
+            h.canvas.focus({ preventScroll: true });
+        }
     }
 }
 

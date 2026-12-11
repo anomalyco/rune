@@ -291,8 +291,20 @@ Each width in `--html-widths` lays the page out again; the narrowest is the base
 one adds a `@media (min-width)` block where it differs, so the layout holds between the widths
 taken. `--html-template` fills `<!-- rune:css -->` and `<!-- rune:body -->` in a page that
 carries your meta tags. When Rune's first frame is on screen it removes the exported elements
-(`[data-rune-static]`), keeping the section at the top of the window where it was, and the
-canvas dispatches a bubbling `runepresent` event. An image is exported as `<img>` when its
+(`[data-rune-static]`) in both `web_document` and full-window modes, keeping the section at
+the top of the window where it was, moving focus from a focused static element with a matching
+`id` to the live accessibility mirror (or canvas), and dispatching a bubbling `runepresent`
+event.
+
+For user-specific repeat-visit first frames (a signed-in dashboard or the last open document),
+capture the current laid-out frame at run time without perturbing layout, scroll, or animations
+using `Runtime::snapshot_static_html`, `Tx::snapshot_static_html` (including synchronously
+inside `App::on_quit` on web `pagehide`), or `AppHandle::snapshot_static_html`. Each snapshot
+enforces HTML/CSS escaping, a byte cap (`StaticHtmlOptions::max_bytes`, default 512 KiB), and
+unconditional redaction of `El::secure` content (never writing passwords or masks into cached
+HTML), and records positive document scroll offsets as `data-rune-scroll-y`. On `wasm32`,
+`rune::web::store_static_html`, `load_static_html`, and `clear_static_html` persist the
+self-contained `StaticHtmlSnapshot::to_fragment` string in `localStorage`. An image is exported as `<img>` when its
 pixels came from `ImageCache::url` or `ImageCache::file`; shapes become inline SVG.
 
 For grid layout, the exporter emits `display: grid`, `grid-template-columns` (single tracks and

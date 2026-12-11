@@ -419,10 +419,8 @@ pub(crate) enum PickRead {
         f: Rc<std::cell::Cell<Option<PresentedReadFn>>>,
     },
     RevealCaret { key: String, f: Rc<std::cell::Cell<Option<LayoutReadFn>>> },
-    Anchor {
-        key: String,
-        f: Rc<std::cell::Cell<Option<AnchorReadFn>>>,
-    },
+    Anchor { key: String, f: Rc<std::cell::Cell<Option<AnchorReadFn>>> },
+    StaticHtml { opts: crate::StaticHtmlOptions, f: Rc<std::cell::Cell<Option<crate::runtime::web_export::StaticHtmlReadFn>>> },
 }
 impl std::fmt::Debug for PickRead {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -437,6 +435,7 @@ impl std::fmt::Debug for PickRead {
             Self::Presented { .. } => f.write_str("PickRead::Presented"),
             Self::RevealCaret { .. } => f.write_str("PickRead::RevealCaret"),
             Self::Anchor { .. } => f.write_str("PickRead::Anchor"),
+            Self::StaticHtml { .. } => f.write_str("PickRead::StaticHtml"),
         }
     }
 }

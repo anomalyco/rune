@@ -1598,3 +1598,27 @@ export function disposePageLifecycle(handle) {
     syncWindowBeforeUnload(state);
     detachWindowLifecycleListenersIfEmpty(state);
 }
+
+// Bounded `localStorage` helpers for runtime `[data-rune-static]` first-frame snapshots.
+export function writeStaticSnapshot(key, value) {
+    const storage = globalThis.localStorage;
+    if (!storage) throw new Error('localStorage unavailable');
+    storage.setItem(key, value);
+}
+
+export function readStaticSnapshot(key) {
+    try {
+        const storage = globalThis.localStorage;
+        if (!storage) return undefined;
+        const value = storage.getItem(key);
+        return value === null ? undefined : value;
+    } catch {
+        return undefined;
+    }
+}
+
+export function clearStaticSnapshot(key) {
+    try {
+        globalThis.localStorage?.removeItem(key);
+    } catch {}
+}

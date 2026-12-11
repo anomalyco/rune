@@ -1,0 +1,422 @@
+use super::*;
+use crate::{Cx, El, Env, Link, Runtime, SurfaceFit, TextEdit, TextStyle, col, el, rich, row, text, text_input};
+
+fn demo_page(_: &(), _: &mut Cx<()>) -> El {
+    col()
+        .key("root")
+        .w_full()
+        .role("main")
+        .fill(crate::color::hex("#0b0d12").unwrap())
+        .padding(20.0)
+        .gap(12.0)
+        .child(
+            text("Dashboard")
+                .key("heading")
+                .role("heading")
+                .level(1)
+                .font(crate::tok::type_::TITLE)
+                .color(crate::Color::WHITE),
+        )
+        .child(
+            rich("Read the <docs> & 'guide'.", vec![])
+                .key("lede")
+                .font(crate::tok::type_::BODY)
+                .link(Link::new(9..15, "https://example.com/docs?a=1&b=2")),
+        )
+        .child(
+            row()
+                .key("nav")
+                .role("navigation")
+                .label("Primary")
+                .gap(8.0)
+                .child(row().key("home").href("/home").child(text("Home")))
+                .child(row().key("settings").href("/settings").child(text("Settings"))),
+        )
+        .child(
+            el().key("hero")
+                .size(120.0, 60.0)
+                .label("Hero Banner")
+                .web_image_fit("https://cdn.example.com/hero.webp", SurfaceFit::Fill),
+        )
+        .child(col().key("hidden-pane").opacity(0.0).child(text("Invisible")))
+}
+
+#[test]
+fn runtime_snapshot_matches_cli_html_export_and_template_handoff() {
+    let mut rt = Runtime::new((), demo_page, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+    rt.frame(0.0);
+
+    let snap = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("runtime snapshot should succeed");
+    let (cli_body, cli_css, cli_count) = page_with_count(&[(400.0, rt.export_nodes())]);
+
+    assert_eq!(snap.body, cli_body, "runtime body must match CLI --html byte-for-byte");
+    assert_eq!(snap.css, cli_css, "runtime CSS must match CLI --html byte-for-byte");
+    assert_eq!(snap.element_count, cli_count);
+    assert_eq!(snap.viewport, (400.0, 600.0));
+    assert_eq!(snap.scroll_y, 0.0);
+    assert!(snap.scroll_x.is_empty());
+    assert_eq!(snap.redacted_secure_count, 0);
+
+    assert!(snap.body.starts_with("<main data-rune-static"), "{}", snap.body);
+    assert!(snap.css.starts_with(super::super::page::BASE_CSS), "{}", snap.css);
+    let style_tag = snap.style_tag();
+    assert!(style_tag.starts_with("<style data-rune-static>"));
+    assert!(style_tag.ends_with("</style>"));
+    let fragment = snap.to_fragment();
+    assert_eq!(fragment.len(), snap.byte_len());
+    assert!(fragment.starts_with("<style data-rune-static>"));
+    assert!(fragment.contains("<main data-rune-static"));
+    assert!(!fragment.contains("Invisible"));
+
+    let tpl = "<html><head><!-- rune:css --></head><body><!-- rune:body --></body></html>";
+    let filled = snap.into_template(tpl);
+    assert_eq!(filled, fill_template(tpl, &cli_css, &cli_body));
+    assert!(filled.contains("<style data-rune-static>"));
+    assert!(filled.contains("<main data-rune-static"));
+}
+
+#[test]
+fn runtime_snapshot_redacts_el_secure_unconditionally_in_both_modes() {
+    struct State {
+        pw: TextEdit,
+        plain: TextEdit,
+        revealed: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .key("root")
+            .w_full()
+            .role("main")
+            .child(text("Sign in").key("title"))
+            .child(
+                text_input(&s.pw, crate::tok::type_::BODY)
+                    .key("pw-input")
+                    .single_line()
+                    .label("Password")
+                    .w(200.0),
+            )
+            .child(
+                text_input(&s.plain, crate::tok::type_::BODY)
+                    .key("sec-el-input")
+                    .single_line()
+                    .w(200.0)
+                    .h(32.0)
+                    .secure(),
+            )
+            .child(text("top-secret-label").key("sec-lbl").secure().revealed(s.revealed))
+            .child(
+                col()
+                    .key("sec-box")
+                    .w(160.0)
+                    .h(40.0)
+                    .secure()
+                    .label("Secret Box Label")
+                    .child(text("nested-secret-value")),
+            )
+    }
+
+    let pw = TextEdit::new("super-secret-password").secure();
+    let plain = TextEdit::new("secure-wrapped-token");
+    let mut rt = Runtime::new(
+        State { pw, plain, revealed: false },
+        view,
+        (400.0, 320.0),
+        Env::default(),
+    );
+    rt.page_mode();
+
+    let secrets = [
+        "super-secret-password",
+        "secure-wrapped-token",
+        "top-secret-label",
+        "nested-secret-value",
+        "Secret Box Label",
+    ];
+
+    for revealed in [false, true] {
+        rt.update(|s, _| {
+            s.revealed = revealed;
+            s.pw.set_revealed(revealed);
+        });
+        rt.frame(0.0);
+
+        for exclude_secure in [true, false] {
+            let snap = rt
+                .snapshot_static_html(StaticHtmlOptions::new().exclude_secure(exclude_secure))
+                .expect("snapshot with secure fields should succeed");
+            let fragment = snap.to_fragment();
+            assert!(snap.body.contains("Sign in"), "{}", snap.body);
+            assert_eq!(snap.redacted_secure_count, 4, "all 4 visible secure subtrees must be counted");
+            assert!(!fragment.contains('•'), "snapshot leaked mask character: {fragment}");
+            for secret in secrets {
+                assert!(
+                    !fragment.contains(secret),
+                    "snapshot leaked secure content {secret:?} (revealed={revealed}, exclude_secure={exclude_secure}): {fragment}"
+                );
+            }
+            if exclude_secure {
+                assert!(!snap.body.contains("aria-hidden=\"true\""), "{}", snap.body);
+            } else {
+                assert!(
+                    snap.body.contains("aria-hidden=\"true\""),
+                    "placeholder mode emits inert aria-hidden box without secrets: {}",
+                    snap.body
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn runtime_snapshot_escapes_html_attrs_css_and_blocks_xss_urls() {
+    fn malicious_view(_: &(), _: &mut Cx<()>) -> El {
+        let mut bad_font = TextStyle::new(14.0, 400.0);
+        bad_font.family = crate::Family::Named("Evil\";}\nbody{color:red}</style><script>alert(1)</script>");
+        col()
+            .key("root")
+            .w_full()
+            .role("main")
+            .child(
+                text("<script>alert('xss')</script> & \"quotes\" 'apos'")
+                    .key("xss-text")
+                    .font(bad_font),
+            )
+            .child(
+                text("Styled span")
+                    .key("xss-span")
+                    .font(TextStyle::new(14.0, 400.0))
+                    .span_family(0..6, "Inter;background:url(javascript:alert(1))</style>")
+                    .span_feature(0..6, *b"'\"<;", 1),
+            )
+            .child(
+                el().key("xss-attrs")
+                    .size(40.0, 20.0)
+                    .role("button")
+                    .label("\"><img src=x onerror=alert(1)>'&<script>")
+                    .role_description("card'\"<script>alert(1)</script>")
+                    .test_id("id\"'<>onmouseover=alert(1)"),
+            )
+            .child(row().key("js-link").href("javascript:alert(1)").child(text("Bad JS")))
+            .child(row().key("js-upper").href("JAVASCRIPT:alert(1)").child(text("Bad JS Upper")))
+            .child(row().key("data-link").href("data:text/html,<script>alert(1)</script>").child(text("Bad Data")))
+            .child(row().key("vbs-link").href("vbscript:msgbox(1)").child(text("Bad VBS")))
+            .child(
+                rich("Click evil link", vec![])
+                    .key("inline-js")
+                    .link(Link::new(0..15, "javascript:alert('inline')")),
+            )
+            .child(
+                el().key("bad-img")
+                    .size(50.0, 50.0)
+                    .label("BadImg")
+                    .web_image("javascript:alert(1)"),
+            )
+    }
+
+    let mut rt = Runtime::new((), malicious_view, (420.0, 300.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let snap = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("escaped snapshot should succeed");
+    let fragment = snap.to_fragment();
+    let lower = fragment.to_ascii_lowercase();
+
+    assert!(!lower.contains("<script"), "raw <script> leaked: {fragment}");
+    assert!(!lower.contains("javascript:"), "javascript: URL leaked: {fragment}");
+    assert!(!lower.contains("vbscript:"), "vbscript: URL leaked: {fragment}");
+    assert!(!lower.contains("data:text/html"), "data: URL leaked: {fragment}");
+    assert!(!lower.contains("<img"), "blocked javascript web_image or injected img leaked: {fragment}");
+    assert!(!lower.contains("body{color:red}"), "CSS rule breakout leaked: {fragment}");
+    assert!(!snap.css.to_ascii_lowercase().contains("</style"), "CSS closed style tag: {}", snap.css);
+    assert!(!snap.css.contains('\n'), "CSS contained raw newline: {}", snap.css);
+    assert!(
+        !snap.body.contains("font-feature-settings:"),
+        "malicious span feature tag must be rejected: {}",
+        snap.body
+    );
+
+    assert!(
+        snap.body.contains("&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt; &amp; &quot;quotes&quot; &#39;apos&#39;"),
+        "expected full HTML entity escaping (&, <, >, \", '): {}",
+        snap.body
+    );
+    assert!(
+        snap.body.contains("&quot;&gt;&lt;img src=x onerror=alert(1)&gt;&#39;&amp;&lt;script&gt;"),
+        "expected attribute escaping: {}",
+        snap.body
+    );
+    assert!(
+        snap.body.contains("data-testid=\"id&quot;&#39;&lt;&gt;onmouseover=alert(1)\""),
+        "expected test_id escaping: {}",
+        snap.body
+    );
+
+    // Defense-in-depth CSS escaping neutralizes even a manually injected </style>.
+    let escaped_css = escape_style_text("body{color:red}</STYLE><script>alert(1)</script>\r\n\0");
+    assert!(!escaped_css.to_ascii_lowercase().contains("</style"));
+    assert!(!escaped_css.contains('<'));
+    assert!(!escaped_css.contains('\0'));
+    assert!(!escaped_css.contains('\n'));
+    assert!(!escaped_css.contains('\r'));
+}
+
+#[test]
+fn runtime_snapshot_enforces_max_bytes_and_handles_empty_scene() {
+    let mut rt = Runtime::new((), demo_page, (400.0, 600.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let full = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("default cap should fit demo scene");
+    let exact = full.byte_len();
+
+    let at_cap = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(exact))
+        .expect("exact max_bytes cap must succeed");
+    assert_eq!(at_cap.byte_len(), exact);
+
+    let err = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(exact - 1))
+        .expect_err("snapshot over max_bytes must return ExceedsMaxBytes");
+    assert_eq!(
+        err,
+        StaticHtmlError::ExceedsMaxBytes { actual: exact, max_bytes: exact - 1 }
+    );
+    assert!(err.to_string().contains("exceeding max_bytes cap"));
+
+    let zero_err = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(0))
+        .expect_err("zero max_bytes must fail");
+    assert_eq!(zero_err, StaticHtmlError::ExceedsMaxBytes { actual: exact, max_bytes: 0 });
+
+    let mut hidden_rt = Runtime::new(
+        (),
+        |_: &(), _: &mut Cx<()>| col().key("root").opacity(0.0).child(text("gone")),
+        (200.0, 200.0),
+        Env::default(),
+    );
+    hidden_rt.frame(0.0);
+    assert_eq!(
+        hidden_rt.snapshot_static_html(StaticHtmlOptions::default()),
+        Err(StaticHtmlError::Empty)
+    );
+}
+
+#[test]
+fn runtime_snapshot_preserves_scroll_metadata_without_mutating_runtime() {
+    fn tall_page(_: &(), _: &mut Cx<()>) -> El {
+        let mut root = col().key("root").w_full().role("main").gap(8.0);
+        for i in 0..30 {
+            root = root.child(
+                col()
+                    .key(format!("sec-{i}"))
+                    .role("region")
+                    .h(48.0)
+                    .child(text(format!("Section {i}"))),
+            );
+        }
+        root
+    }
+
+    let mut rt = Runtime::new((), tall_page, (360.0, 240.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+    rt.set_page_scroll(240.0);
+    rt.frame(0.0);
+
+    let scroll_before = rt.page_scroll_y();
+    assert_eq!(scroll_before, 240.0);
+
+    let snap = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("scrolled page snapshot should succeed");
+    assert_eq!(snap.scroll_y, 240.0);
+    assert!(
+        snap.body.starts_with("<main data-rune-static data-rune-scroll-y=\"240\""),
+        "expected scroll metadata on root: {}",
+        snap.body
+    );
+    assert_eq!(rt.page_scroll_y(), scroll_before, "snapshot must not mutate scroll");
+
+    let without_scroll_attr = rt
+        .snapshot_static_html(StaticHtmlOptions::new().include_scroll_metadata(false))
+        .expect("snapshot without scroll attr should succeed");
+    assert_eq!(without_scroll_attr.scroll_y, 240.0);
+    assert!(!without_scroll_attr.body.contains("data-rune-scroll-y"));
+    assert!(without_scroll_attr.body.starts_with("<main data-rune-static"));
+}
+
+#[test]
+fn tx_snapshot_static_html_runs_synchronously_and_respects_live_only() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static VIEW_CALLS: Cell<u32> = const { Cell::new(0) };
+    }
+    VIEW_CALLS.with(|c| c.set(0));
+
+    #[derive(Default)]
+    struct State {
+        captured: Option<StaticHtmlSnapshot>,
+        erased_len: usize,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        VIEW_CALLS.with(|c| c.set(c.get() + 1));
+        col()
+            .key("root")
+            .w_full()
+            .role("main")
+            .child(text("Instant Resume").key("hdr"))
+            .child(text("secret-value").key("sec").secure())
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (320.0, 200.0), Env::default());
+    rt.page_mode();
+    rt.frame(0.0);
+    let builds_before = VIEW_CALLS.with(Cell::get);
+
+    // Synchronous capture path (same path App::on_quit / web pagehide runs).
+    let stale = rt.update_if(|_, tx| {
+        tx.snapshot_static_html(StaticHtmlOptions::default(), |s: &mut State, res, tx| {
+            tx.live_only();
+            s.captured = res.ok();
+        });
+        false
+    });
+    assert!(!stale, "live_only snapshot capture must not mark view stale");
+    let snap = rt.state.captured.as_ref().expect("snapshot delivered synchronously");
+    assert!(snap.body.contains("data-rune-static"));
+    assert!(snap.body.contains("Instant Resume"));
+    assert!(!snap.to_fragment().contains("secret-value"));
+    assert_eq!(snap.redacted_secure_count, 1);
+
+    // Erased variant delivers synchronously without triggering a rebuild.
+    let stale_erased = rt.update_if(|_, tx| {
+        tx.snapshot_static_html_erased(StaticHtmlOptions::default(), |state, res, tx| {
+            tx.live_only();
+            if let Some(s) = state.cast::<State>() {
+                s.erased_len = res.map(|snap| snap.byte_len()).unwrap_or(0);
+            }
+        });
+        false
+    });
+    assert!(!stale_erased);
+    assert_eq!(rt.state.erased_len, snap.byte_len());
+
+    rt.frame(0.0);
+    assert_eq!(VIEW_CALLS.with(Cell::get), builds_before, "live_only captures must not rebuild view");
+}
+
+#[test]
+fn static_html_snapshot_preserves_el_and_node_size_invariants() {
+    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+    assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");
+}

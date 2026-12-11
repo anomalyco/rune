@@ -39,6 +39,7 @@ mod pointer_telemetry;
 mod present;
 mod readback;
 mod recovery;
+mod static_snapshot;
 mod surface;
 pub mod wasm_worker;
 mod web_images;
@@ -50,6 +51,7 @@ pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, stora
 pub use islands::mount_island;
 #[cfg(all(target_os = "unknown", feature = "web-video"))]
 pub use native_surfaces::{WebSurfaceHandle, register_surface};
+pub use static_snapshot::{clear_static_html, load_static_html, store_static_html};
 pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 
