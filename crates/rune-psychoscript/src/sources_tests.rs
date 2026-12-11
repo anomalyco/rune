@@ -6,9 +6,16 @@ use rune::{Cx, Env, Runtime};
 
 #[cfg(feature = "runtime")]
 use crate::{Data, Script, ScriptOptions};
-use crate::{ErrorKind, Sources, precompile_module};
+use crate::{ErrorKind, Sources};
+#[cfg(feature = "compiler")]
+use crate::{precompile_module, precompile_module_stripped};
+
+#[cfg(not(feature = "compiler"))]
+const SMOKE_INIT_PSBC: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/no_compiler_smoke_init.psbc"));
 
 #[test]
+#[cfg(feature = "compiler")]
 fn psbc_precompile_and_compile_work_without_runtime() {
     let ts = "export function add(a: number, b: number): number { return a + b; }";
     let jsx = "export default function Box() { return <row><text>ok</text></row>; }";
@@ -36,7 +43,17 @@ fn psbc_precompile_and_compile_work_without_runtime() {
     let lazy = sources.compile_lazy().expect("compile_lazy psbc");
     assert_eq!(lazy.compiled_module_count(), 1);
 
+    let stripped_ts = precompile_module_stripped(".\\math.ts", ts).expect("precompile stripped");
+    let decoded_stripped =
+        psychoscript::CompiledModule::from_bytes(&stripped_ts).expect("decode stripped");
+    assert!(decoded_stripped.is_source_stripped());
+    assert!(decoded_stripped.code().is_empty());
+    assert_eq!(decoded_stripped.name(), "math.ts");
+
     let err = precompile_module("data.json", "{}").expect_err("json must be rejected");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    let err =
+        precompile_module_stripped("data.json", "{}").expect_err("stripped json must be rejected");
     assert_eq!(err.kind, ErrorKind::Syntax);
 
     let corrupt = Sources::new().with_psbc("init.js", b"corrupt".as_slice());
@@ -45,7 +62,7 @@ fn psbc_precompile_and_compile_work_without_runtime() {
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn psbc_roundtrip_cjs_esm_ts_jsx_tsx_and_multifile_require() {
     let math_ts = r#"
 export interface Pair {
@@ -176,7 +193,7 @@ module.exports = {
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn psbc_stack_traces_match_source_compilation_line_and_column() {
     let helper_ts = r#"export interface Config {
     readonly factor: number;
@@ -252,7 +269,7 @@ export default {
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn psbc_two_half_with_entry_compile_lazy_and_compile_parallel() {
     let app_js = r#"
 const shared = require("./shared");
@@ -370,7 +387,7 @@ module.exports = { who() { return shared.id + ":" + ui.part; } };
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn psbc_corrupted_wrong_version_and_wrong_path_fall_back_to_source() {
     let init_src = r#"
 const helper = require("./helper");
@@ -434,7 +451,7 @@ module.exports = { total() { return helper.n + other.n; } };
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn psbc_only_modules_without_source_text_work_and_report_invalid_bytes() {
     let init_ts = r#"
 import { answer } from "./dep.ts";
@@ -493,7 +510,7 @@ export function get(): number { return answer(); }
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn compiled_modules_release_after_load_and_redecode_on_demand() {
     let init_js = r#"
 const eager = require("./eager");
@@ -649,6 +666,7 @@ module.exports = {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn non_psbc_and_failed_slots_survive_release_compiled() {
     // Owned-only slot (no `.psbc`, no source).
     let compiled =
@@ -680,7 +698,7 @@ fn non_psbc_and_failed_slots_survive_release_compiled() {
 }
 
 #[test]
-#[cfg(feature = "runtime")]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
 fn dual_entry_psbc_keeps_unloaded_sibling_slot_warm_until_loaded() {
     let shared_js = r#"module.exports = { tag: "shared-ok" };"#;
     let app_js = r#"const s = require("./shared"); module.exports = { role() { return "app:" + s.tag; } };"#;
@@ -785,5 +803,178 @@ fn dual_entry_psbc_keeps_unloaded_sibling_slot_warm_until_loaded() {
         private_vm.inner.compiled.borrow().as_ref().expect("reloaded").cached_module_count(),
         0,
         "Script::reload must release unused .psbc slots immediately"
+    );
+}
+
+#[test]
+#[cfg(all(feature = "runtime", feature = "compiler"))]
+fn precompile_module_stripped_omits_source_preserves_stacks_and_executes() {
+    let init_ts = r#"export interface Input {
+    readonly base: number;
+}
+
+function boom(n: number): number {
+    if (n > 0) {
+        throw new Error("stripped-boom");
+    }
+    return n;
+}
+
+function describe(x: number): string {
+    return `value=${x}`;
+}
+
+export default {
+    compute(input: Input): number {
+        return input.base + 23;
+    },
+    fnSource(): string {
+        return describe.toString();
+    },
+    stack(): string {
+        try {
+            boom(1);
+            return "no-error";
+        } catch (e: unknown) {
+            return String((e as Error).stack || e);
+        }
+    },
+};
+"#;
+
+    let full = precompile_module("init.ts", init_ts).expect("precompile full");
+    let stripped = precompile_module_stripped("init.ts", init_ts).expect("precompile stripped");
+    assert!(
+        stripped.len() < full.len(),
+        "stripped .psbc ({}) must be smaller than full .psbc ({})",
+        stripped.len(),
+        full.len()
+    );
+
+    let decoded = psychoscript::CompiledModule::from_bytes(&stripped).expect("decode stripped");
+    assert!(decoded.is_source_stripped());
+    assert!(decoded.code().is_empty());
+    assert_eq!(decoded.name(), "init.ts");
+
+    let sources = Sources::new().with_psbc("init.ts", stripped);
+    let script = Script::with_options("stripped_rt", sources, ScriptOptions::new().with_ui(false));
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    let input = Data::Map(std::collections::BTreeMap::from([(
+        "base".to_owned(),
+        Data::from(19),
+    )]));
+    assert_eq!(
+        script.query("compute", [input]).expect("compute"),
+        Data::from(42)
+    );
+    let fn_src = script.query("fnSource", []).expect("fnSource");
+    assert!(
+        fn_src.as_str().is_some_and(|s| s.contains("[native code]")),
+        "stripped Function.prototype.toString must return [native code], got: {fn_src:?}"
+    );
+    let stack = script.query("stack", []).expect("stack");
+    let stack_str = stack.as_str().expect("stack string");
+    assert!(
+        stack_str.contains("boom (init.ts:"),
+        "stripped .psbc must preserve function and module name in stack trace, got: {stack_str}"
+    );
+}
+
+#[test]
+#[cfg(not(feature = "compiler"))]
+fn no_compiler_decodes_precompiled_psbc_and_rejects_raw_source() {
+    let sources = Sources::new().with_psbc("init.js", SMOKE_INIT_PSBC);
+    let compiled = sources.compile().expect("decode precompiled psbc");
+    assert_eq!(compiled.compiled_module_count(), 1);
+    let slot = compiled.slot("init.js").expect("init.js slot");
+    assert!(slot.has_cached_module());
+    assert!(slot.release_compiled());
+    assert!(!slot.has_cached_module());
+    assert!(slot.get_or_compile().is_ok());
+
+    let raw = Sources::single("module.exports = { answer: () => 42 };");
+    let err = raw
+        .compile()
+        .expect_err("raw source must fail without compiler");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(
+        err.message.contains("compiler"),
+        "expected compiler-disabled diagnostic, got: {}",
+        err.message
+    );
+
+    // Corrupt `.psbc` reports decode error directly rather than falling back to disabled compiler.
+    let corrupt_with_src = Sources::new()
+        .with("init.js", "module.exports = {};")
+        .with_psbc("init.js", b"corrupt".as_slice());
+    let err = corrupt_with_src
+        .compile()
+        .expect_err("corrupt psbc must fail without compiler");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(
+        err.message.contains("invalid precompiled module"),
+        "expected decode error, got: {}",
+        err.message
+    );
+
+    let wrong_path = Sources::new()
+        .with_psbc("other.js", SMOKE_INIT_PSBC)
+        .entry("other.js");
+    let err = wrong_path
+        .compile()
+        .expect_err("mismatched path psbc must fail");
+    assert_eq!(err.kind, ErrorKind::Syntax);
+    assert!(
+        err.message.contains("does not match path"),
+        "expected path mismatch error, got: {}",
+        err.message
+    );
+}
+
+#[test]
+#[cfg(all(feature = "runtime", not(feature = "compiler")))]
+fn no_compiler_boots_prelude_psbc_and_executes_precompiled_module() {
+    let sources = Sources::new().with_psbc("init.js", SMOKE_INIT_PSBC);
+    let compiled = sources.compile().expect("decode smoke psbc");
+    assert_eq!(compiled.cached_module_count(), 1);
+
+    let script = Script::with_compiled(
+        "no_compiler_smoke",
+        sources,
+        compiled.clone(),
+        ScriptOptions::new(),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+    assert_eq!(
+        compiled.cached_module_count(),
+        0,
+        "loaded .psbc slot must be released after VM boot"
+    );
+
+    let res = script.query("check", []).expect("check");
+    assert_eq!(res.get("sum").as_i64(), Some(42));
+    assert_eq!(res.get("hasTask"), &Data::Bool(true));
+    assert_eq!(res.get("hasTimeout"), &Data::Bool(true));
+    assert_eq!(res.get("initCleared"), &Data::Bool(true));
+    assert_eq!(res.get("abortBefore"), &Data::Bool(false));
+    assert_eq!(res.get("abortAfter"), &Data::Bool(true));
+    assert_eq!(res.get("abortReason").as_str(), Some("done"));
+    assert_eq!(res.get("normalized").as_str(), Some("\u{00e9}"));
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 60.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(
+        rt.state.error().is_none(),
+        "render error: {:?}",
+        rt.state.error()
+    );
+    assert!(
+        rt.find("no-compiler-row").is_some(),
+        "precompiled @rune/ui row must lay out without compiler feature"
     );
 }

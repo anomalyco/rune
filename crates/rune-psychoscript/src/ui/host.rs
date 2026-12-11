@@ -83,6 +83,7 @@ pub(crate) struct HostTemplates {
     pub(super) entries: FxHashMap<u64, HostTemplate>,
     salt: u64,
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     stats: (u64, u64), // (hits, misses)
 }
 
@@ -105,12 +106,14 @@ impl HostTemplates {
             && t.budget_used <= budget
         {
             #[cfg(test)]
+            #[cfg(feature = "compiler")]
             {
                 self.stats.0 += 1;
             }
             return Some((Rc::clone(&t.entries), t.budget_used));
         }
         #[cfg(test)]
+        #[cfg(feature = "compiler")]
         {
             self.stats.1 += 1;
         }
@@ -194,6 +197,7 @@ impl HostEntries {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     fn cached_rc(&self) -> Option<Rc<[CachedEntry]>> {
         match self {
             HostEntries::Cached(rc) => Some(Rc::clone(rc)),
@@ -795,5 +799,6 @@ fn build_from(
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "host_tests.rs"]
 mod tests;

@@ -89,7 +89,10 @@ jobs:
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast
       - name: Run rune-psychoscript tests
-        run: cargo test -p rune-psychoscript --all-features --no-fail-fast
+        run: |
+          cargo test -p rune-psychoscript --all-features --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast
 
@@ -117,6 +120,9 @@ jobs:
       - name: Run rune-cli unit and integration tests
         run: cargo test -p rune-cli --all-targets --no-fail-fast
       - name: Run rune-psychoscript tests
-        run: cargo test -p rune-psychoscript --all-features --no-fail-fast
+        run: |
+          cargo test -p rune-psychoscript --all-features --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features runtime,serde --no-fail-fast
+          cargo test --locked -p rune-psychoscript --no-default-features --features compiler --no-fail-fast
       - name: Run psychoscript-panel tests
         run: cargo test -p psychoscript-panel --no-fail-fast

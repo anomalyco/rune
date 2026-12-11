@@ -131,7 +131,7 @@ impl Templates {
         self.host.sync_salt(salt);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, feature = "compiler")), allow(dead_code))]
     pub(crate) fn clear(&mut self) {
         self.nodes.clear();
         self.host.clear();
@@ -294,6 +294,7 @@ impl Templates {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn body_counts(&self) -> (usize, usize, usize) {
         let (mut whole, mut under, mut both) = (0, 0, 0);
         for t in self.nodes.values() {
@@ -308,5 +309,6 @@ impl Templates {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "templates_tests.rs"]
 mod tests;

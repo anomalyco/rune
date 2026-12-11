@@ -14,16 +14,19 @@ use element::{Base, build};
 pub(crate) use element::{Layers, build_rich};
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 thread_local! {
     static MATERIALIZED_HOST_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 pub(crate) fn reset_materialized_host_nodes() {
     MATERIALIZED_HOST_NODES.with(|c| c.set(0));
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 pub(crate) fn materialized_host_nodes() -> usize {
     MATERIALIZED_HOST_NODES.with(std::cell::Cell::get)
 }
@@ -73,6 +76,7 @@ pub(crate) fn install_host_nodes(
             if n.is_finite() && n >= 0.0 && n.fract() == 0.0 && (n as usize) < nodes_ref.len() {
                 let index = n as usize;
                 #[cfg(test)]
+                #[cfg(feature = "compiler")]
                 MATERIALIZED_HOST_NODES.with(|c| c.set(c.get() + 1));
                 return Ok(ctx.new_indexed_fn(&nodes_ref[index].name, index, ui_host));
             }

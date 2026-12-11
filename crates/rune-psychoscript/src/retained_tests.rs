@@ -178,7 +178,7 @@ module.exports = {
     assert!(s2.error().is_none(), "s2: {:?}", s2.error());
     s1.prewarm();
 
-    // Also populate bridge's RUNTIME_CACHE and EMPTY_PROGRAM_COMPILED directly.
+    // Also populate bridge's RUNTIME_CACHE directly.
     let _bridge_session =
         Session::start(psychoscript::Limits::default()).expect("start bridge session");
 

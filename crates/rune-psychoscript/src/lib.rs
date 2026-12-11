@@ -66,6 +66,7 @@ mod scroll;
 mod sources;
 #[cfg(feature = "runtime")]
 mod task;
+#[cfg(feature = "compiler")]
 mod transform;
 #[cfg(feature = "runtime")]
 mod ui;
@@ -135,7 +136,10 @@ pub use sources::ENTRY_JSX;
 pub use sources::ENTRY_TS;
 pub use sources::ENTRY_TSX;
 pub use sources::Sources;
+#[cfg(feature = "compiler")]
 pub use sources::precompile_module;
+#[cfg(feature = "compiler")]
+pub use sources::precompile_module_stripped;
 #[cfg(feature = "runtime")]
 pub use ui::Palette;
 #[cfg(feature = "runtime")]

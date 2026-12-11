@@ -55,6 +55,7 @@ pub(crate) struct Sched {
     next: u64,
     changed: bool,
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     defer_batch_limit: usize,
     pub(crate) errors: Vec<ScriptError>,
     pub(crate) shared: Arc<Shared>,
@@ -74,6 +75,7 @@ impl Sched {
             next: 0,
             changed: false,
             #[cfg(test)]
+            #[cfg(feature = "compiler")]
             defer_batch_limit: DEFER_BATCH_LIMIT,
             errors: Vec::new(),
             shared,
@@ -81,6 +83,7 @@ impl Sched {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     fn defer_batch_limit(&self) -> usize {
         self.defer_batch_limit
     }
@@ -337,31 +340,37 @@ impl Sched {
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn timer_heap_len(&self) -> usize {
         self.timers.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn parked_len(&self) -> usize {
         self.parked.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn jobs_len(&self) -> usize {
         self.jobs.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn defers_len(&self) -> usize {
         self.defers.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn pending_defers_len(&self) -> usize {
         self.pending_defers.len()
     }
 
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     pub(crate) fn set_defer_batch_limit(&mut self, limit: usize) {
         self.defer_batch_limit = limit;
     }
@@ -535,11 +544,11 @@ pub(crate) fn clear_defers(session: &mut Session) {
 /// Active callbacks beyond the batch limit stay queued in FIFO order for subsequent polls so
 /// their pinned roots remain valid until executed or cleared on fatal error / teardown.
 pub(crate) fn drain_defers(session: &mut Session) -> usize {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     let limit = session
         .with_user_data::<Sched, _>(Sched::defer_batch_limit)
         .unwrap_or(DEFER_BATCH_LIMIT);
-    #[cfg(not(test))]
+    #[cfg(not(all(test, feature = "compiler")))]
     let limit = DEFER_BATCH_LIMIT;
     drain_defers_with_limit(session, limit)
 }
@@ -644,5 +653,6 @@ fn record_err(session: &mut Session, err: ScriptError) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "task_tests.rs"]
 mod tests;

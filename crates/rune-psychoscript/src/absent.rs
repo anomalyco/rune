@@ -189,5 +189,6 @@ impl AbsentCache {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "absent_tests.rs"]
 mod tests;

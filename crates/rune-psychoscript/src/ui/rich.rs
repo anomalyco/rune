@@ -18,6 +18,7 @@ struct PendingSpan {
 /// Decoded `ui.rich` styling: byte-offset spans, strikes, and links for the element's text.
 pub(crate) struct Rich {
     #[cfg(test)]
+    #[cfg(feature = "compiler")]
     content: String,
     spans: Vec<PendingSpan>,
     strikes: Vec<(usize, usize, Option<Color>)>,
@@ -90,14 +91,14 @@ pub(crate) fn read_segments(
             other => Err(segment_type_error(i, "must be a string, number or object", other)),
         })?;
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "compiler"))]
     let rich = Rich {
         content: content.clone(),
         spans,
         strikes,
         links,
     };
-    #[cfg(not(test))]
+    #[cfg(not(all(test, feature = "compiler")))]
     let rich = Rich {
         spans,
         strikes,
@@ -312,6 +313,7 @@ impl Rich {
             })
             .collect();
         #[cfg(test)]
+        #[cfg(feature = "compiler")]
         APPLIED.with(|a| {
             a.borrow_mut().push(AppliedRich {
                 content: self.content,
@@ -340,6 +342,7 @@ fn with(e: &mut El, f: impl FnOnce(El) -> El) {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct AppliedRich {
     pub(crate) content: String,
@@ -349,6 +352,7 @@ pub(crate) struct AppliedRich {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 thread_local! {
     /// Every `ui.rich` node applied on this thread, for tests: Rune has no public read of a text
     /// element's spans, strikes, or links.
@@ -356,5 +360,6 @@ thread_local! {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "rich_tests.rs"]
 mod tests;

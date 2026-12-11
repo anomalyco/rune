@@ -357,5 +357,6 @@ impl<T: Into<Data>> From<Vec<T>> for Data {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "data_tests.rs"]
 mod tests;

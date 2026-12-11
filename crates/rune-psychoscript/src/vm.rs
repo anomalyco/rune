@@ -22,16 +22,15 @@ use crate::ui::view::{view_handler, view_memo};
 use crate::workers::Shared;
 use crate::{Completer, Data, ErrorKind, LogLevel, ScriptError};
 
-const PRELUDE: &str = include_str!("prelude.js");
+const PRELUDE_PSBC: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/prelude.psbc"));
 
 static PRELUDE_BASE: OnceLock<Result<psychoscript::Runtime, String>> = OnceLock::new();
 static RUNTIME_CACHE: OnceLock<Mutex<FxHashMap<(u64, u64), psychoscript::Runtime>>> =
     OnceLock::new();
 
-/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`,
-/// cached `psychoscript::Runtime` configurations (`PRELUDE_BASE`, `RUNTIME_CACHE`, and
-/// `bridge`'s `RUNTIME_CACHE`), and the compiled empty boot program (`bridge`'s
-/// `EMPTY_PROGRAM_COMPILED`), deduplicating shared `Arc` allocations against `seen_shared` using
+/// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
+/// and cached `psychoscript::Runtime` configurations (`PRELUDE_BASE`, `RUNTIME_CACHE`, and
+/// `bridge`'s `RUNTIME_CACHE`), deduplicating shared `Arc` allocations against `seen_shared` using
 /// the same pointer keys as [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup)
 /// and [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup).
 ///
@@ -69,7 +68,7 @@ pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usiz
 }
 
 /// Approximate Rust-heap bytes permanently retained by the process-wide `prelude.js` `BootImage`
-/// and cached `psychoscript::Runtime` / boot-program caches, even when zero
+/// and cached `psychoscript::Runtime` configurations, even when zero
 /// [`Script`](crate::Script) VMs are currently live.
 ///
 /// Delegates to [`boot_image_retained_bytes_dedup`] with a fresh `HashSet`. When summing across
@@ -77,25 +76,24 @@ pub fn boot_image_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usiz
 /// [`boot_image_retained_bytes_dedup`],
 /// [`Script::allocated_bytes_dedup`](crate::Script::allocated_bytes_dedup), and
 /// [`Script::host_retained_bytes_dedup`](crate::Script::host_retained_bytes_dedup) so shared
-/// `BootImage` and boot-program prototypes are counted once.
+/// `BootImage` prototypes are counted once.
 #[must_use]
 pub fn boot_image_retained_bytes() -> usize {
     let mut seen_shared = HashSet::new();
     boot_image_retained_bytes_dedup(&mut seen_shared)
 }
 
-/// Base `psychoscript::Runtime` holding `prelude.js` as a precompiled boot module.
+/// Base `psychoscript::Runtime` holding `prelude.js` as a build-time precompiled boot module.
 ///
 /// Cloning this base and applying per-script [`Limits`] preserves the shared `BootImage` cache
-/// inside `psychoscript::Runtime`, so `prelude.js` is compiled once per process, its lazy
-/// built-in `console` slot is retired once at boot, and all VMs share its immutable
-/// `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per VM above
-/// `snapshot_base.heap`.
+/// inside `psychoscript::Runtime`, so `prelude.psbc` is decoded once per process without invoking
+/// the JavaScript compiler, its lazy built-in `console` slot is retired once at boot, and all VMs
+/// share its immutable `Arc<FuncProto>` bytecode while instantiating mutable prelude objects per
+/// VM above `snapshot_base.heap`.
 fn prelude_base_runtime() -> Result<&'static psychoscript::Runtime, ScriptError> {
     match PRELUDE_BASE.get_or_init(|| {
-        let compiled = psychoscript::Runtime::make()
-            .compile_module(PRELUDE, "=rune-psychoscript")
-            .map_err(|d| d.message_lossy())?;
+        let compiled = psychoscript::CompiledModule::from_bytes(PRELUDE_PSBC)
+            .map_err(|err| format!("failed to decode embedded prelude.psbc: {err}"))?;
         Ok(psychoscript::Runtime::make().boot_modules([compiled]))
     }) {
         Ok(rt) => Ok(rt),
@@ -789,13 +787,16 @@ pub(crate) fn export_fn_in_ctx(
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "vm_tests.rs"]
 mod tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "abort_tests.rs"]
 mod abort_tests;
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "vm_boot_tests.rs"]
 mod boot_tests;

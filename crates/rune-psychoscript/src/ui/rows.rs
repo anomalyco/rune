@@ -496,5 +496,6 @@ fn upgrade(script: &Weak<Inner>) -> Option<Rc<Inner>> {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 #[path = "rows_tests.rs"]
 mod tests;

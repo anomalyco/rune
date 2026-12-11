@@ -1,6 +1,8 @@
+#[cfg(feature = "compiler")]
 use rune::{Env, Runtime};
 
 use super::*;
+#[cfg(feature = "compiler")]
 use crate::{LogLevel, Script, ScriptOptions, Sources};
 
 #[test]
@@ -76,6 +78,7 @@ fn builds_five_line_snippet_with_aligned_caret() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn error_card_renders_snippet_and_copy_stack_copies_to_clipboard() {
     let src = "\
 import ui from '@rune/ui';
@@ -124,6 +127,7 @@ export default {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn strict_props_controls_unknown_prop_error_vs_warning() {
     let src = "const ui = require('@rune/ui');\nmodule.exports = { render() { return ui.col({ bogusProp: 1 }, [ui.text('hi', { key: 'ok' })]); } };";
 
@@ -224,6 +228,7 @@ const b = 2;";
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn caret_aligns_with_utf16_columns_and_wide_emoji() {
     // 4 spaces + `const s = "` (11) + `🚀` (2 UTF-16, 2 cells) + `✨` (1 UTF-16, 2 cells) + `" + (` (5)
     // => 'n' of `null` is at 1-based UTF-16 column 24, and monospace visual offset 24 cells.
@@ -266,6 +271,7 @@ fn caret_aligns_with_utf16_columns_and_wide_emoji() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn oversized_module_fails_before_transform() {
     let huge = "a".repeat(2 * 1024 * 1024 + 16);
     let err = Sources::new()

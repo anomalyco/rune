@@ -1,9 +1,11 @@
 //! Canonical accessibility role lookup in `ui::values::role` (delegated to
 //! `rune::a11y::intern_role`).
 
+#[cfg(feature = "compiler")]
 use rune::{Cx, Env, Runtime};
 
 use super::role;
+#[cfg(feature = "compiler")]
 use crate::{Script, Sources};
 
 #[test]
@@ -111,6 +113,7 @@ fn role_preserves_legacy_allowlist_and_supports_canonical_aria_roles() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn js_ui_box_accepts_canonical_roles_and_rejects_wrong_case_or_unknown() {
     let src = r#"
 const ui = require("@rune/ui");

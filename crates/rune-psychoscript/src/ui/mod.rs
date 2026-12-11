@@ -13,6 +13,7 @@ mod handle_tests;
 pub(crate) use colors::ColorCache;
 pub(crate) use events::{Attach, Event, attach, run_press};
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 pub(crate) use colors::{COLOR_CACHE_CAP, MAX_COLOR_KEY_BYTES};
 pub(crate) mod host;
 pub(crate) mod motion;
@@ -189,6 +190,7 @@ pub(crate) fn clear_arena_pool() {
 }
 
 #[cfg(test)]
+#[cfg(feature = "compiler")]
 pub(crate) fn arena_pool_stats() -> (usize, usize) {
     POOL.with_borrow(|p| (p.len(), p.iter().map(Vec::capacity).max().unwrap_or(0)))
 }

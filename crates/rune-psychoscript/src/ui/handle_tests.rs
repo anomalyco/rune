@@ -1,13 +1,15 @@
 //! Unit tests for zero-allocation 47-bit inline [`Val::Token`] UI element handles (bit 47 reserved).
 
+#[cfg(feature = "compiler")]
 use std::cell::RefCell;
+#[cfg(feature = "compiler")]
 use std::rc::Rc;
 
 use super::{
-    Arena, GEN_BITS, GEN_MASK, MAX_HANDLE, SLOT_BITS, SLOT_MASK, next_generation, unwrap_handle,
-    wrap_handle,
+    Arena, GEN_BITS, GEN_MASK, MAX_HANDLE, SLOT_BITS, next_generation, unwrap_handle, wrap_handle,
 };
 use crate::bridge::Val;
+#[cfg(feature = "compiler")]
 use crate::{Data, HostNode, LogLevel, Script, ScriptOptions, Sources};
 
 fn expect_take_err(res: Result<rune::El, String>, label: &str) -> String {
@@ -83,6 +85,7 @@ fn token_handle_47bit_packing_namespace_wrap_and_stale_rejection() {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn token_ui_handles_allocate_zero_js_objects_across_1000_nodes() {
     let src = r#"
 const ui = require("@rune/ui");
@@ -148,6 +151,7 @@ module.exports = {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn token_ui_handles_js_semantics_each_memo_and_host_node_parity() {
     let seen_host = Rc::new(RefCell::new(Vec::<(String, usize)>::new()));
     let seen_in = seen_host.clone();
@@ -246,6 +250,7 @@ module.exports = {
 }
 
 #[test]
+#[cfg(feature = "compiler")]
 fn host_token_cannot_collide_with_or_steal_live_ui_node() {
     let seen_children = Rc::new(RefCell::new(Vec::<usize>::new()));
     let seen_in = seen_children.clone();

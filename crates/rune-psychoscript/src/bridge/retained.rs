@@ -22,11 +22,9 @@ pub(crate) fn try_lock_unpoisoned<T>(mutex: &Mutex<T>) -> Option<MutexGuard<'_, 
 }
 
 /// Approximate Rust-heap bytes retained by the process-wide `bridge` runtime cache
-/// (`RUNTIME_CACHE`) and compiled empty boot program (`EMPTY_PROGRAM_COMPILED`), deduplicating
-/// shared `Arc` allocations against `seen_shared`.
+/// (`RUNTIME_CACHE`), deduplicating shared `Arc` allocations against `seen_shared`.
 ///
-/// Read-only: never initializes either cache eagerly and skips `RUNTIME_CACHE` if currently
-/// locked.
+/// Read-only: never initializes the cache eagerly and skips `RUNTIME_CACHE` if currently locked.
 pub(crate) fn cached_runtimes_retained_bytes_dedup(seen_shared: &mut HashSet<usize>) -> usize {
     let mut bytes = 0usize;
     if let Some(cache) = super::RUNTIME_CACHE.get()
@@ -39,9 +37,6 @@ pub(crate) fn cached_runtimes_retained_bytes_dedup(seen_shared: &mut HashSet<usi
         for rt in map.values() {
             bytes = bytes.saturating_add(rt.retained_bytes_dedup(seen_shared));
         }
-    }
-    if let Some(Some(compiled)) = super::EMPTY_PROGRAM_COMPILED.get() {
-        bytes = bytes.saturating_add(compiled.retained_bytes_dedup(seen_shared));
     }
     bytes
 }
