@@ -11,7 +11,7 @@
 #![allow(non_upper_case_globals)]
 
 use accesskit::{
-    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Rect, Role, TextAlign,
+    Action, ActionData, ActionRequest, AriaCurrent, Orientation, Rect, Role, ScrollUnit, TextAlign,
     TextSelection, Toggled,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree};
@@ -405,6 +405,45 @@ fn long_char(text: Text, index: usize, key: u64) -> NSRange {
 }
 
 const SCROLL_TO_VISIBLE_ACTION: &str = "AXScrollToVisible";
+// Rune (vendor/accesskit_macos.patch): AppKit scroll-area page actions used by VoiceOver
+// (VO-Page Up/Down and VO-Shift-Page Up/Down on AXScrollArea).
+const SCROLL_UP_BY_PAGE_ACTION: &str = "AXScrollUpByPage";
+const SCROLL_DOWN_BY_PAGE_ACTION: &str = "AXScrollDownByPage";
+const SCROLL_LEFT_BY_PAGE_ACTION: &str = "AXScrollLeftByPage";
+const SCROLL_RIGHT_BY_PAGE_ACTION: &str = "AXScrollRightByPage";
+
+fn scroll_page_actions() -> [(&'static NSString, Action); 4] {
+    [
+        (ns_string!(SCROLL_UP_BY_PAGE_ACTION), Action::ScrollUp),
+        (ns_string!(SCROLL_DOWN_BY_PAGE_ACTION), Action::ScrollDown),
+        (ns_string!(SCROLL_LEFT_BY_PAGE_ACTION), Action::ScrollLeft),
+        (ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION), Action::ScrollRight),
+    ]
+}
+
+fn axis_can_scroll(min: Option<f64>, max: Option<f64>) -> bool {
+    min.is_none_or(f64::is_finite)
+        && max.is_none_or(f64::is_finite)
+        && match (min, max) {
+            (Some(min), Some(max)) => max > min,
+            _ => true,
+        }
+}
+
+fn supports_scroll_page_action(node: &NodeRef, action: Action) -> bool {
+    if node.is_disabled() || !node.supports_action(action, &filter) {
+        return false;
+    }
+    match action {
+        Action::ScrollUp | Action::ScrollDown => {
+            axis_can_scroll(node.scroll_y_min(), node.scroll_y_max())
+        }
+        Action::ScrollLeft | Action::ScrollRight => {
+            axis_can_scroll(node.scroll_x_min(), node.scroll_x_max())
+        }
+        _ => false,
+    }
+}
 
 // Rune (vendor/accesskit_macos.patch): WebKit/Chromium `AXARIACurrent` token for VoiceOver.
 fn aria_current_str(node: &NodeRef) -> Option<&'static str> {
@@ -1932,6 +1971,11 @@ declare_class!(
                 if node.supports_action(Action::ScrollIntoView, &filter) {
                     result.push(ns_string!(SCROLL_TO_VISIBLE_ACTION).copy());
                 }
+                for (name, action) in scroll_page_actions() {
+                    if supports_scroll_page_action(node, action) {
+                        result.push(name.copy());
+                    }
+                }
             });
             NSArray::from_vec(result)
         }
@@ -1947,6 +1991,21 @@ declare_class!(
                             target_node,
                             data: None,
                         });
+                    }
+                } else if let Some((_, ak_action)) = scroll_page_actions()
+                    .into_iter()
+                    .find(|(name, _)| action == *name)
+                {
+                    if supports_scroll_page_action(node, ak_action) {
+                        if let Some((target_node, target_tree)) = tree.state().locate_node(node.id())
+                        {
+                            context.do_action(ActionRequest {
+                                action: ak_action,
+                                target_tree,
+                                target_node,
+                                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                            });
+                        }
                     }
                 }
             });
@@ -3024,5 +3083,268 @@ mod tests {
         assert_eq!(ax_role(&group_node), unsafe { NSAccessibilityGroupRole }.to_string());
         assert_eq!(ax_subrole(&group_node).as_deref(), Some("AXApplicationGroup"));
         assert_ne!(ax_role_description(&group_node).as_deref(), Some("feed"));
+    }
+
+    fn ax_action_names(node: &PlatformNode) -> Vec<String> {
+        let names: Id<NSArray<NSString>> = unsafe { msg_send_id![node, accessibilityActionNames] };
+        (0..names.len())
+            .map(|i| names.get(i).unwrap().to_string())
+            .collect()
+    }
+
+    fn perform_ax_action(node: &PlatformNode, action: &NSString) {
+        unsafe {
+            let () = msg_send![node, accessibilityPerformAction: action];
+        }
+    }
+
+    #[test]
+    fn scroll_area_exposes_and_performs_ax_scroll_by_page_actions() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![
+            NodeId(1),
+            NodeId(2),
+            NodeId(3),
+            NodeId(4),
+            NodeId(5),
+            NodeId(6),
+        ]);
+
+        // Vertical-only scroll viewport.
+        let mut pane = Node::new(Role::ScrollView);
+        pane.set_scroll_y(0.0);
+        pane.set_scroll_y_min(0.0);
+        pane.set_scroll_y_max(400.0);
+        pane.add_action(Action::ScrollUp);
+        pane.add_action(Action::ScrollDown);
+        pane.add_action(Action::SetScrollOffset);
+
+        // Horizontal-only scroll viewport (scroll_y range 0..=0 mirrors Rune's scroll_x()).
+        let mut strip = Node::new(Role::ScrollView);
+        strip.set_scroll_y(0.0);
+        strip.set_scroll_y_min(0.0);
+        strip.set_scroll_y_max(0.0);
+        strip.set_scroll_x(0.0);
+        strip.set_scroll_x_min(0.0);
+        strip.set_scroll_x_max(600.0);
+        strip.add_action(Action::ScrollUp);
+        strip.add_action(Action::ScrollDown);
+        strip.add_action(Action::ScrollLeft);
+        strip.add_action(Action::ScrollRight);
+        strip.add_action(Action::SetScrollOffset);
+
+        // Two-axis scroll viewport that also supports ScrollIntoView.
+        let mut board = Node::new(Role::ScrollView);
+        board.set_scroll_y(20.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.set_scroll_x(10.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(600.0);
+        board.add_action(Action::ScrollIntoView);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+
+        // Unbounded scroll node (scroll action without explicit min/max).
+        let mut unbounded = Node::new(Role::ScrollView);
+        unbounded.add_action(Action::ScrollDown);
+
+        // Disabled scroll viewport and non-scrollable button.
+        let mut disabled = Node::new(Role::ScrollView);
+        disabled.set_disabled();
+        disabled.set_scroll_y(0.0);
+        disabled.set_scroll_y_min(0.0);
+        disabled.set_scroll_y_max(400.0);
+        disabled.add_action(Action::ScrollDown);
+
+        let button = Node::new(Role::Button);
+
+        let (ctx, actions) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), pane),
+                (NodeId(2), strip),
+                (NodeId(3), board),
+                (NodeId(4), unbounded),
+                (NodeId(5), disabled),
+                (NodeId(6), button),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        });
+
+        let pane_el = platform_node(&ctx, NodeId(1));
+        assert_eq!(
+            ax_action_names(&pane_el),
+            vec![SCROLL_UP_BY_PAGE_ACTION, SCROLL_DOWN_BY_PAGE_ACTION]
+        );
+        perform_ax_action(&pane_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+        perform_ax_action(&pane_el, ns_string!(SCROLL_UP_BY_PAGE_ACTION));
+        perform_ax_action(&pane_el, ns_string!(SCROLL_LEFT_BY_PAGE_ACTION));
+        perform_ax_action(&pane_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
+
+        let strip_el = platform_node(&ctx, NodeId(2));
+        assert_eq!(
+            ax_action_names(&strip_el),
+            vec![SCROLL_LEFT_BY_PAGE_ACTION, SCROLL_RIGHT_BY_PAGE_ACTION]
+        );
+        perform_ax_action(&strip_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
+        perform_ax_action(&strip_el, ns_string!(SCROLL_LEFT_BY_PAGE_ACTION));
+        perform_ax_action(&strip_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let board_el = platform_node(&ctx, NodeId(3));
+        assert_eq!(
+            ax_action_names(&board_el),
+            vec![
+                SCROLL_TO_VISIBLE_ACTION,
+                SCROLL_UP_BY_PAGE_ACTION,
+                SCROLL_DOWN_BY_PAGE_ACTION,
+                SCROLL_LEFT_BY_PAGE_ACTION,
+                SCROLL_RIGHT_BY_PAGE_ACTION,
+            ]
+        );
+        perform_ax_action(&board_el, ns_string!(SCROLL_TO_VISIBLE_ACTION));
+        perform_ax_action(&board_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+        perform_ax_action(&board_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
+
+        let unbounded_el = platform_node(&ctx, NodeId(4));
+        assert_eq!(ax_action_names(&unbounded_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
+        perform_ax_action(&unbounded_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let disabled_el = platform_node(&ctx, NodeId(5));
+        assert!(ax_action_names(&disabled_el).is_empty());
+        perform_ax_action(&disabled_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let button_el = platform_node(&ctx, NodeId(6));
+        assert!(ax_action_names(&button_el).is_empty());
+        perform_ax_action(&button_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let page = Some(ActionData::ScrollUnit(ScrollUnit::Page));
+        assert_eq!(
+            *actions.borrow(),
+            vec![
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollUp,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollRight,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(2),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollLeft,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(2),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollIntoView,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: None,
+                },
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollRight,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(3),
+                    data: page.clone(),
+                },
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(4),
+                    data: page,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scroll_page_actions_reject_single_non_finite_bound() {
+        assert!(!axis_can_scroll(Some(f64::NAN), None));
+        assert!(!axis_can_scroll(None, Some(f64::NAN)));
+        assert!(!axis_can_scroll(Some(f64::INFINITY), None));
+        assert!(!axis_can_scroll(None, Some(f64::NEG_INFINITY)));
+        assert!(!axis_can_scroll(Some(0.0), Some(f64::NAN)));
+        assert!(!axis_can_scroll(Some(f64::NAN), Some(100.0)));
+        assert!(!axis_can_scroll(Some(0.0), Some(0.0)));
+        assert!(!axis_can_scroll(Some(5.0), Some(4.0)));
+        assert!(axis_can_scroll(Some(0.0), None));
+        assert!(axis_can_scroll(None, Some(100.0)));
+        assert!(axis_can_scroll(None, None));
+        assert!(axis_can_scroll(Some(0.0), Some(100.0)));
+
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1), NodeId(2), NodeId(3)]);
+
+        // Only scroll_y_min supplied as NaN (no max): must not expose or perform scroll actions.
+        let mut nan_y_min = Node::new(Role::ScrollView);
+        nan_y_min.set_scroll_y_min(f64::NAN);
+        nan_y_min.add_action(Action::ScrollUp);
+        nan_y_min.add_action(Action::ScrollDown);
+
+        // Only scroll_x_max supplied as +inf (no min): must not expose or perform scroll actions.
+        let mut inf_x_max = Node::new(Role::ScrollView);
+        inf_x_max.set_scroll_x_max(f64::INFINITY);
+        inf_x_max.add_action(Action::ScrollLeft);
+        inf_x_max.add_action(Action::ScrollRight);
+
+        // Single finite bound remains scrollable.
+        let mut finite_min_only = Node::new(Role::ScrollView);
+        finite_min_only.set_scroll_y_min(0.0);
+        finite_min_only.add_action(Action::ScrollDown);
+
+        let (ctx, actions) = make_context(TreeUpdate {
+            nodes: vec![
+                (NodeId(0), root),
+                (NodeId(1), nan_y_min),
+                (NodeId(2), inf_x_max),
+                (NodeId(3), finite_min_only),
+            ],
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        });
+
+        let nan_el = platform_node(&ctx, NodeId(1));
+        assert!(ax_action_names(&nan_el).is_empty());
+        perform_ax_action(&nan_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        let inf_el = platform_node(&ctx, NodeId(2));
+        assert!(ax_action_names(&inf_el).is_empty());
+        perform_ax_action(&inf_el, ns_string!(SCROLL_RIGHT_BY_PAGE_ACTION));
+
+        let ok_el = platform_node(&ctx, NodeId(3));
+        assert_eq!(ax_action_names(&ok_el), vec![SCROLL_DOWN_BY_PAGE_ACTION]);
+        perform_ax_action(&ok_el, ns_string!(SCROLL_DOWN_BY_PAGE_ACTION));
+
+        assert_eq!(
+            *actions.borrow(),
+            vec![ActionRequest {
+                action: Action::ScrollDown,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(3),
+                data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+            }]
+        );
     }
 }

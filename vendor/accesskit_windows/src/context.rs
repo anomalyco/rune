@@ -3,7 +3,7 @@
 // the LICENSE-APACHE file) or the MIT license (found in
 // the LICENSE-MIT file), at your option.
 
-use accesskit::{ActionHandler, ActionRequest, Point};
+use accesskit::{ActionHandler, ActionRequest, NodeId, Point, TreeId};
 use accesskit_consumer::{FullNodeId, Tree};
 use hashbrown::HashMap;
 use std::fmt::{Debug, Formatter};
@@ -33,10 +33,63 @@ impl<H: ActionHandler + Send> ActionHandlerNoMut for ActionHandlerWrapper<H> {
     }
 }
 
+/// Rune (vendor/accesskit_windows.patch): per-axis scroll offset emitted by
+/// `IScrollProvider::SetScrollPercent` when one axis carries `UIA_ScrollPatternNoScroll`
+/// (`-1.0`), allowing the host runtime to leave the untouched axis at its live offset instead
+/// of writing back a stale AccessKit snapshot coordinate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PartialScrollOffset {
+    pub target_tree: TreeId,
+    pub target_node: NodeId,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScrollOffsetHandler(Arc<dyn Fn(PartialScrollOffset) + Send + Sync>);
+
+impl Debug for ScrollOffsetHandler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ScrollOffsetHandler")
+    }
+}
+
+impl ScrollOffsetHandler {
+    pub(crate) fn new(handler: impl Fn(PartialScrollOffset) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    pub(crate) fn call(&self, offset: PartialScrollOffset) {
+        (self.0)(offset);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ActionBatchHandler(Arc<dyn Fn(Vec<ActionRequest>) + Send + Sync>);
+
+impl Debug for ActionBatchHandler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActionBatchHandler")
+    }
+}
+
+impl ActionBatchHandler {
+    pub(crate) fn new(handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    pub(crate) fn call(&self, requests: Vec<ActionRequest>) {
+        (self.0)(requests);
+    }
+}
+
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
     pub(crate) tree: RwLock<Tree>,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
+    pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
+    pub(crate) action_batch_handler: Option<ActionBatchHandler>,
+    pending_scroll_offsets: Mutex<HashMap<FullNodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     disconnected: AtomicBool,
     platform_nodes: Mutex<HashMap<FullNodeId, ComObject<PlatformNode>>>,
@@ -55,21 +108,65 @@ impl Debug for Context {
 }
 
 impl Context {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn new(
         hwnd: WindowHandle,
         tree: Tree,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         is_placeholder: bool,
     ) -> Arc<Self> {
+        Self::new_with_handlers(hwnd, tree, action_handler, None, None, is_placeholder)
+    }
+
+    pub(crate) fn new_with_handlers(
+        hwnd: WindowHandle,
+        tree: Tree,
+        action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
+        scroll_offset_handler: Option<ScrollOffsetHandler>,
+        action_batch_handler: Option<ActionBatchHandler>,
+        is_placeholder: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             hwnd,
             tree: RwLock::new(tree),
             action_handler,
+            scroll_offset_handler,
+            action_batch_handler,
+            pending_scroll_offsets: Mutex::new(HashMap::new()),
             is_placeholder: AtomicBool::new(is_placeholder),
             disconnected: AtomicBool::new(false),
             platform_nodes: Mutex::new(HashMap::new()),
             placeholder_root: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn clear_pending_scroll_offsets(&self) {
+        self.pending_scroll_offsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub(crate) fn resolve_pending_scroll_offset(
+        &self,
+        id: FullNodeId,
+        x: Option<f64>,
+        y: Option<f64>,
+        snapshot_x: f64,
+        snapshot_y: f64,
+    ) -> Point {
+        let mut pending = self
+            .pending_scroll_offsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = pending.entry(id).or_insert((None, None));
+        if let Some(x) = x {
+            entry.0 = Some(x);
+        }
+        if let Some(y) = y {
+            entry.1 = Some(y);
+        }
+        Point::new(entry.0.unwrap_or(snapshot_x), entry.1.unwrap_or(snapshot_y))
     }
 
     pub(crate) fn upgrade(weak: &Weak<Self>) -> Result<Arc<Self>> {
@@ -94,6 +191,18 @@ impl Context {
 
     pub(crate) fn do_action(&self, request: ActionRequest) {
         self.action_handler.do_action(request);
+    }
+
+    pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>) {
+        match (&self.action_batch_handler, requests.len()) {
+            (_, 0) => {}
+            (Some(handler), 2..) => handler.call(requests),
+            _ => {
+                for request in requests {
+                    self.do_action(request);
+                }
+            }
+        }
     }
 
     pub(crate) fn get_or_create_platform_node(
@@ -126,14 +235,20 @@ impl Context {
 
     pub(crate) fn remove_platform_node(&self, id: FullNodeId) {
         const SHRINK_MIN_CAP: usize = 64;
-        let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        if platform_nodes.remove(&id).is_some() {
-            let cap = platform_nodes.capacity();
-            let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
-            if cap > target {
-                platform_nodes.shrink_to(target);
+        {
+            let mut platform_nodes = self.platform_nodes.lock().unwrap_or_else(|e| e.into_inner());
+            if platform_nodes.remove(&id).is_some() {
+                let cap = platform_nodes.capacity();
+                let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
+                if cap > target {
+                    platform_nodes.shrink_to(target);
+                }
             }
         }
+        self.pending_scroll_offsets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
     }
 
     pub(crate) fn take_placeholder_root(&self) -> Option<ComObject<PlatformNode>> {

@@ -13,6 +13,7 @@ mod window_handle;
 
 mod adapter;
 pub use adapter::{Adapter, QueuedEvents};
+pub use context::PartialScrollOffset;
 
 mod subclass;
 pub use subclass::SubclassingAdapter;

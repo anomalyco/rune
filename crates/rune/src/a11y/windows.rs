@@ -215,7 +215,21 @@ struct SharedState {
 impl SharedState {
     fn new(hwnd: isize, native: NativeFocus, activation: Activation, actions: Actions) -> Self {
         let focus = HostFocus::from_native(native);
-        let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions);
+        let scroll_shared = std::sync::Arc::clone(&actions.0);
+        let batch_shared = std::sync::Arc::clone(&actions.0);
+        let adapter = accesskit_windows::Adapter::new(HWND(hwnd as *mut _), focus.is_focused(), actions)
+            .with_scroll_offset_handler(move |offset| {
+                scroll_shared.push(|i| {
+                    i.push_partial_scroll_offset(offset.target_tree, offset.target_node, offset.x, offset.y);
+                });
+            })
+            .with_action_batch_handler(move |requests| {
+                batch_shared.push(|i| {
+                    for request in requests {
+                        i.push_action(request);
+                    }
+                });
+            });
         Self {
             state: RefCell::new(State { adapter, activation, focus, idle_probe: IdleProbe::Inactive }),
             reconcile_pending: Cell::new(false),
