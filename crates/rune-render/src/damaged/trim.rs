@@ -272,7 +272,7 @@ impl Renderer {
     /// Drops the retained full-window damage texture at hidden/parked rest (`give_back(true)`,
     /// `clear_for_park`), returning `true` if an allocated texture was released. Keeps blit/clear
     /// pipelines so the next armed frame recreates only the texture (`KeptDraw::Whole`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn release_damage_retained(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::Release);
@@ -284,7 +284,7 @@ impl Renderer {
     /// Drops the retained full-window damage texture at visible idle rest (`give_back(false)`)
     /// across all platforms without blocking on GPU work, returning `true` if an allocated
     /// texture was released. Keeps blit/clear pipelines warm.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_idle(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let retired = d.clear_retained_with(RetainedEvent::IdleTrim);
@@ -296,7 +296,7 @@ impl Renderer {
     /// Drops `RetainedState::Current`/`Behind` during periodic active soft trim (`trim_unused`)
     /// once `ACTIVE_TRIM_RELEASE_FRAMES` drawn frames have elapsed without a `KeptDraw::Partial`
     /// draw, returning `true` if an allocated texture was released. Keeps blit/clear pipelines warm.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_active(&mut self) -> bool {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         let (_, retired) = d.retained.step(RetainedEvent::ActiveTrim);
@@ -336,7 +336,7 @@ impl Renderer {
 
     /// Periodic soft trim for partial-damage CPU scratch (`DamageState::trim_unused`), invoked
     /// during `Renderer::trim_unused` and `Renderer::give_back`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn trim_damage_unused(&mut self) {
         let d = self.damage.get_mut().unwrap_or_else(|e| e.into_inner());
         d.trim_unused();

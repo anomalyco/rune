@@ -28,7 +28,7 @@ impl Renderer {
         let clear_transparent = clear == [0.0; 4];
         let needs_blit = !copy_dst;
         let spec = RetainedSpec { size, format, view_format: self.format, needs_blit };
-        let armed_pixels = if IS_APPLE_SILICON_TBDR && !spec.exceeds_apple_tbdr_cap() && spec.exceeds_apple_tbdr_gate() {
+        let armed_pixels = if USE_TBDR_RETAINED_GATE && !spec.exceeds_apple_tbdr_cap() && spec.exceeds_apple_tbdr_gate() {
             precomputed_pixels.unwrap_or_else(|| armed_rect_pixels(rects, size))
         } else {
             0
@@ -155,8 +155,8 @@ impl Renderer {
         copy_dst: bool,
     ) {
         let target = DamageTarget { clear, size, format, copy_dst };
-        let tbdr_cap = IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format);
-        let tbdr_pixels = (IS_APPLE_SILICON_TBDR && !tbdr_cap && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+        let tbdr_cap = USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format);
+        let tbdr_pixels = (USE_TBDR_RETAINED_GATE && !tbdr_cap && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
             .then(|| armed_rect_pixels(rects, size));
         let tbdr_skip = tbdr_cap || tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px));
         if !supports_clear(clear) || size.0 == 0 || size.1 == 0 || tbdr_skip {
@@ -208,7 +208,7 @@ impl Renderer {
         plan: impl FnOnce(&Self) -> Result<(C, R), &'static str>,
     ) -> Result<R, &'static str> {
         if !supports_clear(target.clear) { return Err("clear"); }
-        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(target.size, target.format) { self.arm_damage_target(device, queue, &[], target, None); return Err("apple tbdr size"); }
+        if USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(target.size, target.format) { self.arm_damage_target(device, queue, &[], target, None); return Err("apple tbdr size"); }
         let (cull, out) = plan(self)?;
         let (draw, runs, layers) = cull.borrow();
         self.arm_damage_target(device, queue, draw, target, None);
@@ -257,7 +257,7 @@ impl Renderer {
     ) -> Result<RectList<[i32; 4]>, &'static str> {
         let target = DamageTarget { clear, size, format, copy_dst };
         if !supports_clear(clear) { return Err("clear"); }
-        if IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) {
+        if USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_cap_for(size, format) {
             self.arm_damage_target(device, queue, &[], target, None);
             return Err("apple tbdr size");
         }
@@ -324,7 +324,7 @@ impl Renderer {
         let rect_count = rects.len();
         let mut draw = [[0u32; 4]; MAX_RECTS];
         for (dst, r) in draw[..rect_count].iter_mut().zip(rects.as_slice()) { *dst = rect_to_u32(r); }
-        let tbdr_pixels = (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
+        let tbdr_pixels = (USE_TBDR_RETAINED_GATE && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
             if geom_changed { lock(&self.damage).loop_units.recycle(); }
