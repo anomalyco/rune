@@ -37,6 +37,7 @@ pub(in crate::window) mod setup;
 pub(in crate::window) mod slot_wake;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod usage;
+pub(in crate::window) mod wide_color;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) mod win;
 
@@ -108,6 +109,17 @@ pub(crate) use usage::COPY_SRC_IDLE_FRAMES;
 pub(in crate::window) use presented::composing;
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use redraw::{Redraw, RedrawEffect, RedrawEvent};
+pub use wide_color::{WideColorBlend, WideColorDepth};
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use wide_color::{
+    apply_wide_color_depth, effective_srgb_blend_for_config, is_wide_color_config,
+    select_surface_format_with, wide_color_space_of,
+};
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) use wide_color::{
+    resolve_wide_color_reblend, select_surface_format, supports_wide_color,
+    supports_wide_color_srgb,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub(in crate::window) use win::{SurfaceRetries, SurfaceStep, SURFACE_TRIES, Win};
 
@@ -120,6 +132,9 @@ mod occluded_surface_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "surface/present_mode_tests.rs"]
 mod present_mode_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "surface/wide_color_compact_tests.rs"]
+mod wide_color_compact_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "surface/wide_color_tests.rs"]
 mod wide_color_tests;
@@ -339,175 +354,6 @@ pub(crate) const fn present_mode_tracks_fifo_drain(present_mode: wgpu::PresentMo
     matches!(present_mode, wgpu::PresentMode::Fifo | wgpu::PresentMode::AutoVsync)
 }
 
-/// Blending transfer space for opt-in wide-color surfaces (`App::wide_color(true)`).
-///
-/// Defaults to [`Self::Linear`] so existing `wide_color(true)` windows keep linear-light
-/// compositing (`Rgba16Float` + `ExtendedSrgbLinear`, `srgb_blend = false`). Opt into
-/// [`Self::Srgb`] via [`App::wide_color_blend`](crate::App::wide_color_blend) to keep gamma-space
-/// sRGB blending matching SDR CSS and Core Animation while preserving out-of-sRGB-gamut Display P3
-/// UI colours on surfaces that advertise extended sRGB (`ExtendedSrgb`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum WideColorBlend {
-    /// Extended-range linear sRGB (`EXTENDED_SRGB_LINEAR`, `srgb_blend = false`).
-    /// Default for [`App::wide_color(true)`](crate::App::wide_color).
-    #[default]
-    Linear,
-    /// Extended-range gamma-encoded sRGB (`EXTENDED_SRGB`, `srgb_blend = true`) when advertised
-    /// by the surface (macOS/iOS Metal and Vulkan drivers exposing
-    /// `VK_COLOR_SPACE_EXTENDED_SRGB_NONLINEAR_EXT`), honouring
-    /// [`App::srgb_blend`](crate::App::srgb_blend). Falls back to linear wide-color
-    /// (`EXTENDED_SRGB_LINEAR`, `srgb_blend = false`) on surfaces that only expose linear wide
-    /// color (such as DX12 scRGB), or to standard 8-bit SDR when wide color is unsupported.
-    Srgb,
-}
-
-/// Whether `config` is an active wide-color extended-range sRGB surface
-/// (`Rgba16Float` with `ExtendedSrgbLinear` or `ExtendedSrgb`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const fn is_wide_color_config(config: &wgpu::SurfaceConfiguration) -> bool {
-    matches!(config.format, wgpu::TextureFormat::Rgba16Float)
-        && matches!(
-            config.color_space,
-            wgpu::SurfaceColorSpace::ExtendedSrgbLinear | wgpu::SurfaceColorSpace::ExtendedSrgb
-        )
-}
-
-/// Active wide-color `SurfaceColorSpace` of `config`, or `None` for standard SDR surfaces.
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
-pub(crate) const fn wide_color_space_of(
-    config: &wgpu::SurfaceConfiguration,
-) -> Option<wgpu::SurfaceColorSpace> {
-    if is_wide_color_config(config) {
-        Some(config.color_space)
-    } else {
-        None
-    }
-}
-
-/// Effective `srgb_blend` mode matching a configured surface: wide-color `ExtendedSrgb` blends in
-/// gamma space (`true`), `ExtendedSrgbLinear` blends in linear light (`false`), and standard SDR
-/// surfaces follow `requested_srgb_blend`.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) const fn effective_srgb_blend_for_config(
-    config: &wgpu::SurfaceConfiguration,
-    requested_srgb_blend: bool,
-) -> bool {
-    if matches!(config.format, wgpu::TextureFormat::Rgba16Float) {
-        match config.color_space {
-            wgpu::SurfaceColorSpace::ExtendedSrgbLinear => return false,
-            wgpu::SurfaceColorSpace::ExtendedSrgb => return true,
-            _ => {}
-        }
-    }
-    requested_srgb_blend
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn supports_rgba16f_color_space(
-    caps: &wgpu::SurfaceCapabilities,
-    space: wgpu::SurfaceColorSpaces,
-) -> bool {
-    caps.formats.contains(&wgpu::TextureFormat::Rgba16Float)
-        && caps.format_capabilities.iter().any(|fc| {
-            fc.format == wgpu::TextureFormat::Rgba16Float && fc.color_spaces.contains(space)
-        })
-}
-
-/// Whether `caps` advertises an opt-in wide-color extended-range linear sRGB surface
-/// (`Rgba16Float` listed in `caps.formats` with `SurfaceColorSpaces::EXTENDED_SRGB_LINEAR`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn supports_wide_color(caps: &wgpu::SurfaceCapabilities) -> bool {
-    supports_rgba16f_color_space(caps, wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR)
-}
-
-/// Whether `caps` advertises an opt-in wide-color extended-range gamma-encoded sRGB surface
-/// (`Rgba16Float` listed in `caps.formats` with `SurfaceColorSpaces::EXTENDED_SRGB`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn supports_wide_color_srgb(caps: &wgpu::SurfaceCapabilities) -> bool {
-    supports_rgba16f_color_space(caps, wgpu::SurfaceColorSpaces::EXTENDED_SRGB)
-}
-
-/// Resolves a live `Tx::set_srgb_blend(desired_srgb)` request on an already-configured wide-color
-/// `Rgba16Float` surface, returning `(next_color_space, effective_srgb_blend)`.
-///
-/// Switches between `ExtendedSrgb` and `ExtendedSrgbLinear` when advertised; otherwise stays on
-/// `current` and clamps `effective_srgb_blend` to match so callers never loop re-acquiring.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn resolve_wide_color_reblend(
-    caps: &wgpu::SurfaceCapabilities,
-    current: wgpu::SurfaceColorSpace,
-    desired_srgb: bool,
-) -> (wgpu::SurfaceColorSpace, bool) {
-    if desired_srgb {
-        if supports_wide_color_srgb(caps) {
-            return (wgpu::SurfaceColorSpace::ExtendedSrgb, true);
-        }
-    } else if supports_wide_color(caps) {
-        return (wgpu::SurfaceColorSpace::ExtendedSrgbLinear, false);
-    }
-    (current, matches!(current, wgpu::SurfaceColorSpace::ExtendedSrgb))
-}
-
-/// Selects the surface `(format, view_formats, color_space)` from `caps` for `srgb_blend` and
-/// optional `wide_color` using default linear wide-color blending ([`WideColorBlend::Linear`]).
-#[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn select_surface_format(
-    caps: &wgpu::SurfaceCapabilities,
-    srgb_blend: bool,
-    wide_color: bool,
-) -> Option<(wgpu::TextureFormat, Vec<wgpu::TextureFormat>, wgpu::SurfaceColorSpace)> {
-    select_surface_format_with(caps, srgb_blend, wide_color, WideColorBlend::Linear)
-}
-
-/// Selects the surface `(format, view_formats, color_space)` from `caps` for `srgb_blend`,
-/// optional `wide_color`, and `wide_color_blend`.
-///
-/// When `wide_color` is true:
-/// - With `WideColorBlend::Srgb` and `srgb_blend == true`, selects `Rgba16Float` +
-///   `SurfaceColorSpace::ExtendedSrgb` when advertised, falling back to `ExtendedSrgbLinear`
-///   (linear wide-color) when only linear extended sRGB is supported (e.g. DX12 scRGB).
-/// - Otherwise selects `Rgba16Float` + `SurfaceColorSpace::ExtendedSrgbLinear` when advertised.
-/// - When the required extended sRGB color space is unsupported, falls back to standard 8-bit
-///   sRGB / non-sRGB (`SurfaceColorSpace::Auto`).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn select_surface_format_with(
-    caps: &wgpu::SurfaceCapabilities,
-    srgb_blend: bool,
-    wide_color: bool,
-    wide_color_blend: WideColorBlend,
-) -> Option<(wgpu::TextureFormat, Vec<wgpu::TextureFormat>, wgpu::SurfaceColorSpace)> {
-    let first = *caps.formats.first()?;
-    if wide_color {
-        if wide_color_blend == WideColorBlend::Srgb && srgb_blend && supports_wide_color_srgb(caps) {
-            return Some((
-                wgpu::TextureFormat::Rgba16Float,
-                Vec::new(),
-                wgpu::SurfaceColorSpace::ExtendedSrgb,
-            ));
-        }
-        if supports_wide_color(caps) {
-            return Some((
-                wgpu::TextureFormat::Rgba16Float,
-                Vec::new(),
-                wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
-            ));
-        }
-    }
-    let srgb = caps.formats.iter().copied().find(|f| f.is_srgb()).unwrap_or(first);
-    if srgb_blend {
-        let non_srgb = srgb.remove_srgb_suffix();
-        if caps.formats.contains(&non_srgb) {
-            Some((non_srgb, Vec::new(), wgpu::SurfaceColorSpace::Auto))
-        } else {
-            Some((srgb, vec![non_srgb], wgpu::SurfaceColorSpace::Auto))
-        }
-    } else {
-        Some((srgb, Vec::new(), wgpu::SurfaceColorSpace::Auto))
-    }
-}
-
 /// A vsynced sRGB (or non-sRGB when `srgb_blend` is set) configuration for the surface, and the
 /// first alpha mode it supports that composites translucent pixels. `frame_callback_paced` is true
 /// when the surface paces every frame on Wayland's `wl_surface.frame` callback so
@@ -668,51 +514,20 @@ pub(crate) fn blend_target(format: wgpu::TextureFormat, srgb_blend: bool) -> wgp
     if srgb_blend { format.remove_srgb_suffix() } else { format }
 }
 
-/// Follows a blend switch (`Tx::set_srgb_blend`) on a configured surface: reconfigures it for
-/// `rt`'s mode at its size and alpha mode, rebuilds `renderer` when its target format changes,
-/// and rebuilds the `alpha` pass (when there is one) for the new format. Returns false when the
-/// surface can't be configured.
+/// Follows a blend (`Tx::set_srgb_blend`) or wide-color depth (`Tx::set_wide_color_depth`)
+/// switch on a configured surface: reconfigures it for `rt`'s mode at its size and alpha mode,
+/// rebuilds `renderer` when its target format changes, and rebuilds the `alpha` pass (when there
+/// is one) for the new format. Returns false when the surface can't be configured.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn reblend_core(surface: &wgpu::Surface, gpu: &Gpu, config: &mut wgpu::SurfaceConfiguration,
     renderer: &mut Renderer, alpha: &mut Option<crate::render::surface_alpha::AlphaSurface>, rt: &mut RuntimeCore,
+    wide_color_depth: &mut WideColorDepth,
     meter: Option<&mut crate::frame::surface_stats::SurfaceMeter>) -> bool {
-    // Wide-color `Rgba16Float` surfaces switch between `ExtendedSrgb` (gamma) and
-    // `ExtendedSrgbLinear` (linear) when both are advertised; otherwise clamp to the active space.
     if is_wide_color_config(config) {
-        let caps = surface.get_capabilities(&gpu.adapter);
-        let (next_space, effective) = resolve_wide_color_reblend(&caps, config.color_space, rt.srgb_blend());
-        if next_space != config.color_space {
-            let prev_space = config.color_space;
-            config.color_space = next_space;
-            if let Err(error) = configure(surface, gpu, config) {
-                config.color_space = prev_space;
-                let msg = format!("could not reconfigure a wide-color surface for a blend switch: {error}");
-                eprintln!("rune: {msg}");
-                rune_core::diagnostic::emit(
-                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
-                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
-                    rt.window_key(),
-                    &msg,
-                );
-                return false;
-            }
-            #[cfg(target_os = "macos")]
-            crate::platform::macos::apply_wide_color_layer(surface, config.color_space);
-            if let Some(meter) = meter {
-                meter.configured();
-            }
-        }
-        let prev_srgb = renderer.srgb_blend();
-        rt.set_srgb_blend(effective);
-        renderer.set_srgb_blend(effective);
-        if prev_srgb != effective && !rt.text.atlas.resident_caches.is_empty() {
-            rt.text.atlas.resident_caches.clear();
-            rt.invalidate();
-        }
-        return true;
+        return wide_color::reblend_wide_color(surface, gpu, config, renderer, rt, wide_color_depth, meter);
     }
+    *wide_color_depth = rt.wide_color_depth();
     let srgb = rt.srgb_blend();
     let Some((next, _)) = surface_config(
         surface,

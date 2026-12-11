@@ -93,6 +93,7 @@ pub(super) struct HostInit {
     pub(super) frame_latency: Option<u32>,
     pub(super) wide_color: bool,
     pub(super) wide_color_blend: crate::WideColorBlend,
+    pub(super) wide_color_depth: crate::WideColorDepth,
     pub(super) vsync: bool,
     pub(super) native_handle: WindowHandle,
     pub(super) hooks: crate::window::geometry::WindowHooks,
@@ -202,6 +203,7 @@ impl Host {
         let frame_latency = app.frame_latency;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
         let vsync = app.vsync;
         let gpu_loss_policy = app.gpu_loss_policy;
         let gpu_loss_latch = app.gpu_loss_latch.take();
@@ -276,6 +278,7 @@ impl Host {
             (spec, rt, shared)
         };
         rt.core_mut().set_window_key(Some(&key));
+        rt.core_mut().set_wide_color_depth(wide_color_depth);
         rt.core_mut().set_resize_edges_config(resize_edges, options.borderless);
         rt.core_mut().set_trackpad_momentum(shared_defaults.trackpad_momentum.unwrap_or(crate::runtime::NATIVE_TRACKPAD_MOMENTUM));
         if let Some(attach) = attach_playground {
@@ -331,6 +334,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             native_handle,
             hooks,
@@ -404,6 +408,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             native_handle,
             hooks,
@@ -591,6 +596,7 @@ impl Host {
             frame_latency,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             vsync,
             applied_theme: None,
             native_handle,

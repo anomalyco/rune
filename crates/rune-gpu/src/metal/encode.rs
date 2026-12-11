@@ -376,6 +376,14 @@ impl Zeros {
     }
 }
 
+fn texture_block_copy_size(texture: &TextureRaw) -> Option<u32> {
+    if super::format::compact_format_of_mtl(texture.mtl_format).is_some() {
+        Some(4)
+    } else {
+        texture.format.block_copy_size(None)
+    }
+}
+
 /// Walks every `(slice, z, y)` strip of one `(mip, layer)` subresource that fits in `ZEROS` bytes.
 fn for_each_zero_strip_subresource(
     texture: &TextureRaw,
@@ -383,7 +391,7 @@ fn for_each_zero_strip_subresource(
     layer: u32,
     mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, usize, usize, usize, usize, usize, usize, usize, bool),
 ) {
-    let (Some(raw), Some(block)) = (&texture.raw, texture.format.block_copy_size(None)) else { return };
+    let (Some(raw), Some(block)) = (&texture.raw, texture_block_copy_size(texture)) else { return };
     if mip >= texture.mips || layer >= texture.layers { return }
     let (bw, bh) = texture.format.block_dimensions();
     let three = texture.dimension == wgpu::TextureDimension::D3;
@@ -447,7 +455,7 @@ pub(super) fn zero_shared_subresource(shared: &Shared, texture: &TextureRaw, sub
 /// short, or a rectangle past the texture's mip 0.
 pub(super) fn replace_texture_rect(shared: &Shared, texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
     let Some(raw) = &texture.raw else { return false };
-    let Some(block) = texture.format.block_copy_size(None) else { return false };
+    let Some(block) = texture_block_copy_size(texture) else { return false };
     if width == 0 || height == 0 { return false }
     let row = width as usize * block as usize;
     let Some(need) = row.checked_mul(height as usize) else { return false };

@@ -11,6 +11,7 @@ mod binding_array;
 mod builtin_lib;
 #[cfg(any(test, all(target_vendor = "apple", feature = "metal-backend")))]
 mod bundle_check;
+mod compact_wide_color;
 pub mod configure;
 #[cfg(any(target_os = "windows", test))]
 #[doc(hidden)]
@@ -55,6 +56,10 @@ mod texture_clear;
 
 pub use backend::GpuBackend;
 pub use backend::describe as describe_gpu;
+pub use compact_wide_color::{
+    CompactWideColorFormat, set_surface_compact_wide_color, surface_compact_wide_color,
+    texture_compact_wide_color,
+};
 pub use memory::GpuMemoryPolicy;
 pub use mipmap::{MipmapError, MipmapGenerator, generate_mipmaps};
 
@@ -133,12 +138,12 @@ pub enum MetalTimeoutReason {
 /// Whether `queue` is Rune's native Metal backend's, where a frame's submit and present commit
 /// one command buffer, too cheap to hand to a present thread.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg_attr(not(feature = "metal-backend"), allow(unused_variables))]
 pub fn native(queue: &wgpu::Queue) -> bool {
     #[cfg(feature = "metal-backend")]
     return metal::owns(queue);
     #[cfg(not(feature = "metal-backend"))]
     {
-        let _ = queue;
         false
     }
 }

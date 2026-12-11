@@ -472,13 +472,8 @@ impl WindowFrame<'_> {
             return false;
         };
         let ok = reblend_core(
-            surface,
-            gpu,
-            &mut l.config,
-            renderer,
-            &mut l.alpha,
-            self.host.app.rt_mut(),
-            Some(&mut self.host.meter),
+            surface, gpu, &mut l.config, renderer, &mut l.alpha, self.host.app.rt_mut(),
+            &mut self.host.wide_color_depth, Some(&mut self.host.meter),
         );
         if ok {
             l.bump_swap_generation();

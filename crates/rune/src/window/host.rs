@@ -113,6 +113,8 @@ pub(crate) struct Host {
     pub(in crate::window) wide_color: bool,
     /// Blending transfer space for wide-color surfaces (`App::wide_color_blend`).
     pub(in crate::window) wide_color_blend: crate::WideColorBlend,
+    /// Drawable storage format for wide-color surfaces (`App::wide_color_depth`).
+    pub(in crate::window) wide_color_depth: crate::WideColorDepth,
     /// Swap-chain vsync on desktop platforms (`App::vsync`, default `true`).
     pub(in crate::window) vsync: bool,
     /// Last winit theme applied to the live `self.win`, avoiding redundant `set_theme` calls.

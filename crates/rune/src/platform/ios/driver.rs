@@ -125,6 +125,7 @@ pub(super) struct BoxedApp<S: 'static> {
     color_scheme: ColorScheme,
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
+    wide_color_depth: crate::WideColorDepth,
     compositor: Option<Box<dyn Compositor<S>>>,
     on_window: Option<crate::app::OnWindow>,
     on_window_released: Option<crate::app::OnWindow>,
@@ -161,6 +162,7 @@ impl<S: 'static> BoxedApp<S> {
         let color_scheme = app.color_scheme;
         let wide_color = app.wide_color;
         let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
         let compositor = app.compositor.take();
         let on_window = app.on_window.take();
         let on_window_released = app.on_window_released.take();
@@ -184,6 +186,7 @@ impl<S: 'static> BoxedApp<S> {
             color_scheme,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             compositor,
             on_window,
             on_window_released,
@@ -304,6 +307,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 Some(pending.runtime_config),
                 self.wide_color,
                 self.wide_color_blend,
+                self.wide_color_depth,
             )
         }?
         .with_system_clipboard();
@@ -313,6 +317,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         {
             let rt = host.runtime_mut();
             rt.set_window_key(Some(self.handle.key()));
+            rt.set_wide_color_depth(self.wide_color_depth);
             picker::enable_host_file_dialogs(rt.core_mut());
             rt.core_mut().host.share_sheets = true;
             rt.set_live_visible(true);

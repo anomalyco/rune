@@ -295,7 +295,9 @@ impl FrameHost for WindowFrame<'_> {
         } else {
             Err(crate::present::PoseRejectReason::NoArmedLayer)
         };
-        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend();
+        let srgb_matches = renderer.srgb_blend() == self.host.app.rt().srgb_blend()
+            && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config));
         let compositor_draws_own = self.host.app.compositor_draws_own();
         self.state.frame_decision = crate::window::surface::decide_frame_path(
             loop_gate,
@@ -366,10 +368,11 @@ impl FrameHost for WindowFrame<'_> {
     }
 
     fn needs_reblend(&self) -> bool {
-        self.host
-            .gpu
-            .as_ref()
-            .is_some_and(|(_, renderer)| renderer.srgb_blend() != self.host.app.rt().srgb_blend())
+        let rt = self.host.app.rt();
+        let srgb = self.host.gpu.as_ref().is_some_and(|(_, renderer)| renderer.srgb_blend() != rt.srgb_blend());
+        let depth = self.host.wide_color_depth != rt.wide_color_depth()
+            && self.host.win.as_ref().is_some_and(|l| crate::window::is_wide_color_config(&l.config));
+        srgb || depth
     }
 
     fn reblend(&mut self) -> bool {

@@ -69,6 +69,9 @@ pub(crate) struct Shared {
     pub(super) sample_counts: crate::features::SampleCounts,
     /// Whether `device` supports native indirect draw/dispatch argument buffers (`Apple3+`, `Mac2`, or `Metal3`).
     pub(super) supports_indirect: bool,
+    /// Whether `device` and OS support 4-byte extended-range `BGR10_XR` / `BGR10_XR_sRGB`
+    /// drawables and render targets (`MTLGPUFamily::Apple3+` on macOS 11+ / iOS 10+).
+    pub(super) supports_bgr10_xr: bool,
     /// Features enabled when this device was requested (used by blit mipgen, bundle, binding-array, and query checks).
     pub(super) device_features: wgpu::Features,
     /// Active per-device binding-array limits clamped to hardware capabilities.

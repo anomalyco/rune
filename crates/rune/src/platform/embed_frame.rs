@@ -86,6 +86,7 @@ pub(crate) trait EmbedSurface {
     fn surface_health_mut(&mut self) -> &mut EmbedSurfaceHealth;
     fn renderer_srgb_blend(&self) -> bool;
     fn rt_srgb_blend(&self) -> bool;
+    fn needs_depth_reblend(&self) -> bool { false }
     fn reblend(&mut self) -> bool;
     fn acquire(&mut self) -> Acquire<Self::Drawable>;
     fn prepare(&mut self, drawable: Self::Drawable) -> Self::Prepared;
@@ -135,6 +136,7 @@ impl<E: EmbedSurface> FrameHost for EmbedFrameHost<'_, E> {
     #[inline]
     fn needs_reblend(&self) -> bool {
         self.surface.renderer_srgb_blend() != self.surface.rt_srgb_blend()
+            || self.surface.needs_depth_reblend()
     }
 
     #[inline]

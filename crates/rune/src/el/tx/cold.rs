@@ -242,6 +242,8 @@ tx_cold_fields! {
         later {
             /// `Tx::set_srgb_blend`.
             srgb_blend: Option<bool>,
+            /// `Tx::set_wide_color_depth`.
+            wide_color_depth: Option<crate::WideColorDepth>,
             /// `Tx::set_animated_images_paused`.
             animated_images_paused: Option<bool>,
             /// `Tx::set_font_smoothing`.

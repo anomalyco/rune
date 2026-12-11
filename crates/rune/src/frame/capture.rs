@@ -20,9 +20,15 @@ use crate::runtime::Waker;
 
 pub(crate) use decode::{bytes_per_pixel, crop_rect};
 #[cfg(not(test))]
-use decode::{decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with};
+use decode::{
+    decode_region_bgr10_xr_to_straight_linear, decode_region_bgr10_xr_to_straight_rgba,
+    decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with,
+};
 #[cfg(test)]
-pub(crate) use decode::{decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with};
+pub(crate) use decode::{
+    decode_region_bgr10_xr_to_straight_linear, decode_region_bgr10_xr_to_straight_rgba,
+    decode_region_to_straight_linear_with, decode_region_to_straight_rgba_with,
+};
 #[cfg(test)]
 use decode::{decode_region_to_straight_linear, decode_region_to_straight_rgba};
 
@@ -449,33 +455,43 @@ impl CaptureClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_region_for_kind(
     src: &[u8],
     row_bytes: usize,
     region: [u32; 4],
     format: wgpu::TextureFormat,
+    compact_xr: bool,
     srgb_blend: bool,
     scale: f32,
     kind: CaptureKind,
 ) -> Result<CapturedData, CaptureError> {
     match kind {
-        CaptureKind::Srgb8 => decode_region_to_straight_rgba_with(src, row_bytes, region, format, srgb_blend).map(|rgba| {
-            CapturedData::Srgb8(FramePixels {
+        CaptureKind::Srgb8 => {
+            let rgba = if compact_xr {
+                decode_region_bgr10_xr_to_straight_rgba(src, row_bytes, region)?
+            } else {
+                decode_region_to_straight_rgba_with(src, row_bytes, region, format, srgb_blend)?
+            };
+            Ok(CapturedData::Srgb8(FramePixels {
                 width: region[2],
                 height: region[3],
                 scale,
                 rgba: rgba.into(),
-            })
-        }),
+            }))
+        }
         CaptureKind::LinearF32 => {
-            decode_region_to_straight_linear_with(src, row_bytes, region, format, srgb_blend).map(|rgba| {
-                CapturedData::LinearF32(LinearFramePixels {
-                    width: region[2],
-                    height: region[3],
-                    scale,
-                    rgba: rgba.into(),
-                })
-            })
+            let rgba = if compact_xr {
+                decode_region_bgr10_xr_to_straight_linear(src, row_bytes, region)?
+            } else {
+                decode_region_to_straight_linear_with(src, row_bytes, region, format, srgb_blend)?
+            };
+            Ok(CapturedData::LinearF32(LinearFramePixels {
+                width: region[2],
+                height: region[3],
+                scale,
+                rgba: rgba.into(),
+            }))
         }
     }
 }
@@ -495,7 +511,7 @@ pub(crate) fn capture_cpu_buffer(
 ) {
     for req in requests {
         let res = crop_rect(req.rect, scale, size).and_then(|region| {
-            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, true, scale, req.kind)
+            decode_region_for_kind(bgra, stride, region, wgpu::TextureFormat::Bgra8Unorm, false, true, scale, req.kind)
         });
         emit(req.id, res);
     }
@@ -513,6 +529,7 @@ pub(crate) struct CaptureItem {
 pub(crate) struct GpuCaptureBatch {
     pub(crate) readback: rune_staging::Readback,
     pub(crate) format: wgpu::TextureFormat,
+    pub(crate) compact_xr: bool,
     pub(crate) srgb_blend: bool,
     pub(crate) scale: f32,
     pub(crate) items: Vec<CaptureItem>,
@@ -543,7 +560,8 @@ pub(crate) fn encode_gpu_captures(
         }
         return None;
     }
-    let Some(bpp) = bytes_per_pixel(format) else {
+    let compact_xr = crate::gpu::texture_compact_wide_color(texture).is_some();
+    let Some(bpp) = (if compact_xr { Some(4) } else { bytes_per_pixel(format) }) else {
         for req in requests {
             emit(req.id, Err(CaptureError::UnsupportedFormat));
         }
@@ -579,7 +597,7 @@ pub(crate) fn encode_gpu_captures(
         .into_iter()
         .map(|(id, kind, [x, y, w, h])| CaptureItem { id, rel_rect: [x - bx0, y - by0, w, h], kind })
         .collect();
-    Some(GpuCaptureBatch { readback, format, srgb_blend, scale, items })
+    Some(GpuCaptureBatch { readback, format, compact_xr, srgb_blend, scale, items })
 }
 
 impl GpuCaptureBatch {
@@ -606,6 +624,7 @@ impl GpuCaptureBatch {
                     padded_row,
                     item.rel_rect,
                     self.format,
+                    self.compact_xr,
                     self.srgb_blend,
                     self.scale,
                     item.kind,

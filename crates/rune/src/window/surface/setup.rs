@@ -5,8 +5,8 @@
 use crate::render::{Gpu, Renderer, SurfaceSetupError};
 
 use super::{
-    WideColorBlend, blend_target, configure_checked, effective_srgb_blend_for_config,
-    surface_config_with_latency,
+    WideColorBlend, WideColorDepth, apply_wide_color_depth, blend_target, configure_checked,
+    effective_srgb_blend_for_config, surface_config_with_latency,
 };
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
@@ -17,6 +17,7 @@ pub(crate) struct SurfaceParams<'a> {
     pub(crate) frame_callback_paced: bool,
     pub(crate) wide_color: bool,
     pub(crate) wide_color_blend: WideColorBlend,
+    pub(crate) wide_color_depth: WideColorDepth,
     pub(crate) vsync: bool,
     /// `desired_maximum_frame_latency` (`window::frame_latency`).
     pub(crate) frame_latency: u32,
@@ -43,6 +44,7 @@ pub(crate) fn configure_surface<T>(
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
     let answer = adjust(&mut config, translucent)?;
+    apply_wide_color_depth(surface, params.wide_color_depth);
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain
     // moves on to the next adapter.

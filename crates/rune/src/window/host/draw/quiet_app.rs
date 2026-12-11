@@ -146,6 +146,8 @@ impl Host {
             && video_ok
             && resize_ok
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&w.config))
             && !rt.animating
             && !rt.has_immediate_wake_pending()
             && w.presented.as_ref().is_some_and(|p| p.matches_surface(surface))
@@ -187,6 +189,8 @@ impl WindowFrame<'_> {
             && !rt.has_pending_subtree_captures()
             && !rt.has_pending_after_presented()
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.host.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config))
             && !native_blocking;
         if !base_ok {
             return false;
@@ -263,6 +267,11 @@ impl WindowFrame<'_> {
         };
         #[cfg(not(target_os = "macos"))]
         let next_tick = l.next_tick(now);
+        if self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+            && crate::window::is_wide_color_config(&l.config)
+        {
+            return false;
+        }
         quiet_frame_unchanged_with(
             &*self.host.app,
             l.presented.as_ref(),

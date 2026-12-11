@@ -618,7 +618,126 @@ fn layer_host_with_options_rejects_null_layer_pointer() {
     assert!(matches!(err, Err(EmbedError::Surface(_))));
 }
 
+fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThreadMarker) {
+    use crate::platform::embed_frame::EmbedSurface;
+    use crate::{Color, WideColorBlend, WideColorDepth};
+
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+
+    let make_layer = || -> Retained<AnyObject> {
+        // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+        unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] }
+    };
+    let pixel_format = |layer: &AnyObject| -> usize {
+        // SAFETY: `layer` is a live `CAMetalLayer`; `pixelFormat` returns `MTLPixelFormat` (`NSUInteger`).
+        unsafe { msg_send![layer, pixelFormat] }
+    };
+
+    let view = |_: &(), _: &mut Cx<()>| -> El {
+        col().w_full().h_full().fill(Color::p3(1.0, 0.0, 0.0))
+    };
+    let spec = AppSpec::new("embed-wide-compact-reattach", (120.0, 80.0), || (), view);
+    let layer1 = make_layer();
+    // SAFETY: `layer1` is a valid retained `CAMetalLayer` outliving `host` until detached/dropped;
+    // `on_main` guarantees execution on the process's real main thread.
+    let mut host = unsafe {
+        LayerHost::from_core_animation_layer_configured_with(
+            Retained::as_ptr(&layer1) as *mut std::ffi::c_void,
+            &spec,
+            (),
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+            None,
+            true,
+            WideColorBlend::Linear,
+            WideColorDepth::Compact,
+        )
+    }
+    .expect("wide-color compact LayerHost");
+
+    #[cfg(feature = "metal-backend")]
+    let supports_xr = crate::gpu::metal::supports_bgr10_xr(&host.core.gpu.device);
+    #[cfg(not(feature = "metal-backend"))]
+    let supports_xr = false;
+
+    let assert_compact_state = |host: &LayerHost<()>, layer: &AnyObject, expected: WideColorDepth, stage: &str| {
+        assert_eq!(host.core.wide_color_depth, expected, "{stage}: cached wide_color_depth mismatch");
+        assert_eq!(host.runtime().wide_color_depth(), expected, "{stage}: runtime wide_color_depth mismatch");
+        assert!(!host.needs_depth_reblend(), "{stage}: depth should already match attached surface");
+        if supports_xr {
+            let attached = host.core.surface.as_ref().expect("surface attached");
+            let active = crate::gpu::surface_compact_wide_color(&attached.surface);
+            if expected == WideColorDepth::Compact {
+                assert_eq!(
+                    active,
+                    Some(crate::gpu::CompactWideColorFormat::Bgr10XrSrgb),
+                    "{stage}: replacement surface must be configured with BGR10_XR_sRGB"
+                );
+                assert_eq!(
+                    pixel_format(layer),
+                    crate::gpu::CompactWideColorFormat::Bgr10XrSrgb.metal_raw_value(),
+                    "{stage}: CAMetalLayer.pixelFormat must be BGR10_XR_sRGB (555)"
+                );
+            } else {
+                assert_eq!(active, None, "{stage}: Float16 surface must not use BGR10_XR");
+                assert_ne!(
+                    pixel_format(layer),
+                    crate::gpu::CompactWideColorFormat::Bgr10XrSrgb.metal_raw_value(),
+                    "{stage}: CAMetalLayer.pixelFormat must not be BGR10_XR_sRGB"
+                );
+            }
+        }
+    };
+
+    assert_compact_state(&host, &layer1, WideColorDepth::Compact, "initial attach");
+    assert!(host.frame().drew);
+    assert_compact_state(&host, &layer1, WideColorDepth::Compact, "after first frame");
+
+    // Detach and reattach onto a fresh CAMetalLayer (simulating iOS background/foreground):
+    // replacement surface must immediately inherit WideColorDepth::Compact instead of Float16.
+    host.detach_surface();
+    assert_eq!(host.core.wide_color_depth, WideColorDepth::Float16, "detach resets cached depth");
+    let layer2 = make_layer();
+    // SAFETY: `layer2` is a valid retained `CAMetalLayer` outliving `host` until detached/dropped.
+    unsafe {
+        host.attach_core_animation_layer(
+            Retained::as_ptr(&layer2) as *mut std::ffi::c_void,
+            (140.0, 90.0),
+            2.0,
+        )
+        .expect("reattach compact CAMetalLayer");
+    }
+    assert_compact_state(&host, &layer2, WideColorDepth::Compact, "immediately after reattach");
+    assert!(host.frame().drew);
+    assert_compact_state(&host, &layer2, WideColorDepth::Compact, "after frame on reattached layer");
+
+    // Changing depth while detached must also apply cleanly on the next reattach.
+    host.detach_surface();
+    host.runtime_mut().set_wide_color_depth(WideColorDepth::Float16);
+    let layer3 = make_layer();
+    // SAFETY: `layer3` is a valid retained `CAMetalLayer` outliving `host` until dropped.
+    unsafe {
+        host.attach_core_animation_layer(
+            Retained::as_ptr(&layer3) as *mut std::ffi::c_void,
+            (140.0, 90.0),
+            2.0,
+        )
+        .expect("reattach float16 CAMetalLayer");
+    }
+    assert_compact_state(&host, &layer3, WideColorDepth::Float16, "after detached switch to Float16");
+
+    drop(host);
+    drop(layer3);
+    drop(layer2);
+    drop(layer1);
+}
+
 crate::testing::register_main_thread_tests! {
     layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
     layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,
+    layer_host_reattach_preserves_compact_wide_color_depth => layer_host_reattach_preserves_compact_wide_color_depth_on_main,
 }

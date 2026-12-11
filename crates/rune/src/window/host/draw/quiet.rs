@@ -187,7 +187,9 @@ impl WindowFrame<'_> {
                         && !self.host.app.compositor_animating()
                         && !self.host.app.compositor_draws_own()
                         && !window_frame_pending
-                        && !frame_moving,
+                        && !frame_moving
+                        && !(self.host.wide_color_depth != self.host.app.rt().wide_color_depth()
+                            && crate::window::is_wide_color_config(&l.config)),
                     renderer.srgb_blend(),
                 )
             } else {
@@ -331,6 +333,8 @@ impl WindowFrame<'_> {
             && !rt.paint.has_compositor_markers()
             && !rt.has_uncomposited_retained_frame()
             && renderer.srgb_blend() == rt.srgb_blend()
+            && !(self.host.wide_color_depth != rt.wide_color_depth()
+                && crate::window::is_wide_color_config(&l.config))
             && l.presented
                 .as_ref()
                 .is_some_and(|p| p.unchanged_tick_surface(rt, &l.config, surface))

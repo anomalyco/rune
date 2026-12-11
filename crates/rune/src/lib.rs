@@ -426,7 +426,7 @@ pub use window::heap_trim_test as __heap_trim;
 pub use window::wm_state::{DecorationMode, TiledEdges, WindowActions, WindowManagerState};
 pub use window::{
     ColorScheme, CpuFirst, FrameLanded, KeyboardDispatch, PointerDispatch, ResizeSync,
-    WideColorBlend, WindowBackdrop, WindowHandle, spec as windows,
+    WideColorBlend, WideColorDepth, WindowBackdrop, WindowHandle, spec as windows,
 };
 pub use windows::{
     AnyWindowSpec, Display, MacColorSpace, MacTabbingMode, MacWindowOptions, ResizeAnchor,
