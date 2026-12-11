@@ -158,10 +158,32 @@ impl LayerCache {
             .find(|e| e.key == r.key && e.generation == r.generation)
     }
 
-    /// Whether `cache_ref` is still resident (guards `CpuPainter::recoloured` after trimming).
+    /// Whether `cache_ref` is still resident (guards `CpuPainter::localized_patch` after trimming).
     #[inline]
     pub(super) fn contains(&self, r: CacheRef) -> bool {
         self.get(r).is_some()
+    }
+
+    /// Advances `frame_stamp` and refreshes `last_used` for every active `cache_ref` in `layers`
+    /// when a localized geometry patch commits without running [`Self::plan_and_rasterize`], so
+    /// unshown cached layers continue aging toward [`Self::trim_unused`] eviction.
+    #[inline]
+    pub(super) fn touch_active(&mut self, layers: &[Layer]) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.frame_stamp = self.frame_stamp.wrapping_add(1);
+        let stamp = self.frame_stamp;
+        for l in layers {
+            let Some(r) = l.cache_ref else { continue };
+            if let Some(e) = self
+                .entries
+                .iter_mut()
+                .find(|e| e.key == r.key && e.generation == r.generation)
+            {
+                e.last_used = stamp;
+            }
+        }
     }
 
     /// Reports the currently retained `(node_id, signature)` entries into `out` so `RuntimeCore`

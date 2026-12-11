@@ -66,6 +66,14 @@ impl Prev {
         }
     }
 
+    /// Removes any cached texel hash for instance `idx` when a localized patch replaces a
+    /// `Kind::Image` slot with a non-image primitive (such as `Shape::hidden`).
+    pub(super) fn remove_image_hash(&mut self, idx: u32) {
+        if let Ok(at) = self.image_hashes.binary_search_by_key(&idx, |&(i, _)| i) {
+            self.image_hashes.remove(at);
+        }
+    }
+
     fn image_hash(&self, idx: u32) -> Option<u64> {
         lookup_image_hash(&self.image_hashes, idx)
     }

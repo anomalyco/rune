@@ -3,8 +3,6 @@
 //! between frames, and says which rectangles of the buffer changed so the window copies only
 //! those to the screen.
 
-use crate::time::Instant;
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -15,9 +13,10 @@ pub(crate) use super::cache::LayerCacheStats;
 use super::image_stamps::ImageStamps;
 #[cfg(test)]
 use super::image_stamps::ImageStampStats;
-use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
 use super::pool::Pool;
 use super::{NeedsGpu, Report, Scene, Target, backdrop, damage, fill, raster, scroll};
+
+mod patch;
 
 #[cfg(test)]
 #[path = "painter_tests.rs"]
@@ -49,16 +48,24 @@ pub struct CpuPainter {
     rect_scratch: damage::RectScratch,
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
     peak_flats: usize,
-    /// The last frame's instances and bins, for telling a scroll (`scroll.rs`) and for a frame
-    /// that only recolours (`recoloured`).
+    /// The last frame's instances and bins, for telling a scroll (`scroll.rs`) and for the
+    /// bounded localized-patch fast path (`painter/patch.rs`).
     prev: Option<scroll::Prev>,
     /// The atlas's evictions last frame (`Atlas::resets`).
     resets: u64,
+    /// Bitmask of valid bitmap glyph atlas pages observed last frame (`None` when `> 64` pages or
+    /// invalidated), guarding `localized_patch` against dropped glyph page backing.
+    glyph_pages: Option<u64>,
+    /// Whether the last frame supplied an outline store (`Scene::outlines.is_some()`).
+    has_outlines: bool,
+    /// The last frame's clear colour bit pattern (`Scene::clear`).
+    clear: [u32; 4],
     /// The last frame's scene-wide switches (`Scene::flags`), from a frame the CPU could draw.
     flags: Option<super::Flags>,
-    /// Scratch for `recoloured`: the instances that changed, and which tiles they mark.
+    /// Scratch for `localized_patch`: the instances that changed, and which tiles they mark.
     changed: Vec<u32>,
     marked: Vec<bool>,
+    patch_scratch: patch::PatchScratch,
     spare_bins: Bins,
     bins_scratch: BinsScratch,
     flats: Vec<(u32, damage::Flat)>,
@@ -78,9 +85,6 @@ pub struct CpuPainter {
     /// trusts a scroll-copy plan only for the matching generation, size, and stride.
     generation: u64,
 }
-
-/// Instances a frame may recolour and still take `recoloured`.
-const RECOLOURED_MAX: usize = 256;
 
 /// Advances the monotonic painter generation while reserving `0` for default/unpainted state.
 const fn next_generation(current: u64) -> u64 {
@@ -130,9 +134,13 @@ impl CpuPainter {
             peak_flats: 0,
             prev: None,
             resets: 0,
+            glyph_pages: None,
+            has_outlines: false,
+            clear: [0; 4],
             flags: None,
             changed: Vec::new(),
             marked: Vec::new(),
+            patch_scratch: patch::PatchScratch::default(),
             spare_bins: Bins::default(),
             bins_scratch: BinsScratch::default(),
             flats: Vec::new(),
@@ -170,6 +178,11 @@ impl CpuPainter {
         self.rect_scratch.clear();
         self.prev = None;
         self.flags = None;
+        self.glyph_pages = None;
+        self.has_outlines = false;
+        self.changed.clear();
+        self.marked.clear();
+        self.patch_scratch.clear();
         self.spare_bins.clear();
         self.bins_scratch.clear();
         self.flats.clear();
@@ -202,7 +215,8 @@ impl CpuPainter {
         super::shrink_hysteresis(&mut self.marked, tiles);
         super::shrink_hysteresis(&mut self.redo, tiles);
         super::shrink_hysteresis(&mut self.next, tiles);
-        super::shrink_hysteresis(&mut self.changed, RECOLOURED_MAX);
+        super::shrink_hysteresis(&mut self.changed, patch::LOCALIZED_MAX);
+        self.patch_scratch.trim_unused();
         super::shrink_hysteresis(&mut self.flats, self.peak_flats);
         self.peak_flats = 0;
         super::shrink_live(&mut self.hashes);
@@ -236,6 +250,7 @@ impl CpuPainter {
         self.peak_flats = 0;
         self.changed = Vec::new();
         self.marked = Vec::new();
+        self.patch_scratch.release_all();
         self.spare_bins = Bins::default();
         self.bins_scratch = BinsScratch::default();
         self.flats = Vec::new();
@@ -245,6 +260,9 @@ impl CpuPainter {
             self.flags = None;
             self.size = (0, 0);
             self.stride = 0;
+            self.glyph_pages = None;
+            self.has_outlines = false;
+            self.clear = [0; 4];
         } else if self.hashes.capacity() > self.hashes.len().saturating_mul(2).max(256) {
             self.hashes.shrink_to_fit();
         }
@@ -316,8 +334,8 @@ impl CpuPainter {
     pub fn paint(&mut self, scene: &Scene<'_>, target: &mut Target<'_>) -> Result<Painted, NeedsGpu> {
         super::check_target(scene, target)?;
         let start = crate::time::now();
-        // A recoloured frame draws what the last one did, so whatever it needed it still does.
-        if self.flags == Some(scene.flags()) && let Some(p) = self.recoloured(scene, target, start) { return Ok(p); }
+        // Try the bounded localized-patch fast path (unchanged, recolour, or local leaf update).
+        if self.flags == Some(scene.flags()) && let Some(p) = self.localized_patch(scene, target, start) { return Ok(p); }
         if let Some(why) = scene.blocking_needs_gpu() { return Err(why); }
         self.flags = Some(scene.flags());
         let wide = Threads { pool: &self.pool, extra: self.pool.threads() - 1 };
@@ -355,8 +373,9 @@ impl CpuPainter {
         let by_hash = redo.iter().filter(|&&d| d).count();
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
+        let clear_changed = self.clear != scene.clear.map(f32::to_bits);
         let planning = crate::time::now();
-        let mut shift = if all || resized || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
+        let mut shift = if all || resized || clear_changed || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * super::bin::TILE_W < s.rect[2] && (tx + 1) * super::bin::TILE_W > s.rect[0] && ty * super::bin::TILE_H < s.rect[3] && (ty + 1) * super::bin::TILE_H > s.rect[1]
@@ -386,6 +405,9 @@ impl CpuPainter {
         self.size = scene.size;
         self.stride = target.stride;
         self.resets = scene.atlas_resets;
+        self.glyph_pages = patch::glyph_page_mask(scene);
+        self.has_outlines = scene.outlines.is_some();
+        self.clear = scene.clear.map(f32::to_bits);
         self.image_stamps.observe_scene(scene);
         let hashed = crate::time::now();
         let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
@@ -450,106 +472,6 @@ impl CpuPainter {
     }
 }
 
-impl CpuPainter {
-    /// A frame that draws the last frame's instances, some of them in other colours (a spinner's
-    /// dots, a caret's blink, a hover's fill) or with new texels (an animated image): the bins
-    /// still hold, so it skips binning and hashing every tile, repaints only the tiles the
-    /// changed instances reach, and rehashes only those. With nothing changed it touches
-    /// nothing: no tile, no rect, nothing to present. None when the frame needs the full path.
-    fn recoloured(&mut self, scene: &Scene<'_>, target: &mut Target<'_>, start: Instant) -> Option<Painted> {
-        let prev = self.prev.as_mut()?;
-        if self.hashes.is_empty() || self.size != scene.size || self.stride != target.stride || prev.instances.len() != scene.instances.len() || self.resets != scene.atlas_resets {
-            return None;
-        }
-        // The whole list at memcmp's speed first: most frames that get here changed nothing.
-        let images_unchanged = self.image_stamps.pages_unchanged(scene);
-        if images_unchanged && bytemuck::cast_slice::<Instance, u8>(scene.instances) == bytemuck::cast_slice::<Instance, u8>(&prev.instances) {
-            self.dirty.clear();
-            self.dirty_rects.clear();
-            self.generation = next_generation(self.generation);
-            let mut report = Report { total_ns: super::ns(start.elapsed()), tiles: prev.bins.tile_count(), ..Report::default() };
-            report.raster_ns = 0;
-            return Some(Painted { tiles: report.tiles, hash_ns: report.total_ns, report, generation: self.generation, size: scene.size, stride: target.stride, ..Painted::default() });
-        }
-        self.changed.clear();
-        for (n, (new, old)) in scene.instances.iter().zip(&prev.instances).enumerate() {
-            let same = if bytemuck::bytes_of(new) == bytemuck::bytes_of(old) {
-                if !images_unchanged
-                    && new.kind() == Some(Kind::Image)
-                    && self.image_stamps.page_changed(scene, new)
-                {
-                    if prev.bins.layers.iter().any(|l| {
-                        (l.turn.is_some() || l.cache_ref.is_some())
-                            && l.begin < n as u32
-                            && (n as u32) < l.end
-                    }) {
-                        return None;
-                    }
-                    let b = prev.bins.bounds[n];
-                    b[2] <= b[0]
-                        || b[3] <= b[1]
-                        || damage::instance(scene, &prev.bins, n, &mut self.image_stamps) == self.each[n]
-                } else {
-                    true
-                }
-            } else {
-                false
-            };
-            if same { continue; }
-            if self.changed.len() == RECOLOURED_MAX || !recolour(new, old) { return None; }
-            // Inside a turned or cached layer it draws through the layer's end, which bins don't say.
-            if prev.bins.layers.iter().any(|l| (l.turn.is_some() || l.cache_ref.is_some()) && l.begin < n as u32 && (n as u32) < l.end) { return None; }
-            self.changed.push(n as u32);
-        }
-        if !prev.bins.layers.iter().all(|l| l.cache_ref.is_none_or(|r| self.layer_cache.contains(r))) {
-            return None;
-        }
-        for &n in &self.changed {
-            if scene.instances[n as usize].kind() == Some(Kind::Image) {
-                prev.update_image_hash(n, scene, &self.image_stamps);
-            }
-        }
-        let bins = &prev.bins;
-        let tiles = bins.tile_count();
-        self.marked.clear();
-        self.marked.resize(tiles, false);
-        for &n in &self.changed {
-            let b = bins.bounds[n as usize];
-            if b[2] <= b[0] || b[3] <= b[1] { continue; }
-            let (tx0, tx1) = (b[0] as u32 / TILE_W, (b[2] as u32).div_ceil(TILE_W).min(bins.cols));
-            for ty in b[1] as u32 / TILE_H..(b[3] as u32).div_ceil(TILE_H).min(bins.rows) {
-                for tx in tx0..tx1 { self.marked[(ty * bins.cols + tx) as usize] = true; }
-            }
-        }
-        // A blur touching a dirty tile repaints its whole region, propagated to a fixed point
-        // across overlapping blurs in both paint orders.
-        propagate_blur_damage(bins, &mut self.marked);
-        self.dirty.clear();
-        self.dirty.extend((0..tiles as u32).filter(|&t| self.marked[t as usize]));
-        for &n in &self.changed {
-            self.each[n as usize] = damage::instance(scene, bins, n as usize, &mut self.image_stamps);
-            prev.instances[n as usize] = scene.instances[n as usize];
-        }
-        for &t in &self.dirty {
-            self.hashes[t as usize] = damage::rehash(scene, bins, &self.each, &mut self.flats, t as usize);
-            self.peak_flats = self.peak_flats.max(self.flats.len());
-        }
-        let hashed = crate::time::now();
-        let extra = raster_extra_threads(self.pool.threads(), &self.dirty, bins);
-        let ctx = raster::RunScratch { cached: Some(&self.layer_cache), blur: Some(&mut self.blur_scratch) };
-        let mut report = if self.dirty.is_empty() { Report::default() } else { raster::run_with_cache(scene, bins, target, &self.dirty, &Threads { pool: &self.pool, extra }, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, ctx) };
-        let done = crate::time::now();
-        report.raster_ns = super::ns(done - hashed);
-        report.total_ns = super::ns(done - start);
-        report.tiles = tiles;
-        damage::rects_into(&self.dirty, bins.cols, scene.size, &mut self.rect_scratch, &mut self.dirty_rects);
-        let rects = self.dirty_rects.to_vec();
-        self.image_stamps.observe_scene(scene);
-        self.generation = next_generation(self.generation);
-        Some(Painted { dirty_tiles: self.dirty.len(), tiles, rects, scrolled: None, hash_ns: super::ns(hashed - start), plan_ns: 0, move_ns: 0, report, generation: self.generation, size: scene.size, stride: target.stride })
-    }
-}
-
 /// Expands `dirty` to a fixed point across overlapping `BackdropBlur` regions.
 ///
 /// Whenever any tile sampled by a blur is dirty (including transitively through another blur
@@ -573,27 +495,6 @@ fn propagate_blur_damage(bins: &Bins, dirty: &mut [bool]) {
             break;
         }
     }
-}
-
-/// Whether `new` is `old` in other colours: every word the same but its fill, a box's border and
-/// `params.w` (an opacity, a text gamma), which no bin, bound or layer plan reads outside layers,
-/// and opaque exactly where it was (the occluders and the tiles it covers whole stay). Layer scopes and blurs (whose opacity plans a layer) don't count.
-fn recolour(new: &Instance, old: &Instance) -> bool {
-    let (a, b): (&[u32; INSTANCE_WORDS], &[u32; INSTANCE_WORDS]) = (bytemuck::cast_ref(new), bytemuck::cast_ref(old));
-    // The border is a colour only for boxes and gradients (a glyph's names its outline).
-    let (border, shading_w) = match new.kind() {
-        Some(Kind::Layer | Kind::LayerEnd | Kind::BackdropBlur | Kind::Effect) | None => return false,
-        Some(Kind::Rect) => (true, true),
-        Some(Kind::Glyph) => (false, true),
-        Some(Kind::Gradient | Kind::Dashed | Kind::Radial) => (true, false),
-        Some(Kind::Shadow | Kind::Inset | Kind::Segment | Kind::Triangle | Kind::Image) => (false, false),
-    };
-    (0..INSTANCE_WORDS).all(|k| {
-        word::FILL.contains(&k)
-            || (word::BORDER.contains(&k) && border)
-            || (k == word::PARAMS_W && shading_w)
-            || a[k] == b[k]
-    }) && super::bin::opaque_box(new) == super::bin::opaque_box(old)
 }
 
 /// Minimum vertical shift (in rows) before `move_tiles` splits work into parallel row waves.

@@ -538,11 +538,17 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
         out
     };
 
-    // Frame 1 + shifted Frame 2 + recoloured Frame 3 populate `prev` and all scratch vectors.
+    // Frame 1 + structural Frame 2 (full path -> populates `spare_bins`) + localized-patch Frame 3
+    // (crosses tile boundaries -> populates `patch_scratch`) + recoloured Frame 4 populate `prev`
+    // and every scratch vector.
     let f1 = make_scene(0.0, [0.8, 0.2, 0.2, 1.0]);
-    let f2 = make_scene(2.0, [0.8, 0.2, 0.2, 1.0]);
-    let f3 = make_scene(2.0, [0.2, 0.8, 0.2, 1.0]);
-    for insts in [&f1, &f2, &f3] {
+    let mut f2_full = make_scene(1.0, [0.8, 0.2, 0.2, 1.0]);
+    f2_full.push(rect([220.0, 100.0, 16.0, 12.0], [0.5, 0.5, 0.2, 1.0]));
+    let mut f2_patch = make_scene(20.0, [0.8, 0.2, 0.2, 1.0]);
+    f2_patch.push(rect([220.0, 100.0, 16.0, 12.0], [0.5, 0.5, 0.2, 1.0]));
+    let mut f3 = make_scene(20.0, [0.2, 0.8, 0.2, 1.0]);
+    f3.push(rect([220.0, 100.0, 16.0, 12.0], [0.5, 0.5, 0.2, 1.0]));
+    for insts in [&f1, &f2_full, &f2_patch, &f3] {
         let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
         painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
     }
@@ -554,6 +560,7 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
     assert!(painter.each.capacity() > 0);
     assert!(painter.changed.capacity() > 0);
     assert!(painter.marked.capacity() > 0);
+    assert!(painter.patch_scratch.retained_bytes() > 0);
     assert!(painter.spare_bins.bounds.capacity() > 0);
     assert!(painter.redo.capacity() > 0);
 
@@ -567,6 +574,7 @@ fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_fram
     assert_eq!(painter.rect_scratch.capacity(), 0);
     assert_eq!(painter.changed.capacity(), 0);
     assert_eq!(painter.marked.capacity(), 0);
+    assert_eq!(painter.patch_scratch.retained_bytes(), 0);
     assert_eq!(painter.spare_bins.bounds.capacity(), 0);
     assert_eq!(painter.flats.capacity(), 0);
     assert_eq!(painter.redo.capacity(), 0);
@@ -726,4 +734,257 @@ fn cpu_painter_reuses_layer_scroll_blur_recolour_and_fill_scratch_and_reclaims_o
     assert_eq!(painter.scroll_scratch.retained_bytes(), 0);
     assert_eq!(painter.blur_scratch.retained_bytes(), 0);
     assert_eq!(painter.fill_scratch.get_mut().unwrap().retained_bytes(), 0);
+}
+
+fn assert_bins_match_fresh(painter: &CpuPainter, scene: &Scene<'_>, label: &str) {
+    let prev = painter.prev.as_ref().expect("prev populated");
+    let fresh = Bins::of(scene);
+    assert_eq!(prev.bins.bounds, fresh.bounds, "{label}: bounds mismatch");
+    assert_eq!(prev.bins.covered, fresh.covered, "{label}: covered mismatch");
+    assert_eq!(prev.bins.culled, fresh.culled, "{label}: culled mismatch");
+    for t in 0..fresh.tile_count() {
+        assert_eq!(prev.bins.tile(t), fresh.tile(t), "{label}: tile {t} bins mismatch");
+    }
+}
+
+fn hidden_slot() -> Instance {
+    Instance { rect: [0.0; 4], radii: [0.0; 4], fill: [0.0; 4], border: [0.0; 4], params: [0.0, KIND_RECT, 0.0, 1.0], uv: [0.0; 4], clip: [0.0; 4], fade: [0; 4] }
+}
+
+#[test]
+fn localized_patch_bar_chart_resizing_and_tile_boundary_crossings_match_full_frame() {
+    use crate::render::{KIND_GRADIENT, KIND_SEGMENT};
+
+    let size = (384u32, 192u32); // 6x6 = 36 tiles
+    let chart_clip = [16.0, 16.0, 368.0, 176.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+
+    let build_chart = |step: usize| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(100);
+        out.push(rect([0.0, 0.0, size.0 as f32, size.1 as f32], [0.08, 0.09, 0.12, 1.0]));
+        for i in 0..48usize {
+            let x = 20.0 + i as f32 * 7.0;
+            let h = 10.0 + (((i * 17 + step * 29) % 130) as f32);
+            let y = 172.0 - h;
+            if i % 2 == 0 {
+                out.push(rect_clipped([x, y, 4.0, h], [0.22, 0.68, 0.92, 1.0], chart_clip));
+            } else {
+                out.push(Instance {
+                    rect: [x, y, 4.0, h], radii: [0.0; 4], fill: [0.95, 0.72, 0.20, 1.0], border: [0.0; 4],
+                    params: [0.0, KIND_GRADIENT, 0.0, 1.0], uv: [0.18, 0.35, 0.78, 1.0], clip: chart_clip, fade: [0; 4],
+                });
+            }
+            out.push(if h > 95.0 { rect_clipped([x, y, 4.0, (h - 95.0).max(2.0)], [0.95, 0.20, 0.15, 1.0], chart_clip) } else { hidden_slot() });
+        }
+        let (ax, ay) = (24.0 + step as f32 * 16.0, 30.0 + step as f32 * 14.0);
+        let (bx, by) = (320.0 - step as f32 * 12.0, 150.0 - step as f32 * 18.0);
+        let pad = 2.5f32;
+        out.push(Instance {
+            rect: [ax.min(bx) - pad, ay.min(by) - pad, (ax - bx).abs() + pad * 2.0, (ay - by).abs() + pad * 2.0],
+            radii: [ax, ay, bx, by], fill: [0.96, 0.32, 0.24, 1.0], border: [0.0; 4],
+            params: [1.5, KIND_SEGMENT, 1.0, 1.0], uv: [0.0; 4], clip: chart_clip, fade: [0; 4],
+        });
+        out
+    };
+
+    for step in 0..6usize {
+        let insts = build_chart(step);
+        let scene = Scene::new(&insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+        if step > 0 {
+            assert_eq!(painted.report.binned, 0, "step {step}: expected localized_patch fast path");
+        }
+        assert_bins_match_fresh(&painter, &scene, &format!("chart step {step}"));
+        assert_eq!(buf, full_frame(&insts, size), "step {step}: chart drifted from full_frame");
+    }
+
+    // Warm both double-buffered CSR vectors on alternating frames, then prove zero steady-state allocs.
+    let (a, b) = (build_chart(4), build_chart(5));
+    for insts in [&a, &b] {
+        painter.paint(&Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+    }
+    let cap_sig = |p: &CpuPainter| {
+        let (sa, sb) = (p.spare_bins.csr_capacities(), p.prev.as_ref().unwrap().bins.csr_capacities());
+        (p.changed.capacity(), p.marked.capacity(), p.dirty.capacity(), p.patch_scratch.capacities(), (sa.0.min(sb.0), sa.0.max(sb.0), sa.1.min(sb.1), sa.1.max(sb.1)))
+    };
+    let expected_caps = cap_sig(&painter);
+    for (idx, insts) in [&a, &b, &a, &b].into_iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+        assert_eq!(painted.report.binned, 0);
+        assert_eq!(cap_sig(&painter), expected_caps, "steady frame {idx} must not grow scratch/CSR");
+        assert_bins_match_fresh(&painter, &scene, &format!("steady {idx}"));
+        assert_eq!(buf, full_frame(insts, size), "steady frame {idx} drifted");
+    }
+}
+
+#[test]
+fn localized_patch_moving_glyph_rect_image_and_occluded_primitive_match_full_frame() {
+    use crate::FontSmoothing;
+    use crate::pixels::Pixels;
+    use crate::render::{KIND_GLYPH, KIND_IMAGE};
+    use crate::text::TextSystem;
+    use crate::tok::TextStyle;
+
+    let size = (256u32, 96u32); // 4x3 = 12 tiles
+    let mut text = TextSystem::default();
+    text.set_font_smoothing(FontSmoothing::WindfoilChromium);
+    super::super::attach_text(&mut text.atlas);
+    text.begin_frame();
+    let layout = text.layout_rich("42ms", &[], TextStyle::new(14.0, 400.0), 1.0, None);
+    let mut quads = Vec::new();
+    text.glyphs_for_layout(&layout, 1.0, [0.0, 0.0], true, &mut quads);
+    let mut painter = CpuPainter::new(2);
+    painter.fill_masks(&mut text.atlas);
+    let g = quads.into_iter().find(|q| q.outline.is_none() && q.rect[2] > 0.0 && q.rect[3] > 0.0).expect("bitmap glyph");
+
+    let mut images = ImageAtlas::default();
+    let icon = Pixels::from_rgba(12, 12, [40u8, 220, 120, 255].repeat(12 * 12));
+    let slot = images.place(&icon, [12.0, 12.0]).expect("place icon");
+
+    let make_scene = |dx: f32, dy: f32, occ_x: f32, show_img: bool| -> Vec<Instance> {
+        let uv = g.atlas_uv();
+        let glyph = Instance {
+            rect: [56.0 + dx, 24.0 + dy, g.rect[2], g.rect[3]], radii: [g.lcd as u8 as f32, 0.0, 0.0, 0.0],
+            fill: [0.95, 0.96, 0.98, 1.0], border: [0.0; 4],
+            params: [0.0, KIND_GLYPH, g.atlas_page() as f32, 1.0], uv: [uv[0], uv[1], 0.0, 0.0],
+            clip: NO_CLIP, fade: [0; 4],
+        };
+        let img = if show_img {
+            Instance {
+                rect: [120.0 + dx, 26.0 + dy, 12.0, 12.0], radii: [0.0; 4], fill: [1.0; 4], border: [0.0; 4],
+                params: [slot.page as f32, KIND_IMAGE, 0.0, 1.0], uv: slot.rect.map(|v| v as f32),
+                clip: NO_CLIP, fade: [0; 4],
+            }
+        } else {
+            hidden_slot()
+        };
+        vec![
+            rect([occ_x, 8.0, 20.0, 14.0], [1.0, 0.0, 1.0, 1.0]), // occluded behind index 1
+            rect([0.0, 0.0, size.0 as f32, size.1 as f32], [0.10, 0.12, 0.16, 1.0]),
+            rect([58.0 + dx, 26.0 + dy, 14.0, 12.0], [0.25, 0.50, 0.90, 0.85]),
+            glyph,
+            img,
+        ]
+    };
+
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let steps = [
+        (0.0, 0.0, 10.0, true, false),
+        (14.0, 10.0, 10.0, true, false),  // glyph, rect, image cross tile boundaries
+        (14.0, 10.0, 58.0, true, true),   // occluded inst 0 straddles 2 tiles (culled_delta = +1), 0 dirty
+        (28.0, 22.0, 58.0, false, false), // image -> hidden_slot (`remove_image_hash`) + glyph/rect move
+        (2.0, 4.0, 140.0, true, false),   // occluded inst 0 strictly inside tile 2 (culled_delta = -1) + image returns
+    ];
+    for (idx, (dx, dy, occ_x, show_img, expect_zero_dirty)) in steps.into_iter().enumerate() {
+        let insts = make_scene(dx, dy, occ_x, show_img);
+        let scene = Scene::new(&insts, &text.atlas, &images, size, CLEAR).srgb_blend(true);
+        let painted = painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+        if idx > 0 {
+            assert_eq!(painted.report.binned, 0, "step {idx}: expected localized_patch fast path");
+        }
+        if expect_zero_dirty {
+            assert_eq!(painted.dirty_tiles, 0, "step {idx}: occluded-only move must dirty 0 tiles");
+        }
+        assert_bins_match_fresh(&painter, &scene, &format!("move step {idx}"));
+        let mut expected = vec![0u8; (size.0 * size.1 * 4) as usize];
+        paint(&scene, &mut Target::new(&mut expected, size.0, size.1), 1).unwrap();
+        assert_eq!(buf, expected, "step {idx}: moving glyph/rect/image drifted");
+    }
+    // Dropping glyph page backing with unchanged `atlas_resets == 0` and an unchanged glyph on a
+    // dirty tile must bail out to `NeedsGpu::OutlineGlyph` instead of silently omitting the glyph.
+    let empty_atlas = Atlas::new();
+    let mut sibling_only = make_scene(2.0, 4.0, 140.0, true);
+    sibling_only[2].rect[0] += 2.0;
+    let missing_scene = Scene::new(&sibling_only, &empty_atlas, &images, size, CLEAR).srgb_blend(true);
+    assert_eq!(
+        painter.paint(&missing_scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap_err(),
+        super::super::NeedsGpu::OutlineGlyph,
+        "missing glyph page backing must never silently drop an unchanged glyph",
+    );
+}
+
+#[test]
+fn localized_patch_bails_on_opaque_box_clip_layer_tile_cap_and_clear_change() {
+    use crate::render::LayerSpec;
+
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    // 1. Opaque-box bailout: resizing or fading a full-tile opaque cover uncovers earlier primitives.
+    let size = (256u32, 128u32);
+    let mut painter = CpuPainter::new(2);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let under = rect([12.0, 8.0, 100.0, 48.0], [0.95, 0.15, 0.10, 1.0]);
+    for (idx, insts) in [
+        vec![under, rect([0.0, 0.0, 128.0, 64.0], [0.15, 0.25, 0.85, 1.0])],
+        vec![under, rect([0.0, 0.0, 64.0, 32.0], [0.15, 0.25, 0.85, 1.0])],
+        vec![under, rect([0.0, 0.0, 64.0, 32.0], [0.15, 0.25, 0.85, 0.5])],
+    ].iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let p = painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+        if idx > 0 { assert!(p.report.binned > 0, "opaque-box frame {idx} must bail"); }
+        assert_bins_match_fresh(&painter, &scene, &format!("opaque-box {idx}"));
+        assert_eq!(buf, full_frame(insts, size), "opaque-box frame {idx} drifted");
+    }
+
+    // 2. Clip-rect bailout: layer clip change or resizing a child inside a clipped layer must bail.
+    painter.forget();
+    buf.fill(0);
+    for (idx, insts) in [
+        vec![Instance::begin_layer([0.0, 0.0, 128.0, 64.0], [16.0, 8.0, 112.0, 56.0], LayerSpec::default()), rect([20.0, 12.0, 40.0, 20.0], [0.2, 0.85, 0.35, 1.0]), Instance::end_layer()],
+        vec![Instance::begin_layer([0.0, 0.0, 128.0, 64.0], [32.0, 12.0, 96.0, 48.0], LayerSpec::default()), rect([20.0, 12.0, 40.0, 20.0], [0.2, 0.85, 0.35, 1.0]), Instance::end_layer()],
+        vec![Instance::begin_layer([0.0, 0.0, 128.0, 64.0], [32.0, 12.0, 96.0, 48.0], LayerSpec::default()), rect([24.0, 10.0, 80.0, 32.0], [0.2, 0.85, 0.35, 1.0]), Instance::end_layer()],
+    ].iter().enumerate() {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        let p = painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+        if idx > 0 { assert!(p.report.binned > 0, "clip-layer frame {idx} must bail"); }
+        assert_bins_match_fresh(&painter, &scene, &format!("clip-layer {idx}"));
+        assert_eq!(buf, full_frame(insts, size), "clip-layer frame {idx} drifted");
+    }
+
+    // 3. `> 128` tiles bailout (horizontal shift across 132 distinct tiles -> 0 scroll voters) + clear bailout.
+    let big = (1024u32, 512u32); // 16x16 = 256 tiles
+    let mut big_painter = CpuPainter::new(2);
+    let mut big_buf = vec![0u8; (big.0 * big.1 * 4) as usize];
+    let grid = |dx: f32| -> Vec<Instance> {
+        (0..132u32)
+            .map(|i| rect([((i % 16) * TILE_W) as f32 + 4.0 + dx, ((i / 16) * TILE_H) as f32 + 4.0, 12.0, 10.0], [0.3, 0.7, 0.9, 1.0]))
+            .collect()
+    };
+    let (f0, f1) = (grid(0.0), grid(4.0));
+    big_painter.paint(&Scene::new(&f0, &atlas, &images, big, CLEAR).srgb_blend(true), &mut Target::new(&mut big_buf, big.0, big.1)).unwrap();
+    let p1 = big_painter.paint(&Scene::new(&f1, &atlas, &images, big, CLEAR).srgb_blend(true), &mut Target::new(&mut big_buf, big.0, big.1)).unwrap();
+    assert!(p1.report.binned > 0, "132 dirty tiles must exceed LOCALIZED_MAX_TILES and bail");
+    assert_eq!(big_buf, full_frame(&f1, big), ">128 tiles bailout drifted");
+
+    let s2 = Scene::new(&f1, &atlas, &images, big, [0.22, 0.14, 0.08, 1.0]).srgb_blend(true);
+    let p2 = big_painter.paint(&s2, &mut Target::new(&mut big_buf, big.0, big.1)).unwrap();
+    assert!(p2.report.binned > 0, "clear colour change must bail to full path");
+    assert_eq!(p2.dirty_tiles, 256);
+    let mut expected = vec![0u8; (big.0 * big.1 * 4) as usize];
+    paint(&s2, &mut Target::new(&mut expected, big.0, big.1), 1).unwrap();
+    assert_eq!(big_buf, expected, "clear colour change drifted");
+
+    // 4. Clear-colour change with 16 scrolling rects (no opaque backdrop) must disable ScrollBlit reuse.
+    let s_size = (384u32, 320u32);
+    let s_clip = [0.0, 0.0, 384.0, 320.0];
+    let mut s_painter = CpuPainter::new(2);
+    let mut s_buf = vec![0u8; (s_size.0 * s_size.1 * 4) as usize];
+    let scroll_rows = |sy: f32| -> Vec<Instance> {
+        (0..16u32)
+            .map(|r| rect_clipped([8.0, r as f32 * 24.0 + sy, 160.0, 14.0], [0.2 + r as f32 * 0.04, 0.5, 0.85, 1.0], s_clip))
+            .collect()
+    };
+    let sf0 = scroll_rows(0.0);
+    s_painter.paint(&Scene::new(&sf0, &atlas, &images, s_size, CLEAR).srgb_blend(true), &mut Target::new(&mut s_buf, s_size.0, s_size.1)).unwrap();
+    let sf1 = scroll_rows(-32.0);
+    let sc1 = Scene::new(&sf1, &atlas, &images, s_size, [0.78, 0.24, 0.12, 1.0]).srgb_blend(true);
+    let sp1 = s_painter.paint(&sc1, &mut Target::new(&mut s_buf, s_size.0, s_size.1)).unwrap();
+    assert!(sp1.scrolled.is_none(), "clear-colour change must disable scroll pixel reuse");
+    assert!(s_painter.upload_plan(&sp1, s_size).blit.is_none());
+    let mut s_expected = vec![0u8; (s_size.0 * s_size.1 * 4) as usize];
+    paint(&sc1, &mut Target::new(&mut s_expected, s_size.0, s_size.1), 1).unwrap();
+    assert_eq!(s_buf, s_expected, "scrolling frame with clear-colour change drifted");
 }

@@ -301,3 +301,48 @@ fn empty_and_inverted_fractional_clips_hide_layers_and_paint_zero_pixels() {
         &out[at..at + 4]
     );
 }
+
+#[test]
+fn bins_patch_tiles_matches_fresh_bins_across_adds_removes_and_edge_tiles() {
+    use super::pack_edit;
+
+    let size = (256u32, 96u32); // 4x3 = 12 tiles
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut insts = vec![
+        quad([4.0, 4.0, 16.0, 12.0], RED),     // inst 0: tile 0
+        quad([70.0, 4.0, 16.0, 12.0], BLUE),   // inst 1: tile 1
+        quad([200.0, 70.0, 20.0, 16.0], RED),  // inst 2: tile 11 (last tile)
+        quad([10.0, 40.0, 120.0, 16.0], BLUE), // inst 3: tiles 4, 5, 6
+    ];
+    let scene0 = Scene::new(&insts, &atlas, &images, size, [0.0; 4]).srgb_blend(true);
+    let mut patched = Bins::of(&scene0);
+    let mut spare = Bins::default();
+
+    // Move inst 0 from tile 0 -> tile 1 (consecutive edited tiles 0, 1), move inst 2 from last tile
+    // 11 -> tile 0, and move inst 3 from tiles 4..=6 -> tiles 5..=7.
+    insts[0].rect = [72.0, 6.0, 16.0, 12.0];
+    insts[2].rect = [8.0, 6.0, 20.0, 16.0];
+    insts[3].rect = [80.0, 40.0, 120.0, 16.0];
+    let scene1 = Scene::new(&insts, &atlas, &images, size, [0.0; 4]).srgb_blend(true);
+    let fresh = Bins::of(&scene1);
+
+    let mut edits = vec![
+        pack_edit(0, 0, false),
+        pack_edit(1, 0, true),
+        pack_edit(11, 2, false),
+        pack_edit(0, 2, true),
+        pack_edit(4, 3, false),
+        pack_edit(7, 3, true),
+    ];
+    edits.sort_unstable();
+    patched.patch_tiles(&mut spare, &edits);
+    for idx in [0usize, 2, 3] {
+        patched.bounds[idx] = super::pixel_bounds(&insts[idx], size.0 as i32, size.1 as i32);
+    }
+
+    assert_eq!(patched.bounds, fresh.bounds);
+    assert_eq!(patched.len(), fresh.len());
+    for t in 0..fresh.tile_count() {
+        assert_eq!(patched.tile(t), fresh.tile(t), "patched tile {t} diverged from fresh");
+    }
+}
