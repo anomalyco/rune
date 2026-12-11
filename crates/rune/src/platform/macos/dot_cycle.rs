@@ -14,13 +14,13 @@
 #![allow(unsafe_code)]
 
 use std::cell::Cell;
-use std::ffi::c_void;
 use std::rc::Rc;
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool};
 use objc2::{MainThreadMarker, msg_send};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::CGColor;
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString, ns_string};
 use rune_motion::NodeId;
 
@@ -170,7 +170,7 @@ unsafe fn set_layer_srgb_color(layer: &AnyObject, color: Color) {
         let ns_color: Option<Retained<AnyObject>> =
             msg_send![ns_color_cls, colorWithSRGBRed: r, green: g, blue: b, alpha: a];
         if let Some(ns_color) = ns_color {
-            let cg_color: *const c_void = msg_send![&*ns_color, CGColor];
+            let cg_color: *const CGColor = msg_send![&*ns_color, CGColor];
             let _: () = msg_send![layer, setBackgroundColor: cg_color];
         }
     }
