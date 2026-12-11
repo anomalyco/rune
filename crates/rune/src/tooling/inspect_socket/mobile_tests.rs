@@ -8,13 +8,14 @@ use serde_json::Value;
 
 use crate::el::El;
 use crate::platform::android::stack::PageStack;
-use crate::platform::android::stack::inspect::PageStackInspect;
+use crate::platform::android::stack::inspect::{AndroidIntentEndpointSlot, PageStackInspect};
 use crate::runtime::{AppDriver, Cx, Env, Runtime, RuntimeCore};
-use crate::{App, AppSpec, WindowSpec};
+use crate::{App, AppSpec, WindowOptions, WindowSpec};
 
 use super::mobile::{MobileInspectBridge, MobileInspectHost, MobileWindowSummary};
 use super::protocol::{
-    ERR_INVALID_REQUEST, ERR_PARSE, ERR_SHUTDOWN, ERR_STALE_REVISION, SUPPORTED_METHODS,
+    ERR_INPUT_DENIED, ERR_INVALID_REQUEST, ERR_PARSE, ERR_SHUTDOWN, ERR_STALE_REVISION,
+    SUPPORTED_METHODS,
 };
 use super::query::AppearancePatch;
 use super::transport::InspectServer;
@@ -614,6 +615,223 @@ fn android_page_stack_adapter_roundtrips_over_loopback_socket() {
     client.join().expect("android stack client joined");
     let mut adapter = PageStackInspect::new(&mut stack);
     bridge.shutdown_with_host(&mut adapter);
+}
+
+#[test]
+fn android_page_stack_enforces_window_options_inspect_deny_input() {
+    let wake = WakeFlag::new();
+    let wake_stack = Arc::clone(&wake);
+    let wake_bridge = Arc::clone(&wake);
+
+    let mut stack = PageStack::new(Arc::new(move || wake_stack.notify()));
+    stack.set_host_visible(true);
+    stack.set_host_focused(true);
+
+    let denied_app = App::new(AppSpec::new(
+        "ReadOnly",
+        (360.0, 640.0),
+        || CounterApp { count: 0 },
+        counter_view,
+    ))
+    .window_options(WindowOptions::default().inspect_deny_input(true));
+    let allowed_spec = WindowSpec::new(
+        "allowed",
+        AppSpec::new(
+            "Allowed",
+            (360.0, 640.0),
+            || CounterApp { count: 0 },
+            counter_view,
+        ),
+    );
+    stack.set_initial(vec![
+        WindowSpec::from_app("denied", denied_app).into(),
+        allowed_spec.into(),
+    ]);
+    {
+        let mut adapter = PageStackInspect::new(&mut stack);
+        assert!(adapter.input_denied("denied"));
+        assert!(!adapter.input_denied("allowed"));
+        assert!(
+            adapter
+                .with_rt_driver("denied", |rt, driver| {
+                    _ = rt.frame(driver, 1.0 / 60.0);
+                })
+                .is_some()
+        );
+    }
+    drop(stack.step_top_frame(1.0 / 60.0));
+
+    let ep = parse_loopback_endpoint("127.0.0.1:0").expect("ephemeral loopback");
+    let mut bridge = MobileInspectBridge::bind(
+        &ep,
+        true,
+        Arc::new(move || wake_bridge.notify()),
+        None,
+    )
+    .expect("bind bridge");
+    let addr = bridge.bound_tcp_addr().expect("bound tcp addr");
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_c = Arc::clone(&done);
+    let wake_c = Arc::clone(&wake);
+    let client = std::thread::spawn(move || {
+        let mut writer =
+            TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("connect");
+        writer.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut reader = BufReader::new(writer.try_clone().expect("clone"));
+
+        let wins = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":1,"method":"windows"}"#,
+        );
+        let list = wins["result"]["windows"].as_array().expect("windows array");
+        let denied_win = list.iter().find(|w| w["key"] == "denied").expect("denied window");
+        let allowed_win = list.iter().find(|w| w["key"] == "allowed").expect("allowed window");
+        assert_eq!(denied_win["inputDenied"], true);
+        assert_eq!(allowed_win["inputDenied"], false);
+
+        // Read-only tree remains available on the denied window.
+        let tree = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tree","params":{"window":"denied"}}"#,
+        );
+        let rev = tree["result"]["revision"].as_u64().expect("denied revision");
+        assert!(tree["result"]["tree"].to_string().contains("count:0"));
+
+        // Direct input, semantic action, and cross-window SelectWindow batches targeting the
+        // denied window are all rejected with ERR_INPUT_DENIED.
+        let denied_tap = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":3,"method":"input","params":{"window":"denied","type":"tap","key":"inc","awaitFrame":true}}"#,
+        );
+        assert_eq!(denied_tap["error"]["code"], ERR_INPUT_DENIED);
+
+        let denied_action = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            &format!(
+                r#"{{"jsonrpc":"2.0","id":4,"method":"action","params":{{"window":"denied","revision":{rev},"key":"inc","action":"click","awaitFrame":true}}}}"#
+            ),
+        );
+        assert_eq!(denied_action["error"]["code"], ERR_INPUT_DENIED);
+
+        let denied_switch = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":5,"method":"input","params":{"window":"allowed","events":[{"t":0,"window":"denied","type":"tap","key":"inc"}]}}"#,
+        );
+        assert_eq!(denied_switch["error"]["code"], ERR_INPUT_DENIED);
+
+        // Denied window state stayed untouched; allowed window still accepts input.
+        let tree_after = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tree","params":{"window":"denied"}}"#,
+        );
+        assert!(tree_after["result"]["tree"].to_string().contains("count:0"));
+
+        let allowed_tap = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":7,"method":"input","params":{"window":"allowed","type":"tap","key":"inc","awaitFrame":true}}"#,
+        );
+        assert_eq!(allowed_tap["result"]["window"], "allowed");
+        assert_eq!(allowed_tap["result"]["dispatched"], 1);
+        assert_eq!(allowed_tap["result"]["presented"], true);
+
+        let allowed_tree = send_rpc_line(
+            &mut writer,
+            &mut reader,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tree","params":{"window":"allowed"}}"#,
+        );
+        assert!(allowed_tree["result"]["tree"].to_string().contains("count:1"));
+
+        done_c.store(true, Ordering::Release);
+        wake_c.notify();
+    });
+
+    while !done.load(Ordering::Acquire) {
+        let now = crate::time::now();
+        let redraw = {
+            let mut adapter = PageStackInspect::new(&mut stack);
+            drop(bridge.drain_requests(&mut adapter, now));
+            adapter.redraw_requested
+        };
+        if redraw {
+            drop(stack.step_top_frame(1.0 / 60.0));
+        }
+        {
+            let mut adapter = PageStackInspect::new(&mut stack);
+            bridge.poll_waits(&mut adapter, crate::time::now());
+        }
+        if !done.load(Ordering::Acquire) {
+            drop(wake.wait(Duration::from_millis(20)));
+        }
+    }
+
+    client.join().expect("android inspect_deny_input client joined");
+    let mut adapter = PageStackInspect::new(&mut stack);
+    bridge.shutdown_with_host(&mut adapter);
+}
+
+#[test]
+fn android_intent_endpoint_is_consumed_once_and_cleared_on_host_destroy() {
+    let mut slot = AndroidIntentEndpointSlot::new();
+    let mut host1_intent: Option<String> = None;
+    let mut host2_intent: Option<String> = None;
+
+    // 1. Staged intent before host init is consumed once into host1 and never leaks to host2.
+    slot.stage(Some("127.0.0.1:9421".to_owned()));
+    slot.consume_into(&mut host1_intent);
+    assert_eq!(host1_intent.as_deref(), Some("127.0.0.1:9421"));
+    assert_eq!(
+        resolve_mobile_inspect_endpoint(true, None, host1_intent.as_deref(), None)
+            .expect("host1 endpoint resolves"),
+        Some(LoopbackEndpoint::Tcp(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            9421,
+        ))),
+    );
+
+    // Detach/reattach keeps host1_intent on the same host, while a second host sees nothing.
+    slot.consume_into(&mut host2_intent);
+    assert_eq!(host2_intent, None);
+    assert_eq!(
+        resolve_mobile_inspect_endpoint(true, None, host2_intent.as_deref(), None)
+            .expect("host2 stays opted out"),
+        None,
+    );
+
+    // 2. Active host assignment clears any stale staged value; host destroy clears both.
+    slot.stage(Some("127.0.0.1:9422".to_owned()));
+    slot.assign_active(&mut host1_intent, Some("localabstract:rune-test".to_owned()));
+    assert_eq!(host1_intent.as_deref(), Some("localabstract:rune-test"));
+    slot.clear_on_destroy(&mut host1_intent);
+    assert_eq!(host1_intent, None);
+
+    slot.consume_into(&mut host2_intent);
+    assert_eq!(host2_intent, None);
+
+    // 3. Staged intent abandoned before consumption is also cleared when the host is destroyed.
+    slot.stage(Some("127.0.0.1:9423".to_owned()));
+    slot.clear_on_destroy(&mut host1_intent);
+    slot.consume_into(&mut host2_intent);
+    assert_eq!(host2_intent, None);
+    assert_eq!(
+        resolve_mobile_inspect_endpoint(true, None, host2_intent.as_deref(), None)
+            .expect("subsequent host never reopens stale listener"),
+        None,
+    );
+
+    // 4. Blank strings normalize to None rather than staging an empty endpoint.
+    slot.stage(Some(String::new()));
+    slot.consume_into(&mut host2_intent);
+    assert_eq!(host2_intent, None);
+    slot.assign_active(&mut host2_intent, Some(String::new()));
+    assert_eq!(host2_intent, None);
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

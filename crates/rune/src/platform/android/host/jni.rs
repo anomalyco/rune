@@ -297,9 +297,7 @@ unsafe extern "system" fn native_surface_changed(
 }
 
 unsafe extern "system" fn native_surface_destroyed(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || {
-        let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut());
-    })
+    jni_guard((), || { let _ = dispatch(env, this, Event::SurfaceDestroyed, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_frame(env: *mut JNIEnv, this: jobject, lag_nanos: jlong) {
@@ -359,9 +357,7 @@ unsafe extern "system" fn native_display_features(
 }
 
 unsafe extern "system" fn native_dark_mode(env: *mut JNIEnv, this: jobject, dark: jboolean) {
-    jni_guard((), || {
-        let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut());
-    })
+    jni_guard((), || { let _ = dispatch(env, this, Event::DarkModeChanged(dark != JNI_FALSE), ptr::null_mut()); })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -447,6 +443,16 @@ unsafe extern "system" fn native_set_hour_cycle(env: *mut JNIEnv, this: jobject,
     })
 }
 
+fn drop_haptics_for_view(env: *mut JNIEnv, this: jobject) {
+    let haptics = HOST.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .filter(|host| !host.state.is_inactive() && host.matches_view(env, this))
+            .map(|host| host.stack.take_haptics())
+    });
+    drop(haptics);
+}
+
 unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
     jni_guard((), || { let _ = dispatch(env, this, Event::Started, ptr::null_mut()); })
 }
@@ -456,31 +462,11 @@ unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
 }
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || {
-        let haptics = HOST.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            borrow
-                .as_mut()
-                .filter(|host| !host.state.is_inactive() && host.matches_view(env, this))
-                .map(|host| host.stack.take_haptics())
-        });
-        drop(haptics);
-        dispatch(env, this, Event::Paused, ptr::null_mut());
-    })
+    jni_guard((), || { drop_haptics_for_view(env, this); dispatch(env, this, Event::Paused, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_stop(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || {
-        let haptics = HOST.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            borrow
-                .as_mut()
-                .filter(|host| !host.state.is_inactive() && host.matches_view(env, this))
-                .map(|host| host.stack.take_haptics())
-        });
-        drop(haptics);
-        dispatch(env, this, Event::Stopped, ptr::null_mut());
-    })
+    jni_guard((), || { drop_haptics_for_view(env, this); dispatch(env, this, Event::Stopped, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_back(env: *mut JNIEnv, this: jobject) -> jboolean {
@@ -564,15 +550,11 @@ unsafe extern "system" fn native_mouse_button(
 }
 
 unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
-    jni_guard((), || {
-        let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut());
-    })
+    jni_guard((), || { let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_long_press_timeout(env: *mut JNIEnv, this: jobject, timeout_ms: jint) {
-    jni_guard((), || {
-        let _ = dispatch(env, this, Event::LongPressTimeoutChanged(timeout_ms), ptr::null_mut());
-    })
+    jni_guard((), || { let _ = dispatch(env, this, Event::LongPressTimeoutChanged(timeout_ms), ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
@@ -803,7 +785,5 @@ unsafe extern "system" fn native_trim_memory(env: *mut JNIEnv, this: jobject, le
 }
 
 unsafe extern "system" fn native_destroy(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || {
-        dispatch(env, this, Event::Destroy, ptr::null_mut());
-    })
+    jni_guard((), || { dispatch(env, this, Event::Destroy, ptr::null_mut()); })
 }

@@ -277,11 +277,16 @@ impl MobileInspectBridge {
             }
         };
         let before_frame = host.presented_frame(&initial_key);
-        if host.input_denied(&initial_key) {
+        let keys: Vec<String> = host.windows().into_iter().map(|w| w.key).collect();
+        let Some(initial_idx) = keys.iter().position(|k| k == &initial_key) else {
+            Self::send_window_not_found(reply, keys, Some(&initial_key));
+            return;
+        };
+        if let Some(denied_key) = check_mobile_batch_input_denied(host, &keys, initial_idx, &events) {
             reply.send_err(
                 ERR_INPUT_DENIED,
-                format!("window {initial_key:?} denies synthetic inspector input"),
-                Some(json!({ "window": initial_key, "frame": before_frame })),
+                format!("window {denied_key:?} denies synthetic inspector input"),
+                Some(json!({ "window": denied_key, "frame": before_frame })),
             );
             return;
         }
@@ -294,11 +299,6 @@ impl MobileInspectBridge {
             );
             return;
         }
-        let keys: Vec<String> = host.windows().into_iter().map(|w| w.key).collect();
-        let Some(initial_idx) = keys.iter().position(|k| k == &initial_key) else {
-            Self::send_window_not_found(reply, keys, Some(&initial_key));
-            return;
-        };
         for key in &keys {
             if !self.per_window.iter().any(|(k, _)| k == key) {
                 self.per_window.push((key.clone(), HostInspectState::default()));
@@ -509,6 +509,33 @@ impl MobileInspectBridge {
             }));
         }
     }
+}
+
+fn check_mobile_batch_input_denied<H: MobileInspectHost>(
+    host: &H,
+    keys: &[String],
+    initial_idx: usize,
+    events: &[Ev],
+) -> Option<String> {
+    let mut cur_idx = initial_idx;
+    for ev in events {
+        match &ev.kind {
+            Kind::Mark(_) | Kind::AwaitKey { .. } => continue,
+            Kind::SelectWindow(target) => {
+                if let Some(next_idx) = keys.iter().position(|k| k == target) {
+                    cur_idx = next_idx;
+                }
+                continue;
+            }
+            _ => {
+                let key = &keys[cur_idx];
+                if host.input_denied(key) {
+                    return Some(key.clone());
+                }
+            }
+        }
+    }
+    None
 }
 
 struct MobileWindowSet<'a, H: MobileInspectHost> {

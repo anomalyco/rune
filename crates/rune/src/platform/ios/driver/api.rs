@@ -162,6 +162,8 @@ pub(in crate::platform::ios) trait IosApp {
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn inspect_key(&self) -> &str;
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_input_denied(&self) -> bool;
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn inspect_has_surface(&self) -> bool;
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64>;

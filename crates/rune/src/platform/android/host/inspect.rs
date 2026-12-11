@@ -34,7 +34,7 @@ mod active {
 
     use crate::platform::android::bridge;
     use crate::platform::android::machine::Effect;
-    use crate::platform::android::stack::inspect::PageStackInspect;
+    use crate::platform::android::stack::inspect::{AndroidIntentEndpointSlot, PageStackInspect};
     use crate::tooling::inspect_socket::mobile::MobileInspectBridge;
     use crate::tooling::inspect_socket::transport::loopback::resolve_mobile_inspect_endpoint;
 
@@ -43,7 +43,8 @@ mod active {
 
     thread_local! {
         static EXPLICIT_ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
-        static INTENT_ENDPOINT: RefCell<Option<String>> = const { RefCell::new(None) };
+        static INTENT_ENDPOINT: RefCell<AndroidIntentEndpointSlot> =
+            const { RefCell::new(AndroidIntentEndpointSlot::new()) };
     }
 
     pub(super) fn set_explicit_endpoint(endpoint: Option<String>) {
@@ -59,29 +60,36 @@ mod active {
     pub(super) fn configure_from_jni(env: *mut JNIEnv, this: jobject, endpoint: jstring) {
         // SAFETY: `env` and `endpoint` (possibly null) are valid JNI handles from `RuneView`.
         let raw = unsafe { bridge::from_jstring(env, endpoint) }.filter(|s| !s.is_empty());
-        INTENT_ENDPOINT.with(|slot| *slot.borrow_mut() = raw);
         HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
-            if let Some(host) = borrow.as_mut()
-                && !host.state.is_inactive()
-                && host.matches_view(env, this)
-            {
-                maybe_bind_host(host);
+            match borrow.as_mut() {
+                Some(host) if !host.state.is_inactive() && host.matches_view(env, this) => {
+                    INTENT_ENDPOINT
+                        .with(|ep| ep.borrow_mut().assign_active(&mut host.inspect_intent, raw));
+                    maybe_bind_host(host);
+                }
+                None => {
+                    INTENT_ENDPOINT.with(|ep| ep.borrow_mut().stage(raw));
+                }
+                Some(_) => {}
             }
         });
     }
 
     pub(super) fn maybe_bind_host(host: &mut Host) {
-        if host.inspect.is_some() || host.state.is_inactive() {
+        if host.state.is_inactive() {
+            return;
+        }
+        INTENT_ENDPOINT.with(|ep| ep.borrow_mut().consume_into(&mut host.inspect_intent));
+        if host.inspect.is_some() {
             return;
         }
         let explicit = EXPLICIT_ENDPOINT.with(|slot| slot.borrow().clone());
-        let intent = INTENT_ENDPOINT.with(|slot| slot.borrow().clone());
         let env_var = crate::env::var("RUNE_INSPECT_SOCKET");
         let resolved = resolve_mobile_inspect_endpoint(
             crate::tooling::dev_tooling_enabled(),
             explicit.as_deref(),
-            intent.as_deref(),
+            host.inspect_intent.as_deref(),
             env_var.as_deref(),
         );
         match resolved {
@@ -138,6 +146,16 @@ mod active {
             bridge.shutdown_with_host(&mut adapter);
         }
     }
+
+    pub(super) fn destroy_host(host: &mut Host) {
+        shutdown_host(host);
+        host.inspect_intent = None;
+        let _ = INTENT_ENDPOINT.try_with(|ep| {
+            if let Ok(mut slot) = ep.try_borrow_mut() {
+                slot.clear_on_destroy(&mut host.inspect_intent);
+            }
+        });
+    }
 }
 
 pub(super) fn set_explicit_endpoint(endpoint: Option<String>) {
@@ -174,6 +192,15 @@ pub(super) fn pump_host(env: *mut JNIEnv, host: &mut Host) -> bool {
 pub(super) fn shutdown_host(host: &mut Host) {
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     active::shutdown_host(host);
+    #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    {
+        _ = host;
+    }
+}
+
+pub(super) fn destroy_host(host: &mut Host) {
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    active::destroy_host(host);
     #[cfg(not(any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     {
         _ = host;

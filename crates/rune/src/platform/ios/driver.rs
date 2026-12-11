@@ -85,6 +85,8 @@ pub(super) struct BoxedApp<S: 'static> {
     pub(super) system_dark: bool,
     inspect_socket: Option<String>,
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    inspect_deny_input: bool,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     presented_frames: Arc<std::sync::atomic::AtomicU64>,
     accent: SystemAccent,
     reduced_motion: bool,
@@ -121,6 +123,8 @@ impl<S: 'static> BoxedApp<S> {
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
         let inspect_socket = app.inspect_socket.take();
+        #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+        let inspect_deny_input = app.window_options.is_inspect_input_denied();
         let (spec, state, shared, runtime_config) = app.into_parts(None);
         let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
         #[cfg(feature = "accessibility")]
@@ -157,6 +161,8 @@ impl<S: 'static> BoxedApp<S> {
             terminated: false,
             system_dark: true,
             inspect_socket,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            inspect_deny_input,
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             accent: SystemAccent::DEFAULT,
@@ -745,6 +751,8 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { if let Some(h) = &mut self.host { h.cancel_frame_captures(error); } }
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn inspect_key(&self) -> &str { self.handle.key() }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_input_denied(&self) -> bool { self.inspect_deny_input }
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     fn inspect_has_surface(&self) -> bool { self.host.as_ref().is_some_and(LayerHost::has_surface) }
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]

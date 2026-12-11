@@ -199,6 +199,8 @@ pub(super) struct Host {
     waker: Waker,
     #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
     pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    pub(super) inspect_intent: Option<String>,
     #[cfg(feature = "accessibility")]
     pub(super) a11y: crate::a11y::android::Adapter,
 }
@@ -233,6 +235,8 @@ impl Host {
             waker,
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             inspect: None,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            inspect_intent: None,
             #[cfg(feature = "accessibility")]
             a11y,
         }
@@ -399,7 +403,7 @@ impl Host {
     }
 
     fn take_bridge_for_shutdown(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
-        inspect::shutdown_host(self);
+        inspect::destroy_host(self);
         self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface {
             surface.detach_surface();
@@ -423,7 +427,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        inspect::shutdown_host(self);
+        inspect::destroy_host(self);
         #[cfg(feature = "media")]
         crate::video::android_bridge::release_all_android_players();
         self.perf_hint.on_suspend();

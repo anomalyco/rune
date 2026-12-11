@@ -205,6 +205,8 @@ pub(super) trait AndroidPage {
     fn receive_frame_captures(&mut self) -> bool;
     fn cancel_frame_captures(&mut self, error: crate::CaptureError);
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn inspect_deny_input(&self) -> bool;
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn presented_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64>;
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore>;
@@ -231,70 +233,23 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn set_exclude_from_capture(&mut self, exclude: bool) { self.exclude_from_capture = exclude; }
     fn handle(&self) -> &WindowHandle { &self.handle }
 
-    fn connect_shared(&mut self, wake: Waker) {
-        self.connect_shared_inner(wake);
-    }
-
-    fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker) {
-        self.ensure_runtime_inner(env, wake);
-    }
-
-    fn sync_env(&mut self, env: StackEnv) {
-        self.sync_env_inner(env);
-    }
-
-    fn set_color_scheme(&mut self, scheme: ColorScheme, system_dark: bool) {
-        self.set_color_scheme_inner(scheme, system_dark);
-    }
-
+    fn connect_shared(&mut self, wake: Waker) { self.connect_shared_inner(wake); }
+    fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker) { self.ensure_runtime_inner(env, wake); }
+    fn sync_env(&mut self, env: StackEnv) { self.sync_env_inner(env); }
+    fn set_color_scheme(&mut self, scheme: ColorScheme, system_dark: bool) { self.set_color_scheme_inner(scheme, system_dark); }
     #[cfg(target_os = "android")]
-    fn srgb_blend(&self) -> bool {
-        self.srgb_blend_inner()
-    }
-
-    fn announce_created(&mut self) {
-        self.announce_created_inner();
-    }
-
-    fn set_active(
-        &mut self,
-        active: bool,
-        host_visible: bool,
-        host_focused: bool,
-        env: StackEnv,
-        wake: &Waker,
-    ) {
+    fn srgb_blend(&self) -> bool { self.srgb_blend_inner() }
+    fn announce_created(&mut self) { self.announce_created_inner(); }
+    fn set_active(&mut self, active: bool, host_visible: bool, host_focused: bool, env: StackEnv, wake: &Waker) {
         self.set_active_inner(active, host_visible, host_focused, env, wake);
     }
-
-    fn set_host_visible(&mut self, visible: bool) {
-        self.set_host_visible_inner(visible);
-    }
-
-    fn set_host_focused(&mut self, focused: bool) {
-        self.set_host_focused_inner(focused);
-    }
-
-    fn mark_closed(&mut self) {
-        self.mark_closed_inner();
-    }
-
-    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests {
-        self.drain_shared_inner(env, wake)
-    }
-
-    fn has_pending_shared_windows(&self) -> bool {
-        self.has_pending_shared_windows_inner()
-    }
-
-    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> {
-        self.take_pending_shared_windows_inner()
-    }
-
-    fn take_shell_action(&mut self) -> PageShellAction {
-        self.take_shell_action_inner()
-    }
-
+    fn set_host_visible(&mut self, visible: bool) { self.set_host_visible_inner(visible); }
+    fn set_host_focused(&mut self, focused: bool) { self.set_host_focused_inner(focused); }
+    fn mark_closed(&mut self) { self.mark_closed_inner(); }
+    fn drain_shared(&mut self, env: StackEnv, wake: &Waker) -> WindowRequests { self.drain_shared_inner(env, wake) }
+    fn has_pending_shared_windows(&self) -> bool { self.has_pending_shared_windows_inner() }
+    fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec> { self.take_pending_shared_windows_inner() }
+    fn take_shell_action(&mut self) -> PageShellAction { self.take_shell_action_inner() }
     fn has_back_gesture_handler(&self) -> bool { self.has_back_gesture_handler_inner() }
 
     fn dispatch_back_gesture(
@@ -391,21 +346,10 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         }
     }
 
-    fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome {
-        self.save_state_inner()
-    }
-
-    fn apply_saved_state(&mut self, bytes: &[u8]) -> bool {
-        self.apply_saved_state_inner(bytes)
-    }
-
-    fn deliver_initial_saved_state(&mut self) -> bool {
-        self.deliver_initial_saved_state_inner()
-    }
-
-    fn clear_staged_initial_saved_state(&mut self) {
-        self.clear_staged_initial_saved_state_inner();
-    }
+    fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome { self.save_state_inner() }
+    fn apply_saved_state(&mut self, bytes: &[u8]) -> bool { self.apply_saved_state_inner(bytes) }
+    fn deliver_initial_saved_state(&mut self) -> bool { self.deliver_initial_saved_state_inner() }
+    fn clear_staged_initial_saved_state(&mut self) { self.clear_staged_initial_saved_state_inner(); }
 
     fn trim_memory(
         &mut self,
@@ -754,6 +698,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     #[cfg(target_os = "android")]
     fn receive_frame_captures(&mut self) -> bool { self.receive_frame_captures_inner() }
     fn cancel_frame_captures(&mut self, error: crate::CaptureError) { self.cancel_frame_captures_inner(error); }
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    fn inspect_deny_input(&self) -> bool { self.inspect_deny_input }
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
     fn presented_counter(&self) -> std::sync::Arc<std::sync::atomic::AtomicU64> { std::sync::Arc::clone(&self.presented_frames) }
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]

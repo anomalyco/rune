@@ -147,7 +147,7 @@ mod active {
                     .inspect_presented_counter()
                     .load(Ordering::Acquire),
                 idle: self.is_idle_inner(),
-                input_denied: false,
+                input_denied: self.app.inspect_input_denied(),
             }]
         }
 
@@ -191,6 +191,10 @@ mod active {
 
         fn is_idle(&self, key: &str) -> bool {
             key == self.app.inspect_key() && self.is_idle_inner()
+        }
+
+        fn input_denied(&self, key: &str) -> bool {
+            key == self.app.inspect_key() && self.app.inspect_input_denied()
         }
 
         fn apply_appearance(&mut self, key: &str, patch: AppearancePatch) -> bool {

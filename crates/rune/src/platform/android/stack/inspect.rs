@@ -12,6 +12,48 @@ use crate::tooling::inspect_socket::query::AppearancePatch;
 
 use super::PageStack;
 
+/// Tracks Android's thread-local `Intent` inspect endpoint (`dev.rune.INSPECT_SOCKET`) and a
+/// host's owned copy so an intent opt-in survives one host's detach/reattach across Activity
+/// configuration changes while never leaking into a subsequent host after destruction.
+#[derive(Debug, Default)]
+pub(crate) struct AndroidIntentEndpointSlot {
+    staged: Option<String>,
+}
+
+impl AndroidIntentEndpointSlot {
+    pub(crate) const fn new() -> Self {
+        Self { staged: None }
+    }
+
+    /// Records an intent endpoint staged before a host binds (ignoring blank strings).
+    pub(crate) fn stage(&mut self, raw: Option<String>) {
+        self.staged = raw.filter(|s| !s.is_empty());
+    }
+
+    /// Consumes any staged intent endpoint once into a host's owned slot.
+    pub(crate) fn consume_into(&mut self, host_endpoint: &mut Option<String>) {
+        if let Some(staged) = self.staged.take() {
+            *host_endpoint = Some(staged);
+        }
+    }
+
+    /// Assigns an intent endpoint directly to an active host and clears any staged value.
+    pub(crate) fn assign_active(
+        &mut self,
+        host_endpoint: &mut Option<String>,
+        raw: Option<String>,
+    ) {
+        self.staged = None;
+        *host_endpoint = raw.filter(|s| !s.is_empty());
+    }
+
+    /// Clears both the host's owned intent endpoint and any staged value on host destruction/drop.
+    pub(crate) fn clear_on_destroy(&mut self, host_endpoint: &mut Option<String>) {
+        self.staged = None;
+        *host_endpoint = None;
+    }
+}
+
 /// Ephemeral adapter borrowing [`PageStack`] during one Android UI-thread inspect pump.
 pub(crate) struct PageStackInspect<'a> {
     pub(crate) stack: &'a mut PageStack,
@@ -67,7 +109,7 @@ impl MobileInspectHost for PageStackInspect<'_> {
                 shown: true,
                 presented_frame: page.presented_counter().load(Ordering::Acquire),
                 idle: self.slot_is_idle(slot),
-                input_denied: false,
+                input_denied: page.inspect_deny_input(),
             });
         }
         for (slot, page_opt) in self.stack.slots.iter().enumerate() {
@@ -82,7 +124,7 @@ impl MobileInspectHost for PageStackInspect<'_> {
                 shown: false,
                 presented_frame: page.presented_counter().load(Ordering::Acquire),
                 idle: self.slot_is_idle(slot),
-                input_denied: false,
+                input_denied: page.inspect_deny_input(),
             });
         }
         out
@@ -128,6 +170,12 @@ impl MobileInspectHost for PageStackInspect<'_> {
     fn is_idle(&self, key: &str) -> bool {
         self.slot_for_key(key)
             .is_some_and(|slot| self.slot_is_idle(slot))
+    }
+
+    fn input_denied(&self, key: &str) -> bool {
+        self.slot_for_key(key)
+            .and_then(|slot| self.stack.slots.get(slot)?.as_deref())
+            .is_some_and(|page| page.inspect_deny_input())
     }
 
     fn apply_appearance(&mut self, key: &str, patch: AppearancePatch) -> bool {
