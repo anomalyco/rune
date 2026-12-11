@@ -653,3 +653,100 @@ fn container_with_children_and_cutout_circle_still_uses_isolated_layer_pass() {
         assert_eq!(px(&gpu_buf, 80, 40, 10), [255, 255, 255, 255], "gpu: parent fill outside hole stays white");
     }
 }
+
+#[test]
+fn two_hole_inline_cutout_image_inside_isolated_parent_binds_image_on_cpu_and_gpu() {
+    use rune::Pixels;
+    use rune::render::GpuResourceKind;
+
+    const W: u32 = 64;
+    const H: u32 = 48;
+    const IMAGE_RGBA: [u8; 4] = [40, 120, 230, 255];
+
+    let photo = Pixels::new();
+    photo.set(W, H, IMAGE_RGBA.repeat((W * H) as usize));
+
+    fn view(photo: &Pixels, _: &mut Cx<Pixels>) -> El {
+        // `.cache()` forces the parent into an isolated offscreen `Disposition::Render` target
+        // while its single 2-hole image child takes the inline cutout fast path (`InlineCutout::Root`
+        // absorbing an inner `InlineCutout::Child` with `Disposition::Skip`).
+        el().key("isolated-parent")
+            .size(W as f32, H as f32)
+            .cache()
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(W as f32, H as f32)
+                    .pixels(photo)
+                    .cutout_circles([([16.0, 24.0], 5.0, 6.0), ([48.0, 24.0], 5.0, 6.0)]),
+            )
+    }
+
+    let mut rt = Runtime::new(photo, view, (W as f32, H as f32), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut painter = cpu_boot::CpuPainter::new(1);
+    let scene = cpu_boot::Scene::new(&rt.instances, &rt.text.atlas, &rt.images, (W, H), [0.0; 4]);
+    let mut cpu_buf = vec![0u8; (W * H * 4) as usize];
+    let painted = painter
+        .paint(&scene, &mut cpu_boot::Target::new(&mut cpu_buf, W, H))
+        .expect("CpuPainter paints 2-hole inline cutout image inside isolated parent");
+    assert_eq!(
+        painted.report.isolated_layers, 1,
+        "only the isolated parent must allocate an isolated CPU layer"
+    );
+    assert_eq!(
+        painted.report.inline_cutout_layers, 1,
+        "the 2-hole leaf image child must take the CPU inline cutout fast path"
+    );
+
+    let verify = |rgba_at: &dyn Fn(u32, u32) -> [u8; 4], tag: &str| {
+        let center = rgba_at(32, 24);
+        assert!(
+            center.iter().zip(IMAGE_RGBA).all(|(a, b)| a.abs_diff(b) <= 1),
+            "{tag}: center between holes must sample bound image texture {IMAGE_RGBA:?}, got {center:?}"
+        );
+        assert_eq!(rgba_at(16, 24), [0, 0, 0, 0], "{tag}: first cutout hole must be transparent");
+        assert_eq!(rgba_at(48, 24), [0, 0, 0, 0], "{tag}: second cutout hole must be transparent");
+        let ring_a = rgba_at(21, 24)[3];
+        assert!(
+            ring_a > 20 && ring_a < 235,
+            "{tag}: anti-aliased cutout ring expected intermediate alpha, got {ring_a}"
+        );
+    };
+
+    verify(&|x, y| px_rgba_from_bgra(&cpu_buf, W, x, y), "cpu_boot");
+
+    if let Some(gpu) = Gpu::test_headless() {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, W, H);
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (W, H));
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut encoder, &target.view, [0.0; 4]);
+        target.copy(&mut encoder);
+        gpu.queue.submit([encoder.finish()]);
+        let gpu_buf = target.read(&gpu.device);
+
+        assert_eq!(
+            renderer.layer_encode_passes(), 1,
+            "only the isolated parent must encode an offscreen GPU layer pass"
+        );
+        assert_eq!(
+            renderer.gpu_resource_usage().count(GpuResourceKind::LayerTargetsLive), 1,
+            "only the isolated parent must allocate a live offscreen GPU layer target"
+        );
+
+        verify(&|x, y| px(&gpu_buf, W, x, y), "gpu");
+
+        for y in 0..H {
+            for x in 0..W {
+                let g = px(&gpu_buf, W, x, y);
+                let c = px_rgba_from_bgra(&cpu_buf, W, x, y);
+                assert!(
+                    g.iter().zip(c).all(|(a, b)| a.abs_diff(b) <= 2),
+                    "gpu vs cpu mismatch at ({x},{y}): gpu={g:?}, cpu={c:?}"
+                );
+            }
+        }
+    }
+}

@@ -773,7 +773,7 @@ fn draw_layer_range_binary_search_matches_linear_scan_across_nested_and_culled_r
         blur: 0.0, shader: None, mask: None, motion_blur: None, motion_blur_reach: [0.0; 2], drop_shadow: None, drop_shadow_reach: [0.0; 4],
         scroll_fade_blur: None, fade_stops: None, support: 0.0, cache: None, cached_hit: false,
         planned: Planned::Inline, turn: None, free: false, hw_bilinear: false,
-        frame: [0.0; 4], hole: [0.0; 4],
+        frame: [0.0; 4], hole: [0.0; 4], inline_cutout: cutout::InlineCutout::None,
     };
     let plan = vec![
         mk_layer(5, 40, None), mk_layer(8, 18, Some(0)), mk_layer(10, 14, Some(1)),
