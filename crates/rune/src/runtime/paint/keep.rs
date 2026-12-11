@@ -608,3 +608,6 @@ mod trim_tests;
 #[cfg(test)]
 #[path = "keep_atlas_tests.rs"]
 mod atlas_tests;
+#[cfg(test)]
+#[path = "keep_scaled_tests.rs"]
+mod scaled_tests;

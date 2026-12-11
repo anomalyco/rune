@@ -78,6 +78,9 @@ fn exported_inh_exact_eq(rt: &RuntimeCore, i: usize, o: usize) -> bool {
     if cur_cold != prev_cold {
         return false;
     }
+    if cur_cold.snap_layer != 0 && !rt.paint.pixel_snap.layer_steady(cur_cold.snap_layer) {
+        return false;
+    }
     // Also compare bit-hashed `inh_keys` so signed-zero (`-0.0` vs `+0.0`) float fields in
     // `InhCold` match bit-for-bit.
     if inh_keys(cur, cur_cold, cur.cold == 0) != inh_keys(prev, prev_cold, prev.cold == 0) {
