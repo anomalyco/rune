@@ -650,24 +650,34 @@ fn tx_window_maximized_follows_confirmed_state_across_update_poll_and_handlers()
 
 #[test]
 fn has_native_menubar_rebuilds_view_and_memos_on_change() {
-    let builds = Rc::new(Cell::new(0usize));
-    let memo_builds = Rc::new(Cell::new(0usize));
-    let b = builds.clone();
-    let mb = memo_builds.clone();
+    use std::cell::Cell;
+    use std::rc::Rc;
 
-    let view = move |_: &(), cx: &mut Cx<()>| {
-        b.set(b.get() + 1);
+    struct State {
+        builds: Rc<Cell<usize>>,
+        memo_builds: Rc<Cell<usize>>,
+    }
+
+    fn view(s: &State, cx: &mut Cx<State>) -> El {
+        s.builds.set(s.builds.get() + 1);
         let native = cx.has_native_menubar();
-        let m = mb.clone();
+        let m = s.memo_builds.clone();
         crate::col()
             .child(el().key(if native { "native-bar" } else { "fallback-bar" }).size(40.0, 20.0))
             .child(crate::memo("bar-memo", 0u64, move || {
                 m.set(m.get() + 1);
                 el().key("memo-inner").size(20.0, 10.0)
             }))
-    };
+    }
 
-    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    let builds = Rc::new(Cell::new(0usize));
+    let memo_builds = Rc::new(Cell::new(0usize));
+    let mut rt = Runtime::new(
+        State { builds: builds.clone(), memo_builds: memo_builds.clone() },
+        view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
     rt.frame(0.0);
     assert!(rt.find("fallback-bar").is_some(), "headless defaults to no native menubar");
     assert_eq!(memo_builds.get(), 1);

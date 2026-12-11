@@ -134,7 +134,7 @@ impl Host {
         // Standard OS-decorated windows get a Win32 menu bar; custom-titlebar (`App::titlebar`)
         // and borderless windows keep it unattached so Rune's custom chrome is not clobbered.
         #[cfg(target_os = "macos")]
-        self.app.rt_mut().set_has_native_menubar(true);
+        self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
         #[cfg(target_os = "windows")]
         {
             if frame.is_none() && self.titlebar.is_none() && !self.options.borderless {
@@ -142,7 +142,7 @@ impl Host {
             } else {
                 self.menus.detach_window();
             }
-            self.app.rt_mut().set_has_native_menubar(self.menus.has_attached_window());
+            self.app.rt_mut().set_has_native_menubar(self.menus.has_native_menubar());
         }
         // While still hidden and after CustomFrame/menu bar adjusted the non-client height, so both GPU
         // and CPU-first windows appear centred on their first frame with no jump.

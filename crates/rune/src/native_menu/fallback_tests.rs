@@ -73,3 +73,20 @@ fn menu_item_read_only_accessors_and_invoke_mirror_builder_metadata() {
     });
     assert_eq!(rt.state.hits, ["save", "wrap"]);
 }
+
+#[test]
+fn menu_guard_has_native_menubar_requires_live_attached_bar() {
+    let headless_app = crate::App::new(crate::AppSpec::new("MenuGuardHeadless", (200.0, 100.0), || (), |_, _| el()))
+        .menu_item(MenuItem::new("Open", |_, _| {}).id("open").menu("File"));
+    let headless = MenuGuard::attach(&headless_app.shared, true);
+    assert!(!headless.has_native_menubar(), "headless runs never report an attached native menubar");
+    drop(headless);
+
+    let live_app = crate::App::new(crate::AppSpec::new("MenuGuardLive", (200.0, 100.0), || (), |_, _| el()));
+    let live = MenuGuard::attach(&live_app.shared, false);
+    assert_eq!(
+        live.has_native_menubar(),
+        cfg!(target_os = "macos"),
+        "without an attached Win32 menu bar, only live macOS reports a native menubar",
+    );
+}
