@@ -267,7 +267,7 @@ fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
     while settle < 360 && rt.frame(1.0 / 60.0) { settle += 1; }
     assert!(settle < 360, "retreating drop_shadow must settle");
     assert!(rt.core().layer_drop_shadows().is_empty(), "settled removal drops layer");
-    assert!(rt.motion.retreating_shadows.is_empty());
+    assert!(rt.retreating_shadows_empty());
 
     // Re-adding drop_shadow fades it in from alpha 0.
     rt.update(|s, tx| { s.show_drop = true; tx.animated(); });
@@ -349,16 +349,23 @@ fn gpu_disc_silhouette_matches_gaussian_reference_and_scale_settles() {
 
     // 1. Shape check: 200x200 opaque black disc (radius 80, centred) on transparent ground,
     //    over a white 320x320 ground, with drop_shadow(0, 8, 16, black@50%).
+    struct DiscState {
+        px: Pixels,
+        w: f32,
+        h: f32,
+        ox: f32,
+        oy: f32,
+    }
     let (disc_px, disc_alpha) = make_disc_pixels(200, 80.0);
     let (w, h) = (320u32, 320u32);
     let (ox, oy) = (60.0f32, 50.0f32);
     let mut rt = Runtime::new(
-        disc_px.clone(),
-        move |px, _: &mut Cx<Pixels>| {
-            el().size(w as f32, h as f32).fill(Color::WHITE).child(
-                el().absolute(ox, oy)
+        DiscState { px: disc_px.clone(), w: w as f32, h: h as f32, ox, oy },
+        |s: &DiscState, _: &mut Cx<DiscState>| {
+            el().size(s.w, s.h).fill(Color::WHITE).child(
+                el().absolute(s.ox, s.oy)
                     .size(200.0, 200.0)
-                    .pixels(px)
+                    .pixels(&s.px)
                     .drop_shadow(0.0, 8.0, 16.0, Color::BLACK.alpha(0.5)),
             )
         },
