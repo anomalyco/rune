@@ -386,6 +386,17 @@ impl<S: 'static> App<S> {
         }
     }
 
+    /// Creates an [`App`] from `spec`, building the first state with `init` instead of
+    /// [`AppSpec::init`].
+    ///
+    /// Unlike [`AppSpec::init`] (`fn() -> S`), `init` may capture and move non-`Copy` handles
+    /// created before `App::run` (such as channels, observers, or frame gates) into `S` without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    /// Equivalent to `App::new(spec).init(init)`.
+    pub fn new_with(spec: AppSpec<S>, init: impl FnOnce() -> S + 'static) -> Self {
+        Self::new(spec).init(init)
+    }
+
     /// Adds a transparent overlay with its own state, hidden until `OverlayHandle::show`.
     /// Bare specs preserve primary-display edge placement and never request key focus;
     /// `OverlaySpec::options` selects displays, placement and native input policy.

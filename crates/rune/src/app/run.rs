@@ -3,11 +3,23 @@
 use super::*;
 
 impl<S: 'static> App<S> {
-    /// Build the first state with `f` instead of `AppSpec::init`, so it can capture what the
-    /// host already made (a channel, a handle to its runtime). Scenes still apply on top.
+    /// Build the first state with `f` instead of [`AppSpec::init`], so it can capture and move
+    /// handles the host already made (such as a channel, observer, or [`AppHandle`]) without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// See also [`App::new_with`], [`App::with_state`], [`AppSpec::without_init`], and
+    /// [`AppSpec::with_init`].
     pub fn init(mut self, f: impl FnOnce() -> S + 'static) -> Self {
         self.init = Some(Box::new(f));
         self
+    }
+
+    /// Seed the app with an already-constructed initial `state` instead of calling
+    /// [`AppSpec::init`]. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// Equivalent to `self.init(move || state)`.
+    pub fn with_state(self, state: S) -> Self {
+        self.init(move || state)
     }
 
     /// Read Rune's flags from `argv` (without the program name) instead of the process's

@@ -19,6 +19,14 @@ pub struct AppSpec<S: 'static> {
     pub size: (f32, f32),
     /// The smallest window the user can resize to, in points (None: 420×400).
     pub min_size: Option<(f32, f32)>,
+    /// Stateless initial-state constructor.
+    ///
+    /// Use [`AppSpec::with_init`], [`AppSpec::with_state`],
+    /// [`App::new_with`](crate::App::new_with), [`App::init`](crate::App::init), or
+    /// [`App::with_state`](crate::App::with_state) when initial state must capture pre-launch
+    /// handles (such as channels, observers, or [`AppHandle`](crate::AppHandle)s) without
+    /// thread-local globals; pair with [`AppSpec::without_init`] when `S` has no stateless
+    /// constructor.
     pub init: fn() -> S,
     pub view: fn(&S, &mut Cx<S>) -> El,
     /// Named states for snapshots: each modifies the initial state.
@@ -68,6 +76,44 @@ impl<S: 'static> AppSpec<S> {
             on_key: None,
         }
     }
+
+    /// Like [`Self::new`], for state types initialized via a capturing closure or pre-built value
+    /// ([`Self::with_init`], [`Self::with_state`], [`App::new_with`](crate::App::new_with),
+    /// [`App::init`](crate::App::init), or [`App::with_state`](crate::App::with_state)) rather
+    /// than a stateless `fn() -> S`.
+    ///
+    /// Launching the resulting spec without supplying an initializer panics with guidance pointing
+    /// to those methods.
+    pub fn without_init(title: &'static str, size: (f32, f32), view: fn(&S, &mut Cx<S>) -> El) -> Self {
+        Self::new(title, size, missing_spec_init::<S>, view)
+    }
+
+    /// Converts this spec into an [`App`](crate::App) whose initial state is built by `init`
+    /// instead of [`Self::init`], allowing callers to move pre-launch handles into `S` without
+    /// thread-local globals. Scenes (`--scene`) and saved-state restoration still apply on top.
+    ///
+    /// Equivalent to [`App::new_with(self, init)`](crate::App::new_with).
+    pub fn with_init(self, init: impl FnOnce() -> S + 'static) -> crate::App<S> {
+        crate::App::new_with(self, init)
+    }
+
+    /// Converts this spec into an [`App`](crate::App) seeded with an already-constructed `state`
+    /// instead of calling [`Self::init`]. Scenes (`--scene`) and saved-state restoration still
+    /// apply on top.
+    ///
+    /// Equivalent to `App::new(self).with_state(state)`.
+    pub fn with_state(self, state: S) -> crate::App<S> {
+        crate::App::new(self).with_state(state)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn missing_spec_init<S>() -> S {
+    panic!(
+        "AppSpec::without_init requires a state initializer: supply one with \
+         AppSpec::with_init, AppSpec::with_state, App::new_with, App::init, or App::with_state"
+    );
 }
 
 type TreeHook = std::sync::Arc<dyn Fn(&mut Value) + Send + Sync>;
