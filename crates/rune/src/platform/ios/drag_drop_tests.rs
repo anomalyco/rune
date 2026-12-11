@@ -179,25 +179,230 @@ fn dropped_url_sanitization_rejects_unsafe_schemes_and_oversized_payloads() {
     assert_eq!(sanitize_dropped_url("https://"), None);
 
     // Byte decoding strips trailing NULs and rejects oversized URLs.
+    let mut budget = MAX_DROP_TOTAL_BYTES;
     assert_eq!(
-        decode_dropped_url_bytes(b"https://rune.dev/docs\0\0").as_deref(),
+        decode_dropped_url_bytes_capped(b"https://rune.dev/docs\0\0", &mut budget).as_deref(),
         Some("https://rune.dev/docs")
     );
-    assert_eq!(decode_dropped_url_bytes(b"javascript:alert(1)"), None);
+    assert_eq!(budget, MAX_DROP_TOTAL_BYTES - 21);
+    assert_eq!(
+        decode_dropped_url_bytes_capped(b"javascript:alert(1)", &mut budget),
+        None
+    );
+    assert_eq!(budget, MAX_DROP_TOTAL_BYTES - 21);
     let huge_url = format!("https://example.com/{}", "a".repeat(20_000));
-    assert_eq!(decode_dropped_url_bytes(huge_url.as_bytes()), None);
+    assert_eq!(
+        decode_dropped_url_bytes_capped(huge_url.as_bytes(), &mut budget),
+        None
+    );
+    assert_eq!(budget, MAX_DROP_TOTAL_BYTES - 21);
 }
 
 #[test]
 fn dropped_text_decoding_enforces_byte_cap() {
+    let mut budget = MAX_DROP_TOTAL_BYTES;
     assert_eq!(
-        decode_dropped_text_bytes(b"hello world\0").as_deref(),
+        decode_dropped_text_bytes_capped(b"hello world\0", &mut budget).as_deref(),
         Some("hello world")
     );
-    assert_eq!(decode_dropped_text_bytes(b""), None);
-    assert_eq!(decode_dropped_text_bytes(b"\0\0"), None);
+    assert_eq!(budget, MAX_DROP_TOTAL_BYTES - 11);
+    assert_eq!(decode_dropped_text_bytes_capped(b"", &mut budget), None);
+    assert_eq!(decode_dropped_text_bytes_capped(b"\0\0", &mut budget), None);
     let oversized = vec![b'x'; MAX_DROP_TEXT_BYTES + 1];
-    assert_eq!(decode_dropped_text_bytes(&oversized), None);
+    assert_eq!(decode_dropped_text_bytes_capped(&oversized, &mut budget), None);
+    assert_eq!(budget, MAX_DROP_TOTAL_BYTES - 11);
+}
+
+#[test]
+fn subtype_uti_conformance_matches_across_can_handle_hover_and_drop() {
+    // 1. Built-in subtype UTIs (text, image, url, media/archive) match consistently across
+    //    canHandleSession, sessionDidUpdate (hover), and performDrop classification.
+    assert!(can_handle_session_utis(&["public.utf16-plain-text"], true, false, false));
+    assert_eq!(
+        plan_drop_session(&[(&["public.utf16-plain-text"], None)]),
+        DropSessionKind::Text
+    );
+    assert_eq!(
+        classify_provider_utis(&["public.utf16-plain-text"], None),
+        Some(DropItemPlan {
+            kind: DropItemKind::Text {
+                type_id: UTI_PLAIN_TEXT.to_owned(),
+            },
+            suggested_name: None,
+        })
+    );
+
+    assert!(can_handle_session_utis(&["public.camera-raw-image"], true, false, false));
+    assert_eq!(
+        plan_drop_session(&[(&["public.camera-raw-image"], Some("shot.dng"))]),
+        DropSessionKind::Files(vec![PathBuf::from("shot.dng")])
+    );
+    assert_eq!(
+        classify_provider_utis(&["public.camera-raw-image"], Some("shot.dng")),
+        Some(DropItemPlan {
+            kind: DropItemKind::Image {
+                type_id: UTI_IMAGE.to_owned(),
+                ext: "png",
+            },
+            suggested_name: Some("shot.dng".to_owned()),
+        })
+    );
+
+    assert!(can_handle_session_utis(
+        &["com.apple.web-internet-location"],
+        true,
+        false,
+        false
+    ));
+    assert_eq!(
+        plan_drop_session(&[(&["com.apple.web-internet-location"], None)]),
+        DropSessionKind::Text
+    );
+    assert_eq!(
+        classify_provider_utis(&["com.apple.web-internet-location"], None),
+        Some(DropItemPlan {
+            kind: DropItemKind::Url,
+            suggested_name: None,
+        })
+    );
+
+    // 2. Dynamic / custom app-defined subtype UTIs resolved via NSItemProvider conformance.
+    let custom_text = classify_provider_with_conformance(
+        &["com.example.custom-note"],
+        None,
+        |uti| uti == UTI_PLAIN_TEXT || uti == UTI_TEXT,
+    )
+    .expect("custom plain-text subtype must classify");
+    assert_eq!(
+        custom_text.kind,
+        DropItemKind::Text {
+            type_id: UTI_PLAIN_TEXT.to_owned(),
+        }
+    );
+    assert!(can_handle_session(true, true, false, false));
+    assert_eq!(
+        plan_drop_session_from_plans([custom_text]),
+        DropSessionKind::Text
+    );
+
+    let custom_image = classify_provider_with_conformance(
+        &["com.example.custom-raster"],
+        Some("sketch"),
+        |uti| uti == UTI_IMAGE,
+    )
+    .expect("custom image subtype must classify");
+    assert_eq!(
+        custom_image.kind,
+        DropItemKind::Image {
+            type_id: UTI_IMAGE.to_owned(),
+            ext: "png",
+        }
+    );
+    assert_eq!(
+        plan_drop_session_from_plans([custom_image]),
+        DropSessionKind::Files(vec![PathBuf::from("sketch.png")])
+    );
+
+    let custom_url = classify_provider_with_conformance(
+        &["com.example.custom-link"],
+        None,
+        |uti| uti == UTI_URL,
+    )
+    .expect("custom URL subtype must classify");
+    assert_eq!(custom_url.kind, DropItemKind::Url);
+    assert_eq!(
+        plan_drop_session_from_plans([custom_url]),
+        DropSessionKind::Text
+    );
+
+    let unknown = classify_provider_with_conformance(
+        &["com.example.opaque-blob"],
+        None,
+        |_| false,
+    );
+    assert_eq!(unknown, None);
+    assert!(!can_handle_session(false, true, false, false));
+    assert_eq!(
+        plan_drop_session_from_plans(std::iter::empty()),
+        DropSessionKind::Unsupported
+    );
+}
+
+#[test]
+fn shared_drop_budget_counts_files_images_urls_and_text_together() {
+    assert_eq!(MAX_DROP_TOTAL_BYTES, 256 * 1024 * 1024);
+
+    let dir = create_drop_temp_dir().expect("create temp drop dir");
+    let src_file = dir.join("source.bin");
+    std::fs::write(&src_file, [0x42u8; 20]).expect("write source file");
+
+    let mut budget = 64u64;
+
+    // 1. Staged file consumes 20 bytes (44 left).
+    let staged_file = stage_dropped_file_capped(&src_file, &dir, "doc.bin", 1024, &mut budget)
+        .expect("stage file within shared budget");
+    assert!(staged_file.exists());
+    assert_eq!(budget, 44);
+
+    // 2. Staged image consumes 10 bytes (34 left).
+    let staged_img = stage_dropped_bytes_capped(&[1u8; 10], &dir, "pic.png", 1024, &mut budget)
+        .expect("stage image within shared budget");
+    assert!(staged_img.exists());
+    assert_eq!(budget, 34);
+
+    // 3. Dropped URL consumes 18 bytes (16 left).
+    let url = decode_dropped_url_bytes_capped(b"https://rune.dev/a", &mut budget)
+        .expect("decode URL within shared budget");
+    assert_eq!(url, "https://rune.dev/a");
+    assert_eq!(budget, 16);
+
+    // 4. Invalid URL does not consume budget.
+    assert_eq!(
+        decode_dropped_url_bytes_capped(b"javascript:alert(1)", &mut budget),
+        None
+    );
+    assert_eq!(budget, 16);
+
+    // 5. Text exceeding remaining budget is rejected without consuming budget.
+    assert_eq!(
+        decode_dropped_text_bytes_capped(&[b't'; 17], &mut budget),
+        None
+    );
+    assert_eq!(budget, 16);
+
+    // 6. Text fitting remaining budget succeeds and exhausts budget to 0.
+    let text = decode_dropped_text_bytes_capped(&[b't'; 16], &mut budget)
+        .expect("decode text fitting remaining budget");
+    assert_eq!(text.len(), 16);
+    assert_eq!(budget, 0);
+
+    // 7. Once exhausted by text/URL + files/images, all payload kinds are rejected.
+    assert_eq!(
+        decode_dropped_url_bytes_capped(b"https://a.co", &mut budget),
+        None
+    );
+    assert_eq!(decode_dropped_text_bytes_capped(b"x", &mut budget), None);
+    let img_err = stage_dropped_bytes_capped(&[9u8; 4], &dir, "over.png", 1024, &mut budget)
+        .expect_err("image must fail when budget is exhausted");
+    assert_eq!(img_err.kind(), std::io::ErrorKind::InvalidData);
+    let file_err = stage_dropped_file_capped(&src_file, &dir, "over.bin", 1024, &mut budget)
+        .expect_err("file must fail when budget is exhausted");
+    assert_eq!(file_err.kind(), std::io::ErrorKind::InvalidData);
+
+    // 8. Lossy UTF-8 expansion is charged against budget so decoded bytes cannot overrun cap.
+    let mut small_budget = 4u64;
+    assert_eq!(
+        decode_dropped_text_bytes_capped(&[0xFF, 0xFF], &mut small_budget),
+        None
+    );
+    assert_eq!(small_budget, 4);
+    let mut exact_budget = 6u64;
+    let decoded = decode_dropped_text_bytes_capped(&[0xFF, 0xFF], &mut exact_budget)
+        .expect("lossy replacement chars fit in 6 bytes");
+    assert_eq!(decoded.len(), 6);
+    assert_eq!(exact_budget, 0);
+
+    drop(std::fs::remove_dir_all(&dir));
 }
 
 #[test]

@@ -16,8 +16,8 @@ use rune_transfer::clipboard::uri_list;
 use rune_transfer::drag_out::{DragItem, DragOperation, DragOperations, DragOutcome};
 
 pub(crate) use staging::{
-    LoadedDropItem, assemble_loaded_drop, create_drop_temp_dir, decode_dropped_text_bytes,
-    decode_dropped_url_bytes, sanitize_drop_file_name, sanitize_leaf_name,
+    LoadedDropItem, assemble_loaded_drop, create_drop_temp_dir, decode_dropped_text_bytes_capped,
+    decode_dropped_url_bytes_capped, sanitize_drop_file_name, sanitize_leaf_name,
     stage_dropped_bytes_capped, stage_dropped_file_capped,
 };
 #[cfg(test)]
@@ -44,23 +44,6 @@ pub(crate) const UTI_GIF: &str = "com.compuserve.gif";
 pub(crate) const UTI_WEBP: &str = "org.webmproject.webp";
 pub(crate) const UTI_TIFF: &str = "public.tiff";
 pub(crate) const UTI_DATA: &str = "public.data";
-
-/// Top-level UTIs checked by `dropInteraction:canHandleSession:` via
-/// `hasItemsConformingToTypeIdentifiers:`.
-pub(crate) const CAN_HANDLE_UTIS: &[&str] = &[
-    UTI_UTF8_PLAIN_TEXT,
-    UTI_PLAIN_TEXT,
-    UTI_TEXT,
-    UTI_URL,
-    UTI_FILE_URL,
-    UTI_IMAGE,
-    "com.adobe.pdf",
-    "public.movie",
-    "public.audio",
-    "public.archive",
-    "public.json",
-    "public.comma-separated-values-text",
-];
 
 /// Maximum number of `UIDragItem` entries accepted from a single system drop session.
 pub(crate) const MAX_DROP_ITEMS: usize = 64;
@@ -267,20 +250,139 @@ pub(crate) fn uti_for_mime(mime: &str) -> Option<&'static str> {
     None
 }
 
-/// Classifies one `NSItemProvider`'s registered type identifiers into a concrete [`DropItemPlan`].
-pub(crate) fn classify_provider_utis(
+/// Returns `true` when `uti` equals `ancestor` or is a well-known Apple UTI subtype of
+/// `ancestor`.
+pub(crate) fn uti_conforms_to(uti: &str, ancestor: &str) -> bool {
+    if uti == ancestor {
+        return true;
+    }
+    match ancestor {
+        UTI_IMAGE => {
+            IMAGE_UTIS.iter().any(|&(u, _)| u == uti)
+                || matches!(
+                    uti,
+                    "public.camera-raw-image"
+                        | "com.adobe.photoshop-image"
+                        | "com.apple.icns"
+                        | "com.microsoft.ico"
+                        | "com.canon.cr2-raw-image"
+                        | "com.nikon.raw-image"
+                        | "com.adobe.raw-image"
+                        | "com.apple.pict"
+                        | "public.jpeg-2000"
+                        | "public.radiance"
+                        | "public.openexr-image"
+                )
+        }
+        UTI_URL => matches!(uti, UTI_FILE_URL | "com.apple.web-internet-location"),
+        UTI_PLAIN_TEXT => matches!(
+            uti,
+            UTI_UTF8_PLAIN_TEXT
+                | "public.utf16-plain-text"
+                | "public.utf16-external-plain-text"
+                | "public.source-code"
+                | "public.c-source"
+                | "public.c-header"
+                | "public.c-plus-plus-source"
+                | "public.swift-source"
+                | "public.objective-c-source"
+                | "public.shell-script"
+                | "public.python-script"
+                | "public.javascript-source"
+                | "public.yaml"
+                | "public.css"
+                | "public.tab-separated-values-text"
+                | "public.utf8-tab-separated-values-text"
+                | "public.comma-separated-values-text"
+                | "net.daringfireball.markdown"
+        ),
+        UTI_TEXT => {
+            uti == UTI_PLAIN_TEXT
+                || uti_conforms_to(uti, UTI_PLAIN_TEXT)
+                || matches!(
+                    uti,
+                    "public.html"
+                        | "public.xml"
+                        | "public.rtf"
+                        | "public.json"
+                        | "com.apple.flat-rtfd"
+                        | "com.apple.rtfd"
+                )
+        }
+        "public.movie" => matches!(
+            uti,
+            "public.mpeg-4"
+                | "com.apple.quicktime-movie"
+                | "public.mpeg"
+                | "public.avi"
+                | "com.apple.m4v-video"
+                | "public.mpeg-2-video"
+                | "public.mpeg-2-transport-stream"
+        ),
+        "public.audio" => matches!(
+            uti,
+            "public.mp3"
+                | "public.mpeg-4-audio"
+                | "com.microsoft.waveform-audio"
+                | "public.aiff-audio"
+                | "public.aifc-audio"
+                | "org.xiph.flac"
+                | "public.ac3-audio"
+                | "com.apple.coreaudio-format"
+        ),
+        "public.archive" => matches!(
+            uti,
+            "public.zip-archive"
+                | "org.gnu.gnu-zip-archive"
+                | "public.tar-archive"
+                | "public.bzip2-archive"
+                | "org.7-zip.7-zip-archive"
+                | "com.apple.bom-compressed-cpio"
+        ),
+        _ => false,
+    }
+}
+
+/// Classifies one `NSItemProvider` using its registered type identifiers and a UTI conformance
+/// predicate (on iOS: `NSItemProvider.hasItemConformingToTypeIdentifier:`).
+///
+/// Using the same conformance-aware classifier across `canHandleSession:`, `sessionDidUpdate:`
+/// (hover), and `performDrop:` keeps subtype UTIs (such as subtypes conforming to
+/// `public.plain-text`, `public.image`, or `public.url`) consistent across all three phases.
+pub(crate) fn classify_provider_with_conformance(
     utis: &[&str],
     suggested_name: Option<&str>,
+    conforms: impl Fn(&str) -> bool,
 ) -> Option<DropItemPlan> {
     let suggested = suggested_name
         .map(sanitize_leaf_name)
         .filter(|s| !s.is_empty());
-    let has = |needle: &str| utis.contains(&needle);
+    let has_exact = |needle: &str| utis.contains(&needle);
+    let matches = |needle: &str| {
+        has_exact(needle)
+            || utis.iter().any(|&uti| uti_conforms_to(uti, needle))
+            || conforms(needle)
+    };
 
-    let concrete_image = IMAGE_UTIS.iter().find(|&&(uti, _)| has(uti)).copied();
-    let concrete_doc = DOCUMENT_FILE_UTIS.iter().find(|&&(uti, _)| has(uti)).copied();
+    let exact_image = IMAGE_UTIS.iter().find(|&&(uti, _)| has_exact(uti)).copied();
+    let is_image = exact_image.is_some() || matches(UTI_IMAGE);
+    let concrete_image = exact_image.or_else(|| {
+        is_image
+            .then(|| IMAGE_UTIS.iter().find(|&&(uti, _)| conforms(uti)).copied())
+            .flatten()
+    });
+    let concrete_doc = DOCUMENT_FILE_UTIS
+        .iter()
+        .find(|&&(uti, _)| has_exact(uti))
+        .copied()
+        .or_else(|| {
+            DOCUMENT_FILE_UTIS
+                .iter()
+                .find(|&&(uti, _)| matches(uti))
+                .copied()
+        });
 
-    if has(UTI_FILE_URL) {
+    if matches(UTI_FILE_URL) {
         let (type_id, ext) = if let Some((uti, ext)) = concrete_image {
             (uti.to_owned(), Some(ext))
         } else if let Some((uti, ext)) = concrete_doc {
@@ -305,7 +407,7 @@ pub(crate) fn classify_provider_utis(
             suggested_name: suggested,
         });
     }
-    if has(UTI_IMAGE) {
+    if is_image {
         return Some(DropItemPlan {
             kind: DropItemKind::Image { type_id: UTI_IMAGE.to_owned(), ext: "png" },
             suggested_name: suggested,
@@ -317,14 +419,14 @@ pub(crate) fn classify_provider_utis(
             suggested_name: suggested,
         });
     }
-    if has(UTI_URL) {
+    if matches(UTI_URL) {
         return Some(DropItemPlan {
             kind: DropItemKind::Url,
             suggested_name: suggested,
         });
     }
     for text_uti in [UTI_UTF8_PLAIN_TEXT, UTI_PLAIN_TEXT, UTI_TEXT] {
-        if has(text_uti) {
+        if matches(text_uti) {
             return Some(DropItemPlan {
                 kind: DropItemKind::Text { type_id: text_uti.to_owned() },
                 suggested_name: suggested,
@@ -334,27 +436,51 @@ pub(crate) fn classify_provider_utis(
     None
 }
 
+/// Classifies one `NSItemProvider`'s registered type identifiers using pure-Rust UTI conformance
+/// rules.
+#[cfg(test)]
+pub(crate) fn classify_provider_utis(
+    utis: &[&str],
+    suggested_name: Option<&str>,
+) -> Option<DropItemPlan> {
+    classify_provider_with_conformance(utis, suggested_name, |_| false)
+}
+
+/// Decides whether `dropInteraction:canHandleSession:` should accept a session given whether at
+/// least one item classified as supported, drop target presence, and local-drag policy.
+pub(crate) fn can_handle_session(
+    has_supported_item: bool,
+    has_drop_targets: bool,
+    is_local_session: bool,
+    local_within_app: bool,
+) -> bool {
+    has_supported_item && has_drop_targets && (!is_local_session || local_within_app)
+}
+
 /// Decides whether `dropInteraction:canHandleSession:` should accept a session carrying `utis`.
+#[cfg(test)]
 pub(crate) fn can_handle_session_utis(
     utis: &[&str],
     has_drop_targets: bool,
     is_local_session: bool,
     local_within_app: bool,
 ) -> bool {
-    if !has_drop_targets || (is_local_session && !local_within_app) {
-        return false;
-    }
-    classify_provider_utis(utis, None).is_some()
+    can_handle_session(
+        classify_provider_utis(utis, None).is_some(),
+        has_drop_targets,
+        is_local_session,
+        local_within_app,
+    )
 }
 
-/// Summarizes a `UIDropSession`'s items into a [`DropSessionKind`] for hover targeting.
-pub(crate) fn plan_drop_session(items: &[(&[&str], Option<&str>)]) -> DropSessionKind {
+/// Summarizes pre-classified [`DropItemPlan`] items into a [`DropSessionKind`] for hover
+/// targeting, enforcing [`MAX_DROP_ITEMS`].
+pub(crate) fn plan_drop_session_from_plans(
+    plans: impl IntoIterator<Item = DropItemPlan>,
+) -> DropSessionKind {
     let mut paths = Vec::new();
     let mut has_text = false;
-    for &(utis, suggested) in items.iter().take(MAX_DROP_ITEMS) {
-        let Some(plan) = classify_provider_utis(utis, suggested) else {
-            continue;
-        };
+    for plan in plans.into_iter().take(MAX_DROP_ITEMS) {
         if let Some(path) = plan.hover_path() {
             paths.push(path);
         } else {
@@ -367,6 +493,17 @@ pub(crate) fn plan_drop_session(items: &[(&[&str], Option<&str>)]) -> DropSessio
         (false, false) => DropSessionKind::Files(paths),
         (false, true) => DropSessionKind::FilesAndText(paths),
     }
+}
+
+/// Summarizes a `UIDropSession`'s items into a [`DropSessionKind`] for hover targeting.
+#[cfg(test)]
+pub(crate) fn plan_drop_session(items: &[(&[&str], Option<&str>)]) -> DropSessionKind {
+    plan_drop_session_from_plans(
+        items
+            .iter()
+            .take(MAX_DROP_ITEMS)
+            .filter_map(|&(utis, suggested)| classify_provider_utis(utis, suggested)),
+    )
 }
 
 /// Maps `UIDropSession.allowsMoveOperation` to Rune's [`DragOperations`] mask.

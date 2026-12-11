@@ -24,32 +24,55 @@ pub(crate) fn sanitize_dropped_url(raw: &str) -> Option<String> {
     uri_list::sanitize_url(raw).map(str::to_owned)
 }
 
-/// Decodes raw `public.url` bytes from `NSItemProvider` (enforcing [`MAX_URL_BYTES`]) and
-/// sanitizes the resulting URL.
-pub(crate) fn decode_dropped_url_bytes(mut bytes: &[u8]) -> Option<String> {
+/// Decodes raw `public.url` bytes from `NSItemProvider`, enforcing [`MAX_URL_BYTES`] and the
+/// shared drop batch `*remaining_budget`, and sanitizes the resulting URL.
+pub(crate) fn decode_dropped_url_bytes_capped(
+    mut bytes: &[u8],
+    remaining_budget: &mut u64,
+) -> Option<String> {
     while bytes.last() == Some(&0) {
         bytes = &bytes[..bytes.len() - 1];
     }
-    if bytes.is_empty() || bytes.len() > MAX_URL_BYTES {
+    let raw_len = bytes.len() as u64;
+    if bytes.is_empty() || bytes.len() > MAX_URL_BYTES || raw_len > *remaining_budget {
         return None;
     }
     let text = std::str::from_utf8(bytes).ok()?;
-    sanitize_dropped_url(text)
+    let clean = sanitize_dropped_url(text)?;
+    let charged = raw_len.max(clean.len() as u64);
+    if charged > *remaining_budget {
+        return None;
+    }
+    *remaining_budget = remaining_budget.saturating_sub(charged);
+    Some(clean)
 }
 
-/// Decodes raw plain-text bytes from `NSItemProvider` enforcing [`MAX_DROP_TEXT_BYTES`].
-pub(crate) fn decode_dropped_text_bytes(mut bytes: &[u8]) -> Option<String> {
+/// Decodes raw plain-text bytes from `NSItemProvider`, enforcing [`MAX_DROP_TEXT_BYTES`] and the
+/// shared drop batch `*remaining_budget`.
+pub(crate) fn decode_dropped_text_bytes_capped(
+    mut bytes: &[u8],
+    remaining_budget: &mut u64,
+) -> Option<String> {
     while bytes.last() == Some(&0) {
         bytes = &bytes[..bytes.len() - 1];
     }
-    if bytes.is_empty() || bytes.len() > MAX_DROP_TEXT_BYTES {
+    let raw_len = bytes.len() as u64;
+    if bytes.is_empty() || bytes.len() > MAX_DROP_TEXT_BYTES || raw_len > *remaining_budget {
         return None;
     }
     let text = match std::str::from_utf8(bytes) {
         Ok(s) => s.to_owned(),
         Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     };
-    (!text.is_empty()).then_some(text)
+    if text.is_empty() {
+        return None;
+    }
+    let charged = raw_len.max(text.len() as u64);
+    if charged > *remaining_budget {
+        return None;
+    }
+    *remaining_budget = remaining_budget.saturating_sub(charged);
+    Some(text)
 }
 
 /// Strips directory segments, path separators, colons, control characters, and leading dots to
@@ -159,9 +182,9 @@ fn free_file_path(dir: &Path, file_name: &str) -> PathBuf {
     for n in 2u64..10_000 {
         candidate.clear();
         if let Some(ext) = ext {
-            drop(write!(candidate, "{stem}-{n}.{ext}"));
+            _ = write!(candidate, "{stem}-{n}.{ext}");
         } else {
-            drop(write!(candidate, "{stem}-{n}"));
+            _ = write!(candidate, "{stem}-{n}");
         }
         let path = dir.join(&candidate);
         if !path.exists() {

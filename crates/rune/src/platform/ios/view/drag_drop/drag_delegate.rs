@@ -45,7 +45,7 @@ fn drag_delegate_class() -> &'static AnyClass {
     rune_subclass(&CLASS, c"RuneIosDragDelegate", c"NSObject", |builder| {
         builder.add_ivar::<*mut c_void>(DRAG_DELEGATE_IVAR);
         if let Some(proto) = AnyProtocol::get(c"UIDragInteractionDelegate") {
-            drop(builder.add_protocol(proto));
+            _ = builder.add_protocol(proto);
         }
         // SAFETY: method encodings and signatures match `UIDragInteractionDelegate` ABI.
         unsafe {

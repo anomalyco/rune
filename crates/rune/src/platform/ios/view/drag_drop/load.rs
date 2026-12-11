@@ -124,6 +124,16 @@ impl DropBatch {
         )
     }
 
+    fn decode_url_bytes(&self, bytes: &[u8]) -> Option<String> {
+        let mut budget = self.remaining_budget.lock().unwrap_or_else(|e| e.into_inner());
+        drag_drop::decode_dropped_url_bytes_capped(bytes, &mut budget)
+    }
+
+    fn decode_text_bytes(&self, bytes: &[u8]) -> Option<String> {
+        let mut budget = self.remaining_budget.lock().unwrap_or_else(|e| e.into_inner());
+        drag_drop::decode_dropped_text_bytes_capped(bytes, &mut budget)
+    }
+
     fn complete(self: &Arc<Self>, index: usize, item: Option<LoadedDropItem>) {
         if self.is_cancelled() {
             return;
@@ -272,14 +282,7 @@ pub(super) unsafe fn start_drop_batch(
         let Some(provider) = provider else {
             continue;
         };
-        let registered: Vec<String> = provider
-            .registeredTypeIdentifiers()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let uti_refs: Vec<&str> = registered.iter().map(String::as_str).collect();
-        let suggested = provider.suggestedName().map(|s| s.to_string());
-        if let Some(plan) = drag_drop::classify_provider_utis(&uti_refs, suggested.as_deref()) {
+        if let Some(plan) = super::classify_item_provider(&provider) {
             work.push((provider, plan));
         }
     }
@@ -429,7 +432,8 @@ pub(super) unsafe fn start_drop_batch(
                                         error,
                                         rune_transfer::clipboard::uri_list::MAX_URL_BYTES,
                                         |bytes| {
-                                            drag_drop::decode_dropped_url_bytes(bytes)
+                                            batch_ref
+                                                .decode_url_bytes(bytes)
                                                 .map(LoadedDropItem::Text)
                                         },
                                     )
@@ -465,7 +469,8 @@ pub(super) unsafe fn start_drop_batch(
                                         error,
                                         drag_drop::MAX_DROP_TEXT_BYTES,
                                         |bytes| {
-                                            drag_drop::decode_dropped_text_bytes(bytes)
+                                            batch_ref
+                                                .decode_text_bytes(bytes)
                                                 .map(LoadedDropItem::Text)
                                         },
                                     )

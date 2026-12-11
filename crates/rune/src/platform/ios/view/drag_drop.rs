@@ -102,7 +102,7 @@ fn drop_delegate_class() -> &'static AnyClass {
     rune_subclass(&CLASS, c"RuneIosDropDelegate", c"NSObject", |builder| {
         builder.add_ivar::<*mut c_void>(DROP_DELEGATE_IVAR);
         if let Some(proto) = AnyProtocol::get(c"UIDropInteractionDelegate") {
-            drop(builder.add_protocol(proto));
+            _ = builder.add_protocol(proto);
         }
         // SAFETY: method encodings and signatures match `UIDropInteractionDelegate` ABI.
         unsafe {
@@ -174,27 +174,44 @@ fn make_drop_proposal(operation: usize) -> *mut AnyObject {
     proposal.map_or(ptr::null_mut(), Retained::autorelease_return)
 }
 
-unsafe fn collect_session_utis(session: &AnyObject) -> Vec<String> {
+/// Classifies one `NSItemProvider` using both its registered type identifiers and UIKit's UTI
+/// conformance (`hasItemConformingToTypeIdentifier:`).
+///
+/// Shared by `canHandleSession:`, `sessionDidUpdate:`, and `performDrop:` so accepted subtype
+/// UTIs hover and drop consistently.
+fn classify_item_provider(provider: &NSItemProvider) -> Option<drag_drop::DropItemPlan> {
+    let registered: Vec<String> = provider
+        .registeredTypeIdentifiers()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let uti_refs: Vec<&str> = registered.iter().map(String::as_str).collect();
+    let suggested = provider.suggestedName().map(|s| s.to_string());
+    drag_drop::classify_provider_with_conformance(&uti_refs, suggested.as_deref(), |uti| {
+        let ns = NSString::from_str(uti);
+        provider.hasItemConformingToTypeIdentifier(&ns)
+    })
+}
+
+unsafe fn session_has_supported_item(session: &AnyObject) -> bool {
     // SAFETY: `session` is a live `UIDropSession` on the UIKit main thread.
     let items: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![session, items] };
     let Some(items) = items else {
-        return Vec::new();
+        return false;
     };
     let count = items.count().min(MAX_DROP_ITEMS);
-    let mut out = Vec::new();
     for idx in 0..count {
         let drag_item = items.objectAtIndex(idx);
         // SAFETY: `UIDragItem.itemProvider` returns its `NSItemProvider *`.
         let provider: Option<Retained<NSItemProvider>> =
             unsafe { msg_send![&*drag_item, itemProvider] };
-        let Some(provider) = provider else {
-            continue;
-        };
-        for uti in provider.registeredTypeIdentifiers().iter() {
-            out.push(uti.to_string());
+        if let Some(provider) = provider
+            && classify_item_provider(&provider).is_some()
+        {
+            return true;
         }
     }
-    out
+    false
 }
 
 unsafe fn inspect_session_kind(session: &AnyObject) -> drag_drop::DropSessionKind {
@@ -207,7 +224,7 @@ unsafe fn inspect_session_kind(session: &AnyObject) -> drag_drop::DropSessionKin
     if count == 0 {
         return drag_drop::DropSessionKind::Unsupported;
     }
-    let mut owned: Vec<(Vec<String>, Option<String>)> = Vec::with_capacity(count);
+    let mut plans = Vec::with_capacity(count);
     for idx in 0..count {
         let drag_item = items.objectAtIndex(idx);
         // SAFETY: `UIDragItem.itemProvider` returns `NSItemProvider *`.
@@ -216,23 +233,11 @@ unsafe fn inspect_session_kind(session: &AnyObject) -> drag_drop::DropSessionKin
         let Some(provider) = provider else {
             continue;
         };
-        let utis: Vec<String> = provider
-            .registeredTypeIdentifiers()
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let suggested = provider.suggestedName().map(|s| s.to_string());
-        owned.push((utis, suggested));
+        if let Some(plan) = classify_item_provider(&provider) {
+            plans.push(plan);
+        }
     }
-    let borrowed: Vec<(Vec<&str>, Option<&str>)> = owned
-        .iter()
-        .map(|(utis, name)| (utis.iter().map(String::as_str).collect(), name.as_deref()))
-        .collect();
-    let slices: Vec<(&[&str], Option<&str>)> = borrowed
-        .iter()
-        .map(|(utis, name)| (utis.as_slice(), *name))
-        .collect();
-    drag_drop::plan_drop_session(&slices)
+    drag_drop::plan_drop_session_from_plans(plans)
 }
 
 extern "C" fn drop_can_handle_session(
@@ -283,27 +288,10 @@ unsafe fn drop_can_handle_session_inner(this: *mut AnyObject, session: *mut AnyO
     if !has_targets {
         return Bool::NO;
     }
-    let ns_utis: Vec<Retained<NSString>> = drag_drop::CAN_HANDLE_UTIS
-        .iter()
-        .map(|u| NSString::from_str(u))
-        .collect();
-    let arr = NSArray::from_retained_slice(&ns_utis);
-    // SAFETY: `session` is a live `UIDropSession` and `arr` is a valid `NSArray<NSString *>`.
-    let conforms: bool =
-        unsafe { msg_send![session, hasItemsConformingToTypeIdentifiers: &*arr] };
-    if conforms {
-        return Bool::new(drag_drop::can_handle_session_utis(
-            &[drag_drop::UTI_UTF8_PLAIN_TEXT],
-            has_targets,
-            is_local,
-            local_within_app,
-        ));
-    }
     // SAFETY: `session` is a live `UIDropSession` on the main thread.
-    let registered = unsafe { collect_session_utis(&*session) };
-    let uti_refs: Vec<&str> = registered.iter().map(String::as_str).collect();
-    Bool::new(drag_drop::can_handle_session_utis(
-        &uti_refs,
+    let has_supported = unsafe { session_has_supported_item(&*session) };
+    Bool::new(drag_drop::can_handle_session(
+        has_supported,
         has_targets,
         is_local,
         local_within_app,
