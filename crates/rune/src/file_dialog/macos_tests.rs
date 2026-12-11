@@ -277,6 +277,48 @@ fn custom_labels_and_message_enable_native_panels_and_ignore_blank_or_nul() {
 }
 
 #[test]
+fn open_panel_config_preserves_file_name_with_confirm_label_and_message() {
+    let opts = FileDialogOptions {
+        title: "Open Draft".into(),
+        directory: Some(PathBuf::from("/work/notes")),
+        file_name: Some("draft.md".into()),
+        ..Default::default()
+    }
+    .confirm_label("Choose")
+    .message("Pick a draft file to open.");
+
+    assert!(uses_native_open_panel(FileDialogKind::Open, &opts));
+
+    let single = OpenPanelConfig::from_options(FileDialogKind::Open, false, &opts);
+    assert_eq!(single.title.as_deref(), Some("Open Draft"));
+    assert_eq!(single.directory, Some(PathBuf::from("/work/notes")));
+    assert_eq!(single.file_name.as_deref(), Some("draft.md"));
+    assert_eq!(single.prompt.as_deref(), Some("Choose"));
+    assert_eq!(single.message.as_deref(), Some("Pick a draft file to open."));
+    assert!(single.can_choose_files);
+    assert!(!single.can_choose_directories);
+    assert!(!single.allows_multiple_selection);
+
+    let multi = OpenPanelConfig::from_options(FileDialogKind::Open, true, &opts);
+    assert_eq!(multi.file_name.as_deref(), Some("draft.md"));
+    assert_eq!(multi.prompt.as_deref(), Some("Choose"));
+    assert_eq!(multi.message.as_deref(), Some("Pick a draft file to open."));
+    assert!(multi.allows_multiple_selection);
+
+    let empty_name = FileDialogOptions {
+        file_name: Some(String::new()),
+        ..opts.clone()
+    };
+    let empty_cfg = OpenPanelConfig::from_options(FileDialogKind::Open, false, &empty_name);
+    assert_eq!(empty_cfg.file_name, None);
+
+    let folder = OpenPanelConfig::from_options(FileDialogKind::Folder, false, &opts);
+    assert_eq!(folder.file_name, None);
+    assert_eq!(folder.prompt.as_deref(), Some("Choose"));
+    assert_eq!(folder.message.as_deref(), Some("Pick a draft file to open."));
+}
+
+#[test]
 fn save_outcome_from_response_maps_selected_index_cancel_and_oob() {
     let options = FileDialogOptions::new()
         .filter("MIME only", &["image/*"])
@@ -351,6 +393,7 @@ mod appkit {
         let multi_opts = FileDialogOptions {
             title: "Attach".into(),
             directory: Some(PathBuf::from("/")),
+            file_name: Some("notes.md".into()),
             ..Default::default()
         }
         .allow_directories(true)
@@ -366,6 +409,7 @@ mod appkit {
         assert!(panel.canChooseDirectories());
         assert!(panel.allowsMultipleSelection());
         assert_eq!(panel.title().to_string(), "Attach");
+        assert_eq!(panel.nameFieldStringValue().to_string(), "notes.md");
         assert_eq!(panel.prompt().to_string(), "Select");
         assert_eq!(panel.message().to_string(), "Choose files or folders to attach.");
         assert_eq!(

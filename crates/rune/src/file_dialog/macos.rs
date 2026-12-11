@@ -54,6 +54,7 @@ pub(super) struct OpenPanelConfig {
     pub(super) allows_multiple_selection: bool,
     pub(super) title: Option<String>,
     pub(super) directory: Option<PathBuf>,
+    pub(super) file_name: Option<String>,
     pub(super) prompt: Option<String>,
     pub(super) message: Option<String>,
     pub(super) allowed_file_types: Option<Vec<String>>,
@@ -72,11 +73,12 @@ impl OpenPanelConfig {
             can_create_directories: kind == FileDialogKind::Folder,
             allows_multiple_selection: multiple && kind == FileDialogKind::Open,
             title: (!options.title.is_empty()).then(|| options.title.clone()),
-            directory: options
-                .directory
-                .as_ref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .cloned(),
+            directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
+            file_name: if kind == FileDialogKind::Open {
+                options.file_name.as_ref().filter(|s| !s.is_empty()).cloned()
+            } else {
+                None
+            },
             prompt: non_blank_label(options.confirm_label.as_deref()).map(ToOwned::to_owned),
             message: non_blank_label(options.message.as_deref()).map(ToOwned::to_owned),
             allowed_file_types: collect_allowed_file_types(kind, &options.filters),
@@ -113,16 +115,8 @@ impl SavePanelConfig {
     pub(super) fn from_options(options: &FileDialogOptions) -> Self {
         Self {
             title: (!options.title.is_empty()).then(|| options.title.clone()),
-            directory: options
-                .directory
-                .as_ref()
-                .filter(|p| !p.as_os_str().is_empty())
-                .cloned(),
-            file_name: options
-                .file_name
-                .as_ref()
-                .filter(|s| !s.is_empty())
-                .cloned(),
+            directory: options.directory.as_ref().filter(|p| !p.as_os_str().is_empty()).cloned(),
+            file_name: options.file_name.as_ref().filter(|s| !s.is_empty()).cloned(),
             prompt: non_blank_label(options.confirm_label.as_deref()).map(ToOwned::to_owned),
             name_field_label: non_blank_label(options.name_field_label.as_deref())
                 .map(ToOwned::to_owned),
@@ -401,6 +395,7 @@ pub(super) mod live {
         panel: &NSSavePanel,
         title: Option<&str>,
         directory: Option<&Path>,
+        file_name: Option<&str>,
         prompt: Option<&str>,
         message: Option<&str>,
     ) {
@@ -410,6 +405,9 @@ pub(super) mod live {
         if let Some(dir_str) = directory.and_then(|d| d.to_str()) {
             let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(dir_str), true);
             panel.setDirectoryURL(Some(&url));
+        }
+        if let Some(file_name) = file_name {
+            panel.setNameFieldStringValue(&NSString::from_str(file_name));
         }
         if let Some(prompt) = prompt {
             panel.setPrompt(Some(&NSString::from_str(prompt)));
@@ -431,6 +429,7 @@ pub(super) mod live {
             panel,
             config.title.as_deref(),
             config.directory.as_deref(),
+            config.file_name.as_deref(),
             config.prompt.as_deref(),
             config.message.as_deref(),
         );
@@ -455,14 +454,12 @@ pub(super) mod live {
             panel,
             config.title.as_deref(),
             config.directory.as_deref(),
+            config.file_name.as_deref(),
             config.prompt.as_deref(),
             config.message.as_deref(),
         );
         if let Some(name_field_label) = &config.name_field_label {
             panel.setNameFieldLabel(Some(&NSString::from_str(name_field_label)));
-        }
-        if let Some(file_name) = &config.file_name {
-            panel.setNameFieldStringValue(&NSString::from_str(file_name));
         }
         let first = config.filters.first()?;
 
