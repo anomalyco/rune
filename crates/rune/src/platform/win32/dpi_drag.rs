@@ -125,7 +125,8 @@ pub(crate) enum ModalTickEffect {
     ArmTimer { interval_ms: u32 },
     /// `KillTimer(hwnd, MODAL_TICK_TIMER)`.
     DisarmTimer,
-    /// `InvalidateRect(hwnd, null, 0)` so the modal loop delivers `WM_PAINT` -> `RedrawRequested`.
+    /// Schedules an internal paint wake (`RDW_INTERNALPAINT`) so the modal loop delivers
+    /// `WM_PAINT` -> `RedrawRequested` without marking the OS update region dirty.
     Invalidate,
 }
 
@@ -325,21 +326,21 @@ fn step_hwnd_modal(hwnd: HWND, event: ModalTickEvent) -> Effects<ModalTickEffect
 
 fn apply_modal_effects(hwnd: HWND, effects: Effects<ModalTickEffect>) {
     for effect in effects {
-        // SAFETY: `hwnd` is owned by this thread; `IsWindow` validates liveness before Win32 calls.
-        unsafe {
-            if IsWindow(hwnd) == 0 {
-                return;
+        // SAFETY: `IsWindow` is a read-only liveness query on a thread-owned HWND.
+        if unsafe { IsWindow(hwnd) } == 0 {
+            return;
+        }
+        match effect {
+            ModalTickEffect::ArmTimer { interval_ms } => {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe { SetTimer(hwnd, MODAL_TICK_TIMER, interval_ms, None); }
             }
-            match effect {
-                ModalTickEffect::ArmTimer { interval_ms } => {
-                    SetTimer(hwnd, MODAL_TICK_TIMER, interval_ms, None);
-                }
-                ModalTickEffect::DisarmTimer => {
-                    KillTimer(hwnd, MODAL_TICK_TIMER);
-                }
-                ModalTickEffect::Invalidate => {
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                }
+            ModalTickEffect::DisarmTimer => {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe { KillTimer(hwnd, MODAL_TICK_TIMER); }
+            }
+            ModalTickEffect::Invalidate => {
+                super::paint_wake::request_internal_paint(hwnd);
             }
         }
     }
@@ -357,7 +358,9 @@ pub(crate) fn follow_suggested_rect(window: &winit::window::Window) {
         }
     });
     // SAFETY: the subclass reads no data, and goes at WM_NCDESTROY.
-    unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0); }
+    if unsafe { SetWindowSubclass(hwnd, Some(subclass), SUBCLASS, 0) } != 0 {
+        super::paint_wake::register(hwnd);
+    }
 }
 
 /// Updates the window's redraw demand for Windows' modal size-move loop.
@@ -555,6 +558,10 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
             });
             if let Some(run) = action {
+                // Latch any pending OS update region (`GetUpdateRect`) and preserve any queued
+                // internal wake before `BeginPaint` validates the update region and clears
+                // `RDW_INTERNALPAINT`.
+                let _wake = super::paint_wake::enter_scoped_paint(hwnd);
                 struct PaintGuard(HWND, PAINTSTRUCT);
                 impl Drop for PaintGuard {
                     fn drop(&mut self) {
@@ -573,6 +580,10 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
                 return 0;
             }
+            let _wake = super::paint_wake::enter_wm_paint(hwnd);
+            // SAFETY: forwards `WM_PAINT` unchanged to the next window procedure; `_wake` re-arms
+            // any internal paint wake requested during `WM_PAINT` after `DefWindowProcW` runs.
+            return unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
         }
         // SAFETY: `WM_DPICHANGED`'s `lparam` carries the OS-provided suggested `RECT *`.
         WM_DPICHANGED if moving(hwnd) && !super::frame::installed(hwnd) => unsafe {
@@ -601,6 +612,7 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: WPARAM, lpa
                 }
             });
             apply_modal_effects(hwnd, effects);
+            super::paint_wake::unregister(hwnd);
             // SAFETY: removes this subclass from the window it's on.
             unsafe { RemoveWindowSubclass(hwnd, Some(subclass), SUBCLASS); }
         }

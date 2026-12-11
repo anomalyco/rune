@@ -8,20 +8,53 @@ use crate::window::surface::Backoff;
 fn failed_present_leaves_shown_uncopied_and_retries_full_copy_next_frame() {
     let rects = [[0, 0, 16, 16]];
 
+    // Unchanged internal-wake frame with no full-blit debt skips present completely.
+    let mut skip_called = false;
+    let (skipped, skip_failed) =
+        Shown::Copied((64, 48)).advance_render((64, 48), false, false, false, &[], |_| {
+            skip_called = true;
+            true
+        });
+    assert!(!skip_called);
+    assert!(!skip_failed);
+    assert_eq!(skipped, Shown::Copied((64, 48)));
+
     // Successful steady-state present advances to Copied using Blit::Rects with no retry.
     let mut saw_rects = false;
-    let (shown, failed) = Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |blit| {
-        saw_rects = matches!(blit, Blit::Rects(r) if r == rects.as_slice());
-        true
-    });
+    let (shown, failed) =
+        Shown::Copied((64, 48)).advance_render((64, 48), false, false, false, &rects, |blit| {
+            saw_rects = matches!(blit, Blit::Rects(r) if r == rects.as_slice());
+            true
+        });
     assert!(saw_rects);
     assert!(!failed);
     assert_eq!(shown, Shown::Copied((64, 48)));
 
+    // DPI change or lost backing forces Blit::All even when rects are empty and !owed.
+    let mut saw_dpi_all = false;
+    let (dpi_shown, dpi_failed) =
+        Shown::Copied((64, 48)).advance_render((64, 48), false, true, false, &[], |blit| {
+            saw_dpi_all = matches!(blit, Blit::All);
+            true
+        });
+    assert!(saw_dpi_all);
+    assert!(!dpi_failed);
+    assert_eq!(dpi_shown, Shown::Copied((64, 48)));
+
+    let mut saw_backing_all = false;
+    let (backing_shown, backing_failed) =
+        Shown::Copied((64, 48)).advance_render((64, 48), false, false, true, &[], |blit| {
+            saw_backing_all = matches!(blit, Blit::All);
+            true
+        });
+    assert!(saw_backing_all);
+    assert!(!backing_failed);
+    assert_eq!(backing_shown, Shown::Copied((64, 48)));
+
     // Failed present must not transition to Copied; it drops to Nothing (uncopied) and flags
     // retry so copy_first does not issue a second BitBlt in the same frame.
     let (failed_shown, present_failed) =
-        Shown::Copied((64, 48)).advance_render((64, 48), false, &rects, |_| false);
+        Shown::Copied((64, 48)).advance_render((64, 48), false, false, false, &rects, |_| false);
     assert!(present_failed);
     assert_eq!(failed_shown, Shown::Nothing);
 
@@ -39,10 +72,11 @@ fn failed_present_leaves_shown_uncopied_and_retries_full_copy_next_frame() {
     // copy_first retries Blit::All; if that fails it stays Waiting and flags retry, and once
     // it succeeds it transitions to Copied.
     let mut next_render_called = false;
-    let (waiting, waiting_failed) = after_same_frame.advance_render((64, 48), false, &rects, |_| {
-        next_render_called = true;
-        true
-    });
+    let (waiting, waiting_failed) =
+        after_same_frame.advance_render((64, 48), false, false, false, &rects, |_| {
+            next_render_called = true;
+            true
+        });
     assert!(!next_render_called);
     assert!(!waiting_failed);
     assert_eq!(waiting, Shown::Waiting);
@@ -58,7 +92,7 @@ fn failed_present_leaves_shown_uncopied_and_retries_full_copy_next_frame() {
     // Size change or OS-owed repaint uses Blit::All and also flags retry on failure.
     let mut saw_all = false;
     let (resized_fail, resized_present_failed) =
-        Shown::Copied((64, 48)).advance_render((80, 48), false, &rects, |blit| {
+        Shown::Copied((64, 48)).advance_render((80, 48), false, false, false, &rects, |blit| {
             saw_all = matches!(blit, Blit::All);
             false
         });
@@ -69,7 +103,7 @@ fn failed_present_leaves_shown_uncopied_and_retries_full_copy_next_frame() {
     // If normal rendering resumes while a full copy is pending, advance_render uses Blit::All.
     let mut saw_pending_all = false;
     let (resumed, resumed_failed) =
-        Shown::PendingFull((64, 48)).advance_render((64, 48), false, &rects, |blit| {
+        Shown::PendingFull((64, 48)).advance_render((64, 48), false, false, false, &rects, |blit| {
             saw_pending_all = matches!(blit, Blit::All);
             true
         });

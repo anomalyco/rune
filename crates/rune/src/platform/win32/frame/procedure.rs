@@ -3,7 +3,6 @@
 use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::InvalidateRect;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows_sys::Win32::UI::Shell::DefSubclassProc;
@@ -15,7 +14,7 @@ use super::{
     client_point, client_size, dpi_scaled_outer_size, fit_maximized, framed, hit_code, hit_test,
     nccalcsize_restored, own_caption_button, unframed_action,
 };
-use crate::platform::win32::{dpi_drag, minmaxinfo, nccalcsize};
+use crate::platform::win32::{dpi_drag, minmaxinfo, nccalcsize, paint_wake};
 use crate::titlebar::{CaptionButton, CaptionState};
 
 /// `WM_MOUSEMOVE`'s flag for the (logical) left button held.
@@ -171,7 +170,7 @@ pub(super) unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wparam: 
 
 impl State {
     fn set(&self, hwnd: HWND, caption: CaptionState) {
-        if self.caption.replace(caption) != caption { invalidate(hwnd); }
+        if self.caption.replace(caption) != caption { wake_paint(hwnd); }
     }
 
     /// Ends a press on `button`: it acts when released `over` it.
@@ -193,8 +192,8 @@ impl State {
     }
 }
 
-/// The caption buttons draw with the next frame: winit turns the paint into a redraw.
-fn invalidate(hwnd: HWND) {
-    // SAFETY: a Win32 call on a live window this thread owns.
-    unsafe { InvalidateRect(hwnd, std::ptr::null(), 0); }
+/// The caption buttons draw with the next frame: schedule an internal paint without marking
+/// the OS update region dirty, so unchanged pixels incur zero full-window DIB copies.
+fn wake_paint(hwnd: HWND) {
+    paint_wake::request_internal_paint(hwnd);
 }
