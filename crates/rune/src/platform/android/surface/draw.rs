@@ -22,6 +22,7 @@ struct PreparedPageFrame {
     encoder: wgpu::CommandEncoder,
     size: (u32, u32),
     format: wgpu::TextureFormat,
+    capture: Option<crate::frame::capture::GpuCaptureBatch>,
 }
 
 impl AndroidSurface {
@@ -35,9 +36,10 @@ impl AndroidSurface {
         compositor: &mut Option<Box<dyn Compositor<S>>>,
         rt: &mut Runtime<S>,
         target: Option<Instant>,
+        capture_sink: crate::frame::capture::ReplySink,
     ) -> EmbedFrame {
         self.last_wait_present_nanos = 0;
-        let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt };
+        let mut draw = PageDraw { surface: self, renderer, damage, clock, compositor, rt, capture_sink };
         embed_frame::run_embed_frame_at(&mut draw, target).into()
     }
 
@@ -100,15 +102,21 @@ impl AndroidSurface {
         let dmg_target = EmbedDamageTarget::for_surface(&attached.surface, &attached.config, has_compositor, self.alpha.is_some());
         damage.prepare(renderer, &self.gpu, rt, dmg_target);
         let encoder = self.gpu.device.create_command_encoder(&Default::default());
-        PreparedPageFrame { frame, target, encoder, size, format: target_format }
+        PreparedPageFrame { frame, target, encoder, size, format: target_format, capture: None }
     }
 
-    fn submit_and_present(&mut self, renderer: &mut Renderer, prepared: PreparedPageFrame) -> Instant {
-        let offload = can_offload_present(
-            if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
-            renderer.submits_plainly(),
-            self.gpu.is_lost(),
-        );
+    fn submit_and_present(
+        &mut self,
+        renderer: &mut Renderer,
+        prepared: PreparedPageFrame,
+        capture_sink: crate::frame::capture::ReplySink,
+    ) -> Instant {
+        let offload = prepared.capture.is_none()
+            && can_offload_present(
+                if self.is_vulkan { wgpu::Backend::Vulkan } else { wgpu::Backend::Noop },
+                renderer.submits_plainly(),
+                self.gpu.is_lost(),
+            );
         if offload && self.present.is_none() {
             self.present = crate::frame::present_worker::PresentWorker::spawn();
         }
@@ -129,6 +137,9 @@ impl AndroidSurface {
         } else {
             self.last_submit_nanos.store(0, Ordering::Release);
             renderer.submit(&self.gpu.queue, prepared.encoder);
+            if let Some(batch) = prepared.capture {
+                batch.spawn_native(Arc::clone(&self.gpu), capture_sink);
+            }
             self.gpu.queue.present(prepared.frame);
         }
         crate::render::gpu_events::presented();
@@ -148,6 +159,7 @@ struct PageDraw<'a, S: 'static> {
     clock: &'a mut FrameClock,
     compositor: &'a mut Option<Box<dyn Compositor<S>>>,
     rt: &'a mut Runtime<S>,
+    capture_sink: crate::frame::capture::ReplySink,
 }
 
 impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
@@ -207,6 +219,33 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
             );
             false
         };
+        let captures = self.rt.core_mut().take_frame_captures();
+        if !captures.is_empty() {
+            let (src_texture, can_copy) = match &self.surface.alpha {
+                Some(alpha) => (alpha.texture(), true),
+                None => (
+                    &prepared.frame.texture,
+                    self.surface
+                        .surface
+                        .as_ref()
+                        .is_some_and(|a| a.config.usage.contains(wgpu::TextureUsages::COPY_SRC)),
+                ),
+            };
+            let scale = self.rt.core().env.scale;
+            let srgb_blend = self.rt.core().srgb_blend();
+            prepared.capture = crate::frame::capture::encode_gpu_captures(
+                &self.surface.gpu.device,
+                &mut prepared.encoder,
+                src_texture,
+                can_copy,
+                prepared.format,
+                srgb_blend,
+                prepared.size,
+                scale,
+                captures,
+                &mut |id, res| self.capture_sink.send(id, res),
+            );
+        }
         self.damage.finish(self.renderer);
         if let Some(alpha) = &self.surface.alpha {
             alpha.draw(&mut prepared.encoder, &prepared.target);
@@ -215,7 +254,7 @@ impl<S: 'static> EmbedSurface for PageDraw<'_, S> {
     }
 
     fn submit_and_present(&mut self, prepared: PreparedPageFrame) -> Instant {
-        self.surface.submit_and_present(self.renderer, prepared)
+        self.surface.submit_and_present(self.renderer, prepared, self.capture_sink.clone())
     }
 
     fn clock_and_rt_mut(&mut self) -> (&mut FrameClock, &mut RuntimeCore) {

@@ -97,6 +97,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(super::back::native_methods());
         methods.extend(super::saved_state::native_methods());
         methods.extend(spell_jni::native_methods());
+        methods.extend(super::inspect::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -231,12 +232,8 @@ unsafe extern "system" fn native_init(
                 return (None, None, None, false);
             };
             host.stack.pump();
-            (
-                host.take_exclude_from_capture_sync(env),
-                host.take_surface_translucent_sync(env),
-                host.take_back_gesture_intercept_sync(env),
-                host.has_initial,
-            )
+            super::inspect::maybe_bind_host(host);
+            (host.take_exclude_from_capture_sync(env), host.take_surface_translucent_sync(env), host.take_back_gesture_intercept_sync(env), host.has_initial)
         });
         if should_settle {
             crate::open_url::incoming::settle();
@@ -588,10 +585,9 @@ unsafe extern "system" fn native_wake(env: *mut JNIEnv, this: jobject) {
                 return false;
             }
             host.stack.pump();
+            drop(super::inspect::pump_host(env, host));
             #[cfg(feature = "accessibility")]
-            {
-                host.stack.a11y_receive(&mut host.a11y);
-            }
+            { host.stack.a11y_receive(&mut host.a11y); }
             if !host.state.resumed {
                 let drained = host.stack.take_haptics();
                 drop(drained);
@@ -700,6 +696,7 @@ unsafe extern "system" fn native_reattach(
             debug_assert!(effects.is_empty());
             drop(effects);
             host.stack.pump();
+            super::inspect::maybe_bind_host(host);
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_back_intercept = host.take_back_gesture_intercept_sync(env);

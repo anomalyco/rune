@@ -254,4 +254,16 @@ impl<S: 'static> App<S> {
         self.open_as = self.open_as.full_screen(full_screen);
         self
     }
+
+    /// Opts into Rune's loopback-only live inspector socket (`rune-inspect` v2 JSON-RPC) on
+    /// Android and iOS for real-device automation over `adb forward` or `iproxy`.
+    ///
+    /// Accepts only strict loopback endpoints: `127.0.0.1:<port>`, `[::1]:<port>`, or
+    /// `localabstract:<name>` (Android abstract Unix socket). Never listens unless explicitly
+    /// configured, and is refused in release builds unless compiled with `rune/tooling` or
+    /// `rune/hot`.
+    pub fn inspect_socket(mut self, endpoint: impl Into<String>) -> Self {
+        self.inspect_socket = Some(endpoint.into());
+        self
+    }
 }

@@ -64,7 +64,10 @@ impl<S: 'static> TypedPage<S> {
 
     pub(in super::super) fn connect_shared_inner(&mut self, wake: Waker) {
         #[cfg(target_os = "android")]
-        self.clipboard.connect(wake.clone());
+        {
+            self.clipboard.connect(wake.clone());
+            self.frame_capture.connect(wake.clone());
+        }
         self.shared_waker = wake.clone();
         if let Some(rt) = &mut self.rt {
             rt.update_peer_waker(wake.clone());
@@ -626,16 +629,52 @@ impl<S: 'static> TypedPage<S> {
             self.damage.reset();
             self.renderer_generation = generation;
         }
-        let _ = self.clipboard.receive_core(rt.core_mut());
+        drop(self.clipboard.receive_core(rt.core_mut()));
+        drop(self.frame_capture.receive_core(rt.core_mut()));
         let renderer = self.renderer.as_mut().expect("renderer initialized above");
         let damage = &mut self.damage;
+        let capture_sink = self.frame_capture.sink();
         let outcome = rt.with_runtime_mut(|rt| {
-            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target)
+            surface.draw_page(renderer, damage, clock, &mut self.compositor, rt, target, capture_sink)
         });
         self.clipboard.flush_core(rt.core_mut());
         if outcome.drew {
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             self.notify_ready_after_draw();
         }
         Ok(outcome)
+    }
+
+    #[cfg(target_os = "android")]
+    pub(in super::super) fn receive_frame_captures_inner(&mut self) -> bool {
+        self.rt
+            .as_mut()
+            .is_some_and(|rt| self.frame_capture.receive_core(rt.core_mut()))
+    }
+
+    pub(in super::super) fn cancel_frame_captures_inner(&mut self, error: crate::CaptureError) {
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.cancel_frame_captures(app, error.clone());
+            });
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+    pub(in super::super) fn inspect_with_driver_inner(
+        &mut self,
+        env: StackEnv,
+        wake: &Waker,
+        f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver),
+    ) {
+        self.ensure_runtime_inner(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(f);
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(rt.core_mut());
+            #[cfg(not(target_os = "android"))]
+            crate::clipboard::flush_memory(rt.core_mut());
+        }
     }
 }

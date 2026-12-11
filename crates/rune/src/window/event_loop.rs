@@ -84,11 +84,9 @@ pub fn run<S: 'static>(app: App<S>, args: Args) -> Result<(), String> {
 pub(crate) fn run_windows(factory: Factory, args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), String> {
     #[cfg(target_os = "android")]
     {
-        if args.inspect_socket.is_some() {
-            return Err("--inspect-socket is not supported on Android".to_owned());
-        }
-        let _ = (options, cpu_first);
-        return crate::platform::android::run_windows(factory);
+        let inspect = args.inspect_socket.map(|p| p.to_string_lossy().into_owned());
+        drop((options, cpu_first));
+        return crate::platform::android::run_windows(factory, inspect);
     }
     #[cfg(not(target_os = "android"))]
     run_configured(factory, args, LaunchConfig::for_windows(options, cpu_first))

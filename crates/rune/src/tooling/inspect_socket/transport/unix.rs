@@ -74,7 +74,7 @@ fn remove_owned_socket(path: &Path, dev: u64, ino: u64) {
 }
 
 #[allow(unsafe_code)]
-fn poll_listener_or_wake(listener_fd: RawFd, wake_fd: RawFd) -> (bool, bool) {
+pub(super) fn poll_listener_or_wake(listener_fd: RawFd, wake_fd: RawFd) -> (bool, bool) {
     let mut pfds = [
         libc::pollfd {
             fd: listener_fd,
@@ -231,7 +231,7 @@ impl Drop for ClientSlot {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn accept_loop(
+pub(super) fn accept_loop(
     listener: UnixListener,
     wake_rx: UnixStream,
     stopped: Arc<AtomicBool>,

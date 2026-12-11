@@ -248,3 +248,67 @@ Rune forwards hardware D-pad and TV remote keys from `RuneView` into its focus s
     </activity>
 </application>
 ```
+
+### Live inspection and automation (`--inspect-socket` over `adb forward` / `iproxy`)
+
+Rune exposes the desktop `--inspect-socket` (`rune-inspect` v2 JSON-RPC) command vocabulary (`hello`, `windows`, `tree`, `tree.diff`, `find`, `action`, `input`, `snap`, `capture.save`, `wait`, `clock`, `window.appearance`) on Android and iOS so the same test scripts drive desktop and real devices without OS input-injection permissions.
+
+#### Security and opt-in rules
+
+- **Never enabled by default:** Neither Android nor iOS opens a listener unless explicitly opted in.
+- **Debug / tooling builds only:** Binding is refused in release builds unless compiled with `--features rune/tooling` (or `rune/hot`). On Android, `RuneActivity` and `RuneView` additionally require `ApplicationInfo.FLAG_DEBUGGABLE` before forwarding the Intent extra.
+- **Strict loopback only:** Listeners bind exclusively to `localabstract:<name>` (Android abstract Unix socket), `127.0.0.1:<port>`, or `[::1]:<port>`. Wildcard (`0.0.0.0`, `::`), LAN/WAN IPs, and hostnames are rejected.
+- **Bounded framing and deterministic teardown:** Uses the same 1 MiB per-line request cap, client/in-flight budgets, and deterministic listener shutdown on detach/destroy as desktop.
+
+#### Android workflow (`adb forward`)
+
+1. Enable opt-in inspection in one of three ways (precedence order: `App::inspect_socket` > Intent extra > `RUNE_INSPECT_SOCKET`):
+   - **Intent extra (no code change, debuggable APK only):**
+     ```bash
+     adb shell am start -n your.package/dev.rune.RuneActivity \
+       --es dev.rune.INSPECT_SOCKET localabstract:rune-inspect
+     ```
+     (Or pass `127.0.0.1:9222` if you prefer loopback TCP.)
+   - **Rust builder API:**
+     ```rust
+     App::new(spec)
+         .inspect_socket("localabstract:rune-inspect")
+         .run();
+     ```
+2. Forward a local host TCP port over USB with `adb forward`:
+   ```bash
+   # Abstract Unix socket (recommended on Android — no network permission needed)
+   adb forward tcp:9222 localabstract:rune-inspect
+
+   # Or loopback TCP if you bound 127.0.0.1:9222 on device
+   adb forward tcp:9222 tcp:9222
+   ```
+3. Drive the running phone with the standard `rune inspect` CLI (or any newline-delimited JSON-RPC 2.0 client):
+   ```bash
+   rune inspect --socket tcp://127.0.0.1:9222 hello
+   rune inspect --socket tcp://127.0.0.1:9222 tree
+   rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+   rune inspect --socket tcp://127.0.0.1:9222 wait --text "Done" --idle
+   rune inspect --socket tcp://127.0.0.1:9222 snap /data/user/0/your.package/cache/screen.png
+   ```
+4. Remove the port forward when finished:
+   ```bash
+   adb forward --remove tcp:9222
+   ```
+
+#### iOS workflow (`iproxy` / Simulator)
+
+iOS shares the same `rune-inspect` v2 protocol and `App::inspect_socket("127.0.0.1:9222")` (or `RUNE_INSPECT_SOCKET=127.0.0.1:9222` launch environment variable in debug/tooling builds):
+
+- **iOS Simulator (shares macOS host loopback):**
+  ```bash
+  SIMCTL_CHILD_RUNE_INSPECT_SOCKET=127.0.0.1:9222 xcrun simctl launch booted your.bundle.id
+  rune inspect --socket tcp://127.0.0.1:9222 tree
+  ```
+- **Physical iOS device over USB (`iproxy` from `libusbmuxd`):**
+  ```bash
+  # Launch with RUNE_INSPECT_SOCKET=127.0.0.1:9222 (or App::inspect_socket("127.0.0.1:9222"))
+  iproxy 9222 9222
+  rune inspect --socket tcp://127.0.0.1:9222 hello
+  rune inspect --socket tcp://127.0.0.1:9222 input --file scenario.json
+  ```

@@ -27,13 +27,18 @@ pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 #[cfg(not(target_arch = "wasm32"))]
-#[cfg_attr(target_os = "android", allow(dead_code))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
+pub(crate) mod mobile;
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", debug_assertions, test)), allow(dead_code))]
 pub(crate) mod writer;
 
 #[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 mod background_tests;
 #[cfg(test)]
 mod hardening_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod mobile_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

@@ -45,6 +45,8 @@ fn effective_dark(scheme: ColorScheme, system_dark: bool) -> bool {
 
 mod api;
 mod drag;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+mod inspect;
 
 pub(super) use api::IosApp;
 
@@ -56,9 +58,9 @@ struct PendingApp<S: 'static> {
 
 pub(super) struct BoxedApp<S: 'static> {
     pending: Option<PendingApp<S>>,
-    host: Option<LayerHost<S>>,
+    pub(super) host: Option<LayerHost<S>>,
     shared: Arc<Shared<S>>,
-    color_scheme: ColorScheme,
+    pub(super) color_scheme: ColorScheme,
     wide_color: bool,
     wide_color_blend: crate::WideColorBlend,
     wide_color_depth: crate::WideColorDepth,
@@ -80,7 +82,10 @@ pub(super) struct BoxedApp<S: 'static> {
     announced: bool,
     ready_notified: bool,
     terminated: bool,
-    system_dark: bool,
+    pub(super) system_dark: bool,
+    inspect_socket: Option<String>,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    presented_frames: Arc<std::sync::atomic::AtomicU64>,
     accent: SystemAccent,
     reduced_motion: bool,
     increased_contrast: bool,
@@ -115,6 +120,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_close = app.on_close;
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
+        let inspect_socket = app.inspect_socket.take();
         let (spec, state, shared, runtime_config) = app.into_parts(None);
         let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
         #[cfg(feature = "accessibility")]
@@ -150,6 +156,9 @@ impl<S: 'static> BoxedApp<S> {
             ready_notified: false,
             terminated: false,
             system_dark: true,
+            inspect_socket,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             accent: SystemAccent::DEFAULT,
             reduced_motion: false,
             increased_contrast: false,
@@ -472,18 +481,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
-    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool {
-        self.host.as_mut().is_some_and(|h| h.runtime_mut().dispatch_window_hover(x, y, telemetry))
-    }
-    fn pointer_leave(&mut self) -> bool {
-        self.host.as_mut().is_some_and(|h| h.runtime_mut().core_mut().observe_pointer_leave())
-    }
-    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget {
-        self.host.as_ref().map_or_else(Default::default, |h| h.runtime().pointer_target_at_window(x, y))
-    }
-    fn current_pointer_target(&self) -> crate::runtime::PointerTarget {
-        self.host.as_ref().map_or_else(Default::default, |h| h.runtime().core().current_pointer_target())
-    }
+    fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool { self.host.as_mut().is_some_and(|h| h.runtime_mut().dispatch_window_hover(x, y, telemetry)) }
+    fn pointer_leave(&mut self) -> bool { self.host.as_mut().is_some_and(|h| h.runtime_mut().core_mut().observe_pointer_leave()) }
+    fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget { self.host.as_ref().map_or_else(Default::default, |h| h.runtime().pointer_target_at_window(x, y)) }
+    fn current_pointer_target(&self) -> crate::runtime::PointerTarget { self.host.as_ref().map_or_else(Default::default, |h| h.runtime().core().current_pointer_target()) }
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget> {
         self.host.as_ref()?.runtime().system_context_menu_at_window(x, y)
     }
@@ -622,43 +623,13 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         core.touch_handle_drag(&mut app, x, y)
     }
 
-    fn touch_handle_release(&mut self) {
-        if let Some(host) = self.host.as_mut() {
-            host.runtime_mut().core_mut().touch_handle_release();
-        }
-    }
-
-    fn take_text_menu(&mut self) -> Option<PopupShow> {
-        self.host.as_mut()?.runtime_mut().core_mut().take_text_menu()
-    }
-
-    fn open_selection_text_menu(&mut self) -> bool {
-        let Some(host) = self.host.as_mut() else {
-            return false;
-        };
-        let (core, mut app) = host.runtime_mut().split_mut();
-        core.open_selection_text_menu(&mut app)
-    }
-
-    fn resolve_text_menu(&mut self, picked: Option<&str>) {
-        let Some(host) = self.host.as_mut() else {
-            return;
-        };
-        let _ = host.runtime_mut().resolve_popup(picked).ok();
-        host.flush_clipboard();
-    }
-
-    fn sample_text_session(&mut self) -> Option<SessionSnapshot> {
-        let host = self.host.as_mut()?;
-        Some(text_session::sample_runtime(host.runtime_mut().core_mut()))
-    }
-
-    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) {
-        if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_edit(target, edit); }
-    }
-    fn queue_keyboard_closed(&mut self, target: KeyboardTarget) {
-        if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); }
-    }
+    fn touch_handle_release(&mut self) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().touch_handle_release(); } }
+    fn take_text_menu(&mut self) -> Option<PopupShow> { self.host.as_mut()?.runtime_mut().core_mut().take_text_menu() }
+    fn open_selection_text_menu(&mut self) -> bool { self.host.as_mut().is_some_and(|h| { let (c, mut a) = h.runtime_mut().split_mut(); c.open_selection_text_menu(&mut a) }) }
+    fn resolve_text_menu(&mut self, picked: Option<&str>) { if let Some(h) = self.host.as_mut() { let _ = h.runtime_mut().resolve_popup(picked).ok(); h.flush_clipboard(); } }
+    fn sample_text_session(&mut self) -> Option<SessionSnapshot> { Some(text_session::sample_runtime(self.host.as_mut()?.runtime_mut().core_mut())) }
+    fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_edit(target, edit); } }
+    fn queue_keyboard_closed(&mut self, target: KeyboardTarget) { if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); } }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {
         self.drain_handle_events();
@@ -673,11 +644,15 @@ impl<S: 'static> IosApp for BoxedApp<S> {
             menus.drain();
         }
         let out = host.frame_at(at);
-        if out.drew && !self.ready_notified {
-            self.ready_notified = true;
-            self.handle.set_ready(true);
-            if let Some(on_ready) = self.on_ready.as_mut() {
-                on_ready(&self.handle);
+        if out.drew {
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            self.presented_frames.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if !self.ready_notified {
+                self.ready_notified = true;
+                self.handle.set_ready(true);
+                if let Some(on_ready) = self.on_ready.as_mut() {
+                    on_ready(&self.handle);
+                }
             }
         }
         Some(out)
@@ -763,17 +738,23 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         }
     }
 
-    fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> {
-        let host = self.host.as_mut()?;
-        host.runtime_mut().core_mut().take_share(waker)
-    }
-
-    fn cancel_shares(&mut self) {
-        if let Some(host) = &mut self.host {
-            let (rt, mut app) = host.runtime_mut().split_mut();
-            rt.cancel_shares(&mut app);
-        }
-    }
+    fn take_share(&mut self, waker: Waker) -> Option<crate::share::Shown> { self.host.as_mut()?.runtime_mut().core_mut().take_share(waker) }
+    fn cancel_shares(&mut self) { if let Some(h) = &mut self.host { let (rt, mut app) = h.runtime_mut().split_mut(); rt.cancel_shares(&mut app); } }
+    fn take_inspect_socket(&mut self) -> Option<String> { self.inspect_socket.take() }
+    fn receive_frame_captures(&mut self) -> bool { self.host.as_mut().is_some_and(LayerHost::receive_frame_captures) }
+    fn cancel_frame_captures(&mut self, error: crate::CaptureError) { if let Some(h) = &mut self.host { h.cancel_frame_captures(error); } }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_key(&self) -> &str { self.handle.key() }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_has_surface(&self) -> bool { self.host.as_ref().is_some_and(LayerHost::has_surface) }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64> { Arc::clone(&self.presented_frames) }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore> { self.inspect_rt_inner() }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver)) { self.inspect_with_driver_inner(f); }
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_set_color_scheme(&mut self, scheme: ColorScheme) { self.inspect_set_color_scheme_inner(scheme); }
 
     fn current_system_chrome(&self) -> crate::SystemChrome {
         self.host.as_ref().map_or(self.system_chrome, |h| h.runtime().system_chrome())
@@ -794,6 +775,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.menus = None;
         self.incoming = Listeners::default();
         self.remote_notifications.shutdown();
+        self.cancel_frame_captures(crate::CaptureError::WindowClosed);
         self.cancel_file_dialogs();
         self.cancel_shares();
         self.will_terminate();

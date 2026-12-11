@@ -156,6 +156,10 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
             clock: None,
@@ -230,6 +234,10 @@ impl PageEntry {
             #[cfg(target_os = "android")]
             clipboard: crate::clipboard::Client::default(),
             #[cfg(target_os = "android")]
+            frame_capture: crate::frame::capture::CaptureClient::default(),
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            presented_frames: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            #[cfg(target_os = "android")]
             ime_window: ImeWindow::default(),
             #[cfg(target_os = "android")]
             clock: None,
@@ -294,6 +302,10 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) rt: Option<HostRuntime<S>>,
     #[cfg(target_os = "android")]
     pub(super) clipboard: crate::clipboard::Client,
+    #[cfg(target_os = "android")]
+    pub(super) frame_capture: crate::frame::capture::CaptureClient,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    pub(super) presented_frames: Arc<std::sync::atomic::AtomicU64>,
     #[cfg(target_os = "android")]
     pub(super) ime_window: ImeWindow,
     #[cfg(target_os = "android")]

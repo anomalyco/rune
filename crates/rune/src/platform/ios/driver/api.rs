@@ -3,6 +3,8 @@
 
 use std::ffi::c_void;
 use std::path::PathBuf;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+use std::sync::Arc;
 
 use rune_transfer::drag_out::{DragOperation, DragOperations, DragOutStart, DragOutcome};
 
@@ -14,6 +16,8 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::selection::touch_ui::{Handle, TouchSelectionSnapshot};
 use crate::runtime::{KeyboardEdit, KeyboardTarget, Waker};
 use crate::time::Instant;
+#[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+use crate::ColorScheme;
 use crate::{Haptic, KeyModifierState, Mods, SystemAccent, TouchPhase};
 
 use crate::platform::ios::drag_drop::DropSessionKind;
@@ -152,5 +156,20 @@ pub(in crate::platform::ios) trait IosApp {
     fn cancel_shares(&mut self);
     fn current_system_chrome(&self) -> crate::SystemChrome;
     fn take_system_chrome_change(&mut self) -> Option<crate::SystemChrome>;
+    fn take_inspect_socket(&mut self) -> Option<String>;
+    fn receive_frame_captures(&mut self) -> bool;
+    fn cancel_frame_captures(&mut self, error: crate::CaptureError);
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_key(&self) -> &str;
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_has_surface(&self) -> bool;
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_presented_counter(&self) -> Arc<std::sync::atomic::AtomicU64>;
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_rt(&self) -> Option<&crate::runtime::RuntimeCore>;
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_with_driver(&mut self, f: &mut dyn FnMut(&mut crate::runtime::RuntimeCore, &mut dyn crate::runtime::AppDriver));
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    fn inspect_set_color_scheme(&mut self, scheme: ColorScheme);
     fn shutdown(&mut self);
 }

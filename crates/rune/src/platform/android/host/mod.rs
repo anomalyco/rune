@@ -34,6 +34,7 @@ use self::emit::post_wake_from_any_thread;
 mod back;
 mod emit;
 mod insets;
+mod inspect;
 mod jni;
 mod saved_state;
 mod selection;
@@ -196,6 +197,8 @@ pub(super) struct Host {
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
+    #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+    pub(super) inspect: Option<crate::tooling::inspect_socket::mobile::MobileInspectBridge>,
     #[cfg(feature = "accessibility")]
     pub(super) a11y: crate::a11y::android::Adapter,
 }
@@ -228,6 +231,8 @@ impl Host {
             native_window: ptr::null_mut(),
             bridge,
             waker,
+            #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
+            inspect: None,
             #[cfg(feature = "accessibility")]
             a11y,
         }
@@ -342,6 +347,7 @@ impl Host {
     /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
     /// configuration change.
     pub(super) fn take_bridge_for_detach(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        inspect::shutdown_host(self);
         self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface {
             surface.detach_surface();
@@ -393,6 +399,7 @@ impl Host {
     }
 
     fn take_bridge_for_shutdown(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        inspect::shutdown_host(self);
         self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface {
             surface.detach_surface();
@@ -416,6 +423,7 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        inspect::shutdown_host(self);
         #[cfg(feature = "media")]
         crate::video::android_bridge::release_all_android_players();
         self.perf_hint.on_suspend();
@@ -526,8 +534,8 @@ fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
     let installed = HOST.with(|slot| {
         if let Some(host) = slot.borrow_mut().as_mut() {
             host.install_specs(specs);
-            let pumped = host.stack.pump();
-            drop(pumped);
+            let _ = host.stack.pump();
+            inspect::maybe_bind_host(host);
             true
         } else {
             PENDING_SPECS.with(|pending| *pending.borrow_mut() = Some(specs));
@@ -551,7 +559,8 @@ fn cached_cpu_first_env() -> Option<&'static str> {
 ///
 /// Starts `embed::prewarm()` before running `init` and waiting on `surfaceCreated` unless opted
 /// out via `CpuFirst::Only` / `RUNE_CPU_FIRST=only` or a caller-supplied `App::with_gpu`.
-pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+pub(crate) fn run<S: 'static>(mut app: App<S>) -> Result<(), String> {
+    let inspect_endpoint = app.inspect_socket.take();
     if super::prewarm::should_auto_prewarm(
         app.cpu_first,
         cached_cpu_first_env(),
@@ -559,6 +568,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
     ) {
         crate::platform::embed::prewarm();
     }
+    inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(vec![WindowSpec::from_app("main", app).into()]);
     Ok(())
 }
@@ -572,6 +582,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 /// `RUNE_CPU_FIRST=only` or `App::with_gpu`.
 pub(crate) fn run_windows(
     factory: Box<dyn FnOnce(&[Display]) -> Vec<AnyWindowSpec>>,
+    inspect_endpoint: Option<String>,
 ) -> Result<(), String> {
     let display = Display {
         id: None,
@@ -588,6 +599,7 @@ pub(crate) fn run_windows(
     if super::prewarm::should_auto_prewarm_specs(&specs, cached_cpu_first_env()) {
         crate::platform::embed::prewarm();
     }
+    inspect::set_explicit_endpoint(inspect_endpoint);
     install_initial_specs(specs);
     Ok(())
 }

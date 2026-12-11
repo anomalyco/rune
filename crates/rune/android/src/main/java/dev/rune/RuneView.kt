@@ -12,6 +12,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.database.ContentObserver
@@ -2657,6 +2658,17 @@ open class RuneView @JvmOverloads constructor(
         return token
     }
 
+    /**
+     * Opts into Rune's loopback-only live inspector socket (`127.0.0.1:<port>`, `[::1]:<port>`,
+     * or `localabstract:<name>`) in debuggable builds. Ignored in non-debuggable release APKs.
+     */
+    fun configureInspectSocket(endpoint: String?) {
+        if (detached || destroyed) return
+        val isDebuggable = (context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebuggable) return
+        nativeConfigureInspectSocket(endpoint)
+    }
+
     fun onDestroy() {
         destroyed = true
         if (detached) return
@@ -2761,6 +2773,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeTrimMemory(level: Int)
     private external fun nativeClockChanged(kind: Int)
     private external fun nativeDestroy()
+    private external fun nativeConfigureInspectSocket(endpoint: String?)
     private external fun nativeFilePickResult(
         requestId: Long,
         uris: Array<String>,

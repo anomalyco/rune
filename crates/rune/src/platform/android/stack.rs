@@ -37,6 +37,8 @@ use super::presence::PresenceStep;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
+#[cfg(all(not(target_arch = "wasm32"), any(feature = "tooling", feature = "hot", debug_assertions, test)))]
+pub(crate) mod inspect;
 mod lifecycle;
 mod saved_state;
 
@@ -546,6 +548,16 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Delivers completed asynchronous GPU frame captures to their owning pages.
+    #[cfg(target_os = "android")]
+    pub(crate) fn receive_frame_captures(&mut self) -> bool {
+        let mut received = false;
+        for page in self.slots.iter_mut().flatten() {
+            received |= page.receive_frame_captures();
+        }
+        received
+    }
+
     /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
     /// windows or close requests queued during the frame. Callers must pump pending opens and
     /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
@@ -698,6 +710,7 @@ impl PageStack {
         let wake = self.waker.clone();
         for slot in visible.into_iter().rev() {
             if let Some(Some(page)) = self.slots.get_mut(slot) {
+                page.cancel_frame_captures(crate::CaptureError::WindowClosed);
                 page.cancel_file_dialogs();
                 page.cancel_user_presence();
                 page.run_on_close(env.clone(), &wake);
