@@ -86,8 +86,18 @@ impl<S: 'static> App<S> {
         /// installed panic hook untouched, keeps other windows running, and shows Rune's built-in
         /// fallback UI (with Reload and Copy details buttons). Use [`Self::recover_panics_with`] to
         /// supply a custom fallback element and [`Self::on_panic`] to inspect or reset state when a
-        /// panic is caught. Requires compiling with `panic = "unwind"` (Rust's default); under
-        /// `panic = "abort"` this setting is a safe no-op.
+        /// panic is caught.
+        ///
+        /// In-canvas recovery requires `panic = "unwind"` (Rust's default on native targets). On
+        /// `wasm32-unknown-unknown` (`panic = "abort"`), `catch_unwind` cannot resume execution or
+        /// paint a fallback view inside the trapped WebAssembly instance; instead, Rune installs a
+        /// web panic hook during startup (chaining any previously installed panic hook and logging
+        /// to `console.error`) that latches the web host dead, sets `data-rune-panicked="true"` on
+        /// active canvases (or `document.documentElement` before a canvas exists), dispatches a
+        /// bubbling, cancelable `runepanic` DOM `CustomEvent` with
+        /// `detail: { message, location, phase }` on `canvas[data-rune-canvas]` (falling back to
+        /// `window`), and invokes any registered [`Self::on_panic`] callback when app state is not
+        /// already borrowed on the panicking call stack.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};
@@ -438,7 +448,9 @@ impl<S: 'static> App<S> {
         /// Calls `fallback` whenever this window is in panic recovery; render a button that calls
         /// [`Tx::recover_panic`] (and optionally resets app state) to resume normal rendering. If
         /// `fallback` itself panics, Rune falls back to its built-in recovery UI. Requires
-        /// `panic = "unwind"`; under `panic = "abort"` this setting is a safe no-op.
+        /// `panic = "unwind"`; on `wasm32` (`panic = "abort"`), listen for the bubbling
+        /// `runepanic` DOM `CustomEvent` (see [`Self::recover_panics`]) to render a host-page
+        /// reload banner.
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, TxHandler, col, el, text};
@@ -457,8 +469,11 @@ impl<S: 'static> App<S> {
         ///
         /// Runs with mutable access to the window's state and a fresh [`Tx`] so the app can record
         /// diagnostics, reset broken state, or announce recovery. If `f` itself panics, its
-        /// transaction is dropped and the fallback UI stays visible. Requires `panic = "unwind"`;
-        /// under `panic = "abort"` this setting is a safe no-op.
+        /// transaction is dropped and the fallback UI stays visible. Full in-window recovery
+        /// requires `panic = "unwind"`; on `wasm32` (`panic = "abort"`), Rune's web panic hook
+        /// still invokes `f` before abort whenever the app state is not already borrowed on the
+        /// panicking call stack, and always marks `data-rune-panicked="true"` and dispatches the
+        /// bubbling `runepanic` DOM `CustomEvent` (see [`Self::recover_panics`]).
         ///
         /// ```no_run
         /// use rune::{App, AppSpec, el};

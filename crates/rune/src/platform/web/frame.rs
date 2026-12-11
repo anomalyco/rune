@@ -199,6 +199,7 @@ impl FrameHost for WebFrameHost<'_> {
     }
 
     fn step_runtime(&mut self) -> StepInfo {
+        let _phase = super::panic_hook::enter_phase(crate::PanicPhase::View);
         let _runtime = StageGuard::enter(FrameStage::Runtime);
         self.r.frame_reports.latch_input();
         let now = Instant::now();
@@ -687,6 +688,7 @@ impl Browser {
     /// Draws a frame through the shared [`host_step::run`] frame sequencer: the runtime steps,
     /// then the CPU paints it, the GPU draws it, or both while handing over.
     pub(super) fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        if super::panic_hook::is_panicked() { event_loop.exit(); return; }
         self.resize_redraw.step(web_math::ResizeRedrawEvent::Drawing);
         if self.lost_device(event_loop) { return; }
         if self.terminal.failed() { return; }

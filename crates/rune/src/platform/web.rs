@@ -28,6 +28,7 @@ mod islands;
 mod lifecycle;
 mod page;
 mod page_fonts;
+mod panic_hook;
 mod pipelines;
 pub(crate) mod platform;
 mod pointer_telemetry;
@@ -142,6 +143,7 @@ fn cpu_first_asked() -> Option<String> {
 }
 
 pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
+    panic_hook::install();
     if app.web_inline() && !app.web_document && page::can_attach_inline(app.canvas_id.as_deref(), true, false)? {
         let canvas_id = app.canvas_id.clone().expect("inline canvas_id");
         let control = crate::app::IslandControl::new(canvas_id.clone());
@@ -157,6 +159,7 @@ pub(crate) fn run<S: 'static>(app: App<S>) -> Result<(), String> {
 /// Starts a shared browser event loop in island-only mode (no primary full-page app) when
 /// `web::mount_island` is called before any `App::run`.
 pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), String> {
+    panic_hook::install();
     #[cfg(feature = "web-video")]
     crate::video::enable_playback();
     let event_loop = EventLoop::<Wake>::with_user_event().build().map_err(|e| e.to_string())?;
@@ -176,12 +179,12 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default() });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target: None });
     Ok(())
 }
 
 fn run_pending(app: PendingApp) -> Result<(), String> {
-    console_error_panic_hook::set_once();
+    panic_hook::install();
     segmenter::install();
     text_probe();
     page::start(quitting(&app.shared), Box::new(move || spawn(app)))
@@ -224,13 +227,15 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
     islands.install_page_host(&proxy);
     page::occupy(quitting(&shared), app.same_tab_router.take());
     let resize_redraw = frame::ResizeRedraw::new(proxy.clone());
+    let running: Rc<RefCell<Option<Running>>> = Rc::default();
+    let panic_target = Some(panic_hook::register_target(true, None, shared.clone(), Rc::downgrade(&running)));
     event_loop.spawn_app(Browser { app: Some(app), shared, app_woken, proxy, resize_redraw, window: None, embedded: false, document: false, transparent: false, click_through_empty: false, preserve_host_focus: false, owns_canvas: true,
-        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running: Rc::default(),
+        borrowed: page::Borrowed::default(), start: Start::GpuFirst, fonts: Rc::default(), pending: Rc::default(), warmed: Rc::default(), running,
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
         pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
-        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default() });
+        gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target });
     Ok(())
 }
 
@@ -300,6 +305,8 @@ struct Browser {
     gpu_startup: (crate::machine::Seq, web_math::GpuStartup),
     /// Error from a failed CPU-first WebGPU probe, kept for the combined error if WebGL2 fails too.
     webgpu_err: Rc<RefCell<Option<String>>>,
+    /// Primary app registration for Rune's web panic hook; cleared on retire/exit.
+    panic_target: Option<panic_hook::TargetGuard>,
 }
 
 struct Running {
@@ -461,6 +468,7 @@ impl Browser {
             r.app.cancel_after_presented();
             r.close();
         }
+        self.panic_target = None;
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
             canvas.remove();
         }
@@ -488,6 +496,7 @@ impl Browser {
     /// Makes the running app once its fonts are in, and for a page that starts on the GPU its
     /// GPU too: the runtime, the input bridge and what draws its first frame.
     fn start_app(&mut self, event_loop: &ActiveEventLoop) {
+        if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.running.borrow().is_some() || self.app.is_none() { return; }
         let Some(window) = self.window.clone() else { return };
         if self.fonts.borrow().is_none() { return; }

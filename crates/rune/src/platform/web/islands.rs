@@ -75,6 +75,7 @@ struct IslandSlot {
     pending_gpu: Rc<RefCell<Option<Result<gpu::ReadyGpu, String>>>>,
     pending: Option<PendingIsland>,
     lost: Rc<RefCell<Option<gpu::Loss>>>,
+    _panic_target: super::panic_hook::TargetGuard,
 }
 
 impl IslandSlot {

@@ -69,6 +69,7 @@ impl IslandManager {
                     continue;
                 }
             };
+            canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
             canvas.set_attribute("data-rune-canvas", "").ok();
             if !canvas.has_attribute("tabindex") {
                 canvas.set_attribute("tabindex", "0").ok();
@@ -120,8 +121,9 @@ impl IslandManager {
                     pending.shared.clone(),
                     pending.control.clone(),
                 );
+                let gpu_canvas = canvas.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let res = match gpu::gpu(canvas, features, &shared_core.quitting, false).await {
+                    let res = match gpu::gpu(gpu_canvas, features, &shared_core.quitting, false).await {
                         Ok((gpu, surface)) => {
                             let backend = gpu.adapter.get_info().backend;
                             if backend == wgpu::Backend::BrowserWebGpu
@@ -151,6 +153,13 @@ impl IslandManager {
             }
             let window_id = window.id();
             let resize_redraw = frame::ResizeRedraw::new_event(proxy.clone(), Wake::IslandResizeRedraw(window_id));
+            let running: Rc<RefCell<Option<Running>>> = Rc::default();
+            let panic_target = super::super::panic_hook::register_target(
+                false,
+                Some(canvas.clone()),
+                pending.shared.clone(),
+                Rc::downgrade(&running),
+            );
             self.slots.push(IslandSlot {
                 id: pending.id,
                 control: pending.control.clone(),
@@ -160,12 +169,13 @@ impl IslandManager {
                 shared: pending.shared.clone(),
                 independent_shared: pending.independent_shared,
                 independent_quit_unmounts: pending.independent_quit_unmounts,
-                running: Rc::default(),
+                running,
                 resize_redraw,
                 fonts,
                 pending_gpu,
                 pending: Some(pending),
                 lost: Rc::default(),
+                _panic_target: panic_target,
             });
             for sub in extra {
                 if let Err(err) = self.enqueue(sub) {

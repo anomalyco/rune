@@ -263,6 +263,26 @@ impl<S: 'static> SharedIslandRuntime<S> {
         true
     }
 
+    /// Invokes `App::on_panic` with `&mut S` and a fresh `Tx` when configured and when `S` is
+    /// not currently borrowed on the panicking call stack. Returns `true` if the callback ran.
+    pub(crate) fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
+        if self.hooks.on_panic.is_none() {
+            return false;
+        }
+        let Ok(mut state) = self.state.state.try_borrow_mut() else {
+            return false;
+        };
+        let mut app = AppRefMut {
+            state: &mut *state,
+            poll: self.poll,
+            on_key: self.on_key,
+            hooks: &mut self.hooks,
+            state_mutated: None,
+        };
+        self.core.invoke_on_panic(&mut app, report);
+        true
+    }
+
     /// Synchronizes this island with mutations performed by sibling islands in the same group.
     /// Returns `true` when this island was invalidated and needs a redraw.
     pub(crate) fn sync_from_shared(&mut self) -> bool {

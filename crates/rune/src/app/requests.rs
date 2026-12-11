@@ -337,6 +337,13 @@ impl SharedCore {
         *self.window_error.lock().unwrap() = error;
     }
 
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) fn try_set_window_error(&self, error: Option<String>) {
+        if let Ok(mut slot) = self.window_error.try_lock() {
+            *slot = error;
+        }
+    }
+
     pub(crate) fn take_window(&self) -> WindowRequests {
         std::mem::take(&mut self.requests.lock().unwrap())
     }
