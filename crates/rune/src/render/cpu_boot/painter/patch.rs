@@ -515,9 +515,7 @@ impl CpuPainter {
             &mut self.dirty_rects,
         );
         let rects = self.dirty_rects.to_vec();
-        if has_geom_change {
-            self.layer_cache.touch_active(&prev.bins.layers);
-        }
+        self.layer_cache.touch_active(&prev.bins.layers);
         self.glyph_pages = Some(cur_glyph_pages);
         self.has_outlines = scene.outlines.is_some();
         self.image_stamps.observe_scene(scene);
