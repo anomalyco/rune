@@ -42,13 +42,13 @@ fn network_gate_deduplicates_identical_and_non_canonical_updates() {
     assert_eq!(gate.observe(wifi), None);
 
     assert_eq!(gate.observe(NetworkStatus::OFFLINE), Some(NetworkStatus::OFFLINE));
+    let mut dirty_offline = NetworkStatus::new(false, true, true, NetworkKind::Cellular);
+    assert_eq!(dirty_offline, NetworkStatus::OFFLINE);
+    dirty_offline.expensive = true;
+    dirty_offline.constrained = true;
+    dirty_offline.kind = NetworkKind::Cellular;
     assert_eq!(
-        gate.observe(NetworkStatus {
-            online: false,
-            expensive: true,
-            constrained: true,
-            kind: NetworkKind::Cellular,
-        }),
+        gate.observe(dirty_offline),
         None,
         "non-canonical offline state must sanitize and deduplicate"
     );

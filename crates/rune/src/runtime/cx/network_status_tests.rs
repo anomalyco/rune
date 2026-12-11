@@ -39,12 +39,11 @@ fn network_status_defaults_to_unknown_and_unread_views_stay_clean() {
     assert_eq!(rt.state.views.get(), 1, "view that never read cx.network_status() must not rebuild");
 
     // Non-canonical offline status normalizes to OFFLINE and deduplicates.
-    assert!(!rt.set_network_status(NetworkStatus {
-        online: false,
-        expensive: true,
-        constrained: true,
-        kind: NetworkKind::Wifi,
-    }));
+    let mut dirty_offline = NetworkStatus::new(false, true, true, NetworkKind::Wifi);
+    dirty_offline.expensive = true;
+    dirty_offline.constrained = true;
+    dirty_offline.kind = NetworkKind::Wifi;
+    assert!(!rt.set_network_status(dirty_offline));
     assert_eq!(rt.network_status(), NetworkStatus::OFFLINE);
 }
 
@@ -150,12 +149,10 @@ fn on_network_change_fires_only_on_real_transitions() {
 
     // Duplicate OFFLINE (including dirty offline flags) -> does NOT fire.
     assert!(!rt.set_network_status(NetworkStatus::OFFLINE));
-    assert!(!rt.set_network_status(NetworkStatus {
-        online: false,
-        expensive: true,
-        constrained: false,
-        kind: NetworkKind::Cellular,
-    }));
+    let mut dirty_offline = NetworkStatus::new(false, true, false, NetworkKind::Cellular);
+    dirty_offline.expensive = true;
+    dirty_offline.kind = NetworkKind::Cellular;
+    assert!(!rt.set_network_status(dirty_offline));
     assert_eq!(rt.state.events.len(), 1);
 
     // OFFLINE -> Wi-Fi -> fires once.
