@@ -177,6 +177,7 @@ impl RuntimeCore {
             (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages) = (None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.keyboard_inset, m.safe_area, m.defaults) = (0.0, 0.0, [0.0; 4], cx::ViewDefaults::default());
+            m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
         }
         (m, &mut self.text)
     }
@@ -236,6 +237,7 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
+            keyboard_inset_read: self.keyboard_inset_read.clone(),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
             edr_headroom: self.edr_headroom.clone(),

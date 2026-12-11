@@ -13,7 +13,7 @@ impl Running {
     fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
-        let visual = web_math::platform_events::parse_visual_viewport(&event["visual"]);
+        let visual = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
         let visual_moved = self.input.visual_viewport != visual;
         self.input.visual_viewport = visual;
         let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
@@ -27,8 +27,10 @@ impl Running {
             if !visual_moved && !applied.needs_frame { return false; }
             if text_focused && visual_moved && applied.has_visual_band { self.app.rt_mut().request_caret_follow(); }
             if applied.needs_frame || text_focused { return true; }
+            let app_handles_keyboard = self.app.rt().keyboard_inset_read();
             self.input.visual_viewport_sent = visual;
-            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]); sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
+            self.input.app_handles_keyboard_sent = app_handles_keyboard;
+            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]); sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
             return false;
         }
         if moved { self.resize_surface(window, phys, scale); }

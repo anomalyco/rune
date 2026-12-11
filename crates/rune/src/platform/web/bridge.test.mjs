@@ -2130,7 +2130,7 @@ test('takeTouchTimestamp captures PointerEvent.timeStamp in FIFO order, expands 
     }
 });
 
-test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
+test('scheduleTouchHoldConfirm uses user-visible postTask, re-yields up to 2 turns on isInputPending, and cancels cleanly', async () => {
     const { events, h } = setup();
     const origScheduler = globalThis.scheduler;
     const origNav = globalThis.navigator;
@@ -2172,7 +2172,7 @@ test('scheduleTouchHoldConfirm uses background postTask, re-yields up to 2 turns
         pendingChecks = 5;
         bridge.scheduleTouchHoldConfirm(h, 42);
         assert.equal(tasks.length, 1);
-        assert.equal(tasks[0].opts.priority, 'background');
+        assert.equal(tasks[0].opts.priority, 'user-visible');
         tasks[0].run();
         assert.equal(events.length, 0);
         assert.equal(tasks.length, 2);
@@ -2344,7 +2344,7 @@ test('keydown forwards BrowserBack and BrowserForward and prevents default only 
     }
 });
 
-test('scheduleTouchHoldConfirm waits two animation frames before confirming so pointerup delivered after raf1 cancels the hold', () => {
+test('scheduleTouchHoldConfirm waits one post-deadline animation frame plus user-visible task and cancels cleanly on touchmove or pointerup', () => {
     const { events, h } = setup();
     const origRAF = globalThis.requestAnimationFrame;
     const origCAF = globalThis.cancelAnimationFrame;
@@ -2392,31 +2392,35 @@ test('scheduleTouchHoldConfirm waits two animation frames before confirming so p
         for (const t of batch) t.run();
     };
     try {
-        // Reproduce the measured Chromium post-stall order:
-        // 1. Stale rAF schedules confirmation.
-        // 2. Background tasks + raf1 + post-raf1 tasks all run with isInputPending() === false.
-        // 3. Waiting pointerup arrives AFTER raf1 and calls cancelTouchHoldConfirm(h).
-        // 4. raf2 + trailing tasks run: touch_hold_confirm must NOT have fired.
-        bridge.scheduleTouchHoldConfirm(h, 99);
+        // Immediate touchmove/pointerup before raf1 cancels the pending rAF so idle page sleeps.
+        bridge.scheduleTouchHoldConfirm(h, 98);
+        assert.equal(rafs.size, 1);
         flushTasks();
-        assert.deepEqual(events, [], 'must not confirm on a background task before raf1');
-        flushOneRaf(); // raf1 (overdue post-stall frame)
-        flushTasks();
-        assert.deepEqual(events, [], 'must not confirm after only raf1 before fresh post-stall raf2');
-
-        // Waiting pointerup arrives after raf1 commits and cancels the hold.
+        assert.deepEqual(events, [], 'must not confirm before raf1');
         bridge.cancelTouchHoldConfirm(h);
-        assert.equal(rafs.size, 0, 'cancelling must cancel pending raf2 so idle page sleeps');
+        assert.equal(rafs.size, 0, 'cancelling before raf1 must cancel pending rAF');
         flushOneRaf();
         flushTasks();
         assert.deepEqual(events, []);
 
-        // Genuine hold (no pointerup): confirms after raf1 -> raf2 -> background task.
-        bridge.scheduleTouchHoldConfirm(h, 100);
-        flushOneRaf(); // raf1
+        // touchmove/pointerup arriving after raf1 queues the trailing task aborts the task cleanly.
+        bridge.scheduleTouchHoldConfirm(h, 99);
+        flushOneRaf();
+        assert.equal(rafs.size, 0, 'must not schedule a second rAF');
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].opts.priority, 'user-visible');
+        assert.deepEqual(events, [], 'must wait for trailing user-visible task after raf1');
+        bridge.cancelTouchHoldConfirm(h);
+        assert.equal(tasks[0].aborted, true);
+        flushTasks();
         assert.deepEqual(events, []);
-        flushOneRaf(); // raf2
-        assert.deepEqual(events, [], 'must wait for trailing background task after raf2');
+
+        // Genuine hold: confirms after 1 rAF -> trailing user-visible task.
+        bridge.scheduleTouchHoldConfirm(h, 100);
+        flushOneRaf();
+        assert.equal(tasks.length, 1);
+        assert.equal(tasks[0].opts.priority, 'user-visible');
+        assert.deepEqual(events, []);
         flushTasks();
         assert.deepEqual(events, [{ kind: 'touch_hold_confirm', attempt: 100 }]);
         assert.equal(rafs.size, 0);
@@ -3322,6 +3326,98 @@ test('syncVisualViewport shifts covered focused fields above the keyboard withou
             bridge.syncCaret(ctx.h, 24, 520, 2, 24);
             bridge.syncVisualViewport(ctx.h, 0, 362, 699);
             assert.equal(ctx.canvas.style.transform || '', '');
+        } finally {
+            bridge.destroy(ctx.h);
+        }
+    }
+});
+
+test('syncVisualViewport with appHandlesKeyboard suppresses upward keyboardShift, resets window.scrollY drift, and compensates offsetTop', () => {
+    const { doc, win, body, canvas, h } = setup({ coarsePointer: true });
+    const cpu = doc.createElement('canvas');
+    cpu.setAttribute('data-rune-cpu', '');
+    body.insertBefore(cpu, canvas);
+    const scrollCalls = [];
+    win.scrollY = 0;
+    win.scrollTo = (x, y) => {
+        scrollCalls.push([x, y]);
+        win.scrollY = y;
+    };
+    try {
+        // Focus bottom field covered by keyboard.
+        bridge.sync(h, 'composer', 'hello', 0, 5, 5, false);
+        bridge.activate(h);
+        bridge.syncCaret(h, 24, 520, 2, 24);
+
+        // Legacy mode (appHandlesKeyboard = false) shifts canvas upward.
+        bridge.syncVisualViewport(h, 0, 362, 699, false);
+        assert.equal(h.keyboardShiftY, 198);
+        assert.equal(canvas.style.transform, 'translate3d(0, -198px, 0)');
+        assert.equal(scrollCalls.length, 0);
+
+        // Switching to appHandlesKeyboard = true clears upward keyboardShiftY immediately without
+        // pushing the header off-screen, and resets iOS accessory-bar window.scrollY drift.
+        win.scrollY = 44;
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(h.viewportOffsetY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(win.scrollY, 0);
+
+        // Further scrollY drift while keyboardShiftY is already 0 still calls window.scrollTo(0, 0).
+        scrollCalls.length = 0;
+        win.scrollY = 18;
+        bridge.syncVisualViewport(h, 0, 362, 699, true);
+        assert.deepEqual(scrollCalls, [[0, 0]]);
+        assert.equal(h.keyboardShiftY, 0);
+
+        // Safari visualViewport.offsetTop pan applies positive downward compensation while keeping
+        // keyboardShiftY === 0 and aligning hidden input caret origin.
+        bridge.syncVisualViewport(h, 24, 386, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(h.viewportOffsetY, 24);
+        assert.equal(canvas.style.transform, 'translate3d(0, 24px, 0)');
+        assert.equal(cpu.style.transform, 'translate3d(0, 24px, 0)');
+        assert.equal(h.a11y.style.transform, 'translate3d(0, 24px, 0)');
+        assert.equal(h.textarea.style.top, '544px');
+
+        // Retracting offsetTop back to 0 clears the transform cleanly.
+        bridge.syncVisualViewport(h, 0, 699, 699, true);
+        assert.equal(h.keyboardShiftY, 0);
+        assert.equal(h.viewportOffsetY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+        assert.equal(h.a11y.style.transform, '');
+        assert.equal(h.textarea.style.top, '520px');
+
+        // destroy clears an active viewportOffsetY transform cleanly.
+        bridge.syncVisualViewport(h, 30, 392, 699, true);
+        assert.equal(canvas.style.transform, 'translate3d(0, 30px, 0)');
+        bridge.destroy(h);
+        assert.equal(h.viewportOffsetY, 0);
+        assert.equal(canvas.style.transform, '');
+        assert.equal(cpu.style.transform, '');
+    } finally {
+        if (!h.disposed) bridge.destroy(h);
+        cpu.remove();
+    }
+
+    // Embedded and page modes never reset window.scrollY or apply offsetTop transform.
+    for (const opts of [{ embedded: true }, { page: true }]) {
+        const ctx = setup(opts);
+        const calls = [];
+        ctx.win.scrollY = 120;
+        ctx.win.scrollTo = (x, y) => calls.push([x, y]);
+        try {
+            bridge.sync(ctx.h, 'f', 'abc', 0, 3, 3, false);
+            bridge.syncCaret(ctx.h, 24, 520, 2, 24);
+            bridge.syncVisualViewport(ctx.h, 24, 386, 699, true);
+            assert.equal(ctx.canvas.style.transform || '', '');
+            assert.deepEqual(calls, []);
         } finally {
             bridge.destroy(ctx.h);
         }

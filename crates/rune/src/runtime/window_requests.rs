@@ -244,6 +244,9 @@ pub(crate) struct HostState {
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
     pub(in crate::runtime) keyboard_inset: f32,
+    /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
+    /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
+    pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     /// Host-supplied foldable display features (`Runtime::set_display_features`); `None` falls
     /// back to `RUNE_DISPLAY_FEATURES` on desktop native targets or `&[]` elsewhere.
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
@@ -384,6 +387,7 @@ impl HostState {
             tablet_setting_gen: 0,
             safe_area: None,
             keyboard_inset: 0.0,
+            keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
             display_features: None,
             visual_viewport_y: None,
             viewport_state: cx::viewport::HostViewportState::default(),

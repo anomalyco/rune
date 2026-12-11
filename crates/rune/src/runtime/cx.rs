@@ -130,6 +130,7 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
@@ -258,7 +259,6 @@ impl CxCore {
         renderer_kind -> crate::RendererKind => renderer_kind;
         render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;
-        keyboard_inset -> f32 => keyboard_inset;
         system_contrast -> Option<crate::SystemContrast> => system_contrast;
         system_increased_contrast -> bool => system_increased_contrast;
         system_reduced_transparency -> bool => system_reduced_transparency;

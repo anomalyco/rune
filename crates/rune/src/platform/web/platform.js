@@ -812,19 +812,20 @@ export function viewport(canvas, callback, embedded) {
     // instead of shrinking to `window.visualViewport`: iOS Safari and Chrome on Android (since
     // Chrome 108's default `interactive-widget=resizes-visual`) resize only the visual viewport
     // when the virtual keyboard opens. Leaving the canvas at the layout viewport prevents squash
-    // distortion and spurious relayouts; instead report the unzoomed visual viewport's vertical
-    // band so Rune can scroll or shift only the focused field into view.
+    // distortion and spurious relayouts; instead report the visual viewport's vertical band
+    // (plus `scale` when pinch-zoomed past 1.01) so Rune preserves `keyboard_inset` detection
+    // under accessibility pinch-zoom without mistaking pure pinch-zoom for a keyboard.
     const readViewport = () => {
         const s = getComputedStyle(probe);
         const layoutH = Number.isFinite(innerHeight) && innerHeight > 0 ? innerHeight : 0;
         const v = window.visualViewport;
-        const zoomed = v && typeof v.scale === 'number' && v.scale > 1.01;
+        const scale = v && typeof v.scale === 'number' && Number.isFinite(v.scale) && v.scale > 0 ? v.scale : 1;
         let visual = null;
-        if (!embedded && v && !zoomed && layoutH > 0) {
+        if (!embedded && v && layoutH > 0) {
             const top = typeof v.offsetTop === 'number' && Number.isFinite(v.offsetTop) ? Math.max(0, v.offsetTop) : 0;
             const vh = typeof v.height === 'number' && Number.isFinite(v.height) && v.height > 0 ? v.height : layoutH;
             const bottom = Math.min(layoutH, top + vh);
-            if (bottom > top) visual = [top, bottom, layoutH];
+            if (bottom > top) visual = scale > 1.01 ? [top, bottom, layoutH, scale] : [top, bottom, layoutH];
         }
         return {
             h: largestHeight || innerHeight,

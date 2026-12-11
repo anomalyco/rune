@@ -45,7 +45,8 @@ impl RuntimeCore {
         {
             let at = sticky::anchored_target(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, k, self.viewport);
             let b = anchor::boundary_index(nodes, anc);
-            let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport);
+            let win = self.anchor_window_bounds(a.backdrop);
+            let bounds = anchor::anchor_bounds(nodes, &self.tree.tables, scrolls, &self.commit.virtuals, b, self.viewport, win);
             let (w, h) = (nodes[anc].target[2] - nodes[anc].target[0], nodes[anc].target[3] - nodes[anc].target[1]);
             let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
             sx += f64::from(ax - nodes[anc].target[0]);
@@ -88,7 +89,8 @@ impl RuntimeCore {
         let a = n.above.as_ref()?;
         let j = anchor_index(nodes, i, a)?;
         let b = anchor::boundary_index(nodes, i);
-        Some(anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport))
+        let win = self.anchor_window_bounds(a.backdrop);
+        Some(anchor::resolved_placement(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, (n.local.w, n.local.h), self.viewport, win))
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when

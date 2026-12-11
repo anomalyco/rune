@@ -172,14 +172,24 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     assert.equal(cpu.style.top, '0');
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
 
-    // Pinch-zoom shrinks visualViewport by 1/scale: do not report it as a keyboard inset.
+    // Pinch-zoom (scale > 1.01) appends `scale` as a 4th element so Rust distinguishes pure
+    // pinch-zoom from an open virtual keyboard under accessibility pinch-zoom.
     events.length = 0;
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 2]]);
 
-    // Boundary check: scale <= 1.01 reports visual band; scale > 1.01 is ignored as pinch-zoom.
+    // Accessibility 2x pinch-zoom with an open 337px keyboard (height = 362 / 2 = 181).
     events.length = 0;
+    visualViewport.offsetTop = 0;
+    visualViewport.height = 181;
+    visualViewport.dispatchEvent({ type: 'resize' });
+    assert.deepEqual(events.map(e => e.visual), [[0, 181, 699, 2]]);
+
+    // Boundary check: scale <= 1.01 reports 3-element unzoomed band; scale > 1.01 includes scale.
+    events.length = 0;
+    visualViewport.offsetTop = 24;
+    visualViewport.height = 362;
     visualViewport.scale = 1.01;
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.map(e => e.visual), [[24, 386, 699]]);
@@ -187,7 +197,7 @@ test('viewport keeps GPU and CPU canvases at layout-viewport CSS bounds while re
     events.length = 0;
     visualViewport.scale = 1.02;
     visualViewport.dispatchEvent({ type: 'resize' });
-    assert.deepEqual(events.map(e => e.visual), [null]);
+    assert.deepEqual(events.map(e => e.visual), [[24, 386, 699, 1.02]]);
 
     // Unzoomed retraction restores full layout height band.
     events.length = 0;
@@ -1971,13 +1981,13 @@ test('viewport propagates 200% root font-size changes on resize, visualViewport,
     win.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 2 }]);
 
-    // Pinch-zoom to 2x at 320px keeps visual band null (not a keyboard inset) and catches font-size changes.
+    // Pinch-zoom to 2x at 320px reports scale alongside visual band (Rust filters pure pinch-zoom) and catches font-size changes.
     events.length = 0;
     rootStyle.fontSize = '24px';
     visualViewport.scale = 2;
     visualViewport.dispatchEvent({ type: 'resize' });
     assert.deepEqual(events.filter(e => e.kind === 'text_scale'), [{ kind: 'text_scale', scale: 1.5 }]);
-    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [null]);
+    assert.deepEqual(events.filter(e => e.kind === 'viewport').map(e => e.visual), [[0, 568, 568, 2]]);
 
     // Returning from background tab catches root font-size changes made in browser settings.
     events.length = 0;

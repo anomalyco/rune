@@ -12,6 +12,8 @@ use crate::runtime::RuntimeCore;
 
 /// Sub-pixel / 1 CSS pt noise floor matching `visual_viewport_y` filtering.
 const EPS: f32 = 1.0;
+/// Visual viewport scale above which `platform.js` includes `scale` for pinch-zoom resolution.
+const PINCH_ZOOM_SCALE_THRESHOLD: f32 = 1.01;
 /// Minimum layout-height shrink (CSS pt) treated as a `resizes-content` keyboard while a text
 /// field has focus on a non-hover (touch) device. Exceeds typical mobile URL bar height (~56–88 pt)
 /// while catching compact and landscape soft keyboards.
@@ -33,8 +35,8 @@ pub(crate) struct WebViewportSample {
     pub(crate) layout_h: f32,
     /// Browser `100lvh` height in CSS points (`0.0` when unavailable).
     pub(crate) large_h: f32,
-    /// Unzoomed `window.visualViewport` band `[top, bottom, layout_h]`, or `None` when embedded,
-    /// unavailable, or pinch-zoomed (`visualViewport.scale > 1.01`).
+    /// Resolved unscaled `window.visualViewport` band `[top, bottom, layout_h]`, or `None` when
+    /// embedded, unavailable, or pure pinch-zoom (`offsetTop + height * scale >= layout_h - EPS`).
     pub(crate) visual: Option<[f32; 3]>,
     /// True for inline `App::canvas_id` islands and `App::web_document` page mode.
     pub(crate) embedded: bool,
@@ -221,6 +223,47 @@ impl WebViewportKeyboard {
         }
         false
     }
+}
+
+/// Resolves a raw browser `visualViewport` band `(top, bottom, layout_h)` at pinch-zoom `scale`
+/// into an unscaled layout-viewport band `[top, unscaled_bottom, layout_h]`, or `None` when
+/// invalid or pure pinch-zoom (`top + (bottom - top) * scale >= layout_h - EPS`).
+pub(crate) fn resolve_scaled_visual_viewport(
+    top: f32,
+    bottom: f32,
+    layout_h: f32,
+    scale: f32,
+) -> Option<[f32; 3]> {
+    if !top.is_finite()
+        || !bottom.is_finite()
+        || !layout_h.is_finite()
+        || !scale.is_finite()
+        || layout_h <= 0.0
+        || scale <= 0.0
+        || bottom <= top
+    {
+        return None;
+    }
+    if scale <= PINCH_ZOOM_SCALE_THRESHOLD {
+        return Some([top, bottom, layout_h]);
+    }
+    let unscaled_bottom = top + (bottom - top) * scale;
+    if !unscaled_bottom.is_finite() || unscaled_bottom >= layout_h - EPS {
+        return None;
+    }
+    Some([top, unscaled_bottom, layout_h])
+}
+
+/// Parses a `platform.js` `visual` JSON array (`[top, bottom, layout_h]` when unzoomed or
+/// `[top, bottom, layout_h, scale]` when pinch-zoomed past `1.01`), returning the unscaled
+/// vertical band or `None` on pure pinch-zoom / invalid input.
+pub(crate) fn parse_web_visual_viewport(value: &serde_json::Value) -> Option<[f32; 3]> {
+    let [top, bottom, layout_h] = super::platform_events::parse_visual_viewport(value)?;
+    let scale = match value.as_array()?.get(3) {
+        None => 1.0,
+        Some(s) => s.as_f64()? as f32,
+    };
+    resolve_scaled_visual_viewport(top, bottom, layout_h, scale)
 }
 
 /// Steps `kb` and pushes the resulting viewport geometry into `rt`.
