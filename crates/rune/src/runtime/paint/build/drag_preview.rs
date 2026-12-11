@@ -235,6 +235,8 @@ fn populate_preview_scene(
             scene.set(n.id, P_TEXT, tc);
         }
         if n.vis.icon_turn != 0.0 { scene.set(n.id, P_ICON_TURN, n.vis.icon_turn); }
+        if let Some(ca) = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_CONIC_ANGLE)) { scene.set(n.id, P_CONIC_ANGLE, ca); }
+        if let Some(dp) = src_scene.zip(live_id).and_then(|(s, id)| s.get(id, P_DASH_PHASE)) { scene.set(n.id, P_DASH_PHASE, dp); }
     }
     let _ = scene.frame();
     scene

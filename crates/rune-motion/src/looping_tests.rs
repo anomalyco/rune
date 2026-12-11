@@ -709,6 +709,8 @@ fn essential_builder_defaults_off_and_survives_fps_and_easing() {
         LoopSpec::opacity(1.0, 0.0, 0.2, 1.0),
         LoopSpec::scale(1.0, 0.0, 0.9, 1.1),
         LoopSpec::rotation(1.0),
+        LoopSpec::conic_angle(1.0),
+        LoopSpec::dash_phase(1.0),
         LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]),
     ];
     for spec in specs {
@@ -735,6 +737,8 @@ fn essential_tracks_sample_as_if_motion_were_not_reduced() {
         LoopSpec::cycle(cycle),
         LoopSpec::opacity(1.0, 0.0, 0.2, 1.0),
         LoopSpec::rotation(1.0).fps(30.0),
+        LoopSpec::conic_angle(1.0).fps(30.0),
+        LoopSpec::dash_phase(1.0).fps(30.0),
         LoopSpec::scale(1.0, 0.0, 0.9, 1.1),
         LoopSpec::slide(1.0, [0.0, 0.0], [1.0, 0.0]).easing(Easing::LINEAR),
         LoopSpec::sequence(Sequence::new(BEATS).repeating()),
@@ -770,6 +774,10 @@ fn held_still_waits_for_the_cooling_envelope_on_kinds_that_use_it() {
         (LoopSpec::cycle(cycle), false),
         (LoopSpec::rotation(1.0), false),
         (LoopSpec::rotation(1.0).fps(30.0), false),
+        (LoopSpec::conic_angle(1.0), false),
+        (LoopSpec::conic_angle(1.0).fps(30.0), false),
+        (LoopSpec::dash_phase(1.0), false),
+        (LoopSpec::dash_phase(1.0).fps(30.0), false),
         (LoopSpec::opacity(1.0, 0.0, 0.2, 1.0), false),
         // One-shots hold their end pose (or let go) whatever the envelope does.
         (LoopSpec::sequence(Sequence::new(BEATS)), false),
@@ -821,4 +829,48 @@ fn set_enabled_snap_lands_amplitude_immediately_without_cooling_tail() {
 
     track.set_enabled(true, 0.30, true);
     assert!(track.active(0.30), "snapped re-enable must restore amplitude to 1 immediately");
+}
+
+#[test]
+fn conic_angle_and_dash_phase_pacing_retime_and_finite_times() {
+    let conic = LoopSpec::conic_angle(2.0);
+    assert_eq!(conic.kind, LoopKind::ConicAngle);
+    assert_eq!(conic.fps(24.0).kind, LoopKind::ConicAnglePaced { fps: 24.0 });
+    assert_eq!(conic.fps(24.0).fps(Cycle::DISPLAY_RATE), conic);
+    assert_eq!(LoopTrack::new(conic.fps(24.0), 0.0).frame_interval(), Some(1.0 / 24.0));
+
+    let mut conic_track = LoopTrack::new(conic, 0.0);
+    assert!((conic_track.sample(0.5, false) - core::f32::consts::FRAC_PI_2).abs() < 1e-6);
+    assert_eq!(conic_track.sample(0.5, true), 0.0, "reduced motion holds conic rest angle");
+    let before = conic_track.sample(0.5, false);
+    conic_track.retime(LoopSpec::conic_angle(4.0).fps(20.0), 0.5);
+    assert!((conic_track.sample(0.5, false) - before).abs() < 1e-6, "retime preserves conic phase");
+
+    let finite_conic = LoopTrack::with_times(LoopSpec::conic_angle(1.0), 2, 0.0);
+    assert!(finite_conic.is_finite());
+    assert_eq!(finite_conic.times(), Some(2));
+    assert!(finite_conic.active(1.5));
+    assert!((finite_conic.sample(1.5, false) - core::f32::consts::PI).abs() < 1e-6);
+    assert!(!finite_conic.active(2.0));
+    assert!((finite_conic.sample(2.0, false) - core::f32::consts::TAU).abs() < 1e-6);
+
+    let dash = LoopSpec::dash_phase(0.8);
+    assert_eq!(dash.kind, LoopKind::DashPhase);
+    assert_eq!(dash.fps(30.0).kind, LoopKind::DashPhasePaced { fps: 30.0 });
+    assert_eq!(dash.fps(30.0).fps(Cycle::DISPLAY_RATE), dash);
+    assert_eq!(LoopTrack::new(dash.fps(30.0), 0.0).frame_interval(), Some(1.0 / 30.0));
+
+    let mut dash_track = LoopTrack::new(dash, 0.0);
+    assert!((dash_track.sample(0.2, false) - 0.25).abs() < 1e-6);
+    assert_eq!(dash_track.sample(0.2, true), 0.0, "reduced motion holds dash rest phase");
+    let dash_before = dash_track.sample(0.2, false);
+    dash_track.retime(LoopSpec::dash_phase(1.6), 0.2);
+    assert!((dash_track.sample(0.2, false) - dash_before).abs() < 1e-6, "retime preserves dash phase");
+
+    let finite_dash = LoopTrack::with_times(LoopSpec::dash_phase(0.5), 2, 0.0);
+    assert!(finite_dash.is_finite());
+    assert!(finite_dash.active(0.75));
+    assert!((finite_dash.sample(0.75, false) - 0.5).abs() < 1e-6);
+    assert!(!finite_dash.active(1.0));
+    assert!((finite_dash.sample(1.0, false) - 1.0).abs() < 1e-6);
 }

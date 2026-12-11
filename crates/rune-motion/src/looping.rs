@@ -18,6 +18,15 @@ pub enum LoopKind {
     Rotation,
     /// A `Rotation` sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
     RotationPaced { fps: f32 },
+    /// Clockwise sweep of a conic gradient's start angle (`0..TAU` radians per period) without
+    /// rotating the element, its children, or its hit area.
+    ConicAngle,
+    /// A `ConicAngle` loop sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
+    ConicAnglePaced { fps: f32 },
+    /// Advances a dashed border's phase by one dash+gap cycle (`0..1` normalized) per period.
+    DashPhase,
+    /// A `DashPhase` loop sampled on its own timer at `fps` Hz ([`LoopSpec::fps`]).
+    DashPhasePaced { fps: f32 },
     /// An eased one-way sweep that wraps, in fractions of the node's own size (an
     /// indeterminate progress segment). Descendants and hit tests follow it.
     Slide { from: [f32; 2], to: [f32; 2] },
@@ -59,6 +68,23 @@ impl LoopSpec {
     }
     pub const fn rotation(period: f64) -> Self {
         Self { period, delay: 0.0, kind: LoopKind::Rotation, essential: false }
+    }
+    /// Sweeps a conic gradient's start angle clockwise by a full turn (`TAU` radians) every
+    /// `period` seconds, added on top of the element's authored `from_angle` without rotating the
+    /// element, its children, or its hit area.
+    ///
+    /// Reduced motion holds the rest angle (`0.0` offset) unless [`Self::essential`] is set.
+    /// Supports [`Self::fps`] pacing and finite turn counts via [`LoopTrack::with_times`].
+    pub const fn conic_angle(period: f64) -> Self {
+        Self { period, delay: 0.0, kind: LoopKind::ConicAngle, essential: false }
+    }
+    /// Marches a dashed border's phase forward by one dash+gap cycle every `period` seconds, added
+    /// on top of the element's authored dash phase.
+    ///
+    /// Reduced motion holds the rest phase (`0.0` offset) unless [`Self::essential`] is set.
+    /// Supports [`Self::fps`] pacing and finite cycle counts via [`LoopTrack::with_times`].
+    pub const fn dash_phase(period: f64) -> Self {
+        Self { period, delay: 0.0, kind: LoopKind::DashPhase, essential: false }
     }
     /// Reduced motion holds the sweep's midpoint (unless [`Self::essential`]); removal cools it
     /// back to no offset.
@@ -131,6 +157,20 @@ impl LoopSpec {
                     LoopKind::RotationPaced { fps: hz }
                 };
             }
+            LoopKind::ConicAngle | LoopKind::ConicAnglePaced { .. } => {
+                self.kind = if hz == Cycle::DISPLAY_RATE {
+                    LoopKind::ConicAngle
+                } else {
+                    LoopKind::ConicAnglePaced { fps: hz }
+                };
+            }
+            LoopKind::DashPhase | LoopKind::DashPhasePaced { .. } => {
+                self.kind = if hz == Cycle::DISPLAY_RATE {
+                    LoopKind::DashPhase
+                } else {
+                    LoopKind::DashPhasePaced { fps: hz }
+                };
+            }
             LoopKind::OpacityCycle(mut cycle) => {
                 cycle.fps = hz;
                 self.kind = LoopKind::OpacityCycle(cycle);
@@ -198,10 +238,21 @@ const fn is_slide(kind: LoopKind) -> bool {
     matches!(kind, LoopKind::Slide { .. } | LoopKind::SlideEased { .. } | LoopKind::SlidePaced { .. })
 }
 
+const fn supports_times(kind: LoopKind) -> bool {
+    is_slide(kind)
+        || matches!(
+            kind,
+            LoopKind::ConicAngle
+                | LoopKind::ConicAnglePaced { .. }
+                | LoopKind::DashPhase
+                | LoopKind::DashPhasePaced { .. }
+        )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LoopTrack {
     spec: LoopSpec,
-    /// Finite repetition count for slide loops (`Slide` / `SlideEased` / `SlidePaced`); `None` repeats forever.
+    /// Finite repetition count for slide, conic-angle, and dash-phase loops; `None` repeats forever.
     times: Option<u32>,
     phase: Phase,
     phase0: f64,
@@ -246,7 +297,7 @@ impl LoopTrack {
     pub fn with_times(spec: LoopSpec, times: u32, now: f64) -> Self {
         assert!(spec.period.is_finite() && spec.period > 0.0);
         assert!(spec.delay.is_finite() && spec.delay >= 0.0);
-        let times = is_slide(spec.kind).then_some(times);
+        let times = supports_times(spec.kind).then_some(times);
         let phase = if times == Some(0) { Phase::Done } else { Phase::Playing { since: now + spec.delay } };
         Self { spec, times, phase, phase0: 0.0,
             amplitude: Animated::new(1.0).with_class(PropClass::Opacity) }
@@ -278,7 +329,14 @@ impl LoopTrack {
     /// ```
     pub fn held_still(&self, now: f64, reduced_motion: bool) -> bool {
         let ignores_envelope = match self.spec.kind {
-            LoopKind::OpacityCycle(_) | LoopKind::Rotation | LoopKind::RotationPaced { .. } | LoopKind::Opacity { .. } => true,
+            LoopKind::OpacityCycle(_)
+            | LoopKind::Rotation
+            | LoopKind::RotationPaced { .. }
+            | LoopKind::ConicAngle
+            | LoopKind::ConicAnglePaced { .. }
+            | LoopKind::DashPhase
+            | LoopKind::DashPhasePaced { .. }
+            | LoopKind::Opacity { .. } => true,
             LoopKind::Sequence(frames) => !frames.is_repeating(),
             LoopKind::Shadow(frames) => !frames.is_repeating(),
             _ => false,
@@ -307,11 +365,11 @@ impl LoopTrack {
     pub fn is_finite(&self) -> bool {
         matches!(self.spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
             || matches!(self.spec.kind, LoopKind::Shadow(frames) if !frames.is_repeating())
-            || (is_slide(self.spec.kind) && self.times.is_some())
+            || (supports_times(self.spec.kind) && self.times.is_some())
     }
     fn total_duration(&self) -> f64 {
         match self.times {
-            Some(n) if is_slide(self.spec.kind) => self.spec.period * f64::from(n),
+            Some(n) if supports_times(self.spec.kind) => self.spec.period * f64::from(n),
             _ => self.spec.period,
         }
     }
@@ -322,7 +380,7 @@ impl LoopTrack {
             Phase::Done => return 1.0,
         };
         if self.is_finite() {
-            if is_slide(self.spec.kind) {
+            if supports_times(self.spec.kind) {
                 let n = self.times.unwrap_or(0);
                 if n == 0 { return 1.0; }
                 let elapsed = now - since;
@@ -351,7 +409,7 @@ impl LoopTrack {
     /// ```
     pub fn retime_with_times(&mut self, spec: LoopSpec, times: Option<u32>, now: f64) {
         assert!(spec.period.is_finite() && spec.period > 0.0);
-        let times = times.filter(|_| is_slide(spec.kind));
+        let times = times.filter(|_| supports_times(spec.kind));
         if self.spec == spec && self.times == times { return; }
         let new_finite = matches!(spec.kind, LoopKind::Sequence(frames) if !frames.is_repeating())
             || matches!(spec.kind, LoopKind::Shadow(frames) if !frames.is_repeating())
@@ -480,6 +538,8 @@ impl LoopTrack {
         match self.spec.kind {
             LoopKind::OpacityCycle(c) => c.frame_interval(),
             LoopKind::RotationPaced { fps }
+            | LoopKind::ConicAnglePaced { fps }
+            | LoopKind::DashPhasePaced { fps }
             | LoopKind::ScalePaced { fps, .. }
             | LoopKind::SlidePaced { fps, .. } => {
                 let hz = normalize_fps(fps);
@@ -508,7 +568,11 @@ impl LoopTrack {
         match self.spec.kind {
             LoopKind::Sequence(_) => self.pose(now, reduced).unwrap().opacity,
             LoopKind::OpacityCycle(c) => if reduced { c.still } else { c.sample(wall) },
-            LoopKind::Rotation | LoopKind::RotationPaced { .. } => phase * core::f32::consts::TAU,
+            LoopKind::Rotation
+            | LoopKind::RotationPaced { .. }
+            | LoopKind::ConicAngle
+            | LoopKind::ConicAnglePaced { .. } => phase * core::f32::consts::TAU,
+            LoopKind::DashPhase | LoopKind::DashPhasePaced { .. } => phase,
             LoopKind::Slide { .. } | LoopKind::SlideEased { .. } | LoopKind::SlidePaced { .. }
             | LoopKind::Scale { .. } | LoopKind::ScalePaced { .. }
             | LoopKind::Shadow(_) => 1.0,

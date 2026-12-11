@@ -303,6 +303,16 @@ impl timer_wake::FrameState {
                         |b| f32::decode(b).clamp(0.0, 1.0), op,
                         |cur, to| cur.is_some_and(|c| to < c),
                     ),
+                    Property::ConicAngle => apply(
+                        scene, node.id, P_CONIC_ANGLE, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
+                    ),
+                    Property::DashPhase => apply(
+                        scene, node.id, P_DASH_PHASE, enter, leave,
+                        |b| { let v = f32::decode(b); if v.is_finite() { v } else { 0.0 } }, op,
+                        |_, _| false,
+                    ),
                     Property::Fill | Property::TextColor | Property::Border | Property::Shadow | Property::GradientTop | Property::GradientBottom => {
                         let bits = match op {
                             LatchOp::Snap(b) | LatchOp::Set(b) | LatchOp::Moving { to: b, .. } | LatchOp::Pulse { rest: b, .. } => b,
