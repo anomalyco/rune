@@ -54,6 +54,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn set_invert_colors(&mut self, enabled: bool);
     fn set_text_scale(&mut self, scale: f32);
     fn set_hour_cycle(&mut self, cycle: crate::HourCycle);
+    fn set_large_content_viewer_enabled(&mut self, enabled: bool);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
     fn animate_keyboard_inset(
@@ -96,6 +97,8 @@ pub(in crate::platform::ios) trait IosApp {
     fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget>;
     fn invoke_system_context_menu_action(&mut self, path: &str, action_id: &str) -> bool;
     fn cancel_pointer(&mut self);
+    fn large_content_item_at(&self, x: f32, y: f32) -> Option<crate::runtime::LargeContentItem>;
+    fn activate_large_content_item(&mut self, id: rune_motion::NodeId, point: (f32, f32)) -> bool;
     fn has_drop_targets(&self) -> bool;
     fn drop_hover_enter(
         &mut self,

@@ -43,6 +43,7 @@ use super::text::undo::UndoGestureState;
 mod context_menu;
 mod drag_drop;
 mod inspect;
+mod large_content;
 mod lifecycle;
 mod pointer;
 mod scale;
@@ -98,6 +99,7 @@ struct ViewCell {
     pointer_host: RefCell<pointer::PointerHost>,
     context_menu_host: RefCell<context_menu::ContextMenuHost>,
     drag_drop_host: RefCell<drag_drop::DragDropHost>,
+    large_content_host: RefCell<large_content::LargeContentHost>,
 }
 
 const STATE_IVAR: &std::ffi::CStr = c"_runeState";
@@ -424,6 +426,78 @@ pub(super) unsafe fn dispatch_finish_drag_out(
     }
 }
 
+pub(super) unsafe fn query_large_content_item(
+    view: &Retained<AnyObject>,
+    x: f32,
+    y: f32,
+) -> (Option<crate::runtime::LargeContentItem>, f32) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return (None, 1.0);
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return (None, 1.0);
+    }
+    let Some(result) = cell_ref.pump.guard_read(
+        || {
+            let Ok(guard) = cell_ref.inner.try_borrow() else {
+                return (None, 1.0);
+            };
+            guard.as_ref().map_or((None, 1.0), |inner| {
+                let scale = match inner.state.surface {
+                    super::machine::Surface::Attached { scale, .. } => scale,
+                    super::machine::Surface::Detached => 1.0,
+                };
+                (inner.app.large_content_item_at(x, y), scale)
+            })
+        },
+        |ev| {
+            // SAFETY: `view` is strongly retained on the main thread and `cell_ref.inner` is
+            // unborrowed once `read` exits (normally or via unwind).
+            unsafe { step_view_retained(view, ev) };
+        },
+    ) else {
+        return (None, 1.0);
+    };
+    if !cell_ref.slot.is_alive() {
+        return (None, 1.0);
+    }
+    result
+}
+
+pub(super) unsafe fn dispatch_large_content_activate(
+    view: &Retained<AnyObject>,
+    node_id: rune_motion::NodeId,
+    x: f32,
+    y: f32,
+) {
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let cell = unsafe { cell_ptr(&**view) };
+    if cell.is_null() {
+        return;
+    }
+    // SAFETY: `cell` stays alive while `view` is retained on the main thread.
+    let cell_ref = unsafe { &*cell };
+    if !cell_ref.slot.is_alive() {
+        return;
+    }
+    let activated = {
+        let Ok(mut guard) = cell_ref.inner.try_borrow_mut() else {
+            return;
+        };
+        guard
+            .as_mut()
+            .is_some_and(|inner| inner.app.activate_large_content_item(node_id, (x, y)))
+    };
+    if activated && cell_ref.slot.is_alive() {
+        // SAFETY: `view` is strongly retained on the main thread and `cell.inner` borrow has ended.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+}
+
 pub(super) unsafe fn query_can_perform(this: *mut AnyObject, action: EditAction) -> bool {
     // SAFETY: caller guarantees `this` is null or a live `RuneView *` on the main thread.
     let Some(view) = (unsafe { retain_live_view(this) }) else {
@@ -640,6 +714,10 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     // SAFETY: main-thread UIKit setup attaching `UIDragInteraction` and `UIDropInteraction`
     // when available on the running OS.
     let drag_drop_host = unsafe { drag_drop::DragDropHost::attach(&*view, Arc::clone(&slot)) };
+    // SAFETY: main-thread UIKit setup attaching `UILargeContentViewerInteraction` (iOS 13+)
+    // when available on the running OS.
+    let large_content_host =
+        unsafe { large_content::LargeContentHost::attach(&*view, Arc::clone(&slot)) };
     let native_views = {
         let nv = crate::native_view::ios::NativeViews::default();
         let wake_nv = waker.clone();
@@ -678,6 +756,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
         pointer_host: RefCell::new(pointer_host),
         context_menu_host: RefCell::new(context_menu_host),
         drag_drop_host: RefCell::new(drag_drop_host),
+        large_content_host: RefCell::new(large_content_host),
     }));
     // SAFETY: `view` is the freshly initialized `RuneView`; `set_cell_ptr` writes `_runeState`
     // through `Ivar::load_ptr` without forming `&mut AnyObject` while `WakeSlot` and observers

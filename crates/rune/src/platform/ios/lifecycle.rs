@@ -75,6 +75,9 @@ pub(crate) const NS_SYSTEM_CLOCK_DID_CHANGE: &str =
 /// `UIApplicationSignificantTimeChangeNotification`.
 pub(crate) const UI_APP_SIGNIFICANT_TIME_CHANGE: &str =
     crate::clock::IOS_SIGNIFICANT_TIME_CHANGE;
+/// `UILargeContentViewerInteractionEnabledStatusDidChangeNotification`.
+pub(crate) const UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED: &str =
+    "UILargeContentViewerInteractionEnabledStatusDidChangeNotification";
 
 /// Semantic UIKit/Foundation system notification recognized by `RuneView`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,7 @@ pub(crate) enum LifecycleNotification {
     LocaleChanged,
     SystemClockChanged,
     SignificantTimeChange,
+    LargeContentViewerEnabledChanged,
 }
 
 /// All UIKit/Foundation notification names observed by a live `RuneView`, paired with their decoded action.
@@ -119,6 +123,10 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (NS_CURRENT_LOCALE_DID_CHANGE, LifecycleNotification::LocaleChanged),
     (NS_SYSTEM_CLOCK_DID_CHANGE, LifecycleNotification::SystemClockChanged),
     (UI_APP_SIGNIFICANT_TIME_CHANGE, LifecycleNotification::SignificantTimeChange),
+    (
+        UI_LARGE_CONTENT_VIEWER_ENABLED_STATUS_CHANGED,
+        LifecycleNotification::LargeContentViewerEnabledChanged,
+    ),
 ];
 
 /// Decodes a UIKit `NSNotificationName` string into a [`LifecycleNotification`].

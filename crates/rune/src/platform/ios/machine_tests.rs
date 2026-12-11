@@ -39,6 +39,7 @@ fn attach_starts_display_link_and_idle_frame_stops_it_for_zero_cpu_rest() {
             Effect::SetDifferentiateWithoutColor(false),
             Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
             Effect::SetVisible(true),
@@ -391,6 +392,7 @@ fn zero_bounds_on_attach_defers_surface_until_layout_subviews() {
             Effect::SetDifferentiateWithoutColor(false),
             Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(0.0),
             Effect::SetVisible(true),
@@ -716,6 +718,7 @@ fn window_reattach_replays_every_environment_preference_including_keyboard_inset
             Effect::SetDifferentiateWithoutColor(false),
             Effect::SetInvertColors(false),
             Effect::SetTextScale(1.0),
+            Effect::SetLargeContentViewerEnabled(false),
             Effect::SetSafeArea([59.0, 0.0, 34.0, 0.0]),
             Effect::SetKeyboardInset(301.0),
         ]

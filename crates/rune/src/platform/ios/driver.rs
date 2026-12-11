@@ -98,6 +98,7 @@ pub(super) struct BoxedApp<S: 'static> {
     invert_colors: bool,
     text_scale: f32,
     hour_cycle: Option<crate::HourCycle>,
+    large_content_viewer_enabled: bool,
     safe_area: [f32; 4],
     keyboard_inset: f32,
     display_features: Vec<crate::DisplayFeature>,
@@ -179,6 +180,7 @@ impl<S: 'static> BoxedApp<S> {
             invert_colors: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             hour_cycle: None,
+            large_content_viewer_enabled: false,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: Vec::new(),
@@ -208,6 +210,7 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_invert_colors(self.invert_colors);
             rt.set_system_text_scale(self.text_scale);
             if let Some(cycle) = self.hour_cycle { rt.core_mut().sync_os_hour_cycle(cycle); }
+            rt.set_large_content_viewer_enabled(self.large_content_viewer_enabled);
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
             rt.set_display_features(self.display_features.iter().copied());
@@ -370,6 +373,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn set_invert_colors(&mut self, enabled: bool) { self.invert_colors = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_invert_colors(enabled); } }
     fn set_text_scale(&mut self, scale: f32) { let clean = lifecycle::sanitize_text_scale(scale); self.text_scale = clean; if let Some(h) = &mut self.host { h.runtime_mut().set_system_text_scale(clean); } }
     fn set_hour_cycle(&mut self, cycle: crate::HourCycle) { self.hour_cycle = Some(cycle); if let Some(h) = &mut self.host { h.runtime_mut().core_mut().sync_os_hour_cycle(cycle); } }
+    fn set_large_content_viewer_enabled(&mut self, enabled: bool) { self.large_content_viewer_enabled = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_large_content_viewer_enabled(enabled); } }
     fn set_safe_area(&mut self, insets: [f32; 4]) { self.safe_area = insets; if let Some(h) = &mut self.host { h.runtime_mut().set_safe_area(insets); } }
     fn set_keyboard_inset(&mut self, points: f32) { self.keyboard_inset = points; if let Some(h) = &mut self.host { h.runtime_mut().set_keyboard_inset(points); } }
     fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) { self.keyboard_inset = target; if let Some(h) = &mut self.host { h.runtime_mut().animate_keyboard_inset(target, duration_secs, curve); } }
@@ -491,6 +495,12 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
     fn cancel_pointer(&mut self) {
         if let Some(host) = self.host.as_mut() { host.runtime_mut().cancel_pointer(); }
+    }
+    fn large_content_item_at(&self, x: f32, y: f32) -> Option<crate::runtime::LargeContentItem> {
+        self.host.as_ref()?.runtime().large_content_at_window(x, y)
+    }
+    fn activate_large_content_item(&mut self, id: rune_motion::NodeId, point: (f32, f32)) -> bool {
+        self.host.as_mut().is_some_and(|h| h.runtime_mut().activate_large_content_node_window(id, point))
     }
 
     fn has_drop_targets(&self) -> bool { self.has_drop_targets_impl() }

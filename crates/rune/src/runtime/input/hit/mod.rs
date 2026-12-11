@@ -3,10 +3,13 @@
 use super::*;
 
 mod grid;
+mod large_content;
 mod presented;
 mod presented_cursor;
 mod query;
 mod register;
+
+pub use large_content::LargeContentItem;
 
 /// Per-frame hit-test lists built during paint in paint order and queried by pointer, wheel and
 /// overlay hit testing. Kept together under `#[repr(C)]` because the per-node paint walk and
@@ -272,6 +275,9 @@ mod index_tests;
 
 #[cfg(test)]
 mod presented_cursor_tests;
+
+#[cfg(test)]
+mod large_content_tests;
 
 #[cfg(test)]
 mod register_tests;

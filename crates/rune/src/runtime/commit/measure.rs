@@ -220,6 +220,7 @@ impl Measurement<'_> {
             system_contrast: self.system_contrast,
             system_increased_contrast: self.system_increased_contrast,
             system_text_scale: self.system_text_scale,
+            large_content_viewer_enabled: self.large_content_viewer_enabled,
             system_reduced_transparency: self.system_reduced_transparency,
             system_bold_text: self.system_bold_text,
             system_button_shapes: self.system_button_shapes,

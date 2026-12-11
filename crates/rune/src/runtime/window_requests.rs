@@ -40,6 +40,8 @@ pub(crate) struct HostState {
     pub(in crate::runtime) system_increased_contrast: bool,
     /// What [`Cx::system_text_scale`] reports (`1.0` by default).
     pub(in crate::runtime) system_text_scale: f32,
+    /// What [`Cx::large_content_viewer_enabled`] reports (`false` off iOS).
+    pub(in crate::runtime) large_content_viewer_enabled: bool,
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
     /// What [`Cx::bold_text`] reports.
@@ -337,6 +339,7 @@ impl HostState {
             system_contrast: None,
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
+            large_content_viewer_enabled: false,
             system_reduced_transparency: false,
             system_bold_text: false,
             system_button_shapes: false,

@@ -76,6 +76,8 @@ pub(crate) enum Event {
     TextScaleChanged(f32),
     /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
     HourCycleChanged(crate::HourCycle),
+    /// `UILargeContentViewerInteractionEnabledStatusDidChangeNotification` (or sync).
+    LargeContentViewerEnabledChanged(bool),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
@@ -142,6 +144,7 @@ pub(crate) enum Effect {
     SetInvertColors(bool),
     SetTextScale(f32),
     SetHourCycle(crate::HourCycle),
+    SetLargeContentViewerEnabled(bool),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
     AnimateKeyboardInset {

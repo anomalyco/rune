@@ -128,6 +128,8 @@ pub(crate) struct NodeRare {
     pub(in crate::runtime) help_delay: Option<f64>,
     /// `El::help_anchor`.
     pub(in crate::runtime) help_anchor: Option<String>,
+    /// `El::large_content`.
+    pub(crate) large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     pub(in crate::runtime) data: Vec<crate::el::data::ElData>,
     /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
@@ -225,6 +227,7 @@ impl crate::cold::Empty for NodeRare {
         help_cut_rest: 0,
         help_delay: None,
         help_anchor: None,
+        large_content: None,
         data: Vec::new(),
         retained_layer: None,
         window_drag: crate::el::WindowDrag::None,
@@ -327,6 +330,7 @@ impl NodeRare {
             .saturating_add(vec_cap_bytes(&self.help_icons))
             .saturating_add(self.help_cut_target.as_ref().map_or(0, String::capacity))
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
+            .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
             .saturating_add(opt_box_bytes(&self.retained_layer))
             .saturating_add(opt_box_bytes(&self.hover_within_overflow));

@@ -52,6 +52,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) system_contrast: Option<crate::SystemContrast>,
     pub(in crate::runtime) system_increased_contrast: bool,
     pub(in crate::runtime) system_text_scale: f32,
+    pub(in crate::runtime) large_content_viewer_enabled: bool,
     pub(in crate::runtime) system_reduced_transparency: bool,
     pub(in crate::runtime) system_bold_text: bool,
     pub(in crate::runtime) system_button_shapes: bool,

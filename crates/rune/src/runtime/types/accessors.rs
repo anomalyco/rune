@@ -117,6 +117,9 @@ impl Node {
     #[inline(always)] pub(in crate::runtime) const fn ime_cursor(&self) -> bool { self.flags.has(NodeFlags::IME_CURSOR) }
     #[inline(always)] pub(in crate::runtime) const fn ime_option_as_alt(&self) -> crate::OptionAsAlt { self.flags.ime_option_as_alt() }
     #[inline(always)] pub(in crate::runtime) fn ime_purpose(&self) -> crate::ImePurpose { self.cold.ime_purpose }
+    #[inline] pub(crate) fn large_content(&self) -> Option<&crate::el::LargeContentSpec> {
+        self.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.large_content.as_deref())
+    }
     #[inline(always)] pub(crate) const fn hidden(&self) -> bool { self.flags.has(NodeFlags::HIDDEN) }
     #[inline(always)] pub(crate) const fn inert(&self) -> bool { self.flags.has(NodeFlags::INERT) }
     #[inline(always)] pub(in crate::runtime) fn set_inert(&mut self, on: bool) { self.flags.set(NodeFlags::INERT, on); }

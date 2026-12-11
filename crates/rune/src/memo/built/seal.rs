@@ -265,6 +265,9 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
         if let Some(anchor) = &r.help_anchor {
             bytes = bytes.saturating_add(anchor.capacity());
         }
+        if let Some(lc) = r.large_content.as_deref() {
+            bytes = bytes.saturating_add(lc.heap_bytes());
+        }
         if let Some(p) = r.portal.as_deref() {
             bytes = bytes
                 .saturating_add(std::mem::size_of_val(p))

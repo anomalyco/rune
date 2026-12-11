@@ -123,6 +123,7 @@ fn assert_nodes_match(
         assert_eq!(a.pixel_aspect, b.pixel_aspect, "node {i} pixel_aspect");
         assert_eq!(a.aspect_fit.as_ref().map(|x| (x.0, &x.1)), b.aspect_fit.as_ref().map(|x| (x.0, &x.1)), "node {i} aspect_fit");
         assert_eq!(a.help, b.help, "node {i} help");
+        assert_eq!(a.large_content(), b.large_content(), "node {i} large_content");
         assert_eq!(a.scroll_axes, b.scroll_axes, "node {i} scroll_axes");
         assert_eq!(a.trailing_space_on_double_click, b.trailing_space_on_double_click, "node {i} trailing_space_on_double_click");
         if let (Some(ta), Some(tb)) = (taffy_owned, taffy_borrowed) {

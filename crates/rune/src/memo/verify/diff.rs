@@ -554,7 +554,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         virtual_row_estimates_version, virtual_row_set_pos, virtual_row_labels, virtual_sticky_headers, virtual_visible_inset, virtual_items,
         retained, retained_layer, glide, help_icons: _,
         help_cut_target: _, help_cut_rest: _, help_delay: _, help_anchor: _,
-        material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
+        large_content, material, native_view, aspect_fit, list_disc, wheel_scrolls, stick_bottom_stop,
         scroll_snap, on_path, data: _, expanded_memo: _, memo_identity: _, virtual_flat: _,
         scroll_source: _, virtual_source: _, virtual_append_source: _, virtual_items_source: _,
     } = b;
@@ -583,7 +583,7 @@ fn same_el_rare_other(a: &crate::el::ElRare, b: &crate::el::ElRare) -> bool {
         && a.virtual_visible_inset == *virtual_visible_inset
         && a.virtual_items.is_some() == virtual_items.is_some() && a.retained.is_some() == retained.is_some()
         && match (&a.retained_layer, retained_layer) { (Some(x), Some(y)) => x.same_bits(y), (None, None) => true, _ => false }
-        && a.glide == *glide && a.material == *material
+        && a.glide == *glide && opt_box_eq(&a.large_content, large_content) && a.material == *material
         && a.native_view == *native_view && f32_eq(a.aspect_fit, *aspect_fit) && a.list_disc == *list_disc
         && a.wheel_scrolls == *wheel_scrolls
         && a.stick_bottom_stop == *stick_bottom_stop && a.scroll_snap == *scroll_snap
