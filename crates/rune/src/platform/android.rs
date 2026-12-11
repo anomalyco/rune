@@ -23,6 +23,10 @@ mod capture_exclusion_tests;
 pub(crate) mod commit_content;
 #[cfg(test)]
 mod commit_content_tests;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod dirs;
+#[cfg(test)]
+mod dirs_tests;
 #[cfg(target_os = "android")]
 mod document;
 pub(crate) mod editor;
@@ -60,8 +64,6 @@ mod perf_hint_tests;
 pub(crate) mod picker;
 #[cfg(test)]
 mod picker_tests;
-#[cfg(target_os = "android")]
-pub(crate) mod pipeline_cache;
 pub(crate) mod presence;
 pub(crate) mod prewarm;
 #[cfg(test)]
@@ -89,6 +91,9 @@ mod touch_tests;
 #[cfg(target_os = "android")]
 pub(crate) use bridge::{clipboard_revision, open_url};
 #[cfg(target_os = "android")]
+pub use dirs::{cache_dir, files_dir, set_app_dirs, set_cache_dir, set_files_dir};
+#[cfg(target_os = "android")]
+#[doc(hidden)]
 pub use host::jni_on_load;
 #[cfg(target_os = "android")]
 pub(crate) use host::{notify_opened, run, run_windows};

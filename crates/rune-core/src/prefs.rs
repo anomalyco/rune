@@ -8,8 +8,9 @@
 //! ```
 //!
 //! The file is `prefs.json` in `~/Library/Application Support/<app id>` on macOS and iOS,
-//! `%APPDATA%\<app id>` on Windows and `$XDG_CONFIG_HOME/<app id>` (else `~/.config/<app id>`)
-//! elsewhere: [`crate::dirs::AppDirs::config`]. `RUNE_PREFS_DIR` replaces the config directory,
+//! `%APPDATA%\<app id>` on Windows, `<filesDir>/config/<app id>` on Android, and
+//! `$XDG_CONFIG_HOME/<app id>` (else `~/.config/<app id>`) elsewhere:
+//! [`crate::dirs::AppDirs::config`]. `RUNE_PREFS_DIR` replaces the config directory,
 //! and `RUNE_DIRS_ROOT` puts it at `<root>/config`, so a headless run or a test script keeps its
 //! settings apart from the real ones. [`Prefs::memory`] keeps nothing on disk.
 //!
