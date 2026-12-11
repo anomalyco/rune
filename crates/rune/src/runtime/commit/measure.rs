@@ -209,6 +209,7 @@ impl Measurement<'_> {
             full_screen: self.full_screen,
             has_native_menubar: self.has_native_menubar,
             keep_awake: self.keep_awake,
+            system_chrome: self.system_chrome,
             window_backdrop: self.window_backdrop,
             window_backdrop_supported: self.window_backdrop_supported,
             renderer_kind: self.renderer_kind,

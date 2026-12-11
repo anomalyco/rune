@@ -32,6 +32,7 @@ macro_rules! measurement {
             full_screen: $core.host.full_screen,
             has_native_menubar: $core.host.has_native_menubar,
             keep_awake: $core.host.keep_awake,
+            system_chrome: $core.system_chrome(),
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
             renderer_kind: $core.host.renderer_kind,
