@@ -256,6 +256,7 @@ mod live {
         fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
             if host.poll_gpu_loss() { return Gate::Skip; }
             let launcher = host.launcher();
+            let rt_scale_bits = host.app.rt().env.scale.to_bits();
             let Some(l) = host.win.as_ref() else { return Gate::Skip };
             if !l.native.mode.cpu_draws() { return Gate::Skip; }
             let hidden = launcher && !host.life.shown();
@@ -280,8 +281,20 @@ mod live {
                     }
                 }
             }
+            let size = (l.config.width, l.config.height);
+            let scale = l.window.scale_factor();
+            let backing_mismatch = match &l.native.mode {
+                SurfaceMode::Cpu(cpu) => {
+                    cpu.frames.painted_size() != Some(size)
+                        || !cpu.painter.has_retained_size(size)
+                        || !scale.is_finite()
+                        || (cpu.frames.scale() - scale).abs() > f64::EPSILON
+                        || (scale as f32).to_bits() != rt_scale_bits
+                }
+                SurfaceMode::Gpu => true,
+            };
             let meter_paced = l.paced_for_stats() || state.resizing;
-            state.finish_gate(host, hidden, false, meter_paced, presumed_shown)
+            state.finish_gate(host, hidden, false, meter_paced, presumed_shown || backing_mismatch)
         }
 
         fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {

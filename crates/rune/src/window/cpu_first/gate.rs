@@ -154,6 +154,7 @@ pub(in crate::window) struct CpuLoopStepGuard {
     pub(in crate::window) hidden: bool,
     pub(in crate::window) resizing: bool,
     pub(in crate::window) virtual_clock: bool,
+    pub(in crate::window) app_wake_pending: bool,
 }
 
 /// Attempts one [`FrameDecision::LoopOnly`] step via [`crate::window::host::draw::loop_step`].
@@ -169,7 +170,11 @@ pub(in crate::window) fn try_cpu_loop_step(
     rt: &mut RuntimeCore,
     now: Instant,
 ) -> Option<(bool, f64)> {
-    if decision != FrameDecision::LoopOnly || guard.hidden || guard.resizing || guard.virtual_clock
+    if decision != FrameDecision::LoopOnly
+        || guard.hidden
+        || guard.resizing
+        || guard.virtual_clock
+        || guard.app_wake_pending
     {
         return None;
     }

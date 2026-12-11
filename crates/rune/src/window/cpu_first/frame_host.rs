@@ -241,12 +241,14 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
             self.state.frame_decision = FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled() || self.host.has_pending_virtual_dt();
+        let app_wake_pending = self.host.app_woken.is_pending();
         let (animating, dt) = if let Some(stepped) = try_cpu_loop_step(
             self.state.frame_decision,
             CpuLoopStepGuard {
                 hidden: self.state.hidden,
                 resizing: self.state.resizing,
                 virtual_clock,
+                app_wake_pending,
             },
             &mut self.host.clock,
             self.host.app.rt_mut(),

@@ -253,10 +253,13 @@ fn try_cpu_loop_step_skips_rebuild_and_matches_full_cpu_paint_and_handover_insta
     assert!(reference.frame(0.0), "reference spinner must animate");
 
     let mut fast_painter = CpuPainter::new(1);
+    assert!(!fast_painter.has_retained_size(size));
     let mut ref_painter = CpuPainter::new(1);
     let mut fast_buf = vec![0u8; (size.0 * size.1 * 4) as usize];
     let mut ref_buf = vec![0u8; (size.0 * size.1 * 4) as usize];
     let _ = paint_rt_cpu(&mut fast_painter, &fast, &mut fast_buf, size);
+    assert!(fast_painter.has_retained_size(size));
+    assert!(!fast_painter.has_retained_size((size.0 + 16, size.1)));
     let _ = paint_rt_cpu(&mut ref_painter, &reference, &mut ref_buf, size);
     assert_eq!(fast_buf, ref_buf, "frame 1 pixels must match");
 
@@ -306,12 +309,19 @@ fn try_cpu_loop_step_skips_rebuild_and_matches_full_cpu_paint_and_handover_insta
         "LoopOnly instances must match full build() bit-for-bit for CPU paint and GPU handover",
     );
 
-    // CpuPainter localized patch fast path repaints only the spinner's tiles bit-for-bit.
+    // CpuPainter localized patch fast path repaints only the spinner's tiles and matches a fresh
+    // independent full-frame reference painter bit-for-bit.
     let fast_painted = paint_rt_cpu(&mut fast_painter, &fast, &mut fast_buf, size);
-    let _ = paint_rt_cpu(&mut ref_painter, &reference, &mut ref_buf, size);
+    let mut fresh_ref_painter = CpuPainter::new(1);
+    let mut fresh_ref_buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let ref_painted = paint_rt_cpu(&mut fresh_ref_painter, &reference, &mut fresh_ref_buf, size);
     assert_eq!(
-        fast_buf, ref_buf,
-        "CpuPainter output after LoopOnly must match full frame bit-for-bit",
+        ref_painted.dirty_tiles, ref_painted.tiles,
+        "fresh reference painter must execute an uncached full-frame paint",
+    );
+    assert_eq!(
+        fast_buf, fresh_ref_buf,
+        "CpuPainter output after LoopOnly must match an independent full-frame paint bit-for-bit",
     );
     assert!(
         fast_painted.dirty_tiles > 0 && fast_painted.dirty_tiles < fast_painted.tiles,
@@ -363,6 +373,14 @@ fn try_cpu_loop_step_fails_closed_without_advancing_clock_on_guards_or_pending_w
             FrameDecision::LoopOnly,
             CpuLoopStepGuard {
                 virtual_clock: true,
+                ..CpuLoopStepGuard::default()
+            },
+        ),
+        (
+            "app_wake_pending",
+            FrameDecision::LoopOnly,
+            CpuLoopStepGuard {
+                app_wake_pending: true,
                 ..CpuLoopStepGuard::default()
             },
         ),

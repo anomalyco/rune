@@ -194,6 +194,13 @@ impl Frames {
         frames.set_scale(scale);
     }
 
+    /// Current backing scale configured on the macOS CPU `CALayer`.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn scale(&self) -> f64 {
+        let Frames::MacOs(frames) = self;
+        frames.scale()
+    }
+
     /// Updates `CALayer.contentsGravity` on macOS CPU frames.
     #[cfg(target_os = "macos")]
     pub(crate) fn set_anchor(&mut self, anchor: crate::ResizeAnchor) {
@@ -250,6 +257,21 @@ impl Frames {
             Frames::MacOs(frames) => frames.stride(),
             #[cfg(all(test, target_os = "linux"))]
             Frames::Fake(frames) => frames.stride(),
+        }
+    }
+
+    /// Physical pixel dimensions of the last painted backing buffer, or `None` when unpainted,
+    /// forgotten, or awaiting reallocation after a resize.
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> {
+        match self {
+            #[cfg(target_os = "linux")]
+            Frames::Wayland(frames) => frames.painted_size(),
+            #[cfg(all(target_os = "linux", x11))]
+            Frames::X11(frames) => frames.painted_size(),
+            #[cfg(target_os = "macos")]
+            Frames::MacOs(frames) => frames.painted_size(),
+            #[cfg(all(test, target_os = "linux"))]
+            Frames::Fake(frames) => frames.painted_size(),
         }
     }
 
