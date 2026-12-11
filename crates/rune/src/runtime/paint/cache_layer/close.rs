@@ -86,7 +86,10 @@ impl state::PaintState {
             let before = instances.len();
             let opacity = instances[start].fill[3];
             crate::render::end_layer(instances, surfaces, marks, start, surface_start);
-            if instances.len() < before { self.keep.cycles.layer_folded(start, opacity); }
+            if instances.len() < before {
+                self.keep.cycles.layer_folded(start, opacity);
+                self.shift_selection_rect_indices_signed(start + 1, -1);
+            }
             return;
         }
         // Fold snapped-origin subpixel phase for every tile-eligible layer (including `<= 4096 px`

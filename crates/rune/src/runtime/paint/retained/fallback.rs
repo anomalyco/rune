@@ -379,6 +379,7 @@ impl RuntimeCore {
                 );
                 self.instances.insert(inst_start, begin);
                 self.instances.push(Instance::end_layer());
+                self.paint.shift_selection_rect_indices_from(inst_start, 1);
                 if self.track_marks && self.marks.len() >= inst_start {
                     let root_mark = self.marks.get(inst_start).copied().unwrap_or(0);
                     self.marks.insert(inst_start, root_mark);

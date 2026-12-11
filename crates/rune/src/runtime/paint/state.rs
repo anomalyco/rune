@@ -455,6 +455,34 @@ impl PaintState {
     }
 
     #[inline]
+    pub(in crate::runtime) fn shift_selection_rect_indices_from(&mut self, at: usize, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        for idx in self.selection_rect_indices.iter_mut().rev() {
+            if *idx < at {
+                break;
+            }
+            *idx += delta;
+        }
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn shift_selection_rect_indices_signed(&mut self, at: usize, delta: isize) {
+        if delta > 0 {
+            self.shift_selection_rect_indices_from(at, delta.unsigned_abs());
+        } else if delta < 0 {
+            let sub = delta.unsigned_abs();
+            for idx in self.selection_rect_indices.iter_mut().rev() {
+                if *idx < at {
+                    break;
+                }
+                *idx = idx.saturating_sub(sub);
+            }
+        }
+    }
+
+    #[inline]
     pub(in crate::runtime) fn clear_dot_cycles(&mut self) {
         self.ca_dot_candidates.clear();
         self.host_dot_cycles.clear();

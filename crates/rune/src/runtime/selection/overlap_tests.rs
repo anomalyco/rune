@@ -504,3 +504,35 @@ fn clamp_vertical_overlap_trims_recorded_lines_ignores_bg_and_spans_over_256_ins
     super::selectable::clamp_vertical_overlap(&out, &sel_rects, &mut same_line, fill, clip);
     assert_eq!(same_line, [80.0, 36.0, 80.0, 34.0]);
 }
+
+#[test]
+fn shift_selection_rect_indices_tracks_insertions_splices_and_layer_folds() {
+    let mut paint = crate::runtime::paint::state::PaintState::new();
+    paint.selection_rect_indices = vec![2, 5, 8, 12];
+
+    // No-op when delta is 0 or insertion is after all recorded indices.
+    paint.shift_selection_rect_indices_from(5, 0);
+    assert_eq!(paint.selection_rect_indices, vec![2, 5, 8, 12]);
+    paint.shift_selection_rect_indices_from(13, 4);
+    assert_eq!(paint.selection_rect_indices, vec![2, 5, 8, 12]);
+
+    // Retained fallback inserting a layer at inst_start = 5 shifts indices >= 5 by +1.
+    paint.shift_selection_rect_indices_from(5, 1);
+    assert_eq!(paint.selection_rect_indices, vec![2, 6, 9, 13]);
+
+    // Multi-instance splice at index 0 shifts every recorded index.
+    paint.shift_selection_rect_indices_from(0, 2);
+    assert_eq!(paint.selection_rect_indices, vec![4, 8, 11, 15]);
+
+    // Signed negative shift (e.g. shape splice shrinking before index 8) shifts tail down.
+    paint.shift_selection_rect_indices_signed(8, -2);
+    assert_eq!(paint.selection_rect_indices, vec![4, 6, 9, 13]);
+
+    // Folding a 1-primitive layer at start = 12 shifts its lone selection rect 13 -> 12.
+    paint.shift_selection_rect_indices_signed(13, -1);
+    assert_eq!(paint.selection_rect_indices, vec![4, 6, 9, 12]);
+
+    // Positive signed shift delegates identically to shift_selection_rect_indices_from.
+    paint.shift_selection_rect_indices_signed(6, 3);
+    assert_eq!(paint.selection_rect_indices, vec![4, 9, 12, 15]);
+}
