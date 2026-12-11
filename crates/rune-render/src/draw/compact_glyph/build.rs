@@ -470,7 +470,7 @@ impl CompactGlyphState {
                 CompactLifecycleEffect::ForgetInstances => forget = true,
                 #[cfg(not(target_arch = "wasm32"))]
                 CompactLifecycleEffect::DrainWorker(handle) => {
-                    let _ = handle.join();
+                    handle.join().ok();
                 }
             }
         }
