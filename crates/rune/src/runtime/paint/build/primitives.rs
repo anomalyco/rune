@@ -2,6 +2,18 @@
 //! video/native surfaces, borders, effect slots, focus rings/outlines and leaf content.
 use super::*;
 
+/// Physical drawn pixel bounds for a video/native surface, or `None` when empty or non-finite.
+#[cfg(feature = "media")]
+#[inline]
+pub(super) fn drawn_pixel_size(w: f32, h: f32) -> Option<(u32, u32)> {
+    (w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0).then(|| {
+        (
+            w.ceil().clamp(1.0, 16384.0) as u32,
+            h.ceil().clamp(1.0, 16384.0) as u32,
+        )
+    })
+}
+
 /// Everything `RuntimeCore::paint_node_box` reads about one node's paint: its pose, clip,
 /// opacity, interaction tracks and the frame's shared ranges and counters.
 pub(super) struct NodePaint<'a> {
@@ -343,7 +355,9 @@ impl RuntimeCore {
             }
             #[cfg(feature = "media")]
             if let Some((surface, fit)) = &n.vis.surface {
-                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker()) {
+                let drawn_px = drawn_pixel_size(w, h);
+                if let Some(pulled) = surface.pull_video(video_clock, self.frame.live.waker(), drawn_px) {
+                    self.paint.add_video_decode_ms(pulled.decode.as_secs_f64() * 1000.0);
                     // A clip whose next picture isn't due for a while wakes the window
                     // then, instead of drawing every refresh in between.
                     let wait = pulled.due.map(|due| due.saturating_duration_since(crate::time::now()).as_secs_f64());

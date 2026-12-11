@@ -12,7 +12,7 @@ mod windows_display_step {
     use std::time::Duration;
 
     fn pull(v: &Player, wake: &Arc<rune_core::live::Wake>) {
-        let _ = v.surface().pull_video(Clock::Display(rune_core::time::now()), wake);
+        v.surface().pull_video(Clock::Display(rune_core::time::now()), wake, None);
     }
 
     fn wait_until(

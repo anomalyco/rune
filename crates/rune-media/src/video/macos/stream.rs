@@ -215,6 +215,11 @@ impl StreamAsset {
     pub(super) fn take_handle(&mut self) -> Option<StreamHandle> {
         self.handle.take()
     }
+
+    /// Splits the opened asset and its optional resource-loader handle so a caller can own both.
+    pub(super) fn into_parts(self) -> (Retained<AVURLAsset>, Option<StreamHandle>) {
+        (self.asset, self.handle)
+    }
 }
 
 impl std::ops::Deref for StreamAsset {

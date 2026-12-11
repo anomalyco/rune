@@ -327,7 +327,7 @@ fn headless_step_and_presented_time_walk_every_frame_of_real_mp4_and_clamp() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
     let v = Video::file(path);
     let wake = rune_core::live::Wake::new(Arc::new(|| {}));
-    let pull = |clock: f64| v.shared.pull(v.surface(), Clock::Virtual(clock), &wake).active;
+    let pull = |clock: f64| v.shared.pull(v.surface(), Clock::Virtual(clock), &wake, None).active;
 
     // Before first pull: unopened, no presented picture.
     assert_eq!(v.frame_duration(), None);
@@ -886,7 +886,7 @@ fn headless_step_after_exact_seek_uses_presented_frame_across_whole_frame_width(
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../rune/tests/fixtures/rgbw.mp4");
     let v = Video::file(path);
     let wake = rune_core::live::Wake::new(Arc::new(|| {}));
-    let pull = |clock: f64| v.shared.pull(v.surface(), Clock::Virtual(clock), &wake).active;
+    let pull = |clock: f64| v.shared.pull(v.surface(), Clock::Virtual(clock), &wake, None).active;
     assert!(!pull(0.0));
     let tick = 1.0 / 16_384.0;
     for (seek_t, from_pts, delta, want_pts) in [
