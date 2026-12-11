@@ -17,6 +17,7 @@ pub mod growth;
 #[doc(hidden)]
 pub mod languages;
 pub mod latest;
+pub mod lazy;
 pub mod live;
 pub mod machine;
 #[cfg(target_vendor = "apple")]
@@ -53,6 +54,7 @@ pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
 pub use latest::Latest;
+pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
