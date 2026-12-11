@@ -720,6 +720,7 @@ pub(super) fn clip_row_span(clip: &Clip, y: f32) -> ((f32, f32), f32) {
     let edges = (c[0] + inset[0], c[2] - inset[2]);
     let span = match clip.radii {
         None => edges,
+        Some(_) if (c[2] - c[0]) > 4_194_304.0 || (c[3] - c[1]) > 4_194_304.0 => EMPTY,
         Some(radii) => intersect(edges, Solid { edges: c, radii, inset: 0.5 }.span(y)),
     };
     (span, row_alpha)

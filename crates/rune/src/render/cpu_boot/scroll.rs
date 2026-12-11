@@ -223,11 +223,13 @@ pub(crate) struct ScrollBlit {
 
 impl ScrollBlit {
     /// Source rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    #[cfg(test)]
     pub(crate) const fn src_rect(self) -> [u32; 4] {
         [self.src_x, self.src_y, self.src_x + self.width, self.src_y + self.height]
     }
 
     /// Destination rectangle `[x0, y0, x1, y1)` strictly inside the target surface.
+    #[cfg(test)]
     pub(crate) const fn dst_rect(self) -> [u32; 4] {
         [self.dst_x, self.dst_y, self.dst_x + self.width, self.dst_y + self.height]
     }
