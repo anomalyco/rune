@@ -188,6 +188,11 @@ impl PageStack {
         self.sync_top_env();
     }
 
+    pub(crate) fn set_hour_cycle(&mut self, cycle: crate::HourCycle) {
+        self.env.hour_cycle = Some(cycle);
+        self.sync_top_env();
+    }
+
     pub(crate) fn set_host_visible(&mut self, visible: bool) {
         if self.host_visible == visible {
             return;

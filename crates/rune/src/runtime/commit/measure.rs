@@ -177,7 +177,7 @@ impl RuntimeCore {
             frozen_texts: full.then_some(&self.edit.selectable.frozen_texts),
         });
         if !full {
-            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages) = (None, None, None, None, None);
+            (m.window_key, m.display_features, m.caption, m.server_resize_edges, m.system_languages, m.system_hour_cycle) = (None, None, None, None, None, None);
             (m.pointer_locked, m.keyboard_cues, m.caption_dark) = (false, false, false);
             (m.titlebar_inset, m.defaults) = (0.0, cx::ViewDefaults::default());
             m.keyboard_inset_read = Rc::new(std::cell::Cell::new(false));
@@ -222,6 +222,7 @@ impl Measurement<'_> {
             system_reduced_transparency: self.system_reduced_transparency,
             system_scroll_bars: self.system_scroll_bars,
             system_languages: self.system_languages.clone(),
+            system_hour_cycle: self.system_hour_cycle,
             system_reduced_motion: self.system_reduced_motion,
             pointer_locked: self.pointer_locked,
             pointer_mode: self.pointer_mode,

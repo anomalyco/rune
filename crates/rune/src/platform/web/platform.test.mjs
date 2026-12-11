@@ -309,6 +309,9 @@ test('preferredLanguages reads navigator.languages with navigator.language fallb
 
         win.dispatchEvent({ type: 'languagechange' });
         assert.deepEqual(events.filter(e => e.kind === 'languages'), [{ kind: 'languages', languages: ['fr-FR', 'en-US'] }]);
+        const hcEvents = events.filter(e => e.kind === 'hour_cycle');
+        assert.equal(hcEvents.length, 1);
+        assert.match(hcEvents[0].hourCycle, /^h(11|12|23|24)$/);
 
         // After dispose, languagechange stops firing.
         events.length = 0;
@@ -317,6 +320,37 @@ test('preferredLanguages reads navigator.languages with navigator.language fallb
         assert.equal(events.length, 0);
     } finally {
         Object.defineProperty(globalThis, 'navigator', { value: origNav, configurable: true });
+    }
+});
+
+test('systemHourCycle reads Intl.DateTimeFormat resolvedOptions hourCycle and hour12 fallback', () => {
+    const origIntl = globalThis.Intl;
+    try {
+        for (const hc of ['h23', 'h24', 'h11', 'h12']) {
+            let receivedOpts = null;
+            globalThis.Intl = {
+                DateTimeFormat: function (_locales, opts) {
+                    receivedOpts = opts;
+                    return { resolvedOptions: () => ({ hourCycle: hc }) };
+                },
+            };
+            assert.equal(platform.systemHourCycle(), hc);
+            assert.deepEqual(receivedOpts, { hour: 'numeric' });
+        }
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hour12: true }) };
+            },
+        };
+        assert.equal(platform.systemHourCycle(), 'h12');
+        globalThis.Intl = {
+            DateTimeFormat: function () {
+                return { resolvedOptions: () => ({ hour12: false }) };
+            },
+        };
+        assert.equal(platform.systemHourCycle(), 'h23');
+    } finally {
+        globalThis.Intl = origIntl;
     }
 });
 

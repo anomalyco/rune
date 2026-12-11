@@ -73,6 +73,8 @@ pub(crate) struct State {
     pub(crate) languages: Option<Vec<String>>,
     /// Last network reachability snapshot pushed by `RuneView` (`ConnectivityManager`).
     pub(crate) network_status: Option<crate::NetworkStatus>,
+    /// System 12/24-hour preference from `DateFormat.is24HourFormat(context)` (`None` until synced).
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     /// Temporarily detached while Android recreates the hosting `Activity` for a configuration
@@ -108,6 +110,7 @@ impl Default for State {
             text_scale: DEFAULT_TEXT_SCALE,
             languages: None,
             network_status: None,
+            hour_cycle: None,
             ime_editor: None,
             detached: false,
             retain_token: 0,
@@ -194,6 +197,8 @@ pub(crate) enum Event {
     LanguagesChanged(Vec<String>),
     /// Network reachability or path properties changed (`ConnectivityManager`).
     NetworkStatusChanged(crate::NetworkStatus),
+    /// System 12/24-hour preference changed (`DateFormat.is24HourFormat(context)`).
+    HourCycleChanged(crate::HourCycle),
     /// System Back button or gesture pressed (API < 34).
     BackPressed,
     /// Android 14+ predictive back gesture lifecycle callback (`OnBackAnimationCallback`).
@@ -259,6 +264,7 @@ pub(crate) enum Effect {
     SetTextScale(f32),
     SetLanguages(Vec<String>),
     SetNetworkStatus(crate::NetworkStatus),
+    SetHourCycle(crate::HourCycle),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -478,6 +484,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
             if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
             if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
+            if let Some(cycle) = state.hour_cycle { effects.push(Effect::SetHourCycle(cycle)); }
             request_frame(state, &mut effects);
         }
         Event::SurfaceChanged {
@@ -693,6 +700,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.network_status != Some(clean) {
                 state.network_status = Some(clean);
                 effects.push(Effect::SetNetworkStatus(clean));
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::HourCycleChanged(cycle) => {
+            if state.hour_cycle != Some(cycle) {
+                state.hour_cycle = Some(cycle);
+                effects.push(Effect::SetHourCycle(cycle));
                 request_frame(state, &mut effects);
             }
         }

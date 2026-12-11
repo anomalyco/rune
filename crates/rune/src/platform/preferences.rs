@@ -432,6 +432,7 @@ pub(crate) fn window_dark(window: &std::sync::Arc<winit::window::Window>, theme:
     #[cfg(target_os = "windows")]
     windows_dark::follow(window);
     crate::platform::text_scale::follow(window);
+    crate::platform::hour_cycle::follow(window);
     crate::platform::accent::follow(window);
     crate::platform::scroll_bars::follow(window);
     #[cfg(target_os = "linux")]

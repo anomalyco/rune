@@ -65,11 +65,14 @@ impl OverlayCore {
                 if let Some(dark) = crate::platform::preferences::dark() && dark != core.dark {
                     core.theme_changed(app.rt_mut(), dark);
                 }
+                #[cfg(target_os = "macos")]
+                app.rt_mut().sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 #[cfg(target_os = "windows")]
                 {
                     let rt = app.rt_mut();
                     rt.sync_windows_tablet_mode_if_changed();
                     rt.sync_windows_languages_if_changed();
+                    rt.sync_windows_hour_cycle_if_changed();
                 }
                 #[cfg(target_os = "linux")]
                 {
@@ -80,6 +83,7 @@ impl OverlayCore {
                     rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                     rt.double_click_interval = crate::platform::preferences::double_click_interval();
                     rt.set_system_caret_blink(crate::platform::caret_blink::current());
+                    rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
                 }
                 core.dirty = true;
                 core.release_frame_hold();

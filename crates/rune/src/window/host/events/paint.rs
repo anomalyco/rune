@@ -70,10 +70,13 @@ impl Host {
             rt.set_system_accent(crate::system_accent());
             sync_scroll_bars_if_changed(rt, self.args.scroll_bars);
             rt.set_system_text_scale(crate::platform::text_scale::cached());
+            #[cfg(target_os = "macos")]
+            rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
             #[cfg(target_os = "windows")]
             {
                 windows_tablet_changed = rt.sync_windows_tablet_mode_if_changed();
                 rt.sync_windows_languages_if_changed();
+                rt.sync_windows_hour_cycle_if_changed();
             }
             #[cfg(target_os = "linux")]
             {
@@ -83,6 +86,7 @@ impl Host {
                 rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(has_contrast));
                 rt.double_click_interval = crate::platform::preferences::double_click_interval();
                 rt.set_system_caret_blink(crate::platform::caret_blink::current());
+                rt.sync_os_hour_cycle(crate::platform::hour_cycle::cached());
             }
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);

@@ -65,6 +65,7 @@ pub(crate) struct SystemPrefs {
     pub(crate) increased_contrast: bool,
     pub(crate) reduced_transparency: bool,
     pub(crate) text_scale: f32,
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
     pub(crate) safe_area: [f32; 4],
     /// Software keyboard bottom overlap in logical points, separate from `safe_area`.
@@ -80,6 +81,7 @@ impl Default for SystemPrefs {
             increased_contrast: false,
             reduced_transparency: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
+            hour_cycle: None,
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
         }
@@ -97,6 +99,9 @@ impl SystemPrefs {
         out.push(Effect::SetIncreasedContrast(self.increased_contrast));
         out.push(Effect::SetReducedTransparency(self.reduced_transparency));
         out.push(Effect::SetTextScale(self.text_scale));
+        if let Some(cycle) = self.hour_cycle {
+            out.push(Effect::SetHourCycle(cycle));
+        }
         out.push(Effect::SetSafeArea(self.safe_area));
         out.push(Effect::SetKeyboardInset(self.keyboard_inset));
     }
@@ -384,6 +389,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let v = lifecycle::sanitize_text_scale(raw);
             if std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits() {
                 state.emit_pref(&mut effects, Effect::SetTextScale(v));
+            }
+        }
+        Event::HourCycleChanged(v) => {
+            if state.prefs.hour_cycle != Some(v) {
+                state.prefs.hour_cycle = Some(v);
+                state.emit_pref(&mut effects, Effect::SetHourCycle(v));
             }
         }
         Event::ScrollToTop => {

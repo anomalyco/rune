@@ -397,3 +397,55 @@ fn two_unkeyed_time_fields_keep_navigation_isolated() {
     assert!(rt.state.end.is_focused());
     assert!(!rt.state.start.is_focused());
 }
+
+#[test]
+fn time_field_defaults_to_system_hour_cycle_and_honors_explicit_override() {
+    use crate::KitCx;
+
+    struct SysTime {
+        auto_time: TimeFieldState,
+        fixed_time: TimeFieldState,
+    }
+
+    fn sys_view(s: &SysTime, cx: &mut Cx<SysTime>) -> El {
+        let k = cx.kit();
+        col()
+            .padding(12.0)
+            .gap(12.0)
+            .child(
+                TimeField::new(&s.auto_time)
+                    .key("auto")
+                    .on_edit(|s: &mut SysTime| &mut s.auto_time)
+                    .build(&k),
+            )
+            .child(
+                TimeField::new(&s.fixed_time)
+                    .key("fixed")
+                    .hour_cycle(HourCycle::H24)
+                    .on_edit(|s: &mut SysTime| &mut s.fixed_time)
+                    .build(&k),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        SysTime {
+            auto_time: TimeFieldState::new(TimeValue::hm(15, 30)),
+            fixed_time: TimeFieldState::new(TimeValue::hm(15, 30)),
+        },
+        sys_view,
+        (320.0, 160.0),
+        Env::new(true, 1.0),
+    );
+
+    // 12-hour system setting: auto field shows AM/PM period segment, fixed field stays 24h.
+    rt.set_system_hour_cycle(HourCycle::H12);
+    rt.frame(0.0);
+    assert!(rt.find("auto-period").is_some(), "auto TimeField must show period segment in H12");
+    assert!(rt.find("fixed-period").is_none(), "explicit .hour_cycle(H24) must stay 24h");
+
+    // Live switch to 24-hour system setting: auto field drops AM/PM without restart.
+    rt.set_system_hour_cycle(HourCycle::H24);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("auto-period").is_none(), "auto TimeField must hide period segment in H24");
+    assert!(rt.find("fixed-period").is_none());
+}

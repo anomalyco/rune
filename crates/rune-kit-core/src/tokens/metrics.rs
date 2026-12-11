@@ -234,6 +234,9 @@ pub struct Metrics {
     pub(crate) text_scale: Option<f32>,
     /// Set by [`Kit::increased_contrast`] so contrast-floor helpers use `7.0`/`4.5` floors.
     pub(crate) increased_contrast: bool,
+    /// Active 12/24-hour preference stored by [`Kit::with_hour_cycle`] or propagated from
+    /// [`KitEnv::hour_cycle`](crate::KitEnv::hour_cycle); `None` means [`HourCycle::H24`](crate::HourCycle::H24).
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
 }
 
 impl Kit {

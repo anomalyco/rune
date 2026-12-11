@@ -230,6 +230,9 @@ impl<S: 'static> TypedPage<S> {
         if let Some(langs) = env.languages.as_deref() {
             core.sync_os_languages_with(|| langs.to_vec());
         }
+        if let Some(cycle) = env.hour_cycle {
+            core.sync_os_hour_cycle(cycle);
+        }
         if self.compositor.is_some() {
             core.track_marks = true;
         }
@@ -270,6 +273,9 @@ impl<S: 'static> TypedPage<S> {
             core.set_system_text_scale(env.text_scale);
             if let Some(langs) = env.languages.as_deref() {
                 core.sync_os_languages_with(|| langs.to_vec());
+            }
+            if let Some(cycle) = env.hour_cycle {
+                core.sync_os_hour_cycle(cycle);
             }
             if let Some(status) = env.network_status {
                 rt.with_driver(&mut |core, app| {

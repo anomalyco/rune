@@ -98,6 +98,8 @@ impl<'a> SemanticHost<'a> {
             .set_system_text_scale(crate::platform::text_scale::current());
         self.core
             .set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+        self.core
+            .sync_os_hour_cycle(crate::platform::hour_cycle::current());
         !was_dirty && self.core.commit.dirty
     }
 

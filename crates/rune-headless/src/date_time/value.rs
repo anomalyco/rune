@@ -16,16 +16,7 @@ pub(crate) use date::{MAX_YEAR, MIN_YEAR, clamp_year};
 /// Total seconds in a civil day (24 * 60 * 60).
 pub(crate) const SECONDS_PER_DAY: u32 = 86_400;
 
-/// Clock display and entry cycle for [`TimeField`](super::TimeField) and
-/// [`DateTimeField`](super::DateTimeField).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HourCycle {
-    /// 24-hour clock (`00`-`23`, no AM/PM segment).
-    #[default]
-    H24,
-    /// 12-hour clock (`01`-`12` with an AM/PM segment).
-    H12,
-}
+pub use rune::HourCycle;
 
 /// A validated local wall-clock time: hour (`0..=23`), minute (`0..=59`), and second (`0..=59`).
 ///

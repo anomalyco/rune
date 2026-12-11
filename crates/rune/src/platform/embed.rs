@@ -91,6 +91,8 @@ struct LayerHostCore {
     has_presented: bool,
     #[cfg(target_os = "ios")]
     last_system_text_scale: f32,
+    #[cfg(target_os = "ios")]
+    last_system_hour_cycle: crate::HourCycle,
 }
 
 impl LayerHostCore {
@@ -167,6 +169,8 @@ impl LayerHostCore {
             has_presented: false,
             #[cfg(target_os = "ios")]
             last_system_text_scale: crate::platform::text_scale::DEFAULT,
+            #[cfg(target_os = "ios")]
+            last_system_hour_cycle: crate::HourCycle::H24,
         };
         Ok((core, vp.logical, vp.scale, now))
     }
@@ -566,6 +570,11 @@ impl<S: 'static> LayerHost<S> {
             if cached.to_bits() != self.core.last_system_text_scale.to_bits() {
                 self.core.last_system_text_scale = cached;
                 self.rt.set_system_text_scale(cached);
+            }
+            let hc = crate::platform::hour_cycle::cached();
+            if hc != self.core.last_system_hour_cycle {
+                self.core.last_system_hour_cycle = hc;
+                self.rt.core_mut().sync_os_hour_cycle(hc);
             }
         }
         let _ = self.receive_clipboard();

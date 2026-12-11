@@ -53,6 +53,12 @@ pub(crate) struct HostState {
     pub(in crate::runtime) languages_gen: u64,
     #[cfg(target_os = "windows")]
     pub(in crate::runtime) languages_setting_gen: u64,
+    /// System 12/24-hour preference (`None`: lazy OS query).
+    pub(in crate::runtime) system_hour_cycle: Option<crate::HourCycle>,
+    /// True when `Runtime::set_system_hour_cycle` explicitly overrode OS hour-cycle detection.
+    pub(in crate::runtime) system_hour_cycle_override: bool,
+    #[cfg(target_os = "windows")]
+    pub(in crate::runtime) hour_cycle_setting_gen: u64,
     pub(crate) native_overlay: bool,
     /// True on non-activating overlays (`KeyPolicy::None`) that intentionally never take OS
     /// keyboard focus: a shown overlay with a focused field (or caret-browsing text) still shows
@@ -327,6 +333,10 @@ impl HostState {
             languages_gen: 0,
             #[cfg(target_os = "windows")]
             languages_setting_gen: 0,
+            system_hour_cycle: None,
+            system_hour_cycle_override: false,
+            #[cfg(target_os = "windows")]
+            hour_cycle_setting_gen: 0,
             native_overlay: false,
             nonactivating_overlay: false,
             surface_stats: None,

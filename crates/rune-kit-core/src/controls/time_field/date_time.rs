@@ -35,6 +35,7 @@ use crate::{Kit, glyphs};
 /// ```
 pub struct DateTimeField {
     inner: rune_headless::DateTimeField,
+    hour_cycle_set: bool,
     bind_popover: Option<BindPopover>,
     leading_icon: Option<bool>,
     chrome: SegmentedFieldChrome,
@@ -42,11 +43,12 @@ pub struct DateTimeField {
 
 impl DateTimeField {
     /// Creates a combined date-time field displaying `state`. Defaults to
-    /// [`crate::DateOrder::Ymd`], [`crate::HourCycle::H24`], minute precision, `allow_empty(true)`,
-    /// and width `Some(260.0)`.
+    /// [`crate::DateOrder::Ymd`], [`Kit::hour_cycle`] (following [`rune::Cx::system_hour_cycle`]
+    /// via [`crate::KitCx::kit`]), minute precision, `allow_empty(true)`, and width `Some(260.0)`.
     pub fn new(state: &DateTimeFieldState) -> DateTimeField {
         DateTimeField {
             inner: rune_headless::DateTimeField::new(state),
+            hour_cycle_set: false,
             bind_popover: None,
             leading_icon: None,
             chrome: SegmentedFieldChrome::new(260.0),
@@ -100,8 +102,12 @@ impl DateTimeField {
         let sep_color = prep.sep_color;
         let kit_btn = k.clone();
 
-        let mut inner = self
-            .inner
+        let base = if self.hour_cycle_set {
+            self.inner
+        } else {
+            self.inner.hour_cycle(k.hour_cycle())
+        };
+        let mut inner = base
             .invalid(prep.invalid)
             .read_only(prep.read_only)
             .disabled(prep.disabled)

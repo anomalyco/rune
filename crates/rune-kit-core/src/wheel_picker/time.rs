@@ -252,7 +252,7 @@ impl TimeWheelState {
 pub struct TimeWheel<'a> {
     state: &'a TimeWheelState,
     key: String,
-    hour_cycle: HourCycle,
+    hour_cycle: Option<HourCycle>,
     minute_step: u8,
     minute_rollover: bool,
     am_label: String,
@@ -279,7 +279,7 @@ impl<'a> TimeWheel<'a> {
         Self {
             state,
             key: "time-wheel".to_owned(),
-            hour_cycle: HourCycle::H24,
+            hour_cycle: None,
             minute_step: 1,
             minute_rollover: false,
             am_label: "AM".to_owned(),
@@ -300,15 +300,16 @@ impl<'a> TimeWheel<'a> {
         }
     }
 
-    /// Sets 24-hour (`H24`, default) or 12-hour AM/PM (`H12`) mode.
+    /// Sets 24-hour (`H24`) or 12-hour AM/PM (`H12`) mode. When unset, follows
+    /// [`Kit::hour_cycle`] ([`rune::Cx::system_hour_cycle`] via [`crate::KitCx::kit`]).
     pub fn hour_cycle(mut self, cycle: HourCycle) -> Self {
-        self.hour_cycle = cycle;
+        self.hour_cycle = Some(cycle);
         self
     }
 
     /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
     pub fn hour_12(mut self, use_12_hour: bool) -> Self {
-        self.hour_cycle = if use_12_hour { HourCycle::H12 } else { HourCycle::H24 };
+        self.hour_cycle = Some(if use_12_hour { HourCycle::H12 } else { HourCycle::H24 });
         self
     }
 
@@ -409,7 +410,7 @@ impl<'a> TimeWheel<'a> {
         fallback: impl Fn(T) -> TimeValue + 'static,
     ) -> El {
         let (min_t, max_t) = resolve_time_bounds(self.min, self.max);
-        let (cycle, step) = (self.hour_cycle, normalize_minute_step(self.minute_step));
+        let (cycle, step) = (self.hour_cycle.unwrap_or_else(|| k.hour_cycle()), normalize_minute_step(self.minute_step));
         let mut w = self
             .chrome
             .apply_to_picker(WheelPicker::new(col_state, items))
@@ -446,7 +447,7 @@ impl<'a> TimeWheel<'a> {
         let (min_t, max_t) = resolve_time_bounds(self.min, self.max);
         let cur = clamp_time(self.state.value(), min_t, max_t);
         let step = normalize_minute_step(self.minute_step);
-        let cycle = self.hour_cycle;
+        let cycle = self.hour_cycle.unwrap_or_else(|| k.hour_cycle());
         let rollover = self.minute_rollover;
         let (cur_h12, cur_pm) = cur.hour12();
         let (_, cur_m_snapped) = snap_minute_step(cur.minute(), step);

@@ -131,3 +131,75 @@ fn os_language_sync_updates_view_skips_identical_sets_and_respects_explicit_over
     assert_eq!(cap.runs.get(), runs_before);
     assert_eq!(*cap.languages.borrow(), vec!["it-IT", "en-GB"]);
 }
+
+#[test]
+fn system_hour_cycle_updates_cx_retype_memos_and_respects_explicit_override() {
+    use crate::HourCycle;
+
+    #[derive(Default)]
+    struct HcCapture {
+        runs: Cell<usize>,
+        memo_builds: Cell<usize>,
+        cycle: Cell<HourCycle>,
+        uses_24: Cell<bool>,
+        retyped_cycle: Cell<HourCycle>,
+    }
+
+    fn hc_view(s: &Rc<HcCapture>, cx: &mut Cx<Rc<HcCapture>>) -> El {
+        s.runs.set(s.runs.get() + 1);
+        s.cycle.set(cx.system_hour_cycle());
+        s.uses_24.set(cx.uses_24_hour_time());
+        let sub: Cx<()> = cx.retype();
+        s.retyped_cycle.set(sub.system_hour_cycle());
+        let label = memo("hc-label", 1u32, || {
+            s.memo_builds.set(s.memo_builds.get() + 1);
+            text(if cx.uses_24_hour_time() { "24h" } else { "12h" })
+        });
+        col().size(200.0, 80.0).child(label)
+    }
+
+    let cap = Rc::new(HcCapture::default());
+    let mut rt = Runtime::new(cap.clone(), hc_view, (200.0, 80.0), Env::default());
+    rt.frame(0.0);
+    let initial = cap.cycle.get();
+    assert_eq!(rt.system_hour_cycle(), initial);
+    assert_eq!(cap.uses_24.get(), initial.is_24_hour());
+    assert_eq!(cap.retyped_cycle.get(), initial);
+    assert_eq!(cap.runs.get(), 1);
+    assert_eq!(cap.memo_builds.get(), 1);
+
+    // Re-syncing the same OS hour cycle keeps an idle runtime idle.
+    assert!(!rt.core_mut().sync_os_hour_cycle(initial));
+    assert!(!rt.needs_commit());
+    assert_eq!(cap.runs.get(), 1);
+
+    // Live OS flip updates Cx::system_hour_cycle / Cx::uses_24_hour_time and rebuilds memos.
+    let flipped = if initial == HourCycle::H24 { HourCycle::H12 } else { HourCycle::H24 };
+    assert!(rt.core_mut().sync_os_hour_cycle(flipped));
+    assert!(rt.needs_commit());
+    rt.frame(1.0 / 60.0);
+    assert_eq!(cap.cycle.get(), flipped);
+    assert_eq!(cap.uses_24.get(), flipped.is_24_hour());
+    assert_eq!(cap.retyped_cycle.get(), flipped);
+    assert_eq!(cap.runs.get(), 2);
+    assert_eq!(cap.memo_builds.get(), 2);
+
+    // Explicit Runtime::set_system_hour_cycle overrides OS updates and short-circuits repeats.
+    rt.set_system_hour_cycle(HourCycle::H12);
+    rt.frame(2.0 / 60.0);
+    assert_eq!(cap.cycle.get(), HourCycle::H12);
+    assert!(!cap.uses_24.get());
+    let runs_after_override = cap.runs.get();
+
+    rt.set_system_hour_cycle(HourCycle::H12);
+    assert!(!rt.needs_commit(), "identical set_system_hour_cycle must not dirty an idle runtime");
+    assert!(!rt.core_mut().sync_os_hour_cycle(HourCycle::H24));
+    assert!(!rt.needs_commit(), "OS sync must not replace explicit set_system_hour_cycle override");
+    assert_eq!(cap.runs.get(), runs_after_override);
+
+    rt.set_system_hour_cycle(HourCycle::H24);
+    assert!(rt.needs_commit());
+    rt.frame(3.0 / 60.0);
+    assert_eq!(cap.cycle.get(), HourCycle::H24);
+    assert!(cap.uses_24.get());
+}

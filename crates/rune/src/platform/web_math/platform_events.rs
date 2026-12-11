@@ -118,6 +118,17 @@ pub(crate) fn apply_clock_change(
     true
 }
 
+pub(crate) fn parse_hour_cycle(value: &serde_json::Value) -> Option<crate::HourCycle> {
+    value.as_str().and_then(rune_core::hour_cycle::from_intl_hour_cycle)
+}
+
+pub(crate) fn apply_hour_cycle(rt: &mut RuntimeCore, event: &serde_json::Value) -> bool {
+    let Some(cycle) = parse_hour_cycle(&event["hourCycle"]) else { return false };
+    #[cfg(target_arch = "wasm32")]
+    crate::platform::hour_cycle::store_web_cached(cycle);
+    rt.sync_os_hour_cycle(cycle)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FocusChange {
     pub focused: bool,

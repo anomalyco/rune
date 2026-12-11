@@ -256,6 +256,7 @@ pub use platform::idle_inhibit::{
 };
 #[cfg(target_os = "ios")]
 pub use platform::ios;
+pub use platform::hour_cycle::system_hour_cycle;
 pub use platform::languages::system_languages;
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
@@ -322,7 +323,7 @@ pub use render::{
 pub use rune_core::{
     Affine2, BackGestureEvent, BackSwipeEdge, BlendMode, ColorMatrix, Diagnostic, DiagnosticCode, DiagnosticGuard,
     DiagnosticSeverity, DiagnosticSubsystem, DotLottieAnimationInfo, DotLottieArchive,
-    DotLottieLimits, DotLottieManifest, DotLottieVersion, LottieAnimation, LottieControl,
+    DotLottieLimits, DotLottieManifest, DotLottieVersion, HourCycle, LottieAnimation, LottieControl,
     LottieError, LottieImageAsset, LottieLimits, LottieMarker, LottiePlayer, LottieStep,
     LottieWarning, LottieWarningKind, MAX_DIAGNOSTIC_MESSAGE_BYTES, MorphPath, NetworkKind,
     NetworkStatus, ResolvedPaint,
