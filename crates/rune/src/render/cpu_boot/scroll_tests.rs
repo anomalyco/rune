@@ -451,20 +451,33 @@ fn sticky_header_and_floating_overlay_scroll_plan_parity() {
 }
 
 #[test]
-fn backdrop_blur_overlapping_scroll_falls_back_cleanly_while_disjoint_blur_keeps_blit() {
+fn backdrop_blur_overlapping_scroll_preserves_blit_and_matches_full_repaint() {
     let size = (384u32, 320u32);
     let stride = size.0 as usize * 4;
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
 
-    // 1. Overlapping BackdropBlur in the middle of the scroll viewport -> must fall back to
-    // normal dirty rects (blit == None) both while present and on the transition frame after removal.
+    // 1. Overlapping BackdropBlur in the middle of the scroll viewport: `shift_dirty` marks every
+    // current blur region dirty (`bins.quiet` + `propagate_blur_damage`) and `!movable(BackdropBlur)`
+    // marks any tile whose shifted source overlapped the prior blur dirty (`!s.clean`), so
+    // `ScrollBlit` + dirty `uploads` stays pixel-exact across small steps (|dy| < reach), large
+    // steps (|dy| > reach), removal, and reappearance.
     let clip_full = [0.0, 32.0, 384.0, 320.0];
     let mut painter = CpuPainter::new(2);
     let mut cpu_buf = vec![0u8; stride * size.1 as usize];
     let mut blit_surface = vec![0u8; stride * size.1 as usize];
     let mut present_surface = vec![0u8; stride * size.1 as usize];
 
-    for (idx, (sy, has_blur)) in [(180.0f32, true), (196.0, true), (212.0, false), (228.0, false)].into_iter().enumerate() {
+    for (idx, (sy, has_blur)) in [
+        (180.0f32, true),
+        (196.0, true),  // small -16px scroll with overlapping blur
+        (244.0, true),  // large -48px scroll (> blur reach=20) shifting old blur outside quiet region
+        (260.0, false), // blur removal transition frame
+        (276.0, false), // steady scroll without blur
+        (292.0, true),  // blur reappearance transition frame
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut insts = parity_list_scene(size, clip_full, sy);
         if has_blur {
             insts.push(blur_inst([112.0, 120.0, 160.0, 80.0], 6.0, 0.9));
@@ -474,13 +487,20 @@ fn backdrop_blur_overlapping_scroll_falls_back_cleanly_while_disjoint_blur_keeps
             .paint(&Scene::new(&insts, &atlas, &images, size, PARITY_CLEAR).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
             .expect("blur scroll paint");
         let plan = painter.upload_plan_for(&p, size, stride);
-        if idx <= 2 {
-            assert!(plan.blit.is_none(), "frame {idx} (has_blur={has_blur}) must fall back without scroll blit");
+        if idx == 0 {
+            assert!(plan.blit.is_none(), "initial frame must not emit scroll blit");
             assert_eq!(plan.uploads, plan.present_rects);
         } else {
-            assert!(plan.blit.is_some(), "frame {idx} after blur cleared should resume scroll blit");
+            assert!(plan.blit.is_some(), "frame {idx} (has_blur={has_blur}) should preserve scroll blit");
         }
-        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        let uploaded = apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        if idx > 0 {
+            assert!(
+                uploaded < area_of(plan.present_rects),
+                "frame {idx}: scroll blit should upload fewer pixels ({uploaded}) than full present footprint ({})",
+                area_of(plan.present_rects),
+            );
+        }
         apply_present_rects(&mut present_surface, &cpu_buf, size, stride, plan.present_rects);
         let expected = reference_frame(&insts, size, stride);
         assert_eq!(cpu_buf, expected, "overlap blur frame {idx}: cpu_buf mismatch");

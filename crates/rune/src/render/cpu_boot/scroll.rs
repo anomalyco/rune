@@ -311,21 +311,6 @@ pub(super) fn rects_within_bounds(rects: &[[u32; 4]], size: (u32, u32)) -> bool 
     rects.iter().all(|&[x0, y0, x1, y1]| x0 <= x1 && x1 <= size.0 && y0 <= y1 && y1 <= size.1)
 }
 
-/// Whether any backdrop blur's sampled region (including its 1 px bilinear border) overlaps the
-/// source or destination rectangle of `blit`.
-pub(super) fn blur_overlaps_blit(blurs: &[(u32, super::backdrop::Record)], blit: ScrollBlit) -> bool {
-    let src = blit.src_rect();
-    let dst = blit.dst_rect();
-    blurs.iter().any(|(_, rec)| {
-        let bx0 = (rec.region[0].floor().max(0.0) as u32).saturating_sub(1);
-        let by0 = (rec.region[1].floor().max(0.0) as u32).saturating_sub(1);
-        let bx1 = (rec.region[2].ceil().max(0.0) as u32).saturating_add(1);
-        let by1 = (rec.region[3].ceil().max(0.0) as u32).saturating_add(1);
-        let overlaps = |r: [u32; 4]| bx0 < r[2] && bx1 > r[0] && by0 < r[3] && by1 > r[1];
-        overlaps(src) || overlaps(dst)
-    })
-}
-
 fn words(i: &Instance) -> &[u32; INSTANCE_WORDS] { bytemuck::cast_ref(i) }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

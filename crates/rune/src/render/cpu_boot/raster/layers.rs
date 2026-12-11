@@ -37,9 +37,12 @@ impl Painter<'_, '_> {
         let segs = self.segments(r, None, &clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
             let py = y as f32 + 0.5;
+            let row_alpha = seg.row_alpha(&clip, py);
+            if row_alpha <= 0.0 && mode.preserves_transparent_source() { continue; }
+            let row_opacity = if row_alpha == 1.0 { opacity } else { opacity * row_alpha };
             let (whole, vis) = (seg.whole, &seg.vis);
-            // Where the clip is whole and there's no hole, the composite is each texel by the
-            // opacity: a row at a time, into the window or the parent layer.
+            // Where the clip is constant across x and there's no hole, the composite is each texel
+            // by `row_opacity`: a row at a time, into the window or the parent layer.
             let (fa, fb) = if !l.additive && l.hole[3] <= 0.0 { centres(whole, r[0], r[2]) } else { (r[2], r[2]) };
             for (va, vb) in vis.iter() {
                 let (a, b) = (fa.max(va), fb.min(vb));
@@ -49,9 +52,13 @@ impl Painter<'_, '_> {
                 if self.depth == 0 {
                     let src = &self.layers[0].px[at..at + n];
                     if mode.is_normal() {
-                        if opacity == 1.0 { blend::composite_row(self.surface.row(a, y, b - a), src) } else { blend::composite_row_by(self.surface.row(a, y, b - a), src, opacity) }
+                        if row_opacity == 1.0 {
+                            blend::composite_row(self.surface.row(a, y, b - a), src);
+                        } else if row_opacity > 0.0 {
+                            blend::composite_row_by(self.surface.row(a, y, b - a), src, row_opacity);
+                        }
                     } else {
-                        blend::composite_row_mode(self.surface.row(a, y, b - a), src, opacity, mode);
+                        blend::composite_row_mode(self.surface.row(a, y, b - a), src, row_opacity, mode);
                     }
                     continue;
                 }
@@ -67,9 +74,9 @@ impl Painter<'_, '_> {
                 let skip_zero = eff_mode.preserves_transparent_source();
                 for (d, s) in parent.px[at..at + n].iter_mut().zip(&inner[0].px[at..at + n]) {
                     if skip_zero && *s == [0.0; 4] { continue; }
-                    let c = if opacity == 1.0 { *s } else { s.map(|v| v * opacity) };
+                    let c = if row_opacity == 1.0 { *s } else { s.map(|v| v * row_opacity) };
                     // Opaque over anything is itself (a texel is already in half precision).
-                    if eff_mode.is_normal() && c[3] == 1.0 && opacity == 1.0 { *d = c; continue; }
+                    if eff_mode.is_normal() && c[3] == 1.0 && row_opacity == 1.0 { *d = c; continue; }
                     if skip_zero && c == [0.0; 4] { continue; }
                     let c = f16x4(c);
                     *d = f16x4(eff_mode.blend_premul_f32(c, *d));
@@ -81,7 +88,7 @@ impl Painter<'_, '_> {
                 if skip_zero_px && s == [0.0; 4] { continue; }
                 let px = x as f32 + 0.5;
                 let s = if l.additive { s.map(|v| v.clamp(0.0, 1.0)) } else { s };
-                let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                let a = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                 let h = hole_alpha([px, py], l.hole);
                 // Whole and opaque over the window: the texel itself, in 8-bit steps.
                 if mode.is_normal() && self.depth == 0 && s[3] == 1.0 && opacity == 1.0 && a == 1.0 && h == 1.0 {
@@ -126,6 +133,9 @@ impl Painter<'_, '_> {
                 let sy = i64::from(y) - oy;
                 if sy < 0 || sy >= src_h as i64 { continue; }
                 let py = y as f32 + 0.5;
+                let row_alpha = seg.row_alpha(&clip, py);
+                if row_alpha <= 0.0 { continue; }
+                let row_opacity = if row_alpha == 1.0 { opacity } else { opacity * row_alpha };
                 let row_off = sy as usize * src_stride;
                 let (whole, vis) = (seg.whole, &seg.vis);
                 let (fa, fb) = centres(whole, r[0], r[2]);
@@ -138,15 +148,15 @@ impl Painter<'_, '_> {
                     self.stats.span_px += count as u64;
                     if self.depth == 0 {
                         let dst_row = self.surface.row(a, y, b - a);
-                        if opacity == 1.0 && entry.opaque {
+                        if row_opacity == 1.0 && entry.opaque {
                             dst_row.copy_from_slice(src_row);
-                        } else if opacity == 1.0 {
+                        } else if row_opacity == 1.0 {
                             blend::over_bgra8_row(dst_row, src_row);
                         } else {
-                            blend::over_bgra8_row_by(dst_row, src_row, opacity);
+                            blend::over_bgra8_row_by(dst_row, src_row, row_opacity);
                         }
                     } else {
-                        let k = opacity / 255.0;
+                        let k = row_opacity / 255.0;
                         for (off, s) in src_row.as_chunks::<4>().0.iter().enumerate() {
                             if u32::from_ne_bytes(*s) == 0 { continue; }
                             self.put(a + off as u32, y, cache::bgra_to_rgba(*s, k));
@@ -160,7 +170,7 @@ impl Painter<'_, '_> {
                     let s = [entry.px[at], entry.px[at + 1], entry.px[at + 2], entry.px[at + 3]];
                     if u32::from_ne_bytes(s) == 0 { continue; }
                     let px = x as f32 + 0.5;
-                    let ca = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                    let ca = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                     if ca <= 0.0 { continue; }
                     self.put(x, y, cache::bgra_to_rgba(s, opacity * ca / 255.0));
                 }
@@ -170,6 +180,8 @@ impl Painter<'_, '_> {
             let (max_x, max_y) = (entry.width.saturating_sub(1) as i32, entry.height.saturating_sub(1) as i32);
             for (y, seg) in row_segments(&segs, r[1]..r[3]) {
                 let py = y as f32 + 0.5;
+                let row_alpha = seg.row_alpha(&clip, py);
+                if row_alpha <= 0.0 { continue; }
                 let rel_y = py - ry0;
                 if rel_y < 0.0 || rel_y >= rh { continue; }
                 let local_y = rel_y * scale_y - 0.5;
@@ -187,7 +199,7 @@ impl Painter<'_, '_> {
                     if rel_x < 0.0 || rel_x >= rw { continue; }
                     let local_x = rel_x * scale_x - 0.5;
                     let Some((bgra, all_opaque)) = cache::sample_bilinear(row0, row1, local_x, fy, max_x) else { continue };
-                    let ca = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
+                    let ca = if px >= whole.0 && px <= whole.1 { row_alpha } else { clip.alpha([px, py]) };
                     if ca <= 0.0 { continue; }
                     if self.depth == 0 && opacity == 1.0 && ca == 1.0 {
                         cache::put_bilinear_opaque_or_over(self.surface.row(x, y, 1), bgra, all_opaque);

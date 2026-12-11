@@ -376,3 +376,95 @@ fn over_lcd_row_matches_scalar_oracle_across_epsilon_gammas_and_widths() {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn cached_avx2_feature_check_matches_std_detection() {
+    let expected = std::arch::is_x86_feature_detected!("avx2");
+    for _ in 0..8 {
+        assert_eq!(lanes::has_avx2(), expected);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let expected_f16c = expected && std::arch::is_x86_feature_detected!("f16c");
+        for _ in 0..8 {
+            assert_eq!(lanes::has_avx2_f16c(), expected_f16c);
+        }
+    }
+}
+
+#[test]
+fn over_mask_layer_row_matches_scalar_oracle_across_modes_gammas_and_widths() {
+    let widths: &[usize] = &[0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33];
+    let gammas: &[f32] = &[0.0, 0.7, 1.0, 1.8];
+    let fills: &[[f32; 4]] = &[
+        [0.0, 0.0, 0.0, 0.0],
+        [0.45, 0.75, 0.95, 127.0 / 255.0],
+        [1.0, 0.6, 0.2, 1.0],
+    ];
+    for additive in [false, true] {
+        for &e in gammas {
+            let lut = channel_lut(e);
+            for &fill in fills {
+                for &w in widths {
+                    let mut mask = pattern_bytes(w, 0xA0A + w as u32);
+                    for (idx, m) in mask.iter_mut().enumerate() {
+                        if idx < 8 && w >= 16 {
+                            *m = 0;
+                        } else if idx % 4 == 0 {
+                            *m = 0;
+                        } else if idx % 5 == 0 {
+                            *m = 255;
+                        } else if idx % 7 == 0 {
+                            *m = 1;
+                        }
+                    }
+                    let seed_dst = |len: usize| -> Vec<[f32; 4]> {
+                        let raw = pattern_bytes(len * 4, 0xB0B + len as u32);
+                        raw.as_chunks::<4>()
+                            .0
+                            .iter()
+                            .map(|b| {
+                                crate::render::cpu_boot::raster::f16x4([
+                                    b[0] as f32 / 255.0,
+                                    b[1] as f32 / 255.0,
+                                    b[2] as f32 / 255.0,
+                                    b[3] as f32 / 255.0,
+                                ])
+                            })
+                            .collect()
+                    };
+                    let mut ref_dst = seed_dst(w);
+                    let mut got_dst = ref_dst.clone();
+                    let ref_drawn = scalar::over_mask_layer_row(&mut ref_dst, &mask, fill, &lut, additive);
+                    let got_drawn = lanes::over_mask_layer_row(&mut got_dst, &mask, fill, &lut, additive);
+                    assert_eq!(got_drawn, ref_drawn, "layer count mismatch additive={additive} e={e} w={w}");
+                    for (px, (g, r)) in got_dst.iter().zip(&ref_dst).enumerate() {
+                        assert_eq!(
+                            g.map(f32::to_bits),
+                            r.map(f32::to_bits),
+                            "layer pixel {px} mismatch additive={additive} e={e} w={w}",
+                        );
+                    }
+                    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+                    if lanes::has_avx2_f16c() {
+                        let mut avx_dst = seed_dst(w);
+                        // SAFETY: AVX2 + F16C verified by `lanes::has_avx2_f16c()`.
+                        #[allow(unsafe_code)]
+                        let avx_drawn = unsafe {
+                            super::x86::over_mask_layer_row_avx2_f16c(&mut avx_dst, &mask, fill, &lut, additive)
+                        };
+                        assert_eq!(avx_drawn, ref_drawn);
+                        for (px, (g, r)) in avx_dst.iter().zip(&ref_dst).enumerate() {
+                            assert_eq!(
+                                g.map(f32::to_bits),
+                                r.map(f32::to_bits),
+                                "layer avx2_f16c pixel {px} mismatch additive={additive} e={e} w={w}",
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

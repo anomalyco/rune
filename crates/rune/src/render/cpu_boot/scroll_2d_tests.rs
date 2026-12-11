@@ -348,11 +348,12 @@ fn horizontal_slide_respects_backdrop_blur_and_fractional_step_guards() {
     let clip = [0.0, 32.0, 448.0, 320.0];
     let (atlas, images) = (Atlas::new(), ImageAtlas::default());
 
-    // 1. Overlapping BackdropBlur disables ScrollBlit while present and on removal frame.
+    // 1. Overlapping BackdropBlur preserves horizontal ScrollBlit while present, across large
+    // shifts (> blur reach), and across removal while remaining bit-exact with full repaint.
     let mut painter = CpuPainter::new(2);
     let mut cpu_buf = vec![0u8; stride * size.1 as usize];
     let mut blit_surface = vec![0u8; stride * size.1 as usize];
-    for (idx, (sx, has_blur)) in [(-200.0f32, true), (-184.0, true), (-168.0, false), (-152.0, false)].into_iter().enumerate() {
+    for (idx, (sx, has_blur)) in [(-200.0f32, true), (-184.0, true), (-136.0, true), (-120.0, false), (-104.0, false)].into_iter().enumerate() {
         let mut insts = horizontal_pane_scene(size, clip, sx);
         if has_blur {
             insts.push(blur_inst([160.0, 100.0, 128.0, 96.0], 6.0, 0.9));
@@ -362,10 +363,10 @@ fn horizontal_slide_respects_backdrop_blur_and_fractional_step_guards() {
             .paint(&Scene::new(&insts, &atlas, &images, size, CLEAR_2D).srgb_blend(true), &mut Target::new(&mut cpu_buf, size.0, size.1))
             .expect("blur horizontal paint");
         let plan = painter.upload_plan_for(&p, size, stride);
-        if idx <= 2 {
-            assert!(plan.blit.is_none(), "frame {idx} (has_blur={has_blur}) must suppress ScrollBlit");
+        if idx == 0 {
+            assert!(plan.blit.is_none(), "initial horizontal frame must not emit ScrollBlit");
         } else {
-            assert!(plan.blit.is_some(), "frame {idx} after blur cleared should resume horizontal ScrollBlit");
+            assert!(plan.blit.is_some(), "frame {idx} (has_blur={has_blur}) should preserve horizontal ScrollBlit");
         }
         apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
         let expected = reference_frame(&insts, size, stride);

@@ -563,12 +563,12 @@ impl WebStart {
     }
 }
 
-/// Threads the CPU renderer paints on: the UI thread and up to five workers that park between
+/// Threads the CPU renderer paints on: the UI thread and up to eleven workers that park between
 /// frames.
 #[cfg(not(target_arch = "wasm32"))]
 #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
 pub(in crate::window) fn painter_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 6)
+    std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, 12)
 }
 
 /// Whether a desktop window opens on the CPU: an opaque window without its own GPU, following

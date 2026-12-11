@@ -8,16 +8,63 @@
 //! all 16,777,216 combinations, and `1.0 - a * (1.0 / 255.0)` produces the exact same rounded byte
 //! as `1.0 - a / 255.0`.
 
+#[cfg(target_arch = "x86_64")]
+use std::sync::atomic::{AtomicU8, Ordering};
+
 use crate::render::variant::LCD_MEAN_EPSILON;
 
-use super::super::raster::LCD_MEAN_ENTRIES;
+use super::super::raster::{LCD_MEAN_ENTRIES, f16x4};
 use super::{Src, q, steps};
 
-#[cfg(any(
-    target_arch = "x86_64",
-    all(target_arch = "aarch64", target_feature = "neon", target_endian = "little")
-))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", target_endian = "little"))]
 pub(super) const INV_255: f32 = 1.0 / 255.0;
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(super) fn has_avx2() -> bool {
+    if cfg!(target_feature = "avx2") {
+        return true;
+    }
+    static AVX2: AtomicU8 = AtomicU8::new(0);
+    let v = AVX2.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    detect_avx2(&AVX2)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+#[inline(never)]
+fn detect_avx2(slot: &AtomicU8) -> bool {
+    let on = std::arch::is_x86_feature_detected!("avx2");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[inline(always)]
+pub(super) fn has_avx2_f16c() -> bool {
+    if cfg!(all(target_feature = "avx2", target_feature = "f16c")) {
+        return true;
+    }
+    static AVX2_F16C: AtomicU8 = AtomicU8::new(0);
+    let v = AVX2_F16C.load(Ordering::Relaxed);
+    if v != 0 {
+        return v == 2;
+    }
+    detect_avx2_f16c(&AVX2_F16C)
+}
+
+#[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+#[cold]
+#[inline(never)]
+fn detect_avx2_f16c(slot: &AtomicU8) -> bool {
+    let on = std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("f16c");
+    slot.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
 
 #[cfg(any(
     target_arch = "x86_64",
@@ -72,7 +119,7 @@ pub(super) fn gather_lcd<const N: usize>(
 /// Bit-exact scalar reference implementations used as tails, fallbacks on non-SIMD targets, and
 /// the pixel-for-pixel oracle verified by `lanes_tests`.
 pub(super) mod scalar {
-    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, q, steps};
+    use super::{LCD_MEAN_ENTRIES, LCD_MEAN_EPSILON, Src, f16x4, q, steps};
 
     #[inline]
     pub(in super::super) fn over_px(p: &mut [u8], s: &Src) {
@@ -166,6 +213,28 @@ pub(super) mod scalar {
     }
 
     #[inline]
+    pub(in super::super) fn over_mask_layer_row(
+        dst: &mut [[f32; 4]],
+        mask: &[u8],
+        fill: [f32; 4],
+        lut: &[f32; 256],
+        additive: bool,
+    ) -> u64 {
+        let mut drawn = 0u64;
+        for (d, &v) in dst.iter_mut().zip(mask) {
+            if v == 0 {
+                continue;
+            }
+            drawn += 1;
+            let cov = lut[v as usize];
+            let c = f16x4([fill[0] * cov, fill[1] * cov, fill[2] * cov, fill[3] * cov]);
+            let k = if additive { 1.0 } else { 1.0 - c[3] };
+            *d = f16x4([c[0] + d[0] * k, c[1] + d[1] * k, c[2] + d[2] * k, c[3] + d[3] * k]);
+        }
+        drawn
+    }
+
+    #[inline]
     pub(in super::super) fn over_lcd_row(
         dst: &mut [u8],
         mask_rgb: &[u8],
@@ -201,9 +270,9 @@ pub(super) fn over_row(row: &mut [u8], s: &Src) {
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32 <= row.len()`.
+            // SAFETY: AVX2 is verified by `has_avx2()` and `octets * 32 <= row.len()`.
             #[allow(unsafe_code)]
             unsafe { super::x86::over_row_avx2(&mut row[..octets * 32], s.bgra_u8()); }
             done = octets * 8;
@@ -240,9 +309,9 @@ pub(super) fn over_bgra8_row(dst: &mut [u8], src: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32` is in bounds for both slices.
+            // SAFETY: AVX2 is verified by `has_avx2()` and `octets * 32` is in bounds for both slices.
             #[allow(unsafe_code)]
             unsafe { super::x86::over_bgra8_row_avx2(&mut dst[..octets * 32], &src[..octets * 32]); }
             done = octets * 8;
@@ -280,9 +349,9 @@ pub(super) fn over_bgra8_row_by(dst: &mut [u8], src: &[u8], opacity: f32) {
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and `octets * 32` is in bounds for both slices.
+            // SAFETY: AVX2 is verified by `has_avx2()` and `octets * 32` is in bounds for both slices.
             #[allow(unsafe_code)]
             unsafe { super::x86::over_bgra8_row_by_avx2(&mut dst[..octets * 32], &src[..octets * 32], opacity); }
             done = octets * 8;
@@ -320,9 +389,9 @@ pub(super) fn composite_row_by(row: &mut [u8], src: &[[f32; 4]], opacity: f32) {
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            // SAFETY: AVX2 is verified by `has_avx2()` and both slices cover `octets * 8` pixels.
             #[allow(unsafe_code)]
             unsafe { super::x86::composite_row_by_avx2(&mut row[..octets * 32], &src[..octets * 8], opacity); }
             done = octets * 8;
@@ -361,9 +430,9 @@ pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            // SAFETY: AVX2 is verified by `has_avx2()` and both slices cover `octets * 8` pixels.
             #[allow(unsafe_code)]
             unsafe { drawn += super::x86::over_mask_row_avx2(&mut dst[..octets * 32], &mask[..octets * 8], fill, lut); }
             done = octets * 8;
@@ -394,6 +463,28 @@ pub(super) fn over_mask_row(dst: &mut [u8], mask: &[u8], fill: [f32; 4], lut: &[
     drawn
 }
 
+/// Blends an unclipped grayscale glyph mask span over an `f16`-quantized RGBA layer row `dst`,
+/// returning the count of non-zero mask pixels touched.
+#[inline]
+pub(super) fn over_mask_layer_row(
+    dst: &mut [[f32; 4]],
+    mask: &[u8],
+    fill: [f32; 4],
+    lut: &[f32; 256],
+    additive: bool,
+) -> u64 {
+    let n = dst.len().min(mask.len());
+    #[cfg(all(target_arch = "x86_64", not(target_os = "android")))]
+    if n >= 2 && has_avx2_f16c() {
+        // SAFETY: AVX2 + F16C are verified by `has_avx2_f16c()` and both slices cover `n` pixels.
+        #[allow(unsafe_code)]
+        return unsafe {
+            super::x86::over_mask_layer_row_avx2_f16c(&mut dst[..n], &mask[..n], fill, lut, additive)
+        };
+    }
+    scalar::over_mask_layer_row(&mut dst[..n], &mask[..n], fill, lut, additive)
+}
+
 /// Blends an unclipped LCD subpixel glyph mask span (`3` bytes per pixel) over BGRA8 `dst` using
 /// the gamma channel LUT and exact 766-entry mean LUT, returning the count of non-zero triplets.
 #[inline]
@@ -409,9 +500,9 @@ pub(super) fn over_lcd_row(
     #[cfg(target_arch = "x86_64")]
     let done = {
         let mut done = 0usize;
-        if n >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        if n >= 8 && has_avx2() {
             let octets = n / 8;
-            // SAFETY: AVX2 is verified by `is_x86_feature_detected!("avx2")` and both slices cover `octets * 8` pixels.
+            // SAFETY: AVX2 is verified by `has_avx2()` and both slices cover `octets * 8` pixels.
             #[allow(unsafe_code)]
             unsafe {
                 drawn += super::x86::over_lcd_row_avx2(&mut dst[..octets * 32], &mask_rgb[..octets * 24], fill, channel, lcd_mean);

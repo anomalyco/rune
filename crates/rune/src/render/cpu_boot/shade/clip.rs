@@ -120,6 +120,26 @@ impl Clip {
         }
     }
 
+    #[inline]
+    fn edge_alpha(&self, edge: usize, d: f32) -> f32 {
+        let (f, o, is_stops) = (self.fade[edge], self.offset[edge], self.is_stops[edge]);
+        if o >= 1.0 {
+            ramp(d, 0.0)
+        } else if o > 0.0 {
+            let shifted = d + o * f.abs();
+            let r = if is_stops {
+                ramp_stops(shifted, f, self.ts, self.ys)
+            } else {
+                ramp(shifted, f)
+            };
+            ramp(d, 0.0).min(r)
+        } else if is_stops {
+            ramp_stops(d, f, self.ts, self.ys)
+        } else {
+            ramp(d, f)
+        }
+    }
+
     /// `clip_alpha_stops`.
     #[inline]
     pub(in crate::render::cpu_boot) fn alpha(&self, p: [f32; 2]) -> f32 {
@@ -140,23 +160,7 @@ impl Clip {
             reason = "one index reads four parallel edge channels together"
         )]
         for edge in 0..4 {
-            let (f, o, is_stops) = (self.fade[edge], self.offset[edge], self.is_stops[edge]);
-            let a = if o >= 1.0 {
-                ramp(hard[edge], 0.0)
-            } else if o > 0.0 {
-                let shifted = hard[edge] + o * f.abs();
-                let r = if is_stops {
-                    ramp_stops(shifted, f, self.ts, self.ys)
-                } else {
-                    ramp(shifted, f)
-                };
-                ramp(hard[edge], 0.0).min(r)
-            } else if is_stops {
-                ramp_stops(hard[edge], f, self.ts, self.ys)
-            } else {
-                ramp(hard[edge], f)
-            };
-            alpha *= a;
+            alpha *= self.edge_alpha(edge, hard[edge]);
         }
         if let Some(radii) = self.radii {
             let half = [(c[2] - c[0]) * 0.5, (c[3] - c[1]) * 0.5];
@@ -165,6 +169,21 @@ impl Clip {
             );
         }
         alpha
+    }
+
+    /// Constant vertical clip alpha on scanline `y` (`top * bottom`), bit-identical to
+    /// `self.alpha([px, y])` for every `px` where the left/right edges and any rounded corners
+    /// evaluate to `1.0`.
+    #[inline]
+    pub(in crate::render::cpu_boot) fn vertical_alpha(&self, y: f32) -> f32 {
+        let c = self.rect;
+        if !(c[2] > c[0] && c[3] > c[1]) {
+            return 0.0;
+        }
+        if self.plain {
+            return clamp01(y - c[1] + 0.5) * clamp01(c[3] - y + 0.5);
+        }
+        self.edge_alpha(1, y - c[1]) * self.edge_alpha(3, c[3] - y)
     }
 
     /// How far in from each edge (`[left, top, right, bottom]`) the clip is whole: a hard edge

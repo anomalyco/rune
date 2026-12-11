@@ -463,14 +463,12 @@ impl CpuPainter {
         let mut final_rects = self.dirty_rects;
         if let Some((r, _)) = moved { final_rects.add_merged(r); }
         let rects = final_rects.to_vec();
-        // Suppress the presenter scroll-copy plan if any backdrop blur (previous or current frame)
-        // overlaps either the source or destination copy rect; `rects` still covers `moved`.
-        let scrolled = moved.filter(|&(r, delta)| {
-            scroll::blit_for(Some((r, delta)), scene.size).is_some_and(|blit| {
-                let prev_blurs = self.prev.as_ref().map_or(&[][..], |p| p.bins.blurs.as_slice());
-                !scroll::blur_overlaps_blit(&bins.blurs, blit) && !scroll::blur_overlaps_blit(prev_blurs, blit)
-            })
-        });
+        // Validate the presenter scroll-copy plan against `scene.size`. Overlapping backdrop blurs
+        // stay pixel-exact without suppressing the blit: `shift_dirty` marks every current blur
+        // region dirty (`bins.quiet` + `propagate_blur_damage`), and `!movable(BackdropBlur)`
+        // marks any tile whose shifted source overlapped a previous blur dirty (`!s.clean`), so
+        // presenter `uploads` overwrite both after the self-copy.
+        let scrolled = moved.filter(|&(r, delta)| scroll::blit_for(Some((r, delta)), scene.size).is_some());
         self.generation = next_generation(self.generation);
         match &mut self.prev {
             Some(prev) => {
