@@ -5,8 +5,8 @@ and verify with `python3 scripts/gen-api-index.py --check` when adding or changi
 methods on `El`, `Cx`, `Tx`, `App`, or `AppSpec`.
 
 Flat, greppable index of 1731 public entries across `El` (1083), `Cx` (109), `Tx` (327), `App` (197), `AppSpec` (15) (including macro-generated
-builder, setter, handler, and forwarder methods). Search with e.g.
-`rg on_input_change docs/api-index.md`.
+builder, setter, handler, and forwarder methods). Feature- or platform-gated entries are
+marked with `` `[cfg(...)]` ``. Search with e.g. `rg on_input_change docs/api-index.md`.
 
 ## El (1083)
 
@@ -452,7 +452,7 @@ builder, setter, handler, and forwarder methods). Search with e.g.
 - `El::multiselectable(self, on: bool) -> Self` — Whether users may select more than one item in a `listbox`, `tree`, `grid`, or `tablist` (ARIA `aria-multiselectable`). [crates/rune/src/el/a11y/properties.rs:112]
 - `El::mx(self, m: f32) -> Self` — Left and right margin together (CSS `margin-inline`). [crates/rune/src/el/layout/spacing.rs:139]
 - `El::my(self, m: f32) -> Self` — Top and bottom margin together (CSS `margin-block`). [crates/rune/src/el/layout/spacing.rs:141]
-- `El::native_surface(self, surface: &NativeSurface, fit: SurfaceFit) -> Self` — Paint the newest video frame inside this node. [crates/rune/src/el/visuals/image.rs:143]
+- `El::native_surface(self, surface: &NativeSurface, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]` — Paint the newest video frame inside this node. [crates/rune/src/el/visuals/image.rs:143]
 - `El::native_view(self, view: &NativeView) -> Self` — Hosts an app-owned platform view (`NSView` on macOS, `UIView` on iOS) at this element's laid-out box using a cloneable `NativeView` slot. [crates/rune/src/native_view/mod.rs:515]
 - `El::no_disabled_cursor(self) -> Self` — Opt a disabled control (and its descendants) out of `Cx::disabled_cursor` and `Cx::press_cursor`'s disabled-control arrow stop, so the cursor of what it sits in—including an… [crates/rune/src/el/layout/pointer.rs:35]
 - `El::no_focus_follows(self) -> Self` — Opt out of roving auto-activation on a `El::focus_group` or an individual roving item (WAI-ARIA manual activation). [crates/rune/src/el/focus.rs:465]
@@ -1044,7 +1044,7 @@ builder, setter, handler, and forwarder methods). Search with e.g.
 - `El::unmirrored(self) -> Self` — Keeps this element where left-to-right layout puts it inside a right-to-left parent, unmirrored, as a CSS physical `left` or `right` inset stays put under `dir="rtl"`: room… [crates/rune/src/el/direction.rs:70]
 - `El::unselectable(self) -> Self` — Keep the text in this element and everything inside it out of a web page's selection (CSS `user-select: none`). [crates/rune/src/el/a11y/properties.rs:207]
 - `El::unset_key_context(self, tag: impl Into<String>) -> Self` — Explicitly shadows an inherited keymap context tag to absent inside this subtree. [crates/rune/src/el/handlers/keymap.rs:167]
-- `El::video(self, video: &Player, fit: SurfaceFit) -> Self` — Play `video` inside this node: `Fit` letterboxes, `Fill` crops. [crates/rune/src/el/visuals/image.rs:189]
+- `El::video(self, video: &Player, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]` — Play `video` inside this node: `Fit` letterboxes, `Fill` crops. [crates/rune/src/el/visuals/image.rs:189]
 - `El::virtual_cols<S: 'static>(self, count: usize, estimated_col_width: f32, key: impl for<'a> Fn(&'a S, usize) -> Cow<'a, str> + 'static, build: impl Fn(&S, usize) -> El + 'static) -> Self` — Horizontal counterpart to `El::virtual_rows`: windows `count` items along the X axis inside a `scroll_x` or `scroll_xy` viewport. [crates/rune/src/el/virtual_rows/builders.rs:138]
 - `El::virtual_cols_erased(self, count: usize, estimated_col_width: f32, key: impl for<'a> Fn(StateRef<'a>, usize) -> Cow<'a, str> + 'static, build: impl Fn(StateRef<'_>, usize) -> El + 'static) -> Self` — Type-erased counterpart to `El::virtual_cols`, delivering the window's active state via `StateRef` so non-generic component builders can virtualize horizontal strips without… [crates/rune/src/el/virtual_rows/erased.rs:74]
 - `El::virtual_document_copy(self, revision: u64, f: impl Fn(&VirtualDocumentCopyRange) -> Option<String> + 'static) -> Self` — Endpoint-based clipboard copy for a virtualized `El::selection_group` container (`El::virtual_rows` or `El::virtualize`): tracks the logical… [crates/rune/src/el/text/selection.rs:179]
@@ -1218,7 +1218,7 @@ builder, setter, handler, and forwarder methods). Search with e.g.
 - `Tx::animated(&mut self)` — Animate this change even where the runtime would apply it at once, as it does a drag's moves, or a commit no input in this window caused (`El::transition`: those mount and… [crates/rune/src/el/tx.rs:563]
 - `Tx::announce(&mut self, text: impl Into<String>, how: LiveRegion)` — Have a screen reader say `text` after this handler, without moving focus: a reply that finished, a request that arrived, an item that moved. [crates/rune/src/el/tx/window.rs:342]
 - `Tx::assistive_technology(&self) -> bool` — Whether an assistive client (a screen reader, Voice Access, an automation tool) is reading this window's accessibility tree: the tree is built only then. [crates/rune/src/el/tx/window.rs:647]
-- `Tx::at(clock: f64) -> Tx` — A `Tx` as `poll` gets one at `clock` seconds, for calling an app's `poll` or handlers directly in a test: `Tx::clock` reads `clock`, and `Tx::wake_at` / `Tx::wake_at_key`… [crates/rune/src/el/tx/test_support.rs:30]
+- `Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]` — A `Tx` as `poll` gets one at `clock` seconds, for calling an app's `poll` or handlers directly in a test: `Tx::clock` reads `clock`, and `Tx::wake_at` / `Tx::wake_at_key`… [crates/rune/src/el/tx/test_support.rs:30]
 - `Tx::blur(&mut self)` — Drop keyboard focus, as a click on empty space does: after this handler, nothing is focused, the focused field's `TextEdit::focused` turns false (through its `on_edit`… [crates/rune/src/el/tx/focus.rs:39]
 - `Tx::button(&self) -> PointerButton` — In `on_press` and `on_drag`, the button that drove it, which is `PointerButton::Primary` unless the element opted in to others with `El::pointer_buttons` (including `Secondary`… [crates/rune/src/input/canvas_input.rs:749]
 - `Tx::by_keys(&self) -> bool` — Whether a key brought this change: a key handler, or a control that Return or Space pressed. [crates/rune/src/el/tx/focus.rs:144]
@@ -1420,7 +1420,7 @@ builder, setter, handler, and forwarder methods). Search with e.g.
 - `Tx::request_poll(&mut self)` — Ask for `poll` to run again for work queued in state. [crates/rune/src/el/tx.rs:337]
 - `Tx::request_urgent_frame(&mut self)` — Arms one-shot urgent frame admission on macOS so the next drawn frame may bypass display-link `Wait` once by advancing its target to now. [crates/rune/src/el/tx.rs:353]
 - `Tx::request_user_presence<S: 'static>(&mut self, options: UserPresenceOptions, on_answer: impl FnOnce(&mut S, UserPresenceResult, &mut Tx) + 'static)` — Ask the operating system to verify user presence (biometric or device credential) once this handler's frame finishes. [crates/rune/src/user_presence.rs:323]
-- `Tx::requested(&self) -> Requested<'_>` — Read-only view of what this handler or `poll` has asked of the runtime so far. [crates/rune/src/el/tx/test_support.rs:37]
+- `Tx::requested(&self) -> Requested<'_>` `[cfg(feature = "test-support")]` — Read-only view of what this handler or `poll` has asked of the runtime so far. [crates/rune/src/el/tx/test_support.rs:37]
 - `Tx::resize_window(&mut self, size: (f32, f32))` — Resize this window's content to `size` points, as an onboarding window changes height per step. [crates/rune/src/el/tx/window.rs:541]
 - `Tx::resize_window_instant(&mut self, size: (f32, f32))` — `Tx::resize_window` without the animation. [crates/rune/src/el/tx/window.rs:546]
 - `Tx::resolve_field_menu(&mut self, id: Option<&str>)` — Answers the pending text-field menu delivered to `App::on_field_menu`. [crates/rune/src/popup_menu/mod.rs:211]

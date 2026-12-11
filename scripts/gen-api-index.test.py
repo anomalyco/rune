@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,13 +16,12 @@ REPO_ROOT = SCRIPTS_DIR.parent
 SPEC = importlib.util.spec_from_file_location("gen_api_index", SCRIPTS_DIR / "gen-api-index.py")
 assert SPEC is not None and SPEC.loader is not None
 gen_api_index = importlib.util.module_from_spec(SPEC)
-import sys
 sys.modules["gen_api_index"] = gen_api_index
 SPEC.loader.exec_module(gen_api_index)
 
 
 class GenApiIndexTests(unittest.TestCase):
-    def test_repo_check_passes_and_includes_key_methods(self) -> None:
+    def test_repo_check_passes_and_includes_key_methods_and_cfg_markers(self) -> None:
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = gen_api_index.main(["--check", "--repo", str(REPO_ROOT)])
@@ -44,6 +44,12 @@ class GenApiIndexTests(unittest.TestCase):
             "`AppSpec::new(",
             "`AppSpec.title: &'static str`",
             "`Tx::live_only(&mut self)`",
+            '`Tx::requested(&self) -> Requested<\'_>` `[cfg(feature = "test-support")]`',
+            '`Tx::at(clock: f64) -> Tx` `[cfg(feature = "test-support")]`',
+            '`El::video(self, video: &Player, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            '`El::native_surface(self, surface: &NativeSurface, fit: SurfaceFit) -> Self` `[cfg(feature = "media")]`',
+            "`App::try_run(self) -> Result<(), String>` —",
+            "`App::try_run_report(self) -> Result<Option<&'static HeadlessRun>, String>` —",
         ):
             self.assertIn(expected, doc)
 
@@ -53,11 +59,32 @@ class GenApiIndexTests(unittest.TestCase):
                 self.assertEqual(line.count("`") % 2, 0, f"unbalanced backticks: {line}")
                 self.assertNotIn("pub(", line)
 
-    def test_synthetic_repo_parses_explicit_and_all_macros(self) -> None:
+    def test_synthetic_repo_parses_explicit_macros_and_cfg_gates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src = root / "crates" / "rune" / "src"
-            src.mkdir(parents=True)
+            (src / "tx").mkdir(parents=True)
+            (src / "tx.rs").write_text(
+                """
+                #[cfg(any(test, feature = "test-support"))]
+                mod test_support;
+
+                impl Tx {
+                    /// Request a live-only update.
+                    pub fn live_only(&mut self) {}
+                }
+                """,
+                encoding="utf-8",
+            )
+            (src / "tx" / "test_support.rs").write_text(
+                """
+                impl Tx {
+                    /// Inspect requests.
+                    pub fn requested(&self) -> bool { false }
+                }
+                """,
+                encoding="utf-8",
+            )
             (src / "sample.rs").write_text(
                 """
                 pub struct AppSpec<S: 'static> {
@@ -78,6 +105,10 @@ class GenApiIndexTests(unittest.TestCase):
                     #[doc(hidden)]
                     pub fn doc_hidden(self) -> Self { self }
 
+                    /// Feature-gated method.
+                    #[cfg(feature = "media")]
+                    pub fn media_only(self) -> Self { self }
+
                     el_setter_pairs! {
                         /// Width in points.
                         [style(set_width)] w / set_w(w: f32) => w;
@@ -86,6 +117,7 @@ class GenApiIndexTests(unittest.TestCase):
                         /// Input change callback.
                         [input_cb0(change)] on_input_change<S>(f: impl Fn(&mut S, &mut Tx) + 'static);
                     }
+                    #[cfg(feature = "extra")]
                     el_handler_setters! {
                         /// Pre-erased hover handler.
                         [handlers] on_hover_handler(handler: TxHandler) => on_hover;
@@ -98,6 +130,20 @@ class GenApiIndexTests(unittest.TestCase):
                         /// Wheel events.
                         state on_wheel -> on_wheel: WheelEvent;
                         any on_wheel_any -> on_wheel: WheelEvent;
+                    }
+                }
+
+                #[cfg(target_arch = "wasm32")]
+                impl El {
+                    /// Web-only helper.
+                    pub fn wasm_only(self) -> Self { self }
+                }
+
+                #[cfg(feature = "hot")]
+                mod inline_hot {
+                    impl El {
+                        /// Hot-reload helper.
+                        pub fn hot_helper(self) -> Self { self }
                     }
                 }
 
@@ -114,6 +160,12 @@ class GenApiIndexTests(unittest.TestCase):
                 }
 
                 impl<S: 'static> App<S> {
+                    /// Cross-platform entry point split across exhaustive cfg arms.
+                    #[cfg(target_arch = "wasm32")]
+                    pub fn try_run(self) -> Result<(), String> { Ok(()) }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    pub fn try_run(self) -> Result<(), String> { Ok(()) }
+
                     app_setters! { @flag
                         /// Float on open.
                         float_on_open => float_on_open;
@@ -122,11 +174,6 @@ class GenApiIndexTests(unittest.TestCase):
                         /// Blend in sRGB.
                         srgb_blend(enabled: bool) => runtime.srgb_blend;
                     }
-                }
-
-                impl Tx {
-                    /// Request a live-only update.
-                    pub fn live_only(&mut self) {}
                 }
 
                 #[cfg(test)]
@@ -140,12 +187,12 @@ class GenApiIndexTests(unittest.TestCase):
             )
 
             out_path = root / "docs" / "api-index.md"
-            # Missing output fails --check
-            with contextlib.redirect_stderr(io.StringIO()):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
                 self.assertEqual(gen_api_index.main(["--check", "--repo", str(root)]), 1)
-            # Generate succeeds
+            self.assertIn("python3 scripts/gen-api-index.py", err.getvalue())
+
             self.assertEqual(gen_api_index.main(["--repo", str(root)]), 0)
-            # Check passes immediately
             self.assertEqual(gen_api_index.main(["--check", "--repo", str(root)]), 0)
 
             content = out_path.read_text(encoding="utf-8")
@@ -155,20 +202,24 @@ class GenApiIndexTests(unittest.TestCase):
             self.assertIn("`El::w(self, w: f32) -> Self` — Width in points.", content)
             self.assertIn("`El::set_w(&mut self, w: f32) -> &mut Self` — `El::w` in place.", content)
             self.assertIn("`El::on_input_change<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self`", content)
-            self.assertIn("`El::on_hover_handler(self, handler: TxHandler) -> Self`", content)
+            self.assertIn('`El::on_hover_handler(self, handler: TxHandler) -> Self` `[cfg(feature = "extra")]`', content)
+            self.assertIn('`El::media_only(self) -> Self` `[cfg(feature = "media")]`', content)
+            self.assertIn('`El::wasm_only(self) -> Self` `[cfg(target_arch = "wasm32")]`', content)
+            self.assertIn('`El::hot_helper(self) -> Self` `[cfg(feature = "hot")]`', content)
             self.assertIn("`El::live_opacity(self, value: impl Into<Binding<f32>>) -> Self`", content)
             self.assertIn("`El::on_wheel<S: 'static>(self, f: impl Fn(&mut S, WheelEvent, &mut Tx) -> bool + 'static) -> Self`", content)
             self.assertIn("`El::on_wheel_any(self, f: impl Fn(WheelEvent, &mut Tx) -> bool + 'static) -> Self`", content)
             self.assertIn("`Cx::press_cursor(&mut self, cursor: Cursor)` — Default cursor for pressable elements, e.g. `Cursor::Pointer`.", content)
             self.assertIn("`Cx::system_dark(&self) -> bool` — Current dark mode.", content)
+            self.assertIn("`App::try_run(self) -> Result<(), String>` — Cross-platform entry point split across exhaustive cfg arms.", content)
             self.assertIn("`App::float_on_open(self) -> Self` — Float on open.", content)
             self.assertIn("`App::srgb_blend(self, enabled: bool) -> Self` — Blend in sRGB.", content)
             self.assertIn("`Tx::live_only(&mut self)` — Request a live-only update.", content)
+            self.assertIn('`Tx::requested(&self) -> bool` `[cfg(feature = "test-support")]` — Inspect requests.', content)
 
             for absent in ("hidden_crate", "doc_hidden", "set_env", "internal", "test_only_should_not_appear"):
                 self.assertNotIn(absent, content)
 
-            # Mutating output fails --check
             out_path.write_text(content + "\nstale\n", encoding="utf-8")
             with contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(gen_api_index.main(["--check", "--repo", str(root)]), 1)
