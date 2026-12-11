@@ -204,18 +204,19 @@ pub struct MatchedHandover {
 pub struct Pose {
     rotation: f32,
     rotate_y: f32,
+    rotate_x: f32,
     scale: f32,
     shadows: Vec<crate::el::Shadow>,
     moving: bool,
 }
 
 impl Pose {
-    /// The element's own presented `El::rotate`, in radians clockwise. Ancestors' turns are not
-    /// included.
+    /// Own presented `El::rotate`, in radians clockwise (excluding ancestors).
     pub fn rotation(&self) -> f32 { self.rotation }
-    /// The element's own presented `El::rotate_y` (or `El::live_rotate_y`), in radians
-    /// right-handed about the vertical axis. Ancestors' turns are not included.
+    /// Own presented `El::rotate_y` / `El::live_rotate_y`, in radians about Y (excluding ancestors).
     pub fn rotate_y(&self) -> f32 { self.rotate_y }
+    /// Own presented `El::rotate_x` / `El::live_rotate_x`, in radians about X (excluding ancestors).
+    pub fn rotate_x(&self) -> f32 { self.rotate_x }
     /// Effective uniform scale, ancestors included (as [`ElementInfo::scale`]).
     pub fn scale(&self) -> f32 { self.scale }
     /// The element's presented shadows: `El::box_shadow` at their current sprung geometry and
@@ -314,7 +315,7 @@ impl RuntimeCore {
         fn intent(n: &Node) -> u32 {
             n.live.iter().filter(|b| b.enter.is_none()).fold(0, |bits, b| bits | match b.property {
                 crate::live::Property::Offset => 1,
-                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
+                crate::live::Property::Scale | crate::live::Property::Rotation | crate::live::Property::RotateY | crate::live::Property::RotateX | crate::live::Property::Rect | crate::live::Property::WidthFrac | crate::live::Property::HeightFrac | crate::live::Property::Width | crate::live::Property::Height => 1 | 2,
                 crate::live::Property::Opacity => 4,
                 _ => 0,
             })
@@ -322,7 +323,7 @@ impl RuntimeCore {
         let store = self.scene.store();
         let animating = |id: NodeId| store.is_animating(id, prop::FRAME) || store.is_animating(id, prop::TRAVEL)
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
-            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
+            || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
         let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
@@ -769,6 +770,7 @@ impl RuntimeCore {
         Some(Pose {
             rotation: self.scene.presented(n.id).map_or(n.vis.rotate, |p| p.transform.rotate),
             rotate_y: presented_rotate_y(&self.scene, n),
+            rotate_x: presented_rotate_x(&self.scene, n),
             scale: self.paint.inh_scratch.get(i)?.scale,
             shadows,
             moving,
@@ -786,14 +788,10 @@ impl RuntimeCore {
 }
 
 #[cfg(test)]
-thread_local! {
-    static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
+thread_local! { static ELEMENTS_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 pub(crate) fn count_elements_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
     ELEMENTS_BUILDS.with(|c| c.set(0));
     let out = f();
-    let count = ELEMENTS_BUILDS.with(|c| c.get());
-    (out, count)
+    (out, ELEMENTS_BUILDS.with(|c| c.get()))
 }

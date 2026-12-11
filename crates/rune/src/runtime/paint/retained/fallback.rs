@@ -57,7 +57,7 @@ impl RuntimeCore {
             if node.vis.has_surface() {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
             }
-            if node.vis.slant != 0.0 {
+            if node.vis.slant != 0.0 || crate::runtime::has_presented_3d(&self.scene, node) {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
             }
             if node.vis.clip_radius.is_some()

@@ -275,7 +275,7 @@ pub use pick::{Pick, Picked};
 #[cfg(debug_assertions)]
 pub(crate) use layout_read::{anchor_read_key, split_scoped_key, window_read_key};
 pub(crate) use rect::intersect;
-use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, is_rotate_y_culled, open_turned_layer, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
+use turn::{Turn, compose_turn, compose_turn_scaled, gpu_presence_scale, has_presented_3d, is_3d_culled_or_singular, open_turned_layer, presented_rotate_x, presented_rotate_y, resolve_own_turn, resolve_presence_scale_turn, screen_clip_of};
 pub(crate) use types::{AnimSource, Node};
 #[cfg(test)]
 pub(crate) use commit::memo_reuse::same_visual;

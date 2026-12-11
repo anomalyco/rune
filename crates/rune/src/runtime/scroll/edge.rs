@@ -203,7 +203,7 @@ impl RuntimeCore {
         let mut cold = *self.paint.inh_cold_of(&inh);
         let raw_top = cold.anchor_to[1] + (top + shift - cold.anchor[1]) * inh.scale;
         let raw_bottom = cold.anchor_to[1] + (top + shift + height - cold.anchor[1]) * inh.scale;
-        let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && inh.turn == 0 && p.transform.rotate == 0.0 && presented_rotate_y(&self.scene, n) == 0.0 && !n.vis.has_layer_affine() && (inh.scale - 1.0).abs() <= 1e-5 {
+        let bottom = if !inh.snap_off() && !n.vis_flags.no_pixel_snap() && inh.turn == 0 && p.transform.rotate == 0.0 && !has_presented_3d(&self.scene, n) && !n.vis.has_layer_affine() && (inh.scale - 1.0).abs() <= 1e-5 {
             // Snap to the same device-pixel edge the stuck header box itself draws at (`pixel_snap::snap`),
             // rebasing `rigid[1]` to the viewport's pre-scroll rigid offset while pinned to the edge
             // so `round(edge + h)` matches `apply_sticky_inh_active` even for non-flush headers.
