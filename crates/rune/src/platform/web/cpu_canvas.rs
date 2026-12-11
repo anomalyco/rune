@@ -436,6 +436,9 @@ impl CpuCanvas {
             self.painter.forget();
             return Err(NeedsGpu::Target);
         }
+        // Record presented damage before resetting painter state for overlaid surfaces so the
+        // immutable borrow held by `plan` ends before `self.painter.forget()`.
+        rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         #[cfg(all(target_os = "unknown", feature = "web-video"))]
         {
             let surfaces = match &scaled {
@@ -456,7 +459,6 @@ impl CpuCanvas {
             }
             self.had_surfaces = drew_any;
         }
-        rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         let end = crate::time::Instant::now();
         let us = |d: std::time::Duration| d.as_secs_f64() * 1e6;
         let cost = Cost {

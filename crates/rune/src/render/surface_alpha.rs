@@ -2,9 +2,9 @@
 
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use rune_render::surface_alpha::WGSL;
-pub(crate) use rune_render::surface_alpha::{
-    AlphaSurface, premul_to_straight_rgba, straight_alpha,
-};
+pub(crate) use rune_render::surface_alpha::{AlphaSurface, premul_to_straight_rgba};
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) use rune_render::surface_alpha::straight_alpha;
 
 #[cfg(test)]
 mod tests {
