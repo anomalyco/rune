@@ -181,19 +181,28 @@ impl RuntimeCore {
             return false;
         };
 
+        let dst = drop.drop_offset;
+        let require_full = !drop.copy && !drop.source_read_only;
+        if require_full && !self.target_can_accept_full_drag_slice(app, ti, dst, &slice) {
+            return false;
+        }
         self.set_focus(app, Some(drop.target_path.clone()), false);
         self.finish_ime(app, tx, true);
-        let dst = drop.drop_offset;
         let inserted = self.edit_input_at_path(
             app,
             &drop.target_path,
-            |target_edit| target_edit.insert_drag_slice_at(dst, &slice).is_some(),
+            |target_edit| {
+                if require_full && !target_edit.can_insert_full_drag_slice_at(dst, &slice) {
+                    return false;
+                }
+                target_edit.insert_drag_slice_at(dst, &slice).is_some()
+            },
             tx,
         );
         if !inserted {
             return false;
         }
-        if !drop.copy && !drop.source_read_only {
+        if require_full {
             let expected = drop.source_range;
             self.edit_input_at_path(
                 app,
@@ -203,6 +212,38 @@ impl RuntimeCore {
             );
         }
         true
+    }
+
+    /// Whether `text_input` node `ti` can accept the entire `slice` at byte offset `dst` without
+    /// length-budget truncation (accounting for view-level `single_line`, `secure`,
+    /// `revealed_override`, and `El::max_len` / `El::input_budget`).
+    fn target_can_accept_full_drag_slice(
+        &self,
+        app: &mut dyn AppDriver,
+        ti: usize,
+        dst: usize,
+        slice: &crate::edit::DraggedSlice,
+    ) -> bool {
+        let Some(inp) = self.tree.nodes[ti].input.as_deref() else {
+            return false;
+        };
+        let Some(access) = inp.access.clone() else {
+            return false;
+        };
+        let single_line = inp.single_line;
+        let secure = inp.edit.is_secure() || self.tree.node_is_secure(ti);
+        let revealed_override = inp.revealed_override;
+        let budget_override = inp.input_budget;
+        access(app.states()).is_some_and(|edit| {
+            edit.can_insert_full_drag_slice_with(
+                dst,
+                slice,
+                single_line,
+                secure,
+                revealed_override,
+                budget_override,
+            )
+        })
     }
 
     /// Finishes an OS `drag_out` session that started from a text field: deletes the source

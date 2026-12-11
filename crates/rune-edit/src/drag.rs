@@ -107,6 +107,56 @@ impl TextEdit {
         Some(DraggedSlice { plain, marks, blocks, soft_breaks, rich: true })
     }
 
+    /// Whether inserting `slice` at byte offset `dst` fits in full under this field's active
+    /// user-input length budget without truncation. Returns `false` when `slice` sanitizes to
+    /// empty or when the active [`InputBudget`] would drop any part of the payload.
+    pub fn can_insert_full_drag_slice_at(&self, dst: usize, slice: &DraggedSlice) -> bool {
+        self.can_insert_full_drag_slice_with(
+            dst,
+            slice,
+            self.is_single_line(),
+            self.secure,
+            None,
+            None,
+        )
+    }
+
+    /// Variant of [`Self::can_insert_full_drag_slice_at`] that evaluates view-level overrides
+    /// (`single_line`, `secure`, `revealed_override`, `budget_override`) without mutating `self`.
+    #[doc(hidden)]
+    pub fn can_insert_full_drag_slice_with(
+        &self,
+        dst: usize,
+        slice: &DraggedSlice,
+        single_line: bool,
+        secure: bool,
+        revealed_override: Option<bool>,
+        budget_override: Option<InputBudget>,
+    ) -> bool {
+        if slice.plain.is_empty() {
+            return false;
+        }
+        let clean = Self::sanitize_with(single_line, secure, &slice.plain);
+        if clean.is_empty() {
+            return false;
+        }
+        let Some(budget) = budget_override
+            .or(self.input_budget)
+            .filter(|b| b.applies_to(EditOrigin::User))
+        else {
+            return true;
+        };
+        let revealed = revealed_override.unwrap_or(self.revealed);
+        let hidden_multiline = secure && !revealed && !single_line;
+        let (a, b) = if hidden_multiline && self.is_pristine() {
+            (0, self.text.len())
+        } else {
+            let at = self.snap_drop_offset(dst);
+            (at, at)
+        };
+        self.fit_with(budget, a, b, &clean).len() == clean.len()
+    }
+
     /// Inserts `slice` at byte offset `dst` as a single undo step (or inside an open
     /// [`Self::undo_group`]) and selects the newly inserted range, returning `Some((start, end))`
     /// when non-empty bytes were inserted.
@@ -146,8 +196,9 @@ impl TextEdit {
                 flat_runs(&slice.plain, runs)
             };
             self.apply_text_and_attr_replace((at, at), &clean, &[], None, false);
+            let allowed_marks = self.effective_allowed_marks();
             self.marks.extend_from_iter(slice.marks.iter().filter_map(|m| {
-                if !self.allows_mark(&m.mark) {
+                if allowed_marks & (1 << m.mark.kind_order()) == 0 {
                     return None;
                 }
                 let s_idx = at + flat_offset(&slice.plain, &runs, m.start);
@@ -206,8 +257,9 @@ impl TextEdit {
             }
         }
 
+        let allowed_marks = self.effective_allowed_marks();
         self.marks.extend_from_iter(slice.marks.iter().filter_map(|m| {
-            self.allows_mark(&m.mark).then(|| MarkRange {
+            (allowed_marks & (1 << m.mark.kind_order()) != 0).then(|| MarkRange {
                 start: at + m.start,
                 end: at + m.end,
                 mark: m.mark.clone(),
@@ -267,6 +319,18 @@ impl TextEdit {
                 inserted = e.insert_drag_slice_at(dst, &slice).is_some();
             });
             return inserted;
+        }
+        if let Some(budget) = self.active_budget(EditOrigin::User) {
+            let clean = self.sanitize(&slice.plain);
+            if clean.is_empty()
+                || budget
+                    .measure(&self.text[..src_a])
+                    .saturating_add(budget.measure(&self.text[src_b..]))
+                    .saturating_add(budget.measure(&clean))
+                    > budget.max()
+            {
+                return false;
+            }
         }
         let src_len = src_b - src_a;
         let adj_dst = if dst < src_a { dst } else { dst - src_len };

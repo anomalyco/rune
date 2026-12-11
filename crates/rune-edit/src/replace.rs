@@ -122,8 +122,12 @@ impl TextEdit {
     /// secure fields) to LF. Sized up front so no partial copy of a secret is left behind by a
     /// reallocation.
     pub(crate) fn sanitize(&self, s: &str) -> Wiped {
+        Self::sanitize_with(self.is_single_line(), self.secure, s)
+    }
+
+    pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Wiped {
         let mut out = Wiped(String::with_capacity(s.len()));
-        if self.is_single_line() {
+        if single_line {
             if !s.contains(is_line_break) {
                 out.push_str(s);
             } else {
@@ -137,7 +141,7 @@ impl TextEdit {
             while let Some(c) = chars.next() {
                 match (c, chars.peek()) {
                     ('\r', Some('\n')) => {}
-                    ('\r', _) if self.secure => out.push('\n'),
+                    ('\r', _) if secure => out.push('\n'),
                     _ => out.push(c),
                 }
             }

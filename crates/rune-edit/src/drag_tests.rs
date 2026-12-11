@@ -106,3 +106,29 @@ fn insert_text_at_respects_single_line_and_selects_inserted_range() {
     e.undo();
     assert_eq!(e.text, "hello world");
 }
+
+#[test]
+fn drag_slice_full_fit_checks_budget_and_over_budget_same_field_move_is_noop() {
+    let mut src = TextEdit::new("hello world");
+    src.set_selection(6, 11);
+    let slice = src.extract_drag_slice().expect("slice");
+
+    let mut dst_partial = TextEdit::new("target box");
+    dst_partial.set_max_len(Some(12)); // room for 2 chars only, not 5
+    assert!(!dst_partial.can_insert_full_drag_slice_at(0, &slice));
+
+    let mut dst_full = TextEdit::new("full");
+    dst_full.set_max_len(Some(4));
+    assert!(!dst_full.can_insert_full_drag_slice_at(0, &slice));
+
+    let mut dst_exact = TextEdit::new("target box");
+    dst_exact.set_max_len(Some(15));
+    assert!(dst_exact.can_insert_full_drag_slice_at(0, &slice));
+
+    let mut over = TextEdit::new("hello world");
+    over.set_max_len(Some(5));
+    over.set_selection(6, 11);
+    assert!(!over.drag_selection_to(0, false));
+    assert_eq!(over.text, "hello world");
+    assert_eq!((over.anchor, over.focus), (6, 11));
+}

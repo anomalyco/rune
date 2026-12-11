@@ -144,7 +144,7 @@ fn rect_of(rt: &Runtime<DragForm>, key: &str) -> [f32; 4] {
 }
 
 /// Window point `(x, y)` inside the glyph cluster at UTF-8 `byte` (`frac` in `0.0..1.0`).
-fn point_at(rt: &Runtime<DragForm>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
+fn point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
     let i = rt
         .tree
         .nodes
@@ -172,7 +172,7 @@ fn point_at(rt: &Runtime<DragForm>, key: &str, byte: usize, frac: f32) -> (f32, 
     )
 }
 
-fn byte_edge(rt: &Runtime<DragForm>, key: &str, byte: usize) -> (f32, f32) {
+fn byte_edge<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let i = rt
         .tree
         .nodes
@@ -207,6 +207,7 @@ fn focus_and_select(rt: &mut Runtime<DragForm>, pick: impl FnOnce(&mut DragForm)
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
 fn el_and_node_size_budgets_unchanged() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert_eq!(std::mem::size_of::<Node>(), 144);
@@ -580,4 +581,133 @@ fn external_text_drop_inserts_at_hovered_caret_and_respects_on_drop_text_and_opt
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.no_drag.text, "hello world");
     assert_eq!(rt.state.no_drag.focus, 0);
+}
+
+#[test]
+fn cross_field_move_cancels_when_target_max_len_would_truncate_payload() {
+    struct CappedForm {
+        src: TextEdit,
+        partial: TextEdit,
+        full: TextEdit,
+        src_changes: usize,
+        partial_changes: usize,
+        full_changes: usize,
+    }
+
+    fn capped_view(s: &CappedForm, _: &mut Cx<CappedForm>) -> El {
+        let st = style();
+        col()
+            .w_full()
+            .h_full()
+            .padding(8.0)
+            .gap(6.0)
+            .child(
+                text_input(&s.src, st)
+                    .single_line()
+                    .key("src")
+                    .size(280.0, 24.0)
+                    .on_edit(|s: &mut CappedForm| &mut s.src)
+                    .on_input_change(|s: &mut CappedForm, _| s.src_changes += 1),
+            )
+            .child(
+                text_input(&s.partial, st)
+                    .single_line()
+                    .max_len(12)
+                    .key("partial")
+                    .size(280.0, 24.0)
+                    .on_edit(|s: &mut CappedForm| &mut s.partial)
+                    .on_input_change(|s: &mut CappedForm, _| s.partial_changes += 1),
+            )
+            .child(
+                text_input(&s.full, st)
+                    .single_line()
+                    .max_len(4)
+                    .key("full")
+                    .size(280.0, 24.0)
+                    .on_edit(|s: &mut CappedForm| &mut s.full)
+                    .on_input_change(|s: &mut CappedForm, _| s.full_changes += 1),
+            )
+    }
+
+    let state = CappedForm {
+        src: TextEdit::new("hello world"),
+        partial: TextEdit::new("target box"),
+        full: TextEdit::new("full"),
+        src_changes: 0,
+        partial_changes: 0,
+        full_changes: 0,
+    };
+    let mut rt = Runtime::new(state, capped_view, (320.0, 140.0), Env::new(true, 1.0));
+    rt.window_focus(true);
+    rt.set_key_platform(KeyPlatform::Mac);
+    rt.frame(0.0);
+
+    // Select "world" (5 chars) in source.
+    rt.update(|s, _| {
+        s.src.focused = true;
+        s.src.set_selection(6, 11);
+    });
+    rt.frame(1.0);
+
+    // 1. Move into "partial" (10 chars, max_len 12 -> only 2 chars free): must cancel without
+    //    mutating target or silently deleting source text.
+    let src_pt = point_at(&rt, "src", 8, 0.5);
+    let partial_dst = byte_edge(&rt, "partial", 0);
+    rt.pointer_down(src_pt.0, src_pt.1);
+    rt.pointer_move(partial_dst.0, partial_dst.1);
+    rt.pointer_up(partial_dst.0, partial_dst.1);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.src.text, "hello world");
+    assert_eq!((rt.state.src.anchor, rt.state.src.focus), (6, 11));
+    assert!(rt.state.src.focused);
+    assert_eq!(rt.state.src.history_len(), (0, 0));
+    assert_eq!(rt.state.src_changes, 0);
+    assert_eq!(rt.state.partial.text, "target box");
+    assert_eq!(rt.state.partial.history_len(), (0, 0));
+    assert_eq!(rt.state.partial_changes, 0);
+
+    // 2. Move into "full" (4 chars, max_len 4 -> 0 chars free): also cancels cleanly.
+    let full_dst = byte_edge(&rt, "full", 0);
+    rt.pointer_down(src_pt.0, src_pt.1);
+    rt.pointer_move(full_dst.0, full_dst.1);
+    rt.pointer_up(full_dst.0, full_dst.1);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.src.text, "hello world");
+    assert!(rt.state.src.focused);
+    assert_eq!(rt.state.full.text, "full");
+    assert_eq!(rt.state.full_changes, 0);
+
+    // 3. Copy drag (Alt on macOS) into "partial" keeps source intact and fits the prefix.
+    rt.physical_input(PhysicalInput::Modifiers(Mods { alt: true, ..Mods::default() }));
+    rt.pointer_down(src_pt.0, src_pt.1);
+    rt.pointer_move(partial_dst.0, partial_dst.1);
+    rt.pointer_up(partial_dst.0, partial_dst.1);
+    rt.physical_input(PhysicalInput::Modifiers(Mods::default()));
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.src.text, "hello world");
+    assert_eq!(rt.state.partial.text, "wotarget box");
+    assert_eq!(rt.state.src_changes, 0);
+    assert_eq!(rt.state.partial_changes, 1);
+
+    // 4. Move whose full payload fits exact remaining budget (2 chars into 10/12) succeeds.
+    rt.update(|s, _| {
+        s.partial = TextEdit::new("target box");
+        s.src.focused = true;
+        s.partial.focused = false;
+        s.src.set_selection(6, 8); // "wo"
+    });
+    rt.frame(1.0);
+    let src_wo = point_at(&rt, "src", 7, 0.5);
+    let partial_dst2 = byte_edge(&rt, "partial", 0);
+    rt.pointer_down(src_wo.0, src_wo.1);
+    rt.pointer_move(partial_dst2.0, partial_dst2.1);
+    rt.pointer_up(partial_dst2.0, partial_dst2.1);
+    rt.frame(1.0 / 60.0);
+
+    assert_eq!(rt.state.src.text, "hello rld");
+    assert_eq!(rt.state.partial.text, "wotarget box");
+    assert!(rt.state.partial.focused);
 }
