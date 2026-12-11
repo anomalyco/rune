@@ -5,10 +5,12 @@
 //! The arrow can stay visible ([`Collapsible::arrow_always`]), sit at the row's end
 //! ([`Collapsible::arrow_end`]) and take its own size ([`Collapsible::arrow_size`]). Leading
 //! status or kind visuals go inside the trigger before the title ([`Collapsible::leading`]),
-//! rich title layouts replace the default plain text while keeping the accessible label
-//! ([`Collapsible::title_with`]), and interactive controls such as a reset button or a switch go
-//! after the trigger in the same header row ([`Collapsible::trailing`]), outside the trigger
-//! button so they keep their own presses.
+//! rich title layouts replace the default plain text while keeping or overriding the accessible
+//! label ([`Collapsible::title_with`], [`Collapsible::a11y_label`]), and interactive controls such
+//! as a reset button or a switch go after the trigger in the same header row
+//! ([`Collapsible::trailing`]), outside the trigger button so they keep their own presses.
+
+use std::f32::consts::FRAC_PI_2;
 
 use rune::{Color, El, TextStyle, Tx, col, el, icon, row, spacer, text};
 
@@ -49,6 +51,7 @@ fn header_metrics(k: &Kit, size: Option<ControlSize>) -> HeaderMetrics {
 
 pub struct Collapsible {
     title: String,
+    a11y_label: Option<String>,
     title_el: Option<TitleRender>,
     open: bool,
     ghost: bool,
@@ -72,6 +75,7 @@ impl Collapsible {
     fn new_inner(title: String, open: bool) -> Collapsible {
         Collapsible {
             title,
+            a11y_label: None,
             title_el: None,
             open,
             ghost: false,
@@ -127,9 +131,18 @@ impl Collapsible {
         self.leading.push(e);
         self
     }
+    /// Overrides the accessible name on the disclosure trigger and opened content region,
+    /// independent of the visible title passed to [`Collapsible::new`] or rendered by
+    /// [`Collapsible::title_with`]. Blank values clear the override and fall back to the
+    /// [`Collapsible::new`] title.
+    pub fn a11y_label(mut self, label: impl Into<String>) -> Self {
+        self.a11y_label = crate::nonblank(label);
+        self
+    }
     /// Draws the title with `f`, given the font and ink colour the header would set its text in:
     /// a rich label with styled spans, a muted path, or an inline summary. The string given to
-    /// [`Collapsible::new`] stays the accessible label for the trigger and opened content region.
+    /// [`Collapsible::new`] stays the accessible label for the trigger and opened content region
+    /// unless overridden with [`Collapsible::a11y_label`].
     ///
     /// ```
     /// # use rune::{row, text};
@@ -179,13 +192,19 @@ impl Collapsible {
         let show = self.arrow_always || self.open || self.state == State::Hover;
         let arrow_size = self.arrow_size.unwrap_or(m.arrow_size);
         let arrow_box = arrow_size.max(m.arrow_box);
-        let glyph = if self.open { k.glyph.triangle_down } else { k.glyph.triangle_right };
         let arrow = el()
             .key("arrow")
             .size(arrow_box, arrow_box)
             .center()
             .opacity(if show { 1.0 } else { 0.0 })
-            .child(icon(glyph, arrow_size).color(c.icon_weaker));
+            .child(
+                icon(k.glyph.triangle_right, arrow_size)
+                    .color(c.icon_weaker)
+                    .icon_rotation(if self.open { FRAC_PI_2 } else { 0.0 })
+                    // A collapsed disclosure points along the line: right in LTR, left in RTL.
+                    .mirror_in_rtl()
+                    .token_motion(k.motion.disclosure),
+            );
         let enabled = self.state != State::Disabled;
         let title = match self.title_el {
             Some(f) => f(m.font, c.std_text),
@@ -201,9 +220,10 @@ impl Collapsible {
         let trigger_base = row().h(m.height).center_y();
         let trigger_base = if has_trailing { trigger_base.grow(1.0).min_w(0.0) } else { trigger_base.w_full() };
         let trigger_el = k.focus_ring(trigger_base.radius(k.radius_sm()).child(inner.a11y_hidden()), 2.0, 2.0);
+        let a11y_label = self.a11y_label.unwrap_or(self.title);
         let (trigger, content) = self
             .disclosure
-            .label(self.title)
+            .label(a11y_label)
             .disabled(!enabled)
             .trigger(trigger_el)
             .content_with(|| col().w_full().children(self.content))

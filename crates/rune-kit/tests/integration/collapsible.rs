@@ -303,3 +303,41 @@ fn leading_and_title_with_toggle_section_and_keep_accessible_name() {
     click(&mut rt, dis_status);
     assert_eq!(rt.state.disabled_toggles, 0);
 }
+
+#[test]
+fn a11y_label_overrides_trigger_and_region_accessible_name() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .child(Collapsible::new("Plain title", true).child(text("Plain body")).build(&k).key("plain"))
+            .child(
+                Collapsible::new("Visual title", true)
+                    .a11y_label("Spoken disclosure label")
+                    .title_with(|font, ink| row().child(text("Visual title").font(font).color(ink)))
+                    .child(text("Custom body"))
+                    .build(&k)
+                    .key("labeled"),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (400.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+    let find_node = |root: &serde_json::Value, key: &str| -> serde_json::Value {
+        fn walk(n: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
+            if n["key"] == key {
+                return Some(n.clone());
+            }
+            n["children"].as_array()?.iter().find_map(|c| walk(c, key))
+        }
+        walk(root, key).unwrap_or_else(|| panic!("missing a11y node {key:?} in {root}"))
+    };
+
+    let plain = find_node(&tree, "plain");
+    assert_eq!(find_node(&plain, "trigger")["name"], "Plain title");
+    assert_eq!(find_node(&plain, "content")["name"], "Plain title");
+
+    let labeled = find_node(&tree, "labeled");
+    assert_eq!(find_node(&labeled, "trigger")["name"], "Spoken disclosure label");
+    assert_eq!(find_node(&labeled, "content")["name"], "Spoken disclosure label");
+}
