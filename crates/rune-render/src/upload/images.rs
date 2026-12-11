@@ -32,6 +32,8 @@ impl Renderer {
         let staging = self.uploads.staging(device, queue);
         if staging.lost() != self.uploads.lost.1 {
             self.uploads.lost.1 = staging.lost();
+            self.uploads.block_images.textures.clear();
+            self.uploads.block_images.keys.clear();
             images.invalidate();
         }
         let mut dropped_or_replaced = false;
@@ -43,11 +45,13 @@ impl Renderer {
             }
         }
         self.images.resize_with(images.pages.len(), || None);
+        self.uploads.block_images.mip_levels.resize(images.pages.len(), 0);
+        self.uploads.block_images.keys.resize(images.pages.len(), None);
         self.layers.resize_image_versions(images.pages.len());
         for index in 0..images.pages.len() {
-            let (active, width, height) = {
+            let (active, width, height, block_meta) = {
                 let page = &images.pages[index];
-                (page.is_active(), page.width, page.height)
+                (page.is_active(), page.width, page.height, page.block_meta())
             };
             // A page past the device's largest texture (placed before this renderer said its limit)
             // draws nothing rather than failing validation.
@@ -58,10 +62,23 @@ impl Renderer {
                     self.layers.bump_image_page_content(index);
                     dropped_or_replaced = true;
                 }
+                self.uploads.block_images.mip_levels[index] = 0;
+                self.uploads.block_images.keys[index] = None;
                 images.clear_page_uploads(index);
                 continue;
             }
-            let recreated = self.images[index].as_ref().is_none_or(|(t, _)| t.width() != width || t.height() != height);
+            if let Some(meta) = block_meta {
+                self.upload_block_page(device, queue, images, index, meta, &mut dropped_or_replaced);
+                continue;
+            }
+            if self.uploads.block_images.keys[index].take().is_some() {
+                let prev = self.images[index].take();
+                dropped_or_replaced |= prev.is_some();
+                self.uploads.block_images.mip_levels[index] = 0;
+            }
+            let recreated = self.images[index].as_ref().is_none_or(|(t, _)| {
+                t.width() != width || t.height() != height || t.format() != wgpu::TextureFormat::Rgba8UnormSrgb
+            });
             let mut force_full = recreated;
             if recreated {
                 let prev = self.images[index].take();
@@ -71,6 +88,7 @@ impl Renderer {
                     && let Some((old, _)) = &prev
                     && old.width() == width
                     && height > old.height()
+                    && old.format() == wgpu::TextureFormat::Rgba8UnormSrgb
                     && images.can_copy_rows_on_grow(index)
                 {
                     staging.copy_texture_rows(old, &texture, old.height());
@@ -78,6 +96,7 @@ impl Renderer {
                 }
                 let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, self.uber.outlines(), &self.atlas, &texture, &self.image_sampler, None);
                 self.images[index] = Some((texture, bind));
+                self.uploads.block_images.mip_levels[index] = 0;
                 self.layers.bump_image_version(index);
             }
             let texture = &self.images[index].as_ref().unwrap().0;
@@ -92,6 +111,7 @@ impl Renderer {
                 self.layers.bump_image_page_content(index);
             }
         }
+        self.prune_block_textures(images);
         if !retain_cpu { images.release_cpu_pages(); }
         if dropped_or_replaced { self.layers.prune_stale_image_bindings(); }
         self.refresh_layer_bindings(device);
@@ -145,9 +165,12 @@ impl Renderer {
         self.image_batches.clear();
         self.effects.clear();
         let shrunk = self.shrink_instance_buffer_if_oversized(0);
-        let had_slots = !self.images.is_empty();
+        let had_slots = !self.images.is_empty() || !self.uploads.block_images.textures.is_empty();
         if had_slots || had {
             self.images.clear();
+            self.uploads.block_images.mip_levels.clear();
+            self.uploads.block_images.keys.clear();
+            self.uploads.block_images.textures.clear();
             self.layers.clear_images();
             if had { self.layers.bump_image_content_gen(); }
         }
@@ -175,18 +198,29 @@ impl Renderer {
         if changed {
             dropped = self.images[images.pages.len()..].iter().any(Option::is_some);
             self.images.truncate(images.pages.len());
+            self.uploads.block_images.mip_levels.truncate(images.pages.len());
+            self.uploads.block_images.keys.truncate(images.pages.len());
             self.layers.resize_image_versions(images.pages.len());
         }
         for (index, (slot, page)) in self.images.iter_mut().zip(&images.pages).enumerate() {
-            if (!page.is_active()
-                || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height))
-                && slot.take().is_some()
-            {
+            let mismatch = if let Some(meta) = page.block_meta() {
+                !page.is_active()
+                    || self.uploads.block_images.keys.get(index).copied().flatten()
+                        != Some((meta.source_id, meta.mip_level, meta.generation))
+            } else {
+                !page.is_active()
+                    || self.uploads.block_images.keys.get(index).copied().flatten().is_some()
+                    || slot.as_ref().is_some_and(|(t, _)| t.width() != page.width || t.height() != page.height)
+            };
+            if mismatch && slot.take().is_some() {
+                if let Some(m) = self.uploads.block_images.mip_levels.get_mut(index) { *m = 0; }
+                if let Some(k) = self.uploads.block_images.keys.get_mut(index) { *k = None; }
                 self.layers.clear_image_version(index);
                 dropped = true;
                 changed = true;
             }
         }
+        self.prune_block_textures(images);
         if changed {
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_content_gen();
@@ -207,14 +241,17 @@ impl Renderer {
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_texture_count(&self) -> usize {
-        self.images.iter().flatten().count()
+        let mut count = 0usize;
+        self.for_each_unique_image_texture(|_, _| count += 1);
+        count
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
     pub fn image_texture_bytes(&self) -> u64 {
-        self.images.iter().flatten().map(|(t, _)| {
-            u64::from(t.width()) * u64::from(t.height())
-                * u64::from(t.format().block_copy_size(None).unwrap_or(4))
-        }).sum()
+        let mut total = 0u64;
+        self.for_each_unique_image_texture(|_, t| {
+            total += crate::residency::texture_logical_bytes(t);
+        });
+        total
     }
 }

@@ -50,7 +50,7 @@ fn eager_decoded(colors: &[[u8; 4]], ends: Vec<f64>, gamut: ColorGamut) -> Decod
         .map(|rgba| mip_chain(4, 4, &rgba.repeat(16)).unwrap().mips);
     let first = chains.next().unwrap();
     Decoded {
-        mips: first,
+        mips: first, blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, None))),
         intrinsic: None,
         gamut,

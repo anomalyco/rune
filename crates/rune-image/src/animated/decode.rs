@@ -223,6 +223,7 @@ pub(crate) fn decode_with_limits(
         };
         return AnimatedDecode::Done(Ok(Decoded {
             mips: first,
+            blocks: None,
             motion: None,
             intrinsic: None,
             gamut,
@@ -261,6 +262,7 @@ pub(crate) fn decode_with_limits(
             let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
             return AnimatedDecode::Done(Ok(Decoded {
                 mips: first,
+                blocks: None,
                 motion: Some(Box::new(Motion::Stream(stream))),
                 intrinsic: None,
                 gamut,
@@ -301,6 +303,7 @@ pub(crate) fn decode_with_limits(
                 let stream = StreamMotion::new(kind, Arc::clone(bytes), max_px, limits, transform, ends, plays);
                 return AnimatedDecode::Done(Ok(Decoded {
                     mips: first,
+                    blocks: None,
                     motion: Some(Box::new(Motion::Stream(stream))),
                     intrinsic: None,
                     gamut,
@@ -328,6 +331,7 @@ pub(crate) fn decode_with_limits(
     let first = chains.next().expect("two frames or more");
     AnimatedDecode::Done(Ok(Decoded {
         mips: first,
+        blocks: None,
         motion: Some(Box::new(Motion::eager(chains.collect(), ends, plays))),
         intrinsic: None,
         gamut,
@@ -337,7 +341,7 @@ pub(crate) fn decode_with_limits(
 /// The first frame alone, for an animation too large to hold.
 fn still(chains: Vec<MipChain>, gamut: crate::ColorGamut) -> Result<Decoded, ImageError> {
     let first = chains.into_iter().next().ok_or_else(|| ImageError("animation has no frames".into()))?;
-    Ok(Decoded { mips: first, motion: None, intrinsic: None, gamut })
+    Ok(Decoded { mips: first, blocks: None, motion: None, intrinsic: None, gamut })
 }
 
 fn finite(count: image::metadata::LoopCount) -> Option<u32> {

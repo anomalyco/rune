@@ -121,20 +121,27 @@ pub(crate) struct GpuOnlyMeta {
     pub(crate) intrinsic: Option<[f32; 2]>,
     pub(crate) gamut: ColorGamut,
     pub(crate) single_level: bool,
+    pub(crate) block: Option<crate::blocks::BlockGpuOnlyMeta>,
 }
 
 impl GpuOnlyMeta {
     pub(crate) fn from_decoded(decoded: &Decoded) -> Self {
-        let mip0 = &decoded.mips[0];
         Self {
-            size: [mip0.width, mip0.height],
+            size: decoded.size().unwrap_or([0, 0]),
             intrinsic: decoded.intrinsic,
             gamut: decoded.gamut,
-            single_level: decoded.mips.is_single_level(),
+            single_level: decoded.blocks.as_deref().map_or_else(
+                || decoded.mips.is_single_level(),
+                |b| b.mip_count() <= 1,
+            ),
+            block: decoded.blocks.as_deref().map(crate::blocks::BlockMipChain::gpu_only_meta),
         }
     }
 
     pub(crate) fn mip_count(self) -> usize {
+        if let Some(block) = self.block {
+            return block.mip_count;
+        }
         if self.size[0] == 0 || self.size[1] == 0 {
             0
         } else if self.single_level {
@@ -150,6 +157,9 @@ impl GpuOnlyMeta {
         filter: ImageFilter,
         limit: u32,
     ) -> (usize, u32, u32) {
+        if let Some(block) = self.block {
+            return block.pick_level(self.size, drawn, filter, limit);
+        }
         if self.single_level {
             (0, self.size[0], self.size[1])
         } else {
@@ -280,7 +290,7 @@ impl GpuOnlyImage {
                 let decoded = crate::cache::decode_input_web(input, &weak, &alive).await;
                 if let Some(Ok(decoded)) = decoded
                     && decoded.motion.is_none()
-                    && !decoded.mips.is_empty()
+                    && decoded.is_non_empty()
                 {
                     let wake = handle.reload.waker.clone();
                     guard.finish(Arc::new(decoded));

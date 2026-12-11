@@ -55,6 +55,26 @@ impl Renderer {
         )
     }
 
+    /// Dedicated block-compressed image texture (`ASTC` or `BC7`) holding loaded mip levels.
+    pub fn block_image_texture(
+        device: &wgpu::Device,
+        format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        mip_level_count: u32,
+    ) -> wgpu::Texture {
+        device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("image block texture"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: mip_level_count.max(1),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: plain_view_formats(device, format),
+        })
+    }
+
     /// A sampled texture the CPU fills with `write_rows`.
     pub fn texture(device: &wgpu::Device, label: &str, format: wgpu::TextureFormat, width: u32, height: u32) -> wgpu::Texture {
         Self::texture_with_usage(
@@ -100,12 +120,13 @@ impl Renderer {
         image_sampler: &wgpu::Sampler,
         target: Option<&wgpu::Buffer>,
     ) -> wgpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false)
+        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
     }
 
     /// Like [`Self::bind_group`], but binds `@binding(6)` (`images_plain`) through the image
-    /// atlas's plain `Rgba8Unorm` view when supported by `device`. Callers must pass a texture
-    /// created by [`Self::image_texture`] (with `plain_view_formats`), never a layer target.
+    /// atlas's plain non-sRGB view when supported by `device`. Callers must pass a texture
+    /// created by [`Self::image_texture`] or [`Self::block_image_texture`] (with
+    /// `plain_view_formats`), never a layer target.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn image_bind_group(
         device: &wgpu::Device,
@@ -117,7 +138,24 @@ impl Renderer {
         image_sampler: &wgpu::Sampler,
         target: Option<&wgpu::Buffer>,
     ) -> wgpu::BindGroup {
-        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true)
+        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, 0)
+    }
+
+    /// Like [`Self::image_bind_group`], selecting a single `mip` level of `images` (used by
+    /// multi-mip block-compressed image textures so the shader samples `mip` via mip-0 loads).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn image_bind_group_mip(
+        device: &wgpu::Device,
+        layout: &wgpu::BindGroupLayout,
+        globals: &wgpu::Buffer,
+        outlines: Option<&wgpu::Texture>,
+        atlas: &wgpu::Texture,
+        images: &wgpu::Texture,
+        image_sampler: &wgpu::Sampler,
+        target: Option<&wgpu::Buffer>,
+        mip: u32,
+    ) -> wgpu::BindGroup {
+        Self::bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -131,10 +169,11 @@ impl Renderer {
         image_sampler: &wgpu::Sampler,
         target: Option<&wgpu::Buffer>,
         alias_plain: bool,
+        mip: u32,
     ) -> wgpu::BindGroup {
         let atlas_view = atlas.create_view(&Default::default());
-        let image_view = images.create_view(&Default::default());
-        let image_plain = plain_image_view(device, images, alias_plain);
+        let image_view = sampled_image_view_mip(images, mip);
+        let image_plain = plain_image_view_mip(device, images, alias_plain, mip);
         let outline_view = outlines.map(|t| t.create_view(&Default::default()));
         // `globals` is sized to `globals_target_offset + 16` in `try_create_warm`, so its
         // trailing 16-byte stand-in slot sits at `globals.size() - 16` without calling `device.limits()`.
@@ -178,29 +217,73 @@ pub(crate) fn plain_view_formats(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
 ) -> &'static [wgpu::TextureFormat] {
-    if format == wgpu::TextureFormat::Rgba8UnormSrgb && supports_plain_image_view(device) {
-        &[wgpu::TextureFormat::Rgba8Unorm]
-    } else {
-        &[]
+    use wgpu::{AstcBlock as B, AstcChannel as C, TextureFormat as F};
+    if !supports_plain_image_view(device) {
+        return &[];
+    }
+    match format {
+        F::Rgba8UnormSrgb => &[F::Rgba8Unorm],
+        F::Bc7RgbaUnormSrgb => &[F::Bc7RgbaUnorm],
+        F::Astc { block, channel: C::UnormSrgb } => match block {
+            B::B4x4 => &[F::Astc { block: B::B4x4, channel: C::Unorm }],
+            B::B5x4 => &[F::Astc { block: B::B5x4, channel: C::Unorm }],
+            B::B5x5 => &[F::Astc { block: B::B5x5, channel: C::Unorm }],
+            B::B6x5 => &[F::Astc { block: B::B6x5, channel: C::Unorm }],
+            B::B6x6 => &[F::Astc { block: B::B6x6, channel: C::Unorm }],
+            B::B8x5 => &[F::Astc { block: B::B8x5, channel: C::Unorm }],
+            B::B8x6 => &[F::Astc { block: B::B8x6, channel: C::Unorm }],
+            B::B8x8 => &[F::Astc { block: B::B8x8, channel: C::Unorm }],
+            B::B10x5 => &[F::Astc { block: B::B10x5, channel: C::Unorm }],
+            B::B10x6 => &[F::Astc { block: B::B10x6, channel: C::Unorm }],
+            B::B10x8 => &[F::Astc { block: B::B10x8, channel: C::Unorm }],
+            B::B10x10 => &[F::Astc { block: B::B10x10, channel: C::Unorm }],
+            B::B12x10 => &[F::Astc { block: B::B12x10, channel: C::Unorm }],
+            B::B12x12 => &[F::Astc { block: B::B12x12, channel: C::Unorm }],
+        },
+        _ => &[],
     }
 }
 
-/// Creates the `@binding(6)` (`images_plain`) texture view: an `Rgba8Unorm` alias for an
-/// aliasable image-atlas texture (`alias_plain == true`), or the texture's default view otherwise
-/// (isolated layer targets created with `view_formats: &[]`, glyph pages, or GLES/WebGL2).
+/// Creates the `@binding(2)` (`images`) texture view, restricting to a single mip level when
+/// `images` carries multiple mips or `mip > 0`.
 #[inline]
-pub(crate) fn plain_image_view(
+pub(crate) fn sampled_image_view_mip(images: &wgpu::Texture, mip: u32) -> wgpu::TextureView {
+    if images.mip_level_count() > 1 || mip > 0 {
+        let base = mip.min(images.mip_level_count().saturating_sub(1));
+        images.create_view(&wgpu::TextureViewDescriptor {
+            base_mip_level: base,
+            mip_level_count: Some(1),
+            ..Default::default()
+        })
+    } else {
+        images.create_view(&Default::default())
+    }
+}
+
+/// Creates the `@binding(6)` (`images_plain`) texture view for mip `mip`: a non-sRGB alias for an
+/// aliasable `*_Srgb` image texture (`alias_plain == true`), or the texture's default format
+/// otherwise (linear `*_Unorm` textures bypass `images_plain` in `shader.wgsl` via `IMAGE_FLAG_LINEAR`).
+#[inline]
+pub(crate) fn plain_image_view_mip(
     device: &wgpu::Device,
     images: &wgpu::Texture,
     alias_plain: bool,
+    mip: u32,
 ) -> wgpu::TextureView {
     let format = if alias_plain {
         plain_view_formats(device, images.format()).first().copied()
     } else {
         None
     };
+    let (base_mip_level, mip_level_count) = if images.mip_level_count() > 1 || mip > 0 {
+        (mip.min(images.mip_level_count().saturating_sub(1)), Some(1))
+    } else {
+        (0, None)
+    };
     images.create_view(&wgpu::TextureViewDescriptor {
         format,
+        base_mip_level,
+        mip_level_count,
         ..Default::default()
     })
 }

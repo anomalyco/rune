@@ -18,8 +18,10 @@ use crate::svg::svg_rgba_with_size;
 use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(test)]
 use super::MAX_SIDE;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+use super::ImageLimits;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-use super::{ImageLimits, animated, header};
+use super::{animated, header};
 
 /// Default browser fetch timeout for URL image loads (milliseconds).
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -199,6 +201,7 @@ pub(super) async fn land_in_slices(
         };
         return Some(Ok(Decoded {
             mips: crate::MipChain::from_mip0_only(mip0),
+            blocks: None,
             motion: None,
             intrinsic,
             gamut: crate::ColorGamut::Srgb,
@@ -349,11 +352,29 @@ async fn fetch_and_land_in_slices_with_limits(
     let is_svg = reply.get(0).as_bool().unwrap_or(false);
     let mime = reply.get(1).as_string().unwrap_or_default();
     let bytes = reply.get(2).unchecked_into::<js_sys::Uint8Array>().to_vec();
+    if crate::ktx2::is_ktx2(&bytes) {
+        wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
+        return decode_fetched_ktx2(url, &bytes, max_raster_px, limits, keep_going);
+    }
     if is_svg {
         wasm_bindgen_futures::JsFuture::from(next_task()).await.ok();
         return land_in_slices(url, Fetched::Svg(bytes), svg_px, None, limits, keep_going).await;
     }
     decode_and_land_in_browser(url, &bytes, &mime, limits, max_raster_px, allow_animation, keep_going).await
+}
+
+/// Decodes fetched KTX2 bytes through Rune's native KTX2 block decoder instead of the browser's
+/// raster image codecs, prefixing errors with `label`.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) fn decode_fetched_ktx2(
+    label: &str,
+    bytes: &[u8],
+    max_raster_px: Option<u32>,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    crate::ktx2::decode_bytes_with_limits(bytes, max_raster_px, limits, keep_going)
+        .map(|r| r.map_err(|e| ImageError(format!("{label}: {e}"))))
 }
 
 /// Encoded image bytes decoded by the browser's own codecs, off the main thread, so a web build
@@ -373,6 +394,9 @@ pub(super) async fn decode_and_land_in_browser(
 ) -> Option<Result<Decoded, ImageError>> {
     if !keep_going() {
         return None;
+    }
+    if crate::ktx2::is_ktx2(bytes) {
+        return decode_fetched_ktx2(label, bytes, max_raster_px, limits, keep_going);
     }
     let preflight_limits = if max_raster_px.is_some() {
         limits.for_web_scaled_preflight()

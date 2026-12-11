@@ -278,7 +278,8 @@ impl Renderer {
         }
         for page in 0..self.images.len() {
             let Some((texture, _)) = &self.images[page] else { continue };
-            let bind = Self::image_bind_group(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None);
+            let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+            let bind = Self::image_bind_group_mip(device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler, None, mip);
             if let Some(slot) = &mut self.images[page] { slot.1 = bind; }
         }
         self.disarm_pose();

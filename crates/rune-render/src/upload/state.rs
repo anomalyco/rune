@@ -109,6 +109,8 @@ pub struct Uploads {
     pub batch_runs: u64,
     #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
     pub surface_format_compiles: u64,
+    /// Per-page mip-level bindings and deduplicated multi-mip GPU textures for block-compressed images.
+    pub(crate) block_images: compressed::BlockImageState,
     /// Test-only override forcing `Globals.pad.x = 0.0` so shaders take the non-plain-view path.
     #[cfg(any(test, feature = "test-hooks"))]
     pub disable_plain_image_view: bool,
@@ -156,6 +158,7 @@ impl Default for Uploads {
             batch_runs: 0,
             #[cfg(all(feature = "media", any(test, feature = "test-hooks")))]
             surface_format_compiles: 0,
+            block_images: compressed::BlockImageState::default(),
             #[cfg(any(test, feature = "test-hooks"))]
             disable_plain_image_view: false,
         }

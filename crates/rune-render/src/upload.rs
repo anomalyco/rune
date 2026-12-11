@@ -13,6 +13,7 @@ use rune_staging::Staging;
 use super::*;
 
 pub mod block_hash;
+mod compressed;
 pub mod image_fast;
 pub mod images;
 pub mod occlude;

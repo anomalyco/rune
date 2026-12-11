@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use crate::app_icon;
 use crate::decode::{decode_scaled_with_limits_alive, decode_with_limits_alive};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-use crate::decode::{has_svg_extension, is_svg, read_regular_file_checked, read_regular_file_checked_max};
+use crate::decode::{has_svg_extension, is_svg};
 use crate::freedesktop;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::from_url;
@@ -56,10 +56,7 @@ impl Image {
     pub fn id(&self) -> ImageId { self.0.id }
     pub fn size(&self) -> Option<[u32; 2]> {
         match self.decoded_slot()?.ok()? {
-            DecodedSlot::Retained(d) => {
-                let mip = d.mips.first()?;
-                Some([mip.width, mip.height])
-            }
+            DecodedSlot::Retained(d) => d.size(),
             DecodedSlot::GpuOnly(h) => Some(h.meta.size),
         }
     }
@@ -90,7 +87,7 @@ impl Image {
     pub fn intrinsic_size(&self) -> Option<[f32; 2]> {
         match self.decoded_slot()?.ok()? {
             DecodedSlot::Retained(d) => {
-                d.intrinsic.or_else(|| d.mips.first().map(|m| [m.width as f32, m.height as f32]))
+                d.intrinsic.or_else(|| d.size().map(|[w, h]| [w as f32, h as f32]))
             }
             DecodedSlot::GpuOnly(h) => {
                 Some(h.meta.intrinsic.unwrap_or([h.meta.size[0] as f32, h.meta.size[1] as f32]))
@@ -153,7 +150,7 @@ impl Image {
         match slot {
             DecodedSlot::Retained(d) => match &d.motion {
                 Some(motion) => motion.effective_ends().len(),
-                None if !d.mips.is_empty() => 1,
+                None if d.is_non_empty() => 1,
                 None => 0,
             },
             DecodedSlot::GpuOnly(h) => usize::from(h.meta.size[0] > 0 && h.meta.size[1] > 0),
@@ -225,10 +222,7 @@ impl Image {
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let decoded = self.0.decoded.wait();
         match decoded.as_ref().map_err(|f| &f.error)? {
-            DecodedSlot::Retained(d) => {
-                let mip = &d.mips[0];
-                Ok([mip.width, mip.height])
-            }
+            DecodedSlot::Retained(d) => Ok(d.size().unwrap_or([0, 0])),
             DecodedSlot::GpuOnly(h) => Ok(h.meta.size),
         }
     }
@@ -250,7 +244,7 @@ impl Image {
     pub(crate) fn finish(&self, decoded: Result<Decoded, impl Into<DecodeFailure>>) {
         let reload = self.0.reload.lock().unwrap_or_else(|e| e.into_inner()).take();
         let (slot, has_mips) = match (decoded, reload) {
-            (Ok(decoded), Some(reload)) if decoded.motion.is_none() && !decoded.mips.is_empty() => {
+            (Ok(decoded), Some(reload)) if decoded.motion.is_none() && decoded.is_non_empty() => {
                 let decoded = Arc::new(decoded);
                 let handle = crate::GpuOnlyImage::new(
                     Arc::clone(&decoded),
@@ -283,6 +277,7 @@ pub(crate) enum Input {
     EncodedScaled(Arc<[u8]>, u32),
     EncodedScaledLimited(Arc<[u8]>, u32, Box<ImageLimits>),
     Rgba(u32, u32, Arc<[u8]>),
+    Blocks(Box<crate::Blocks>),
     Icon(
         #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
         Box<(std::path::PathBuf, u32, u32, u32)>,
@@ -327,6 +322,7 @@ impl Input {
             Input::EncodedScaled(bytes, max_px) => decode_scaled_with_limits_alive(bytes, max_px, ImageLimits::new(), alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::EncodedScaledLimited(bytes, max_px, limits) => decode_scaled_with_limits_alive(bytes, max_px, *limits, alive).map(|r| r.map_err(DecodeFailure::from)),
             Input::Rgba(w, h, bytes) => Some(mip_chain(w, h, &bytes).map_err(DecodeFailure::from)),
+            Input::Blocks(blocks) => Some(crate::blocks::BlockMipChain::from_blocks(*blocks, ImageLimits::new()).map_err(DecodeFailure::from)),
             Input::Svg(bytes, px) => {
                 let (w, h, intrinsic, rgba) = match svg_rgba_with_size(&bytes, px) {
                     Ok(v) => v,
@@ -343,8 +339,9 @@ impl Input {
             Input::ThemedIcon(req) => Some(freedesktop::decode_themed_request(*req)),
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::File(path, px) => {
-                let bytes = match read_regular_file_checked(&path) {
-                    Ok(b) => b,
+                let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, ImageLimits::new(), alive)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
                 if !alive() { return None; }
@@ -362,8 +359,9 @@ impl Input {
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             Input::FileLimited(limited) => {
                 let (path, px, limits) = *limited;
-                let bytes = match read_regular_file_checked(&path) {
-                    Ok(b) => b,
+                let bytes = match crate::ktx2::read_file_or_ktx2(&path, crate::MAX_ALLOC, None, limits, alive)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
                 if !alive() { return None; }
@@ -386,8 +384,9 @@ impl Input {
             Input::FileScaled(scaled) => {
                 let (path, max_px, limits) = *scaled;
                 let max_file_bytes = crate::MAX_ALLOC.max(limits.max_source_alloc());
-                let bytes = match read_regular_file_checked_max(&path, max_file_bytes) {
-                    Ok(b) => b,
+                let bytes = match crate::ktx2::read_file_or_ktx2(&path, max_file_bytes, Some(max_px), limits, alive)? {
+                    Ok(crate::ktx2::FileOrKtx2::Ktx2(decoded)) => return Some(Ok(decoded)),
+                    Ok(crate::ktx2::FileOrKtx2::Bytes(b)) => b,
                     Err(e) => return Some(Err(e)),
                 };
                 if !alive() { return None; }

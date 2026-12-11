@@ -203,9 +203,10 @@ impl Renderer {
                 if t.images.len() <= page {
                     t.images.resize_with(page + 1, || None);
                 }
-                t.images[page] = Some(slab::image_bind_group(
+                let mip = self.uploads.block_images.mip_levels.get(page).copied().unwrap_or(0);
+                t.images[page] = Some(slab::image_bind_group_mip(
                     device, &self.bind_layout, &self.globals, outlines, &self.atlas, texture, &self.image_sampler,
-                    slabs.projection_binding(t.slab_slot.index()),
+                    slabs.projection_binding(t.slab_slot.index()), mip,
                 ));
                 t.bound_images.push((page, ver));
                 #[cfg(any(test, feature = "test-hooks"))]

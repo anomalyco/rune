@@ -189,7 +189,7 @@ fn decode_jobs() {
                 let Some(Ok(decoded)) = job.input.decode_caught(&alive) else {
                     continue;
                 };
-                if decoded.motion.is_none() && !decoded.mips.is_empty() {
+                if decoded.motion.is_none() && decoded.is_non_empty() {
                     guard.finish(Arc::new(decoded));
                     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
                 }
@@ -204,9 +204,9 @@ fn decode_jobs() {
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
     #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
-    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) }
+    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
-    { !is_svg(bytes) }
+    { !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -343,6 +343,9 @@ fn decode_alive(
     alive: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     if !alive() { return None; }
+    if crate::ktx2::is_ktx2(&bytes) {
+        return crate::ktx2::decode_bytes_with_limits(&bytes, max_px, limits, alive);
+    }
     if is_svg(&bytes) {
         let (w, h, intrinsic, rgba) = match svg_rgba_with_size_and_limits(&bytes, max_px.unwrap_or(0), limits) {
             Ok(v) => v,

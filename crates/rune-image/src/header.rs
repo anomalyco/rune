@@ -65,6 +65,8 @@ pub(crate) fn probe_dimensions_with_limits(bytes: &[u8], limits: ImageLimits) ->
         }
     } else if jxl::is_jxl(bytes) {
         jxl::dimensions_with_limits(bytes, limits)
+    } else if crate::ktx2::is_ktx2(bytes) {
+        crate::ktx2::probe_dimensions_with_limits(bytes, limits)
     } else {
         Err(ImageError("unsupported image format (web accepts only formats Chrome decodes)".into()))
     }

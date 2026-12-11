@@ -348,6 +348,21 @@ impl ImageCache {
         // microseconds, less than handing it to a decoder, and the view that asked for it draws it
         // in the same frame rather than a placeholder first. Decode and finish outside `entries`
         // so the cache lock is never held during mip generation, `Image::finish`, or waking.
+        if let Input::Blocks(_) = &input {
+            drop(entries);
+            let image = Image::new(Arc::new(State::new(id, Pixels::from_url(None, srcset))));
+            if let Some(decoded) = input.decode(&|| true) {
+                image.finish(decoded);
+            }
+            let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(state) = entries.get(&id).and_then(Weak::upgrade) {
+                return Image::new(state);
+            }
+            entries.insert(id, Arc::downgrade(image.state()));
+            drop(entries);
+            (self.waker)();
+            return image;
+        }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Input::Rgba(w, h, _) = &input
             && u64::from(*w) * u64::from(*h) <= INLINE_RGBA_PIXELS

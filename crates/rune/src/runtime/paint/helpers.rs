@@ -319,13 +319,18 @@ pub(in crate::runtime) fn zoom_glyph(mut g: Instance, origin: [f32; 2], r_origin
     g
 }
 
-/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED` and
-/// `IMAGE_FLAG_DISPLAY_P3`).
+/// Base `KIND_IMAGE` flags for a placed atlas image (`IMAGE_FLAG_PREMULTIPLIED`,
+/// `IMAGE_FLAG_DISPLAY_P3`, `IMAGE_FLAG_LINEAR`, and `IMAGE_FLAG_BT2020`).
 #[inline]
 pub(in crate::runtime) fn placed_image_flags(image: &crate::pixels::Placed) -> u32 {
     let mut flags = if image.premultiplied { crate::render::shader_consts::IMAGE_FLAG_PREMULTIPLIED } else { 0 };
-    if image.gamut == crate::ColorGamut::DisplayP3 {
-        flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3;
+    match image.gamut {
+        crate::ColorGamut::DisplayP3 => flags |= crate::render::shader_consts::IMAGE_FLAG_DISPLAY_P3,
+        crate::ColorGamut::Bt2020 => flags |= crate::render::shader_consts::IMAGE_FLAG_BT2020,
+        _ => {}
+    }
+    if image.linear {
+        flags |= crate::render::shader_consts::IMAGE_FLAG_LINEAR;
     }
     flags
 }

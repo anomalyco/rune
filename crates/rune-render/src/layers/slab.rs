@@ -500,14 +500,14 @@ pub fn bind_group(
     image_sampler: &wgpu::Sampler,
     target: Option<(&wgpu::Buffer, u64)>,
 ) -> wgpu::BindGroup {
-    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false)
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, false, 0)
 }
 
-/// Like [`bind_group`], but binds `@binding(6)` (`images_plain`) through the image atlas's plain
-/// `Rgba8Unorm` view when supported by `device`. Callers must pass an aliasable image-atlas
-/// texture created by `Renderer::image_texture`, never an offscreen layer target.
+/// Like [`bind_group`], but binds `@binding(6)` (`images_plain`) through the image texture's plain
+/// non-sRGB view for `mip` when supported by `device`. Callers must pass an aliasable image
+/// texture created by `Renderer::image_texture` or `Renderer::block_image_texture`, never a layer target.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn image_bind_group(
+pub(crate) fn image_bind_group_mip(
     device: &wgpu::Device,
     layout: &wgpu::BindGroupLayout,
     globals: &wgpu::Buffer,
@@ -516,8 +516,9 @@ pub(crate) fn image_bind_group(
     images: &wgpu::Texture,
     image_sampler: &wgpu::Sampler,
     target: Option<(&wgpu::Buffer, u64)>,
+    mip: u32,
 ) -> wgpu::BindGroup {
-    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true)
+    bind_group_inner(device, layout, globals, outlines, atlas, images, image_sampler, target, true, mip)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -531,10 +532,11 @@ fn bind_group_inner(
     image_sampler: &wgpu::Sampler,
     target: Option<(&wgpu::Buffer, u64)>,
     alias_plain: bool,
+    mip: u32,
 ) -> wgpu::BindGroup {
     let atlas_view = atlas.create_view(&Default::default());
-    let image_view = images.create_view(&Default::default());
-    let image_plain = crate::pipelines::descriptors::plain_image_view(device, images, alias_plain);
+    let image_view = crate::pipelines::descriptors::sampled_image_view_mip(images, mip);
+    let image_plain = crate::pipelines::descriptors::plain_image_view_mip(device, images, alias_plain, mip);
     let outline_view = outlines.map(|t| t.create_view(&Default::default()));
     debug_assert!(globals.size() >= std::mem::size_of::<Globals>() as u64 + PROJ_BYTES);
     let fallback_offset = globals.size() - PROJ_BYTES;

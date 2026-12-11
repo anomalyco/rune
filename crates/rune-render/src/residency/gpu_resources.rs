@@ -347,9 +347,9 @@ impl Renderer {
 
         let images = out.kind_mut(GpuResourceKind::ImageAtlas);
         images.add(texture_logical_bytes(&self.stand_in), 1);
-        for (tex, _) in self.images.iter().flatten() {
+        self.for_each_unique_image_texture(|_, tex| {
             images.add(texture_logical_bytes(tex), 1);
-        }
+        });
 
         #[cfg(feature = "media")]
         {

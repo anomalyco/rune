@@ -55,7 +55,9 @@ impl ImageAtlas {
             && self.pages[..IMAGE_ATLAS_MAX_PAGES].iter().any(ImagePage::has_free_space)
         {
             for slot in self.slots.values_mut() {
-                if slot.page >= IMAGE_ATLAS_MAX_PAGES { slot.relocate = true; }
+                if slot.page >= IMAGE_ATLAS_MAX_PAGES && !self.pages[slot.page].is_block() {
+                    slot.relocate = true;
+                }
             }
         }
         std::mem::swap(&mut self.deferred_prev_frame, &mut self.deferred_this_frame);

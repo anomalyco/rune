@@ -5,7 +5,7 @@
 //! interior eligibility once per instance instead of repeating them per pixel, keeping exact
 //! bit-for-bit equivalence with [`super::image`].
 
-use super::image::{decode_texel_bytes, srgb_tables, wrap_texel};
+use super::image::{decode_texel_bytes, image_gamut_from_flags, srgb_tables, wrap_texel};
 use super::super::bin::Solid;
 use super::{clamp01, mix4, scale4, sd_rounded};
 use crate::render::Instance;
@@ -49,7 +49,7 @@ pub(in crate::render::cpu_boot) struct PreparedImage<'p> {
     tinted: bool,
     /// True when `IMAGE_FLAG_NEAREST` is set or `is_unit_aligned_image(i)` holds (pixel centres).
     nearest_at_centres: bool,
-    display_p3: bool,
+    gamut: u8,
     wrap: u32,
     fill_finite: bool,
     tables: &'static ([f32; 256], [f32; 256]),
@@ -91,7 +91,7 @@ impl<'p> PreparedImage<'p> {
         let premultiplied = (flags & shader_consts::IMAGE_FLAG_PREMULTIPLIED) != 0;
         let tinted = (flags & shader_consts::IMAGE_FLAG_TINT) != 0;
         let flag_nearest = (flags & shader_consts::IMAGE_FLAG_NEAREST) != 0;
-        let display_p3 = (flags & shader_consts::IMAGE_FLAG_DISPLAY_P3) != 0;
+        let gamut = image_gamut_from_flags(flags);
         let wrap = if i.params[3].is_finite() {
             (i.params[3].max(0.0) + 0.5) as u32
         } else {
@@ -153,7 +153,7 @@ impl<'p> PreparedImage<'p> {
         let page_stride = page_width as usize * 4;
         let direct_1to1 = if wrap <= 1
             && !tinted
-            && !display_p3
+            && gamut == 0
             && i.fill[3] == 1.0
             && unit_aligned
             && i.uv[2] == i.rect[2]
@@ -196,7 +196,7 @@ impl<'p> PreparedImage<'p> {
             premultiplied,
             tinted,
             nearest_at_centres,
-            display_p3,
+            gamut,
             wrap,
             fill_finite: i.fill.iter().all(|v| v.is_finite()),
             tables: srgb_tables(),
@@ -277,7 +277,7 @@ impl<'p> PreparedImage<'p> {
         decode_texel_bytes(
             [c[0], c[1], c[2], c[3]],
             self.premultiplied,
-            self.display_p3,
+            self.gamut,
             self.tables,
         )
     }

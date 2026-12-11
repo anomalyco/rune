@@ -10,9 +10,11 @@ use crate::place::ImageFilter;
 use crate::slots::{Slot, Slots};
 
 mod allocate;
+mod blocks;
 mod lifecycle;
 mod upload;
 
+pub use blocks::BlockUpload;
 pub use crate::shelf::ImagePage;
 pub use upload::{DirtyAtlasRect, DirtyImages};
 
@@ -52,6 +54,7 @@ pub struct Placed {
     pub page: usize,
     pub premultiplied: bool,
     pub gamut: crate::ColorGamut,
+    pub linear: bool,
 }
 
 /// Old and new atlas-texel bounds of a live slot moved when [`ImageAtlas::rest`] compacts a
@@ -221,7 +224,7 @@ impl ImageAtlas {
                 self.pages[slot.page].touched = true;
                 #[cfg(test)]
                 { self.last_lock_hold = std::time::Duration::ZERO; }
-                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: slot.page, premultiplied: false, gamut: slot.gamut };
+                let placed = Placed { rect: [slot.x, slot.y, slot.w, slot.h], page: slot.page, premultiplied: false, gamut: slot.gamut, linear: false };
                 let held = Some(Held { id: pixels.id, level: 0, generation: slot.generation, limit, placed });
                 return Some((placed, None, held));
             }
@@ -265,6 +268,30 @@ impl ImageAtlas {
             Chain(&'a crate::MipChain),
             Slice(&'a [crate::Mip]),
             Raw(&'a [u8]),
+        }
+        enum BlockDispatch {
+            Retained(Arc<crate::Decoded>),
+            GpuOnly(Arc<crate::GpuOnlyImage>, Option<Arc<crate::Decoded>>, crate::blocks::BlockGpuOnlyMeta),
+        }
+        let block_dispatch = match &data {
+            FrameData::Mips(decoded) if decoded.blocks.is_some() => Some(BlockDispatch::Retained(Arc::clone(decoded))),
+            FrameData::GpuOnly { handle, decoded } if handle.meta.block.is_some() => Some(BlockDispatch::GpuOnly(
+                Arc::clone(handle),
+                decoded.clone(),
+                handle.meta.block.unwrap(),
+            )),
+            _ => None,
+        };
+        if let Some(dispatch) = block_dispatch {
+            return match dispatch {
+                BlockDispatch::Retained(decoded) => {
+                    let blocks = decoded.blocks.as_deref().unwrap();
+                    self.place_block_image(pixels, drawn, filter, limit, generation, data, blocks, decoded.gamut)
+                }
+                BlockDispatch::GpuOnly(handle, decoded, bmeta) => {
+                    self.place_block_gpu_only(pixels, drawn, filter, limit, generation, data, &handle, decoded.as_ref(), bmeta)
+                }
+            };
         }
         let source: MipSource<'_> = match &data {
             FrameData::Mips(decoded) => {
@@ -350,7 +377,7 @@ impl ImageAtlas {
                         slot.touched = true;
                         slot.last_frame = self.frame;
                         self.pages[slot.page].touched = true;
-                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied: true, gamut };
+                        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied: true, gamut, linear: false };
                         let held = (!slot.relocate).then_some(Held { id: pixels.id, level, generation, limit, placed });
                         self.sync_gauge();
                         return Some((placed, None, held));
@@ -472,7 +499,7 @@ impl ImageAtlas {
                 page.mark_dirty_rows(slot.y, slot.y + h);
             }
         }
-        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut };
+        let placed = Placed { rect: [slot.x, slot.y, w, h], page: slot.page, premultiplied, gamut, linear: false };
         let held = (!animated).then_some(Held { id: pixels.id, level, generation, limit, placed });
         self.sync_gauge();
         Some((placed, next, held))
