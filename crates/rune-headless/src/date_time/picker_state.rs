@@ -442,10 +442,15 @@ impl DatePickerState {
                         self.selected = Some(date);
                         Effects::one(DatePickerEffect::Selected(date))
                     }
-                    DateSelectionMode::Range => match self.range.pick(date) {
-                        None => Effects::one(DatePickerEffect::RangeAnchor(date)),
-                        Some(range) => Effects::one(DatePickerEffect::RangeSelected(range)),
-                    },
+                    DateSelectionMode::Range => {
+                        if self.range.anchor().is_some_and(|a| constraints.is_disabled(a)) {
+                            self.range.clear_anchor();
+                        }
+                        match self.range.pick(date) {
+                            None => Effects::one(DatePickerEffect::RangeAnchor(date)),
+                            Some(range) => Effects::one(DatePickerEffect::RangeSelected(range)),
+                        }
+                    }
                 }
             }
             DatePickerEvent::Escape => {

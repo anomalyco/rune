@@ -269,6 +269,132 @@ fn state_machine_respects_disabled_dates_and_min_max_clamping() {
 }
 
 #[test]
+fn range_commit_revalidates_anchor_against_live_constraints() {
+    let mut st = DatePickerState::for_month_range(2026, 4);
+
+    // 1. Anchor Apr 10, then tighten `min` past the anchor before the second pick.
+    let anchor1: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 10)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 1)),
+            Some(d(2026, 4, 30)),
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(anchor1, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 10))]);
+    assert_eq!(st.range_anchor(), Some(d(2026, 4, 10)));
+
+    // Second pick Apr 15 under tightened min (Apr 12) must reject the stale anchor and restart
+    // cleanly at Apr 15 rather than emitting an invalid range.
+    let restart_min: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 15)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 12)),
+            Some(d(2026, 4, 30)),
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(restart_min, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 15))]);
+    assert_eq!(st.selected_range(), None);
+    assert_eq!(st.range_anchor(), Some(d(2026, 4, 15)));
+    assert_eq!(st.preview_range(), Some(DateRange::single(d(2026, 4, 15))));
+
+    // Following valid pick commits cleanly from the restarted anchor.
+    let commit1: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 18)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 12)),
+            Some(d(2026, 4, 30)),
+        )
+        .into_iter()
+        .collect();
+    let expected1 = DateRange::new(d(2026, 4, 15), d(2026, 4, 18));
+    assert_eq!(commit1, vec![DatePickerEffect::RangeSelected(expected1)]);
+    assert_eq!(st.selected_range(), Some(expected1));
+    assert_eq!(st.range_anchor(), None);
+
+    // 2. Anchor Apr 25, then tighten `max` below the anchor before the second pick.
+    let anchor2: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 25)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 1)),
+            Some(d(2026, 4, 30)),
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(anchor2, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 25))]);
+
+    let restart_max: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 17)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 1)),
+            Some(d(2026, 4, 20)),
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(restart_max, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 17))]);
+    assert_eq!(st.selected_range(), Some(expected1));
+    assert_eq!(st.range_anchor(), Some(d(2026, 4, 17)));
+
+    let commit2: Vec<_> = st
+        .step(
+            DatePickerEvent::Select(d(2026, 4, 19)),
+            Weekday::Sunday,
+            Some(d(2026, 4, 1)),
+            Some(d(2026, 4, 20)),
+        )
+        .into_iter()
+        .collect();
+    let expected2 = DateRange::new(d(2026, 4, 17), d(2026, 4, 19));
+    assert_eq!(commit2, vec![DatePickerEffect::RangeSelected(expected2)]);
+    assert_eq!(st.selected_range(), Some(expected2));
+
+    // 3. Anchor Apr 14, then disable Apr 14 via custom predicate before the second pick.
+    let open = DateConstraints::normalized(None, None, None);
+    let anchor3: Vec<_> = st
+        .step_with_constraints(DatePickerEvent::Select(d(2026, 4, 14)), Weekday::Sunday, &open)
+        .into_iter()
+        .collect();
+    assert_eq!(anchor3, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 14))]);
+
+    let disable_anchor = DateConstraints::normalized(
+        None,
+        None,
+        Some(Rc::new(|date| date == d(2026, 4, 14))),
+    );
+    let restart_disabled: Vec<_> = st
+        .step_with_constraints(
+            DatePickerEvent::Select(d(2026, 4, 16)),
+            Weekday::Sunday,
+            &disable_anchor,
+        )
+        .into_iter()
+        .collect();
+    assert_eq!(restart_disabled, vec![DatePickerEffect::RangeAnchor(d(2026, 4, 16))]);
+    assert_eq!(st.selected_range(), Some(expected2));
+    assert_eq!(st.range_anchor(), Some(d(2026, 4, 16)));
+    assert_eq!(st.preview_range(), Some(DateRange::single(d(2026, 4, 16))));
+
+    let commit3: Vec<_> = st
+        .step_with_constraints(
+            DatePickerEvent::Select(d(2026, 4, 18)),
+            Weekday::Sunday,
+            &disable_anchor,
+        )
+        .into_iter()
+        .collect();
+    let expected3 = DateRange::new(d(2026, 4, 16), d(2026, 4, 18));
+    assert_eq!(commit3, vec![DatePickerEffect::RangeSelected(expected3)]);
+    assert_eq!(st.selected_range(), Some(expected3));
+    assert_eq!(st.range_anchor(), None);
+}
+
+#[test]
 fn headless_range_picker_hover_reverse_keyboard_aria_and_announcements() {
     type DaySnapshot = BTreeMap<DateValue, (RangeRole, bool, bool)>;
 
