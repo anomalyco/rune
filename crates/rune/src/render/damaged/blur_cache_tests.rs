@@ -25,7 +25,7 @@ fn rounded_blur_inst(rect: [f32; 4], radii: [f32; 4], sigma: f32, alpha: f32) ->
 }
 
 fn mode_ok() -> FrameRenderMode {
-    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2] }
+    FrameRenderMode { viewport_matches: true, dst_copy_src: true, srgb_blend: true, fade_stops: [0; 2], allow_layer_redraw: true }
 }
 
 fn sample_blur_cached(at: u32, rect_bounds: [i32; 4], bounds: [i32; 4], cache_eligible: bool, pyramid_cached: bool) -> BlurHazard {

@@ -70,6 +70,8 @@ mod damaged_suite {
         use rune_render::damaged::*;
         #[path = "blur_cache_tests.rs"]
         mod blur_cache_tests;
+        #[path = "layer_hazards_tests.rs"]
+        mod layer_hazards_tests;
         #[path = "pixels_tests.rs"]
         mod pixels_tests;
         #[path = "hazards_tests.rs"]

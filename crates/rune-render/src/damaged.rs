@@ -39,7 +39,7 @@ pub use retained::{
     USE_TBDR_RETAINED_GATE, armed_rect_pixels, is_intel_pre_xe_integrated_device_id,
     is_low_fill_rate_uma,
 };
-pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32};
+pub use hazards::{EnclosingLayerSig, LayerContentSig, LayerHazard, LayerHazards, LayerPartialMode, f32_bits, f32x4_bits, hash_instances, mix_words, padded_edges_to_i32, rect_covers};
 #[cfg(not(target_arch = "wasm32"))]
 pub use arm::gather_bounds_inline;
 #[cfg(not(target_arch = "wasm32"))]
