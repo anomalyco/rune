@@ -751,7 +751,7 @@ pub(crate) fn copy_ring_target(
 }
 
 /// Resolves the fail-closed [`crate::render::CopyRingTarget`] for one window frame.
-#[cfg(not(target_os = "windows"))]
+#[cfg(all(not(target_os = "windows"), not(target_arch = "wasm32")))]
 #[inline]
 pub(crate) fn copy_ring_target(
     _surface: Option<&wgpu::Surface<'_>>,
