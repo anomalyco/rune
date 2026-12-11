@@ -40,6 +40,8 @@ mod multi_drag_tests;
 #[cfg(test)]
 mod press_and_hooks_tests;
 #[cfg(test)]
+mod scroll_resync_tests;
+#[cfg(test)]
 mod tree_dnd_tests;
 #[cfg(test)]
 mod virtual_rows_tests;

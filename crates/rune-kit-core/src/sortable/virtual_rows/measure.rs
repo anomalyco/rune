@@ -131,7 +131,7 @@ impl VirtualMeasure {
         next_gen
     }
 
-    /// Registers a lazily built row and returns its `Live<[f32; 4]>` rect handle, seeded with its
+    /// Registers a lazily built row and returns `(rect, newly_mounted)`, seeding `rect` with its
     /// last known rect so hit-testing remains valid before the next paint completes.
     pub(crate) fn register_row(
         &self,
@@ -141,7 +141,7 @@ impl VirtualMeasure {
         allow_drop_onto: bool,
         selected: bool,
         item_draggable: bool,
-    ) -> Live<[f32; 4]> {
+    ) -> (Live<[f32; 4]>, bool) {
         let mut rows = self.rows.borrow_mut();
         if build_gen == self.view_gen.get() && !self.cleared_for_gen.get() {
             let mut seeds = self.seed_rects.borrow_mut();
@@ -156,19 +156,20 @@ impl VirtualMeasure {
             self.cleared_for_gen.set(true);
         }
 
-        let seeded = rows
+        let prev_same_slot = rows
             .get(&index)
             .filter(|old| old.id == id)
             .map(|old| old.rect.get())
-            .filter(|&r| rect_has_height(r))
-            .or_else(|| self.seed_rects.borrow().get(&id).copied().filter(|&r| rect_has_height(r)))
-            .unwrap_or([0.0; 4]);
+            .filter(|&r| rect_has_height(r));
+        let prev_seeded = self.seed_rects.borrow().get(&id).copied().filter(|&r| rect_has_height(r));
+        let newly_mounted = prev_same_slot.is_none() && prev_seeded.is_none();
+        let seeded = prev_same_slot.or(prev_seeded).unwrap_or([0.0; 4]);
         let rect = Live::new(seeded);
         rows.insert(
             index,
             VirtualRowEntry { id, rect: rect.clone(), allow_drop_onto, selected, item_draggable },
         );
-        rect
+        (rect, newly_mounted)
     }
 
     /// Updates the currently visible index range reported by `El::on_visible_rows`, pruning entries

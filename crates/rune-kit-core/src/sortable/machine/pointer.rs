@@ -57,6 +57,17 @@ impl SortableState {
         }
     }
 
+    /// Re-resolves the active pointer drag's landing target and scroll offset after the scroll
+    /// container moves beneath a stationary pointer, without resetting [`ReleaseGuard`].
+    pub(crate) fn refresh_pointer_target_on_scroll(&mut self, src: &impl DragSource) -> Option<[f32; 2]> {
+        let point = self.pointer_drag_point()?;
+        if !point[0].is_finite() || !point[1].is_finite() {
+            return None;
+        }
+        let _within_x = self.update_pointer_drag_target(point, true, src);
+        Some(point)
+    }
+
     pub(in crate::sortable) fn take_drop_onto_candidate(&mut self) -> Option<DropOntoTarget> {
         self.drop_onto.take()
     }

@@ -192,6 +192,53 @@ impl<S: 'static> DragHandlers<S> {
         }
     }
 
+    /// Resyncs an active pointer drag's landing target and `Lift`/`Ghost` offset when the scroll
+    /// viewport moves while the pointer stays stationary.
+    pub(crate) fn resync_pointer_drag_on_scroll(
+        &self,
+        s: &mut S,
+        tx: &mut Tx,
+        src: &impl DragSource,
+        track_lift_ghost: bool,
+    ) {
+        let (prev_target, prev_noop, prev_drop_onto, prev_scroll, prev_dragged_rect, point) = {
+            let st = self.access(s);
+            let prev_target = st.target().cloned();
+            let prev_noop = st.is_target_noop();
+            let prev_drop_onto = st.drop_onto_target().map(str::to_owned);
+            let prev_scroll = st.current_scroll_offset();
+            let prev_dragged_rect = st.dragged_rect();
+            let point = st.refresh_pointer_target_on_scroll(src);
+            (prev_target, prev_noop, prev_drop_onto, prev_scroll, prev_dragged_rect, point)
+        };
+        let Some(point) = point else {
+            self.measure.reset_scroll_resync();
+            tx.live_only();
+            return;
+        };
+        self.apply_can_drop_onto(s, point[1], src);
+        let st = self.access(s);
+        let is_lift = matches!(self.presentation, SortableDragPresentation::Lift);
+        let visual_changed = prev_target.as_ref() != st.target()
+            || prev_noop != st.is_target_noop()
+            || prev_drop_onto.as_deref() != st.drop_onto_target()
+            || prev_dragged_rect != st.dragged_rect()
+            || (is_lift && (prev_scroll - st.current_scroll_offset()).abs() > 1e-3);
+        let update_ghost = match self.presentation {
+            SortableDragPresentation::Ghost { .. } => true,
+            SortableDragPresentation::Lift => track_lift_ghost,
+            SortableDragPresentation::Indicator => false,
+        };
+        if update_ghost {
+            self.measure.update_ghost_offset(st.ghost_position());
+        }
+        if !visual_changed {
+            tx.live_only();
+        } else if is_lift {
+            tx.animated();
+        }
+    }
+
     pub(crate) fn apply_effects(
         &self,
         s: &mut S,
@@ -262,6 +309,8 @@ impl<S: 'static> DragHandlers<S> {
             }
             PointerCommit::None => self.apply_effects(s, turn.effects, tx, focus_when_shown),
         }
+        let is_pointer_dragging = matches!(self.access(s).phase(), SortablePhase::PointerDragging { .. });
+        self.measure.set_pointer_dragging(is_pointer_dragging);
         let update_ghost = match self.presentation {
             SortableDragPresentation::Ghost { .. } => true,
             SortableDragPresentation::Lift => track_lift_ghost,
@@ -352,6 +401,25 @@ fn attach_blur_cancel<S: 'static>(slot: El, ctx: &Rc<DragHandlers<S>>, item: &Rc
     })
 }
 
+/// Attaches a post-paint drawn-layout observer to the eager list container only while a pointer
+/// drag is active so wheel, trackpad, or programmatic scrolling under a stationary pointer
+/// resyncs `SortableState::target` and `Lift`/`Ghost` visuals with zero idle overhead.
+pub(crate) fn wire_scroll_resync_handler<S: 'static>(list: El, handlers: DragHandlers<S>) -> El {
+    let ctx = Rc::new(handlers);
+    list.chain_on_drawn_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+        let moved = ctx.measure.note_list_drawn_rect(rect);
+        let pending = ctx.measure.take_scroll_resync_pending();
+        if !moved && !pending {
+            tx.live_only();
+            return;
+        }
+        ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| {
+            let src = LayoutDragSource { layout, drop_onto_flags };
+            ctx.resync_pointer_drag_on_scroll(s, tx, &src, false);
+        });
+    })
+}
+
 /// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
 /// blur-cancel, and AccessKit custom-action handlers to one item slot.
 pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
@@ -379,6 +447,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
             let before = st.is_held();
             st.observe_pointer([p.window_x, p.window_y]);
             if before && !st.is_held() {
+                ctx.measure.reset_scroll_resync();
                 tx.animated();
             } else {
                 tx.live_only();
@@ -405,6 +474,7 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                     let src = LayoutDragSource { layout, drop_onto_flags };
                     match d.phase {
                         Phase::Down => {
+                            ctx.measure.reset_scroll_resync();
                             let rect = find_item_rect(layout, item.group_id.as_deref(), item.index, &item.item_id);
                             let st = ctx.access(s);
                             let was_held = st.is_held();

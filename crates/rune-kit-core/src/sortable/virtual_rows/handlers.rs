@@ -194,14 +194,42 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
     true
 }
 
-/// Attaches container-level focus, lifted keyboard handling, and blur cancellation while a virtual
-/// row is keyboard-lifted so offscreen jumps survive unmounting of the original row.
+fn resync_virtual_drag_on_scroll<S: 'static>(s: &mut S, tx: &mut Tx, ctx: &VirtualCtx<S>) {
+    let Some((from_index, item_id)) = (match ctx.access(s).phase() {
+        SortablePhase::PointerDragging { from_index, item_id, .. } => Some((*from_index, item_id.clone())),
+        _ => None,
+    }) else {
+        ctx.core.measure.reset_scroll_resync();
+        tx.live_only();
+        return;
+    };
+    let vm = ctx.core.measure.virtual_measure();
+    let src = VirtualDragSource { snap: ctx.snapshot(from_index, &item_id), vm };
+    ctx.core.resync_pointer_drag_on_scroll(s, tx, &src, true);
+}
+
+/// Attaches container-level scroll-resync (while pointer-dragging) and focus, lifted keyboard
+/// handling, and blur cancellation (while keyboard-lifted) so offscreen scrolls and jumps survive
+/// unmounting of the original row with zero idle overhead.
 pub(crate) fn wire_virtual_container_handlers<S: 'static>(
     mut list: El,
     ctx: &Rc<VirtualCtx<S>>,
     is_kbd_lifted: bool,
+    is_pointer_dragging: bool,
     k: &Kit,
 ) -> El {
+    if is_pointer_dragging {
+        let ctx = ctx.clone();
+        list = list.chain_on_drawn_layout_tx(move |s: &mut S, rect, tx: &mut Tx| {
+            let moved = ctx.core.measure.note_list_drawn_rect(rect);
+            let pending = ctx.core.measure.take_scroll_resync_pending();
+            if !moved && !pending {
+                tx.live_only();
+                return;
+            }
+            resync_virtual_drag_on_scroll(s, tx, &ctx);
+        });
+    }
     if !is_kbd_lifted || ctx.core.keyboard_mode == SortableKeyboardMode::Disabled {
         return list;
     }
@@ -237,8 +265,20 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
     selected: bool,
     draggable: bool,
     held: bool,
+    is_pointer_dragging: bool,
 ) -> El {
     let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
+
+    if is_pointer_dragging {
+        let ctx = ctx.clone();
+        slot = slot.chain_on_drawn_layout_tx(move |s: &mut S, _, tx: &mut Tx| {
+            if !ctx.core.measure.take_scroll_resync_pending() {
+                tx.live_only();
+                return;
+            }
+            resync_virtual_drag_on_scroll(s, tx, &ctx);
+        });
+    }
 
     if held {
         let ctx = ctx.clone();
@@ -247,6 +287,7 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
             let before = st.is_held();
             st.observe_pointer([p.window_x, p.window_y]);
             if before && !st.is_held() {
+                ctx.core.measure.reset_scroll_resync();
                 let vm = ctx.core.measure.virtual_measure();
                 vm.clear_drag_indices();
                 vm.clear_drag_content();
@@ -343,6 +384,7 @@ fn handle_virtual_drag<S: 'static>(s: &mut S, d: &mut Drag, tx: &mut Tx, ctx: &V
     let count = vm.count();
     let turn = match d.phase {
         Phase::Down => {
+            ctx.core.measure.reset_scroll_resync();
             let live_index = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
                 .unwrap_or_else(|| item.index.min(count.saturating_sub(1)));
             if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {

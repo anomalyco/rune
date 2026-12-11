@@ -269,6 +269,8 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         SortablePhase::PointerDragging { item_id, from_index, .. } => Some((item_id.clone(), *from_index)),
         _ => None,
     };
+    let is_pointer_dragging = pointer_drag_info.is_some() && access.is_some();
+    measure.set_pointer_dragging(is_pointer_dragging);
     let pressed_or_dragged_id: Option<String> = match snapshot.phase() {
         SortablePhase::Pressed { item_id, .. } | SortablePhase::PointerDragging { item_id, .. } => {
             Some(item_id.clone())
@@ -319,7 +321,7 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     let container_ctx = ctx.clone();
     let container_kit = kit.clone();
     let wire_container: Box<dyn FnOnce(El) -> El> = Box::new(move |list| match container_ctx {
-        Some(c) => wire_virtual_container_handlers(list, &c, is_kbd_lifted_any, &container_kit),
+        Some(c) => wire_virtual_container_handlers(list, &c, is_kbd_lifted_any, is_pointer_dragging, &container_kit),
         None => list,
     });
 
@@ -354,7 +356,11 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         let is_draggable = item.draggable && pred_draggable;
 
         let vm = build_measure.virtual_measure();
-        let rect = vm.register_row(build_gen, index, item_id.clone(), allow_drop_onto, is_selected, item.draggable);
+        let (rect, newly_mounted) =
+            vm.register_row(build_gen, index, item_id.clone(), allow_drop_onto, is_selected, item.draggable);
+        if is_pointer_dragging && newly_mounted {
+            build_measure.mark_scroll_resync_pending();
+        }
 
         if cache_for_presentation && pressed_or_dragged_id.as_deref() == Some(item_id.as_str()) {
             vm.cache_drag_content(&item_id, item.content.clone());
@@ -411,8 +417,18 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
         }
 
         if let Some(ref c) = ctx {
-            slot =
-                wire_virtual_item_handlers(slot, c, index, count, item_id, item.label, is_selected, is_draggable, held);
+            slot = wire_virtual_item_handlers(
+                slot,
+                c,
+                index,
+                count,
+                item_id,
+                item.label,
+                is_selected,
+                is_draggable,
+                held,
+                is_pointer_dragging,
+            );
         }
         slot
     };
