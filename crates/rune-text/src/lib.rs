@@ -52,6 +52,8 @@ pub use outline::OutlineBacking;
 pub use atlas::AtlasPage;
 pub use atlas::GlyphQuad;
 #[doc(hidden)]
+pub use atlas::MAX_OVERFLOW_PAGES;
+#[doc(hidden)]
 pub use atlas::fill::QueuedFill;
 #[doc(hidden)]
 pub use atlas::fill_bench;
@@ -426,7 +428,7 @@ pub use whitespace::collapse_whitespace_owned;
 
 use atlas::{AtlasGlyph, COLOR_GLYPH_BUDGET, ColorGlyph, GlyphKey, GlyphMap, IconKey, Rasterized};
 #[cfg(test)]
-use atlas::{MAX_OVERFLOW_PAGES, MAX_STEADY_PAGES};
+use atlas::MAX_STEADY_PAGES;
 use atlas::{glyph_cache, glyph_emit};
 use atlas::glyph_emit::Face;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "embedded-fonts"))]

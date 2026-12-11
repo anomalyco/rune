@@ -77,10 +77,20 @@ impl Running {
         self.cursor.apply(window, crate::el::Cursor::Default, false);
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
-        self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        // Mirror native `window/host/lifecycle/close/release.rs`: clear pending confirmations and
+        // shut down `PresentBridge` before `rt.release_hidden()` so retained `base_instances` /
+        // `contents` free immediately, hidden `InlinePresenter` momentum wakes stop, and no stale
+        // retained hit target or property splice can reference dropped atlas/image handles.
+        self.clear_retained_present_pending();
+        self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
-        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
+        {
+            let rt = self.app.rt_mut();
+            rt.drop_images();
+            rt.rest();
+            rt.release_hidden();
+        }
         if let Some(cpu) = self.draw.cpu_mut()
             && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
         {
@@ -91,6 +101,7 @@ impl Running {
             let rt = self.app.rt_mut();
             side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
             let _ = side.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            let _ = side.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
             side.renderer.trim_uploads();
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;

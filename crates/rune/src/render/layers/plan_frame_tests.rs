@@ -549,8 +549,10 @@ fn layer_format_matrix_and_viewport_bucket_budget() {
         assert_eq!(got.block_copy_size(None), Some(4));
     }
     assert_eq!(F::Rgba16Float.block_copy_size(None), Some(8));
-    // A 2048x2048 cached layer uses 16 MiB (50% of DEFAULT_CACHE_BUDGET) at 4 B/px vs 32 MiB at 8 B/px.
+    // A 2048x2048 cached layer uses 16 MiB at 4 B/px vs 32 MiB at 8 B/px (desktop DEFAULT_CACHE_BUDGET).
+    #[cfg(not(target_arch = "wasm32"))]
     assert_eq!(2048u64 * 2048 * 4 * 2, DEFAULT_CACHE_BUDGET);
+    assert_eq!(default_cache_budget_for_bpp(4) * 2, default_cache_budget_for_bpp(8));
     // Full-viewport 2780x1439 rounds to 2816x1472 bucket: 15.8125 MiB @ 4 B/px fits within 16 MiB.
     let (w, h) = (2780u32.next_multiple_of(64), 1439u32.next_multiple_of(64));
     assert_eq!((w, h), (2816, 1472));
@@ -903,22 +905,29 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
         (0..count).flat_map(|_| group([0.0, 0.0, 512.0, 512.0], 0.0)).collect()
     };
 
-    // 1. SDR Bgra8Unorm (4 B/px): 16 MiB cache (16 x 512x512) and 8 MiB spare (8 x 512x512).
+    let sdr_budget = default_cache_budget_for_bpp(4);
+    let hdr_budget = default_cache_budget_for_bpp(8);
+    let sdr_spare = spare_bytes_for_bpp(4);
+    let hdr_spare = spare_bytes_for_bpp(8);
+    let max_cached_512 = (sdr_budget / (512 * 512 * 4)) as usize;
+    let max_spare_512 = (sdr_spare / (512 * 512 * 4)) as usize;
+
+    // 1. SDR Bgra8Unorm (4 B/px): scales cache and spare caps proportionally to 4 B/px.
     let mut renderer = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(18), (512, 512));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
-    assert_eq!(renderer.layer_stats().targets, 16);
-    assert_eq!(renderer.layer_stats().bytes, 16 * 1024 * 1024);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
+    assert_eq!(renderer.cache_budget(), sdr_budget);
+    assert_eq!(renderer.layer_stats().targets, max_cached_512);
+    assert_eq!(renderer.layer_stats().bytes, sdr_budget);
 
-    // Tail-shrink spare parking on SDR caps at 8 MiB (8 x 512x512 @ 1 MiB).
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(10), (512, 512));
+    // Tail-shrink spare parking on SDR caps at sdr_spare (max_spare_512 x 512x512 @ 1 MiB).
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(max_spare_512 + 2), (512, 512));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 512));
-    assert_eq!(renderer.layers.spare.len(), 8);
+    assert_eq!(renderer.layers.spare.len(), max_spare_512);
     let sdr_spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
-    assert_eq!(sdr_spare_bytes, 8 * 1024 * 1024);
+    assert_eq!(sdr_spare_bytes, sdr_spare);
 
-    // Oversized 2780x1439 (2816x1472 bucket = 15.8125 MiB @ 4 B/px > 8 MiB) drops on close without
-    // evicting smaller warm spares.
+    // Oversized 2780x1439 (2816x1472 bucket = 15.8125 MiB @ 4 B/px > sdr_spare) drops on close
+    // without evicting smaller warm spares.
     renderer.layers.spare.clear();
     let warm_small = group([0.0, 0.0, 64.0, 64.0], 0.0);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &warm_small, (64, 64));
@@ -930,45 +939,45 @@ fn sdr_and_hdr_default_layer_budgets_scale_with_bpp_and_preserve_override() {
     assert_eq!(renderer.layers.spare.len(), 1, "15.81 MiB SDR target must drop instead of evicting small warm spare");
     assert_eq!(Renderer::target_bytes(&renderer.layers.spare[0]), 64 * 64 * 4);
 
-    // Toggling srgb_blend on SDR keeps 4 B/px -> 16 MiB.
+    // Toggling srgb_blend on SDR keeps 4 B/px -> sdr_budget.
     renderer.set_srgb_blend(false);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), sdr_budget);
 
-    // 2. Switching to HDR Rgba16Float (8 B/px): 32 MiB cache (16 x 512x512) and 16 MiB spare (8 x 512x512).
+    // 2. Switching to HDR Rgba16Float (8 B/px): hdr_budget cache and hdr_spare spare pool.
     renderer.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(18), (512, 512));
-    assert_eq!(renderer.cache_budget(), 32 * 1024 * 1024);
-    assert_eq!(renderer.layer_stats().targets, 16);
-    assert_eq!(renderer.layer_stats().bytes, 32 * 1024 * 1024);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_512(max_cached_512 as u64 + 2), (512, 512));
+    assert_eq!(renderer.cache_budget(), hdr_budget);
+    assert_eq!(renderer.layer_stats().targets, max_cached_512);
+    assert_eq!(renderer.layer_stats().bytes, hdr_budget);
 
-    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(10), (512, 512));
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &opacity_512(max_spare_512 + 2), (512, 512));
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (512, 512));
-    assert_eq!(renderer.layers.spare.len(), 8);
+    assert_eq!(renderer.layers.spare.len(), max_spare_512);
     let hdr_spare_bytes: u64 = renderer.layers.spare.iter().map(Renderer::target_bytes).sum();
-    assert_eq!(hdr_spare_bytes, 16 * 1024 * 1024);
+    assert_eq!(hdr_spare_bytes, hdr_spare);
 
-    // 3. Switching back to SDR drops budget to 16 MiB; promoting via secondary HDR add_format restores 32 MiB.
+    // 3. Switching back to SDR drops budget to sdr_budget; promoting via secondary HDR add_format restores hdr_budget.
     renderer.set_format(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), sdr_budget);
     renderer.add_format(&gpu.device, wgpu::TextureFormat::Rgb10a2Unorm);
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(renderer.cache_budget(), 32 * 1024 * 1024);
+    assert_eq!(renderer.cache_budget(), hdr_budget);
 
     // 4. Default budget is accurate immediately on construction and format switches before prepare().
     let mut custom = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
-    assert_eq!(custom.cache_budget(), 16 * 1024 * 1024);
-    // Explicit override equal to DEFAULT_CACHE_BUDGET (32 MiB) before first SDR prepare must stick.
+    assert_eq!(custom.cache_budget(), sdr_budget);
+    // Explicit override equal to DEFAULT_CACHE_BUDGET before first SDR prepare must stick.
     custom.set_cache_budget(DEFAULT_CACHE_BUDGET);
     custom.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
     assert_eq!(custom.cache_budget(), DEFAULT_CACHE_BUDGET);
-    // Explicit override equal to SDR default (16 MiB) must stick across SDR -> HDR switch.
+    // Explicit override equal to SDR default must stick across SDR -> HDR switch.
     let mut pinned = Renderer::new(&gpu.device, wgpu::TextureFormat::Bgra8Unorm);
     pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    pinned.set_cache_budget(16 * 1024 * 1024);
+    pinned.set_cache_budget(sdr_budget);
     pinned.set_format(&gpu.device, wgpu::TextureFormat::Rgba16Float);
-    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(pinned.cache_budget(), sdr_budget);
     pinned.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], (64, 64));
-    assert_eq!(pinned.cache_budget(), 16 * 1024 * 1024);
+    assert_eq!(pinned.cache_budget(), sdr_budget);
 }

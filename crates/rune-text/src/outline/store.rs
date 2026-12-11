@@ -26,13 +26,21 @@ static OUTLINE_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.text.outli
 #[doc(hidden)]
 pub const WIDTH: u32 = 1024;
 /// Rows the store may fill (32 MiB of texels) before it starts again.
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_ROWS: u32 = 2048;
+/// Rows the store may fill on `wasm32` (512 rows = 8 MiB of texels) before it starts again.
+#[cfg(target_arch = "wasm32")]
+const MAX_ROWS: u32 = 512;
 /// Minimum bounded growth headroom (4 rows = 64 KiB) and maximum cap (64 rows = 1 MiB)
 /// so `texels` grows logarithmically without 2× geometric over-allocation.
 const OUTLINE_GROW_ROWS: usize = 4;
 const OUTLINE_MAX_GROW_ROWS: usize = 64;
 /// Hard cap on entries in `OutlineStore::glyphs` (both outlined glyphs and cached `None` misses).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_GLYPHS: usize = 32_768;
+/// Hard cap on entries in `OutlineStore::glyphs` on `wasm32`.
+#[cfg(target_arch = "wasm32")]
+const MAX_GLYPHS: usize = 12_288;
 /// Cap on cached `None` (empty/failed) entries before pruning them in place without invalidating
 /// live GPU outline records.
 const MAX_EMPTY_GLYPHS: usize = 8_192;

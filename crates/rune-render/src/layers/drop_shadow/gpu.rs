@@ -22,7 +22,11 @@ const BLUR_BUCKET: u32 = 64;
 /// Maximum cached `R8Unorm` alpha-blur entries retained across frames.
 const MAX_CACHED_BLURS: usize = 128;
 /// Maximum total logical bytes retained in the `R8Unorm` alpha-blur cache (8 MiB).
+#[cfg(not(target_arch = "wasm32"))]
 const MAX_CACHED_BLUR_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum total logical bytes retained in the `R8Unorm` alpha-blur cache on `wasm32` (3 MiB).
+#[cfg(target_arch = "wasm32")]
+const MAX_CACHED_BLUR_BYTES: u64 = 3 * 1024 * 1024;
 /// Maximum spare `R8Unorm` textures parked for reuse.
 const MAX_SPARE_R8: usize = 64;
 /// Frames an unused cached alpha-blur entry stays warm before eviction.
