@@ -296,7 +296,7 @@ fn did_end_on_item_activates_press_and_guards_disabled_readonly_and_stale() {
     rt.frame(0.0);
 
     // 1. Holding touch then ending Large Content Viewer activates press once (no double press).
-    rt.touch(1, TouchPhase::Began, 30.0, 28.0, 0.0);
+    rt.touch(1, TouchPhase::Started, 30.0, 28.0, 0.0);
     let home_item = rt.large_content_at(30.0, 28.0).expect("home item");
     assert!(rt.activate_large_content_item(&home_item, Some((30.0, 28.0))));
     rt.touch(1, TouchPhase::Ended, 30.0, 28.0, 0.5);
