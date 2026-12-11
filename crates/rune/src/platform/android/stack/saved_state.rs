@@ -5,7 +5,8 @@
 //! and restores them before `AppSpec::setup` and the first `view` on cold restart.
 
 use crate::app::saved_state::{
-    BundleEncodeError, MAX_SAVED_STATE_BYTES, SaveOutcome, SavedBundle, encode_bundle,
+    BundleEncodeError, ENVELOPE_HEADER_LEN, MAX_KEY_BYTES, MAX_SAVED_STATE_BYTES, MAX_STACK_KEYS,
+    MAX_WINDOW_ENTRIES, SaveOutcome, SavedBundle, encode_bundle,
 };
 use crate::windows::AnyWindowSpec;
 
@@ -22,15 +23,74 @@ impl PageStack {
     /// Serializes live pages' `App::on_save_state` payloads and the current `visible_stack` keys
     /// into a single `RNSS0001` envelope capped at [`MAX_SAVED_STATE_BYTES`].
     ///
+    /// Tracks the running encoded byte total (envelope header, visible-stack framing, and each
+    /// collected entry) while iterating pages and aborts immediately once [`MAX_SAVED_STATE_BYTES`]
+    /// would be exceeded, avoiding unbounded buffer collection or invoking remaining pages' hooks.
     /// Returns `None` without panicking when nothing needs to be persisted (no app bytes and only
     /// the single root page visible) or when any page or the combined bundle exceeds the 256 KiB
     /// Binder-safe limit.
     pub(crate) fn save_state(&mut self) -> Option<Vec<u8>> {
+        let mut total_bytes = ENVELOPE_HEADER_LEN + 8;
+        let mut visible_count = 0usize;
+        for &slot in &self.visible_stack {
+            let Some(page) = self.slots.get(slot).and_then(Option::as_deref) else {
+                continue;
+            };
+            visible_count += 1;
+            let key_len = page.key().len();
+            if visible_count > MAX_STACK_KEYS || key_len == 0 || key_len > MAX_KEY_BYTES {
+                eprintln!("rune: dropping malformed Android saved-state bundle");
+                return None;
+            }
+            let Some(next_total) = total_bytes
+                .checked_add(4)
+                .and_then(|n| n.checked_add(key_len))
+            else {
+                eprintln!(
+                    "rune: dropping oversized Android saved-state bundle (exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+                );
+                return None;
+            };
+            if next_total > MAX_SAVED_STATE_BYTES {
+                eprintln!(
+                    "rune: dropping oversized Android saved-state bundle ({next_total} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+                );
+                return None;
+            }
+            total_bytes = next_total;
+        }
+
         let mut owned_entries: Vec<(String, Vec<u8>)> = Vec::new();
         for page in self.slots.iter_mut().flatten() {
             match page.save_state() {
                 SaveOutcome::Empty => {}
                 SaveOutcome::Bytes(bytes) => {
+                    let key_len = page.key().len();
+                    if owned_entries.len() >= MAX_WINDOW_ENTRIES
+                        || key_len == 0
+                        || key_len > MAX_KEY_BYTES
+                    {
+                        eprintln!("rune: dropping malformed Android saved-state bundle");
+                        return None;
+                    }
+                    let Some(next_total) = total_bytes
+                        .checked_add(4)
+                        .and_then(|n| n.checked_add(key_len))
+                        .and_then(|n| n.checked_add(4))
+                        .and_then(|n| n.checked_add(bytes.len()))
+                    else {
+                        eprintln!(
+                            "rune: dropping oversized Android saved-state bundle (exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+                        );
+                        return None;
+                    };
+                    if next_total > MAX_SAVED_STATE_BYTES {
+                        eprintln!(
+                            "rune: dropping oversized Android saved-state bundle ({next_total} bytes exceeds {MAX_SAVED_STATE_BYTES}-byte limit)",
+                        );
+                        return None;
+                    }
+                    total_bytes = next_total;
                     owned_entries.push((page.key().to_owned(), bytes));
                 }
                 SaveOutcome::Oversized(actual) => {
@@ -98,8 +158,7 @@ impl PageStack {
                 if let Some(bytes) = b.take_root_bytes()
                     && let Some(Some(root)) = self.slots.get_mut(0)
                 {
-                    let applied = root.apply_saved_state(&bytes);
-                    drop(applied);
+                    let _ = root.apply_saved_state(&bytes);
                 }
             } else {
                 for &(slot, _) in &registered {
@@ -112,8 +171,7 @@ impl PageStack {
                         && let Some(bytes) = b.take_entry(&key)
                         && let Some(Some(page)) = self.slots.get_mut(slot)
                     {
-                        let applied = page.apply_saved_state(&bytes);
-                        drop(applied);
+                        let _ = page.apply_saved_state(&bytes);
                     }
                 }
                 for (key, bytes) in std::mem::take(&mut b.entries) {
@@ -129,15 +187,13 @@ impl PageStack {
 
         for &(slot, _) in &registered {
             if let Some(Some(page)) = self.slots.get_mut(slot) {
-                let delivered = page.deliver_initial_saved_state();
-                drop(delivered);
+                let _ = page.deliver_initial_saved_state();
             }
         }
 
         self.push_visible(0);
         if !saved_visible_keys.is_empty() {
-            let opened = self.drain_opened();
-            drop(opened);
+            let _ = self.drain_opened();
             for key in &saved_visible_keys {
                 if let Some(slot) = self.find_slot_by_key(key)
                     && slot != 0
@@ -153,8 +209,7 @@ impl PageStack {
             }
         }
 
-        let pumped = self.pump();
-        drop(pumped);
+        let _ = self.pump();
     }
 
     /// Applies a saved-state bundle to an already-live stack (for example when an embedding host

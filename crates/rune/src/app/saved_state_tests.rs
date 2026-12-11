@@ -170,8 +170,7 @@ fn headless_save_and_cold_restart_restore_runs_after_init_and_before_setup_and_f
     );
 
     let mut restored = app.into_saved_state_runtime((360.0, 640.0), Env::new(false, 1.0));
-    let animating = restored.runtime_mut().frame(0.0);
-    drop(animating);
+    let _ = restored.runtime_mut().frame(0.0);
     assert_eq!(*order.borrow(), vec!["init", "restore", "setup", "view"]);
     assert_eq!(restored.save_state(), Some(saved_bytes));
 }

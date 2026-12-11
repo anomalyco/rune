@@ -2534,8 +2534,9 @@ open class RuneView @JvmOverloads constructor(
 
         /**
          * Stages saved-state bytes read from `Activity.onCreate(savedInstanceState)` so
-         * [RuneView]'s `init` block forwards them to `nativeRestoreState` right before
-         * `nativeInit` on cold restarts (and discards them on configuration-change reattach).
+         * [RuneView]'s `init` block attempts `nativeReattach` first, discards the staged bytes
+         * only when reattach succeeds, and otherwise forwards them to `nativeRestoreState` right
+         * before `nativeInit` (covering both cold restarts and failed reattach).
          */
         @JvmStatic
         fun stageSavedState(bytes: ByteArray?) {

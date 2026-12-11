@@ -51,8 +51,6 @@ fn page_stack_save_and_cold_restart_restores_app_state_and_visible_stack_before_
 
     // 1. Live session: user opens pre-registered `"settings"` page and mutates state on both pages.
     let mut live = make_stack();
-    let settings_handle_slot = Rc::new(RefCell::new(None));
-    let open_slot = Rc::clone(&settings_handle_slot);
 
     let mut main_app = App::new(AppSpec::new(
         "Main",
@@ -95,14 +93,13 @@ fn page_stack_save_and_cold_restart_restores_app_state_and_visible_stack_before_
     )
     .options(WindowOptions::default().visible(false))
     .on_save_state(|s| s.option.as_bytes().to_vec());
-    let settings_handle = main_app.window(settings_spec);
-    *open_slot.borrow_mut() = Some(settings_handle.clone());
+    let (_settings_app, settings_win) = main_app.window(settings_spec);
 
     live.set_initial(vec![WindowSpec::from_app("main", main_app).into()]);
     assert_eq!(live.visible_keys(), vec!["main"]);
     assert!(live.tap_top("go_settings"));
 
-    settings_handle.show();
+    settings_win.show();
     let pumped = live.pump();
     assert!(pumped);
     assert_eq!(live.visible_keys(), vec!["main", "settings"]);
@@ -205,8 +202,7 @@ fn page_stack_save_and_cold_restart_restores_app_state_and_visible_stack_before_
     assert_eq!(restarted.visible_keys(), vec!["main", "settings"]);
     assert_eq!(restarted.top_key(), Some("settings"));
 
-    let animating = restarted.step_top_frame(0.0);
-    drop(animating);
+    let _ = restarted.step_top_frame(0.0);
     assert_eq!(*root_order.borrow(), vec!["init", "restore", "setup"]);
     assert_eq!(*settings_order.borrow(), vec!["init", "restore", "setup", "view"]);
     restarted.shutdown();
@@ -281,8 +277,7 @@ fn dynamic_page_opened_during_restore_receives_buffered_saved_bytes_before_frame
         bundle,
     );
     assert_eq!(restarted.visible_keys(), vec!["main", "detail"]);
-    let animating = restarted.step_top_frame(0.0);
-    drop(animating);
+    let _ = restarted.step_top_frame(0.0);
     assert_eq!(*detail_seen.borrow(), "item-42");
     restarted.shutdown();
     clear_thread_opened();
@@ -333,6 +328,85 @@ fn page_stack_rejects_oversized_save_and_treats_empty_state_as_no_op() {
 }
 
 #[test]
+fn page_stack_save_aborts_early_once_aggregate_cap_is_exceeded() {
+    clear_thread_opened();
+    clear_pending();
+
+    // 1. Three pages where page 1 + page 2 exceed 256 KiB -> page 3's save hook is never invoked.
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let third_calls = Arc::new(AtomicUsize::new(0));
+    let first_cb = Arc::clone(&first_calls);
+    let second_cb = Arc::clone(&second_calls);
+    let third_cb = Arc::clone(&third_calls);
+
+    let mut stack = make_stack();
+    let mut root = App::new(AppSpec::new("Root", (360.0, 800.0), || (), |_, _| el()))
+        .on_save_state(move |_| {
+            first_cb.fetch_add(1, Ordering::Relaxed);
+            vec![0x11; 150 * 1024]
+        });
+    let second = WindowSpec::new(
+        "second",
+        AppSpec::new("Second", (360.0, 800.0), || (), |_, _| el()),
+    )
+    .on_save_state(move |_| {
+        second_cb.fetch_add(1, Ordering::Relaxed);
+        vec![0x22; 150 * 1024]
+    });
+    let third = WindowSpec::new(
+        "third",
+        AppSpec::new("Third", (360.0, 800.0), || (), |_, _| el()),
+    )
+    .on_save_state(move |_| {
+        third_cb.fetch_add(1, Ordering::Relaxed);
+        vec![0x33; 16 * 1024]
+    });
+    let h2 = root.window(second);
+    let h3 = root.window(third);
+    drop((h2, h3));
+
+    stack.set_initial(vec![WindowSpec::from_app("main", root).into()]);
+    assert_eq!(stack.save_state(), None);
+    assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(second_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        third_calls.load(Ordering::Relaxed),
+        0,
+        "collection must abort as soon as the running total exceeds MAX_SAVED_STATE_BYTES",
+    );
+    stack.shutdown();
+
+    // 2. Single page returning exact MAX_SAVED_STATE_BYTES exceeds cap once envelope framing is
+    //    counted -> aborts immediately without invoking later pages' save hooks.
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let later_cb = Arc::clone(&later_calls);
+
+    let mut boundary_stack = make_stack();
+    let mut boundary_root = App::new(AppSpec::new("Root", (360.0, 800.0), || (), |_, _| el()))
+        .on_save_state(|_| vec![0x44; MAX_SAVED_STATE_BYTES]);
+    let boundary_second = WindowSpec::new(
+        "second",
+        AppSpec::new("Second", (360.0, 800.0), || (), |_, _| el()),
+    )
+    .on_save_state(move |_| {
+        later_cb.fetch_add(1, Ordering::Relaxed);
+        b"should-not-run".to_vec()
+    });
+    let h = boundary_root.window(boundary_second);
+    drop(h);
+
+    boundary_stack.set_initial(vec![WindowSpec::from_app("main", boundary_root).into()]);
+    assert_eq!(boundary_stack.save_state(), None);
+    assert_eq!(
+        later_calls.load(Ordering::Relaxed),
+        0,
+        "envelope framing overhead must trigger early abort before later pages serialize",
+    );
+    boundary_stack.shutdown();
+}
+
+#[test]
 fn late_apply_saved_bundle_delivers_to_live_page_stack() {
     clear_thread_opened();
     clear_pending();
@@ -364,14 +438,12 @@ fn late_apply_saved_bundle_delivers_to_live_page_stack() {
 
     let mut stack = make_stack();
     stack.set_initial(vec![WindowSpec::from_app("main", main_app).into()]);
-    let animating = stack.step_top_frame(0.0);
-    drop(animating);
+    let _ = stack.step_top_frame(0.0);
     assert_eq!(*seen.borrow(), "");
 
     let raw_bundle = decode_bundle(b"late-restored").expect("raw bytes decode");
     assert!(stack.apply_saved_bundle(raw_bundle));
-    let animating2 = stack.step_top_frame(0.0);
-    drop(animating2);
+    let _ = stack.step_top_frame(0.0);
     assert_eq!(*seen.borrow(), "late-restored");
     stack.shutdown();
 }
@@ -384,11 +456,12 @@ fn kotlin_and_jni_bridge_wire_saved_state_with_cap_and_config_change_guard() {
     let host_jni_src = include_str!("host/jni.rs");
     let host_saved_src = include_str!("host/saved_state.rs");
 
-    // RuneActivity stages savedInstanceState only on cold start (hostToken == 0L) BEFORE
-    // constructing RuneView, and writes capped bytes in onSaveInstanceState.
+    // RuneActivity stages savedInstanceState unconditionally BEFORE constructing RuneView so a
+    // failed nativeReattach still falls back to the Bundle, and writes capped bytes in
+    // onSaveInstanceState.
     let stage_pos = activity_src
-        .find("RuneView.stageSavedState(")
-        .expect("RuneActivity must stage savedInstanceState");
+        .find("RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))")
+        .expect("RuneActivity must stage savedInstanceState without pre-discarding on hostToken");
     let view_ctor_pos = activity_src
         .find("runeView = RuneView(this, nativeLibraryName(), hostToken)")
         .expect("RuneActivity constructs RuneView");
@@ -397,22 +470,29 @@ fn kotlin_and_jni_bridge_wire_saved_state_with_cap_and_config_change_guard() {
         "RuneView.stageSavedState must run before RuneView construction",
     );
     assert!(
-        activity_src.contains("if (hostToken == 0L) savedInstanceState?.getByteArray(KEY_SAVED_STATE) else null")
-            && activity_src.contains("override fun onSaveInstanceState(outState: Bundle)")
+        !activity_src.contains("if (hostToken == 0L) savedInstanceState?.getByteArray(KEY_SAVED_STATE) else null"),
+        "RuneActivity must not discard savedInstanceState before nativeReattach is attempted",
+    );
+    assert!(
+        activity_src.contains("override fun onSaveInstanceState(outState: Bundle)")
             && activity_src.contains("runeView.saveInstanceState()")
             && activity_src.contains("bytes.size <= RuneView.MAX_SAVED_STATE_BYTES")
             && activity_src.contains("outState.putByteArray(KEY_SAVED_STATE, bytes)")
             && activity_src.contains("const val KEY_SAVED_STATE: String = \"dev.rune.saved_state\""),
-        "RuneActivity must wire onSaveInstanceState and cold-start savedInstanceState restoration with size cap",
+        "RuneActivity must wire onSaveInstanceState and savedInstanceState restoration with size cap",
     );
 
-    // RuneView delivers nativeRestoreState BEFORE nativeInit on cold start, skips restore on
-    // nativeReattach (config change), enforces MAX_SAVED_STATE_BYTES, and declares both JNI fns.
+    // RuneView attempts nativeReattach first, discarding pendingSavedState only when reattach
+    // succeeds, and delivers nativeRestoreState BEFORE nativeInit on cold start or failed
+    // reattach; it also enforces MAX_SAVED_STATE_BYTES and declares both JNI fns.
     let init_start = view_src.find("init {").expect("RuneView init block");
     let init_end = view_src[init_start..]
         .find("override fun onAttachedToWindow()")
         .expect("RuneView onAttachedToWindow");
     let init_body = &view_src[init_start..init_start + init_end];
+    let reattach_pos = init_body
+        .find("if (retainedHostToken != 0L && nativeReattach(retainedHostToken))")
+        .expect("nativeReattach guard in RuneView.init");
     let restore_pos = init_body
         .find("nativeRestoreState(")
         .expect("nativeRestoreState in RuneView.init");
@@ -420,8 +500,8 @@ fn kotlin_and_jni_bridge_wire_saved_state_with_cap_and_config_change_guard() {
         .find("nativeInit(initialLocales)")
         .expect("nativeInit in RuneView.init");
     assert!(
-        restore_pos < native_init_pos,
-        "nativeRestoreState must run before nativeInit in RuneView.init",
+        reattach_pos < restore_pos && restore_pos < native_init_pos,
+        "RuneView.init must attempt nativeReattach before falling back to nativeRestoreState and nativeInit",
     );
     assert!(
         view_src.contains("const val MAX_SAVED_STATE_BYTES: Int = 256 * 1024")

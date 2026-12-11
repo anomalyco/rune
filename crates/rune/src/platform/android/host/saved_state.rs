@@ -183,12 +183,10 @@ unsafe extern "system" fn native_restore_state(
                 host.stack.apply_saved_bundle(bundle)
             });
             if changed {
-                let handled = dispatch(env, this, Event::Wake, ptr::null_mut());
-                drop(handled);
+                let _ = dispatch(env, this, Event::Wake, ptr::null_mut());
             }
         } else {
-            let staged = stage_pending_bytes(Some(&raw));
-            drop(staged);
+            let _ = stage_pending_bytes(Some(&raw));
         }
     })
 }

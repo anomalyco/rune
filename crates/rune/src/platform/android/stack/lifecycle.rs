@@ -39,8 +39,7 @@ impl PageStack {
         page.connect_shared(self.waker.clone());
         if let Some(bytes) = self.pending_saved_states.remove(page.key()) {
             page.clear_staged_initial_saved_state();
-            let applied = page.apply_saved_state(&bytes);
-            drop(applied);
+            let _ = page.apply_saved_state(&bytes);
         }
         self.slots.push(Some(page));
         Some((slot, start_visible))

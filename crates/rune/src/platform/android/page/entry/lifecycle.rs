@@ -150,8 +150,7 @@ impl<S: 'static> TypedPage<S> {
             return;
         }
         if !self.saved_state_delivered {
-            let delivered = self.deliver_initial_saved_state_inner();
-            drop(delivered);
+            let _ = self.deliver_initial_saved_state_inner();
         }
         let Some(pending) = self.pending.take() else {
             return;

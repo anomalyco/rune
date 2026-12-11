@@ -100,9 +100,7 @@ open class RuneActivity : Activity() {
         val retained = takeRetainedInstance()
         val hostToken = retained?.hostToken ?: 0L
         pendingPickRequestId = retained?.pendingPickRequestId
-        RuneView.stageSavedState(
-            if (hostToken == 0L) savedInstanceState?.getByteArray(KEY_SAVED_STATE) else null,
-        )
+        RuneView.stageSavedState(savedInstanceState?.getByteArray(KEY_SAVED_STATE))
         runeView = RuneView(this, nativeLibraryName(), hostToken)
         runeView.autoRegisterMemoryCallbacks = false
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
