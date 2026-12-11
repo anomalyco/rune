@@ -1,0 +1,1 @@
+- `rune-kit` Markdown: `Markdown::table_plan` lets a document build just the visible header and rows of a large table, with shared column widths and row-height estimates. Text measurement reuses intrinsic widths, and resizing can reuse released line-layout buffers while the previous frame is still on screen.

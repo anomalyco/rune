@@ -34,7 +34,9 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
         let share = rem_avail / rem_count as f32;
         let (mut min_excess, mut max_excess) = (0.0f32, 0.0f32);
         for j in 0..n {
-            if frozen[j] { continue; }
+            if frozen[j] {
+                continue;
+            }
             let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
             if share < lo {
                 min_excess += lo - share;
@@ -45,7 +47,9 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
         let net = min_excess - max_excess;
         let mut changed = false;
         for j in 0..n {
-            if frozen[j] { continue; }
+            if frozen[j] {
+                continue;
+            }
             let (lo, hi) = (fit[j].min(natural[j]), natural[j]);
             let freeze = if net > 0.0 {
                 (share < lo).then_some(lo)
@@ -78,7 +82,13 @@ pub(in crate::markdown) fn widest_first_widths(natural: &[f32], fit: &[f32], ava
 /// proportion to their widest content when it all fits (`full`, a `width: 100%` table) or at
 /// it (an auto-width one); between their narrowest and widest, by `shrink`, when only the
 /// narrowest fits; and at their narrowest otherwise, overflowing.
-pub(in crate::markdown) fn auto_layout(natural: &[f32], fit: &[f32], avail: f32, full: bool, shrink: TableShrink) -> Vec<f32> {
+pub(in crate::markdown) fn auto_layout(
+    natural: &[f32],
+    fit: &[f32],
+    avail: f32,
+    full: bool,
+    shrink: TableShrink,
+) -> Vec<f32> {
     let (widest, narrowest): (f32, f32) = (natural.iter().sum(), fit.iter().sum());
     if widest <= avail {
         let k = if full && widest > 0.0 { avail / widest } else { 1.0 };
@@ -206,14 +216,15 @@ impl Renderer<'_> {
         };
         // Measure each row once per 128-bit `(cells, font)` key; adding or editing a row reuses
         // the cached widths of every unchanged row.
-        let measure_row = |cells: &[Inline], maps: &[SpanMap], rkey: (u64, u64), font: TextStyle, kind: InlineBlockKind, color: Color| -> Rc<RowWidths> {
+        let measure_row = |cells: &[Inline],
+                           maps: &[SpanMap],
+                           rkey: (u64, u64),
+                           font: TextStyle,
+                           kind: InlineBlockKind,
+                           color: Color|
+         -> Rc<RowWidths> {
             let hit = if can_cache {
-                caches
-                    .borrow_mut()
-                    .row_widths
-                    .get(&rkey)
-                    .cloned()
-                    .filter(|h| h.natural.len() == n && h.fit.len() == n)
+                caches.borrow_mut().row_widths.get(&rkey).cloned().filter(|h| h.natural.len() == n && h.fit.len() == n)
             } else {
                 None
             };
@@ -228,7 +239,8 @@ impl Renderer<'_> {
                 let resolved = self.resolve_links(inl);
                 let shortcuts = self.shortcut_hits(&resolved);
                 let link_pills = self.resolve_link_pills(&resolved);
-                let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
+                let (mut spans, span_styles) =
+                    self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
                 let images = maps.get(j).map_or(&[][..], |m| &*m.1);
                 let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
                 if inl.text.is_empty() && decor.as_ref().is_none_or(|d| d.boxes.is_empty()) {
@@ -244,17 +256,30 @@ impl Renderer<'_> {
                 } else if span_styles.is_empty() {
                     rune::text::content_widths(&inl.text, &spans, font)
                 } else {
-                    rune::text::content_widths_styled(&inl.text, &spans, &span_styles, font, rune::text::RichLayoutOptions::default())
+                    rune::text::content_widths_styled(
+                        &inl.text,
+                        &spans,
+                        &span_styles,
+                        font,
+                        rune::text::RichLayoutOptions::default(),
+                    )
                 };
                 let (min, max) = self.emoji_content_widths(inl, font, raw_widths);
                 let (min, max) = self.shortcut_content_widths(&resolved, &spans, &shortcuts, font, (min, max));
-                let (min, max) = self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
+                let (min, max) =
+                    self.inline_decorations_content_widths(&resolved, &spans, decor.as_ref(), font, (min, max));
                 let (min, max) = self.link_pill_content_widths(&resolved, &spans, &link_pills, font, (min, max));
                 // Closed code spans keep their non-hanging `CLOSE` padding in `inl.text`, so
                 // `content_widths` already counts it; only a streaming open code span whose
                 // closing pad was dropped by `stream::drop_closing_pad` still needs it added.
                 let in_link = |a: usize, b: usize| resolved.links.iter().any(|l| l.0 <= a && b <= l.1);
-                let open_end = resolved.spans.iter().any(|c| { let (a, b) = (c.0 as usize, c.1 as usize); c.2 == Style::Code && b >= resolved.text.len() && !in_link(a, b) && !shortcuts.iter().any(|h| h.code_range == (a..b)) });
+                let open_end = resolved.spans.iter().any(|c| {
+                    let (a, b) = (c.0 as usize, c.1 as usize);
+                    c.2 == Style::Code
+                        && b >= resolved.text.len()
+                        && !in_link(a, b)
+                        && !shortcuts.iter().any(|h| h.code_range == (a..b))
+                });
                 let pad = if open_end { self.s.inline_code_pad } else { 0.0 };
                 natural[j] = max + pad + 0.01;
                 fit[j] = min + pad + 0.01;
@@ -284,12 +309,10 @@ impl Renderer<'_> {
             let min = fit.iter().map(|w| w.min(cap)).collect::<Vec<_>>();
             (natural, min, fit)
         }
-        let (head_natural, head_min, head_fit) = fold_rows(
-            n,
-            cap,
-            std::iter::once((head_rkey, t.head.as_slice(), head_maps)),
-            |rkey, cells, maps| measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text),
-        );
+        let (head_natural, head_min, head_fit) =
+            fold_rows(n, cap, std::iter::once((head_rkey, t.head.as_slice(), head_maps)), |rkey, cells, maps| {
+                measure_row(cells, maps, rkey, head, InlineBlockKind::TableHeader, self.s.table_head_text)
+            });
         let (body_natural, body_min, body_fit) = fold_rows(
             n,
             cap,
@@ -309,10 +332,71 @@ impl Renderer<'_> {
                 })
                 .collect()
         };
-        let cols = Rc::new(Columns { natural: padded(&head_natural, &body_natural), min: padded(&head_min, &body_min), fit: padded(&head_fit, &body_fit) });
+        let cols = Rc::new(Columns {
+            natural: padded(&head_natural, &body_natural),
+            min: padded(&head_min, &body_min),
+            fit: padded(&head_fit, &body_fit),
+        });
         if can_cache {
             caches.borrow_mut().widths.insert(key, cols.clone(), 12 * n + 64);
         }
         cols
+    }
+}
+pub(super) struct Geometry {
+    pub(super) cols: Rc<Columns>,
+    pub(super) total: f32,
+    pub(super) center: bool,
+    pub(super) ring: Option<Color>,
+    pub(super) fill: Option<Color>,
+    pub(super) inset: f32,
+    pub(super) fixed: Option<(Vec<f32>, bool)>,
+    pub(super) dir: Option<rune::Direction>,
+}
+
+impl Geometry {
+    pub(super) fn widths(&self) -> Option<&[f32]> {
+        self.fixed.as_ref().map(|(w, _)| w.as_slice())
+    }
+}
+
+impl Renderer<'_> {
+    pub(super) fn table_geometry(&self, data: Rows<'_>, top_level: bool) -> Geometry {
+        let Rows { t, pre, head_maps, row_maps } = data;
+        let s = self.s;
+        // Only a top-level table under a prose measure centres and breaks out; one in a quote or
+        // list stays flush at its indent, inside the measure that caps its container.
+        let center = top_level && s.prose_center && s.prose_width.is_some();
+        let n = t.align.len().max(t.head.len()).max(1);
+        let cols = self.columns(t, pre, head_maps, row_maps, n);
+        let total: f32 = cols.natural.iter().sum();
+        // Without an outline the corners stay square, so the rules run the full width, and no
+        // border inset moves the cells off the text around the table. Either way columns too
+        // wide to fit stop at the frame.
+        let (ring, fill, inset) = match (s.table_frame, s.table_outline) {
+            (Some(f), _) => (Some(f.ring), Some(f.fill), f.pad.max(0.5)),
+            (None, Some(outline)) => (Some(outline), None, 0.5),
+            (None, None) => (None, None, 0.0),
+        };
+        // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
+        // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
+        // inside it scrolls.
+        let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
+            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
+            let text = (col_w - self.flow.get().inset).max(0.0);
+            // Centred in a wider column, a table that fits the prose measure keeps that measure so
+            // it lines up with the text above and below; one wider than it widens toward the
+            // column and breaks out evenly on both sides before it has to scroll.
+            let target = match s.prose_width.filter(|_| center) {
+                Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
+                None => text,
+            };
+            let avail = (target - 2.0 * inset).max(0.0);
+            let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
+            let over = widths.iter().sum::<f32>() > avail + 0.5;
+            (widths, over)
+        });
+
+        Geometry { cols, total, center, ring, fill, inset, fixed, dir: bidi::table_dir(t) }
     }
 }

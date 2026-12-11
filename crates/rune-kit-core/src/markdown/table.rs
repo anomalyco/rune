@@ -1,18 +1,45 @@
 //! GFM tables: columns sized from their content with [`rune::text::measure`], then shared out by
 //! flex growth so every row's cells line up without a grid.
 
-use super::*;
 use super::style::{TableBody, TableFrame};
+use super::*;
 
 #[cfg(test)]
 mod card_tests;
+mod document;
 mod measure;
 #[cfg(test)]
 mod motion_tests;
+mod plan;
+#[cfg(test)]
+mod plan_tests;
+mod rows;
+use measure::Geometry;
 pub(super) use measure::auto_layout;
 #[cfg(test)]
 pub(super) use measure::widest_first_widths;
-use measure::Columns;
+pub use plan::TablePlan;
+use rows::Rows;
+
+/// A GFM table. Rows may have fewer cells than there are columns.
+///
+/// **Tables** size each column to its content. A table that doesn't fit shrinks its columns in
+/// proportion to their content (wrapping cell text), down to each column's longest word capped at
+/// [`MarkdownStyle::table_min_column`]; past that it clips. While a stream is inside a table (the
+/// last row has no newline yet and [`Markdown::streaming`] is on), the row still arriving doesn't
+/// widen columns, so columns move at most once per finished row. Otherwise the text is taken as
+/// whole, and a table ending it sizes to every row. A trailing `| a | b |` line is already drawn
+/// as the header it is about to become; while streaming, a trailing `| a` line that can't be one
+/// yet draws nothing until it is a table or the next line shows it isn't.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Table {
+    /// One per column: `:--` and none are `Start`, `:-:` is `Center`, `--:` is `End`.
+    pub align: Vec<Align>,
+    pub head: Vec<Inline>,
+    pub rows: Vec<Vec<Inline>>,
+    /// The source ends inside the last row (or the header), so it may still grow.
+    pub open: bool,
+}
 
 /// A setter's points: zero when negative, NaN or infinite, so a width never goes non-finite.
 pub(super) fn pts(x: f32) -> f32 {
@@ -41,19 +68,11 @@ const WIDEST_FIRST_CELL_GROW: f32 = 1_048_576.0;
 const COL_SPRING: rune::Spring = rune::Spring::new(0.20, 0.0);
 
 fn col_motion(e: El, live_cols: bool) -> El {
-    if live_cols {
-        e.animate_layout().animated_changes().frame_motion(COL_SPRING)
-    } else {
-        e
-    }
+    if live_cols { e.animate_layout().animated_changes().frame_motion(COL_SPRING) } else { e }
 }
 
 fn table_root_motion(e: El, live_cols: bool) -> El {
-    if live_cols {
-        col_motion(e, true).instant_entrances()
-    } else {
-        e
-    }
+    if live_cols { col_motion(e, true).instant_entrances() } else { e }
 }
 
 /// `features` with tabular figures on, interned so the result is `'static` like a
@@ -253,7 +272,10 @@ impl MarkdownStyle {
 
 impl Renderer<'_> {
     pub(super) fn head_font(&self) -> TextStyle {
-        self.cell_font(TextStyle { weight: self.s.table_head_weight.unwrap_or(self.s.strong_weight), ..self.s.table_font.unwrap_or(self.s.body) })
+        self.cell_font(TextStyle {
+            weight: self.s.table_head_weight.unwrap_or(self.s.strong_weight),
+            ..self.s.table_font.unwrap_or(self.s.body)
+        })
     }
 
     pub(super) fn body_font(&self) -> TextStyle {
@@ -291,48 +313,28 @@ impl Renderer<'_> {
         }
     }
 
-    pub(super) fn table(&self, t: &Table, pre: Option<&super::memo::PreTable>, head_maps: &[SpanMap], row_maps: &[Vec<SpanMap>], top_level: bool) -> El {
+    pub(super) fn table(
+        &self,
+        t: &Table,
+        pre: Option<&super::memo::PreTable>,
+        head_maps: &[SpanMap],
+        row_maps: &[Vec<SpanMap>],
+        top_level: bool,
+    ) -> El {
         let s = &self.s;
-        // Only a top-level table under a prose measure centres and breaks out; one in a quote or
-        // list stays flush at its indent, inside the measure that caps its container.
-        let center = top_level && s.prose_center && s.prose_width.is_some();
-        let n = t.align.len().max(t.head.len()).max(1);
-        let cols = self.columns(t, pre, head_maps, row_maps, n);
-        let total: f32 = cols.natural.iter().sum();
-        // Without an outline the corners stay square, so the rules run the full width, and no
-        // border inset moves the cells off the text around the table. Either way columns too
-        // wide to fit stop at the frame.
-        let (ring, fill, inset) = match (s.table_frame, s.table_outline) {
-            (Some(f), _) => (Some(f.ring), Some(f.fill), f.pad.max(0.5)),
-            (None, Some(outline)) => (Some(outline), None, 0.5),
-            (None, None) => (None, None, 0.0),
-        };
+        let data = Rows { t, pre, head_maps, row_maps };
+        let geom = self.table_geometry(data, top_level);
+        let Geometry { ring, fill, inset, center, total, ref fixed, .. } = geom;
         // A frame's ring is `box-shadow: inset 0 0 0 0.5px`, which keeps its fractional width;
         // an outline is a border, which snaps to whole device pixels.
         let framed = s.table_frame.is_some();
-        let ringed = |e: El, c: Color| if framed {
-            e.box_shadow(rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() })
-        } else {
-            e.border(0.5, c)
+        let ringed = |e: El, c: Color| {
+            if framed {
+                e.box_shadow(rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() })
+            } else {
+                e.border(0.5, c)
+            }
         };
-        // Sized exactly in the known text width, the rows scroll inside a frame that stays put,
-        // as a web page's `overflow-x: auto` wrapper keeps its fill and ring while the table
-        // inside it scrolls.
-        let fixed = s.text_width.filter(|_| self.scroll_wide).map(|w| {
-            let col_w = if top_level { w } else { s.prose_width.map_or(w, |pw| pw.min(w)) };
-            let text = (col_w - self.flow.get().inset).max(0.0);
-            // Centred in a wider column, a table that fits the prose measure keeps that measure so
-            // it lines up with the text above and below; one wider than it widens toward the
-            // column and breaks out evenly on both sides before it has to scroll.
-            let target = match s.prose_width.filter(|_| center) {
-                Some(pw) => (total + 2.0 * inset).clamp(pw.min(text), text),
-                None => text,
-            };
-            let avail = (target - 2.0 * inset).max(0.0);
-            let widths = auto_layout(&cols.natural, &cols.fit, avail, s.table_full_width, s.table_shrink);
-            let over = widths.iter().sum::<f32>() > avail + 0.5;
-            (widths, over)
-        });
         let stationary_body = fixed.is_some() && s.table_body.is_some();
         let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full();
         if !stationary_body {
@@ -364,27 +366,6 @@ impl Renderer<'_> {
                 None => frame = frame.growth_card(0.0, 38.0),
             }
         }
-        let widths = fixed.as_ref().map(|(w, _)| w.as_slice());
-        let table_dir = super::bidi::table_dir(t);
-        let head_font = self.head_font();
-        let body_font = self.body_font();
-        let head_pad = self.head_pad();
-        let build_head = || self.table_row(&t.head, head_maps, t, &cols, widths, head_font, s.table_head_text, head_pad, "columnheader").key("th");
-        let rule = |key: String| col_motion(el().key(key).w_full().h(0.5).fill(s.table_rule).a11y_hidden(), live_cols);
-        let row_at = |i: usize, cells: &[Inline]| {
-            let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
-            let r = self.table_row(cells, rmap, t, &cols, widths, body_font, s.text, s.table_pad, "cell").key(format!("r{i}"));
-            match s.table_row_hover {
-                Some(c) => {
-                    let r = r.hover(c);
-                    match s.hover_motion {
-                        Some((enter, exit)) => r.token_hover_motion(enter, exit),
-                        None => r,
-                    }
-                }
-                None => r,
-            }
-        };
         let round = ring.is_some() || fill.is_some();
         let mut viewport_corners = if round { [6.0; 4] } else { [0.0; 4] };
         if let Some(body) = &s.table_body {
@@ -399,37 +380,13 @@ impl Renderer<'_> {
             // The header's overflow stops at the frame's rounded top corners (handled by the
             // stationary viewport when `fixed` is set).
             let r = if round { (6.0 - inset).max(0.0) } else { 0.0 };
-            let clip_head = round && !stationary_body;
-            let head_extra = hash_of((1u8, clip_head, r.to_bits(), live_cols));
-            let style_head = |h: El| if clip_head { h.clip_corners([r, r, 0.0, 0.0]) } else { h.clip_soft(0.0) };
-            let head = self.memoized_table_row(
-                true,
-                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
-                style_head,
-                build_head,
-            );
-            frame = frame.child(head);
+            frame = frame.child(data.head(self, &geom));
             let bot_r = if t.rows.is_empty() { r } else { body.radius };
             viewport_corners = [r, r, bot_r, bot_r];
             if !t.rows.is_empty() {
                 let mut rows = col().key("tbc").w_full().clip_rounded(body.radius);
-                for (i, cells) in t.rows.iter().enumerate() {
-                    // `tbody tr:not(:last-child) td { border-bottom: 0.5px }`: a border that
-                    // takes a whole device pixel of the row, as Chromium lays it out.
-                    let bordered = i + 1 < t.rows.len();
-                    let settled = !self.streaming || !t.open || bordered;
-                    let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
-                    let rpre = pre.and_then(|p| p.rows.get(i));
-                    let rkey = format!("r{i}");
-                    let extra = hash_of((2u8, bordered, live_cols));
-                    let style_row = |row: El| if bordered { row.border_sides([0.0, 0.0, 0.5, 0.0], s.table_rule).border_layout() } else { row };
-                    let row = self.memoized_table_row(
-                        settled,
-                        || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
-                        style_row,
-                        || row_at(i, cells),
-                    );
-                    rows = rows.child(row);
+                for i in 0..t.rows.len() {
+                    rows = rows.child(data.body(self, &geom, i));
                 }
                 let rows = if live_cols { col_motion(rows, true).growth_card(inset, 0.0) } else { rows };
                 if fixed.is_some() {
@@ -460,46 +417,15 @@ impl Renderer<'_> {
                 (None, true) => {}
                 (None, false) => frame = frame.clip_soft(0.0),
             }
-            // The header's square fill would paint over the outline where it curves in at the
-            // frame's corners, so it rounds by the radius left inside the inset.
-            let r = (6.0 - inset).max(0.0);
-            let b = if t.rows.is_empty() { r } else { 0.0 };
-            let head_extra = hash_of((3u8, ring.is_some(), r.to_bits(), b.to_bits(), live_cols));
-            let style_head = |h: El| {
-                let h = h.fill(s.table_head_fill);
-                if ring.is_some() { h.clip_corners([r, r, b, b]) } else { h }
-            };
-            let head = self.memoized_table_row(
-                true,
-                || self.settled_table_row_digest(&t.head, pre.map(|p| &p.head), head_maps, &t.align, table_dir, &cols.natural, &cols.min, widths, head_font, s.table_head_text, head_pad, "columnheader", "th", head_extra),
-                style_head,
-                build_head,
-            );
-            frame = frame.child(head);
-            for (i, cells) in t.rows.iter().enumerate() {
-                let sep = rule(format!("s{i}"));
-                let sep = match s.table_head_rule { Some(c) if i == 0 => sep.fill(c), _ => sep };
-                let settled = !self.streaming || !t.open || i + 1 < t.rows.len();
-                let rmap = row_maps.get(i).map_or(&[][..], Vec::as_slice);
-                let rpre = pre.and_then(|p| p.rows.get(i));
-                let rkey = format!("r{i}");
-                let round_bottom = ring.is_some() && s.table_row_hover.is_some() && i + 1 == t.rows.len();
-                let extra = if round_bottom { hash_of((4u8, true, r.to_bits(), live_cols)) } else { hash_of((4u8, false, live_cols)) };
-                let style_row = |row: El| if round_bottom { row.clip_corners([0.0, 0.0, r, r]) } else { row };
-                let row = self.memoized_table_row(
-                    settled,
-                    || self.settled_table_row_digest(cells, rpre, rmap, &t.align, table_dir, &cols.natural, &cols.min, widths, body_font, s.text, s.table_pad, "cell", &rkey, extra),
-                    style_row,
-                    || row_at(i, cells),
-                );
-                frame = frame.child(sep).child(row);
+            frame = frame.child(data.head(self, &geom));
+            for i in 0..t.rows.len() {
+                frame = frame.child(self.table_rule(Some(i), false)).child(data.body(self, &geom, i));
             }
             if ring.is_none() {
-                let end = rule("s-end".into());
-                frame = frame.child(match s.table_head_rule { Some(c) if t.rows.is_empty() => end.fill(c), _ => end });
+                frame = frame.child(self.table_rule(None, t.rows.is_empty()));
             }
         }
-        if let Some((widths, over)) = fixed {
+        if let Some((widths, over)) = geom.fixed {
             let total: f32 = widths.iter().sum();
             let card = total + 2.0 * inset;
             let rows_w = if stationary_body { total } else { card };
@@ -568,16 +494,29 @@ impl Renderer<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn table_row(&self, cells: &[Inline], maps: &[SpanMap], t: &Table, cols: &Columns, widths: Option<&[f32]>, font: TextStyle, color: Color, [pad_x, pad_y]: [f32; 2], cell_role: &'static str) -> El {
+    fn table_row(
+        &self,
+        cells: &[Inline],
+        maps: &[SpanMap],
+        t: &Table,
+        geom: &Geometry,
+        font: TextStyle,
+        color: Color,
+        [pad_x, pad_y]: [f32; 2],
+        cell_role: &'static str,
+    ) -> El {
         let empty = Inline::default();
-        let total: f32 = cols.natural.iter().sum();
+        let (cols, widths, total) = (&geom.cols, geom.widths(), geom.total);
         let live_cols = self.has_streaming_motion();
         let mut r = col_motion(row().role("row").w_full(), live_cols);
-        let table_dir = super::bidi::table_dir(t);
+        let table_dir = geom.dir;
         let widest_first = widths.is_none() && !self.scroll_wide && self.s.table_shrink == TableShrink::WidestFirst;
         let full = self.s.table_full_width && total > 0.0;
         let with_col_rule = |e: El, c: Option<Color>| match c {
-            Some(c) => e.child(col_motion(el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(), live_cols)),
+            Some(c) => e.child(col_motion(
+                el().key("rule").pin(Some(0.0), Some(0.0), None, Some(0.0)).w(0.5).fill(c).a11y_hidden(),
+                live_cols,
+            )),
             None => e,
         };
         for (j, (natural, min)) in cols.natural.iter().zip(&cols.min).enumerate() {
@@ -596,17 +535,16 @@ impl Renderer<'_> {
             let link_pills = self.resolve_link_pills(&resolved);
             let mut highlights = self.text_highlights_ranked(&inl.text, maps.get(j));
             let (mut spans, span_styles) = self.spans_resolved_with_shortcuts(&resolved, &shortcuts, &link_pills, font);
-            let kind = if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
+            let kind =
+                if cell_role == "columnheader" { InlineBlockKind::TableHeader } else { InlineBlockKind::TableCell };
             let images = maps.get(j).map_or(&[][..], |m| &*m.1);
             let mut decor = self.inline_decorations(kind, &resolved, images, &shortcuts, font, color);
             if let Some(d) = &mut decor {
                 spans.append(&mut d.spans);
                 highlights.extend(d.highlights.drain(..).map(|th| (th, 0u8)));
             }
-            let min_col_w = widths
-                .and_then(|w| w.get(j))
-                .copied()
-                .unwrap_or(if self.scroll_wide { *natural } else { *min });
+            let min_col_w =
+                widths.and_then(|w| w.get(j)).copied().unwrap_or(if self.scroll_wide { *natural } else { *min });
             let min_inner_w = (min_col_w - self.pad_left(j, pad_x) - pad_x).max(0.0);
             let single_line_aligned = (align != Align::Start || dir.or(table_dir) == Some(rune::Direction::Rtl))
                 && !self.wrap_anywhere
@@ -670,11 +608,13 @@ impl Renderer<'_> {
             };
             // Clipped: a word wider than a shrunk column (or a row still streaming in) must
             // not run into the next column.
-            let cell = col_motion(
-                cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0),
-                live_cols,
-            )
-            .child(self.select_inline_resolved(content, &resolved, &link_pills, highlights.into_iter().map(|(th, _)| th).collect()));
+            let cell = col_motion(cell.pl(self.pad_left(j, pad_x)).pr(pad_x).py(pad_y).clip_soft(0.0), live_cols)
+                .child(self.select_inline_resolved(
+                    content,
+                    &resolved,
+                    &link_pills,
+                    highlights.into_iter().map(|(th, _)| th).collect(),
+                ));
             let col_rule = self.s.table_col_rule.filter(|_| j > 0);
             if widest_first && full {
                 let share = natural / total;

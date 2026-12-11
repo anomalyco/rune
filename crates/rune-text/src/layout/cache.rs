@@ -40,11 +40,17 @@ pub(crate) struct Cache<T> {
     map: HashMap<u64, Entry<T>>,
     bytes: u64,
     gauge: procwatch::Lease,
+    hints: Option<Box<LayoutHints>>,
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
-        Self { map: HashMap::default(), bytes: 0, gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE) }
+        Self {
+            hints: None,
+            map: HashMap::default(),
+            bytes: 0,
+            gauge: procwatch::Lease::empty(&LAYOUTS_GAUGE),
+        }
     }
 }
 
@@ -78,26 +84,40 @@ impl<T> Cache<T> {
     }
 
     #[inline]
-    pub(crate) fn total_bytes(&self) -> u64 { self.bytes }
+    pub(crate) fn total_bytes(&self) -> u64 {
+        self.bytes
+    }
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn gauge_bytes(&self) -> usize { self.gauge.bytes() }
+    pub(crate) fn gauge_bytes(&self) -> usize {
+        self.gauge.bytes()
+    }
 
     #[inline]
-    pub(crate) fn len(&self) -> usize { self.map.len() }
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
 
     #[inline]
-    pub(crate) fn capacity(&self) -> usize { self.map.capacity() }
+    pub(crate) fn capacity(&self) -> usize {
+        self.map.capacity()
+    }
 
     #[inline]
-    pub(crate) fn contains_key(&self, k: &u64) -> bool { self.map.contains_key(k) }
+    pub(crate) fn contains_key(&self, k: &u64) -> bool {
+        self.map.contains_key(k)
+    }
 
     #[inline]
-    pub(crate) fn get(&self, k: &u64) -> Option<&Entry<T>> { self.map.get(k) }
+    pub(crate) fn get(&self, k: &u64) -> Option<&Entry<T>> {
+        self.map.get(k)
+    }
 
     #[inline]
-    pub(crate) fn get_mut(&mut self, k: &u64) -> Option<&mut Entry<T>> { self.map.get_mut(k) }
+    pub(crate) fn get_mut(&mut self, k: &u64) -> Option<&mut Entry<T>> {
+        self.map.get_mut(k)
+    }
 
     #[inline]
     pub(crate) fn insert(&mut self, k: u64, v: Entry<T>) -> Option<Entry<T>> {
@@ -130,11 +150,16 @@ impl<T> Cache<T> {
                 false
             }
         });
+        // A trim can also visit a cache holding only intrinsic probes.
+        if self.map.is_empty() {
+            self.hints = None;
+        }
         self.sync_gauge();
     }
 
     #[inline]
     pub(crate) fn clear(&mut self) {
+        self.hints = None;
         self.map.clear();
         self.bytes = 0;
         self.sync_gauge();
@@ -142,6 +167,7 @@ impl<T> Cache<T> {
 
     #[inline]
     pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
+        self.hints = None;
         self.map.shrink_to(min_capacity);
         self.sync_gauge();
     }
@@ -184,7 +210,10 @@ pub(super) fn take_layout_cx_resets() -> usize {
 }
 
 #[inline]
-fn retain_shapes<S: std::hash::BuildHasher>(shapes: &mut std::collections::HashMap<u64, u64, S>, layouts: &Cache<Rc<Layout<Ink>>>) {
+fn retain_shapes<S: std::hash::BuildHasher>(
+    shapes: &mut std::collections::HashMap<u64, u64, S>,
+    layouts: &Cache<Rc<Layout<Ink>>>,
+) {
     #[cfg(test)]
     SHAPES_RETAINS.with(|c| c.set(c.get() + 1));
     let before = shapes.len();
@@ -193,14 +222,129 @@ fn retain_shapes<S: std::hash::BuildHasher>(shapes: &mut std::collections::HashM
     if shapes.len() < before && layouts.len() > 0 {
         for (&key, entry) in layouts.iter() {
             match shapes.entry(entry.shape) {
-                std::collections::hash_map::Entry::Vacant(slot) => { slot.insert(key); }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(key);
+                }
                 std::collections::hash_map::Entry::Occupied(mut slot) => {
-                    if !entry.is_repeat_probe() && layouts.get(slot.get()).is_some_and(Entry::is_repeat_probe) {
+                    if !entry.is_repeat_probe()
+                        && layouts.get(slot.get()).is_some_and(Entry::is_repeat_probe)
+                    {
                         slot.insert(key);
                     }
                 }
             }
         }
+    }
+}
+
+/// Keys only: the previous width can be reused once its node lets go.
+/// Eviction and ownership stay with the ordinary cache.
+const ALTERNATES: usize = 2048;
+const INTRINSICS: usize = 1024;
+const PROBE_BYTES: usize = 512 << 10;
+
+#[derive(Default)]
+struct Intrinsic {
+    key: u64,
+    widths: Option<(f32, f32)>,
+    probe: Option<Rc<Layout<Ink>>>,
+    cost: usize,
+}
+
+#[derive(Default)]
+struct LayoutHints {
+    alternate: Box<[(u64, u64)]>,
+    intrinsic: Box<[Intrinsic]>,
+    probe_bytes: usize,
+    lease: CacheLease,
+}
+
+impl LayoutHints {
+    fn sync(&mut self) {
+        self.lease.set(
+            std::mem::size_of::<Self>()
+                + std::mem::size_of_val(&*self.alternate)
+                + std::mem::size_of_val(&*self.intrinsic)
+                + self.probe_bytes,
+        );
+    }
+}
+
+impl Cache<Rc<Layout<Ink>>> {
+    pub(super) fn remember_width(&mut self, shape: u64, key: u64) {
+        let hints = self.hints.get_or_insert_with(Box::default);
+        if hints.alternate.is_empty() {
+            hints.alternate = vec![(0, 0); ALTERNATES].into_boxed_slice();
+            hints.sync();
+        }
+        hints.alternate[shape as usize % ALTERNATES] = (shape, key);
+    }
+
+    pub(super) fn spare_width(&self, shape: u64, g: u32) -> Option<u64> {
+        let &(tag, key) = self
+            .hints
+            .as_ref()?
+            .alternate
+            .get(shape as usize % ALTERNATES)?;
+        if tag != shape {
+            return None;
+        }
+        let e = self.get(&key)?;
+        (e.shape == shape && e.used != g && !e.is_repeat_probe() && Rc::strong_count(&e.value) == 1)
+            .then_some(key)
+    }
+
+    pub(super) fn intrinsic_widths(&self, key: u64) -> Option<(f32, f32)> {
+        let slot = self
+            .hints
+            .as_ref()?
+            .intrinsic
+            .get(key as usize % INTRINSICS)?;
+        slot.widths.filter(|_| slot.key == key)
+    }
+
+    /// The normal layout cache never sees a min-content probe. Keep the
+    /// measured pair and, while within budget, lend its buffer once to a
+    /// matching display layout. Different scales have different shape keys.
+    pub(super) fn remember_intrinsic(
+        &mut self,
+        key: u64,
+        widths: (f32, f32),
+        probe: Rc<Layout<Ink>>,
+        len: usize,
+    ) {
+        let hints = self.hints.get_or_insert_with(Box::default);
+        if hints.intrinsic.is_empty() {
+            hints.intrinsic = std::iter::repeat_with(Intrinsic::default)
+                .take(INTRINSICS)
+                .collect();
+        }
+        let slot = &mut hints.intrinsic[key as usize % INTRINSICS];
+        hints.probe_bytes -= slot.cost;
+        let cost = len
+            .saturating_mul(LAYOUT_PER_BYTE)
+            .saturating_add(LAYOUT_BASE);
+        let keep = cost <= PROBE_BYTES - hints.probe_bytes;
+        *slot = Intrinsic {
+            key,
+            widths: Some(widths),
+            probe: keep.then_some(probe),
+            cost: if keep { cost } else { 0 },
+        };
+        hints.probe_bytes += slot.cost;
+        hints.sync();
+    }
+
+    pub(super) fn take_intrinsic(&mut self, key: u64) -> Option<Rc<Layout<Ink>>> {
+        let hints = self.hints.as_mut()?;
+        let slot = hints.intrinsic.get_mut(key as usize % INTRINSICS)?;
+        if slot.key != key {
+            return None;
+        }
+        let probe = slot.probe.take()?;
+        hints.probe_bytes -= std::mem::take(&mut slot.cost);
+        hints.sync();
+        Some(probe)
     }
 }
 
@@ -267,7 +411,14 @@ impl<T> Entry<T> {
             .saturating_mul(LAYOUT_PER_BYTE)
             .saturating_add(LAYOUT_BASE)
             .min(u32::MAX as usize) as u32;
-        Entry { value, used, cost, shape, prepared: 0, single_line_adv: f32::NAN }
+        Entry {
+            value,
+            used,
+            cost,
+            shape,
+            prepared: 0,
+            single_line_adv: f32::NAN,
+        }
     }
 
     #[inline]
@@ -328,16 +479,21 @@ impl<T> Entry<T> {
 impl Entry<Rc<Layout<Ink>>> {
     /// True when this cached layout can be removed and re-broken in place for commit `g` at
     /// `max_width`: never if another caller holds a clone or if it is a retained repeat probe;
-    /// in the same commit only when an unconstrained probe transitions to a definite width;
+    /// in the same commit only when a min- or max-content probe becomes a definite width;
     /// across commits whenever the new request is definite (or the old entry was unconstrained),
     /// keeping a prior-commit definite layout intact when a repeat `MaxContent` probe arrives.
     #[inline]
-    pub(crate) fn can_rebreak_in_place(&self, g: u32, max_width: Option<f32>) -> bool {
+    pub(crate) fn can_rebreak_in_place(
+        &self,
+        g: u32,
+        max_width: Option<f32>,
+        min_probe: impl FnOnce() -> bool,
+    ) -> bool {
         if Rc::strong_count(&self.value) != 1 || self.is_repeat_probe() {
             return false;
         }
         if self.used == g {
-            self.is_unconstrained() && max_width.is_some()
+            max_width.is_some() && (self.is_unconstrained() || min_probe())
         } else {
             max_width.is_some() || self.is_unconstrained()
         }
@@ -372,16 +528,26 @@ impl Entry<Rc<Layout<Ink>>> {
 /// Computes the reusable single-line advance for `layout`, or `f32::NAN` when width-sensitive.
 #[inline]
 pub(crate) fn single_line_advance(layout: &Layout<Ink>, text: &str, eligible: bool) -> f32 {
-    if !eligible || layout.is_rtl() || layout.len() != 1 || text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r') {
+    if !eligible
+        || layout.is_rtl()
+        || layout.len() != 1
+        || text.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+    {
         return f32::NAN;
     }
-    let Some(line) = layout.get(0) else { return f32::NAN };
+    let Some(line) = layout.get(0) else {
+        return f32::NAN;
+    };
     let m = line.metrics();
     if line.text_range() != (0..text.len()) || m.offset != 0.0 || m.indent != 0.0 {
         return f32::NAN;
     }
     let adv = layout.full_width().max(layout.width()).max(m.advance);
-    if adv.is_finite() && adv >= 0.0 { adv } else { f32::NAN }
+    if adv.is_finite() && adv >= 0.0 {
+        adv
+    } else {
+        f32::NAN
+    }
 }
 
 /// Heap bytes a layout holds per byte of its text, and on top of that. With exact
@@ -392,11 +558,11 @@ const LAYOUT_BASE: usize = 1280;
 
 #[path = "cache_evict.rs"]
 mod evict;
+use evict::evict_to;
 pub(crate) use evict::{
     LAYOUT_CX_RESET_TEXT_BYTES, LayoutCxScratch, LayoutCxScratchEffect, LayoutCxScratchEvent,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES,
 };
-use evict::evict_to;
 
 #[cfg(test)]
 #[path = "cache_tests.rs"]
