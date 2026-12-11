@@ -657,15 +657,16 @@ pub(super) fn dispatch_with_target(
     // Run `setImeState`, `updateImeSelection`, and SAF pickers after releasing the `HOST`
     // RefCell borrow so synchronous Java callbacks cannot re-enter a borrowed `HOST`.
     if let Some((obj, method, editor, bounds_px, restart)) = pending_ime {
-        let (enabled, input_type, ime_options, autofill_hint, autofill_off) = match editor {
+        let (enabled, input_type, ime_options, autofill_hint, autofill_off, accepts_content) = match editor {
             Some(cfg) => (
                 true,
                 cfg.input_type,
                 cfg.ime_options,
                 cfg.autofill_hint(),
                 cfg.autofill_off(),
+                cfg.accepts_content,
             ),
-            None => (false, 0, 0, None, false),
+            None => (false, 0, 0, None, false, false),
         };
         let [left, top, right, bottom] = if enabled {
             bounds_px.unwrap_or([0, 0, 0, 0])
@@ -686,6 +687,7 @@ pub(super) fn dispatch_with_target(
                 jvalue { i: top },
                 jvalue { i: right },
                 jvalue { i: bottom },
+                jvalue { z: if accepts_content { JNI_TRUE } else { JNI_FALSE } },
             ];
             if let Some(call) = (**env).CallVoidMethodA {
                 call(env, obj.obj(), method, args.as_ptr());

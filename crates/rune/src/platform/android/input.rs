@@ -146,7 +146,8 @@ pub(super) mod jni {
     use std::ptr;
 
     use jni_sys::{
-        JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jint, jintArray, jobject, jstring,
+        JNI_FALSE, JNI_TRUE, JNIEnv, JNINativeMethod, jboolean, jbyteArray, jint, jintArray,
+        jobject, jstring,
     };
 
     use super::{TextInputAction, map_editor_action, map_key};
@@ -159,6 +160,11 @@ pub(super) mod jni {
                 c"nativeCommitText",
                 c"(Ljava/lang/String;)V",
                 native_commit_text as *const () as *mut c_void,
+            ),
+            bridge::jni_method(
+                c"nativeCommitContent",
+                c"(Ljava/lang/String;[BLjava/lang/String;)Z",
+                native_commit_content as *const () as *mut c_void,
             ),
             bridge::jni_method(
                 c"nativeSetComposingText",
@@ -243,6 +249,45 @@ pub(super) mod jni {
             let text = unsafe { bridge::from_jstring(env, text) }.unwrap_or_default();
             let _ = host::deliver_ime_edit(env, ImeEdit::CommitText(text));
         });
+    }
+
+    unsafe extern "system" fn native_commit_content(
+        env: *mut JNIEnv,
+        _this: jobject,
+        mime: jstring,
+        bytes: jbyteArray,
+        link_uri: jstring,
+    ) -> jboolean {
+        bridge::jni_guard(JNI_FALSE, || {
+            // SAFETY: `env` and `mime` are valid JNI handles on the UI thread.
+            let Some(mime) = (unsafe { bridge::from_jstring(env, mime) }) else {
+                return JNI_FALSE;
+            };
+            let Some(canonical) = crate::platform::android::commit_content::canonical_mime(&mime)
+            else {
+                return JNI_FALSE;
+            };
+            // SAFETY: `env` and `bytes` are valid JNI handles on the UI thread; bounded before allocation.
+            let Some(data) = (unsafe {
+                bridge::from_jbyte_array_bounded(
+                    env,
+                    bytes,
+                    crate::platform::android::commit_content::MAX_CONTENT_BYTES,
+                )
+            }) else {
+                return JNI_FALSE;
+            };
+            if data.is_empty() {
+                return JNI_FALSE;
+            }
+            // SAFETY: `env` and optional `link_uri` are valid JNI handles on the UI thread.
+            let link = unsafe { bridge::from_jstring(env, link_uri) };
+            if host::deliver_commit_content(env, canonical, data, link.as_deref()) {
+                JNI_TRUE
+            } else {
+                JNI_FALSE
+            }
+        })
     }
 
     unsafe extern "system" fn native_set_composing_text(

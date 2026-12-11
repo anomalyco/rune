@@ -168,7 +168,9 @@ internal class RuneInputConnection(
         inputContentInfo: InputContentInfo,
         flags: Int,
         opts: Bundle?,
-    ): Boolean = false
+    ): Boolean {
+        return view.onImeCommitContent(inputContentInfo, flags)
+    }
 
     /** Rune reports selection updates via `InputMethodManager.updateSelection`. */
     override fun requestCursorUpdates(cursorUpdateMode: Int): Boolean = false

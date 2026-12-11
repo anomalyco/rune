@@ -86,6 +86,9 @@ pub(crate) struct TextInputState {
     /// A finger tap landed on an editable text field since the host last polled it, so mobile
     /// hosts can re-show a soft keyboard hidden by Back while the field kept focus.
     pub(crate) field_tap: bool,
+    /// Whether the most recently dispatched `Action::Paste` was accepted by a handler or field.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) last_paste_accepted: bool,
     /// The focused spellchecked field's word at the caret (`spell::pause`).
     pub(in crate::runtime) spell_watch: Option<crate::spell::pause::Watch>,
     /// Linux's primary selection (`runtime/input/primary_selection.rs`).
@@ -162,6 +165,8 @@ impl TextInputState {
             ime_empty_preedit: false,
             dead_key_reset: false,
             field_tap: false,
+            #[cfg(any(target_os = "android", test))]
+            last_paste_accepted: false,
             spell_watch: None,
             #[cfg(any(target_os = "linux", test))]
             primary: Default::default(),

@@ -5,6 +5,7 @@ import android.app.Activity
 import android.app.LocaleManager
 import android.app.UiModeManager
 import android.content.ActivityNotFoundException
+import android.content.ClipDescription
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
@@ -45,8 +46,11 @@ import android.view.autofill.AutofillManager
 import android.view.autofill.AutofillValue
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
+import android.view.inputmethod.InputContentInfo
 import android.view.inputmethod.InputMethodManager
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.Collections
 import java.util.IdentityHashMap
 import java.util.Locale
@@ -89,6 +93,7 @@ open class RuneView @JvmOverloads constructor(
     private var imeOptions: Int = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
     private var imeAutofillHint: String? = null
     private var imeAutofillOff: Boolean = false
+    private var imeAcceptsContent: Boolean = false
     private var autofillVirtualId: Int = 0
     private var nextAutofillVirtualId: Int = 1
     private val autofillFieldBounds = Rect()
@@ -454,6 +459,13 @@ open class RuneView @JvmOverloads constructor(
         }
         outAttrs.inputType = imeInputType
         outAttrs.imeOptions = imeOptions
+        if (Build.VERSION.SDK_INT >= 25) {
+            outAttrs.contentMimeTypes = if (imeAcceptsContent && !isSensitiveInputType(imeInputType)) {
+                SUPPORTED_CONTENT_MIME_TYPES.copyOf()
+            } else {
+                emptyArray()
+            }
+        }
         val sel = nativeGetSelection()
         if (sel != null && sel.size >= 2) {
             outAttrs.initialSelStart = sel[0]
@@ -614,6 +626,7 @@ open class RuneView @JvmOverloads constructor(
         fieldTop: Int,
         fieldRight: Int,
         fieldBottom: Int,
+        acceptsContent: Boolean,
     ) {
         if (detached) return
         val wasEnabled = imeEnabled
@@ -624,10 +637,12 @@ open class RuneView @JvmOverloads constructor(
             this.imeOptions = imeOptions
             imeAutofillHint = autofillHint
             imeAutofillOff = autofillOff
+            imeAcceptsContent = acceptsContent && !isSensitiveInputType(inputType)
             autofillFieldBounds.set(fieldLeft, fieldTop, fieldRight, fieldBottom)
         } else {
             imeAutofillHint = null
             imeAutofillOff = false
+            imeAcceptsContent = false
             autofillFieldBounds.setEmpty()
         }
         syncAutofillState(wasEnabled, enabled, restart, prevHint, imeAutofillHint, imeAutofillOff)
@@ -693,6 +708,59 @@ open class RuneView @JvmOverloads constructor(
 
     internal fun onImeCommitText(text: String) {
         if (!detached) nativeCommitText(text)
+    }
+
+    internal fun onImeCommitContent(inputContentInfo: InputContentInfo, flags: Int): Boolean {
+        if (Build.VERSION.SDK_INT < 25) return false
+        if (detached || !imeEnabled || !imeAcceptsContent || isSensitiveInputType(imeInputType)) {
+            return false
+        }
+        val needPermission = (flags and InputConnection.INPUT_CONTENT_GRANT_READ_URI_PERMISSION) != 0
+        var permissionGranted = false
+        if (needPermission) {
+            try {
+                inputContentInfo.requestPermission()
+                permissionGranted = true
+            } catch (_: Throwable) {
+                return false
+            }
+        }
+        return try {
+            val uri = inputContentInfo.contentUri
+            val mime = resolveCommitContentMime(inputContentInfo.description, uri) ?: return false
+            val bytes = try {
+                context.applicationContext.contentResolver.openInputStream(uri)?.use { stream ->
+                    readBoundedContent(stream, MAX_COMMIT_CONTENT_BYTES)
+                }
+            } catch (_: Throwable) {
+                null
+            } ?: return false
+            if (bytes.isEmpty()) return false
+            val linkUri = inputContentInfo.linkUri?.toString()?.takeIf { it.isNotEmpty() }
+            nativeCommitContent(mime, bytes, linkUri)
+        } finally {
+            if (permissionGranted) {
+                try {
+                    inputContentInfo.releasePermission()
+                } catch (_: Throwable) {
+                    // Ignore provider/IPC teardown errors when releasing temporary read grants.
+                }
+            }
+        }
+    }
+
+    private fun resolveCommitContentMime(description: ClipDescription?, uri: Uri): String? {
+        if (description != null) {
+            for (i in 0 until description.mimeTypeCount) {
+                canonicalContentMime(description.getMimeType(i))?.let { return it }
+            }
+        }
+        val resolved = try {
+            context.applicationContext.contentResolver.getType(uri)
+        } catch (_: Throwable) {
+            null
+        }
+        return resolved?.let { canonicalContentMime(it) }
     }
 
     internal fun onImeSetComposingText(text: String, newCursorPosition: Int) {
@@ -2249,6 +2317,7 @@ open class RuneView @JvmOverloads constructor(
         imeEnabled = false
         imeAutofillHint = null
         imeAutofillOff = false
+        imeAcceptsContent = false
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
         onUserPresence = null
@@ -2416,6 +2485,11 @@ open class RuneView @JvmOverloads constructor(
         fileSizes: LongArray,
     ): Boolean
     private external fun nativeCommitText(text: String)
+    private external fun nativeCommitContent(
+        mimeType: String,
+        bytes: ByteArray,
+        linkUri: String?,
+    ): Boolean
     private external fun nativeSetComposingText(text: String, newCursorPosition: Int)
     private external fun nativeSetComposingRegion(start: Int, end: Int)
     private external fun nativeFinishComposingText()
@@ -2548,6 +2622,39 @@ open class RuneView @JvmOverloads constructor(
 
         @JvmStatic
         private external fun nativeDestroyParked(token: Long): Boolean
+        private const val MAX_COMMIT_CONTENT_BYTES: Int = 25 * 1024 * 1024
+        private val SUPPORTED_CONTENT_MIME_TYPES: Array<String> = arrayOf(
+            "image/png",
+            "image/jpeg",
+            "image/gif",
+            "image/webp",
+        )
+
+        internal fun canonicalContentMime(raw: String?): String? {
+            val base = raw?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT) ?: return null
+            return when (base) {
+                "image/png" -> "image/png"
+                "image/jpeg", "image/jpg" -> "image/jpeg"
+                "image/gif" -> "image/gif"
+                "image/webp" -> "image/webp"
+                else -> null
+            }
+        }
+
+        private fun readBoundedContent(stream: InputStream, maxBytes: Int): ByteArray? {
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(16 * 1024)
+            var total = 0
+            while (true) {
+                val n = stream.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) return null
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
+
         private const val SETTING_HIGH_TEXT_CONTRAST_ENABLED = "high_text_contrast_enabled"
         /** `ComponentCallbacks2.TRIM_MEMORY_COMPLETE`, kept literal for API 34+ warning cleanliness. */
         private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80

@@ -11,6 +11,18 @@ pub(in crate::runtime) use queue::{ActionQueue, ActionResult, ModifiersSnapshot,
 #[cfg(debug_assertions)]
 use queue::{handler_name, stall_path};
 
+/// Target verification policy carried by a queued [`Action::Paste`].
+pub(in crate::runtime) enum PasteTarget {
+    /// Untargeted paste (tests, scripts, and direct host pastes).
+    Any,
+    /// Targeted clipboard paste: dropped unless `RuntimeCore::paste_target()` still matches.
+    Targeted(Option<String>),
+    /// Android `InputConnection.commitContent`: dropped unless the originating non-secure
+    /// `paste_target()` still matches and `accepts_commit_content()` still holds at delivery time.
+    #[cfg(any(target_os = "android", test))]
+    CommitContent(Option<String>),
+}
+
 pub(in crate::runtime) enum Action {
     WindowFocus(bool),
     Physical(crate::PhysicalInput, Option<physical_dispatch::Fallback>, Option<crate::Modifier>),
@@ -104,7 +116,7 @@ pub(in crate::runtime) enum Action {
     KeyboardEdit { target: app_ime::KeyboardTarget, edit: app_ime::KeyboardEdit },
     /// A platform soft-keyboard session closed; ends only `target`'s open composition.
     KeyboardClosed(app_ime::KeyboardTarget),
-    Paste(crate::ClipboardContent, Option<Option<String>>),
+    Paste(crate::ClipboardContent, PasteTarget),
     /// A `Tx::read_clipboard` callback's id and what the clipboard held.
     ClipboardRead(u64, crate::ClipboardContent),
     /// A `Tx::read_primary_selection` callback's id and what PRIMARY held.

@@ -215,11 +215,15 @@ impl RuntimeCore {
         /// `InputConnection.finishComposingText`) without requesting a platform IME restart.
         #[cfg(any(target_os = "android", test))]
         pub(crate) fn finish_composition_from_ime() => Action::FinishIme { reset_ime: false };
-        pub fn paste(text: String) => Action::Paste(crate::ClipboardContent::new(text), None);
+        pub fn paste(text: String) => Action::Paste(crate::ClipboardContent::new(text), PasteTarget::Any);
         /// [`Runtime::paste`] with several forms, as from another app's clipboard: its HTML is
         /// sanitised as a real paste's is. For tests and scripts.
-        pub fn paste_content(content: crate::ClipboardContent) => Action::Paste(content.untrusted(), None);
-        pub(crate) fn paste_result(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content, Some(target));
+        pub fn paste_content(content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::Any);
+        pub(crate) fn paste_result(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content, PasteTarget::Targeted(target));
+        /// Queues an Android `InputConnection.commitContent` payload bound to the originating
+        /// non-secure `target` so delivery re-verifies target identity and non-secure eligibility.
+        #[cfg(any(target_os = "android", test))]
+        pub(crate) fn commit_content_paste(target: Option<String>, content: crate::ClipboardContent) => Action::Paste(content.untrusted(), PasteTarget::CommitContent(target));
         pub(crate) fn read_result(id: u64, content: crate::ClipboardContent) => Action::ClipboardRead(id, content);
         pub(crate) fn primary_read_result(id: u64, text: Option<String>) => Action::PrimarySelectionRead(id, text);
         pub(crate) fn formats_result(id: u64, formats: Vec<String>) => Action::ClipboardFormats(id, formats);
@@ -385,6 +389,45 @@ impl RuntimeCore {
     #[inline]
     pub fn has_focus(&self) -> bool {
         self.kbd.has_focus()
+    }
+
+    /// Whether the currently focused editable text field accepts rich/image content from
+    /// Android `InputConnection.commitContent` (has an `on_input_paste` hook and is not secure).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn focused_editable_accepts_content(&self) -> bool {
+        self.editable_focused_input().is_some_and(|i| {
+            i.access.is_some()
+                && !i.edit.is_secure()
+                && i.paste.is_some()
+                && self
+                    .focused_index()
+                    .is_none_or(|idx| self.can_focus(idx) && !self.tree.node_is_secure(idx))
+        })
+    }
+
+    /// Whether an active soft-keyboard target (a focused editable non-secure field with
+    /// `on_input_paste`, or an app-owned `El::ime_cursor` with root `on_paste_content`) accepts
+    /// rich/image payloads from Android `InputConnection.commitContent`.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn accepts_commit_content(&self) -> bool {
+        if self.focused_input().is_some() {
+            return self.focused_editable_accepts_content();
+        }
+        self.ime_area.is_some() && self.app_paste_handler().is_some_and(|p| p.rich)
+    }
+
+    /// Clears the recorded acceptance flag before dispatching a synchronous paste.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn clear_paste_accepted(&mut self) {
+        self.edit.last_paste_accepted = false;
+    }
+
+    /// Returns and clears whether the most recently dispatched `Action::Paste` was accepted.
+    #[inline]
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn take_paste_accepted(&mut self) -> bool {
+        std::mem::take(&mut self.edit.last_paste_accepted)
     }
 
     /// Returns and clears whether the most recently dispatched key press was consumed by Rune.

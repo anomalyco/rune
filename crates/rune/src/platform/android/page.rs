@@ -145,6 +145,15 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn ime_edit(&mut self, edit: ImeEdit, env: StackEnv, wake: &Waker) -> bool;
     #[cfg(target_os = "android")]
+    fn commit_content(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+        env: StackEnv,
+        wake: &Waker,
+    ) -> bool;
+    #[cfg(target_os = "android")]
     fn ime_window(&self) -> &ImeWindow;
     #[cfg(target_os = "android")]
     fn key_up(&mut self, mapped: MappedKey, env: StackEnv, wake: &Waker) -> bool;
@@ -574,6 +583,18 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             return false;
         };
         ime_window::apply_ime_edit(rt.core_mut(), &mut self.ime_window, edit)
+    }
+
+    #[cfg(target_os = "android")]
+    fn commit_content(
+        &mut self,
+        mime: &str,
+        bytes: Vec<u8>,
+        link_uri: Option<&str>,
+        env: StackEnv,
+        wake: &Waker,
+    ) -> bool {
+        self.commit_content_inner(mime, bytes, link_uri, env, wake)
     }
 
     #[cfg(target_os = "android")]
