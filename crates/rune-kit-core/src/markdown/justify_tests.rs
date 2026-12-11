@@ -61,11 +61,11 @@ fn stream_view(s: &StreamState, _: &mut Cx<StreamState>) -> El {
     let style = MarkdownStyle::neutral(true);
     col().w(s.width).child(
         Markdown::new(s.src.as_str())
+            .key("md")
             .streaming(s.streaming)
             .justify(s.justify)
             .reveal_lines(s.reveal)
-            .render(&style)
-            .key("md"),
+            .render(&style),
     )
 }
 
@@ -582,10 +582,10 @@ fn streaming_to_settled_preserves_paragraph_breaks_height_and_code_clip_topology
         let style = MarkdownStyle::neutral(true).code_block_radius(CODE_RADIUS);
         col().w(WIDTH).child(
             Markdown::new(s.src.as_str())
+                .key("md")
                 .streaming(s.streaming)
                 .justify(true)
-                .render(&style)
-                .key("md"),
+                .render(&style),
         )
     };
 

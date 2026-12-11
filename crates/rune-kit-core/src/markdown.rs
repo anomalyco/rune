@@ -222,7 +222,6 @@ pub struct Table {
 pub struct Markdown {
     src: MarkdownSource,
     key: Option<String>,
-    caller: &'static std::panic::Location<'static>,
     stream_key: Option<StreamSourceKey>,
     style: Option<MarkdownStyle>,
     block_keys: Vec<(usize, String)>,
@@ -307,9 +306,8 @@ macro_rules! markdown_setters {
 }
 
 impl Markdown {
-    #[track_caller]
     pub fn new(src: impl Into<String>) -> Markdown {
-        Markdown { src: MarkdownSource::Owned(src.into()), key: None, caller: std::panic::Location::caller(), stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
+        Markdown { src: MarkdownSource::Owned(src.into()), key: None, stream_key: None, style: None, block_keys: Vec::new(), highlights: Vec::new(), dialect: Dialect::default(), input_transform: None, reveal: -1.0, reveal_unit: rune::RevealUnit::Word, reveal_caret: None, streaming: false, streaming_motion: true, on_link: None, on_link_secondary: None, on_link_hover: None, link_keys: links::LinkMemoKeys::default(), link_menu: true, link_look: None, link_help: None, link_ring: None, link_targets: None, code_link: None, text_links: None, inline_text: None, inline_text_key: None,
             on_task: None, tasks_read_only: false, selectable: false, copy_source: false, scroll_wide: false, wrap_code: false, wrap_anywhere: false, tentative: None, highlighter: Highlighter::builtin(),
             #[cfg(feature = "mermaid")]
             diagram_frame: None,
@@ -340,8 +338,9 @@ impl Markdown {
         self
     }
     /// Stable element and document key for this Markdown view (also applied as the returned
-    /// root element's [`El::key`]). Give each `Markdown` in the same runtime its own key when
-    /// more than one can appear on screen alongside streaming documents.
+    /// root element's [`El::key`]). Pass an explicit key (or [`StreamSourceKey`] /
+    /// [`Self::block_keys`]) when a streaming justified document should preserve its greedy tail
+    /// breaks across `streaming(true) -> streaming(false)`.
     pub fn key(mut self, key: impl Into<String>) -> Self {
         self.key = Some(key.into());
         self
@@ -575,24 +574,15 @@ impl Markdown {
         self
     }
 
-    #[track_caller]
     pub fn build(mut self, k: &Kit) -> El {
         let style = self.style.take().unwrap_or_else(|| MarkdownStyle::from_kit(k));
-        self.render_inner(&style, None, std::panic::Location::caller())
+        self.render(&style)
     }
 
     /// Builds with `style`, for apps without a [`Kit`] (see [`MarkdownStyle::neutral`]).
-    #[track_caller]
-    pub fn render(self, style: &MarkdownStyle) -> El {
-        self.render_inner(style, None, std::panic::Location::caller())
-    }
+    pub fn render(self, style: &MarkdownStyle) -> El { self.render_inner(style, None) }
 
-    pub(super) fn render_inner(
-        mut self,
-        style: &MarkdownStyle,
-        borrowed_src: Option<&str>,
-        render_caller: &'static std::panic::Location<'static>,
-    ) -> El {
+    pub(super) fn render_inner(mut self, style: &MarkdownStyle, borrowed_src: Option<&str>) -> El {
         let reveal_caret = self.reveal_caret.take();
         let root_key = self.key.take();
         let src_ref = borrowed_src.unwrap_or_else(|| self.src.as_str());
@@ -604,8 +594,6 @@ impl Markdown {
             root_key.as_deref(),
             self.stream_key,
             &self.block_keys,
-            self.caller,
-            render_caller,
             self.dialect,
             self.input_transform.as_ref(),
         );
