@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use winit::window::Window;
 
+use super::gate::{CpuLoopStepGuard, evaluate_cpu_gate, settle_cache_counts, try_cpu_loop_step};
 use crate::frame::after_presented::WaitKind;
 use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
@@ -20,8 +21,8 @@ use crate::window::handle::native_window_number;
 use crate::window::host::Host;
 use crate::window::state::{FirstFrame, Rest, RestEvent, rest};
 use crate::window::surface::{
-    Backoff, BackoffEvent, FRAME_LATENCY, HiddenPace, LoopFrame, Native, Presented, Redraw,
-    SurfaceRetries, TimerFrame, Win,
+    Backoff, BackoffEvent, FRAME_LATENCY, FrameDecision, HiddenPace, LoopFrame, Native, Presented,
+    Redraw, SurfaceRetries, TimerFrame, Win,
 };
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use crate::window::sync_screen_origin_core;
@@ -35,6 +36,8 @@ pub(in crate::window) struct CpuFrameState {
     pub(in crate::window) hidden: bool,
     /// Set by [`CpuFrameBackend::render`] only when pixels actually reached the display.
     pub(in crate::window) presented: bool,
+    pub(in crate::window) frame_decision: FrameDecision,
+    pub(in crate::window) ran_loop_step: bool,
     pub(in crate::window) frame_scope: FrameStageScope,
 }
 
@@ -51,6 +54,7 @@ impl CpuFrameState {
         hidden: bool,
         owed: bool,
         meter_paced: bool,
+        force_full: bool,
     ) -> Gate {
         let num = &host.native_handle.native.number;
         if let Some(l) = host.win.as_ref()
@@ -64,6 +68,8 @@ impl CpuFrameState {
         if !hidden {
             host.meter.redraw(meter_paced);
         }
+        self.frame_decision = evaluate_cpu_gate(host, hidden, self.resizing, owed, force_full);
+        self.ran_loop_step = false;
         (self.owed, self.hidden) = (owed, hidden);
         Gate::Draw
     }
@@ -143,7 +149,12 @@ pub(in crate::window) trait CpuFrameBackend {
     fn advance_runtime(&mut self, h: &mut Host, _s: &CpuFrameState, now: Instant) -> (bool, f64) {
         h.app.clock_advance(&mut h.clock, now, false)
     }
-    fn before_sync_platform(&mut self, _host: &mut Host, _info: &mut StepInfo) {}
+    fn before_sync_platform(
+        &mut self,
+        _host: &mut Host,
+        _state: &mut CpuFrameState,
+        _info: &mut StepInfo,
+    ) {}
     fn after_sync_platform(&mut self, _host: &mut Host, _info: &StepInfo) {}
     fn prepare_render(&mut self, h: &mut Host, s: &mut CpuFrameState) -> RenderPrep<PreparedFrame>;
     fn render(&mut self, h: &mut Host, s: &mut CpuFrameState, p: &mut PreparedFrame) -> bool;
@@ -168,6 +179,8 @@ pub(in crate::window) fn run_cpu_frame<B: CpuFrameBackend>(
         owed: false,
         hidden: false,
         presented: false,
+        frame_decision: FrameDecision::Full,
+        ran_loop_step: false,
         frame_scope,
     };
     let mut frame = CpuFrame {
@@ -224,8 +237,35 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         self.host.frame_reports.latch_input();
         let now = crate::time::now();
         self.now = Some(now);
-        let (animating, dt) = self.backend.advance_runtime(self.host, &self.state, now);
+        if self.host.flush_edr_for_frame() {
+            self.state.frame_decision = FrameDecision::Full;
+        }
+        let virtual_clock = self.host.virtual_clock_enabled() || self.host.has_pending_virtual_dt();
+        let app_wake_pending = self.host.app_woken.is_pending();
+        let (animating, dt) = if let Some(stepped) = try_cpu_loop_step(
+            self.state.frame_decision,
+            CpuLoopStepGuard {
+                hidden: self.state.hidden,
+                resizing: self.state.resizing,
+                virtual_clock,
+                app_wake_pending,
+            },
+            &mut self.host.clock,
+            self.host.app.rt_mut(),
+            now,
+        ) {
+            self.state.ran_loop_step = true;
+            stepped
+        } else {
+            self.state.frame_decision = FrameDecision::Full;
+            self.backend.advance_runtime(self.host, &self.state, now)
+        };
+        // `RUNE_LOOP_CHECK=1`: consume any loop-check prediction so `check_clock` / `check_t`
+        // never leak across frames after `loop_step` yields to `advance_runtime`.
+        let _ = self.host.app.rt_mut().loop_checked();
+        let _ = self.host.app.rt_mut().take_urgent_frame();
         let _ = self.host.app.rt_mut().take_hold_frame();
+        self.host.ensure_edr_observer();
         crate::marks::mark_once(&FIRST_LAYOUT, "frame.first.layout");
         StepInfo {
             runtime_animating: animating,
@@ -237,7 +277,8 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
     }
 
     fn sync_after_step(&mut self, info: &mut StepInfo) {
-        self.backend.before_sync_platform(self.host, info);
+        self.backend
+            .before_sync_platform(self.host, &mut self.state, info);
         let now = self.now.unwrap_or_else(crate::time::now);
         info.update_ms = now.elapsed().as_secs_f64() * 1000.0;
         let menu = self.host.effective_menu_scheme();
@@ -317,7 +358,7 @@ impl<B: CpuFrameBackend> FrameHost for CpuFrame<'_, B> {
         }
         crate::haptics::flush_live(self.host.app.rt_mut(), false);
         self.state.frame_scope.end();
-        let counts = self.host.app.rt().cache_counts();
+        let counts = settle_cache_counts(self.state.ran_loop_step, self.host.app.rt());
         self.host.frame_reports.set_cache_counts(counts);
         crate::window::host::draw::emit_fast_paths_if_observed(
             &self.host.frame_reports,

@@ -143,6 +143,12 @@ impl<S: LayerSink> MacFrames<S> {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) fn stride(&self) -> usize { self.size.0 as usize * 4 }
 
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn scale(&self) -> f64 { self.scale }
+
     pub(crate) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if self.size.0 == 0 || self.size.1 == 0 {

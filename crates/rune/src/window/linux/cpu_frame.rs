@@ -223,20 +223,26 @@ impl CpuFrameBackend for LinuxCpuFrame {
     const LATCH_POST_FRAME: bool = false;
 
     fn gate(&mut self, host: &mut Host, state: &mut CpuFrameState) -> Gate {
+        let rt_scale_bits = host.app.rt().env.scale.to_bits();
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
         let minimized = l.minimized();
+        let size = (l.config.width, l.config.height);
+        let scale_bits = (l.window.scale_factor() as f32).to_bits();
         let Some(cpu) = l.native.mode.cpu() else { return Gate::Skip };
         // The display threw away what the window showed and asks for it again: the window is in
         // sight, so this frame is drawn and sent whole. Never let a pending X11 Expose override
         // hiding or minimization (which would draw off-screen and emit `RestEvent::Drew`).
         let owed = host.life.shown() && !minimized && cpu.frames.exposed(false);
+        let backing_mismatch = cpu.frames.painted_size() != Some(size)
+            || !cpu.painter.has_retained_size(size)
+            || scale_bits != rt_scale_bits;
         if linux_cpu_frame_covered(host.life, minimized, owed) {
             return state.skip_covered(host);
         }
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        state.finish_gate(host, false, owed, meter_paced)
+        state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 
     fn after_sync_platform(&mut self, host: &mut Host, _info: &StepInfo) {

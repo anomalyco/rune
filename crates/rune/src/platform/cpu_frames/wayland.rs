@@ -385,6 +385,10 @@ impl Frames {
 
     pub(super) fn stride(&self) -> usize { self.pool.as_ref().map_or(0, |p| p.stride) }
 
+    pub(super) fn painted_size(&self) -> Option<(u32, u32)> {
+        self.pool.as_ref().filter(|p| p.slots.latest().is_some()).map(|p| p.size)
+    }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         let Some(pool) = self.pool.as_mut() else { return false };
         let Some(at) = pool.painting.take() else { return false };

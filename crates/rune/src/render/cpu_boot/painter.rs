@@ -193,6 +193,11 @@ impl CpuPainter {
         self.image_stamps.clear_observed();
     }
 
+    /// Whether this painter currently holds retained tile state for `size`.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn has_retained_size(&self, size: (u32, u32)) -> bool { !self.hashes.is_empty() && self.size == size }
+
     /// Syncs retained `El::cache()` `(node_id, signature)` entries into `out`
     /// (`Atlas::resident_caches`) for pan/zoom elision, matching `Renderer::sync_resident_caches`.
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_arch = "wasm32", test)), allow(dead_code))]

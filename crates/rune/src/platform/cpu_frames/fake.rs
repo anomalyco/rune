@@ -34,6 +34,8 @@ impl Frames {
 
     pub(super) fn stride(&self) -> usize { self.size.0 as usize * 4 }
 
+    pub(super) fn painted_size(&self) -> Option<(u32, u32)> { self.painted.then_some(self.size) }
+
     pub(super) fn present(&mut self, put: Put<'_>) -> bool {
         self.painted = true;
         if put.is_empty() { return false; }

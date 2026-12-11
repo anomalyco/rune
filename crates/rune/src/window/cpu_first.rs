@@ -725,6 +725,8 @@ pub(in crate::window) fn monitor_frame_interval(refresh_mhz: Option<u32>) -> std
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 pub(in crate::window) mod frame_host;
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub(in crate::window) mod gate;
 
 #[cfg(test)]
 #[path = "cpu_first_tests.rs"]

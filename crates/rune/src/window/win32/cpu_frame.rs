@@ -504,7 +504,8 @@ impl CpuFrameBackend for Win32CpuFrame {
         let Some(l) = host.win.as_mut() else { return Gate::Skip };
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        state.finish_gate(host, hidden, owed, meter_paced)
+        let force_full = cover_owed || !matches!(&l.native.mode, SurfaceMode::Cpu { cpu, .. } if !cpu.backing_lost && cpu.shown == Shown::Copied((l.config.width, l.config.height)) && cpu.shown_scale_bits == (l.window.scale_factor() as f32).to_bits());
+        state.finish_gate(host, hidden, owed, meter_paced, force_full)
     }
 
     fn advance_runtime(&mut self, host: &mut Host, state: &CpuFrameState, now: Instant) -> (bool, f64) {
