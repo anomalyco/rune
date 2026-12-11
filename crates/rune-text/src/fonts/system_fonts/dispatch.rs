@@ -43,6 +43,27 @@ fn push_unique_paths(out: &mut Vec<PathBuf>, paths: impl IntoIterator<Item = Pat
     }
 }
 
+/// Resolves fallback font files for `SCRIPT_FONTS[index]`, falling back to built-in Windows
+/// families if DirectWrite yields no local file even after neutral-locale retries.
+pub(super) fn script_fallback_paths(index: usize, ch: char, locale: Option<&str>) -> Vec<PathBuf> {
+    let mut files: Vec<_> = super::platform::fallback_family_files(&[ch], locale)
+        .into_iter()
+        .take(16)
+        .collect();
+    #[cfg(windows)]
+    if files.is_empty() {
+        let defaults = super::script_fallbacks::windows_script_default_families(
+            fallback::SCRIPT_FONTS[index].script,
+        );
+        if !defaults.is_empty() {
+            files = super::platform::family_files(defaults).into_iter().take(16).collect();
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = index;
+    files
+}
+
 /// Resolves the platform's system monospace font files: optional preferred `(family, files)`
 /// (Linux fontconfig `monospace`) plus deduplicated fallback paths.
 pub(super) fn collect_system_mono_paths() -> (Option<(String, Vec<PathBuf>)>, Vec<PathBuf>) {
@@ -152,9 +173,15 @@ impl TextSystem {
     }
 
     pub(super) fn finish_script(&mut self, index: usize, source: FontSource, mono: Option<FontSource>) -> bool {
+        self.fallbacks.async_load.clear_script_pending(index);
         let added = self.load_font_source(source);
         let mut changed = !added.is_empty();
-        if changed { self.append_script_fallbacks(fallback::SCRIPT_FONTS[index].script, &added); }
+        if changed {
+            if index < 64 {
+                self.scripts |= 1u64 << index;
+            }
+            self.append_script_fallbacks(fallback::SCRIPT_FONTS[index].script, &added);
+        }
         if let Some(mono_src) = mono {
             self.load_font_source(mono_src);
             let present = self.present_font_families(fallback::MONO_SCRIPT_FAMILIES);
@@ -277,15 +304,18 @@ impl TextSystem {
             (),
             cached,
             #[cfg(not(target_arch = "wasm32"))]
-            |ts, ()| FallbackJob::Script {
-                index,
-                sample: ch,
-                locale: locale.map(str::to_owned),
-                also_mono_scripts: needs_mono && ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+            |ts, ()| {
+                ts.fallbacks.async_load.mark_script_pending(index);
+                FallbackJob::Script {
+                    index,
+                    sample: ch,
+                    locale: locale.map(str::to_owned),
+                    also_mono_scripts: needs_mono && ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts),
+                }
             },
             |()| {
                 // The whole family, so a medium label takes its Semibold and a heading its Bold.
-                let files: Vec<_> = super::platform::fallback_family_files(&[ch], locale).into_iter().take(16).collect();
+                let files = script_fallback_paths(index, ch, locale);
                 let mono = needs_mono.then(|| FontSource::Paths(super::platform::family_files(fallback::MONO_SCRIPT_FAMILIES)));
                 (FontSource::Paths(files), mono)
             },

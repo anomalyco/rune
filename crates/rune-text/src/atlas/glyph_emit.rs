@@ -148,8 +148,9 @@ impl TextSystem {
                 let face = Face::of(&glyph_run, &mut coords);
                 let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
                 let baseline = (origin[1] + face.baseline * k).round();
+                let mark_ys = crate::layout::symbol_spacing::run_mark_y_offsets(&glyph_run);
                 let mut rel = glyph_run.offset();
-                for g in glyph_run.glyphs() {
+                for (run_gi, g) in glyph_run.glyphs().enumerate() {
                     let cluster_byte = if need_bytes {
                         let b = table.get(gi).copied().unwrap_or(0);
                         gi += 1;
@@ -159,8 +160,9 @@ impl TextSystem {
                     };
                     let ink = if self.ink_spans.is_empty() { 0 } else { self.ink_at(cluster_byte, &mut cursor) };
                     let byte = if bytes { cluster_byte } else { 0 };
-                    let at = if k == 1.0 { [origin[0] + rel + (g.x + shift_x), baseline + g.y] }
-                        else { [origin[0] + (rel + (g.x + shift_x)) * k, baseline + g.y * k] };
+                    let gy = mark_ys.as_ref().and_then(|ys| ys.get(run_gi).copied()).unwrap_or(g.y);
+                    let at = if k == 1.0 { [origin[0] + rel + (g.x + shift_x), baseline + gy] }
+                        else { [origin[0] + (rel + (g.x + shift_x)) * k, baseline + gy * k] };
                     self.push_glyph(&face, &coords, g.id, at, k, ink, byte, out);
                     rel += g.advance;
                 }

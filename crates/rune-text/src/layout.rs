@@ -36,6 +36,7 @@ pub(crate) mod span;
 #[cfg(test)]
 mod span_style_tests;
 pub(crate) mod span_map;
+pub(crate) mod symbol_spacing;
 pub(crate) mod tabular;
 #[cfg(test)]
 mod trak_span_spacing_tests;

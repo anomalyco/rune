@@ -160,8 +160,10 @@ impl TextSystem {
                 }
             }
             if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
-                if self.scripts & (1 << i) == 0 {
-                    self.scripts |= 1 << i;
+                if self.scripts & (1 << i) == 0
+                    && !self.fallbacks.async_load.is_script_pending(i)
+                    && !scripts.iter().any(|&(idx, _)| idx == i)
+                {
                     scripts.push((i, ch));
                 }
                 continue;
@@ -449,5 +451,30 @@ impl TextSystem {
             }
         }
         rune_core::marks::mark("text.fallback.loaded");
+    }
+
+    /// Loads CJK fallbacks for any per-paragraph language override not yet queried in
+    /// `self.fallbacks.cjk`, so mixed-script multi-paragraph text loads each region's Han font.
+    pub(crate) fn load_cjk_overrides(
+        &mut self,
+        text: &str,
+        style: rune_core::tok::TextStyle,
+        overrides: &[(std::ops::Range<usize>, Option<parley::fontique::Language>)],
+    ) {
+        if overrides.is_empty() || !self.allows_system_fonts() {
+            return;
+        }
+        let empty_mono = crate::layout::span_map::SpanMap::empty();
+        for (range, lang) in overrides {
+            let Some(slice) = text.get(range.clone()) else { continue };
+            if slice.is_ascii() || !slice.chars().any(is_cjk) {
+                continue;
+            }
+            let key = lang.as_ref().map(|l| l.to_string());
+            if self.fallbacks.cjk.contains(&key) {
+                continue;
+            }
+            self.load_fallbacks(slice, style, &[], &empty_mono, &[], &[], *lang);
+        }
     }
 }

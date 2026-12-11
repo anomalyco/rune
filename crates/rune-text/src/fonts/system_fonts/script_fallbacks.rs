@@ -7,6 +7,48 @@ use super::{css_or_named, slot_resolves};
 #[cfg(test)]
 use super::{LoadedFiles, load_files};
 
+/// Base BCP 47 retry locales for DirectWrite when a regional tag (such as `pa-Arab-PK` without
+/// optional Urdu/Punjabi supplemental fonts) yields no local font file.
+///
+/// Always ends with `""` (DirectWrite's language-neutral invariant locale) unless already tried,
+/// preceded by the canonical base language of any covered `SCRIPT_FONTS` script in `chars`
+/// (e.g. `"ar"` for Arabic-script Punjabi).
+#[cfg(any(windows, test))]
+pub(super) fn fallback_retry_locales(chars: &[char], locale: Option<&str>) -> Vec<&'static str> {
+    let mut retries: Vec<&'static str> = Vec::new();
+    for sf in crate::fonts::fallback::SCRIPT_FONTS {
+        if !chars.iter().any(|&ch| sf.covers(ch)) {
+            continue;
+        }
+        let base = match sf.script {
+            b"Arab" => "ar",
+            b"Hebr" => "he",
+            b"Deva" => "hi",
+            b"Beng" => "bn",
+            b"Thai" => "th",
+            _ => continue,
+        };
+        if locale.is_none_or(|l| !l.eq_ignore_ascii_case(base)) && !retries.contains(&base) {
+            retries.push(base);
+        }
+    }
+    if locale != Some("") {
+        retries.push("");
+    }
+    retries
+}
+
+/// Built-in Windows families for each `SCRIPT_FONTS` script, used as a last resort if DirectWrite
+/// `MapCharacters` yields no local font file even after neutral-locale retries.
+#[cfg(windows)]
+pub(super) fn windows_script_default_families(script: &[u8; 4]) -> &'static [&'static str] {
+    match script {
+        b"Arab" | b"Hebr" => &["Segoe UI", "Arial"],
+        b"Deva" | b"Beng" => &["Nirmala UI", "Nirmala Text"],
+        b"Thai" => &["Leelawadee UI", "Tahoma"],
+        _ => &[],
+    }
+}
 /// Han, kana, hangul, bopomofo and their punctuation and full-width forms.
 pub(super) fn is_cjk(ch: char) -> bool {
     matches!(ch as u32,
@@ -207,6 +249,58 @@ impl TextSystem {
             &mut self.font_cx.collection,
             FallbackKey::new(Script::from_bytes(*script), None),
             added,
+        );
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use parley::fontique::Blob;
+
+    use super::fallback_retry_locales;
+    use crate::TextSystem;
+    use crate::fonts::fallback;
+    use crate::fonts::system_fonts::tests::make_test_font;
+
+    #[test]
+    fn pa_arab_pk_retries_base_arabic_then_neutral_locale() {
+        assert_eq!(fallback_retry_locales(&['گ', 'ں'], Some("pa-Arab-PK")), vec!["ar", ""]);
+        assert_eq!(fallback_retry_locales(&['گ'], Some("ar")), vec![""]);
+        assert_eq!(fallback_retry_locales(&['گ'], Some("")), vec!["ar"]);
+        assert_eq!(fallback_retry_locales(&['ש'], Some("yi-Hebr")), vec!["he", ""]);
+        assert_eq!(fallback_retry_locales(&['ཀ'], Some("dz")), vec![""]);
+    }
+
+    #[test]
+    fn empty_script_fallback_never_permanently_latches_script_bit() {
+        let arab_idx = fallback::SCRIPT_FONTS
+            .iter()
+            .position(|f| f.script == b"Arab")
+            .expect("Arab script entry");
+        let mut ts = TextSystem::new_local(&[], ("Inter", "Inter"));
+        assert_eq!(ts.scripts & (1u64 << arab_idx), 0);
+
+        // Failed lookup (zero families returned) must NOT latch the script bit.
+        assert!(!ts.register_script_entries(arab_idx, Vec::new()));
+        assert_eq!(
+            ts.scripts & (1u64 << arab_idx),
+            0,
+            "empty script load must not permanently latch self.scripts"
+        );
+
+        if !crate::system_fonts_enabled() {
+            return;
+        }
+        // Subsequent retry returning a real Arabic font registers and latches the bit.
+        let arabic_bytes = make_test_font("TestArabicFallback", &['گ', 'ھ', 'ر', 'ں'], false);
+        let entry = (PathBuf::from("test-arabic-fallback.ttf"), Blob::new(Arc::new(arabic_bytes)));
+        assert!(ts.register_script_entries(arab_idx, vec![entry]));
+        assert_ne!(
+            ts.scripts & (1u64 << arab_idx),
+            0,
+            "successful script load should latch self.scripts"
         );
     }
 }

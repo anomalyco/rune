@@ -278,6 +278,8 @@ pub(super) struct AsyncFallbacks {
     inbox: Option<Arc<Inbox>>,
     /// One load state per [`FallbackSlot`], in its order.
     slots: [SlotLoadState; FallbackSlot::COUNT],
+    /// Bit `i` is set while an async `FallbackJob::Script` for `SCRIPT_FONTS[i]` is in flight.
+    scripts_pending: u64,
     #[cfg(not(windows))]
     #[cfg_attr(target_vendor = "apple", allow(dead_code))]
     pub(super) emoji_wanted_with_symbols: bool,
@@ -316,6 +318,29 @@ impl AsyncFallbacks {
     #[inline]
     pub(super) fn is_pending(&self, slot: FallbackSlot) -> bool {
         self.slots[slot.index()] == SlotLoadState::Pending
+    }
+
+    /// Whether an async job for `SCRIPT_FONTS[index]` is currently in flight.
+    #[inline]
+    pub(super) fn is_script_pending(&self, index: usize) -> bool {
+        index < 64 && (self.scripts_pending & (1u64 << index)) != 0
+    }
+
+    /// Marks `SCRIPT_FONTS[index]` as having an async load in flight.
+    #[inline]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(super) fn mark_script_pending(&mut self, index: usize) {
+        if index < 64 {
+            self.scripts_pending |= 1u64 << index;
+        }
+    }
+
+    /// Clears the in-flight bit for `SCRIPT_FONTS[index]` once its result arrives.
+    #[inline]
+    pub(super) fn clear_script_pending(&mut self, index: usize) {
+        if index < 64 {
+            self.scripts_pending &= !(1u64 << index);
+        }
     }
 
     /// Marks `slot` pending unless its load is already in flight or done, so a frame that runs
@@ -449,9 +474,7 @@ fn run_job(job: FallbackJob) -> FallbackResult {
             locale,
             also_mono_scripts,
         } => {
-            let files = platform::fallback_family_files(&[sample], locale.as_deref())
-                .into_iter()
-                .take(16);
+            let files = super::dispatch::script_fallback_paths(index, sample, locale.as_deref());
             let entries = blobs::preload_paths(files);
             let mono_entries = also_mono_scripts.then(|| {
                 blobs::preload_paths(platform::family_files(fallback::MONO_SCRIPT_FAMILIES))
