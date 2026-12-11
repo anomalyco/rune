@@ -510,6 +510,7 @@ pub(super) fn dispatch_with_target(
                         let follow = machine::step(
                             &mut host.state,
                             Event::FrameDone {
+                                drew: outcome.drew,
                                 animating: needs_redraw,
                                 wake_after_secs: wake,
                                 editor: editor.config,
@@ -564,8 +565,23 @@ pub(super) fn dispatch_with_target(
                                 apply_view_schedule(env, &host.bridge, next);
                             }
                         }
-                    } else if super::inspect::pump_host(env, host) || pre_draw_changed {
-                        host.state.pending_wake = true;
+                    } else {
+                        let inspect_woke = super::inspect::pump_host(env, host);
+                        let ime_editor = host.state.ime_editor;
+                        let follow = machine::step(
+                            &mut host.state,
+                            Event::FrameDone {
+                                drew: false,
+                                animating: pre_draw_changed || inspect_woke,
+                                wake_after_secs: None,
+                                editor: ime_editor,
+                                ime_restart: false,
+                                field_tap: false,
+                            },
+                        );
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
                     }
                 }
                 Effect::DetachHost => {

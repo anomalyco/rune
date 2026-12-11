@@ -507,13 +507,21 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 
 #[test]
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
-    use super::can_offload_present;
+    use super::{can_offload_present, can_offload_surface_present};
 
     assert!(can_offload_present(wgpu::Backend::Vulkan, true, false));
     assert!(!can_offload_present(wgpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
     assert!(!can_offload_present(wgpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
     assert!(!can_offload_present(wgpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
     assert!(!can_offload_present(wgpu::Backend::Noop, true, false));
+
+    // First frame on every newly attached surface stays inline so slow software Vulkan completes
+    // submit + present before on_ready and warm_effects() run; steady-state frames still offload.
+    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, true, false, false));
+    assert!(can_offload_surface_present(wgpu::Backend::Vulkan, true, false, true));
+    assert!(!can_offload_surface_present(wgpu::Backend::Gl, true, false, true));
+    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, false, false, true));
+    assert!(!can_offload_surface_present(wgpu::Backend::Vulkan, true, true, true));
 }
 
 #[test]

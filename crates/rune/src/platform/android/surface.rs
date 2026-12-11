@@ -233,6 +233,22 @@ pub(super) fn can_offload_present(
     backend == wgpu::Backend::Vulkan && submits_plainly && !gpu_lost
 }
 
+/// Whether the current surface frame may offload submit/present to `PresentWorker`.
+///
+/// The first frame on every newly attached `ANativeWindow` (`surface_presented == false`) submits
+/// and presents synchronously on the UI thread so slow software Vulkan devices hand frame 1 to
+/// SurfaceFlinger before `on_ready` fires and before background `warm_effects()` shader compiles
+/// contend for the device. Steady-state frames (`surface_presented == true`) keep offloading.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(super) fn can_offload_surface_present(
+    backend: wgpu::Backend,
+    submits_plainly: bool,
+    gpu_lost: bool,
+    surface_presented: bool,
+) -> bool {
+    surface_presented && can_offload_present(backend, submits_plainly, gpu_lost)
+}
+
 /// Converts a Choreographer `System.nanoTime() - frameTimeNanos` offset into an `Instant`
 /// anchored to `now`, returning `None` when `lag_nanos` is zero or outside sane vsync bounds.
 #[cfg(any(target_os = "android", test))]
@@ -325,6 +341,7 @@ pub(crate) struct AndroidSurface {
     generation: u64,
     gpu_generation: u64,
     has_presented: bool,
+    surface_presented: bool,
     suspended: bool,
     surface_health: EmbedSurfaceHealth,
     last_submit_nanos: Arc<AtomicU64>,
@@ -376,6 +393,7 @@ impl AndroidSurface {
             generation: 1,
             gpu_generation: 1,
             has_presented: false,
+            surface_presented: false,
             suspended: viewport.0 <= 0.0 || viewport.1 <= 0.0,
             surface_health: EmbedSurfaceHealth::default(),
             last_submit_nanos: Arc::new(AtomicU64::new(0)),
@@ -506,6 +524,7 @@ impl AndroidSurface {
         self.requested_transparent = transparent;
         self.effective_transparent = effective_transparent;
         self.generation = self.generation.wrapping_add(1).max(1);
+        self.surface_presented = false;
         self.surface_health.step(EmbedSurfaceEvent::Resized);
         self.suspended = viewport.0 <= 0.0 || viewport.1 <= 0.0;
         Ok((size, scale))
@@ -587,6 +606,7 @@ impl AndroidSurface {
         self.wait_present();
         self.surface = None;
         self.alpha = None;
+        self.surface_presented = false;
         self.suspended = true;
     }
 

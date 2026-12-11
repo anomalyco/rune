@@ -79,7 +79,7 @@ open class RuneView @JvmOverloads constructor(
     context: Context,
     libName: String,
     retainedHostToken: Long = 0L,
-) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
+) : SurfaceView(context), SurfaceHolder.Callback2, Choreographer.FrameCallback {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
@@ -1745,21 +1745,40 @@ open class RuneView @JvmOverloads constructor(
         applySurfaceFrameRate(surface, 0f)
     }
 
-    override fun surfaceCreated(holder: SurfaceHolder) {
-        if (detached) return
-        surfaceAttached = true
+    private fun attachSurface(holder: SurfaceHolder, widthPx: Int, heightPx: Int): Boolean {
+        if (detached) return false
         votedRefreshHz = 0f
         voteHighRefreshRate(holder.surface)
+        val attached = nativeSurfaceCreated(holder.surface, widthPx, heightPx, density(), isDarkMode())
+        surfaceAttached = attached
+        return attached
+    }
+
+    override fun surfaceCreated(holder: SurfaceHolder) {
+        if (detached) return
         val frame = holder.surfaceFrame
         val w = if (frame.width() > 0) frame.width() else width
         val h = if (frame.height() > 0) frame.height() else height
-        nativeSurfaceCreated(holder.surface, w, h, density(), isDarkMode())
+        attachSurface(holder, w, h)
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
         if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            attachSurface(holder, width, height)
+            return
+        }
         voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
+    }
+
+    override fun surfaceRedrawNeeded(holder: SurfaceHolder) {
+        if (detached) return
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        } else {
+            nativeWake()
+        }
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
@@ -2404,6 +2423,9 @@ open class RuneView @JvmOverloads constructor(
         syncHourCycle()
         syncTextScale()
         syncLocales()
+        if (!surfaceAttached && holder.surface.isValid) {
+            surfaceCreated(holder)
+        }
         nativeResume()
     }
 
@@ -2686,7 +2708,7 @@ open class RuneView @JvmOverloads constructor(
         height: Int,
         density: Float,
         dark: Boolean,
-    )
+    ): Boolean
     private external fun nativeSurfaceChanged(width: Int, height: Int, density: Float)
     private external fun nativeSurfaceDestroyed()
     private external fun nativeFrame(lagNanos: Long)

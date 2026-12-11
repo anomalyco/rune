@@ -53,7 +53,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
 
         let mut methods = vec![
             jni_method(c"nativeInit", c"(Ljava/lang/String;)V", native_init as *const () as *mut c_void),
-            jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)V", native_surface_created as *const () as *mut c_void),
+            jni_method(c"nativeSurfaceCreated", c"(Landroid/view/Surface;IIFZ)Z", native_surface_created as *const () as *mut c_void),
             jni_method(c"nativeSurfaceChanged", c"(IIF)V", native_surface_changed as *const () as *mut c_void),
             jni_method(c"nativeSurfaceDestroyed", c"()V", native_surface_destroyed as *const () as *mut c_void),
             jni_method(c"nativeFrame", c"(J)V", native_frame as *const () as *mut c_void),
@@ -252,9 +252,9 @@ unsafe extern "system" fn native_init(
 
 unsafe extern "system" fn native_surface_created(
     env: *mut JNIEnv, this: jobject, surface: jobject, width: jint, height: jint, density: jfloat, dark: jboolean,
-) {
-    jni_guard((), || {
-        if surface.is_null() { return; }
+) -> jboolean {
+    jni_guard(JNI_FALSE, || {
+        if surface.is_null() { return JNI_FALSE; }
         // SAFETY: `env` and `surface` are valid JNI handles for `android.view.Surface`.
         let win = unsafe { ndk_sys::ANativeWindow_fromSurface(env, surface) };
         if win.is_null() {
@@ -267,7 +267,7 @@ unsafe extern "system" fn native_surface_created(
                 None,
                 msg,
             );
-            return;
+            return JNI_FALSE;
         }
         let _ = dispatch(
             env,
@@ -280,6 +280,14 @@ unsafe extern "system" fn native_surface_created(
             },
             win,
         );
+        let attached = HOST.with(|slot| {
+            slot.borrow().as_ref().is_some_and(|host| {
+                !host.state.is_inactive()
+                    && host.matches_view(env, this)
+                    && host.has_attached_surface()
+            })
+        });
+        if attached { JNI_TRUE } else { JNI_FALSE }
     })
 }
 

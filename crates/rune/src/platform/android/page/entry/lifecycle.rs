@@ -549,6 +549,20 @@ impl<S: 'static> TypedPage<S> {
         stale || rt.core().stale()
     }
 
+    pub(in super::super) fn run_on_quit_inner(&mut self, env: StackEnv, wake: &Waker) {
+        let Some(f) = self.on_quit.take() else {
+            return;
+        };
+        self.ensure_runtime_inner(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.update(f);
+            #[cfg(target_os = "android")]
+            self.clipboard.flush_core(rt.core_mut());
+            #[cfg(not(target_os = "android"))]
+            crate::clipboard::flush_memory(rt.core_mut());
+        }
+    }
+
     pub(in super::super) fn notify_clock_change_inner(&mut self, kind: crate::ClockChangeKind) {
         if let Some(rt) = &mut self.rt {
             rt.with_driver(&mut |core, app| {
