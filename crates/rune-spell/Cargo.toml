@@ -3,12 +3,13 @@ name = "rune-spell"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux and web Hunspell via spellbook."
+description = "Platform spell checking for Rune: Windows ISpellChecker, macOS NSSpellChecker, Linux Hunspell via spellbook, and lazy browser spell.wasm."
 
 [features]
 default = ["hunspell"]
-# Pure-Rust Hunspell spellchecking via `spellbook` (MPL-2.0) and `unicode-segmentation` on Linux
-# and `wasm32`. Off, Linux and `wasm32` fall back to a no-op backend without compiling `spellbook`.
+# Pure-Rust Hunspell spellchecking via `spellbook` (MPL-2.0) on Linux and lazy `spell.wasm` on
+# browser `wasm32`, using `unicode-segmentation` for word boundaries. Off, Linux and `wasm32` fall
+# back to a no-op backend without compiling `spellbook` or browser Wasm host code.
 hunspell = [
     "dep:spellbook",
     "dep:unicode-segmentation",
@@ -32,15 +33,17 @@ objc2-foundation = { workspace = true, features = ["std", "NSArray", "NSDictiona
 windows = { workspace = true, features = ["Win32_Foundation", "Win32_Globalization", "Win32_System_Com"] }
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_LibraryLoader"] }
 
-[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 spellbook = { version = "0.4", optional = true }
+
+[target.'cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown")))'.dependencies]
 unicode-segmentation = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 js-sys = { workspace = true, optional = true }
 wasm-bindgen = { workspace = true, optional = true }
 wasm-bindgen-futures = { workspace = true, optional = true }
-web-sys = { workspace = true, optional = true, features = ["console"] }
+web-sys = { workspace = true, optional = true, features = ["AbortController", "AbortSignal", "console", "Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]
 spellbook = "0.4"

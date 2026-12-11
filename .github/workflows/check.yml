@@ -47,6 +47,11 @@ jobs:
         run: |
           cargo check --locked -p rune-mermaid --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/mermaid-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
+      - name: Check rune-spell and spell-wasm guest on wasm32-unknown-unknown
+        run: |
+          cargo check --locked -p rune-spell --target wasm32-unknown-unknown --lib
+          cargo check --locked -p rune-spell --no-default-features --target wasm32-unknown-unknown --lib
+          cargo check --locked --manifest-path tools/spell-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
       - name: Check browser wasm32 without svg feature
         run: cargo check --locked -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
       - name: Check hot feature
