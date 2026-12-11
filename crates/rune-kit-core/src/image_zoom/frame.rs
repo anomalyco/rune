@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use rune::{Color, El, Icon, Key, KeyEvent, Tx, col, el};
 
-use super::controls::{ControlsBind, ControlsConfig, KEY, PAD, band};
+use super::controls::{ControlsBind, ControlsConfig, KEY, PAD, band, root_el};
 use crate::{Button, IconButton, Kit, overlays::combobox::builder_setters};
 
 type OnAction<S> = Rc<dyn Fn(&mut S, &mut Tx)>;
@@ -89,7 +89,7 @@ impl<S: 'static> FrameBind for FrameHandlers<S> {
             Some(z) => (Some(z.zoom_out.clone()), Some(z.fit.clone()), Some(z.zoom_in.clone())),
             None => (None, None, None),
         };
-        e.modal_tx(false, move |s: &mut S, tx: &mut Tx| {
+        e.modal_tx(true, move |s: &mut S, tx: &mut Tx| {
             call(&dismiss, s, tx);
         })
         .on_wheel(|_: &mut S, _, _: &mut Tx| true)
@@ -119,11 +119,13 @@ struct PreviewFrameCore {
     content: El,
     level: Option<String>,
     controls: ControlsConfig,
+    label: Option<String>,
+    focus_return: Option<String>,
 }
 
 impl PreviewFrameCore {
     fn new(content: El) -> Self {
-        Self { content, level: None, controls: ControlsConfig::default() }
+        Self { content, level: None, controls: ControlsConfig::default(), label: None, focus_return: None }
     }
 
     fn build(self, k: &Kit, bind: &dyn FrameBind) -> El {
@@ -138,7 +140,7 @@ impl PreviewFrameCore {
             .pin(Some(PAD), Some(band(k)), Some(PAD), Some(band(k)))
             .center()
             .child(self.content.no_window_drag());
-        bind.root(el().key(KEY).absolute(0.0, 0.0).w_full().h_full().focusable(true).no_focus_ring())
+        bind.root(root_el(self.label, self.focus_return))
             .child(backdrop)
             .child(body)
             .child(bar_row)
@@ -232,6 +234,20 @@ impl<S: 'static> PreviewFrame<S> {
         close: impl Into<String>,
     ) -> Self {
         self.core.controls.set_labels(zoom_out, fit, zoom_in, close);
+        self
+    }
+
+    /// Accessible name (`aria-label`) on the preview modal dialog (`"Preview"` when unset or
+    /// blank).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.core.label = crate::nonblank(label);
+        self
+    }
+
+    /// Key of the element that receives keyboard focus when the preview frame closes
+    /// ([`El::focus_return`]). Blank values leave it unset.
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self {
+        self.core.focus_return = crate::nonblank(key);
         self
     }
 

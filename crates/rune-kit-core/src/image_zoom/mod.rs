@@ -42,7 +42,7 @@ use std::time::Duration;
 use rune::{Color, Cursor, Drag, El, Icon, Key, KeyEvent, Live, Phase, Tx, el};
 
 use crate::{Button, IconButton, Kit};
-use controls::{ControlsBind, ControlsConfig, PAD, band};
+use controls::{ControlsBind, ControlsConfig, PAD, band, root_el};
 #[cfg(test)]
 use controls::default_icons;
 use gesture::{Effect, Event, Gesture, State};
@@ -350,7 +350,7 @@ impl<S: 'static> PreviewBind for PreviewHandlers<S> {
         let (modal_lens, drag_lens, key_lens) = (self.lens.clone(), self.lens.clone(), self.lens.clone());
         let (dismiss, close, key_close) = (self.close.clone(), self.close.clone(), self.close.clone());
         let first = self.key.clone();
-        e.modal_tx(false, move |s: &mut S, tx: &mut Tx| {
+        e.modal_tx(true, move |s: &mut S, tx: &mut Tx| {
             if modal_lens(s).owns_escape() { modal_lens(s).fit(tx) } else if let Some(c) = &dismiss { c(s, tx) }
         })
         .on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
@@ -374,6 +374,8 @@ struct PreviewCore {
     format: fn(u32) -> String,
     controls: ControlsConfig,
     pan_cursors: bool,
+    label: Option<String>,
+    focus_return: Option<String>,
 }
 
 impl PreviewCore {
@@ -384,6 +386,8 @@ impl PreviewCore {
             format: |n| format!("{n}%"),
             controls: ControlsConfig::default(),
             pan_cursors: true,
+            label: None,
+            focus_return: None,
         }
     }
 
@@ -407,7 +411,7 @@ impl PreviewCore {
         }
         // The preview holds focus, so its keys reach it before the app's (which zoom the window
         // on the same shortcuts) wherever the pointer pressed.
-        bind.root(el().key(KEY).absolute(0.0, 0.0).w_full().h_full().focusable(true).no_focus_ring())
+        bind.root(root_el(self.label, self.focus_return))
             .child(body_el)
             .child(bar_row)
     }
@@ -473,6 +477,20 @@ impl<S: 'static> Preview<S> {
         self
     }
 
+    /// Accessible name (`aria-label`) on the preview modal dialog (`"Preview"` when unset or
+    /// blank).
+    pub fn label(mut self, label: impl Into<String>) -> Self {
+        self.core.label = crate::nonblank(label);
+        self
+    }
+
+    /// Key of the element that receives keyboard focus when the preview closes
+    /// ([`El::focus_return`]). Blank values leave it unset.
+    pub fn focus_return(mut self, key: impl Into<String>) -> Self {
+        self.core.focus_return = crate::nonblank(key);
+        self
+    }
+
     /// Accessible names: zoom out, zoom to fit (also the level's tooltip), zoom in and close.
     pub fn labels(mut self, zoom_out: impl Into<String>, fit: impl Into<String>, zoom_in: impl Into<String>, close: impl Into<String>) -> Self {
         self.core.controls.set_labels(zoom_out, fit, zoom_in, close);
@@ -502,3 +520,7 @@ impl<S: 'static> Preview<S> {
 #[cfg(test)]
 #[path = "preview_tests.rs"]
 mod preview_tests;
+
+#[cfg(test)]
+#[path = "preview_a11y_tests.rs"]
+mod preview_a11y_tests;

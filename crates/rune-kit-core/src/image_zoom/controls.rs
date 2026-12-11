@@ -9,6 +9,27 @@ use crate::{Button, IconButton, IconButtonVariant, Kit};
 pub const CLOSE_KEY: &str = "image-preview-close";
 /// The preview, which takes focus back when a press lands outside its controls.
 pub const KEY: &str = "image-preview";
+/// Default accessible name for [`super::Preview`] and [`super::PreviewFrame`] modal dialogs.
+pub(super) const DEFAULT_LABEL: &str = "Preview";
+
+/// Builds the shared modal dialog root (`KEY`) for [`super::Preview`] and
+/// [`super::PreviewFrame`] with `role("dialog")`, an accessible `label` (defaulting to
+/// [`DEFAULT_LABEL`]), and optional `focus_return`.
+pub(super) fn root_el(label: Option<String>, focus_return: Option<String>) -> El {
+    let mut root = el()
+        .key(KEY)
+        .role("dialog")
+        .label(label.unwrap_or_else(|| DEFAULT_LABEL.to_owned()))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .focusable(true)
+        .no_focus_ring();
+    if let Some(key) = focus_return {
+        root = root.focus_return(key);
+    }
+    root
+}
 
 /// Points between the window's top and bottom edges and the body the preview lays out in.
 const BAND: f32 = 44.0;
@@ -126,7 +147,8 @@ impl ControlsConfig {
         bar = bar.child(
             bind.close(IconButton::new(k.glyph.close).variant(IconButtonVariant::Ghost).label(close_label))
                 .build(k)
-                .key(CLOSE_KEY),
+                .key(CLOSE_KEY)
+                .autofocus(),
         );
 
         let flank = |slot: Option<El>| {
