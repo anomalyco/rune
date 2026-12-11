@@ -1,7 +1,9 @@
 //! Owned scale-override paint payload (`ScaledPaint`), effect-slot inspection (`EffectSlot`),
 //! offscreen frame preparation, and borrowed GPU subtree readback (`SubtreeCapture`).
 
-use rune_image::pixels::{ImageAtlas, Pixels};
+use rune_image::pixels::ImageAtlas;
+#[cfg(not(target_arch = "wasm32"))]
+use rune_image::pixels::Pixels;
 #[cfg(feature = "media")]
 use rune_media::native_surface::SurfaceDraw;
 use rune_text::{Atlas, FontSmoothing};

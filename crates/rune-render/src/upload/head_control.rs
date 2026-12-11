@@ -67,11 +67,28 @@ impl Drop for PinnedBudgetAtlases {
     }
 }
 
+/// Wrapper around `wgpu::Texture` so [`ManagedHeadTexture`] satisfies `Send + Sync` on
+/// single-threaded `wasm32` where WebGPU handles contain `!Send` `Rc` / JS references.
+struct HeadTexture(wgpu::Texture);
+
+// SAFETY: `wasm32` without `atomics` is strictly single-threaded; all accesses and drops of the
+// wrapped `wgpu::Texture` occur on that single thread.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[allow(unsafe_code)]
+unsafe impl Send for HeadTexture {}
+
+// SAFETY: `wasm32` without `atomics` is strictly single-threaded; no cross-thread access to the
+// wrapped `wgpu::Texture` can occur, and `ManagedHeadTexture` also serializes access behind a
+// `Mutex`.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+#[allow(unsafe_code)]
+unsafe impl Sync for HeadTexture {}
+
 /// Concrete [`GpuHeadControl`] owning a budgeted standalone head `wgpu::Texture` so the
 /// process-wide residency coordinator can transition it between `NonVolatile`, `Volatile` (Metal
 /// `MTLPurgeableState.volatile`), and `Empty`/released across windows and devices.
 pub(crate) struct ManagedHeadTexture {
-    texture: Mutex<Option<wgpu::Texture>>,
+    texture: Mutex<Option<HeadTexture>>,
     slot: Option<Weak<GpuResidentSlot>>,
     device_key: u64,
     supports_purgeable: bool,
@@ -85,7 +102,7 @@ impl ManagedHeadTexture {
         supports_purgeable: bool,
     ) -> Arc<dyn GpuHeadControl> {
         Arc::new(Self {
-            texture: Mutex::new(Some(texture)),
+            texture: Mutex::new(Some(HeadTexture(texture))),
             slot,
             device_key,
             supports_purgeable,
@@ -102,7 +119,7 @@ impl GpuHeadControl for ManagedHeadTexture {
         let Some(tex) = guard.as_ref() else {
             return false;
         };
-        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Volatile).is_some()
+        rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Volatile).is_some()
     }
 
     fn make_non_volatile(&self) -> bool {
@@ -115,7 +132,7 @@ impl GpuHeadControl for ManagedHeadTexture {
             if !self.supports_purgeable {
                 return true;
             }
-            match rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::NonVolatile) {
+            match rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::NonVolatile) {
                 Some(rune_gpu::PurgeableState::Empty) => {
                     evicted_tex = guard.take();
                     false
@@ -125,7 +142,7 @@ impl GpuHeadControl for ManagedHeadTexture {
             }
         };
         if let Some(tex) = evicted_tex {
-            tex.destroy();
+            tex.0.destroy();
             drop(tex);
             if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
                 slot.evict_device(self.device_key);
@@ -142,16 +159,16 @@ impl GpuHeadControl for ManagedHeadTexture {
         let Some(tex) = guard.as_ref() else {
             return false;
         };
-        rune_gpu::set_texture_purgeable(tex, rune_gpu::PurgeableState::Empty).is_some()
+        rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Empty).is_some()
     }
 
     fn release(&self) {
         let tex = self.texture.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tex) = tex {
             if self.supports_purgeable {
-                let _prev = rune_gpu::set_texture_purgeable(&tex, rune_gpu::PurgeableState::Empty);
+                let _prev = rune_gpu::set_texture_purgeable(&tex.0, rune_gpu::PurgeableState::Empty);
             }
-            tex.destroy();
+            tex.0.destroy();
             drop(tex);
         }
         if let Some(slot) = self.slot.as_ref().and_then(Weak::upgrade) {
