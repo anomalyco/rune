@@ -788,3 +788,62 @@ fn window_focus_false_when_already_unfocused_finishes_active_composition() {
     assert_eq!(rt.state.app_focus, [false], "repeat blur must not re-fire App::on_focus");
     assert_eq!(rt.state.el_focus, [false], "repeat blur must not re-fire El::on_window_focus");
 }
+
+#[test]
+fn direct_keys_lost_finishes_active_and_queued_ime_composition() {
+    use crate::{Ime, TextEdit, TextStyle, text_input};
+
+    #[derive(Default)]
+    struct State {
+        edit: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        text_input(&s.edit, TextStyle::new(14.0, 400.0))
+            .single_line()
+            .key("field")
+            .size(180.0, 32.0)
+            .on_edit(|s: &mut State| &mut s.edit)
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (200.0, 60.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("field", false));
+    rt.frame(0.0);
+
+    // 1. Active composition on a focused field is committed by a direct `keys_lost()` call.
+    rt.ime(Ime::Preedit("ni".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.edit.preedit().is_some());
+    rt.keys_lost();
+    assert!(rt.core().edit.ime_reset, "direct keys_lost must request platform IME reset");
+    assert!(rt.core().keys_queued(), "direct keys_lost must wake hidden hosts for FinishIme");
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "ni");
+    assert!(rt.state.edit.preedit().is_none());
+
+    // 2. While `keys_lost` is already latched, a subsequent active composition is still finished
+    //    and reported via `keys_queued()` by another direct `keys_lost()`.
+    rt.ime(Ime::Preedit("hao".into(), None, Vec::new()));
+    rt.frame(0.0);
+    assert!(rt.state.edit.preedit().is_some());
+    rt.core_mut().edit.ime_reset = false;
+    rt.keys_lost();
+    assert!(rt.core().edit.ime_reset);
+    assert!(rt.core().keys_queued(), "repeat direct keys_lost still wakes hidden host for FinishIme");
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "nihao");
+    assert!(rt.state.edit.preedit().is_none());
+
+    // 3. Same-turn queued preedit followed immediately by direct `keys_lost()` commits cleanly.
+    rt.ime(Ime::Preedit("!".into(), None, Vec::new()));
+    rt.keys_lost();
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "nihao!");
+    assert!(rt.state.edit.preedit().is_none());
+
+    // 4. Clean repeat `keys_lost()` when no composition or held keys remain queues nothing.
+    rt.core_mut().edit.ime_reset = false;
+    rt.keys_lost();
+    assert!(!rt.core().edit.ime_reset);
+    assert!(!rt.core().keys_queued());
+}

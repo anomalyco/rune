@@ -203,3 +203,62 @@ fn paste_buffered_key_keeps_arrival_modifiers_after_later_release() {
     );
     assert_eq!(rt.key_modifier_state(), KeyModifierState::default());
 }
+
+#[test]
+fn pointer_lock_motion_does_not_coalesce_across_modifier_state_changes() {
+    #[derive(Default)]
+    struct Seen {
+        motions: Vec<([f32; 2], KeyModifierState)>,
+    }
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().key("viewport")
+            .size(160.0, 120.0)
+            .pointer_lock(|s: &mut Seen, delta, tx| {
+                s.motions.push((delta, tx.key_modifier_state()));
+            })
+    }
+
+    let mut rt = Runtime::new(Seen::default(), view, (160.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.pointer_down(80.0, 60.0);
+    rt.pointer_up(80.0, 60.0);
+    rt.frame(0.0);
+    assert!(rt.pointer_locked());
+
+    let plain = KeyModifierState::default();
+    let hyper = plain.with_hyper(true);
+
+    // Motions before a modifier transition stay stamped under `plain`; motions after
+    // `set_key_modifier_state(hyper)` must not coalesce into the pre-modifier action, but do
+    // coalesce with each other under `hyper`.
+    rt.pointer_motion(10.0, 2.0);
+    rt.pointer_motion(4.0, 3.0);
+    rt.set_key_modifier_state(hyper);
+    rt.pointer_motion(5.0, -1.0);
+    rt.pointer_motion(2.0, -4.0);
+    rt.set_key_modifier_state(plain);
+    rt.pointer_motion(1.0, 1.0);
+    rt.frame(0.0);
+
+    assert_eq!(
+        rt.state.motions,
+        [
+            ([14.0, 5.0], plain),
+            ([7.0, -5.0], hyper),
+            ([1.0, 1.0], plain),
+        ],
+        "pointer_lock motion only coalesces within matching modifier snapshots"
+    );
+    assert_eq!(rt.key_modifier_state(), plain);
+
+    // Toggling away and back to the exact same snapshot with no intervening actions still allows
+    // coalescing with the matching stamped motion.
+    rt.state.motions.clear();
+    rt.pointer_motion(3.0, 1.0);
+    rt.set_key_modifier_state(hyper);
+    rt.set_key_modifier_state(plain);
+    rt.pointer_motion(2.0, 4.0);
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.motions, [([5.0, 5.0], plain)]);
+}

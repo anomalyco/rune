@@ -333,6 +333,9 @@ impl ActionQueue {
     pub(in crate::runtime) fn last_mut(&mut self) -> Option<&mut Action> {
         self.items.last_mut().map(|q| &mut q.action)
     }
+    pub(in crate::runtime) fn last_queued_mut(&mut self) -> Option<&mut Queued> {
+        self.items.last_mut()
+    }
     /// Whether any of them is the user's input, as the commit's `INPUT` cause counts it: a host
     /// (or headless `Runtime`) may dispatch input without an arrival timestamp.
     pub(in crate::runtime) fn has_input(&self) -> bool {
