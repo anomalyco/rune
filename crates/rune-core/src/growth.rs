@@ -665,22 +665,7 @@ impl GrowTrack {
             self.rest_age = 0.0;
             self.climb(dt, edge, superseded);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {
-            // Window-wider rewrap shrank target below h: ramp streaming acceleration toward 0 with
-            // `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target.
-            self.rest_age = 0.0;
-            let rem_t = target64 - h64;
-            let (o, _v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
-            let lim = f64::from(caps::MAX * dt);
-            let d = (target64 + f64::from(o) - h64).clamp(-lim, lim);
-            let landed = d <= rem_t;
-            self.set_exact_h(if landed { target64 } else { h64 + d });
-            self.v = if landed { 0.0 } else { (d / f64::from(dt)) as f32 };
-            self.a = if landed {
-                0.0
-            } else {
-                self.a + (-self.a).clamp(-pace::J_BRAKE * dt, pace::J_BRAKE * dt)
-            };
-            self.age += dt;
+            self.brake_rewrap(dt, spring, h64, target64);
         } else if !self.streaming && let Motion::Fold { spring: own, .. } = self.motion {
             // A fold: its own spring for its own time, however far, from the velocity it has.
             // Opening from rest at a pinned end (`Stage::RideTo`) bounds opening acceleration to

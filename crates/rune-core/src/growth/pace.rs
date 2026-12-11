@@ -1,6 +1,6 @@
 //! Streaming C^2 jerk-limited climb parameters (`pace`), `Pace` state, and `GrowTrack::climb`.
 
-use super::{GrowTrack, StreamEdge, pace};
+use super::{GrowTrack, Spring, StreamEdge, caps, pace};
 
 /// 1st-pole arrival-rate time constant (s); unit DC gain into `raw_rate`.
 pub const TAU_RATE: f32 = 0.50;
@@ -105,6 +105,25 @@ impl GrowTrack {
         if idle_dt > 4.0 {
             self.decay_rest_step(idle_dt - 4.0);
         }
+    }
+
+    /// Window-wider rewrap shrank target below `h`: ramp streaming acceleration toward `0` with
+    /// `J_BRAKE` rather than snapping `a` in one substep, then ease toward the nearer target.
+    pub(super) fn brake_rewrap(&mut self, dt: f32, spring: Spring, h64: f64, target64: f64) {
+        self.rest_age = 0.0;
+        let rem_t = target64 - h64;
+        let (o, _v) = spring.sample((-rem_t) as f32, self.v, 0.0, dt);
+        let lim = f64::from(caps::MAX * dt);
+        let d = (target64 + f64::from(o) - h64).clamp(-lim, lim);
+        let landed = d <= rem_t;
+        self.set_exact_h(if landed { target64 } else { h64 + d });
+        self.v = if landed { 0.0 } else { (d / f64::from(dt)) as f32 };
+        self.a = if landed {
+            0.0
+        } else {
+            self.a + (-self.a).clamp(-pace::J_BRAKE * dt, pace::J_BRAKE * dt)
+        };
+        self.age += dt;
     }
 
     /// One substep of the C^2 rate-adaptive cushion controller (`Pace::Climbing`).
