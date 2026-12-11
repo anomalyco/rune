@@ -5186,6 +5186,106 @@ test('openFilePicker handles open, multi-select, cancel, read, and save-download
     }
 });
 
+test('readPickedFileRange slices Blob without reading the whole file', async () => {
+    const { doc, events, h } = setup();
+    try {
+        let clickedInput = null;
+        const origCreate = doc.createElement;
+        doc.createElement = tag => {
+            const node = origCreate.call(doc, tag);
+            node.click = () => { clickedInput = node; };
+            return node;
+        };
+        const payload = new Uint8Array(64);
+        for (let i = 0; i < payload.length; i++) payload[i] = i;
+        const slices = [];
+        const makeRangeFile = (name) => ({
+            name,
+            size: payload.length,
+            async arrayBuffer() {
+                throw new Error('whole-file arrayBuffer() must not be called by readPickedFileRange');
+            },
+            slice(start, end) {
+                slices.push([start, end]);
+                const sub = payload.slice(start, end);
+                return { async arrayBuffer() { return sub.buffer; } };
+            },
+        });
+
+        let claimedIds = [];
+        const origSend = h.send;
+        h.send = (ev, after) => {
+            events.push(ev);
+            if (ev.files) {
+                for (const f of ev.files) {
+                    assert.equal(bridge.claimPickedFile(f.id), true);
+                    claimedIds.push(f.id);
+                }
+            }
+            after?.();
+        };
+        try {
+            bridge.openFilePicker(h, 19, 'open', false, '[]', '');
+            clickedInput.files = [makeRangeFile('large.bin')];
+            clickedInput.dispatchEvent({ type: 'change' });
+            const id = claimedIds[0];
+
+            // Offset 0, mid-file, extending past EOF, at/past EOF, and len == 0.
+            assert.deepEqual(await bridge.readPickedFileRange(id, 0, 5), payload.slice(0, 5));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 20), payload.slice(10, 20));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 58, 128), payload.slice(58, 64));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 64, 80), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 200, 220), new Uint8Array(0));
+            assert.deepEqual(await bridge.readPickedFileRange(id, 10, 10), new Uint8Array(0));
+
+            // Sequential multi-chunk streaming reproduces the entire file.
+            const assembled = [];
+            for (let off = 0; ; ) {
+                const chunk = await bridge.readPickedFileRange(id, off, off + 13);
+                if (!chunk.length) break;
+                assembled.push(...chunk);
+                off += chunk.length;
+            }
+            assert.deepEqual(new Uint8Array(assembled), payload);
+            assert.ok(slices.length > 0, 'readPickedFileRange should use Blob.slice');
+
+            // Invalid / unsafe integer bounds throw RangeError.
+            await assert.rejects(() => bridge.readPickedFileRange(id, -1, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, 10, 5), RangeError);
+            await assert.rejects(() => bridge.readPickedFileRange(id, Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER + 4), RangeError);
+
+            bridge.releasePickedFile(id);
+            assert.equal(await bridge.readPickedFileRange(id, 0, 4), undefined);
+
+            // FSA save handle slices via getFile().slice(start, end).
+            globalThis.showSaveFilePicker = async () => ({
+                name: 'fsa.bin',
+                async getFile() { return makeRangeFile('fsa.bin'); },
+            });
+            try {
+                claimedIds = [];
+                bridge.openFilePicker(h, 20, 'save', false, '[]', 'fsa.bin');
+                await new Promise(r => setTimeout(r, 0));
+                assert.deepEqual(await bridge.readPickedFileRange(claimedIds[0], 4, 12), payload.slice(4, 12));
+                bridge.releasePickedFile(claimedIds[0]);
+            } finally {
+                delete globalThis.showSaveFilePicker;
+            }
+
+            // Fallback download-only save handle rejects ranged reads as write-only.
+            claimedIds = [];
+            bridge.openFilePicker(h, 201, 'save', false, '[]', 'dl.bin');
+            await Promise.resolve();
+            await assert.rejects(() => bridge.readPickedFileRange(claimedIds[0], 0, 4), /write-only/);
+            bridge.releasePickedFile(claimedIds[0]);
+        } finally {
+            h.send = origSend;
+        }
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
 test('openFilePicker forwards MIME patterns to accept and FSA types and gives <input type="file"> an aria-label', async () => {
     const { doc, body, events, h } = setup();
     try {

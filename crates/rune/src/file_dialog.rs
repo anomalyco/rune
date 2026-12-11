@@ -23,6 +23,8 @@ mod handle_tests;
 mod photos;
 #[cfg(test)]
 mod photos_tests;
+#[cfg(any(target_os = "android", target_os = "ios", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use handle::read_file_range;
 pub use handle::{FileHandle, FileHandleProvider};
 pub use photos::{PhotoFilter, PhotoPickerError, PhotoPickerOptions, PhotoPickerResult, PhotoRepresentation};
 #[cfg(target_arch = "wasm32")]

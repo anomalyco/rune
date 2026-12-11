@@ -304,3 +304,224 @@ fn file_handle_metadata_extension_mime_and_size_work_across_backends() {
     assert_eq!(prov.size(), Some(2));
     assert_eq!(prov.path(), None);
 }
+
+fn assert_ranged_reads(handle: &FileHandle, expected: &[u8]) {
+    // 1. Offset 0 (prefix).
+    assert_eq!(handle.read_range_bytes(0, 5).unwrap(), &expected[..5]);
+    assert_eq!(pollster::block_on(handle.read_range(0, 5)).unwrap(), &expected[..5]);
+
+    // 2. Mid-file range.
+    assert_eq!(handle.read_range_bytes(7, 11).unwrap(), &expected[7..18]);
+    assert_eq!(pollster::block_on(handle.read_range(7, 11)).unwrap(), &expected[7..18]);
+
+    // 3. Range extending past EOF returns only the remaining bytes.
+    let tail_offset = (expected.len() - 6) as u64;
+    assert_eq!(handle.read_range_bytes(tail_offset, 64).unwrap(), &expected[expected.len() - 6..]);
+    assert_eq!(
+        pollster::block_on(handle.read_range(tail_offset, 64)).unwrap(),
+        &expected[expected.len() - 6..]
+    );
+
+    // 4. Offset exactly at EOF and well past EOF (including i64::MAX and u64::MAX) return empty Vec.
+    let eof = expected.len() as u64;
+    assert!(handle.read_range_bytes(eof, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(eof, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(eof + 1024, 16).unwrap().is_empty());
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(u64::MAX, 16)).unwrap().is_empty());
+
+    // 5. len == 0 returns empty Vec at start, middle, and past EOF.
+    assert!(handle.read_range_bytes(0, 0).unwrap().is_empty());
+    assert!(handle.read_range_bytes(7, 0).unwrap().is_empty());
+    assert!(handle.read_range_bytes(eof + 99, 0).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(7, 0)).unwrap().is_empty());
+
+    // 6. Saturating end arithmetic (huge len does not overflow or OOM).
+    assert_eq!(handle.read_range_bytes(tail_offset, usize::MAX).unwrap(), &expected[expected.len() - 6..]);
+
+    // 7. Multi-chunk sequential streaming (non-divisor chunk size) matches whole-file read().
+    let mut streamed = Vec::new();
+    let mut offset = 0u64;
+    loop {
+        let chunk = pollster::block_on(handle.read_range(offset, 17)).unwrap();
+        if chunk.is_empty() {
+            break;
+        }
+        assert!(chunk.len() <= 17);
+        offset = offset.saturating_add(chunk.len() as u64);
+        streamed.extend_from_slice(&chunk);
+    }
+    assert_eq!(streamed, pollster::block_on(handle.read()).unwrap());
+    assert_eq!(streamed, expected);
+}
+
+#[test]
+fn ranged_reads_and_chunked_streaming_work_across_path_memory_and_default_provider() {
+    let payload: Vec<u8> = (0u32..257).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+
+    // Path-backed handle.
+    let path = temp_path("ranged");
+    let path_handle = FileHandle::from_path(&path);
+    path_handle.write_bytes(&payload).unwrap();
+    assert_ranged_reads(&path_handle, &payload);
+
+    // Empty file edge cases on path handle.
+    path_handle.write_bytes(&[]).unwrap();
+    assert!(path_handle.read_range_bytes(0, 16).unwrap().is_empty());
+    assert!(path_handle.read_range_bytes(10, 16).unwrap().is_empty());
+    assert!(pollster::block_on(path_handle.read_range(0, 0)).unwrap().is_empty());
+    std::fs::remove_file(&path).ok();
+
+    // In-memory handle.
+    let mem_handle = FileHandle::from_bytes("blob.bin", payload.clone());
+    assert_ranged_reads(&mem_handle, &payload);
+
+    // Custom provider using default FileHandleProvider::read_range (reader + skip + take).
+    let default_prov = FileHandle::from_provider("stream.bin", ReadOnlyDocProvider(payload.clone()));
+    assert_ranged_reads(&default_prov, &payload);
+}
+
+#[test]
+fn provider_read_range_override_is_used_without_opening_full_reader() {
+    struct RangedOnlyProvider {
+        data: Vec<u8>,
+        reader_calls: Arc<std::sync::atomic::AtomicUsize>,
+        range_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl FileHandleProvider for RangedOnlyProvider {
+        fn reader(&self) -> io::Result<Box<dyn Read + Send>> {
+            self.reader_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Box::new(io::Cursor::new(self.data.clone())))
+        }
+
+        fn read_range(&self, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+            self.range_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let Ok(start) = usize::try_from(offset) else {
+                return Ok(Vec::new());
+            };
+            if start >= self.data.len() || len == 0 {
+                return Ok(Vec::new());
+            }
+            let end = start.saturating_add(len).min(self.data.len());
+            Ok(self.data[start..end].to_vec())
+        }
+    }
+
+    let reader_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let range_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let handle = FileHandle::from_provider(
+        "random.bin",
+        RangedOnlyProvider {
+            data: b"0123456789abcdef".to_vec(),
+            reader_calls: Arc::clone(&reader_calls),
+            range_calls: Arc::clone(&range_calls),
+        },
+    );
+
+    assert_eq!(handle.read_range_bytes(4, 6).unwrap(), b"456789");
+    assert_eq!(pollster::block_on(handle.read_range(10, 100)).unwrap(), b"abcdef");
+    assert_eq!(range_calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert_eq!(reader_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn web_slice_bounds_enforces_js_safe_integer_range() {
+    let max = handle::MAX_JS_SAFE_INT;
+    assert_eq!(handle::web_slice_bounds(0, 0).unwrap(), (0.0, 0.0));
+    assert_eq!(handle::web_slice_bounds(12, 34).unwrap(), (12.0, 46.0));
+    assert_eq!(handle::web_slice_bounds(max, 0).unwrap(), (max as f64, max as f64));
+    assert_eq!(
+        handle::web_slice_bounds(max - 16, 16).unwrap(),
+        ((max - 16) as f64, max as f64)
+    );
+
+    let err_offset = handle::web_slice_bounds(max + 1, 1).unwrap_err();
+    assert_eq!(err_offset.kind(), io::ErrorKind::InvalidInput);
+
+    let err_end = handle::web_slice_bounds(max - 4, 8).unwrap_err();
+    assert_eq!(err_end.kind(), io::ErrorKind::InvalidInput);
+
+    let err_u64_max = handle::web_slice_bounds(u64::MAX, 1).unwrap_err();
+    assert_eq!(err_u64_max.kind(), io::ErrorKind::InvalidInput);
+}
+
+#[test]
+fn path_handle_read_range_at_i64_max_on_short_file_returns_empty() {
+    let path = temp_path("i64-max");
+    let handle = FileHandle::from_path(&path);
+    handle.write_bytes(b"short").unwrap();
+
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn path_handle_zero_len_file_reads_empty_at_all_offsets() {
+    let path = temp_path("zero-len");
+    let handle = FileHandle::from_path(&path);
+    handle.write_bytes(&[]).unwrap();
+
+    // `st_size == 0` is treated as unknown length (preserving multi-chunk reads on Linux
+    // `/proc/self/status` pseudo-files); on a truly empty regular file, `seek` + `read`
+    // cleanly yields empty at both offset 0 and positive offsets.
+    assert!(handle.read_range_bytes(0, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(0, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(1, 16).unwrap().is_empty());
+    assert!(handle.read_range_bytes(16, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(16, 16)).unwrap().is_empty());
+
+    // `offset >= i64::MAX` short-circuits before seeking to avoid `EINVAL` on filesystems like ext4.
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
+
+    std::fs::remove_file(&path).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn proc_self_status_supports_multi_chunk_reads_and_short_circuits_i64_max() {
+    let path = Path::new("/proc/self/status");
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    assert!(meta.is_file());
+    assert_eq!(meta.len(), 0);
+
+    let handle = FileHandle::from_path(path);
+    let full = pollster::block_on(handle.read()).unwrap();
+    assert!(full.len() >= 32);
+
+    // `st_size == 0` must be treated as unknown length so both chunk 1 (`offset = 0`) and
+    // chunk 2 (`offset = 16`) read cleanly on procfs pseudo-files and match `read()`.
+    let chunk1 = handle.read_range_bytes(0, 16).unwrap();
+    let chunk2 = handle.read_range_bytes(16, 16).unwrap();
+    assert_eq!(chunk1, &full[..16]);
+    assert_eq!(chunk2, &full[16..32]);
+
+    let async_chunk1 = pollster::block_on(handle.read_range(0, 16)).unwrap();
+    let async_chunk2 = pollster::block_on(handle.read_range(16, 16)).unwrap();
+    assert_eq!(async_chunk1, &full[..16]);
+    assert_eq!(async_chunk2, &full[16..32]);
+
+    // `offset >= i64::MAX` still short-circuits before seeking (`EINVAL`).
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
+}
+
+#[test]
+fn web_slice_bounds_rejects_len_above_isize_max() {
+    let err_over_isize = handle::web_slice_bounds(0, (isize::MAX as usize) + 1).unwrap_err();
+    assert_eq!(err_over_isize.kind(), io::ErrorKind::InvalidInput);
+    assert!(err_over_isize.to_string().contains("isize::MAX"));
+
+    let err_usize_max = handle::web_slice_bounds(0, usize::MAX).unwrap_err();
+    assert_eq!(err_usize_max.kind(), io::ErrorKind::InvalidInput);
+    assert!(err_usize_max.to_string().contains("isize::MAX"));
+}

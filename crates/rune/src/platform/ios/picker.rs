@@ -620,6 +620,11 @@ impl crate::file_dialog::FileHandleProvider for TempPhotoProvider {
         })))
     }
 
+    fn read_range(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        let mut file = std::fs::File::open(&self.temp.path)?;
+        crate::file_dialog::read_file_range(&mut file, offset, len)
+    }
+
     fn mime(&self) -> Option<&str> {
         self.mime
     }

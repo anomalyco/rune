@@ -4876,6 +4876,30 @@ export async function readPickedFile(id) {
     throw new Error("this browser file handle is write-only");
 }
 
+export async function readPickedFileRange(id, start, end) {
+    const entry = pickedFiles.get(id);
+    if (!entry) return undefined;
+    let file;
+    if (entry.kind === "read" && entry.file) {
+        file = entry.file;
+    } else if (entry.kind === "save-fsa" && entry.handle) {
+        file = await entry.handle.getFile();
+    } else {
+        throw new Error("this browser file handle is write-only");
+    }
+    if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+        throw new RangeError("byte range must use non-negative safe integers with start <= end");
+    }
+    if (start === end) {
+        return new Uint8Array(0);
+    }
+    if (typeof file.size === "number" && start >= file.size) {
+        return new Uint8Array(0);
+    }
+    const slice = file.slice(start, end);
+    return new Uint8Array(await slice.arrayBuffer());
+}
+
 export async function writePickedFile(id, bytes) {
     const entry = pickedFiles.get(id);
     if (!entry) throw new Error("browser file handle is no longer available");
