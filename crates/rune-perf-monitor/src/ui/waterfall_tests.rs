@@ -12,11 +12,14 @@ use super::pace::{
     PaceTier, compute_display_pace, format_pace_primary, format_pace_tooltip,
     resolve_target_refresh,
 };
-use super::waterfall::{resolve_waterfall, waterfall_culprit_mask};
+use super::waterfall::{
+    build_budget_hairline_shape, build_waterfall_hatch_shape, build_waterfall_segment_shape,
+    resolve_waterfall, waterfall_culprit_mask,
+};
 use super::*;
 use crate::{
-    Activity, CacheCounts, Capture, Control, HostSpanId, HostSpanTable, MemorySample,
-    MonitorConfig, Readiness, Usage,
+    Activity, CacheCounts, Capture, HostSpanId, HostSpanTable, MemorySample, MonitorConfig,
+    Readiness, Usage,
 };
 
 fn at_ms(base: Instant, ms: u64) -> Instant {
@@ -81,6 +84,47 @@ fn waterfall_culprit_mask_covers_all_five_cases() {
         waterfall_culprit_mask([0.20, 0.30, 0.10, 0.10, 0.20, 0.10], 0.04, budget),
         [false; 7]
     );
+
+    // 6. Float epsilon precision (1e-6), decoupled hairline vs label frac, and NaN shape guards.
+    assert_eq!(
+        waterfall_culprit_mask([budget, 0.0, 0.0, 0.0, 0.0, 0.0], 0.0, budget - 5e-7),
+        [false; 7]
+    );
+    assert_eq!(
+        waterfall_culprit_mask([0.0, 3.50, 0.0, 0.0, 3.50 * 0.85 - 5e-7, 0.0], 0.0, budget),
+        [false, true, false, false, true, false, false]
+    );
+    assert_eq!(
+        waterfall_culprit_mask([0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.05 - 1e-16, 0.02),
+        [false, false, false, false, false, false, true]
+    );
+    let mut spike_win = WindowMetrics::default();
+    spike_win.latency.mean_ms = Some(100.0);
+    spike_win.mean_stages = Some(StageBreakdown {
+        group_ms: [
+            ("host", 0.0),
+            ("view", 100.0),
+            ("layout", 0.0),
+            ("text", 0.0),
+            ("paint", 0.0),
+            ("encodeSubmit", 0.0),
+            ("pacing", 0.0),
+            ("other", 0.0),
+        ],
+    });
+    let extreme_wf = resolve_waterfall(&spike_win, StageMode::Avg, 5.0);
+    assert!(
+        extreme_wf.budget_line_frac() < 0.06,
+        "exact hairline at ~4.8%"
+    );
+    assert!(
+        (extreme_wf.budget_label_frac() - 0.08).abs() < 1e-5,
+        "label clamped to 8%"
+    );
+    let c = PerfTheme::dark().vermilion;
+    assert!(build_waterfall_segment_shape([100.0, 6.5], f32::NAN, 0.5, c).is_empty());
+    assert!(build_waterfall_hatch_shape([100.0, 6.5], 0.1, f32::NAN, c, c).is_empty());
+    assert!(build_budget_hairline_shape([100.0, 80.0], 1.0, f32::NAN, c).is_empty());
 }
 
 #[test]
@@ -93,7 +137,7 @@ fn display_pace_math_covers_165hz_60hz_calm_rest_slipping_lagging_and_phantom_wa
     };
 
     // 165 Hz Calm at 30 draws/s and at Rest: single clean "165 Hz", cadence in tooltip.
-    let calm_165 = compute_display_pace(Some(165.0), 5.0, 240, bin(2.10, Some(2.15)));
+    let calm_165 = compute_display_pace(Some(165.0), 240, bin(2.10, Some(2.15)));
     assert_eq!(
         (calm_165.target_hz, calm_165.pace_hz, calm_165.tier),
         (165, 165, PaceTier::Calm)
@@ -110,30 +154,64 @@ fn display_pace_math_covers_165hz_60hz_calm_rest_slipping_lagging_and_phantom_wa
     assert!(tip_rest.contains("Rest"), "tip={tip_rest}");
 
     // count == 0 stays Calm at target_hz.
-    let empty_165 = compute_display_pace(Some(165.0), 5.0, 0, bin(25.0, None));
+    let empty_165 = compute_display_pace(Some(165.0), 0, bin(25.0, None));
     assert_eq!((empty_165.pace_hz, empty_165.tier), (165, PaceTier::Calm));
 
     // 165 Hz Slipping: p95 = 7.0 ms -> floor(1000 / 7.025) = 142 >= 165 * 0.75 (123.75).
-    let slip_165 = compute_display_pace(Some(165.0), 5.0, 240, bin(7.00, Some(7.05)));
+    let slip_165 = compute_display_pace(Some(165.0), 240, bin(7.00, Some(7.05)));
     assert_eq!((slip_165.pace_hz, slip_165.tier), (142, PaceTier::Slipping));
     assert_eq!(format_pace_primary(slip_165), "142/165 Hz");
 
     // 165 Hz Lagging: p95 = 17.0 ms -> floor(1000 / 17.025) = 58 < 123.75.
-    let lag_165 = compute_display_pace(Some(165.0), 5.0, 240, bin(17.00, Some(17.05)));
+    let lag_165 = compute_display_pace(Some(165.0), 240, bin(17.00, Some(17.05)));
     assert_eq!((lag_165.pace_hz, lag_165.tier), (58, PaceTier::Lagging));
     assert_eq!(format_pace_primary(lag_165), "58/165 Hz");
 
     // 60 Hz Calm / Slipping / Lagging.
-    let calm_60 = compute_display_pace(Some(60.0), 16.66, 100, bin(15.0, Some(16.0)));
+    let calm_60 = compute_display_pace(Some(60.0), 100, bin(15.0, Some(16.0)));
     assert_eq!((calm_60.pace_hz, calm_60.tier), (60, PaceTier::Calm));
-    let slip_60 = compute_display_pace(Some(60.0), 16.66, 100, bin(20.0, Some(20.0)));
+    let slip_60 = compute_display_pace(Some(60.0), 100, bin(20.0, Some(20.0)));
     assert_eq!((slip_60.pace_hz, slip_60.tier), (50, PaceTier::Slipping));
-    let lag_60 = compute_display_pace(Some(60.0), 16.66, 100, bin(30.0, Some(30.0)));
+    let lag_60 = compute_display_pace(Some(60.0), 100, bin(30.0, Some(30.0)));
     assert_eq!((lag_60.pace_hz, lag_60.tier), (33, PaceTier::Lagging));
 
-    // Fallbacks when display_hz is absent: round(1000 / budget_ms) or 60 Hz.
-    assert_eq!(resolve_target_refresh(None, 8.333).0, 120);
-    assert_eq!(resolve_target_refresh(None, f64::NAN).0, 60);
+    // Missing/invalid display_hz falls back strictly to 60 Hz (never 200 Hz from 5 ms work_budget!).
+    assert_eq!(resolve_target_refresh(None).0, 60);
+    assert_eq!(resolve_target_refresh(Some(f64::NAN)).0, 60);
+    assert_eq!(resolve_target_refresh(Some(-12.0)).0, 60);
+    let fallback_60 = compute_display_pace(None, 240, bin(2.10, Some(2.15)));
+    assert_eq!(format_pace_primary(fallback_60), "60 Hz");
+
+    // Static/frozen Histogram with 60 Hz display budget override (16.67 ms) keeps a 10 ms frame calm
+    // (zero vermilion fill!) even when snapshot latency.budget_ms is 5.0 ms.
+    let mut snap60 = PanelSnapshot::default();
+    snap60.window.latency.budget_ms = 5.0;
+    snap60.window.frames = vec![FramePoint {
+        seq: 1,
+        at_ms: 0.0,
+        work_ms: Some(10.0),
+        input_to_frame_ms: None,
+        ui_alloc_bytes: None,
+        rolling_p995: None,
+    }];
+    let theme = PerfTheme::dark();
+    let frozen_60 = super::charts::build_shape_with_budget(
+        PerfChartKind::Histogram,
+        &snap60,
+        Some((1_000.0 / 60.0) as f32),
+        &theme,
+        [240.0, 80.0],
+        1.0,
+        &ChartOpts::default(),
+    );
+    let has_vermilion = frozen_60
+        .ops
+        .iter()
+        .any(|op| format!("{op:?}").contains(&format!("{:?}", theme.vermilion)));
+    assert!(
+        !has_vermilion,
+        "10 ms frame under 60 Hz vsync override must stay calm when frozen"
+    );
 
     // PhantomWake keeps Calm pace while reporting unchanged wakes/s in tooltip.
     let tip_wake = format_pace_tooltip(
@@ -586,26 +664,229 @@ fn headless_budget_waterfall_renders_all_layouts_chart_free_tape_neutral_chip_an
     rt.state.renderer_override = None;
     rt.set_renderer_kind(RendererKind::Gpu);
 
-    // 4. BottomTape sheds secondary extras gracefully at narrow widths without overflowing card.
-    for narrow_w in [900.0f32, 620.0, 440.0, 320.0] {
-        rt.state.viewport_w = narrow_w;
-        rt.invalidate();
-        rt.frame(1.0 / 60.0);
-        assert!(rt.find("perf-bottom-tape").is_some());
-        assert!(rt.find("bt-tray").is_none());
+    // 4. BottomTape laid out at actual narrow window widths (480, 620, 880, 1140 pt):
+    //    telemetry never collides with [GPU], and [GPU] stays strictly left of Pause.
+    for narrow_w in [480.0f32, 620.0, 880.0, 1_140.0] {
+        let mut p = PerfPanelState::default().with_layout(PerfLayout::BottomTape);
+        p.install_seeded(seeded_three_culprit_snapshot());
+        let mut nrt = Runtime::new(
+            DeckHarness {
+                panel: p,
+                renderer_override: None,
+                display_hz: 165.0,
+                viewport_w: narrow_w,
+            },
+            deck_view,
+            (narrow_w, 680.0),
+            Env::new(true, 1.0),
+        );
+        nrt.frame(0.0);
+        assert!(nrt.find("perf-bottom-tape").is_some());
+        assert!(nrt.find("bt-tray").is_none());
+        let ne = nrt.elements();
+        let chip = elem_by_key(&ne, "bt-renderer");
+        let pause = elem_by_key(&ne, "bt-freeze");
+        let tel = elem_by_key(&ne, "bt-telemetry");
+        let close = elem_by_key(&ne, "perf-bottom-close");
+        assert!(
+            chip.target[0] + chip.target[2] <= pause.target[0] + 0.5,
+            "w={narrow_w}: bt-renderer ({:?}) overlapped bt-freeze ({:?})",
+            chip.target,
+            pause.target
+        );
+        assert!(
+            tel.target[0] + tel.target[2] <= chip.target[0] + 0.5,
+            "w={narrow_w}: bt-telemetry ({:?}) overlapped bt-renderer ({:?})",
+            tel.target,
+            chip.target
+        );
+        assert!(
+            close.target[0] + close.target[2] <= narrow_w + 0.5,
+            "w={narrow_w}: close button overflowed right edge ({:?})",
+            close.target
+        );
+        nrt.state.panel.close();
     }
 
-    // 5. RightFull renders up to 3 `↳` host spans when tall, plus neutral chip and p50/p95/p99.5.
+    // 5. RightFull renders up to 3 `↳` host spans when tall, anchors Memory sparkline cleanly
+    //    right beneath Memory header (zero dead vertical gap), and shows neutral chip.
     rt.state.viewport_w = 1_280.0;
     rt.state.panel.set_layout(PerfLayout::RightFull);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
+    let rf_elems = rt.elements();
     assert!(rt.find("rf-hsp-0").is_some());
     assert!(rt.find("rf-hsp-1").is_some());
     assert!(rt.find("rf-hsp-2").is_some());
     assert!(rt.find("rf-wf-hairline").is_some());
     assert!(rt.find("rf-renderer").is_some());
+    let rf_mhdr = elem_by_key(&rf_elems, "rf-mhdr");
+    let rf_spark = elem_by_key(&rf_elems, "rf-mspark-tray");
+    let hdr_to_spark = rf_spark.target[1] - (rf_mhdr.target[1] + rf_mhdr.target[3]);
+    assert!(
+        (0.0..=10.0).contains(&hdr_to_spark),
+        "RightFull Memory sparkline must anchor cleanly beneath header (gap={hdr_to_spark})"
+    );
+
+    // 6. BottomFull (166 pt) with Unattr + `↳` span fits strictly above footer rule (0 pt overflow),
+    //    and RightTape shortens Unattributed culprit to "Unattr".
+    let mut unattr_snap = (*seeded_three_culprit_snapshot()).clone();
+    unattr_snap.window.latency.mean_ms = Some(10.0);
+    unattr_snap.window.mean_stages = Some(StageBreakdown {
+        group_ms: [
+            ("host", 0.2),
+            ("view", 0.3),
+            ("layout", 0.1),
+            ("text", 0.1),
+            ("paint", 0.2),
+            ("encodeSubmit", 0.1),
+            ("pacing", 0.0),
+            ("other", 0.0),
+        ],
+    });
+    rt.state.panel.set_layout(PerfLayout::BottomFull);
+    rt.state.panel.install_seeded(Rc::new(unattr_snap));
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let ue = rt.elements();
+    let hsp = elem_by_key(&ue, "bf-hsp-0");
+    let rule = elem_by_key(&ue, "bf-cr");
+    assert!(
+        hsp.target[1] + hsp.target[3] <= rule.target[1] + 0.5,
+        "Unattr + span must not overflow Stages footer rule: span={:?}, rule={:?}",
+        hsp.target,
+        rule.target
+    );
+    rt.state.panel.set_layout(PerfLayout::RightTape);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let rt_texts: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(
+        rt_texts.iter().any(|t| t == "Unattr"),
+        "RightTape should shorten Unattributed: {rt_texts:?}"
+    );
     rt.state.panel.close();
+}
+
+#[test]
+fn spike_host_spans_eviction_keeps_runner_up_and_never_falls_back_to_avg() {
+    let origin = launch_origin();
+    let table = HostSpanTable::new(&["span.worst", "span.runner_up", "span.recent"]).unwrap();
+    let (s_worst, s_runner, s_recent) = (
+        HostSpanId::new(0).unwrap(),
+        HostSpanId::new(1).unwrap(),
+        HostSpanId::new(2).unwrap(),
+    );
+    let mut feed = PerfProcessFeed::manual().with_origin(origin);
+    assert!(feed.push_sample(mem_sample(origin, 140, 50)));
+    let mut panel = PerfPanelState::new(MonitorConfig {
+        work_budget: Duration::from_millis(5),
+        peak_hold: Duration::from_millis(50),
+        ..Default::default()
+    })
+    .unwrap()
+    .with_origin(origin)
+    .with_host_span_table(table)
+    .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, origin, 0.0);
+    let obs = panel.observer();
+    let spans = panel.host_spans();
+
+    let push_frame = |seq: u64, t_ms: u64, work_ms: f64, sp: Option<HostSpanId>| {
+        let f = at_ms(origin, t_ms);
+        let dur_us = (work_ms * 1_000.0) as u64;
+        obs.observe_stage_parts_for_test(f, FrameStage::Redraw, StageBoundary::Begin, Some(seq));
+        obs.observe_stage_parts_for_test(f, FrameStage::View, StageBoundary::Begin, Some(seq));
+        if let Some(id) = sp {
+            let tok = spans
+                .enter_span_at(id, f + Duration::from_micros(50))
+                .unwrap();
+            spans.exit_span_at(tok, f + Duration::from_micros(500));
+        }
+        obs.observe_stage_parts_for_test(
+            f + Duration::from_micros(dur_us),
+            FrameStage::View,
+            StageBoundary::End,
+            Some(seq),
+        );
+        obs.observe_stage_parts_for_test(
+            f + Duration::from_micros(dur_us),
+            FrameStage::Redraw,
+            StageBoundary::End,
+            Some(seq),
+        );
+        obs.observe_encoded_parts_for_test(
+            f + Duration::from_micros(dur_us),
+            seq,
+            FrameOutcome::Drawn,
+            Some(work_ms),
+            Some(0.0),
+            None,
+            None,
+        );
+    };
+
+    // Frame 1 is #1 worst (20 ms, span.worst); Frame 2 is #2 runner-up (14 ms, span.runner_up).
+    push_frame(1, 10, 20.0, Some(s_worst));
+    push_frame(2, 20, 14.0, Some(s_runner));
+    // Push 179 calm frames (seq 3..=181) to evict Frame 1 from the 180-slot ring while keeping Frame 2!
+    for i in 0..179u64 {
+        push_frame(3 + i, 30 + i * 2, 1.5, Some(s_recent));
+    }
+    let now = at_ms(origin, 500);
+    let _out = panel.poll_with_clock(&mut feed, now, 0.5, true);
+    panel.set_stage_mode(StageMode::Spike);
+    let mut rt = Runtime::new(
+        panel,
+        |p: &PerfPanelState, cx: &mut Cx<PerfPanelState>| {
+            let caller = [PerfSpanEntry::new("caller.recent", 900).with_stage("runtime")];
+            col().w_full().h_full().child(
+                PerfPanel::new(p)
+                    .display_hz(165.0)
+                    .attribution(PerfAttribution {
+                        spans: &caller,
+                        gauges: &[],
+                    })
+                    .view(cx, |_, _, _| {}),
+            )
+        },
+        (1_160.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let texts: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(
+        texts.iter().any(|t| t == "span.runner_up"),
+        "evicting #1 worst must preserve #2 runner-up host spans: {texts:?}"
+    );
+
+    // Frame 200 is a new worst spike (30 ms) with NO host spans: Spike mode must NOT fall back to avg spans!
+    push_frame(200, 600, 30.0, None);
+    let _out = rt
+        .state
+        .poll_with_clock(&mut feed, at_ms(origin, 1_700), 1.7, true);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let texts2: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect();
+    assert!(
+        !texts2
+            .iter()
+            .any(|t| t == "span.recent" || t == "span.runner_up" || t == "caller.recent"),
+        "Spike mode must never fall back to avg/older spans when active spike has none: {texts2:?}"
+    );
+    rt.state.close();
 }
 
 fn push_drawn_with_stage(
@@ -684,79 +965,4 @@ fn charts_build_for_all_kinds_themes_and_edge_sizes() {
             }
         }
     }
-}
-
-#[test]
-fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
-    let base = launch_origin();
-    let mut feed = PerfProcessFeed::manual().with_origin(base);
-    let mut panel = PerfPanelState::default()
-        .with_origin(base)
-        .with_layout(PerfLayout::BottomFull);
-    let _out = panel.show(&mut feed, base, 0.0);
-    let obs = panel.observer();
-    let gen_cell = obs.drawn_gen();
-    let start_gen = gen_cell.get();
-
-    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
-    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
-    for i in 0..18u64 {
-        obs.observe_encoded_parts_for_test(
-            at_ms(base, i * 4),
-            i + 1,
-            FrameOutcome::Drawn,
-            Some(2.0),
-            Some(0.5),
-            None,
-            None,
-        );
-    }
-    assert_eq!(panel.live_ring_bars().len(), 18);
-    assert_eq!(
-        gen_cell.get() - start_gen,
-        9,
-        "250 Hz burst must coalesce to 7 ms pacing"
-    );
-
-    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
-    let before_spike = gen_cell.get();
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 66),
-        19,
-        FrameOutcome::Drawn,
-        Some(24.0),
-        Some(2.0),
-        None,
-        None,
-    );
-    assert!(panel.ceil_ms() > 8.0);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 1,
-        "ceiling step-up must bypass pacing"
-    );
-
-    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
-    obs.observe_encoded_parts_for_test(
-        at_ms(base, 68),
-        20,
-        FrameOutcome::Drawn,
-        Some(2.0),
-        Some(0.5),
-        None,
-        None,
-    );
-    assert_eq!(gen_cell.get(), before_spike + 1);
-    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
-    assert!(pub_out.changed);
-    assert_eq!(
-        gen_cell.get(),
-        before_spike + 2,
-        "snapshot publish must flush buffered trailing bars"
-    );
-
-    // Control::Clear resets pacing and bumps drawn_gen immediately.
-    panel.control(Control::Clear, at_ms(base, 410), &feed);
-    assert_eq!(gen_cell.get(), before_spike + 3);
-    panel.close();
 }

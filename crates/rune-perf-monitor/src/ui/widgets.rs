@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use rune::{Color, Direction, El, LineCap, Shape, Side, Tx, col, el, row, text};
 
-use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape};
+use crate::ui::charts::{ChartOpts, PerfChartKind, StageMode, build_shape_with_budget};
 use crate::ui::dock::PerfLayout;
 use crate::ui::layout_tape::{
     BOTTOM_CTL_ICON, BOTTOM_CTL_RIGHT, BOTTOM_CTL_SIZE, RIGHT_CTL_ICON, RIGHT_CTL_RIGHT,
@@ -70,7 +70,10 @@ pub(crate) fn chart_el<S: 'static>(
             })
     } else {
         let snap = Rc::clone(&ctx.snapshot);
-        base.shape_with(move |size, scale| build_shape(kind, &snap, &theme, size, scale, &opts))
+        let budget_ms = ctx.budget_ms;
+        base.shape_with(move |size, scale| {
+            build_shape_with_budget(kind, &snap, Some(budget_ms), &theme, size, scale, &opts)
+        })
     }
 }
 

@@ -8,7 +8,7 @@
 
 use std::fmt::Write as _;
 
-use rune::{Color, Direction, El, Side, TextStyle, col, el, row, spacer, text};
+use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::dock::PerfLayout;
@@ -17,6 +17,7 @@ use crate::ui::format::{
 };
 use crate::ui::memory_section::{ALLOC_WARN_BYTES, format_memory_tooltip, resolve_gfx_gauge};
 use crate::ui::pace::{PaceTier, render_pace_cluster, render_renderer_chip};
+use crate::ui::ring::base_ceil_for_budget;
 use crate::ui::snapshot::{ProcessStatus, primary_memory};
 use crate::ui::stage_section::{
     format_cache_tooltip, format_cache_whole, format_host_spans_tooltip, format_top_span_label,
@@ -118,18 +119,19 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let slope_mb = p.slope_mb_per_sec();
     let climbing = slope_mb.is_some_and(|s| s >= 0.25);
 
-    // Responsive shedding thresholds so nothing wraps or clips across narrow -> wide viewports.
-    let show_notes = card_w >= 300.0;
-    let show_chip = card_w >= 340.0;
-    let show_stages = card_w >= 420.0;
-    let show_mem = card_w >= 480.0 && mem_supported;
-    let show_quantiles = card_w >= 560.0;
-    let show_heap = show_mem && card_w >= 680.0;
-    let show_span = show_stages && card_w >= 760.0;
-    let show_gfx = show_mem && card_w >= 860.0;
-    let show_alloc = show_mem && card_w >= 960.0;
-    let show_input = show_quantiles && card_w >= 1_040.0;
-    let show_cache = show_stages && card_w >= 1_140.0;
+    // Conservative shedding thresholds sized for worst-case lagging strings so telemetry and
+    // [GPU]/[CPU] stay strictly clear of the pinned right chrome dock across all widths.
+    let show_notes = card_w >= 320.0;
+    let show_chip = card_w >= 360.0;
+    let show_stages = card_w >= 450.0;
+    let show_mem = card_w >= 520.0 && mem_supported;
+    let show_quantiles = card_w >= 700.0;
+    let show_heap = show_mem && card_w >= 780.0;
+    let show_span = show_stages && card_w >= 900.0;
+    let show_gfx = show_mem && card_w >= 980.0;
+    let show_alloc = show_mem && card_w >= 1_080.0;
+    let show_input = show_quantiles && card_w >= 1_160.0;
+    let show_cache = show_stages && card_w >= 1_240.0;
 
     // Group 1 (Frame): contiguous pace cluster + `p50  p95  p99.5` (+ `In` on wide viewports).
     let mut g1 = row()
@@ -188,12 +190,11 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         g1 = g1.child(qrow);
     }
 
-    let mut body = row()
-        .key("perf-bottom-tape")
-        .w_full()
-        .h_full()
-        .pl(12.0)
-        .pr(BOTTOM_CTL_RIGHT)
+    let mut telemetry = row()
+        .key("bt-telemetry")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
         .gap(10.0)
         .items_center()
         .clip_soft(0.0)
@@ -323,7 +324,7 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             );
         }
 
-        body = body.child(v_rule_h("bt-div-1", 16.0, theme)).child(g2);
+        telemetry = telemetry.child(v_rule_h("bt-div-1", 16.0, theme)).child(g2);
     }
 
     // Group 3 (Memory): `{primary_mb} MB` (+ conditional amber `+{slope:.1}/s`) + `Heap` + `GPU`/`CPU atlas` + alloc.
@@ -413,10 +414,10 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             );
         }
 
-        body = body.child(v_rule_h("bt-div-2", 16.0, theme)).child(g3);
+        telemetry = telemetry.child(v_rule_h("bt-div-2", 16.0, theme)).child(g3);
     }
 
-    // Flex spacer -> 0.5 pt hairline -> Far-Right Chrome Dock: neutral `[GPU]`/`[CPU]` + pixel-locked dock reserve.
+    // Far-Right Chrome Dock strictly separate from telemetry: `│ [GPU]/[CPU]` + pixel-locked dock reserve.
     let mut right_chrome = row()
         .key("bt-chrome")
         .gap(6.0)
@@ -434,7 +435,16 @@ pub(crate) fn render_bottom_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     }
     right_chrome = right_chrome.child(el().size(dock_w, 1.0).shrink_by(0.0));
 
-    body = body.child(spacer()).child(right_chrome);
+    let body = row()
+        .key("perf-bottom-tape")
+        .w_full()
+        .h_full()
+        .pl(12.0)
+        .pr(BOTTOM_CTL_RIGHT)
+        .gap(8.0)
+        .items_center()
+        .child(telemetry)
+        .child(right_chrome);
 
     let dock_top = (BOTTOM_TAPE_HEIGHT - BOTTOM_CTL_SIZE) * 0.5;
     let pinned = pinned_bottom_dock(ctx, PerfLayout::BottomTape, dock_top);
@@ -460,7 +470,9 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let w = &snap.window;
     let p = &snap.process;
     let vsync_ms = ctx.pace.vsync_ms;
-    let ceil = w.resolved_ceil_ms();
+    let ceil = w
+        .resolved_ceil_ms()
+        .max(base_ceil_for_budget(ctx.budget_ms));
     let card_h = (ctx.viewport[1] - 8.0).max(200.0);
     let track_w = (RIGHT_TAPE_WIDTH - 14.0).clamp(24.0, 36.0);
     let mem_supported = p.status != ProcessStatus::Unsupported;
@@ -505,6 +517,7 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             (ctx.pub_rev, w.revision)
         },
         f32_canon_bits(ceil),
+        f32_canon_bits(ctx.budget_ms),
         track_w as i32,
         *theme,
     );
@@ -528,7 +541,12 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let wf = resolve_waterfall(w, ctx.stage_mode, vsync_ms);
     let culprits = wf.culprit_names();
     let (stg_label, stg_color) = if let Some(&first) = culprits.first() {
-        (first, theme.vermilion)
+        let short = if first == "Unattributed" {
+            "Unattr"
+        } else {
+            first
+        };
+        (short, theme.vermilion)
     } else if wf.has_data {
         let best_idx = wf
             .stages
@@ -545,15 +563,18 @@ pub(crate) fn render_right_tape<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .items_center()
         .gap(1.0)
         .shrink_by(0.0)
-        .child(ltr(
-            stg_label,
-            if !culprits.is_empty() {
-                typo::TINY_MED
-            } else {
-                typo::TINY
-            },
-            stg_color,
-        ));
+        .child(
+            truncate_ltr(
+                stg_label,
+                if !culprits.is_empty() {
+                    typo::TINY_MED
+                } else {
+                    typo::TINY
+                },
+                stg_color,
+            )
+            .max_w(RIGHT_TAPE_WIDTH - 10.0),
+        );
     if wf.has_data {
         stage_col = stage_col.child(ltr(
             format!("{}%", wf.budget_pct),

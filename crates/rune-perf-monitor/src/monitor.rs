@@ -122,7 +122,7 @@ pub struct WindowMonitor {
     spans: HostSpanHandle,
     last_host_attribution: Option<HostAttribution>,
     last_drawn_host_attribution: Option<HostAttribution>,
-    worst_host_spans: Option<(u64, HostSpanSummary)>,
+    frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
     last_refresh_hz: Option<f64>,
     fast_paths: Option<Box<FastPathObserver>>,
     export_ring: ExportRingState,
@@ -159,7 +159,7 @@ impl WindowMonitor {
             spans,
             last_host_attribution: None,
             last_drawn_host_attribution: None,
-            worst_host_spans: None,
+            frame_host_spans: Ring::new(PLOT_CAPACITY),
             last_refresh_hz: None,
             fast_paths: None,
             export_ring: ExportRingState::Inactive,
@@ -194,6 +194,7 @@ impl WindowMonitor {
             .map_or(0, |_| size_of::<FastPathObserver>());
         size_of::<LatencyHistogram>()
             .saturating_add(self.frames.retained_bytes())
+            .saturating_add(self.frame_host_spans.retained_bytes())
             .saturating_add(self.recent_breaches.retained_bytes())
             .saturating_add(self.stats_window.retained_bytes())
             .saturating_add(export_bytes)
@@ -203,6 +204,9 @@ impl WindowMonitor {
 
     fn reserve_rings(&mut self) {
         self.frames.reserve_full();
+        if !self.spans.table().is_empty() {
+            self.frame_host_spans.reserve_full();
+        }
         self.recent_breaches.reserve_full();
         self.stats_window.reserve_full();
     }
@@ -226,7 +230,10 @@ impl WindowMonitor {
         if self.spans.set_table(table) {
             self.last_host_attribution = None;
             self.last_drawn_host_attribution = None;
-            self.worst_host_spans = None;
+            self.frame_host_spans = Ring::new(PLOT_CAPACITY);
+            if !table.is_empty() && self.visibility == Visibility::Visible {
+                self.frame_host_spans.reserve_full();
+            }
             self.export_ring.step(RingEvent::Clear {
                 visible: self.visibility == Visibility::Visible,
             });
@@ -263,12 +270,25 @@ impl WindowMonitor {
             .filter(|p| eval_at < p.expires_at)
             .and_then(|p| p.host_spans)
     }
+    /// Returns the retained host sub-span summary for exact frame sequence `seq`, if any.
+    pub fn host_spans_for_seq(&self, seq: u64) -> Option<HostSpanSummary> {
+        if let Some(peak) = &self.held_peak
+            && peak.sample.seq == seq
+        {
+            return peak.host_spans;
+        }
+        self.frame_host_spans
+            .iter()
+            .fold(
+                None,
+                |acc, &(s, sum)| if s == seq { Some(sum) } else { acc },
+            )
+            .flatten()
+    }
     /// Returns the host sub-span summary matching the current worst frame in the rolling ring.
     pub fn worst_host_spans(&self) -> Option<HostSpanSummary> {
         let seq = self.worst_sample()?.seq;
-        self.worst_host_spans
-            .filter(|&(s, _)| s == seq)
-            .map(|(_, sum)| sum)
+        self.host_spans_for_seq(seq)
     }
     /// Most recently reported display refresh rate (Hz) from `FrameEncoded::refresh_hz`.
     pub fn display_hz(&self) -> Option<f64> {
@@ -455,7 +475,7 @@ impl WindowMonitor {
                 self.reset_live_trackers();
                 self.last_host_attribution = None;
                 self.last_drawn_host_attribution = None;
-                self.worst_host_spans = None;
+                self.frame_host_spans.clear();
                 self.export_ring.step(RingEvent::Clear { visible });
                 self.epoch = None;
                 self.latency.clear();
@@ -686,13 +706,8 @@ impl WindowMonitor {
         };
 
         self.frames.push(sample);
-        if let Some((old_seq, _)) = self.worst_host_spans
-            && !self.frames.iter().any(|f| f.seq == old_seq)
-        {
-            self.worst_host_spans = None;
-        }
-        if self.worst_sample().is_some_and(|ws| ws.seq == seq) {
-            self.worst_host_spans = drawn_spans.map(|sum| (seq, sum));
+        if !self.spans.table().is_empty() || drawn_spans.is_some() {
+            self.frame_host_spans.push((seq, drawn_spans));
         }
 
         if breached {

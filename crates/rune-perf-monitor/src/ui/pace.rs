@@ -43,27 +43,25 @@ pub(crate) fn bin_rep_ms(bin: Option<BinMetrics>) -> Option<f64> {
     }
 }
 
-/// Resolves `(target_hz, vsync_ms)` from display refresh rate, falling back to
-/// `round(1000.0 / budget_ms)` when finite and positive, or `60 Hz`.
+/// Resolves `(target_hz, vsync_ms)` from display refresh rate, falling back to `60 Hz`
+/// whenever OS display refresh is unavailable (never deriving refresh rate from `work_budget`).
 #[inline]
-pub(crate) fn resolve_target_refresh(display_hz: Option<f64>, budget_ms: f64) -> (u32, f64) {
+pub(crate) fn resolve_target_refresh(display_hz: Option<f64>) -> (u32, f64) {
     let raw_hz = display_hz
         .filter(|hz| hz.is_finite() && *hz > 0.0)
-        .or_else(|| (budget_ms.is_finite() && budget_ms > 0.0).then_some(1_000.0 / budget_ms))
         .unwrap_or(60.0);
     let target_hz = raw_hz.round().clamp(1.0, 1_000.0) as u32;
     let vsync_ms = 1_000.0 / f64::from(target_hz);
     (target_hz, vsync_ms)
 }
 
-/// Computes refresh-anchored display pace from `display_hz`, `budget_ms`, sample `count`, and `p95`.
+/// Computes refresh-anchored display pace from `display_hz`, sample `count`, and `p95`.
 pub(crate) fn compute_display_pace(
     display_hz: Option<f64>,
-    budget_ms: f64,
     count: usize,
     p95: Option<BinMetrics>,
 ) -> DisplayPace {
-    let (target_hz, vsync_ms) = resolve_target_refresh(display_hz, budget_ms);
+    let (target_hz, vsync_ms) = resolve_target_refresh(display_hz);
     let p95_ms = if count == 0 { None } else { bin_rep_ms(p95) };
     let pace_hz = match p95_ms {
         Some(ms) if ms > vsync_ms => {

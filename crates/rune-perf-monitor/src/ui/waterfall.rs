@@ -21,13 +21,16 @@ pub(crate) const CULPRIT_NEAR_TIE_RATIO: f64 = 0.85;
 /// Minimum residual unattributed duration (ms) before showing the hatched Unattributed slot.
 pub(crate) const UNATTRIBUTED_MIN_MS: f64 = 0.05;
 
+/// Floating-point tolerance (ms) guarding binary64 rounding edges at budget and near-tie bounds.
+const FLOAT_EPS: f64 = 1e-6;
+
 /// Greedy minimum culprit set + 85% near-tie fairness rule across the 6 chronological stages plus
 /// slot `6` (`Unattributed` when `unattr_ms >= 0.05 ms`).
 ///
-/// - When `total <= budget_ms`, returns `[false; 7]` (zero red).
-/// - When `total > budget_ms`, sorts non-zero slots descending (chronological tie-break), removes
-///   largest-first until `remaining <= budget_ms`, records `cutoff`, and also highlights any
-///   remaining slot with `ms >= cutoff * 0.85`.
+/// - When `total <= budget_ms + 1e-6`, returns `[false; 7]` (zero red).
+/// - When `total > budget_ms + 1e-6`, sorts non-zero slots descending (chronological tie-break),
+///   removes largest-first until `remaining <= budget_ms + 1e-6`, records `cutoff`, and also
+///   highlights any remaining slot with `ms + 1e-6 >= cutoff * 0.85`.
 pub(crate) fn waterfall_culprit_mask(
     stages: [f64; 6],
     unattr_ms: f64,
@@ -41,14 +44,14 @@ pub(crate) fn waterfall_culprit_mask(
             0.0
         };
     }
-    slots[6] = if unattr_ms.is_finite() && unattr_ms >= UNATTRIBUTED_MIN_MS {
+    slots[6] = if unattr_ms.is_finite() && unattr_ms >= UNATTRIBUTED_MIN_MS - FLOAT_EPS {
         unattr_ms
     } else {
         0.0
     };
     let total: f64 = slots.iter().sum();
     let mut mask = [false; 7];
-    if !(budget_ms.is_finite() && budget_ms > 0.0) || total <= budget_ms {
+    if !(budget_ms.is_finite() && budget_ms > 0.0) || total <= budget_ms + FLOAT_EPS {
         return mask;
     }
 
@@ -64,7 +67,7 @@ pub(crate) fn waterfall_culprit_mask(
         mask[idx] = true;
         remaining -= ms;
         cutoff = ms;
-        if remaining <= budget_ms {
+        if remaining <= budget_ms + FLOAT_EPS {
             break;
         }
     }
@@ -74,7 +77,7 @@ pub(crate) fn waterfall_culprit_mask(
             if ms <= 0.0 {
                 break;
             }
-            if !mask[idx] && ms >= tie_floor {
+            if !mask[idx] && ms + FLOAT_EPS >= tie_floor {
                 mask[idx] = true;
             }
         }
@@ -107,10 +110,22 @@ impl WaterfallData {
         (self.budget_ms * 1.15).max(self.total_ms * 1.04).max(0.1)
     }
 
-    /// Normalized `[0.08, 0.94]` position of the vertical dashed budget hairline.
+    /// Exact normalized `[0.0, 1.0]` position of the vertical dashed budget hairline.
     #[inline]
-    pub(crate) fn budget_frac(&self) -> f32 {
-        ((self.budget_ms / self.scale_max()) as f32).clamp(0.08, 0.94)
+    pub(crate) fn budget_line_frac(&self) -> f32 {
+        let f = (self.budget_ms / self.scale_max()) as f32;
+        if f.is_finite() {
+            f.clamp(0.0, 1.0)
+        } else {
+            0.5
+        }
+    }
+
+    /// Clamped `[0.08, 0.92]` position for the axis `"{vsync:.1} ms"` text label so extreme spikes
+    /// keep the label readable while the vertical hairline stays at exact `budget_line_frac`.
+    #[inline]
+    pub(crate) fn budget_label_frac(&self) -> f32 {
+        self.budget_line_frac().clamp(0.08, 0.92)
     }
 
     /// Culprit labels ordered descending by duration (chronological tie-break).
@@ -212,7 +227,7 @@ fn from_breakdown(
     } else {
         0.0
     };
-    let unattr_ms = if raw_unattr >= UNATTRIBUTED_MIN_MS {
+    let unattr_ms = if raw_unattr >= UNATTRIBUTED_MIN_MS - FLOAT_EPS {
         raw_unattr
     } else {
         0.0
@@ -292,11 +307,19 @@ pub(crate) fn build_waterfall_segment_shape(
     fill: Color,
 ) -> Shape {
     let [w, h] = size;
-    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && width_frac > 0.0) {
+    if !(w.is_finite()
+        && h.is_finite()
+        && left_frac.is_finite()
+        && width_frac.is_finite()
+        && w >= 1.0
+        && h >= 1.0
+        && width_frac > 0.0)
+    {
         return Shape::new();
     }
-    let x0 = (left_frac.clamp(0.0, 1.0) * w).min(w - 1.5);
-    let seg_w = (width_frac * w).max(2.0).min(w - x0);
+    let x0 = (left_frac.clamp(0.0, 1.0) * w).min((w - 1.5).max(0.0));
+    let avail = (w - x0).max(0.0);
+    let seg_w = (width_frac * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
         return Shape::new();
     }
@@ -312,11 +335,19 @@ pub(crate) fn build_waterfall_hatch_shape(
     stroke: Color,
 ) -> Shape {
     let [w, h] = size;
-    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0 && width_frac > 0.0) {
+    if !(w.is_finite()
+        && h.is_finite()
+        && left_frac.is_finite()
+        && width_frac.is_finite()
+        && w >= 1.0
+        && h >= 1.0
+        && width_frac > 0.0)
+    {
         return Shape::new();
     }
-    let x0 = (left_frac.clamp(0.0, 1.0) * w).min(w - 1.5);
-    let seg_w = (width_frac * w).max(2.0).min(w - x0);
+    let x0 = (left_frac.clamp(0.0, 1.0) * w).min((w - 1.5).max(0.0));
+    let avail = (w - x0).max(0.0);
+    let seg_w = (width_frac * w).clamp(2.0f32.min(avail), avail);
     if seg_w <= 0.0 {
         return Shape::new();
     }
@@ -331,7 +362,7 @@ pub(crate) fn build_budget_hairline_shape(
     color: Color,
 ) -> Shape {
     let [w, h] = size;
-    if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
+    if !(w.is_finite() && h.is_finite() && budget_frac.is_finite() && w >= 1.0 && h >= 1.0) {
         return Shape::new();
     }
     let sc = if scale.is_finite() && scale > 0.0 {

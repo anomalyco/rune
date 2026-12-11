@@ -234,10 +234,11 @@ pub fn build_live_shape(
         1.0
     };
     let budget = sanitize_budget_ms(budget_ms);
+    let base_ceil = base_ceil_for_budget(budget);
     let ceil = match opts.ceil_ms {
         Some(c) if c.is_finite() && c >= budget => c,
-        _ if fallback_ceil.is_finite() && fallback_ceil >= budget => fallback_ceil,
-        _ => base_ceil_for_budget(budget),
+        _ if fallback_ceil.is_finite() && fallback_ceil >= budget => fallback_ceil.max(base_ceil),
+        _ => base_ceil,
     };
     match kind {
         PerfChartKind::Histogram | PerfChartKind::TapeH => {
@@ -299,6 +300,20 @@ pub fn build_shape(
     scale: f32,
     opts: &ChartOpts,
 ) -> Shape {
+    build_shape_with_budget(kind, snap, None, theme, size, scale, opts)
+}
+
+/// Static chart builder honoring an optional display-vsync `budget_override` so paused, frozen,
+/// and seeded charts match live vsync thresholds and ceilings identically.
+pub(crate) fn build_shape_with_budget(
+    kind: PerfChartKind,
+    snap: &PanelSnapshot,
+    budget_override: Option<f32>,
+    theme: &PerfTheme,
+    size: [f32; 2],
+    scale: f32,
+    opts: &ChartOpts,
+) -> Shape {
     let [w, h] = size;
     if !(w.is_finite() && h.is_finite() && w >= 1.0 && h >= 1.0) {
         return Shape::new();
@@ -310,7 +325,7 @@ pub fn build_shape(
     };
     match kind {
         PerfChartKind::Histogram | PerfChartKind::TapeH => {
-            let range = resolve_budget_and_ceil(snap, opts.ceil_ms);
+            let range = resolve_budget_and_ceil(snap, budget_override, opts.ceil_ms);
             let grid = PixelGrid::for_span(w, sc);
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_vertical_bars(
@@ -346,7 +361,7 @@ pub fn build_shape(
             )
         }
         PerfChartKind::TapeV => {
-            let range = resolve_budget_and_ceil(snap, opts.ceil_ms);
+            let range = resolve_budget_and_ceil(snap, budget_override, opts.ceil_ms);
             let grid = PixelGrid::for_span(h, sc);
             let tail = tail_slice(&snap.window.frames, grid.visible);
             render_tape_v_bars(
@@ -376,8 +391,13 @@ fn tail_slice(frames: &[FramePoint], max_len: usize) -> &[FramePoint] {
 }
 
 #[inline]
-fn resolve_budget_and_ceil(snap: &PanelSnapshot, override_ceil: Option<f32>) -> [f32; 2] {
-    let budget = sanitize_budget_ms(snap.window.latency.budget_ms as f32);
+fn resolve_budget_and_ceil(
+    snap: &PanelSnapshot,
+    budget_override: Option<f32>,
+    override_ceil: Option<f32>,
+) -> [f32; 2] {
+    let budget =
+        sanitize_budget_ms(budget_override.unwrap_or(snap.window.latency.budget_ms as f32));
     let ceil = match override_ceil.or(snap.window.ceil_ms) {
         Some(c) if c.is_finite() && c >= budget => c,
         _ => compute_frame_ceil(
@@ -706,88 +726,65 @@ fn render_tape_v_bars(
         _ => 1.75f32.min(w),
     };
 
-    if fixed_arity {
-        let min_dim = px * 0.125;
-        let over = (w - x_tip_start >= min_dim).then_some([x_tip_start, 0.0, w - x_tip_start, h]);
-        shape = fixed_rect(shape, over, theme.chart_over);
-
-        let slots = grid.visible.min(PLOT_CAPACITY);
-        let used = count.min(slots);
-        let empty_prefix = slots - used;
-        let mut bars = bars;
-        for slot_idx in 0..slots {
-            let bar = if slot_idx < empty_prefix {
-                None
-            } else {
-                bars.next()
-            };
-            let mut base = None;
-            let mut tip = None;
-            let mut cap = None;
-            if let Some(ms) = bar.and_then(LiveBar::work_ms_pos) {
-                let y0 = grid.slot_pos(slot_idx, slots);
-                let base_end = (pad_left + ms.min(budget) * inv_ceil).clamp(base_min, x_tip_start);
-                if base_end - pad_left >= min_dim {
-                    base = Some([pad_left, y0, base_end - pad_left, bar_h]);
-                }
-                if ms > budget {
-                    if x_tip_start < w {
-                        let x_end_f = pad_left + ms.min(ceil) * inv_ceil;
-                        if x_end_f - x_budget_f > 0.15 {
-                            let tip_end = x_end_f.clamp(tip_min, w);
-                            if tip_end - x_tip_start >= min_dim {
-                                tip = Some([x_tip_start, y0, tip_end - x_tip_start, bar_h]);
-                            }
+    let min_dim = if fixed_arity { px * 0.125 } else { 0.0 };
+    let emit = |s: Shape, r: Option<[f32; 4]>, col: Color| match (fixed_arity, r) {
+        (true, r) => fixed_rect(s, r, col),
+        (false, Some(r)) => s.rect(r, col),
+        (false, None) => s,
+    };
+    let push_bar = |mut s: Shape, y0: f32, bar: Option<LiveBar>| -> Shape {
+        let (mut base, mut tip, mut cap) = (None, None, None);
+        if let Some(ms) = bar.and_then(LiveBar::work_ms_pos) {
+            let base_end = (pad_left + ms.min(budget) * inv_ceil).clamp(base_min, x_tip_start);
+            let bw = base_end - pad_left;
+            if bw > 0.0 && bw >= min_dim {
+                base = Some([pad_left, y0, bw, bar_h]);
+            }
+            if ms > budget {
+                if x_tip_start < w {
+                    let x_end_f = pad_left + ms.min(ceil) * inv_ceil;
+                    if x_end_f - x_budget_f > 0.15 {
+                        let tw = x_end_f.clamp(tip_min, w) - x_tip_start;
+                        if tw > 0.0 && tw >= min_dim {
+                            tip = Some([x_tip_start, y0, tw, bar_h]);
                         }
                     }
-                    if ms > ceil && cap_w >= min_dim {
-                        cap = Some([w - cap_w, y0, cap_w, bar_h]);
-                    }
+                }
+                if ms > ceil && cap_w >= min_dim {
+                    cap = Some([w - cap_w, y0, cap_w, bar_h]);
                 }
             }
-            shape = fixed_rect(shape, base, theme.bar_calm_top);
-            shape = fixed_rect(shape, tip, theme.vermilion);
-            shape = fixed_rect(shape, cap, theme.vermilion);
         }
-        return fixed_rect(shape, Some([x_budget, 0.0, line_w, h]), theme.chart_budget);
-    }
+        s = emit(s, base, theme.bar_calm_top);
+        s = emit(s, tip, theme.vermilion);
+        emit(s, cap, theme.vermilion)
+    };
 
-    if x_tip_start < w {
-        shape = shape.rect([x_tip_start, 0.0, w - x_tip_start, h], theme.chart_over);
-    }
-
-    for (i, bar) in bars.enumerate() {
-        let Some(ms) = bar.work_ms_pos() else {
-            continue;
-        };
-        let y0 = grid.slot_pos(i, count);
-        let base_end = (pad_left + ms.min(budget) * inv_ceil).clamp(base_min, x_tip_start);
-        if base_end > pad_left {
-            shape = shape.rect(
-                [pad_left, y0, base_end - pad_left, bar_h],
-                theme.bar_calm_top,
-            );
+    let over = (x_tip_start < w && w - x_tip_start >= min_dim).then_some([
+        x_tip_start,
+        0.0,
+        w - x_tip_start,
+        h,
+    ]);
+    shape = emit(shape, over, theme.chart_over);
+    if fixed_arity {
+        let slots = grid.visible.min(PLOT_CAPACITY);
+        let empty_prefix = slots - count.min(slots);
+        let mut bars = bars;
+        for slot_idx in 0..slots {
+            let bar = if slot_idx >= empty_prefix {
+                bars.next()
+            } else {
+                None
+            };
+            shape = push_bar(shape, grid.slot_pos(slot_idx, slots), bar);
         }
-        if ms > budget {
-            if x_tip_start < w {
-                let x_end_f = pad_left + ms.min(ceil) * inv_ceil;
-                if x_end_f - x_budget_f > 0.15 {
-                    let tip_end = x_end_f.clamp(tip_min, w);
-                    if tip_end > x_tip_start {
-                        shape = shape.rect(
-                            [x_tip_start, y0, tip_end - x_tip_start, bar_h],
-                            theme.vermilion,
-                        );
-                    }
-                }
-            }
-            if ms > ceil {
-                shape = shape.rect([w - cap_w, y0, cap_w, bar_h], theme.vermilion);
-            }
+    } else {
+        for (i, bar) in bars.enumerate() {
+            shape = push_bar(shape, grid.slot_pos(i, count), Some(bar));
         }
     }
-
-    shape.rect([x_budget, 0.0, line_w, h], theme.chart_budget)
+    emit(shape, Some([x_budget, 0.0, line_w, h]), theme.chart_budget)
 }
 
 #[cfg(test)]

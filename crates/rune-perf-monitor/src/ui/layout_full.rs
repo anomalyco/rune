@@ -109,7 +109,7 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 false,
                 0.0,
             ));
-        let stages = render_stage_section(ctx, "bf", stage_w, 0.0, 1);
+        let stages = render_stage_section(ctx, "bf", stage_w, body_inner_h, 0.0, 1);
         let memory = render_memory_section(ctx, "bf", mem_w, spark_h, dock_reserve);
         deck = deck
             .child(frame)
@@ -135,7 +135,7 @@ pub(crate) fn render_bottom_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
                 false,
                 0.0,
             ));
-        let stages = render_stage_section(ctx, "bf", stage_w, dock_reserve, 1);
+        let stages = render_stage_section(ctx, "bf", stage_w, body_inner_h, dock_reserve, 1);
         deck = deck
             .child(frame)
             .child(v_rule("bf-div-1", theme))
@@ -188,7 +188,8 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
     let dock_reserve = (right_full_dock_width(ctx) + RIGHT_CTL_RIGHT - 12.0 + 4.0).max(0.0);
 
     let show_stages = inner_h >= 270.0;
-    let show_mem = show_stages && inner_h >= 420.0;
+    // Frame (132) + Stages(1 span, 162) + Memory min (144) + dividers (1) = 439 -> show Memory at >= 448.
+    let show_mem = show_stages && inner_h >= 448.0;
     let has_lower = show_stages || show_mem;
     let max_spans = if inner_h >= 540.0 { 3 } else { 1 };
     let shown_spans = if !ctx.resolved_spans.is_empty() {
@@ -207,9 +208,10 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         inner_h
     };
     let hist_tray_h = (frame_h - 60.5).clamp(52.0, 104.0);
-    let stages_h = 166.0 + (shown_spans.saturating_sub(1) as f32) * 14.0;
-    let mem_avail_h = (inner_h - frame_h - stages_h - 2.0).max(140.0);
-    let spark_h = (mem_avail_h - 106.0).clamp(40.0, 68.0);
+    let stages_h = 162.0 + (shown_spans.saturating_sub(1) as f32) * 13.0;
+    let stage_body_h = (stages_h - 58.5).max(104.0);
+    let mem_avail_h = (inner_h - frame_h - stages_h - 1.0).max(144.0);
+    let spark_h = (mem_avail_h - 106.0).clamp(40.0, 96.0);
 
     let section = |key: &'static str, h: Option<f32>, body: El| {
         let s = col().key(key).w_full().shrink_by(0.0).child(body);
@@ -227,7 +229,7 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
         .child(section("rf-s1", has_lower.then_some(frame_h), frame));
 
     if show_stages {
-        let stages = render_stage_section(ctx, "rf", card_w, 0.0, max_spans);
+        let stages = render_stage_section(ctx, "rf", card_w, stage_body_h, 0.0, max_spans);
         let stages = section("rf-s2", show_mem.then_some(stages_h), stages);
         stack = stack.child(h_rule("rf-div-1", theme)).child(stages);
     }
@@ -237,7 +239,7 @@ pub(crate) fn render_right_full<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> El {
             .key("rf-s3")
             .w_full()
             .grow(1.0)
-            .min_h(140.0)
+            .min_h(144.0)
             .child(memory);
         stack = stack.child(h_rule("rf-div-2", theme)).child(memory);
     }

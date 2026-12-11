@@ -6,9 +6,11 @@ use rune::machine::Effects;
 use rune::time::Instant;
 
 use crate::ui::lifecycle::{CaptureLease, PanelEffect, PanelEvent, PanelLifecycle, step_lifecycle};
-use crate::ui::observer::{PerfProcessFeed, SelfDraw, WakeSlot, extract_published_host_spans};
+use crate::ui::observer::{
+    PerfProcessFeed, SelfDraw, WakeSlot, active_budget_ms, extract_published_host_spans,
+};
 use crate::ui::ring::{CeilEvent, base_ceil_for_budget, step_ceil};
-use crate::ui::snapshot::{dur_ms, project_snapshot_with_origin};
+use crate::ui::snapshot::project_snapshot_with_origin;
 use crate::{Capture, Control};
 
 use super::{PanelPollOutcome, PerfPanelState};
@@ -91,7 +93,7 @@ impl PerfPanelState {
             let mut core = self.observer.core.borrow_mut();
             core.monitor.control(cmd, at);
             if cmd == Control::Clear {
-                let base = base_ceil_for_budget(dur_ms(core.config.work_budget) as f32);
+                let base = base_ceil_for_budget(active_budget_ms(&core));
                 core.live_ring.clear();
                 step_ceil(&mut core.ceil_state, CeilEvent::Clear { base_ceil: base });
             }

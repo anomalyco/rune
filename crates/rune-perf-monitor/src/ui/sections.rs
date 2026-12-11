@@ -7,6 +7,7 @@ use rune::{Color, Direction, El, Side, TextStyle, col, el, row, text};
 use crate::ui::charts::{ChartOpts, PerfChartKind};
 use crate::ui::format::{format_1, format_1_key, format_bin_short};
 use crate::ui::pace::{render_pace_cluster, render_renderer_chip};
+use crate::ui::ring::base_ceil_for_budget;
 use crate::ui::snapshot::BinMetrics;
 use crate::ui::theme::typo;
 use crate::ui::{
@@ -51,7 +52,9 @@ pub(crate) fn render_frame_section<S: 'static>(
     let w = &ctx.snapshot.window;
     let l = &w.latency;
     let vsync_ms = ctx.pace.vsync_ms;
-    let ceil = w.resolved_ceil_ms();
+    let ceil = w
+        .resolved_ceil_ms()
+        .max(base_ceil_for_budget(ctx.budget_ms));
     let exact_tray_h = tray_h.round().max(48.0);
     let inner_w = (col_w - 24.0).max(120.0);
 
@@ -113,16 +116,37 @@ pub(crate) fn render_frame_section<S: 'static>(
         exact_tray_h as i32,
         *theme,
     );
-    let hist_tray = rune::memo([key_prefix, "-hist-row"].concat(), hist_ver, || {
+    let tray_key = [key_prefix, "-hist-tray"].concat();
+    let hist_tray = rune::memo(tray_key.clone(), hist_ver, || {
         let hist_opts = ChartOpts {
             ceil_ms: (!ctx.live_bars).then_some(ceil),
             ..ChartOpts::default()
         };
+        let inner_h = (exact_tray_h - 6.0).max(16.0);
+        let pad_top = 3.0f32.min(inner_h * 0.25);
+        let plot_h = if inner_h >= 14.0 {
+            inner_h - 4.0
+        } else {
+            (inner_h - pad_top - 1.0).max(1.0)
+        };
+        let y_budget = (pad_top + plot_h * (1.0 - (ctx.budget_ms / ceil).clamp(0.0, 1.0)))
+            .clamp(0.0, (inner_h - 1.0).max(0.0));
+        let cap_top = if y_budget >= 15.0 {
+            (y_budget - 14.0).min((inner_h - 14.0).max(0.0))
+        } else {
+            (y_budget + 2.0).min((inner_h - 14.0).max(0.0))
+        };
         let vsync_cap = format!("{} ms", format_1(Some(vsync_ms)));
-        let cap_overlay = el()
+        // Anchor directly beside the dashed vsync line inside an opaque surface_1 pill so the
+        // horizontal p99.5 polyline never slashes through the caption text.
+        let cap_overlay = row()
             .key([key_prefix, "-vsync-cap"].concat())
-            .pin(None, Some(3.0), Some(6.0), None)
-            .opacity(0.85)
+            .pin(None, Some(cap_top), Some(4.0), None)
+            .h(13.0)
+            .px(3.5)
+            .radius(3.0)
+            .fill(theme.surface_1)
+            .items_center()
             .child(ltr(vsync_cap, typo::AXIS, theme.text_faint));
         let chart_box = el()
             .w_full()
@@ -134,22 +158,16 @@ pub(crate) fn render_frame_section<S: 'static>(
                 hist_opts,
             ))
             .child(cap_overlay);
-        chart_tray(
-            &[key_prefix, "-hist-tray"].concat(),
-            theme,
-            5.0,
-            3.0,
-            chart_box,
-        )
-        .w_full()
-        .h(exact_tray_h)
-        .help(format!(
-            "Frame work time vs {} ms vsync ({} Hz) · bars above vsync highlighted",
-            format_1(Some(vsync_ms)),
-            ctx.pace.target_hz,
-        ))
-        .help_delay(0.0)
-        .help_side(Side::Top)
+        chart_tray(&tray_key, theme, 5.0, 3.0, chart_box)
+            .w_full()
+            .h(exact_tray_h)
+            .help(format!(
+                "Frame work time vs {} ms vsync ({} Hz) · bars above vsync highlighted",
+                format_1(Some(vsync_ms)),
+                ctx.pace.target_hz,
+            ))
+            .help_delay(0.0)
+            .help_side(Side::Top)
     });
 
     let body = col()

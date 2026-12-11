@@ -40,28 +40,61 @@ pub(crate) fn resolve_gfx_gauge(
     renderer: RendererKind,
     gauges: &[PerfByteGauge<'_>],
 ) -> GfxGaugeReadout {
-    let mut gpu_logical: Option<&PerfByteGauge<'_>> = None;
-    let mut gpu_evictable: Option<&PerfByteGauge<'_>> = None;
-    let mut cpu_atlas: Option<&PerfByteGauge<'_>> = None;
+    let mut gpu_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut gpu_fallback: Option<&PerfByteGauge<'_>> = None;
+    let mut evict_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut evict_fallback: Option<&PerfByteGauge<'_>> = None;
+    let mut cpu_exact: Option<&PerfByteGauge<'_>> = None;
+    let mut cpu_fallback: Option<&PerfByteGauge<'_>> = None;
     let mut extras: Vec<&PerfByteGauge<'_>> = Vec::new();
 
     for g in gauges {
         if g.name == "gpu.logical" {
-            gpu_logical = Some(g);
+            if let Some(prev) = gpu_exact.replace(g) {
+                extras.push(prev);
+            }
         } else if g.name == "gpu.evictable" {
-            gpu_evictable = Some(g);
+            if let Some(prev) = evict_exact.replace(g) {
+                extras.push(prev);
+            }
         } else if g.name == "rune.cpu_atlas" {
-            cpu_atlas = Some(g);
-        } else if gpu_logical.is_none() && g.name.contains("gpu") && !g.name.contains("evict") {
-            gpu_logical = Some(g);
-        } else if gpu_evictable.is_none() && g.name.contains("evictable") {
-            gpu_evictable = Some(g);
-        } else if cpu_atlas.is_none() && g.name.contains("cpu_atlas") {
-            cpu_atlas = Some(g);
+            if let Some(prev) = cpu_exact.replace(g) {
+                extras.push(prev);
+            }
+        } else if gpu_fallback.is_none() && g.name.contains("gpu") && !g.name.contains("evict") {
+            gpu_fallback = Some(g);
+        } else if evict_fallback.is_none() && g.name.contains("evictable") {
+            evict_fallback = Some(g);
+        } else if cpu_fallback.is_none() && g.name.contains("cpu_atlas") {
+            cpu_fallback = Some(g);
         } else {
             extras.push(g);
         }
     }
+    let gpu_logical = match (gpu_exact, gpu_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
+    let gpu_evictable = match (evict_exact, evict_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
+    let cpu_atlas = match (cpu_exact, cpu_fallback) {
+        (Some(exact), Some(fb)) => {
+            extras.push(fb);
+            Some(exact)
+        }
+        (Some(exact), None) => Some(exact),
+        (None, fb) => fb,
+    };
 
     let use_cpu =
         renderer.is_cpu() || (gpu_logical.is_none_or(|g| g.bytes == 0) && cpu_atlas.is_some());

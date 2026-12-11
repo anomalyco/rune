@@ -122,6 +122,24 @@ fn domain_pure_memory_footer_and_gfx_gauge_resolver() {
     let fallback = resolve_gfx_gauge(RendererKind::Gpu, &cpu_only_gauges);
     assert_eq!(fallback.label, "CPU atlas");
     assert_eq!(fallback.value, "640 KB");
+
+    // Fallback "*gpu*" gauge appearing BEFORE exact "gpu.logical" is preserved in tooltip extras.
+    let reordered = [
+        PerfByteGauge::new("custom.gpu_cache", 3 * 1024 * 1024),
+        PerfByteGauge::new("gpu.logical", 18_600_000),
+    ];
+    let exact_wins = resolve_gfx_gauge(RendererKind::Gpu, &reordered);
+    assert_eq!(exact_wins.label, "GPU");
+    assert!(
+        exact_wins.value.contains("17.7 MB"),
+        "got {}",
+        exact_wins.value
+    );
+    assert!(
+        exact_wins.tooltip.contains("custom.gpu_cache"),
+        "displaced fallback gauge must be kept in tooltip: {}",
+        exact_wins.tooltip
+    );
 }
 
 #[test]

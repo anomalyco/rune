@@ -48,7 +48,7 @@ fn build_composition_bar_shape(
     let surf2 = theme.surface_2();
     let hatch = theme.hatch_stroke();
     match heap_frac {
-        Some(frac) => {
+        Some(frac) if frac.is_finite() => {
             let f = frac.clamp(0.0, 1.0);
             if f <= 0.01 {
                 return push_hatch_rect(Shape::new(), [0.0, 0.0, w, h], 1.5, surf2, hatch, 4.2);
@@ -149,7 +149,8 @@ pub(crate) fn render_memory_section<S: 'static>(
             exact_spark_h as i32,
             *theme,
         );
-        rune::memo([key_prefix, "-mbody-wait"].concat(), wait_ver, || {
+        let wait_key = [key_prefix, "-mbody-wait"].concat();
+        rune::memo(wait_key.clone(), wait_ver, || {
             let placeholder = if p.status == ProcessStatus::Unsupported {
                 "Process memory unavailable on web"
             } else {
@@ -172,7 +173,7 @@ pub(crate) fn render_memory_section<S: 'static>(
             let alloc_str = format_alloc_mean(w.mean_alloc_bytes);
             let row2 = render_vitals_row2(key_prefix, &gfx, &alloc_str, alloc_warn, theme);
             col()
-                .key([key_prefix, "-mbody"].concat())
+                .key(wait_key)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -180,7 +181,6 @@ pub(crate) fn render_memory_section<S: 'static>(
                 .pt(3.0)
                 .pb(4.0)
                 .gap(6.0)
-                .justify_center()
                 .child(tray)
                 .child(row2)
         })
@@ -231,7 +231,8 @@ pub(crate) fn render_memory_section<S: 'static>(
         );
         let mem_body_ver = (spark_ver, vitals_ver);
         rune::memo([key_prefix, "-mbody"].concat(), mem_body_ver, || {
-            let spark = rune::memo([key_prefix, "-mspark"].concat(), spark_ver, || {
+            let spark_tray_key = [key_prefix, "-mspark-tray"].concat();
+            let spark = rune::memo(spark_tray_key.clone(), spark_ver, || {
                 let spark_help = match pm.kind {
                     PrimaryMemoryKind::PrivateWs => {
                         "Private WS (solid) and counted live heap (dashed)"
@@ -244,7 +245,7 @@ pub(crate) fn render_memory_section<S: 'static>(
                     }
                 };
                 chart_tray(
-                    &[key_prefix, "-mspark-tray"].concat(),
+                    &spark_tray_key,
                     theme,
                     5.0,
                     3.0,
@@ -426,7 +427,6 @@ pub(crate) fn render_memory_section<S: 'static>(
                 .pt(3.0)
                 .pb(4.0)
                 .gap(5.0)
-                .justify_center()
                 .child(spark)
                 .child(vitals)
         })

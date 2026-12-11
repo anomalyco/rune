@@ -163,6 +163,7 @@ pub(crate) fn render_stage_section<S: 'static>(
     ctx: &PanelViewCtx<'_, S>,
     key_prefix: &str,
     col_w: f32,
+    avail_body_h: f32,
     trailing_reserve: f32,
     max_host_spans: usize,
 ) -> El {
@@ -240,17 +241,20 @@ pub(crate) fn render_stage_section<S: 'static>(
     // dashed vsync hairline + inline `↳` top host span row(s).
     let wf_digest = hash_waterfall(&wf);
     let spans_digest = hash_spans(ctx.resolved_spans);
+    let body_h_px = avail_body_h.round() as i32;
     let body_ver = (
         mode,
         wf_digest,
         track_w.round() as i32,
+        body_h_px,
         max_host_spans,
         ctx.has_host_span_table,
         spans_digest,
         ctx.host_spans_top_system,
         *theme,
     );
-    let body = rune::memo([key_prefix, "-sbody"].concat(), body_ver, || {
+    let body_key = [key_prefix, "-sbody"].concat();
+    let body = rune::memo(body_key.clone(), body_ver, || {
         let inner = if !wf.has_data {
             let empty = if mode == StageMode::Spike {
                 "No spike breakdown yet"
@@ -267,6 +271,7 @@ pub(crate) fn render_stage_section<S: 'static>(
                 key_prefix,
                 &wf,
                 track_w,
+                avail_body_h,
                 ctx.resolved_spans,
                 ctx.host_spans_top_system,
                 ctx.has_host_span_table,
@@ -274,14 +279,14 @@ pub(crate) fn render_stage_section<S: 'static>(
                 theme,
             )
         };
+        let pad_y = if avail_body_h < 104.0 { 2.0 } else { 3.0 };
         col()
-            .key([key_prefix, "-sbody"].concat())
+            .key(body_key)
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .px(12.0)
-            .pt(3.0)
-            .pb(4.0)
+            .py(pad_y)
             .justify_center()
             .child(inner)
     });
@@ -368,6 +373,7 @@ fn render_waterfall_body(
     key_prefix: &str,
     wf: &WaterfallData,
     track_w: f32,
+    avail_body_h: f32,
     spans: &[PerfSpanEntry<'_>],
     top_system: Option<(&'static str, u32)>,
     has_span_table: bool,
@@ -375,20 +381,27 @@ fn render_waterfall_body(
     theme: &PerfTheme,
 ) -> El {
     let scale_max = wf.scale_max();
-    let budget_frac = wf.budget_frac();
+    let line_frac = wf.budget_line_frac();
+    let label_frac = wf.budget_label_frac();
     let has_unattr = wf.unattr_ms > 0.0;
     let has_culprits = wf.has_culprits();
     let max_stage_ms = wf.stages.iter().copied().fold(0.0f64, f64::max);
+    let tight = avail_body_h < 104.0;
+    let axis_h = if has_unattr || tight {
+        10.5f32
+    } else {
+        11.0f32
+    };
 
-    // Axis (11 pt): `0` flush left of track; `{vsync:.1} ms` centered directly above `x_budget`.
+    // Axis: `0` flush left of track; `{vsync:.1} ms` centered above clamped label position.
     let vsync_lbl = format!("{} ms", format_1(Some(wf.budget_ms)));
     let lbl_box_w = 40.0f32;
-    let budget_x = budget_frac * track_w;
+    let budget_x = label_frac * track_w;
     let budget_left = (budget_x - lbl_box_w * 0.5).clamp(10.0, (track_w - lbl_box_w).max(10.0));
     let axis_track = el()
         .grow(1.0)
         .min_w(0.0)
-        .h(11.0)
+        .h(axis_h)
         .child(el().pin(Some(0.0), Some(0.0), None, None).child(nowrap_ltr(
             "0",
             typo::AXIS,
@@ -399,14 +412,14 @@ fn render_waterfall_body(
                 .key([key_prefix, "-wf-budget-lbl"].concat())
                 .pin(Some(budget_left), Some(0.0), None, None)
                 .w(lbl_box_w)
-                .h(11.0)
+                .h(axis_h)
                 .center()
                 .child(nowrap_ltr(vsync_lbl, typo::AXIS, theme.text_muted)),
         );
     let axis_row = row()
         .key([key_prefix, "-wf-axis"].concat())
         .w_full()
-        .h(11.0)
+        .h(axis_h)
         .gap(ROW_GAP_X)
         .items_center()
         .shrink_by(0.0)
@@ -415,10 +428,13 @@ fn render_waterfall_body(
         .child(el().size(MS_COL_W, 1.0).shrink_by(0.0));
 
     // 6 fixed chronological rows (+ optional 7th hatched `Unattr` row when `unattr_ms >= 0.05 ms`).
+    // Sized so 6 rows + Unattr + inline `↳` span fit inside 105.5 pt at 166 pt BottomFull.
     let (row_h, row_gap) = if has_unattr {
-        (11.0f32, 1.0f32)
+        (10.0f32, 1.5f32)
+    } else if tight {
+        (10.5f32, 1.5f32)
     } else {
-        (12.0f32, 1.5f32)
+        (11.5f32, 1.5f32)
     };
     let mut rows_shell = col()
         .key([key_prefix, "-wf-rows"].concat())
@@ -593,7 +609,7 @@ fn render_waterfall_body(
             Some(-1.0),
         )
         .shape_with(move |size, scale| {
-            build_budget_hairline_shape(size, scale, budget_frac, hairline_color)
+            build_budget_hairline_shape(size, scale, line_frac, hairline_color)
         });
     rows_shell = rows_shell.child(budget_overlay);
 
@@ -606,14 +622,22 @@ fn render_waterfall_body(
         .child(rows_shell);
 
     // Inline `↳` Top Host Span row(s) directly below `Encode`, decimal-aligned with the 38 pt ms column.
-    if max_host_spans > 0 {
-        let ranked = rank_host_spans(spans, max_host_spans);
+    // Sheds gracefully when compressed to the 156 pt floor with an active Unattr row so zero rows clip.
+    let eff_max_spans = if has_unattr && tight {
+        0
+    } else {
+        max_host_spans
+    };
+    let span_row_h = if has_unattr { 11.0f32 } else { 11.5f32 };
+    let span_pt = if has_unattr { 0.5f32 } else { 1.0f32 };
+    if eff_max_spans > 0 {
+        let ranked = rank_host_spans(spans, eff_max_spans);
         if !ranked.is_empty() {
             let tip = format_host_spans_tooltip(spans, top_system);
             let mut sp_col = col()
                 .key([key_prefix, "-hspans"].concat())
                 .w_full()
-                .pt(1.0)
+                .pt(span_pt)
                 .gap(1.0)
                 .shrink_by(0.0);
             for (idx, sp) in ranked.into_iter().enumerate() {
@@ -652,7 +676,7 @@ fn render_waterfall_body(
                     row()
                         .key(format!("{key_prefix}-hsp-{idx}"))
                         .w_full()
-                        .h(12.0)
+                        .h(span_row_h)
                         .gap(ROW_GAP_X)
                         .items_center()
                         .shrink_by(0.0)
@@ -697,8 +721,8 @@ fn render_waterfall_body(
                 row()
                     .key([key_prefix, "-hsp-0"].concat())
                     .w_full()
-                    .h(12.0)
-                    .pt(1.0)
+                    .h(span_row_h)
+                    .pt(span_pt)
                     .gap(ROW_GAP_X)
                     .items_center()
                     .shrink_by(0.0)
@@ -716,8 +740,8 @@ fn render_waterfall_body(
                 row()
                     .key([key_prefix, "-hsp-empty"].concat())
                     .w_full()
-                    .h(12.0)
-                    .pt(1.0)
+                    .h(span_row_h)
+                    .pt(span_pt)
                     .items_center()
                     .shrink_by(0.0)
                     .child(nowrap_ltr("↳ —", typo::ROW_LABEL_NARROW, theme.text_faint)),

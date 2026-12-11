@@ -365,7 +365,7 @@ impl<'a> PerfPanel<'a> {
     }
 
     /// Overrides the display refresh rate (Hz) used for refresh-anchored display pace and vsync
-    /// budget reference lines; defaults to live `FrameEncoded::refresh_hz` or `round(1000 / budget_ms)`.
+    /// budget reference lines; defaults to live `FrameEncoded::refresh_hz` or `60 Hz`.
     #[inline]
     pub const fn display_hz(mut self, display_hz: f64) -> Self {
         self.display_hz_override = Some(display_hz);
@@ -468,24 +468,12 @@ impl<'a> PerfPanel<'a> {
             .display_hz_override
             .filter(|hz| hz.is_finite() && *hz > 0.0)
             .or_else(|| self.state.display_hz());
-        let budget_for_pace = if snapshot.window.latency.budget_ms.is_finite()
-            && snapshot.window.latency.budget_ms > 0.0
-        {
-            snapshot.window.latency.budget_ms
-        } else {
-            f64::from(observer.budget_ms())
-        };
         let pace = pace::compute_display_pace(
             display_hz,
-            budget_for_pace,
             snapshot.window.latency.count,
             snapshot.window.latency.p95,
         );
-        let budget_ms = if display_hz.is_some() {
-            pace.vsync_ms as f32
-        } else {
-            observer.budget_ms()
-        };
+        let budget_ms = pace.vsync_ms as f32;
         let stage_mode = self.state.stage_mode();
         let published_spans = self.state.published_host_spans();
         let has_host_span_table = published_spans.is_some_and(|ps| ps.has_table);
@@ -493,13 +481,9 @@ impl<'a> PerfPanel<'a> {
             &[PerfSpanEntry<'_>],
             Option<(&'static str, u32)>,
         ) = match (stage_mode, published_spans) {
-            (StageMode::Spike, Some(ps)) if !ps.spike_spans.is_empty() => {
-                (&ps.spike_spans, ps.spike_top_system)
-            }
-            (StageMode::Spike, Some(ps)) => (
-                self.attribution.spans,
-                ps.spike_top_system.or(ps.avg_top_system),
-            ),
+            // Live monitor with registered host spans: Spike mode strictly uses the active spike
+            // frame's exact sequence attribution without falling back to avg or recent spans.
+            (StageMode::Spike, Some(ps)) => (&ps.spike_spans, ps.spike_top_system),
             (StageMode::Avg, Some(ps)) if !self.attribution.spans.is_empty() => {
                 (self.attribution.spans, ps.avg_top_system)
             }

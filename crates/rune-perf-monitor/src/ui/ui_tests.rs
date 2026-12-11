@@ -885,3 +885,78 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     assert!(panel.last_host_attribution().is_none());
     assert!(panel.recent_host_spans().is_empty());
 }
+
+#[test]
+fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    let obs = panel.observer();
+    let gen_cell = obs.drawn_gen();
+    let start_gen = gen_cell.get();
+
+    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
+    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
+    for i in 0..18u64 {
+        obs.observe_encoded_parts_for_test(
+            at_ms(base, i * 4),
+            i + 1,
+            FrameOutcome::Drawn,
+            Some(2.0),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    assert_eq!(panel.live_ring_bars().len(), 18);
+    assert_eq!(
+        gen_cell.get() - start_gen,
+        9,
+        "250 Hz burst must coalesce to 7 ms pacing"
+    );
+
+    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
+    let before_spike = gen_cell.get();
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 66),
+        19,
+        FrameOutcome::Drawn,
+        Some(24.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    assert!(panel.ceil_ms() > 8.0);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 1,
+        "ceiling step-up must bypass pacing"
+    );
+
+    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 68),
+        20,
+        FrameOutcome::Drawn,
+        Some(2.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(gen_cell.get(), before_spike + 1);
+    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
+    assert!(pub_out.changed);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 2,
+        "snapshot publish must flush buffered trailing bars"
+    );
+
+    // Control::Clear resets pacing and bumps drawn_gen immediately.
+    panel.control(Control::Clear, at_ms(base, 410), &feed);
+    assert_eq!(gen_cell.get(), before_spike + 3);
+    panel.close();
+}
