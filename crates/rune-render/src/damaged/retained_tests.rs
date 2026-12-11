@@ -286,31 +286,7 @@ fn tbdr_gate_releases_3x_iphone_retained_texture_after_30_behind_frames() {
     assert!(iphone.exceeds_apple_tbdr_gate());
     assert!(!iphone.exceeds_apple_tbdr_cap());
 
-    let make_retained = || {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("tbdr-iphone-3x-retained-test"),
-            size: wgpu::Extent3d {
-                width: size.0,
-                height: size.1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        Retained {
-            texture,
-            view,
-            view_format: format,
-            blit_bind: None,
-            hazards: RetainedHazards::default(),
-            scroll_back: None,
-        }
-    };
+    let make_retained = || test_retained(&device, size, "tbdr-iphone-3x-retained-test");
 
     let viewport_px = u64::from(size.0) * u64::from(size.1);
     let cursor_px = armed_rect_pixels(&[[120, 420, 6, 60]], size);
@@ -430,27 +406,109 @@ fn make_adapter_info(
 
 #[test]
 fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_discrete_and_xe_standard()
-{
+ {
     use wgpu::{Backend, DeviceType};
     let intel = rune_gpu::present_policy::INTEL_VENDOR_ID;
 
     let low_fill_adapters = [
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x5912, "Intel(R) HD Graphics 630"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x3E92, "Intel(R) UHD Graphics 630"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x9BC5, "Intel(R) UHD Graphics 630"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x1912, "Intel(R) HD Graphics 530"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0412, "Intel(R) HD Graphics 4600"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x8A52, "Intel(R) Iris(R) Plus Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) HD Graphics 630"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics 600"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics 630"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics P630"),
-        make_adapter_info(Backend::Dx12, DeviceType::Cpu, 0x1414, 0x008C, "Microsoft Basic Render Driver"),
-        make_adapter_info(Backend::Dx12, DeviceType::Other, 0x1414, 0x008C, "Microsoft Basic Render Driver"),
-        make_adapter_info(Backend::Vulkan, DeviceType::Cpu, 0x10005, 0x0000, "llvmpipe"),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x5912,
+            "Intel(R) HD Graphics 630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x3E92,
+            "Intel(R) UHD Graphics 630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x9BC5,
+            "Intel(R) UHD Graphics 630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x1912,
+            "Intel(R) HD Graphics 530",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0412,
+            "Intel(R) HD Graphics 4600",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x8A52,
+            "Intel(R) Iris(R) Plus Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) HD Graphics 630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics 600",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics 630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics P630",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::Cpu,
+            0x1414,
+            0x008C,
+            "Microsoft Basic Render Driver",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::Other,
+            0x1414,
+            0x008C,
+            "Microsoft Basic Render Driver",
+        ),
+        make_adapter_info(
+            Backend::Vulkan,
+            DeviceType::Cpu,
+            0x10005,
+            0x0000,
+            "llvmpipe",
+        ),
     ];
     for info in &low_fill_adapters {
-        assert!(is_low_fill_rate_uma(info), "expected low-fill-rate UMA for {}", info.name);
+        assert!(
+            is_low_fill_rate_uma(info),
+            "expected low-fill-rate UMA for {}",
+            info.name
+        );
         assert_eq!(
             RetainedDamagePolicy::for_adapter_info_with(info, false),
             RetainedDamagePolicy::LowFillRateUma,
@@ -465,25 +523,125 @@ fn low_fill_rate_uma_policy_targets_pre_xe_intel_and_software_while_keeping_disc
     }
 
     let standard_adapters = [
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x9A49, "Intel(R) Iris(R) Xe Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x46A6, "Intel(R) Iris(R) Xe Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0xA7A0, "Intel(R) Iris(R) Xe Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x7D55, "Intel(R) Arc(TM) Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x64A0, "Intel(R) Arc(TM) 140V GPU"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) Iris(R) Xe Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics 770"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics 730"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics P750"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, intel, 0x0000, "Intel(R) UHD Graphics 6000"),
-        make_adapter_info(Backend::Dx12, DeviceType::DiscreteGpu, intel, 0x56A0, "Intel(R) Arc(TM) A770 Graphics"),
-        make_adapter_info(Backend::Dx12, DeviceType::DiscreteGpu, 0x10DE, 0x2684, "NVIDIA GeForce RTX 4090"),
-        make_adapter_info(Backend::Dx12, DeviceType::DiscreteGpu, 0x1002, 0x744C, "AMD Radeon RX 7900 XTX"),
-        make_adapter_info(Backend::Dx12, DeviceType::IntegratedGpu, 0x1002, 0x13C0, "AMD Radeon(TM) Graphics"),
-        make_adapter_info(Backend::Metal, DeviceType::IntegratedGpu, 0x106B, 0x0000, "Apple M4"),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x9A49,
+            "Intel(R) Iris(R) Xe Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x46A6,
+            "Intel(R) Iris(R) Xe Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0xA7A0,
+            "Intel(R) Iris(R) Xe Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x7D55,
+            "Intel(R) Arc(TM) Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x64A0,
+            "Intel(R) Arc(TM) 140V GPU",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) Iris(R) Xe Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics 770",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics 730",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics P750",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            intel,
+            0x0000,
+            "Intel(R) UHD Graphics 6000",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            intel,
+            0x56A0,
+            "Intel(R) Arc(TM) A770 Graphics",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            0x10DE,
+            0x2684,
+            "NVIDIA GeForce RTX 4090",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::DiscreteGpu,
+            0x1002,
+            0x744C,
+            "AMD Radeon RX 7900 XTX",
+        ),
+        make_adapter_info(
+            Backend::Dx12,
+            DeviceType::IntegratedGpu,
+            0x1002,
+            0x13C0,
+            "AMD Radeon(TM) Graphics",
+        ),
+        make_adapter_info(
+            Backend::Metal,
+            DeviceType::IntegratedGpu,
+            0x106B,
+            0x0000,
+            "Apple M4",
+        ),
     ];
     for info in &standard_adapters {
-        assert!(!is_low_fill_rate_uma(info), "must not classify {} as low-fill-rate UMA", info.name);
+        assert!(
+            !is_low_fill_rate_uma(info),
+            "must not classify {} as low-fill-rate UMA",
+            info.name
+        );
         assert_eq!(
             RetainedDamagePolicy::for_adapter_info_with(info, false),
             RetainedDamagePolicy::Standard,
@@ -520,57 +678,117 @@ fn low_fill_rate_uma_gates_1080p_behind_8_small_area_frames_and_resets_on_whole_
 
     // Sidebar toggle (> 20%) stays Cold with zero allocation.
     let mut st = RetainedState::Cold;
-    assert_eq!(st.step_with_policy(arm_px(fhd, sidebar_px), uma).0, RetainedEffect::None);
+    assert_eq!(
+        st.step_with_policy(arm_px(fhd, sidebar_px), uma).0,
+        RetainedEffect::None
+    );
     assert!(matches!(st, RetainedState::Cold));
 
     // 7 consecutive small-area frames stay in TbdrGate; a sidebar toggle resets cleanly to Cold.
     for expected in 1..APPLE_TBDR_SMALL_AREA_FRAMES {
-        assert_eq!(st.step_with_policy(arm_px(fhd, caret_px), uma).0, RetainedEffect::PrimeDirect);
-        assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma).0, RetainedEffect::None);
+        assert_eq!(
+            st.step_with_policy(arm_px(fhd, caret_px), uma).0,
+            RetainedEffect::PrimeDirect
+        );
+        assert_eq!(
+            st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma)
+                .0,
+            RetainedEffect::None
+        );
         assert!(matches!(
             st,
             RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak })
                 if s == fhd && streak == expected
         ));
     }
-    assert_eq!(st.step_with_policy(arm_px(fhd, sidebar_px), uma).0, RetainedEffect::None);
+    assert_eq!(
+        st.step_with_policy(arm_px(fhd, sidebar_px), uma).0,
+        RetainedEffect::None
+    );
     assert!(matches!(st, RetainedState::Cold));
 
     // A whole/unarmed tab-switch frame mid-streak also resets cleanly to Cold.
-    assert_eq!(st.step_with_policy(arm_px(fhd, caret_px), uma).0, RetainedEffect::PrimeDirect);
-    assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma).0, RetainedEffect::None);
-    assert_eq!(st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, uma).0, RetainedEffect::None);
+    assert_eq!(
+        st.step_with_policy(arm_px(fhd, caret_px), uma).0,
+        RetainedEffect::PrimeDirect
+    );
+    assert_eq!(
+        st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma)
+            .0,
+        RetainedEffect::None
+    );
+    assert_eq!(
+        st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, uma)
+            .0,
+        RetainedEffect::None
+    );
     assert!(matches!(st, RetainedState::Cold));
 
     // 8 consecutive <= 20% frames unlock Allocate on the 9th matching small-area arm.
     for expected in 1..=APPLE_TBDR_SMALL_AREA_FRAMES {
-        let px = if expected == APPLE_TBDR_SMALL_AREA_FRAMES { exact_20_pct } else { caret_px };
-        assert_eq!(st.step_with_policy(arm_px(fhd, px), uma).0, RetainedEffect::PrimeDirect);
-        assert_eq!(st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma).0, RetainedEffect::None);
+        let px = if expected == APPLE_TBDR_SMALL_AREA_FRAMES {
+            exact_20_pct
+        } else {
+            caret_px
+        };
+        assert_eq!(
+            st.step_with_policy(arm_px(fhd, px), uma).0,
+            RetainedEffect::PrimeDirect
+        );
+        assert_eq!(
+            st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma)
+                .0,
+            RetainedEffect::None
+        );
         assert!(matches!(
             st,
             RetainedState::TbdrGate(TbdrDamageGate::Settled { spec: s, streak })
                 if s == fhd && streak == expected
         ));
     }
-    assert_eq!(st.step_with_policy(arm_px(fhd, caret_px), uma).0, RetainedEffect::Allocate);
+    assert_eq!(
+        st.step_with_policy(arm_px(fhd, caret_px), uma).0,
+        RetainedEffect::Allocate
+    );
 
     // Small < 4 MiB viewports (1280×720 = 3.52 MiB) keep fast 2-frame priming even on LowFillRateUma.
     let full_hd = u64::from(hd.size.0) * u64::from(hd.size.1);
     let mut small = RetainedState::Cold;
-    assert_eq!(small.step_with_policy(arm_px(hd, full_hd), uma).0, RetainedEffect::PrimeDirect);
-    assert_eq!(small.step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma).0, RetainedEffect::None);
-    assert_eq!(small.step_with_policy(arm_px(hd, full_hd), uma).0, RetainedEffect::Allocate);
+    assert_eq!(
+        small.step_with_policy(arm_px(hd, full_hd), uma).0,
+        RetainedEffect::PrimeDirect
+    );
+    assert_eq!(
+        small
+            .step_with_policy(RetainedEvent::FinishDraw { partial: false }, uma)
+            .0,
+        RetainedEffect::None
+    );
+    assert_eq!(
+        small.step_with_policy(arm_px(hd, full_hd), uma).0,
+        RetainedEffect::Allocate
+    );
 
     // Discrete/modern GPUs (Standard) and AppleTbdr (<= 8 MiB) keep 2-frame priming at 1920×1080.
-    for policy in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::AppleTbdr] {
+    for policy in [
+        RetainedDamagePolicy::Standard,
+        RetainedDamagePolicy::AppleTbdr,
+    ] {
         let mut st_other = RetainedState::Cold;
-        assert_eq!(st_other.step_with_policy(arm_px(fhd, sidebar_px), policy).0, RetainedEffect::PrimeDirect);
         assert_eq!(
-            st_other.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy).0,
+            st_other.step_with_policy(arm_px(fhd, sidebar_px), policy).0,
+            RetainedEffect::PrimeDirect
+        );
+        assert_eq!(
+            st_other
+                .step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy)
+                .0,
             RetainedEffect::None,
         );
-        assert_eq!(st_other.step_with_policy(arm_px(fhd, sidebar_px), policy).0, RetainedEffect::Allocate);
+        assert_eq!(
+            st_other.step_with_policy(arm_px(fhd, sidebar_px), policy).0,
+            RetainedEffect::Allocate
+        );
     }
 }
 
@@ -578,30 +796,9 @@ fn low_fill_rate_uma_gates_1080p_behind_8_small_area_frames_and_resets_on_whole_
 #[test]
 fn low_fill_rate_uma_releases_1080p_behind_after_30_frames_while_standard_and_apple_keep_360() {
     let Some(device) = test_device() else { return };
-    let format = wgpu::TextureFormat::Rgba8Unorm;
     let fhd_size = (1920u32, 1080u32);
     let hd_size = (1280u32, 720u32);
-    let make_retained = |size: (u32, u32), label: &'static str| {
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(label),
-            size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = texture.create_view(&Default::default());
-        Retained {
-            texture,
-            view,
-            view_format: format,
-            blit_bind: None,
-            hazards: RetainedHazards::default(),
-            scroll_back: None,
-        }
-    };
+    let make_retained = |size, label| test_retained(&device, size, label);
 
     // LowFillRateUma releases 1920×1080 (7.91 MiB >= 4 MiB) after 30 Behind frames.
     let uma = RetainedDamagePolicy::LowFillRateUma;
@@ -614,7 +811,10 @@ fn low_fill_rate_uma_releases_1080p_behind_after_30_frames_while_standard_and_ap
         assert_eq!(uma_st.behind_frames(), Some(expected));
     }
     let (_, retired) = uma_st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, uma);
-    assert!(retired.is_some(), "30th Behind frame must release 1080p retained texture on LowFillRateUma");
+    assert!(
+        retired.is_some(),
+        "30th Behind frame must release 1080p retained texture on LowFillRateUma"
+    );
     assert!(matches!(uma_st, RetainedState::Cold));
 
     // LowFillRateUma keeps < 4 MiB (1280×720) on the standard 360-frame Behind release.
@@ -630,16 +830,104 @@ fn low_fill_rate_uma_releases_1080p_behind_after_30_frames_while_standard_and_ap
     assert!(retired.is_some() && matches!(uma_small, RetainedState::Cold));
 
     // Standard (discrete / Iris Xe / Arc) and AppleTbdr (<= 8 MiB) keep 1080p for 360 frames.
-    for policy in [RetainedDamagePolicy::Standard, RetainedDamagePolicy::AppleTbdr] {
+    for policy in [
+        RetainedDamagePolicy::Standard,
+        RetainedDamagePolicy::AppleTbdr,
+    ] {
         let mut st = RetainedState::Cold;
         st.install(make_retained(fhd_size, "non-uma-1080p-behind-360"));
         st.step_with_policy(RetainedEvent::FinishDraw { partial: false }, policy);
         for expected in 1..BEHIND_RELEASE_FRAMES {
             let (_, retired) = st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy);
-            assert!(retired.is_none(), "{policy:?} must keep 1080p warm at frame {expected}");
+            assert!(
+                retired.is_none(),
+                "{policy:?} must keep 1080p warm at frame {expected}"
+            );
             assert_eq!(st.behind_frames(), Some(expected));
         }
         let (_, retired) = st.step_with_policy(RetainedEvent::DrawFailedOrUnarmed, policy);
         assert!(retired.is_some() && matches!(st, RetainedState::Cold));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn test_retained(device: &wgpu::Device, size: (u32, u32), label: &'static str) -> Retained {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&Default::default());
+    Retained {
+        texture,
+        view,
+        view_format: format,
+        blit_bind: None,
+        hazards: RetainedHazards::default(),
+        scroll_back: None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn active_trim_expires_sparse_damage_without_refreshing_on_whole_draws() {
+    let Some(device) = test_device() else { return };
+    let mut st = RetainedState::Cold;
+    let policy = RetainedDamagePolicy::Standard;
+    let start = rune_core::time::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let step = |st: &mut RetainedState, event, ms| st.step_with_clock(event, policy, || at(ms)).1;
+    let partial = RetainedEvent::FinishDraw { partial: true };
+    let whole = RetainedEvent::FinishDraw { partial: false };
+    let trim = RetainedEvent::ActiveTrim;
+
+    st.install(test_retained(&device, (64, 64), "sparse behind"));
+    step(&mut st, partial, 0);
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 1_000);
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 5_000);
+    assert!(step(&mut st, trim, 5_999).is_none());
+    assert!(step(&mut st, trim, 6_000).is_some());
+    assert!(matches!(st, RetainedState::Cold));
+
+    st.install(test_retained(&device, (64, 64), "sparse current"));
+    step(&mut st, partial, 7_000);
+    step(&mut st, RetainedEvent::BeginDraw, 20_000);
+    step(&mut st, partial, 20_000);
+    step(&mut st, RetainedEvent::DrawFailedOrUnarmed, 22_000);
+    step(&mut st, whole, 23_000);
+    assert!(step(&mut st, trim, 34_999).is_none());
+    assert!(step(&mut st, trim, 35_000).is_some());
+    assert!(matches!(st, RetainedState::Cold));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn standard_behind_cap_only_shortens_above_eight_mib() {
+    let Some(device) = test_device() else { return };
+    for (height, limit) in [(1024, 360), (1025, 45)] {
+        let mut st = RetainedState::Cold;
+        st.install(test_retained(
+            &device,
+            (2048, height),
+            "standard frame limit",
+        ));
+        for frame in 1..=limit {
+            let (_, retired) = st.step_with_policy(
+                RetainedEvent::DrawFailedOrUnarmed,
+                RetainedDamagePolicy::Standard,
+            );
+            assert_eq!(retired.is_some(), frame == limit);
+        }
+        assert!(matches!(st, RetainedState::Cold));
     }
 }

@@ -6,6 +6,7 @@ mod spare;
 
 use super::plan::Disposition;
 use super::*;
+use crate::pipelines::cache::ShaderEffect;
 pub use spare::{SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_BYTES, WARM_SPARE_TARGETS, warm_spare_bytes};
 
 /// Drawn frames an unshown `El::cache` target stays warm before a periodic active soft trim drops it.
@@ -62,8 +63,12 @@ impl Layers {
     pub fn forget_blur_uniforms(&mut self) {
         let targets = self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare);
         for t in targets {
-            if let Some(blur) = t.blur.as_mut() { blur.forget_uniforms(); }
-            if let Some(shader) = t.shader.as_mut() { shader.forget_uniforms(); }
+            if let Some(blur) = t.blur.as_mut() {
+                blur.forget_uniforms();
+            }
+            if let Some(shader) = t.shader.as_mut() {
+                shader.forget_uniforms();
+            }
         }
     }
 }
@@ -97,7 +102,9 @@ impl Renderer {
         self.layers.affine = None;
         self.layers.mask = None;
         self.layers.cutout = None;
-        self.layers.motion_blur = None; self.layers.scroll_fade_blur.pipelines = None; self.layers.drop_shadow.pipelines = None;
+        self.layers.motion_blur = None;
+        self.layers.scroll_fade_blur.pipelines = None;
+        self.layers.drop_shadow.pipelines = None;
         if targets {
             self.layers.targets.clear();
             self.layers.retained.clear();
@@ -128,7 +135,10 @@ impl Renderer {
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
         self.layers.release_blur_pool();
-        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare) { t.blur = None; }
+        for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare)
+        {
+            t.blur = None;
+        }
     }
 
     /// Drops pooled layer targets, blur pyramids, and format-dependent effect pipelines after a
@@ -186,11 +196,26 @@ impl Renderer {
         let l = &self.layers;
         let out = [
             pool("layer-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_none()).map(Self::target_bytes)),
-            pool("layer-cache-live", &mut l.targets.iter().flatten().filter(|t| t.cache.is_some()).chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target))).map(Self::target_bytes)),
-            pool("layer-retained", &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes)),
+            pool(
+                "layer-cache-live",
+                &mut l
+                    .targets
+                    .iter()
+                    .flatten()
+                    .filter(|t| t.cache.is_some())
+                    .chain(l.tiled.active.iter().flat_map(|al| al.tiles.iter().map(|t| &t.target)))
+                    .map(Self::target_bytes),
+            ),
+            pool(
+                "layer-retained",
+                &mut l.retained.iter().chain(l.tiled.retained.iter().map(|rt| &rt.target)).map(Self::target_bytes),
+            ),
             pool("layer-spare", &mut l.spare.iter().map(Self::target_bytes)),
             pool("backdrops", &mut self.backdrops.iter().map(|b| texture_bytes(&b.texture))),
-            pool("glyph-atlas", &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes)),
+            pool(
+                "glyph-atlas",
+                &mut std::iter::once(&self.atlas).chain(self.atlas_pages.iter().map(|p| &p.0)).map(texture_bytes),
+            ),
             {
                 let mut n = 0usize;
                 let mut bytes = 0u64;
@@ -201,9 +226,12 @@ impl Renderer {
                 format!("image-pages {n} {bytes}\n")
             },
             self.format_residency_pools(),
-        ].concat();
+        ]
+        .concat();
         *POOLS.lock().unwrap_or_else(|e| e.into_inner()) = out;
-        ONCE.call_once(|| procwatch::alloc::sites::contribute("rune-gpu", || POOLS.lock().unwrap_or_else(|e| e.into_inner()).clone()));
+        ONCE.call_once(|| {
+            procwatch::alloc::sites::contribute("rune-gpu", || POOLS.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        });
     }
 
     /// Where this frame's pooled backdrop copies sit in the window and their size, in device
@@ -225,7 +253,12 @@ impl Renderer {
             let rect = if is_blur {
                 let Some(plan) = backdrop_blur::plan_region(i, (vw, vh)) else { continue };
                 let r = plan.region;
-                [r[0].floor().max(0.0) as u32, r[1].floor().max(0.0) as u32, (r[2].ceil().max(0.0) as u32).min(vw), (r[3].ceil().max(0.0) as u32).min(vh)]
+                [
+                    r[0].floor().max(0.0) as u32,
+                    r[1].floor().max(0.0) as u32,
+                    (r[2].ceil().max(0.0) as u32).min(vw),
+                    (r[3].ceil().max(0.0) as u32).min(vh),
+                ]
             } else {
                 return ([0, 0], [vw.max(1), vh.max(1)]);
             };
@@ -235,7 +268,8 @@ impl Renderer {
             });
         }
         let b = reads.unwrap_or([0, 0, 1, 1]);
-        let need = [b[2].saturating_sub(b[0]), b[3].saturating_sub(b[1])].map(|v| v.max(1).next_multiple_of(pass::BACKDROP_STEP));
+        let need = [b[2].saturating_sub(b[0]), b[3].saturating_sub(b[1])]
+            .map(|v| v.max(1).next_multiple_of(pass::BACKDROP_STEP));
         let area = |s: [u32; 2]| s[0] as u64 * s[1] as u64;
         let existing = self
             .backdrops
@@ -246,7 +280,9 @@ impl Renderer {
             .or_else(|| self.backdrops.first())
             .map(|bd| [bd.texture.width(), bd.texture.height()]);
         let size = match existing {
-            Some(have) if have[0] >= need[0] && have[1] >= need[1] && area(have) <= area(need).saturating_mul(4) => have,
+            Some(have) if have[0] >= need[0] && have[1] >= need[1] && area(have) <= area(need).saturating_mul(4) => {
+                have
+            }
             _ => need,
         };
         ([b[0], b[1]], size)
@@ -301,15 +337,14 @@ impl Renderer {
         let extra = &self.extra;
         let blur = &mut self.backdrop_blur;
         self.backdrops.retain_mut(|bd| {
-            let is_main_extra = (bd.format != layer_fmt || explicit_layer_target)
-                && extra.iter().any(|(f, _)| *f == bd.format);
-            let needed = (main_used && (bd.format == main_format || is_main_extra))
-                || (layer_used && bd.format == layer_fmt);
+            let is_main_extra =
+                (bd.format != layer_fmt || explicit_layer_target) && extra.iter().any(|(f, _)| *f == bd.format);
+            let needed =
+                (main_used && (bd.format == main_format || is_main_extra)) || (layer_used && bd.format == layer_fmt);
             if needed {
                 return true;
             }
-            let keep = bd.retention.step(pass::BackdropRetentionEvent::Unused)
-                == pass::BackdropRetentionEffect::Keep;
+            let keep = bd.retention.step(pass::BackdropRetentionEvent::Unused) == pass::BackdropRetentionEffect::Keep;
             if !keep && let Some(b) = blur.as_mut() {
                 b.unbind_backdrop(bd.format);
             }
@@ -326,7 +361,9 @@ impl Renderer {
             }
             keep
         });
-        if !self.has_backdrop_blur() && let Some(blur) = &mut self.backdrop_blur {
+        if !self.has_backdrop_blur()
+            && let Some(blur) = &mut self.backdrop_blur
+        {
             blur.drop_pyramid();
         }
     }
@@ -351,7 +388,12 @@ impl Renderer {
     /// every active monolithic and tiled `El::cache` target so background tabs drop GPU render
     /// targets under iOS Safari/WebKit Jetsam ceilings. Evicted cache nodes are removed from
     /// `resident`.
-    pub fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) -> bool {
+    pub fn give_back(
+        &mut self,
+        all: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+        images: &ImageAtlas,
+    ) -> bool {
         self.give_back_inner(all, cfg!(target_arch = "wasm32") && all, resident, images)
     }
 
@@ -373,18 +415,16 @@ impl Renderer {
         images: &ImageAtlas,
     ) -> bool {
         for t in self.layers.retained.drain(..) {
-            if let Some((node, _)) = t.cache { resident.remove(&node); }
+            if let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
         }
         for rt in self.layers.tiled.retained.drain(..) {
             resident.remove(&rt.key.node);
         }
         self.layers.trim_spare(0);
         #[cfg(not(target_arch = "wasm32"))]
-        let released_damage = if all {
-            self.release_damage_retained()
-        } else {
-            self.trim_damage_idle()
-        };
+        let released_damage = if all { self.release_damage_retained() } else { self.trim_damage_idle() };
         #[cfg(target_arch = "wasm32")]
         let released_damage = if all {
             let had_damage = self.retained_damage_residency().is_some();
@@ -411,9 +451,7 @@ impl Renderer {
                 self.layers.hazards.clear();
                 self.layers.top_scopes = Vec::new();
                 self.layers.plan_guard = None;
-                self.layers
-                    .cache_render_pending
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.layers.cache_render_pending.store(false, std::sync::atomic::Ordering::Relaxed);
             } else {
                 for slot in &mut self.layers.targets {
                     if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
@@ -461,7 +499,9 @@ impl Renderer {
         // root blur remained), drop the inactive format copies and any unused blur pyramid.
         if all || !self.backdrop_used {
             self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.give_back();
+            }
         } else {
             self.drop_inactive_backdrops();
         }
@@ -496,31 +536,43 @@ impl Renderer {
         // SAFETY: borrows the live DX12 HAL device for the duration of this call only;
         // `clear_shader_cache` swaps out its mutex-guarded map and drops COM blobs outside the lock
         // without invalidating `wgpu`'s device state, pipelines, or ownership invariants.
-        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }
-            .map_or(0, |hal| hal.clear_shader_cache())
+        unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.map_or(0, |hal| hal.clear_shader_cache())
     }
 
     /// Drops retained `wgpu::ShaderModule` handles on this renderer, its lazy layer effect
     /// pipelines, and its device pipeline cache (keeping compiled `RenderPipeline`s and layouts
-    /// warm). On Windows DX12, clears `wgpu-hal`'s `shader_cache`. Called at idle rest
-    /// (`give_back`), park (`clear_for_park`), or post-startup settle — never during active
-    /// `trim_unused`, so sustained rendering never re-enters synchronous shader compilation.
+    /// warm). On Windows DX12, clears `wgpu-hal`'s shader cache.
     pub fn drop_shader_modules(&mut self) {
-        self.shader = None;
-        if let Some(blur) = &mut self.backdrop_blur { blur.drop_shader_module(); }
-        self.layers.drop_effect_shader_modules();
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(cache) = self.pipeline_cache.as_ref().and_then(std::sync::Weak::upgrade) {
+        if let Some(cache) = self.shader_cache_for_trim() {
             cache.drop_shader_modules();
+        }
+        self.apply_shader_purge(ShaderEffect::Purge);
+    }
+
+    fn shader_cache_for_trim(&self) -> Option<crate::pipelines::cache::CacheHandle> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.pipeline_cache.as_ref()?.upgrade()
         }
         #[cfg(target_arch = "wasm32")]
-        if let Some(device) = self.live_device_for_trim()
-            && let Some(cache) = crate::pipelines::cache::for_device(&device)
         {
-            cache.drop_shader_modules();
+            crate::pipelines::cache::for_device(&self.live_device_for_trim()?)
         }
+    }
+
+    fn apply_shader_purge(&mut self, effect: ShaderEffect) {
+        if effect == ShaderEffect::Keep {
+            return;
+        }
+        self.shader = None;
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.drop_shader_module();
+        }
+        self.layers.drop_effect_shader_modules();
         #[cfg(target_os = "windows")]
-        if let Some(device) = self.live_device_for_trim() {
+        if effect == ShaderEffect::Purge
+            && let Some(device) = self.live_device_for_trim()
+        {
             Self::clear_dx12_shader_cache(&device);
         }
     }
@@ -542,19 +594,23 @@ impl Renderer {
     /// Periodic soft trim during sustained active drawing (`RestEffect::TrimUnused`): drops
     /// expired `El::cache` textures, evicts spares older than [`SPARE_TRIM_GRACE_FRAMES`] and caps
     /// warm spares to [`WARM_SPARE_TARGETS`] / [`WARM_SPARE_BYTES`], expires stale retained damage
-    /// after `ACTIVE_TRIM_RELEASE_FRAMES` non-partial frames, prunes emptied image atlas textures
-    /// and unused backdrops, trims staging chunks, and demotes quiet UI upload shadows to compact
-    /// block hashes while keeping `ShaderModule`s and DX12 shader caches warm until idle `give_back`.
+    /// by age or frame count, prunes emptied image atlas textures and unused backdrops, trims
+    /// staging chunks, and demotes quiet upload shadows. After 60 s without compilation,
+    /// discard shader modules and DX12 blobs while keeping compiled pipelines warm.
     pub fn trim_unused(&mut self, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) {
         let stamp = self.layers.frame_stamp;
         self.layers.retained.retain(|t| {
             let keep = stamp.saturating_sub(t.last_used) < RETAINED_TRIM_GRACE_FRAMES;
-            if !keep && let Some((node, _)) = t.cache { resident.remove(&node); }
+            if !keep && let Some((node, _)) = t.cache {
+                resident.remove(&node);
+            }
             keep
         });
         self.layers.tiled.retained.retain(|rt| {
             let keep = stamp.saturating_sub(rt.target.last_used) < RETAINED_TRIM_GRACE_FRAMES;
-            if !keep { resident.remove(&rt.key.node); }
+            if !keep {
+                resident.remove(&rt.key.node);
+            }
             keep
         });
         for t in self.layers.retained.iter_mut().chain(&mut self.layers.spare) {
@@ -567,14 +623,15 @@ impl Renderer {
         }
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));
-        #[cfg(not(target_arch = "wasm32"))]
         self.trim_damage_active();
         self.prune_images(images);
         self.trim_layer_slabs();
         self.layers.forget_descriptors();
         if !self.backdrop_used {
             self.backdrops.clear();
-            if let Some(blur) = &mut self.backdrop_blur { blur.give_back(); }
+            if let Some(blur) = &mut self.backdrop_blur {
+                blur.give_back();
+            }
         } else {
             self.drop_inactive_backdrops();
         }
@@ -584,7 +641,11 @@ impl Renderer {
         self.shrink_idle_text_textures();
         self.disarm_pose();
         self.uploads.trim_oversized();
-        let demoted = self.uploads.trim_unused_shadow(rune_core::time::now());
+        let now = rune_core::time::now();
+        if let Some(cache) = self.shader_cache_for_trim() {
+            self.apply_shader_purge(cache.trim_shader_modules(now));
+        }
+        let demoted = self.uploads.trim_unused_shadow(now);
         #[cfg(not(target_arch = "wasm32"))]
         if demoted {
             self.clear_damage_loop_units();
@@ -644,7 +705,8 @@ impl Renderer {
             let Some(t) = t else { continue };
             stats.targets += 1;
             stats.bytes += Self::target_bytes(t);
-            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render {
+            if matches!(self.layers.planner.dispositions.get(index), Some(Disposition::Render { .. })) && !t.skip_render
+            {
                 stats.extra_passes += 1
                     + usize::from(t.shader.as_ref().is_some_and(element_shader::Scratch::active))
                     + t.blur.as_ref().map_or(0, layer_blur::Scratch::passes);

@@ -85,8 +85,16 @@ pub(super) fn poll_visible(
         || control_dirty
         || trigger_fired
         || ceil_rose;
+    // The feed already ingested this sample. Keep its revision pending until real
+    // activity returns; a self-only draw every second would keep postponing on_rest.
+    // Controls, rest and capture changes still flush on the next poll.
+    let quiet = *timer == IdleTimer::Quiet;
+    if quiet && !has_new_win && !app_changed && !immediate && !activity_dirty {
+        return;
+    }
     let should_publish = immediate
         || activity_dirty
+        || (quiet && has_new_proc)
         || ((has_new_win || has_new_proc) && interval_ok)
         || trailing_due
         || settle_due;
@@ -120,3 +128,7 @@ pub(super) fn poll_visible(
         *timer = IdleTimer::TrailingFlush { due_clock };
     }
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "poll_tests.rs"]
+mod tests;
