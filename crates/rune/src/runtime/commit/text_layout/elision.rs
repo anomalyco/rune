@@ -38,7 +38,7 @@ impl Elision {
 
     /// The drawn byte just past the ellipsis.
     #[inline]
-    pub(in crate::runtime) fn after(self) -> usize { self.head + self.ellipsis_len }
+    pub(crate) fn after(self) -> usize { self.head + self.ellipsis_len }
 
     /// The content byte at drawn byte `i`. Past the ellipsis is the end of what it hides.
     pub(crate) fn content(self, i: usize) -> usize {
@@ -73,6 +73,17 @@ impl Elision {
 
     /// The drawn string's length for content `len` bytes long.
     pub(crate) fn drawn_len(self, len: usize) -> usize { self.drawn(len, true) }
+
+    /// Reconstructs the drawn string (`content[..head] + ellipsis + content[tail..]`) for `spec`.
+    pub(in crate::runtime) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
+        let ellipsis = self.ellipsis_str(spec);
+        let (head, tail, _, total) = self.drawn_anchors(content, ellipsis);
+        let mut out = String::with_capacity(total);
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        out
+    }
 
     /// The visible sub-ranges of display byte range `a..b` in drawn (elided) coordinates,
     /// omitting the ellipsis itself so spellcheck underlines and accessible spelling segments
