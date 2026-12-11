@@ -18,7 +18,7 @@ impl Dialog {
         Self { key: key.into(), title: title.into(), description: None, body: Vec::new(), open: false,
             modal: true, outside: true, width: DEFAULT_WIDTH, height: DialogHeight::Fixed(DEFAULT_HEIGHT),
             layer_margin: DEFAULT_LAYER_MARGIN, body_padded: false, body_scrollable: false, header: true,
-            close_label: None, close_disabled: false, close: None,
+            header_actions: Vec::new(), close_label: None, close_disabled: false, close: None,
             close_button: true, close_variant: IconButtonVariant::Ghost,
             footer: None, footer_fill: None, preserve_focus_on_body_press: true,
             movable: None, resizable: None }
@@ -309,11 +309,12 @@ impl Dialog {
         self.body_scrollable = scrollable;
         self
     }
-    /// Shows the built-in header row (title, optional description, and close button) — the
-    /// default. `false` omits the header row (and its [`Self::movable`] drag handle, while still
-    /// applying the panel offset) so the body starts at the panel's top edge, keeping `title`
-    /// (and any [`Self::description`]) as the dialog's accessible name and description and
-    /// preserving the scrim, modal focus trap, Escape/outside-click dismissal, and panel chrome.
+    /// Shows the built-in header row (title, optional description, any [`Self::header_action`]
+    /// items, and close button) — the default. `false` omits the header row (and its
+    /// [`Self::movable`] drag handle, while still applying the panel offset) so the body starts
+    /// at the panel's top edge, keeping `title` (and any [`Self::description`]) as the dialog's
+    /// accessible name and description and preserving the scrim, modal focus trap,
+    /// Escape/outside-click dismissal, and panel chrome.
     ///
     /// ```
     /// # use rune_kit_core::{Dialog, Kit};
@@ -329,6 +330,49 @@ impl Dialog {
     ///     .build(&kit, &mut layer);
     /// ```
     pub fn header(mut self, shown: bool) -> Self { self.header = shown; self }
+    /// Appends a control or indicator (such as a help button, search toggle, or status badge) to
+    /// the trailing end of the built-in header, placed before the close button and aligned with
+    /// it. May be called multiple times to append actions in logical order (mirrored in RTL).
+    /// When [`Self::movable`] is set, `.hit()` is applied so pressing or dragging a header action
+    /// button does not start a header drag or inherit its grab cursor. Omitted when
+    /// [`Self::header`] is `false`.
+    ///
+    /// ```
+    /// # use rune_kit_core::{Badge, Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .header_action(Badge::new("Beta").build(&kit))
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn header_action(mut self, action: El) -> Self {
+        self.header_actions.push(action);
+        self
+    }
+    /// Appends multiple header action elements to the trailing end of the built-in header before
+    /// the close button, in iteration order. Equivalent to calling [`Self::header_action`] for
+    /// each element.
+    ///
+    /// ```
+    /// # use rune_kit_core::{Badge, Dialog, Kit};
+    /// # struct App { open: bool }
+    /// # let s = App { open: true };
+    /// # let kit = Kit::neutral(true);
+    /// # let mut layer = Vec::new();
+    /// Dialog::new("prefs", "Preferences")
+    ///     .open(s.open)
+    ///     .header_actions([Badge::new("Beta").build(&kit)])
+    ///     .on_close(|s: &mut App| s.open = false)
+    ///     .build(&kit, &mut layer);
+    /// ```
+    pub fn header_actions(mut self, actions: impl IntoIterator<Item = El>) -> Self {
+        self.header_actions.extend(actions);
+        self
+    }
     pub fn click_outside(mut self, close: bool) -> Self { self.outside = close; self }
     /// The accessible name for the header's close button (the web's `aria-label`), `"Close"` by
     /// default. Accessibility-only (not drawn); blank values fall back to `"Close"`.
