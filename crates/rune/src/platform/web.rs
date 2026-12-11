@@ -38,6 +38,7 @@ mod present;
 mod readback;
 mod recovery;
 mod surface;
+pub mod wasm_worker;
 mod web_images;
 mod windows;
 pub(crate) use rune_text::segmenter;
@@ -45,6 +46,7 @@ pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub use islands::mount_island;
+pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 
 thread_local! {
@@ -73,6 +75,8 @@ pub(crate) fn touch_controls() -> bool { PRIMARY_POINTER.get() == PrimaryPointer
 pub fn font_url_now(url: &str) {
     full_faces::now(url);
 }
+
+pub use full_faces::{register_lazy_font, register_lazy_font_for, register_lazy_font_with};
 
 /// Open an HTTP(S) or mail link in a new browser tab. Call from a user input handler;
 /// browser popup policy applies. The new page receives no opener or referrer. An error when
@@ -180,6 +184,8 @@ enum Wake {
     SyncUrl,
     /// Microtask redraw for a specific resized island canvas.
     IslandResizeRedraw(WindowId),
+    /// Re-evaluates `about_to_wait` / `ControlFlow` after a raw DOM hide without mutating app state.
+    SyncTimer,
 }
 
 /// How a page's frames start (`crate::window::WebStart`): on the CPU until WebGPU/WebGL2 takes
@@ -231,7 +237,7 @@ pub(super) fn spawn_island_host(first: islands::PendingIsland) -> Result<(), Str
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
-        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
+        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
         gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target: None });
     Ok(())
 }
@@ -288,7 +294,7 @@ fn spawn(mut app: PendingApp) -> Result<(), String> {
         islands, shared_webgpu: None,
         gpu_loss_policy: crate::GpuLossPolicy::Recover, terminal: web_math::gpu_recovery::WebTerminal::Live,
         on_gpu_fallback: None, webgpu_recovery: (crate::machine::Seq::default(), web_math::gpu_recovery::WebGpuRecovery::default()),
-        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, waiting: None,
+        pending_webgpu_recovery: Rc::default(), lost: Rc::default(), webgl_watch: None, webgl_restored: Rc::default(), webgl_restoring: false, occluded: false, waiting: None,
         gpu_startup: (crate::machine::Seq::default(), web_math::GpuStartup::default()), webgpu_err: Rc::default(), panic_target });
     Ok(())
 }
@@ -348,10 +354,12 @@ struct Browser {
     webgl_restored: Rc<std::cell::Cell<bool>>,
     /// True while a WebGL2 rebuild after `webglcontextrestored` is in flight.
     webgl_restoring: bool,
-    /// The deadline the event loop was last told to wait for (`None`: none). winit schedules a
-    /// browser task for each new control flow and aborts the last one's, so the same deadline
-    /// isn't set again.
-    waiting: Option<u64>,
+    /// Latest `WindowEvent::Occluded` reported for the primary canvas, retained before `Running`
+    /// starts so hidden/offscreen startup initializes `Running::raf_wake` as `Occluded`.
+    occluded: bool,
+    /// Absolute deadline the event loop was last told to wait for (`None`: none). Keyed on
+    /// absolute `Instant` so sibling islands with distinct `wall_start` clocks never collide.
+    waiting: Option<Instant>,
     /// For a page that starts on the CPU: schedules the early WebGPU probe and gates
     /// synchronous GPU / WebGL2 setup on a quiet window after non-ambient draws.
     gpu_startup: (crate::machine::Seq, web_math::GpuStartup),
@@ -365,10 +373,13 @@ struct Running {
     draw: Draw,
     app: Box<dyn WebApp>,
     shared: Arc<SharedCore>,
+    proxy: EventLoopProxy<Wake>,
     clock: crate::frame::clock::FrameClock,
     suspended: bool,
-    /// External host activity since the previous frame (`Untouched`, `WheelOnly`, or `Full`).
+    /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
+    /// Explicit rAF wake & occlusion pacing state (`Idle`, `Armed`, or `Occluded`).
+    raf_wake: web_math::raf_wake::WebRafState,
     embedded: bool,
     document: bool,
     /// The first frame is on screen.
@@ -526,6 +537,7 @@ impl Browser {
             r.close();
         }
         self.panic_target = None;
+        self.occluded = false;
         if let Some(window) = self.window.take() && self.owns_canvas && let Some(canvas) = window.canvas() {
             canvas.remove();
         }
@@ -612,6 +624,14 @@ impl Browser {
         let on_ready = pending.on_ready.take();
         let on_frame_encoded = pending.on_frame_encoded.take();
         let late_fonts = std::mem::take(&mut pending.late_font_urls);
+        for font in std::mem::take(&mut pending.on_demand_fonts) {
+            crate::text::register_lazy_font_with(font);
+        }
+        let on_demand_proxy = self.proxy.clone();
+        full_faces::install_on_demand(!self.document, move || {
+            on_demand_proxy.send_event(Wake::App).ok();
+            on_demand_proxy.send_event(Wake::Islands).ok();
+        });
         let initial_in_canvas = std::mem::take(&mut pending.initial_in_canvas);
         let initial_overlays = std::mem::take(&mut pending.initial_overlays);
         let overlay_defaults = pending.overlay_defaults.clone();
@@ -690,7 +710,8 @@ impl Browser {
         clipboard.connect(wake.clone());
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(wake.clone());
-        self.shared.set_visible(true);
+        let doc_visible = web_sys::window().and_then(|w| w.document()).is_none_or(|d| !d.hidden());
+        self.shared.set_visible(doc_visible);
         let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
         let sync_proxy = self.proxy.clone();
         app.install_state_notify(Box::new(move |group_id| {
@@ -791,8 +812,8 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
-        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
-            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
+        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), proxy: self.proxy.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
+            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(self.occluded, !doc_visible), embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, lifecycle, _network, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
         if !queued_shared.is_empty() {
@@ -818,7 +839,7 @@ impl Browser {
             self.enter_terminal_gpu_loss(reason.clone());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
         } else {
-            window.request_redraw();
+            self.request_primary_redraw();
         }
     }
 }

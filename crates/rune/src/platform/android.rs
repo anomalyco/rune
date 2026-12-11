@@ -75,6 +75,8 @@ pub(crate) mod selection;
 mod selection_jni;
 #[cfg(test)]
 mod selection_tests;
+#[cfg(target_os = "android")]
+mod spell_jni;
 pub(crate) mod stack;
 #[cfg(test)]
 mod stack_tests;

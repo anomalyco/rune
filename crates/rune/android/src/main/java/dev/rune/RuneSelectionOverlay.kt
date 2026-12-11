@@ -41,26 +41,32 @@ internal class RuneSelectionOverlay(
     private var actionMode: ActionMode? = null
     private var suppressDestroyCallback: Boolean = false
     private var toolbarActions: Int = 0
+    private var toolbarSuggestions: Array<String> = emptyArray()
+    private var toolbarLearnLabel: String? = null
     private val toolbarRect = Rect()
     private var magnifier: Any? = null
 
     private val actionModeCallback = object : ActionMode.Callback2() {
         override fun onCreateActionMode(mode: ActionMode, menu: Menu): Boolean {
-            populateMenu(menu, toolbarActions)
+            populateMenu(menu, toolbarActions, toolbarSuggestions, toolbarLearnLabel)
             return menu.size() > 0
         }
 
         override fun onPrepareActionMode(mode: ActionMode, menu: Menu): Boolean {
-            populateMenu(menu, toolbarActions)
+            populateMenu(menu, toolbarActions, toolbarSuggestions, toolbarLearnLabel)
             return true
         }
 
         override fun onActionItemClicked(mode: ActionMode, item: MenuItem): Boolean {
-            val code = when (item.itemId) {
-                android.R.id.cut -> TOOLBAR_CUT
-                android.R.id.copy -> TOOLBAR_COPY
-                android.R.id.paste -> TOOLBAR_PASTE
-                android.R.id.selectAll -> TOOLBAR_SELECT_ALL
+            val id = item.itemId
+            val code = when {
+                id == android.R.id.cut -> TOOLBAR_CUT
+                id == android.R.id.copy -> TOOLBAR_COPY
+                id == android.R.id.paste -> TOOLBAR_PASTE
+                id == android.R.id.selectAll -> TOOLBAR_SELECT_ALL
+                id == MENU_ID_LEARN_SPELLING -> TOOLBAR_LEARN_SPELLING
+                id in MENU_ID_SUGGESTION_BASE until (MENU_ID_SUGGESTION_BASE + MAX_SUGGESTIONS) ->
+                    TOOLBAR_SUGGESTION_BASE + (id - MENU_ID_SUGGESTION_BASE)
                 else -> return false
             }
             onToolbarAction(code)
@@ -77,6 +83,8 @@ internal class RuneSelectionOverlay(
             }
             if (!suppressDestroyCallback) {
                 toolbarActions = 0
+                toolbarSuggestions = emptyArray()
+                toolbarLearnLabel = null
                 onToolbarAction(TOOLBAR_DISMISSED)
             }
         }
@@ -89,6 +97,8 @@ internal class RuneSelectionOverlay(
         hasCaret: Boolean, caretX: Float, caretTop: Float, caretBottom: Float,
         hasMagnifier: Boolean, magX: Float, magY: Float,
         actions: Int,
+        spellSuggestions: Array<String>,
+        learnSpellingLabel: String?,
         rectLeft: Float, rectTop: Float, rectRight: Float, rectBottom: Float,
     ) {
         if (!hostView.isAttachedToWindow || hostView.windowToken == null) {
@@ -99,7 +109,7 @@ internal class RuneSelectionOverlay(
         endHandle.update(hasEnd, endX, endTop, endBottom)
         caretHandle.update(hasCaret, caretX, caretTop, caretBottom)
         updateMagnifier(hasMagnifier, magX, magY)
-        updateToolbar(actions, rectLeft, rectTop, rectRight, rectBottom)
+        updateToolbar(actions, spellSuggestions, learnSpellingLabel, rectLeft, rectTop, rectRight, rectBottom)
     }
 
     fun dismissAll() {
@@ -110,34 +120,55 @@ internal class RuneSelectionOverlay(
         finishActionModeSilently()
     }
 
-    private fun populateMenu(menu: Menu, actions: Int) {
+    private fun populateMenu(
+        menu: Menu,
+        actions: Int,
+        suggestions: Array<String>,
+        learnLabel: String?,
+    ) {
         menu.clear()
+        var order = 0
+        val suggestionCount = suggestions.size.coerceAtMost(MAX_SUGGESTIONS)
+        for (i in 0 until suggestionCount) {
+            val replacement = suggestions[i]
+            if (replacement.isNotEmpty()) {
+                menu.add(Menu.NONE, MENU_ID_SUGGESTION_BASE + i, order++, replacement)
+                    .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+            }
+        }
         if ((actions and ACTION_CUT) != 0) {
-            menu.add(Menu.NONE, android.R.id.cut, 0, android.R.string.cut)
+            menu.add(Menu.NONE, android.R.id.cut, order++, android.R.string.cut)
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
         }
         if ((actions and ACTION_COPY) != 0) {
-            menu.add(Menu.NONE, android.R.id.copy, 1, android.R.string.copy)
+            menu.add(Menu.NONE, android.R.id.copy, order++, android.R.string.copy)
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
         }
         if ((actions and ACTION_PASTE) != 0) {
-            menu.add(Menu.NONE, android.R.id.paste, 2, android.R.string.paste)
+            menu.add(Menu.NONE, android.R.id.paste, order++, android.R.string.paste)
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
         }
         if ((actions and ACTION_SELECT_ALL) != 0) {
-            menu.add(Menu.NONE, android.R.id.selectAll, 3, android.R.string.selectAll)
+            menu.add(Menu.NONE, android.R.id.selectAll, order++, android.R.string.selectAll)
                 .setShowAsAction(MenuItem.SHOW_AS_ACTION_IF_ROOM)
+        }
+        if ((actions and ACTION_LEARN_SPELLING) != 0) {
+            val title = learnLabel?.takeIf { it.isNotEmpty() } ?: "Add to dictionary"
+            menu.add(Menu.NONE, MENU_ID_LEARN_SPELLING, order, title)
+                .setShowAsAction(MenuItem.SHOW_AS_ACTION_NEVER)
         }
     }
 
     private fun updateToolbar(
         actions: Int,
+        suggestions: Array<String>,
+        learnLabel: String?,
         left: Float,
         top: Float,
         right: Float,
         bottom: Float,
     ) {
-        if (actions == 0) {
+        if (actions == 0 && suggestions.isEmpty()) {
             finishActionModeSilently()
             return
         }
@@ -149,9 +180,13 @@ internal class RuneSelectionOverlay(
             toolbarRect.top != newTop ||
             toolbarRect.right != newRight ||
             toolbarRect.bottom != newBottom
-        val actionsChanged = toolbarActions != actions
+        val menuChanged = toolbarActions != actions ||
+            !toolbarSuggestions.contentEquals(suggestions) ||
+            toolbarLearnLabel != learnLabel
         toolbarRect.set(newLeft, newTop, newRight, newBottom)
         toolbarActions = actions
+        toolbarSuggestions = suggestions
+        toolbarLearnLabel = learnLabel
 
         val existing = actionMode
         if (existing == null) {
@@ -161,7 +196,7 @@ internal class RuneSelectionOverlay(
                 null
             }
         } else {
-            if (actionsChanged) {
+            if (menuChanged) {
                 existing.invalidate()
             }
             if (rectChanged) {
@@ -172,6 +207,8 @@ internal class RuneSelectionOverlay(
 
     private fun finishActionModeSilently() {
         toolbarActions = 0
+        toolbarSuggestions = emptyArray()
+        toolbarLearnLabel = null
         val mode = actionMode ?: return
         actionMode = null
         suppressDestroyCallback = true
@@ -413,10 +450,16 @@ internal class RuneSelectionOverlay(
         private const val ACTION_COPY: Int = 1 shl 1
         private const val ACTION_PASTE: Int = 1 shl 2
         private const val ACTION_SELECT_ALL: Int = 1 shl 3
+        private const val ACTION_LEARN_SPELLING: Int = 1 shl 4
         private const val TOOLBAR_DISMISSED: Int = 0
         private const val TOOLBAR_CUT: Int = 1
         private const val TOOLBAR_COPY: Int = 2
         private const val TOOLBAR_PASTE: Int = 3
         private const val TOOLBAR_SELECT_ALL: Int = 4
+        private const val TOOLBAR_LEARN_SPELLING: Int = 5
+        private const val TOOLBAR_SUGGESTION_BASE: Int = 100
+        private const val MENU_ID_LEARN_SPELLING: Int = 0x5255_0001
+        private const val MENU_ID_SUGGESTION_BASE: Int = 0x5255_0100
+        private const val MAX_SUGGESTIONS: Int = 5
     }
 }

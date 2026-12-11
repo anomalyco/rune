@@ -280,6 +280,7 @@ impl TextSystem {
             || self.family_features_behind()
             || self.full_faces_behind()
             || (self.lazy_pua_behind() && self.has_unresolved_fallback)
+            || self.on_demand_behind()
             || self.async_fallbacks_ready()
     }
 
@@ -307,6 +308,7 @@ impl TextSystem {
         changed |= self.follow_script_fonts();
         changed |= self.follow_family_features();
         changed |= self.follow_lazy_pua_registration();
+        changed |= self.follow_on_demand();
         changed
     }
 

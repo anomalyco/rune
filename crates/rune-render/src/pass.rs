@@ -13,6 +13,7 @@ use super::*;
 
 pub use copy_rect::{CopyRect, clamp_copy_rect};
 pub use retention::{BACKDROP_IDLE_FRAMES, BackdropRetention, BackdropRetentionEffect, BackdropRetentionEvent};
+pub use split::SplitFailure;
 
 pub struct Backdrop {
     pub format: wgpu::TextureFormat,
@@ -313,6 +314,11 @@ impl Renderer {
         {
             b.origin = origin;
             let _ = b.retention.step(BackdropRetentionEvent::Used);
+            if let Some(blur) = &mut self.backdrop_blur
+                && !blur.first.iter().any(|(f, _)| *f == format)
+            {
+                blur.bind_backdrop(device, format, &b.view);
+            }
             return;
         }
         let existing_copy = self

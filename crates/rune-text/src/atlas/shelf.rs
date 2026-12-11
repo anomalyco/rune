@@ -1,7 +1,21 @@
 //! Shelf packing: each page's shelves, their use across frames, and how [`Atlas`] places a mask,
 //! opens a page, and evicts the oldest idle page when every shelf is full.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
+
+/// Process-wide monotonic non-zero glyph-atlas page generation so distinct `Atlas` instances and
+/// evicted or recreated pages never alias in GPU upload epoch checks.
+pub(super) fn next_page_gen() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
 
 /// A shelf's use, relative to the frame now in progress: `LastFrame` means it drew a frame ago
 /// and has not been asked for anything since.
@@ -93,9 +107,7 @@ impl Atlas {
     }
 
     pub(super) fn alloc_page_gen(&mut self) -> u64 {
-        let id = self.next_page_gen;
-        self.next_page_gen = self.next_page_gen.wrapping_add(1).max(1);
-        id
+        next_page_gen()
     }
 
     pub(crate) fn evict_page(&mut self, page: usize) {
@@ -133,6 +145,8 @@ impl Atlas {
             self.shelf.evicted = true;
             self.sparse.clear_and_free();
             self.page0_gen = next_gen;
+            self.page0_rev = 0;
+            self.page0_drained_rev = 0;
         } else if let Some(p) = self.pages.get_mut(page - 1) {
             p.dirty = None;
             p.dirty_rect = None;
@@ -140,6 +154,8 @@ impl Atlas {
             p.shelf.evicted = true;
             p.sparse.clear_and_free();
             p.epoch = next_gen;
+            p.content_rev = 0;
+            p.drained_rev = 0;
         }
         self.sync_gauge();
     }

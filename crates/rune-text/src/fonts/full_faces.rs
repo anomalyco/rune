@@ -280,6 +280,12 @@ pub fn add_font_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
     add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Replace)
 }
 
+/// Like [`add_font_checked`], registering additively so multiple Unicode-range on-demand subsets
+/// sharing a family, weight, and style coexist without replacing earlier subsets.
+pub(super) fn add_font_additive_checked(bytes: Arc<[u8]>) -> (Vec<String>, bool) {
+    add_font_into(&ARRIVED, &COUNT, bytes, RegisterMode::Additive)
+}
+
 fn add_font_into(
     registry: &Mutex<Registry>,
     count: &AtomicUsize,

@@ -45,6 +45,7 @@ pub mod file_dialog;
 pub mod hot;
 pub mod jump_list;
 pub mod labels;
+pub mod lazy;
 pub mod login_item;
 pub mod memo;
 pub mod message_dialog;
@@ -119,7 +120,8 @@ pub use el::{
     CaretStyle, Current, Cursor, CursorImage, Cycle, Direction, DotCycle, DotCycleDot, Drag,
     DragAutoScroll, DragEndHandler, DragHandler, DragPayloadHandler, DragPreviewHandler,
     DropDescription, DropDescriptionKind, DropFeedback, DropFileHandlesHandler, DropFilesHandler,
-    DropInfo, DropTextHandler, EditLens, El, ElementShader, EscapeBand, FieldMenuBuildHandler,
+    DropInfo, DropTextHandler, EditLens, El, ElementShader, EnterKeyHint, EscapeBand,
+    FieldMenuBuildHandler,
     FieldMenuPickHandler, FileDragId, GestureArenaHandler, GridAutoFlow, GridRow, GridSection,
     GridSectionItem, GridTrack,
     GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InlineTextStr,
@@ -206,6 +208,10 @@ pub use input::window_event::{
 pub use jump_list::{JumpItem, JumpList, set_jump_list};
 pub use labels::{Label, set_labels};
 pub use latest::Latest;
+pub use lazy::{
+    LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep, LazyView,
+    lazy_el, lazy_state_el,
+};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
 pub use login_item::{
     LoginItemError, LoginItemOptions, LoginItemStatus, login_item_status, set_login_item,
@@ -406,7 +412,7 @@ pub use taskbar::{Taskbar, TaskbarProgress};
 pub use text::{
     ColorSpan, ColumnPolicy, DecorationLine, DecorationStyle, DynamicIconCache, DynamicIconError,
     DynamicIconId, DynamicIconLimits, FontSmoothing, Icon, IconSource, InlineAlign, InlineBox,
-    LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
+    LazyFont, LineHeightMode, LineLayout, Link, LinkPaint, MiddleFit, MiddleTruncate, OwnedIcon,
     PositionedText, ScriptTag, SmoothingSupport, Span, SpanBox, SpanFamily, SpanStyle,
     SubpixelOrder, TextCase, TextColumns, TextDecoration, TextHighlight,
 };

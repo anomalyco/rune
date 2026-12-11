@@ -67,7 +67,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, rotated, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -86,7 +86,7 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
-        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && (gliding || rigid_gliding);
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && !rotated && (gliding || rigid_gliding);
         let (glide, off) = if can_subpx_glide {
             let ox = r[0] - r[0].round();
             let oy = r[1] - r[1].round();
@@ -100,8 +100,11 @@ impl RuntimeCore {
             ([0.0; 2], [0.0; 2])
         };
         let subpx_glide = glide[0] != 0.0 || glide[1] != 0.0;
+        // Reserve per-pixel Bezier `Emit::Outline` for active scale/zoom motion, rotated/skewed
+        // transforms, and subpixel glides when adapter `outline_gliding` is enabled.
         let moving_outline = cover.is_none()
             && (scale_motion != ScaleMotion::Still
+                || rotated
                 || (self.text.outline_gliding() && subpx_glide));
         let place_masks = if has_grad {
             self.text.set_emit(crate::text::outline::Emit::Atlas);

@@ -15,7 +15,7 @@ impl Running {
         if let Some(redraw) = self.in_canvas_window_input(event, window) { return self.frame_touch.mark_full_if(redraw); }
         let scale = window.scale_factor() as f32;
         let mut activate = crate::input::host_events::WebActivate::Never;
-        let (mut immediate, mut is_key_down) = (false, false);
+        let (mut immediate, mut is_key_down, mut touch_scroll_only) = (false, false, false);
         match event {
             WindowEvent::ModifiersChanged(mods) => {
                 return self.frame_touch.mark_full_if(self.app.sync_modifiers(&mut self.input.mods, mods.state()));
@@ -135,11 +135,21 @@ impl Running {
             // On a canvas as tall as its content the browser takes vertical pans and cancels the
             // touch; taps and horizontal drags stay Rune's.
             WindowEvent::Touch(touch) => {
+                let was_touch_pan = matches!(touch.phase, TouchPhase::Moved)
+                    && self.app.rt().touch_pan_active_for(touch.id);
                 let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
-                let event_time = web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
+                let is_finger = telemetry.as_ref().is_none_or(|t| t.kind == crate::PointerKind::Touch);
+                let (rt_now, perf_now_ms) = match crate::input::time::current()
+                    .and_then(|at| crate::time::instant_page_ms(at).map(|ms| (self.app.rt().input_clock(), ms)))
+                {
+                    Some(pair) => pair,
+                    None => (self.app.rt().now_clock(), performance_now()),
+                };
+                let event_time = web_math::web_touch_event_time(rt_now, ts_ms, perf_now_ms);
                 let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
+                touch_scroll_only = was_touch_pan && is_finger && self.app.rt().touch_pan_active_for(touch.id);
                 // A tap is a user activation: links, the clipboard and focus act before the handler
                 // returns. Lifting the finger after a long press opened a menu or after catching a
                 // coasting scroll leaves DOM focus alone; in a page only a tap that left something
@@ -168,10 +178,10 @@ impl Running {
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());
             }
-        } else if matches!(event, WindowEvent::MouseInput { .. } | WindowEvent::Touch(_)) {
+        } else if matches!(event, WindowEvent::MouseInput { .. }) || (matches!(event, WindowEvent::Touch(_)) && !touch_scroll_only) {
             self.sync_click_through_state();
         }
-        if matches!(event, WindowEvent::MouseWheel { .. }) { self.frame_touch.mark_wheel(); } else { self.frame_touch.mark_full(); }
+        if matches!(event, WindowEvent::MouseWheel { .. }) || touch_scroll_only { self.frame_touch.mark_scroll(); } else { self.frame_touch.mark_full(); }
         true
     }
 }

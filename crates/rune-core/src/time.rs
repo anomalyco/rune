@@ -43,3 +43,14 @@ pub fn for_winit(at: Instant) -> Instant { at }
 #[doc(hidden)]
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub fn for_winit(at: Instant) -> web_time::Instant { at.to_web_time() }
+
+/// Raw `performance.now()` millisecond reading for a browser [`Instant`], allowing callers that
+/// already captured an `Instant` on the current event to avoid a redundant JS FFI crossing.
+#[doc(hidden)]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[inline]
+pub fn instant_page_ms(at: Instant) -> Option<f64> { at.as_raw_page_ms() }
+#[doc(hidden)]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+pub fn instant_page_ms(_at: Instant) -> Option<f64> { None }

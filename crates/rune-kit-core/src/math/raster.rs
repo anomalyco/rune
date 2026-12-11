@@ -1,4 +1,5 @@
-//! Host-side KaTeX font rasteriser (`skrifa` + `tiny-skia`) for validated `RM01` display lists.
+//! Host-side KaTeX font rasteriser (`skrifa` + `tiny-skia` on native, `skrifa` + browser
+//! Canvas 2D on `wasm32`) for validated `RM01` display lists.
 //!
 //! - Zero work at startup: the deflated 20-font KaTeX pack (embedded on native, lazily fetched
 //!   on browser `wasm32` via `web_worker`) inflates once on the first math rasterisation, and
@@ -11,12 +12,19 @@
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rune::{Color, Pixels};
+use skrifa::FontRef;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use skrifa::MetadataProvider;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use skrifa::outline::DrawSettings;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use skrifa::prelude::{LocationRef, Size};
-use skrifa::{FontRef, MetadataProvider};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
-use super::wire::{DisplayItem, DisplayList, PathCmd};
+use super::wire::DisplayList;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use super::wire::{DisplayItem, PathCmd};
 
 /// Maximum bitmap width or height in physical pixels (safe on both native 8192 atlas and WebGL2 4096).
 pub(super) const MAX_TEXTURE_DIM: u32 = 4096;
@@ -26,7 +34,7 @@ pub(super) const MAX_CANVAS_PIXELS: u64 = 1_048_576;
 const MAX_LOGICAL_WIDTH: f32 = 4096.0;
 const MAX_LOGICAL_HEIGHT: f32 = 1024.0;
 /// Maximum dashed segments drawn for any single `\hdashline` / proof-tree rule.
-const MAX_DASHES: usize = 2048;
+pub(super) const MAX_DASHES: usize = 2048;
 /// Safety padding around rasterised outlines in logical points.
 const RASTER_MARGIN_PT: f32 = 2.0;
 /// KaTeX display math uses `1.21em` relative to surrounding body font (`katex.css`).
@@ -60,7 +68,7 @@ const FONT_NAMES: [&str; 20] = [
     "Typewriter-Regular",
 ];
 
-const MAIN_REGULAR_IDX: usize = 8;
+pub(super) const MAIN_REGULAR_IDX: usize = 8;
 
 pub(super) struct FontStore {
     pack: Vec<u8>,
@@ -108,11 +116,7 @@ pub(super) fn load_font_store_from_deflate(deflated: &[u8]) -> Option<FontStore>
     }
     pack.shrink_to_fit();
     let lease = super::cache::MATH_GAUGE.track(pack.capacity());
-    Some(FontStore {
-        pack,
-        ranges,
-        _lease: lease,
-    })
+    Some(FontStore { pack, ranges, _lease: lease })
 }
 
 fn load_font_store() -> Option<FontStore> {
@@ -161,27 +165,20 @@ pub(crate) static FONT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(super) fn font_store_bytes() -> usize {
-    FONTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |s| s.pack.capacity())
+    FONTS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |s| s.pack.capacity())
 }
 
-struct FontFaces<'a> {
+pub(super) struct FontFaces<'a> {
     store: &'a FontStore,
     parsed: [OnceLock<Option<FontRef<'a>>>; 20],
 }
 
 impl<'a> FontFaces<'a> {
     fn new(store: &'a FontStore) -> Self {
-        Self {
-            store,
-            parsed: [const { OnceLock::new() }; 20],
-        }
+        Self { store, parsed: [const { OnceLock::new() }; 20] }
     }
 
-    fn at(&self, idx: usize) -> Option<&FontRef<'a>> {
+    pub(super) fn at(&self, idx: usize) -> Option<&FontRef<'a>> {
         self.parsed[idx]
             .get_or_init(|| {
                 let (start, end) = self.store.ranges[idx]?;
@@ -190,7 +187,7 @@ impl<'a> FontFaces<'a> {
             .as_ref()
     }
 
-    fn resolve(&self, name: &str) -> Option<&FontRef<'a>> {
+    pub(super) fn resolve(&self, name: &str) -> Option<&FontRef<'a>> {
         if let Some(idx) = font_index(name)
             && let Some(f) = self.at(idx)
         {
@@ -200,12 +197,14 @@ impl<'a> FontFaces<'a> {
     }
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 struct TinyPen {
     builder: PathBuilder,
     ox: f32,
     oy: f32,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl skrifa::outline::OutlinePen for TinyPen {
     fn move_to(&mut self, x: f32, y: f32) {
         self.builder.move_to(self.ox + x, self.oy - y);
@@ -217,14 +216,7 @@ impl skrifa::outline::OutlinePen for TinyPen {
         self.builder.quad_to(self.ox + cx0, self.oy - cy0, self.ox + x, self.oy - y);
     }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.builder.cubic_to(
-            self.ox + cx0,
-            self.oy - cy0,
-            self.ox + cx1,
-            self.oy - cy1,
-            self.ox + x,
-            self.oy - y,
-        );
+        self.builder.cubic_to(self.ox + cx0, self.oy - cy0, self.ox + cx1, self.oy - cy1, self.ox + x, self.oy - y);
     }
     fn close(&mut self) {
         self.builder.close();
@@ -242,11 +234,17 @@ fn color_rgba8(c: Color) -> [u8; 4] {
 }
 
 #[inline]
-fn to_paint(item_color: [u8; 4], default_rgba: [u8; 4]) -> Paint<'static> {
-    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+pub(super) fn resolve_color(item_color: [u8; 4], default_rgba: [u8; 4]) -> [u8; 4] {
     // RaTeX leaves unstyled items at opaque black (0, 0, 0, 255); recolour those to theme `ink`
     // while preserving explicit `\color{...}` colours.
-    let [r, g, b, a] = if item_color == [0, 0, 0, 255] { default_rgba } else { item_color };
+    if item_color == [0, 0, 0, 255] { default_rgba } else { item_color }
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[inline]
+fn to_paint(item_color: [u8; 4], default_rgba: [u8; 4]) -> Paint<'static> {
+    let mut paint = Paint { anti_alias: true, ..Paint::default() };
+    let [r, g, b, a] = resolve_color(item_color, default_rgba);
     paint.set_color_rgba8(r, g, b, a);
     paint
 }
@@ -263,44 +261,22 @@ pub(super) struct Rasterized {
     pub(super) byte_len: usize,
 }
 
-/// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
-/// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
-pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
-    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
-    let scale = scale.clamp(0.5, 3.0);
-    let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
-    let logical_h = (dl.height + dl.depth) * em_pt + 2.0 * RASTER_MARGIN_PT;
-    if !logical_w.is_finite()
-        || !logical_h.is_finite()
-        || logical_w <= 0.0
-        || logical_h <= 0.0
-        || logical_w > MAX_LOGICAL_WIDTH
-        || logical_h > MAX_LOGICAL_HEIGHT
-    {
-        return None;
-    }
-    let px_w = (logical_w * scale).ceil() as u32;
-    let px_h = (logical_h * scale).ceil() as u32;
-    if px_w == 0
-        || px_h == 0
-        || px_w > MAX_TEXTURE_DIM
-        || px_h > MAX_TEXTURE_DIM
-        || (px_w as u64).saturating_mul(px_h as u64) > MAX_CANVAS_PIXELS
-    {
-        return None;
-    }
-
-    let store = font_store()?;
-    let faces = FontFaces::new(&store);
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn rasterize_tiny_skia(
+    dl: &DisplayList<'_>,
+    faces: &FontFaces<'_>,
+    px_w: u32,
+    px_h: u32,
+    em_px: f32,
+    margin_px: f32,
+    default_rgba: [u8; 4],
+) -> Option<Vec<u8>> {
     let mut pixmap = Pixmap::new(px_w, px_h)?;
-    let em_px = em_pt * scale;
-    let margin_px = RASTER_MARGIN_PT * scale;
-    // RaTeX's display list places every item from the box's top edge (	o_display_list starts at
-    // aseline_y = root.height), so only the margin offsets it.
+    // RaTeX's display list places every item from the box's top edge (`to_display_list` starts at
+    // `baseline_y = root.height`), so only the margin offsets it.
     let top = margin_px;
     let canvas_w = px_w as f32;
     let canvas_h = px_h as f32;
-    let default_rgba = color_rgba8(ink);
 
     for item in &dl.items {
         match item {
@@ -322,7 +298,8 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
                 };
                 let gx = margin_px + x * em_px;
                 let gy = top + y * em_px;
-                if gx < -em_px * 4.0 || gx > canvas_w + em_px * 4.0 || gy < -em_px * 4.0 || gy > canvas_h + em_px * 4.0 {
+                if gx < -em_px * 4.0 || gx > canvas_w + em_px * 4.0 || gy < -em_px * 4.0 || gy > canvas_h + em_px * 4.0
+                {
                     continue;
                 }
                 let font_px = (g_scale * em_px).clamp(1.0, 512.0);
@@ -402,12 +379,9 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
                     match cmd {
                         PathCmd::MoveTo(px, py) => pb.move_to(ox + px * em_px, oy + py * em_px),
                         PathCmd::LineTo(px, py) => pb.line_to(ox + px * em_px, oy + py * em_px),
-                        PathCmd::QuadTo(x1, y1, px, py) => pb.quad_to(
-                            ox + x1 * em_px,
-                            oy + y1 * em_px,
-                            ox + px * em_px,
-                            oy + py * em_px,
-                        ),
+                        PathCmd::QuadTo(x1, y1, px, py) => {
+                            pb.quad_to(ox + x1 * em_px, oy + y1 * em_px, ox + px * em_px, oy + py * em_px)
+                        }
                         PathCmd::CubicTo(x1, y1, x2, y2, px, py) => pb.cubic_to(
                             ox + x1 * em_px,
                             oy + y1 * em_px,
@@ -439,7 +413,6 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
 
     // Unpremultiply tiny-skia's premultiplied RGBA in place into straight RGBA8 expected by `rune::Pixels`.
     let mut out = pixmap.take();
-    let byte_len = out.len();
     for px in out.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 || a == 255 {
@@ -450,7 +423,48 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
         px[1] = ((f32::from(px[1]) * 255.0 / af).round() as u32).min(255) as u8;
         px[2] = ((f32::from(px[2]) * 255.0 / af).round() as u32).min(255) as u8;
     }
+    Some(out)
+}
 
+/// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
+/// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
+pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+    let em_pt = (body_pt * KATEX_EM_RATIO).clamp(8.0, 72.0);
+    let scale = scale.clamp(0.5, 3.0);
+    let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
+    let logical_h = (dl.height + dl.depth) * em_pt + 2.0 * RASTER_MARGIN_PT;
+    if !logical_w.is_finite()
+        || !logical_h.is_finite()
+        || logical_w <= 0.0
+        || logical_h <= 0.0
+        || logical_w > MAX_LOGICAL_WIDTH
+        || logical_h > MAX_LOGICAL_HEIGHT
+    {
+        return None;
+    }
+    let px_w = (logical_w * scale).ceil() as u32;
+    let px_h = (logical_h * scale).ceil() as u32;
+    if px_w == 0
+        || px_h == 0
+        || px_w > MAX_TEXTURE_DIM
+        || px_h > MAX_TEXTURE_DIM
+        || (px_w as u64).saturating_mul(px_h as u64) > MAX_CANVAS_PIXELS
+    {
+        return None;
+    }
+
+    let store = font_store()?;
+    let faces = FontFaces::new(&store);
+    let em_px = em_pt * scale;
+    let margin_px = RASTER_MARGIN_PT * scale;
+    let default_rgba = color_rgba8(ink);
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let out = rasterize_tiny_skia(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let out = super::raster_web::rasterize_rgba(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+
+    let byte_len = out.len();
     let pixels = Pixels::new();
     pixels.set(px_w, px_h, out);
     // Exact `1 / scale` logical dimensions guarantee a 1:1 texel-to-device-pixel draw at 1x/1.5x/2x/3x.

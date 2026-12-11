@@ -333,6 +333,35 @@ impl RuntimeCore {
         self.pointer.file_drag.over.as_ref().and_then(|o| o.feedback.as_ref())
     }
 
+    /// Synchronously evaluates the accepted [`DragOperation`] for the currently active hovering
+    /// external drag without waiting for the next frame tick (used by iOS
+    /// `UIDropInteractionDelegate::dropInteraction:sessionDidUpdate:`).
+    ///
+    /// Reuses the cached frame `feedback` (including any `Tx::set_drop_operation` override) when
+    /// it matches the current position, metadata, and commit; otherwise evaluates the hit chain
+    /// and `El::drop_feedback` immediately.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) fn evaluate_drop_operation(&self, app: &dyn ViewDriver) -> Option<DragOperation> {
+        let over = self.pointer.file_drag.over.as_ref()?;
+        if let Some(fb) = &over.feedback
+            && over.checked_commit == self.commit.commits
+            && over.last_moved == Some((over.at, over.meta))
+        {
+            return fb.resolved_operation(over.meta.mods);
+        }
+        let chain = self.drop_hit_chain(over.at);
+        let target = self.drop_target_in_chain(&chain, Some(app.states_ref()), &over.payload);
+        let fb = self.evaluate_target_feedback(
+            app.states_ref(),
+            target.as_ref(),
+            over.id,
+            over.payload.paths_slice(),
+            over.at,
+            over.meta,
+        );
+        fb.resolved_operation(over.meta.mods)
+    }
+
     #[inline]
     pub(in crate::runtime) fn hold_files(&mut self, mut queue: ActionQueue, stale: bool) -> ActionQueue {
         if stale && queue.iter().any(|a| matches!(a, Action::Files(_))) {
@@ -354,7 +383,7 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn set_has_on_file_drag(&mut self, on: bool) { self.pointer.file_drag.has_window_hook = on; }
 
-    #[cfg_attr(not(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
+    #[cfg_attr(not(any(test, target_os = "ios", all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     pub(crate) fn has_drop_targets(&self) -> bool {
         self.pointer.file_drag.has_window_hook || (0..self.tree.nodes.len()).any(|i| {
             !self.subtree_exiting(i)

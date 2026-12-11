@@ -169,11 +169,15 @@ fn secondary_atlas_page_grows_lazily_without_resending_page_zero() {
     let now = renderer.uploads.stats();
     assert_eq!(renderer.atlas_pages[0].0.height(), ATLAS_START_ROWS * 2, "page 1 doubled to 512 rows");
     let direct = now.direct > before.direct;
-    let expected_page1_bytes = staged_rect_bytes(160 + 4, 160 + 4, direct) + staged_rect_bytes(300 + 4, 300 + 4, direct);
+    let expected_page1_bytes = if renderer.atlas_pages[0].0.usage().contains(wgpu::TextureUsages::COPY_SRC) {
+        staged_rect_bytes(300 + 4, 300 + 4, direct)
+    } else {
+        staged_rect_bytes(160 + 4, 160 + 4, direct) + staged_rect_bytes(300 + 4, 300 + 4, direct)
+    };
     assert_eq!(
         now.bytes - before.bytes,
         expected_page1_bytes,
-        "only page 1's live sparse icons were resent on growth (page 0 stayed untouched)",
+        "only page 1's newly placed sparse icon uploads when COPY_SRC preserves prior rows GPU-to-GPU (page 0 untouched)",
     );
 
     renderer.submit_uploads();

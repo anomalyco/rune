@@ -2354,3 +2354,142 @@ test('pushUrl and replaceUrl reject cross-origin or non-HTTP URLs and catch brow
     assert.deepEqual(seen, ['https://app.example/back']);
     dispose();
 });
+
+test('pngBytes downscales >4 MP images, retries once at 0.5x on oversize PNG, and zeroes canvas backing store in finally', async () => {
+    const origCreateBitmap = globalThis.createImageBitmap;
+    const origOffscreen = globalThis.OffscreenCanvas;
+    try {
+        const canvases = [];
+        const drawCalls = [];
+        let closedCount = 0;
+        let nextDim = [4032, 3024];
+        let mode = 'fit';
+        const smallPng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 4, 3, 2, 1]);
+        const bigPng = new Uint8Array(2048);
+
+        Object.defineProperty(globalThis, 'createImageBitmap', {
+            value: async () => ({ width: nextDim[0], height: nextDim[1], close() { closedCount++; } }),
+            configurable: true,
+        });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class TrackingOffscreenCanvas {
+                constructor(w, h) {
+                    this.width = w;
+                    this.height = h;
+                    this.initial = [w, h];
+                    this.encodeSizes = [];
+                    canvases.push(this);
+                }
+                getContext() {
+                    return {
+                        drawImage: (_bmp, x, y, dw, dh) => drawCalls.push([x, y, dw, dh]),
+                    };
+                }
+                async convertToBlob() {
+                    this.encodeSizes.push([this.width, this.height]);
+                    if (mode === 'throw') throw new Error('boom');
+                    if (mode === 'retry' && this.encodeSizes.length === 1) {
+                        return new Blob([bigPng], { type: 'image/png' });
+                    }
+                    if (mode === 'alwaysBig') {
+                        return new Blob([bigPng], { type: 'image/png' });
+                    }
+                    return new Blob([smallPng], { type: 'image/png' });
+                }
+            },
+            configurable: true,
+        });
+
+        const jpegBlob = new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: 'image/jpeg' });
+
+        // 1. 12 MP photo downscales proportionally to <= 4_000_000 px and zeroes canvas in finally.
+        mode = 'fit';
+        const out1 = await platform.pngBytes(jpegBlob, 1024);
+        assert.deepEqual(out1, smallPng);
+        const c1 = canvases.at(-1);
+        assert.deepEqual(c1.initial, [2309, 1732]);
+        assert.ok(c1.initial[0] * c1.initial[1] <= 4_000_000);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 2309, 1732]);
+        assert.equal(c1.width, 0);
+        assert.equal(c1.height, 0);
+        assert.equal(closedCount, 1);
+
+        // 2. Oversize PNG on first attempt retries once at 0.5x scale (1154x866) and succeeds.
+        mode = 'retry';
+        const out2 = await platform.pngBytes(jpegBlob, 1024);
+        assert.deepEqual(out2, smallPng);
+        const c2 = canvases.at(-1);
+        assert.deepEqual(c2.encodeSizes, [[2309, 1732], [1154, 866]]);
+        assert.deepEqual(drawCalls.at(-1), [0, 0, 1154, 866]);
+        assert.equal(c2.width, 0);
+        assert.equal(c2.height, 0);
+        assert.equal(closedCount, 2);
+
+        // 3. Oversize PNG on both attempts returns undefined after exactly one 0.5x retry.
+        mode = 'alwaysBig';
+        const out3 = await platform.pngBytes(jpegBlob, 1024);
+        assert.equal(out3, undefined);
+        const c3 = canvases.at(-1);
+        assert.deepEqual(c3.encodeSizes, [[2309, 1732], [1154, 866]]);
+        assert.equal(c3.width, 0);
+        assert.equal(c3.height, 0);
+        assert.equal(closedCount, 3);
+
+        // 4. Error inside convertToBlob still zeroes canvas and closes bitmap in finally.
+        mode = 'throw';
+        const out4 = await platform.pngBytes(jpegBlob, 1024);
+        assert.equal(out4, undefined);
+        const c4 = canvases.at(-1);
+        assert.equal(c4.width, 0);
+        assert.equal(c4.height, 0);
+        assert.equal(closedCount, 4);
+
+        // 5. Fallback getImageData + encodePngAsync path retries at 0.5x when first attempt is too_large
+        // and zeroes canvas in finally.
+        nextDim = [16, 16];
+        const fallbackCanvases = [];
+        Object.defineProperty(globalThis, 'OffscreenCanvas', {
+            value: class FallbackOffscreenCanvas {
+                constructor(w, h) {
+                    this.width = w;
+                    this.height = h;
+                    this.reads = [];
+                    fallbackCanvases.push(this);
+                }
+                getContext() {
+                    return {
+                        drawImage() {},
+                        getImageData: (_x, _y, w, h) => {
+                            this.reads.push([w, h]);
+                            // Incompressible pseudo-random RGBA: 16x16 (~1 KiB) exceeds max, 8x8 (~320 B) fits.
+                            const data = new Uint8Array(w * h * 4);
+                            let x = 0x9e3779b9;
+                            for (let i = 0; i < data.length; i++) {
+                                x ^= x << 13;
+                                x ^= x >>> 17;
+                                x ^= x << 5;
+                                data[i] = x & 0xff;
+                            }
+                            return { data };
+                        },
+                    };
+                }
+            },
+            configurable: true,
+        });
+        // Pick a budget between an 8x8 noisy PNG (~250 B) and a 16x16 noisy PNG (~850 B).
+        const outFallback = await platform.pngBytes(jpegBlob, 450);
+        assert.ok(outFallback instanceof Uint8Array);
+        const dec = await decodeTestPng(outFallback);
+        assert.equal(dec.width, 8);
+        assert.equal(dec.height, 8);
+        const cf = fallbackCanvases.at(-1);
+        assert.deepEqual(cf.reads, [[16, 16], [8, 8]]);
+        assert.equal(cf.width, 0);
+        assert.equal(cf.height, 0);
+        assert.equal(closedCount, 5);
+    } finally {
+        Object.defineProperty(globalThis, 'createImageBitmap', { value: origCreateBitmap, configurable: true });
+        Object.defineProperty(globalThis, 'OffscreenCanvas', { value: origOffscreen, configurable: true });
+    }
+});

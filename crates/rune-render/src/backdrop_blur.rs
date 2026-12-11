@@ -488,9 +488,26 @@ impl BackdropBlur {
 
     /// Records one down pass and one up pass per mip level across all `members` of a batch,
     /// scissoring each member to its disjoint tile inside the shared pyramid texture.
-    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) {
-        let (Some(pyramid), Some((_, first))) = (&self.pyramid, self.first.iter().find(|(f, _)| *f == format)) else { return };
-        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else { return };
+    /// Returns `true` when the batch was encoded, or `false` when encoding was skipped.
+    fn encode_batch(&self, encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, in_layer: bool, members: &[u32]) -> bool {
+        let Some(pyramid) = &self.pyramid else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing pyramid", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some((_, first)) = self.first.iter().find(|(f, _)| *f == format) else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("missing first backdrop bind", format, in_layer, &self.first, members.len());
+            }
+            return false;
+        };
+        let Some(max_n) = members.iter().map(|&idx| self.records[idx as usize].levels).max() else {
+            if crate::gpu_log_enabled() {
+                log_encode_batch_fallback("empty batch members", format, in_layer, &self.first, 0);
+            }
+            return false;
+        };
         fn open_pass<'e>(encoder: &'e mut wgpu::CommandEncoder, dst: &wgpu::TextureView) -> wgpu::RenderPass<'e> {
             encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop blur"),
@@ -564,7 +581,25 @@ impl BackdropBlur {
                 })
             }
         }
+        true
     }
+}
+
+#[cold]
+#[inline(never)]
+fn log_encode_batch_fallback(
+    reason: &'static str,
+    format: wgpu::TextureFormat,
+    in_layer: bool,
+    first: &[(wgpu::TextureFormat, wgpu::BindGroup)],
+    members: usize,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
+        let bound: Vec<wgpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
+        )
+    });
 }
 
 /// Writes the `SLOTS` dynamic uniform entries for `record` into `dst` and returns the record's

@@ -129,6 +129,10 @@ pub struct AtlasPage {
     sparse: SparsePage,
     /// Monotonic eviction generation for this page, so reusable animated slots detect resets.
     pub(super) epoch: u64,
+    /// Monotonic per-page content revision bumped on every mask write/fill reservation.
+    pub(super) content_rev: u64,
+    /// Latest `content_rev` whose pending uploads and GPU fills were all drained from this page.
+    pub(super) drained_rev: u64,
 }
 
 impl AtlasPage {
@@ -140,6 +144,8 @@ impl AtlasPage {
             shelf: Shelf::new(age),
             sparse: SparsePage::default(),
             epoch,
+            content_rev: 0,
+            drained_rev: 0,
         }
     }
 }
@@ -227,9 +233,8 @@ pub struct Atlas {
     backing: AtlasBacking,
     sparse: SparsePage,
     page0_gen: u64,
-    /// Monotonic atlas-wide page generation counter so popped and recreated overflow pages never
-    /// collide with stale reusable slot handles (`SlotEntry`).
-    next_page_gen: u64,
+    page0_rev: u64,
+    page0_drained_rev: u64,
     /// Monotonic counter incremented each time the renderer consumes dirty atlas rows
     /// (`rows_uploaded`), so double-buffered animated slots detect missed drawables per slot
     /// without horizontal shelf aliasing.
@@ -284,6 +289,31 @@ impl Atlas {
     /// other pages keep what they uploaded.
     #[doc(hidden)]
     pub fn resend_page(&mut self, page: usize) {
+        let raw_external = if page == 0 {
+            !self.data.is_empty()
+                && self.dirty.is_some_and(|(y0, y1)| {
+                    !self.shelf.non_empty()
+                        || (self.dirty_rect.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (y0, y1)).is_none()
+                            && !self.sparse.resent_by_atlas)
+                })
+        } else {
+            self.pages.get(page - 1).is_some_and(|p| {
+                !p.data.is_empty()
+                    && p.dirty.is_some_and(|(y0, y1)| {
+                        !p.shelf.non_empty()
+                            || (p.dirty_rect.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (y0, y1)).is_none()
+                                && !p.sparse.resent_by_atlas)
+                    })
+            })
+        };
+        if raw_external {
+            if page == 0 {
+                self.sparse.external_data = true;
+            } else if let Some(p) = self.pages.get_mut(page - 1) {
+                p.sparse.external_data = true;
+            }
+            self.bump_page_rev(page);
+        }
         let gpu = self.backing == AtlasBacking::Gpu;
         if page == 0 {
             self.dirty = union_rows(self.dirty, self.shelf.used_rows());
@@ -330,6 +360,7 @@ impl Atlas {
             (&mut p.dirty, &mut p.dirty_rect)
         };
         mark_dirty(dirty, dirty_rect, (x0, y0, x1, y1));
+        self.bump_page_rev(page);
     }
 
     /// Page `page`'s changed rectangle since the last upload, `(x0, y0, x1, y1)`, consuming it.
@@ -355,10 +386,15 @@ impl Atlas {
             shelf.evicted = false;
         }
         let matched = tracked.filter(|&(_, ry0, _, ry1)| (ry0, ry1) == (raw_y0, raw_y1));
-        if data_non_empty && (!shelf.non_empty() || (matched.is_none() && !resent)) {
+        let external = data_non_empty && (!shelf.non_empty() || (matched.is_none() && !resent));
+        if external {
             sparse.external_data = true;
         }
         let (y0, y1) = clamp_rows(Some((raw_y0, raw_y1)))?;
+        if external {
+            self.bump_page_rev(page);
+        }
+        self.maybe_mark_page_drained(page);
         Some(match matched {
             Some((x0, _, x1, _)) if x0 < x1 => (x0, y0, x1, y1),
             _ => (0, y0, ATLAS_SIZE, y1),
@@ -435,8 +471,9 @@ impl Atlas {
             shelf: Shelf::new(1),
             backing: AtlasBacking::Cpu,
             sparse: SparsePage::default(),
-            page0_gen: 1,
-            next_page_gen: 2,
+            page0_gen: shelf::next_page_gen(),
+            page0_rev: 0,
+            page0_drained_rev: 0,
             upload_gen: 0,
             clock: 1,
             map: GlyphMap::default(),
@@ -484,6 +521,7 @@ impl Atlas {
             mark_dirty(dirty, dirty_rect, (x0 as u32, y0, x1 as u32, y1));
             self.sync_gauge();
         }
+        self.bump_page_rev(page);
         self.rasterized += 1;
         self.touch(page as u16, w * h);
         Some(AtlasGlyph::new(page, ax, ay, w, h, left, top, false))

@@ -107,7 +107,7 @@ impl RuntimeCore {
                 if vc.backdrop_blur > 0.0 {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
                 }
-                if vc.effect.is_some() {
+                if vc.effect.is_some() || vc.web_image.is_some() {
                     traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
                 }
                 if vc.affine.is_some() {

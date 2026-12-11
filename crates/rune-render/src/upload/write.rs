@@ -762,8 +762,12 @@ impl Renderer {
         self.forget_instances();
         self.uploads.viewport.store(u64::MAX, Ordering::Relaxed);
         self.uploads.srgb = None;
+        self.uploads.atlas_page_epochs.clear();
         atlas.resend_rows();
         atlas.invalidate_outlines();
         self.layers.on_upload_loss();
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.white_uploaded = false;
+        }
     }
 }

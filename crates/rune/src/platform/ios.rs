@@ -24,6 +24,10 @@ pub(crate) mod context_menu;
 mod context_menu_tests;
 #[cfg(target_os = "ios")]
 mod display_link;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod drag_drop;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod drag_drop_tests;
 #[cfg(target_os = "ios")]
 mod driver;
 pub(crate) mod edit_actions;

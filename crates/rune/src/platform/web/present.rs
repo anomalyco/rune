@@ -43,7 +43,7 @@ impl Running {
 
     /// Executes one zero-rebuild pose-only runtime step on a web `Draw::Gpu` canvas, latching
     /// exactly one `PresentedFrame` and returning its validated [`PosePlan`].
-    pub(super) fn try_step_retained_pose_only(&mut self) -> Result<PosePlan, PoseRejectReason> {
+    pub(super) fn try_step_retained_pose_only(&mut self, now: Instant) -> Result<PosePlan, PoseRejectReason> {
         self.sync_retained_present_meta();
         let compositor_draws_own = self.app.compositor_draws_own();
         let armed_meta = self
@@ -73,9 +73,11 @@ impl Running {
         if !gpu_ok {
             return Err(PoseRejectReason::AtlasOrBindingChanged);
         }
+        let gap = now.saturating_duration_since(self.clock.last()).as_secs_f64();
+        let dt_s = crate::frame::clock::split(gap, true).total();
         self.app
             .rt_mut()
-            .step_retained_pose_only(target_size, atlas_epoch, binding_epoch)
+            .step_retained_pose_only_with_coast(dt_s, target_size, atlas_epoch, binding_epoch)
     }
 
     /// Validates and stages a [`PosePlan`] for `prepare_render`. Returns
@@ -267,12 +269,15 @@ impl Running {
         }
     }
 
-    /// Clears pending host frame correlations (for example when hiding a tab).
+    /// Clears pending host frame correlations (for example when hiding a tab) and wakes
+    /// `about_to_wait` via `Wake::SyncTimer` so raw DOM hides arm `ControlFlow::WaitUntil`
+    /// immediately without mutating app state.
     #[inline]
     pub(super) fn clear_retained_present_pending(&mut self) {
         if let Some(bridge) = self.app.rt_mut().paint.present.as_deref_mut() {
             bridge.clear_pending_confirmations();
         }
+        self.proxy.send_event(super::Wake::SyncTimer).ok();
     }
 
     /// Invalidates the lazy presenter on WebGPU device loss, WebGL2 context loss, or CPU fallback
@@ -325,7 +330,7 @@ impl Running {
             _ => (false, false),
         };
         let runtime_pose = if has_active_retained {
-            self.app.rt().can_pose_only_frame()
+            self.app.rt().can_pose_only_frame_with_touch_coast()
         } else {
             Err(PoseRejectReason::NoArmedLayer)
         };
@@ -347,7 +352,7 @@ impl Running {
         });
         if has_active_retained && decision != WebFrameDecision::PoseOnly {
             self.app.rt_mut().record_pose_gate_rejection(
-                touch == WebFrameTouch::WheelOnly,
+                touch.is_scroll_only(),
                 touch == WebFrameTouch::Full,
                 runtime_pose,
                 false,

@@ -6,7 +6,7 @@ use crate::el::layout::el_cold_setters;
 mod types;
 
 pub(crate) use types::InputModelFlags;
-pub use types::{Autofill, InputMode, InputSpec, TextGeometryLine};
+pub use types::{Autofill, EnterKeyHint, InputMode, InputSpec, TextGeometryLine};
 
 /// A text field showing `edit`; route edits back with `.on_edit(|s| &mut s.field)`.
 ///
@@ -99,6 +99,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         local_only: false,
         selection_style: None,
         input_mode: InputMode::Text,
+        enter_key_hint: None,
         autofill: None,
         substitutions_override: None,
         text_replacements: None,
@@ -314,6 +315,17 @@ impl El {
         ///     .input_mode(InputMode::Search);
         /// ```
         [input(i)] input_mode(mode: InputMode) => i.input_mode = mode;
+        /// Set the virtual keyboard Enter/Return key action hint for this [`text_input`] (HTML
+        /// `enterkeyhint`). Defaults to `None` (using `enterkeyhint="search"` when
+        /// [`InputMode::Search`] is active, and omitting the attribute otherwise).
+        ///
+        /// ```
+        /// # use rune::{EnterKeyHint, TextEdit, TextStyle, text_input};
+        /// # let edit = TextEdit::default();
+        /// let _ = text_input(&edit, TextStyle::new(14.0, 400.0))
+        ///     .enter_key_hint(EnterKeyHint::Send);
+        /// ```
+        [input(i)] enter_key_hint(hint: EnterKeyHint) => i.enter_key_hint = Some(hint);
         /// Set the browser and OS autofill hint for this [`text_input`] (HTML `autocomplete`,
         /// distinct from ARIA [`El::auto_complete`]). Defaults to `None` (no explicit hint on plain
         /// fields; `"current-password"` on [`El::secure`] fields).

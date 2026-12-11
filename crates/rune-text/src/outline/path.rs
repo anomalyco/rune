@@ -108,6 +108,9 @@ impl Paths {
     /// Steps `node`'s path once a frame; later asks in the same frame get the same path and no
     /// effects.
     pub(crate) fn step(&mut self, node: u64, frame: Frame) -> (RasterPath, Effects<PathEffect>) {
+        if frame == Frame::Resting && self.now.is_empty() && self.last.is_empty() {
+            return (RasterPath::Still, Effects::none());
+        }
         if let Some(&path) = self.now.get(&node) {
             return (path, Effects::none());
         }

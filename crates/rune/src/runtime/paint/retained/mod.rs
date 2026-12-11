@@ -26,6 +26,7 @@ pub(in crate::runtime::paint) mod keep;
 #[cfg(test)]
 mod keep_tests;
 mod pose;
+mod touch_pose;
 #[cfg(test)]
 #[cfg(not(target_arch = "wasm32"))]
 mod virtual_pose_gpu_tests;

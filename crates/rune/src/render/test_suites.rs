@@ -272,6 +272,16 @@ mod pass_suite {
         #[path = "blit_tests.rs"]
         mod tests;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "."]
+    mod split_mod {
+        use crate::render::*;
+        use rune_render::pass::blit::{BackdropCopyMode, BackdropCopyPath};
+        use rune_render::pass::*;
+        #[path = "split_tests.rs"]
+        mod tests;
+    }
 }
 
 #[path = "pipelines"]
@@ -346,6 +356,8 @@ mod upload_suite {
     use rune_render::BatchBind;
     use rune_render::upload::*;
     use rune_staging::Staging;
+    #[cfg(not(target_arch = "wasm32"))]
+    mod atlas_growth_tests;
     mod atlas_tests;
     mod block_hash_tests;
     mod image_fast_tests;

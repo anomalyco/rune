@@ -590,6 +590,7 @@ impl Renderer {
         if !self.atlas_pages.is_empty() {
             glyph_dropped_or_replaced = true;
         }
+        self.uploads.atlas_page_epochs.clear();
         self.layers.bump_all_glyph_versions(self.atlas_pages.len());
         self.rebind_all(device);
         atlas.invalidate();

@@ -27,6 +27,7 @@ pub(crate) struct PendingIsland {
     pub(super) gpu_loss_policy: crate::GpuLossPolicy,
     pub(super) font_urls: Vec<String>,
     pub(super) late_font_urls: Vec<String>,
+    pub(super) on_demand_fonts: Vec<crate::text::LazyFont>,
     pub(super) on_ready: Option<OnWindow>,
     /// `App::on_frame_encoded` of an island made from its own `App`.
     pub(super) on_frame_encoded: Option<crate::frame::encoded::OnFrameEncoded>,
@@ -91,6 +92,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let gpu_loss_policy = app.gpu_loss_policy;
     let font_urls = std::mem::take(&mut app.font_urls);
     let late_font_urls = std::mem::take(&mut app.late_font_urls);
+    let on_demand_fonts = std::mem::take(&mut app.on_demand_fonts);
     let on_ready = app.on_ready.take();
     let on_frame_encoded = app.on_frame_encoded.take();
     let on_gpu_fallback = app.on_gpu_fallback.take();
@@ -127,6 +129,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         gpu_loss_policy,
         font_urls,
         late_font_urls,
+        on_demand_fonts,
         on_ready,
         on_frame_encoded,
         on_gpu_fallback,
@@ -195,6 +198,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         gpu_loss_policy: crate::GpuLossPolicy::Recover,
         font_urls: Vec::new(),
         late_font_urls: Vec::new(),
+        on_demand_fonts: Vec::new(),
         on_ready,
         on_frame_encoded: None,
         on_gpu_fallback: None,

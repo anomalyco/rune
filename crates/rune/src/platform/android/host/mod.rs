@@ -129,6 +129,8 @@ impl ViewBridge {
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
             let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
+            let request_spell_check =
+                get_method(c"requestSpellCheck", c"(JLjava/lang/String;I)Z");
             let update_selection_ui =
                 get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
@@ -143,6 +145,9 @@ impl ViewBridge {
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
             if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
+            if !request_spell_check.is_null() {
+                super::spell_jni::set_spell_target(env, view, request_spell_check);
+            }
             super::pipeline_cache::capture_cache_dir_from_view(env, view);
             let global = new_global(env, view);
             if global.is_null() {
@@ -349,7 +354,7 @@ impl Host {
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         self.back_gesture_intercept = false;
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-        unsafe { bridge::clear_link_target(env) };
+        unsafe { clear_bound_targets(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -397,7 +402,7 @@ impl Host {
         self.surface = None;
         self.release_native_window();
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
-        unsafe { bridge::clear_link_target(env) };
+        unsafe { clear_bound_targets(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
@@ -418,6 +423,14 @@ impl Drop for Host {
         self.stack.shutdown();
         self.surface = None;
         self.release_native_window();
+    }
+}
+
+pub(super) unsafe fn clear_bound_targets(env: *mut JNIEnv) {
+    // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+    unsafe {
+        bridge::clear_link_target(env);
+        super::spell_jni::clear_spell_target(env);
     }
 }
 

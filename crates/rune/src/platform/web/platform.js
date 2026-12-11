@@ -449,6 +449,19 @@ export function writeClipboardImage(extract, checkOutcome, maxBytes) {
 }
 
 const MAX_IMAGE_PIXELS = 64 * 1024 * 1024;
+const MAX_TRANSCODE_PIXELS = 4_000_000;
+
+function fitTranscodeSize(w, h, maxPixels = MAX_TRANSCODE_PIXELS) {
+    if (w * h <= maxPixels) return [w, h];
+    const scale = Math.sqrt(maxPixels / (w * h));
+    let tw = Math.max(1, Math.floor(w * scale));
+    let th = Math.max(1, Math.floor(h * scale));
+    if (tw * th > maxPixels) {
+        if (tw >= th) tw = Math.max(1, Math.floor(maxPixels / th));
+        else th = Math.max(1, Math.floor(maxPixels / tw));
+    }
+    return [tw, th];
+}
 
 function isRasterImageType(type) {
     if (typeof type !== 'string') return false;
@@ -457,7 +470,8 @@ function isRasterImageType(type) {
 }
 
 // Decodes a non-PNG raster image blob (JPEG, WebP, GIF, AVIF, BMP, etc.) via `createImageBitmap`
-// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes.
+// and re-encodes it as PNG bytes within `MAX_IMAGE_PIXELS` and `max` bytes, proportionally scaling
+// images above `MAX_TRANSCODE_PIXELS` and retrying once at 0.5x if the PNG still exceeds `max`.
 async function transcodeImageToPng(blob, max) {
     if (typeof globalThis.createImageBitmap !== 'function') return undefined;
     let bitmap;
@@ -466,39 +480,62 @@ async function transcodeImageToPng(blob, max) {
     } catch {
         return undefined;
     }
+    let canvas;
     try {
         const w = bitmap.width | 0, h = bitmap.height | 0;
         if (w <= 0 || h <= 0 || w * h > MAX_IMAGE_PIXELS) return undefined;
-        let canvas, ctx;
-        if (typeof globalThis.OffscreenCanvas === 'function') {
-            canvas = new globalThis.OffscreenCanvas(w, h);
-            ctx = canvas.getContext('2d');
-        } else if (typeof globalThis.document?.createElement === 'function') {
-            canvas = globalThis.document.createElement('canvas');
-            canvas.width = w;
-            canvas.height = h;
-            ctx = canvas.getContext('2d');
-        }
-        if (!ctx) return undefined;
-        ctx.drawImage(bitmap, 0, 0);
-        if (typeof canvas.convertToBlob === 'function') {
-            const out = await canvas.convertToBlob({ type: 'image/png' });
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof canvas.toBlob === 'function') {
-            const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
-            return out && out.size > 0 && out.size <= max ? new Uint8Array(await out.arrayBuffer()) : undefined;
-        }
-        if (typeof ctx.getImageData === 'function') {
-            const data = ctx.getImageData(0, 0, w, h)?.data;
-            if (!data) return undefined;
-            const res = await encodePngAsync(w, h, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
-            return res?.png;
-        }
-        return undefined;
+        const [tw, th] = fitTranscodeSize(w, h);
+        const encode = async (ew, eh) => {
+            if (!canvas) {
+                if (typeof globalThis.OffscreenCanvas === 'function') {
+                    canvas = new globalThis.OffscreenCanvas(ew, eh);
+                } else if (typeof globalThis.document?.createElement === 'function') {
+                    canvas = globalThis.document.createElement('canvas');
+                    canvas.width = ew;
+                    canvas.height = eh;
+                }
+            } else {
+                canvas.width = ew;
+                canvas.height = eh;
+            }
+            const ctx = canvas?.getContext('2d');
+            if (!ctx) return { done: true, bytes: undefined };
+            ctx.drawImage(bitmap, 0, 0, ew, eh);
+            if (typeof canvas.convertToBlob === 'function') {
+                const out = await canvas.convertToBlob({ type: 'image/png' });
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof canvas.toBlob === 'function') {
+                const out = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+                if (!out || out.size <= 0) return { done: true, bytes: undefined };
+                return out.size <= max
+                    ? { done: true, bytes: new Uint8Array(await out.arrayBuffer()) }
+                    : { done: false, bytes: undefined };
+            }
+            if (typeof ctx.getImageData === 'function') {
+                const data = ctx.getImageData(0, 0, ew, eh)?.data;
+                if (!data) return { done: true, bytes: undefined };
+                const res = await encodePngAsync(ew, eh, new Uint8Array(data.buffer, data.byteOffset, data.byteLength), false, max);
+                if (res?.png) return { done: true, bytes: res.png };
+                return res?.code === 'too_large'
+                    ? { done: false, bytes: undefined }
+                    : { done: true, bytes: undefined };
+            }
+            return { done: true, bytes: undefined };
+        };
+        const first = await encode(tw, th);
+        if (first.done) return first.bytes;
+        const rw = Math.max(1, Math.floor(tw * 0.5));
+        const rh = Math.max(1, Math.floor(th * 0.5));
+        if (rw === tw && rh === th) return undefined;
+        return (await encode(rw, rh)).bytes;
     } catch {
         return undefined;
     } finally {
+        if (canvas) { try { canvas.width = 0; canvas.height = 0; } catch {} }
         bitmap.close?.();
     }
 }

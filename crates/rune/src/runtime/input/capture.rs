@@ -417,6 +417,21 @@ impl PointerState {
         self.press.is_held() || self.secondary.is_captured() || self.tint.path().is_some() || self.app_drag.owns_active() || self.long_press.has_active_drag() || self.gesture_arena.has_mouse_contact()
     }
 
+    /// Whether pointer capture is held by anything other than a scroll-cancelled touch press
+    /// (which remains in `Press::Held` with `Hit::Cancelled` solely until finger lift).
+    #[inline]
+    pub(in crate::runtime) fn has_non_pan_capture(&self) -> bool {
+        let press_active = self.press.held().is_some_and(|h| {
+            !(h.touch && h.hit == Hit::Cancelled && h.drag_handler.is_none() && h.drag_out.is_none())
+        });
+        press_active
+            || self.secondary.is_captured()
+            || self.tint.path().is_some()
+            || self.app_drag.owns_active()
+            || self.long_press.has_active_drag()
+            || self.gesture_arena.has_mouse_contact()
+    }
+
     #[inline]
     pub(in crate::runtime) fn captured_path(&self) -> Option<&str> {
         self.press

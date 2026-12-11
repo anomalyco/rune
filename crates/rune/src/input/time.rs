@@ -92,8 +92,9 @@ pub(crate) fn arrived(event: &winit::event::WindowEvent) -> Option<Scope> {
     if let Some(given) = person_input(event) {
         crate::marks::first_input(given);
     }
-    LAST.with(|c| c.set(Some(crate::time::now())));
-    Some(scope(Some(native(kind).unwrap_or_else(crate::time::now))))
+    let now = crate::time::now();
+    LAST.with(|c| c.set(Some(now)));
+    Some(scope(Some(native(kind).unwrap_or(now))))
 }
 
 /// The kind of input a person gave, for the startup spans' `startup.input.first`: a key or button
