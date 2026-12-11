@@ -223,14 +223,15 @@ impl DescriptorCommit {
 }
 
 impl Target {
-    /// Resets cached identity, render-reuse, and page bindings before recycling this physical
-    /// target into `spare` or `recycled`.
+    /// Resets cached identity, render-reuse, blur scratch, and page bindings before recycling
+    /// this physical target into `spare` or `recycled`.
     #[inline]
     pub fn recycle(&mut self) {
         self.cache = None;
         self.cached_images.clear();
         self.invalidate_render_reuse();
         self.clear_page_bindings();
+        self.blur = None;
         if self.composite_globals.take().is_some() {
             self.composite_globals_state = CompositeGlobalsState::Stale;
         }

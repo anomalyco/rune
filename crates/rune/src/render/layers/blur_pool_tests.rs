@@ -12,6 +12,15 @@ fn blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4]) -> Vec<Instance> 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn cached_blurred_tile(bounds: [f32; 4], sigma: f32, color: [f32; 4], node: u64, sig: u64) -> Vec<Instance> {
+    let mut open = Instance::begin_layer(bounds, NO_CLIP, LayerSpec { blur: sigma, ..Default::default() });
+    open.params[3] = 1.0;
+    open.radii = crate::render::pack_u64_f32(node);
+    open.uv = crate::render::pack_u64_f32(sig);
+    vec![open, super::tests::rect(bounds, color), Instance::end_layer()]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_parity() {
     use super::tests::pixels;
@@ -84,9 +93,10 @@ fn shared_blur_scratch_pool_reuses_one_scratch_across_many_blurs_with_pixel_pari
     assert_eq!(renderer.layers.blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
 
-    // Clearing the scene drops the shared blur scratch pool completely.
+    // Clearing the scene drops the shared blur scratch pool and all target blur pool bindings.
     renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
     assert!(renderer.layers.blur_pool.is_empty());
+    assert!(!renderer.layers.has_blur_pool_bindings());
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 0);
 }
 
@@ -292,4 +302,81 @@ fn explicit_el_blur_is_never_dropped_during_transition_blur_burst() {
     assert_eq!(renderer.layer_stats().targets, EXPLICIT + cap);
     assert_eq!(renderer.layers.blur_pool.allocations(), 1);
     assert_eq!(renderer.gpu_resource_usage().count(GpuResourceKind::LayerBlurScratch), 1);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parked_retained_and_give_back_targets_hold_zero_stale_blur_bind_groups() {
+    let Some(gpu) = Gpu::test_headless_or_noop() else { return };
+    let viewport = (128u32, 128u32);
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::TextSystem::default().atlas;
+    let images = ImageAtlas::default();
+    let bounds = [16.0, 16.0, 48.0, 48.0];
+    let color = [0.2, 0.6, 0.9, 1.0];
+
+    // 1. Parking an uncached Reduced-blur target drops its blur scratch and pool bind groups.
+    let uncached = blurred_tile(bounds, 6.0, color);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &uncached, viewport);
+    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
+    assert!(renderer.layers.has_blur_pool_bindings());
+
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
+    assert!(renderer.spare_layers() >= 1, "cleared uncached target should park in spare");
+    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(
+        !renderer.layers.has_blur_pool_bindings(),
+        "parked spare targets must hold zero stale blur pool bind groups",
+    );
+    assert!(renderer.layers.spare.iter().all(|t| t.blur.is_none()));
+
+    // 2. Hiding a cached Reduced-blur target moves it to `retained` and clears its pool bind groups.
+    let cached_v1 = cached_blurred_tile(bounds, 6.0, color, 42, 1);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v1, viewport);
+    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
+    assert!(renderer.layers.has_blur_pool_bindings());
+
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &[], viewport);
+    assert_eq!(renderer.layers.retained.len(), 1);
+    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(
+        !renderer.layers.has_blur_pool_bindings(),
+        "retained targets must hold zero stale blur pool bind groups after pool release",
+    );
+
+    // 3. `give_back(true)` after a fresh cache render keeps the cache target but drops blur
+    //    scratch and pool bind groups so released scratch textures are never pinned in VRAM.
+    let cached_v2 = cached_blurred_tile(bounds, 6.0, color, 42, 2);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v2, viewport);
+    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
+    assert!(renderer.layers.has_blur_pool_bindings());
+
+    renderer.give_back(true, &mut atlas.resident_caches, &images);
+    assert_eq!(
+        renderer.layers.targets[0].as_ref().and_then(|t| t.cache),
+        Some((42, 2)),
+        "active non-image cache target survives give_back(true)",
+    );
+    assert!(
+        renderer.layers.targets[0].as_ref().unwrap().blur.is_none(),
+        "give_back(true) must clear blur scratch on surviving newly rendered cache targets",
+    );
+    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(
+        !renderer.layers.has_blur_pool_bindings(),
+        "give_back(true) must leave zero blur pool bind groups",
+    );
+
+    // 4. Waking and calling `drop_layer_blur()` also releases pool textures and all bind groups.
+    let cached_v3 = cached_blurred_tile(bounds, 6.0, color, 42, 3);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &cached_v3, viewport);
+    assert_eq!(renderer.layers.blur_pool.allocations(), 2);
+    assert!(renderer.layers.has_blur_pool_bindings());
+
+    renderer.drop_layer_blur();
+    assert!(renderer.layers.blur_pool.is_empty());
+    assert!(
+        !renderer.layers.has_blur_pool_bindings(),
+        "drop_layer_blur must leave zero blur pool bind groups",
+    );
 }

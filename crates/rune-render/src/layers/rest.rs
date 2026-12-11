@@ -48,7 +48,7 @@ impl Layers {
         self.tiled.clear();
         self.scroll_fade_blur.release_targets();
         self.drop_shadow.release_targets();
-        self.blur_pool.release();
+        self.release_blur_pool();
         self.spare.clear();
         self.slabs.clear();
         self.hazards.clear();
@@ -102,7 +102,7 @@ impl Renderer {
             self.layers.tiled.clear();
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
-            self.layers.blur_pool.release();
+            self.layers.release_blur_pool();
             self.layers.spare.clear();
             self.layers.slabs.clear();
         }
@@ -125,7 +125,7 @@ impl Renderer {
     /// Drops the layer blur's pipelines and every target's blur scratch (`breaker`).
     pub fn drop_layer_blur(&mut self) {
         self.layers.blur = None;
-        self.layers.blur_pool.release();
+        self.layers.release_blur_pool();
         for t in self.layers.targets.iter_mut().flatten().chain(&mut self.layers.retained).chain(&mut self.layers.spare) { t.blur = None; }
     }
 
@@ -149,7 +149,7 @@ impl Renderer {
         self.layers.blend_pipelines.clear();
         self.layers.additive = None;
         self.layers.blur = None;
-        self.layers.blur_pool.release();
+        self.layers.release_blur_pool();
         self.layers.element_shaders = None;
         self.element_shader_worker.cancel_pending();
         self.layers.mask = None;
@@ -371,19 +371,21 @@ impl Renderer {
             for slot in &mut self.layers.targets {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
                     *slot = None;
-                } else if let Some(t) = slot.as_mut()
-                    && !t.cached_images.is_empty()
-                {
-                    if let Some((node, _)) = t.cache.take() {
-                        resident.remove(&node);
+                } else if let Some(t) = slot.as_mut() {
+                    if !t.cached_images.is_empty() {
+                        if let Some((node, _)) = t.cache.take() {
+                            resident.remove(&node);
+                        }
+                        *slot = None;
+                    } else {
+                        t.blur = None;
                     }
-                    *slot = None;
                 }
             }
             let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
-            self.layers.blur_pool.release();
+            self.layers.release_blur_pool();
             self.clear_images();
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
@@ -398,7 +400,7 @@ impl Renderer {
         self.trim_layer_slabs();
         self.drop_cached_hit_scratches();
         if !self.layers.has_active_render_blur() {
-            self.layers.blur_pool.release();
+            self.layers.release_blur_pool();
         }
         self.layers.forget_descriptors();
         // The backdrop copies and the blur pyramid: out of sight, or when the last frame read
@@ -509,7 +511,7 @@ impl Renderer {
         }
         self.drop_cached_hit_scratches();
         if !self.layers.has_active_render_blur() {
-            self.layers.blur_pool.release();
+            self.layers.release_blur_pool();
         }
         let bpp = self.layer_format().block_copy_size(None).map_or(4, u64::from);
         self.layers.trim_spare_aged(stamp, SPARE_TRIM_GRACE_FRAMES, WARM_SPARE_TARGETS, warm_spare_bytes(bpp));

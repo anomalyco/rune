@@ -223,14 +223,21 @@ impl Scene {
         if fx_bits_eq(&at0, &trans_fx) {
             return Some(PresenceSlot::LandedTransition);
         }
-        // A settled entrance whose transient blur was capped at mount time still compacts back to
-        // `LandedTransition` so bulk arrivals leak zero `PresenceSlab` entries after landing.
+        // A settled entrance whose mount-time opacity (under a fading ancestor) and/or transient
+        // blur (under the blur cap or reduced-motion `FadeIn`) were suppressed still compacts back
+        // to `LandedTransition` so settled nodes leak zero `PresenceSlab` entries.
+        let mut suppressed = trans_fx;
+        let mut changed = false;
+        if at0[0] == 1.0 && trans_fx[0] < 1.0 {
+            suppressed[0] = 1.0;
+            changed = true;
+        }
         if at0[6] == 0.0 && trans_fx[6] > 0.0 {
-            let mut no_blur = trans_fx;
-            no_blur[6] = 0.0;
-            if fx_bits_eq(&at0, &no_blur) {
-                return Some(PresenceSlot::LandedTransition);
-            }
+            suppressed[6] = 0.0;
+            changed = true;
+        }
+        if changed && fx_bits_eq(&at0, &suppressed) {
+            return Some(PresenceSlot::LandedTransition);
         }
         None
     }

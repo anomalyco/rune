@@ -18,6 +18,17 @@ impl Scene {
         self.presences.active_blurs()
     }
 
+    /// Whether a presence transition (or `slot` transitioning in place) may carry a Gaussian blur
+    /// without exceeding [`Self::MAX_CONCURRENT_PRESENCE_BLURS`].
+    #[inline]
+    pub(super) fn can_admit_presence_blur(&self, slot: Option<usize>) -> bool {
+        let other_blurs = self
+            .presences
+            .active_blurs()
+            .saturating_sub(usize::from(slot.is_some_and(|i| self.presence_has_active_blur(i))));
+        other_blurs < Self::MAX_CONCURRENT_PRESENCE_BLURS
+    }
+
     /// A keyed node appears. On `Mount::Animated` it enters with its transition's insertion
     /// effect; on `Mount::Initial` (or under an entering ancestor when it uses only the plain
     /// default fade, or under an exiting ancestor) it rides without playing its own entrance.
@@ -147,7 +158,7 @@ impl Scene {
         if mount == Mount::Animated
             && !rides_parent
             && ins.blur > 0.0
-            && self.presences.active_blurs() >= Self::MAX_CONCURRENT_PRESENCE_BLURS
+            && !self.can_admit_presence_blur(None)
         {
             ins.blur = 0.0;
         }
@@ -373,11 +384,7 @@ impl Scene {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
         let mut rem = self.node_transition(i).removal.kit_rules(true);
-        let other_blurs = self
-            .presences
-            .active_blurs()
-            .saturating_sub(usize::from(self.presence_has_active_blur(i)));
-        if rem.blur > 0.0 && other_blurs >= Self::MAX_CONCURRENT_PRESENCE_BLURS {
+        if rem.blur > 0.0 && !self.can_admit_presence_blur(Some(i)) {
             rem.blur = 0.0;
         }
         let extra_delay = if self.presence_entering(i) || !delay.is_finite() {
@@ -460,11 +467,7 @@ impl Scene {
         let p = self.presence_now(i);
         let p_fx = self.presence_opacity_now(i, p);
         let mut ins = self.node_transition(i).insertion.kit_rules(false);
-        let other_blurs = self
-            .presences
-            .active_blurs()
-            .saturating_sub(usize::from(self.presence_has_active_blur(i)));
-        if ins.blur > 0.0 && other_blurs >= Self::MAX_CONCURRENT_PRESENCE_BLURS {
+        if ins.blur > 0.0 && !self.can_admit_presence_blur(Some(i)) {
             ins.blur = 0.0;
         }
         let mut entrance = self.enter_anim(i);

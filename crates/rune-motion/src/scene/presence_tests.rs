@@ -404,3 +404,142 @@ fn presence_blur_budget_tracks_land_now_and_unmount_accurately() {
     assert_eq!(scene.presented(c).unwrap().blur, 0.0);
     assert_eq!(scene.phase(c), Some(Phase::Present));
 }
+
+#[test]
+fn reduced_motion_match_geometry_fade_in_respects_presence_blur_cap() {
+    let mut scene = Scene::new();
+    let cap = Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+    let tr = Transition::opacity().combined(Transition::blur(2.0));
+    let travel = LayoutAnim::new(Spring::snappy(0.25, 0.0));
+
+    // Fill the concurrent blur budget with `cap` active blurred entrances.
+    for i in 0..cap as u64 {
+        scene.insert(
+            NodeId(1 + i),
+            spec(i as f32 * 24.0, 0.0, 20.0, 20.0).transition(tr),
+            Mount::Animated,
+        );
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+
+    // Under Reduce Motion, matched geometry routes `to` through `FadeIn`. Its blur must be
+    // stripped so `active_presence_blurs` never exceeds `MAX_CONCURRENT_PRESENCE_BLURS`.
+    scene.set_reduced_motion(true);
+    for i in 0..12u64 {
+        let from = NodeId(100 + i * 2);
+        let to = NodeId(101 + i * 2);
+        scene.insert(from, spec(0.0, 40.0, 32.0, 20.0).transition(tr), Mount::Initial);
+        scene.insert(to, spec(80.0, 40.0, 32.0, 20.0).transition(tr), Mount::Initial);
+        scene.match_geometry(from, to, travel);
+        assert!(
+            scene.active_presence_blurs() <= cap,
+            "pair {i}: reduced-motion match_geometry exceeded blur cap ({} > {cap})",
+            scene.active_presence_blurs(),
+        );
+        assert_eq!(scene.phase(to), Some(Phase::Entering));
+        assert!(
+            !scene.presence_has_active_blur(scene.slot(to).unwrap()),
+            "pair {i}: reduced-motion FadeIn must strip transient blur",
+        );
+    }
+
+    scene.frame_at(0.05);
+    assert!(scene.active_presence_blurs() <= cap);
+    for i in 0..12u64 {
+        let to = NodeId(101 + i * 2);
+        assert_eq!(scene.presented(to).unwrap().blur, 0.0);
+    }
+
+    // Settling clears all active blurs and compacts all landed FadeIn nodes back out of the slab.
+    scene.frame_at(6.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(scene.presences.live_len(), 0);
+
+    // Also verify a standalone reduced-motion matched geometry with an empty blur budget strips
+    // blur on `to` rather than counting a phantom blur in `active_presence_blurs`.
+    let from = NodeId(500);
+    let to = NodeId(501);
+    scene.insert(from, spec(0.0, 0.0, 24.0, 24.0), Mount::Initial);
+    scene.insert(to, spec(40.0, 0.0, 24.0, 24.0).transition(tr), Mount::Initial);
+    scene.match_geometry(from, to, travel);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert!(!scene.presence_has_active_blur(scene.slot(to).unwrap()));
+    scene.frame_at(10.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(scene.presences.live_len(), 0);
+}
+
+#[test]
+fn scaled_child_under_fading_ancestor_compacts_presence_slab_after_landing() {
+    let mut scene = Scene::new();
+    let cap = Scene::MAX_CONCURRENT_PRESENCE_BLURS;
+    scene.insert(NodeId(999), spec(0.0, 0.0, 1.0, 1.0), Mount::Initial);
+    scene.frame_at(0.0);
+
+    // 1. Single suppressed lane (opacity): scaled+fading child under fading ancestor.
+    let parent = NodeId(1);
+    let child = NodeId(2);
+    scene.insert(parent, spec(0.0, 0.0, 200.0, 200.0), Mount::Animated);
+    scene.insert(
+        child,
+        spec(20.0, 20.0, 80.0, 80.0)
+            .parent(parent)
+            .transition(Transition::scale(0.96).combined(Transition::opacity())),
+        Mount::Animated,
+    );
+    scene.frame_at(0.0);
+    assert_eq!(scene.phase(child), Some(Phase::Entering));
+    assert_eq!(scene.presented(child).unwrap().opacity, 1.0);
+    assert!((scene.presented(child).unwrap().transform.scale.x - 0.96).abs() < 1e-4);
+
+    scene.frame_at(4.0);
+    assert_eq!(scene.phase(parent), Some(Phase::Present));
+    assert_eq!(scene.phase(child), Some(Phase::Present));
+    assert_eq!(
+        scene.nodes[scene.slot(child).unwrap()].presence,
+        PresenceSlot::LandedTransition,
+        "settled scaled child with suppressed opacity must compact to LandedTransition",
+    );
+    assert_eq!(scene.presences.live_len(), 0, "no PresenceSlab entry may leak after landing");
+
+    // 2. Two suppressed lanes (opacity + blur): scaled+fading+blurred child under fading ancestor
+    //    while the concurrent blur budget is already full.
+    let blur_tr = Transition::opacity().combined(Transition::blur(2.0));
+    for i in 0..cap as u64 {
+        scene.insert(
+            NodeId(10 + i),
+            spec(i as f32 * 16.0, 220.0, 14.0, 14.0).transition(blur_tr),
+            Mount::Animated,
+        );
+    }
+    assert_eq!(scene.active_presence_blurs(), cap);
+
+    let parent2 = NodeId(100);
+    let child2 = NodeId(101);
+    scene.insert(parent2, spec(0.0, 0.0, 200.0, 200.0), Mount::Animated);
+    scene.insert(
+        child2,
+        spec(20.0, 20.0, 80.0, 80.0).parent(parent2).transition(
+            Transition::scale(0.96)
+                .combined(Transition::opacity())
+                .combined(Transition::blur(2.0)),
+        ),
+        Mount::Animated,
+    );
+    assert_eq!(scene.active_presence_blurs(), cap);
+    scene.frame_at(4.0);
+    let c2 = scene.presented(child2).unwrap();
+    assert_eq!(c2.phase, Phase::Entering);
+    assert_eq!(c2.opacity, 1.0);
+    assert_eq!(c2.blur, 0.0);
+    assert!((c2.transform.scale.x - 0.96).abs() < 1e-4);
+
+    scene.frame_at(10.0);
+    assert_eq!(scene.active_presence_blurs(), 0);
+    assert_eq!(
+        scene.nodes[scene.slot(child2).unwrap()].presence,
+        PresenceSlot::LandedTransition,
+        "settled child with both opacity and blur suppressed must compact to LandedTransition",
+    );
+    assert_eq!(scene.presences.live_len(), 0, "two-lane suppressed child must not leak a slab entry");
+}

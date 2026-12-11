@@ -72,7 +72,7 @@ impl Renderer {
             // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
-            self.layers.blur_pool.release();
+            self.layers.release_blur_pool();
             self.layers.trim_retained(0);
         } else {
             let mut tiled_plan = self.plan_tiled_layers(isolate, max_dim, bpp);
@@ -103,7 +103,7 @@ impl Renderer {
                     && matches!(self.layers.planner.dispositions.get(i), Some(Disposition::Render { .. }))
             });
             if !has_render_blur {
-                self.layers.blur_pool.release();
+                self.layers.release_blur_pool();
             }
             self.commit(device);
             self.update_layer_render_reuse(instances, &staging);
@@ -334,8 +334,11 @@ impl Renderer {
         }
         if let Some((primary_need, primary_cap)) = blur_primary {
             let pipeline = self.layers.blur.as_ref().expect("prepared layer blur");
-            let allocs = self.layers.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
+            let (allocs, invalidated) = self.layers.blur_pool.prepare(device, pipeline, primary_need, primary_cap, blur_work);
             self.layers.allocations += u64::from(allocs);
+            if invalidated {
+                self.layers.clear_stale_blur_pool_bindings();
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             self.layers.watch_peak();
         }

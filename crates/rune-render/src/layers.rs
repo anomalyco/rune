@@ -187,6 +187,46 @@ impl Layers {
         })
     }
 
+    /// Clears cached `ScratchPool` bind groups on every live, retained, and spare target so
+    /// released pool textures are never pinned in VRAM.
+    pub fn clear_blur_pool_bindings(&mut self) {
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some(blur) = t.blur.as_mut() {
+                blur.clear_pool_bindings();
+            }
+        }
+    }
+
+    /// Clears any cached `ScratchPool` bind groups whose generation no longer matches
+    /// `self.blur_pool` across live, retained, and spare targets.
+    pub fn clear_stale_blur_pool_bindings(&mut self) {
+        let pool = &self.blur_pool;
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some(blur) = t.blur.as_mut() {
+                blur.clear_stale_pool_bindings(pool);
+            }
+        }
+    }
+
+    /// Drops shared blur scratch textures and clears every target's cached blur pool bind groups
+    /// across live slots, `retained`, and `spare`.
+    pub fn release_blur_pool(&mut self) {
+        self.blur_pool.release();
+        self.clear_blur_pool_bindings();
+    }
+
+    /// Test-only: whether any live, retained, or spare target currently holds a `ScratchPool`
+    /// bind group.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_blur_pool_bindings(&self) -> bool {
+        self.targets
+            .iter()
+            .flatten()
+            .chain(&self.retained)
+            .chain(&self.spare)
+            .any(|t| t.blur.as_ref().is_some_and(layer_blur::Scratch::has_pool_bindings))
+    }
+
     /// Test-only: notes the peak of the bytes this frame holds live, targets and blur scratches
     /// alike, so a test can pin it against the peak dev held.
     #[cfg(any(test, feature = "test-hooks"))]

@@ -151,7 +151,7 @@ pub(super) enum Event {
     /// The app started it fully present from somewhere else (a launch, matched geometry).
     Appear,
     /// The app made it enter in place from the look it already has (Reduce Motion's fade).
-    FadeIn { entrance: Anim, fx_entrance: Option<Anim> },
+    FadeIn { entrance: Anim, fx_entrance: Option<Anim>, allow_blur: bool },
     /// The app removed it at spatial presence `p` and effects presence `p_fx`, leaving with `rem`.
     Exit { p: f32, p_fx: f32, rem: Effect, exit: Anim, fx_exit: Option<Anim> },
     /// All active presence tracks reached their target: an entrance has arrived, an exit is over.
@@ -300,8 +300,12 @@ pub(super) fn step(state: &mut Presence, generation: &mut u32, event: Event) -> 
             *state = Present { at0: FX_ID, at1 };
             acts.extend([Act::Land(1.0), Act::LandFxIfTracked(1.0)]);
         }
-        Event::FadeIn { entrance, fx_entrance } => {
-            let (at0, at1) = state.looks();
+        Event::FadeIn { entrance, fx_entrance, allow_blur } => {
+            let (mut at0, mut at1) = state.looks();
+            if !allow_blur {
+                at0[6] = 0.0;
+                at1[6] = 0.0;
+            }
             *state = Entering { at0, at1 };
             acts.extend([Act::Land(0.0), Act::Run { target: 1.0, anim: entrance }]);
             if let Some(fx) = fx_entrance {
