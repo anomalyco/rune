@@ -531,6 +531,7 @@ impl RuntimeCore {
         self.tree.has_paint_order = (bits & F_PAINT_ORDER) != 0;
         self.tree.has_above = (bits & F_ABOVE) != 0;
         self.tree.has_portal = !self.tree.input_indices.portal_roots.is_empty();
+        self.tree.has_fade_stops = fade_stops.is_some();
         self.tree.fade_stops = fade_stops.unwrap_or([0.0; 2]);
         (bits & F_LOOP) != 0
     }

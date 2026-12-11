@@ -130,13 +130,22 @@ impl tracks::MotionState {
                 .and_then(|p| built.get(&tree.nodes[p].id).copied())
                 .and_then(|k| paint.inh_scratch.get(k))
                 .copied();
-            let from_seen = self.flight_clips.drawn(from).unwrap_or_else(|| {
-                if self.launches.flying(from) {
+            let (from_seen, from_clip_stops) = self.flight_clips.drawn_with_stops(from).unwrap_or_else(|| {
+                let seen = if self.launches.flying(from) {
                     flight_clip::Seen::UNCLIPPED
                 } else {
                     flight_clip::seen_of(from_parent_built, paint, scale)
-                }
+                };
+                (seen, None)
             });
+            let from_stops = if flight_clip::has_stop_fade(from_seen.fade) {
+                tree.has_fade_stops
+                    .then_some(tree.fade_stops)
+                    .or(from_clip_stops)
+                    .or_else(|| self.flight_clips.fade_stops())
+            } else {
+                None
+            };
             let row = built.get(&from).and_then(|&k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim: Anim = nodes[i]
                 .matched_motion
@@ -232,7 +241,7 @@ impl tracks::MotionState {
             let unclipped = tx.cold().is_some_and(|cold| cold.unclipped_flights) && !in_place;
             self.launches.unclip(to, unclipped);
             if !in_place && !unclipped {
-                self.flight_clips.set(to, from_seen);
+                self.flight_clips.set(to, from_seen, from_stops);
             } else {
                 self.flight_clips.remove(to);
             }

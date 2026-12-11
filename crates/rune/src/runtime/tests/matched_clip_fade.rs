@@ -1,6 +1,6 @@
 use super::*;
-use crate::render::{Instance, KIND_RECT, unpack_fade};
-use crate::{Color, ScrollSpec};
+use crate::render::{Instance, KIND_RECT, cpu_boot, unpack_fade};
+use crate::{Color, ScrollFade, ScrollSpec};
 
 const PIC_COLOR: Color = Color { r: 0.9, g: 0.2, b: 0.4, a: 1.0 };
 
@@ -480,4 +480,166 @@ fn same_viewport_invariance_opt_outs_reduce_motion_and_turned_parent() {
         }
     }
     assert_eq!(pic_instance(&rt_lin).fade, rest_lin.fade);
+}
+
+#[test]
+fn flight_from_unmounting_explicit_stop_viewport_preserves_stop_curve_on_frame_1_and_releases_on_land() {
+    const STOPS: &[(f32, f32)] = &[(0.25, 0.0), (0.5, 0.05), (0.75, 0.95)];
+    const STOP_PIC_COLOR: Color = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+
+    struct StopUnmountApp {
+        in_viewport: bool,
+        rematch_open: bool,
+    }
+
+    fn view(s: &StopUnmountApp, _: &mut Cx<StopUnmountApp>) -> El {
+        let mut root = el().key("root").size(400.0, 300.0);
+        if s.in_viewport {
+            let content = col()
+                .key("stop-content")
+                .w_full()
+                .child(el().w_full().h(100.0))
+                .child(
+                    el().key("pic-src")
+                        .matched("stop-pic")
+                        .size(280.0, 120.0)
+                        .fill(STOP_PIC_COLOR),
+                )
+                .child(el().w_full().h(300.0));
+            let vp = col()
+                .key("stop-vp")
+                .absolute(60.0, 60.0)
+                .size(280.0, 200.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .scroll_fade(ScrollFade::feather(40.0).stops(STOPS))
+                .child(content);
+            root = root.child(vp);
+        } else {
+            let (key, x, y, w, h) = if s.rematch_open {
+                ("pic-open-2", 20.0, 10.0, 360.0, 280.0)
+            } else {
+                ("pic-open", 0.0, 0.0, 400.0, 300.0)
+            };
+            root = root.child(
+                el().key(key)
+                    .matched("stop-pic")
+                    .absolute(x, y)
+                    .size(w, h)
+                    .fill(STOP_PIC_COLOR),
+            );
+        }
+        root
+    }
+
+    let red_rect = |rt: &Runtime<StopUnmountApp>| -> Instance {
+        *rt.instances
+            .iter()
+            .find(|q| q.params[1] == KIND_RECT && approx_color(q, STOP_PIC_COLOR))
+            .expect("matched stop-faded rect emitted")
+    };
+
+    let render_red_at = |rt: &Runtime<StopUnmountApp>, stops: [f32; 2], y: usize| -> u8 {
+        let mut pixels = vec![0u8; 400 * 300 * 4];
+        let scene = cpu_boot::Scene::new(
+            &rt.instances,
+            &rt.text.atlas,
+            &rt.images,
+            (400, 300),
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .fade_stops(stops);
+        let mut target = cpu_boot::Target::new(&mut pixels, 400, 300);
+        cpu_boot::paint(&scene, &mut target, 1).expect("CPU painter renders flight scene");
+        pixels[(y * 400 + 200) * 4 + 2]
+    };
+
+    let mut rt = Runtime::new(
+        StopUnmountApp { in_viewport: true, rematch_open: false },
+        view,
+        (400.0, 300.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_srgb_blend(true);
+    rt.frame(0.0);
+    rt.update(|_, tx| {
+        tx.instant();
+        tx.scroll_to("stop-vp", 0.0, 110.0);
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(0.5);
+
+    let rest_stops = rt.fade_stops();
+    assert_ne!(rest_stops, [0.0, 0.0], "resting explicit-stop viewport must populate fade_stops");
+    let rest_inst = red_rect(&rt);
+    assert_ne!(
+        rest_inst.fade[2] & (0x80 << 8),
+        0,
+        "resting top edge must carry explicit-stop bit",
+    );
+
+    // Unmount the source explicit-stop viewport on the same commit that starts the flight.
+    rt.update(|s, _| s.in_viewport = false);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.motion.flying.is_empty(), "opening flight must be airborne on frame 1");
+    assert_eq!(
+        rt.core().tree.fade_stops,
+        [0.0, 0.0],
+        "source viewport unmounted so tree-derived fade_stops reset",
+    );
+    assert_eq!(
+        rt.fade_stops(),
+        rest_stops,
+        "active flight must keep explicit-stop ramp curve alive after source viewport unmounts",
+    );
+
+    let first = red_rect(&rt);
+    assert_ne!(
+        first.fade[2] & (0x80 << 8),
+        0,
+        "frame 1 top edge must keep explicit-stop bit",
+    );
+    let (first_w, first_off) = unpack_fade(first.fade);
+    assert!(first_w[1] >= 34.0, "frame 1 top fade width {} < 34 pt", first_w[1]);
+    assert!(first_off[1] <= 0.02, "frame 1 top fade offset {} > 0.02", first_off[1]);
+
+    // Verify CPU rasterized pixels on frame 1 follow the exact explicit stop curve rather than a
+    // reset [0.0, 0.0] linear ramp.
+    let y_q1 = (first.clip[1] + first_w[1] * 0.18).floor() as usize;
+    let y_mid = (first.clip[1] + first_w[1] * 0.45).floor() as usize;
+    let y_q3 = (first.clip[1] + first_w[1] * 0.80).floor() as usize;
+    let r_q1 = render_red_at(&rt, rt.fade_stops(), y_q1);
+    let r_mid = render_red_at(&rt, rt.fade_stops(), y_mid);
+    let r_q3 = render_red_at(&rt, rt.fade_stops(), y_q3);
+    assert!(r_q1 <= 2, "frame 1 x~0.19 should stay near alpha 0.0 on stop curve, got red={r_q1}");
+    assert!(r_mid <= 18, "frame 1 x~0.46 should stay near alpha 0.04 on stop curve, got red={r_mid}");
+    assert!(r_q3 >= 240, "frame 1 x~0.81 should jump near alpha 0.96 on stop curve, got red={r_q3}");
+    let r_mid_reset = render_red_at(&rt, [0.0, 0.0], y_mid);
+    assert!(
+        r_mid_reset >= 95,
+        "sanity: reset [0.0, 0.0] stops fall back to linear ramp at x~0.46, got red={r_mid_reset}",
+    );
+
+    // Mid-flight re-match after the source viewport is already gone continues preserving the curve.
+    rt.update(|s, _| s.rematch_open = true);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.motion.flying.is_empty(), "re-matched flight must remain airborne");
+    assert_eq!(rt.core().tree.fade_stops, [0.0, 0.0]);
+    assert_eq!(
+        rt.fade_stops(),
+        rest_stops,
+        "mid-flight re-match must carry forward explicit fade_stops after source viewport unmounted",
+    );
+
+    // Landing releases the retained stop curve cleanly.
+    for _ in 0..240 {
+        rt.frame(1.0 / 60.0);
+        if rt.motion.flying.is_empty() {
+            break;
+        }
+    }
+    assert!(rt.motion.flying.is_empty(), "flight must land");
+    assert_eq!(rt.fade_stops(), [0.0, 0.0], "landing must release retained explicit fade_stops");
+    let landed = red_rect(&rt);
+    assert_eq!(landed.clip, NO_CLIP);
+    assert_eq!(landed.fade, [0; 4]);
 }

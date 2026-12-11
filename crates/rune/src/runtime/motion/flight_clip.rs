@@ -107,6 +107,12 @@ fn fade_px_to_pt(fade_px: [f32; 4], scale: f32) -> [f32; 4] {
     fade_px.map(|w| fade_edge_px_to_pt(w, inv))
 }
 
+/// Whether any edge in `fade` carries an explicit piecewise-linear stop curve (`> STOP_FADE_BIAS`).
+#[inline]
+pub(super) fn has_stop_fade(fade: [f32; 4]) -> bool {
+    fade.iter().any(|&w| w > crate::render::STOP_FADE_BIAS)
+}
+
 /// Captures the clip and soft edges a departing element was seen in (in logical points) from its
 /// built parent. Under a turned parent, whose fade lies in its own space, starts hard.
 pub(super) fn seen_of(
@@ -237,6 +243,10 @@ struct FlightClip {
     id: NodeId,
     from: Seen,
     drawn: Seen,
+    /// Packed `ScrollFade::stops` curve captured when `from` carried an explicit-stop fade
+    /// (`> STOP_FADE_BIAS`), kept alive while the flight is airborne so unmounting the source
+    /// viewport on the match commit does not reset the curve mid-flight.
+    fade_stops: Option<[f32; 2]>,
 }
 
 /// Active source-to-destination clip and soft-edge fade transitions for lifted `El::matched`
@@ -247,12 +257,13 @@ pub(in crate::runtime) struct FlightClips {
 }
 
 impl FlightClips {
-    pub(super) fn set(&mut self, id: NodeId, from: Seen) {
+    pub(super) fn set(&mut self, id: NodeId, from: Seen, fade_stops: Option<[f32; 2]>) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
             entry.from = from;
             entry.drawn = from;
+            entry.fade_stops = fade_stops;
         } else {
-            self.entries.push(FlightClip { id, from, drawn: from });
+            self.entries.push(FlightClip { id, from, drawn: from, fade_stops });
         }
     }
 
@@ -269,6 +280,17 @@ impl FlightClips {
     #[inline]
     pub(super) fn drawn(&self, id: NodeId) -> Option<Seen> {
         self.entries.iter().find(|e| e.id == id).map(|e| e.drawn)
+    }
+
+    #[inline]
+    pub(super) fn drawn_with_stops(&self, id: NodeId) -> Option<(Seen, Option<[f32; 2]>)> {
+        self.entries.iter().find(|e| e.id == id).map(|e| (e.drawn, e.fade_stops))
+    }
+
+    /// Packed explicit `ScrollFade::stops` curve retained by an active flight, if any.
+    #[inline]
+    pub(in crate::runtime) fn fade_stops(&self) -> Option<[f32; 2]> {
+        self.entries.iter().rev().find_map(|e| e.fade_stops)
     }
 
     #[inline]
@@ -469,7 +491,7 @@ mod tests {
             fade: fade_px_to_pt(dest_fade_px, scale),
             fade_origin: clip_px_to_pt(dest_origin_px, scale),
         };
-        clips.set(id, same_from);
+        clips.set(id, same_from, None);
 
         let mut pinh_clips = (dest_px, dest_px);
         let mut pcold = InhCold {
@@ -485,12 +507,35 @@ mod tests {
         assert_eq!(pcold.fade_origin.map(f32::to_bits), dest_origin_px.map(f32::to_bits));
 
         // Non-live apply (`paint_at_scale`) leaves `drawn` unchanged.
-        clips.set(id, Seen::UNCLIPPED);
+        clips.set(id, Seen::UNCLIPPED, None);
         let before_drawn = clips.drawn(id).unwrap();
         clips.apply(id, [0.5, 0.5], scale, (400.0, 300.0), false, &mut pinh_clips, &mut pcold);
         assert_eq!(clips.drawn(id).unwrap(), before_drawn);
         clips.apply(id, [0.5, 0.5], scale, (400.0, 300.0), true, &mut pinh_clips, &mut pcold);
         let after_drawn = clips.drawn(id).unwrap();
         assert!((after_drawn.fade[0] - 8.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn flight_clips_retains_and_releases_explicit_fade_stops() {
+        let mut clips = FlightClips::default();
+        let id = NodeId(9);
+        let stops = [1234.0, 5678.0];
+        let stop_seen = Seen {
+            clip: [0.0, 60.0, 280.0, 260.0],
+            fade: [0.0, crate::render::STOP_FADE_BIAS + 20.0, 0.0, 0.0],
+            fade_origin: [NO_CLIP[0], 60.0, NO_CLIP[2], NO_CLIP[3]],
+        };
+        assert!(has_stop_fade(stop_seen.fade));
+        assert!(!has_stop_fade([16.0, -16.0, 0.0, 0.0]));
+        assert_eq!(clips.fade_stops(), None);
+
+        clips.set(id, stop_seen, Some(stops));
+        assert_eq!(clips.fade_stops(), Some(stops));
+        assert_eq!(clips.drawn_with_stops(id), Some((stop_seen, Some(stops))));
+
+        clips.keep(&[]);
+        assert_eq!(clips.fade_stops(), None);
+        assert_eq!(clips.drawn_with_stops(id), None);
     }
 }

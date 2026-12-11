@@ -94,7 +94,11 @@ impl RuntimeCore {
     }
 
     pub fn fade_stops(&self) -> [f32; 2] {
-        self.tree.fade_stops
+        if self.tree.has_fade_stops {
+            self.tree.fade_stops
+        } else {
+            self.motion.flight_clips().fade_stops().unwrap_or([0.0; 2])
+        }
     }
 
     /// Rasterise and place glyphs in `mode` from the next frame, as `App::font_smoothing` does
