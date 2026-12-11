@@ -280,3 +280,133 @@ fn mouse_vertical_descendant_hands_off_horizontally_while_same_axis_and_plain_dr
     assert!(rt.state.plain_anc.is_empty(), "unconstrained on_drag child must keep vertical drag");
     assert_eq!(rt.state.plain_child, vec![(Phase::Down, false), (Phase::Move, false), (Phase::Up, false)]);
 }
+
+#[test]
+fn mouse_mid_slop_rebuild_to_same_axis_or_unconstrained_aborts_handoff() {
+    #[derive(Default)]
+    struct MidRebuild {
+        child_axis: Option<bool>,
+        row_drags: Vec<(Phase, f32, bool)>,
+        list_drags: Vec<(Phase, f32, bool)>,
+    }
+
+    fn view(s: &MidRebuild, _: &mut crate::Cx<MidRebuild>) -> El {
+        let mut row_el = el()
+            .key("row")
+            .size(200.0, 80.0)
+            .on_drag(|s: &mut MidRebuild, d: &mut Drag, _| {
+                s.row_drags.push((d.phase, d.dy, d.cancelled()));
+            });
+        if let Some(axis) = s.child_axis {
+            row_el = row_el.claims_drag_axis(axis);
+        }
+        col().key("list")
+            .size(200.0, 200.0)
+            .drag_threshold(8.0)
+            .on_drag(|s: &mut MidRebuild, d: &mut Drag, _| {
+                s.list_drags.push((d.phase, d.dy, d.cancelled()));
+            })
+            .claims_drag_axis(false)
+            .child(row_el)
+    }
+
+    let mut rt = Runtime::new(
+        MidRebuild { child_axis: Some(true), ..Default::default() },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Mid-slop rebuild switches child from orthogonal (horizontal) to same-axis (vertical):
+    //    crossing threshold must abort handoff and let child keep its drag.
+    rt.pointer_move(100.0, 40.0);
+    rt.pointer_down(100.0, 40.0);
+    rt.pointer_move(100.0, 42.0); // below 8.0: discovers and caches vertical `list`
+    rt.frame(0.0);
+    rt.update(|s, _| s.child_axis = Some(false));
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 70.0); // crosses 8.0 after rebuild
+    rt.pointer_up(100.0, 70.0);
+    rt.frame(0.0);
+    assert!(rt.pointer.press.held().is_none());
+    assert!(
+        rt.state.list_drags.is_empty(),
+        "same-axis child after mid-slop rebuild must not hand off: {:?}",
+        rt.state.list_drags
+    );
+    assert_eq!(
+        rt.state.row_drags,
+        vec![
+            (Phase::Down, 0.0, false),
+            (Phase::Move, 2.0, false),
+            (Phase::Move, 30.0, false),
+            (Phase::Up, 30.0, false),
+        ]
+    );
+
+    // 2. Mid-slop rebuild switches child from orthogonal (horizontal) to unconstrained (None):
+    //    crossing threshold must abort handoff and let child keep its drag.
+    rt.update(|s, _| {
+        s.child_axis = Some(true);
+        s.row_drags.clear();
+        s.list_drags.clear();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 40.0);
+    rt.pointer_down(100.0, 40.0);
+    rt.pointer_move(100.0, 42.0); // below 8.0: discovers and caches vertical `list`
+    rt.frame(0.0);
+    rt.update(|s, _| s.child_axis = None);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 70.0); // crosses 8.0 after rebuild
+    rt.pointer_up(100.0, 70.0);
+    rt.frame(0.0);
+    assert!(rt.pointer.press.held().is_none());
+    assert!(
+        rt.state.list_drags.is_empty(),
+        "unconstrained child after mid-slop rebuild must not hand off: {:?}",
+        rt.state.list_drags
+    );
+    assert_eq!(
+        rt.state.row_drags,
+        vec![
+            (Phase::Down, 0.0, false),
+            (Phase::Move, 2.0, false),
+            (Phase::Move, 30.0, false),
+            (Phase::Up, 30.0, false),
+        ]
+    );
+
+    // 3. Control: when child stays orthogonal across a mid-slop frame, handoff still succeeds.
+    rt.update(|s, _| {
+        s.child_axis = Some(true);
+        s.row_drags.clear();
+        s.list_drags.clear();
+    });
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 40.0);
+    rt.pointer_down(100.0, 40.0);
+    rt.pointer_move(100.0, 42.0);
+    rt.frame(0.0);
+    rt.pointer_move(100.0, 70.0);
+    rt.pointer_up(100.0, 70.0);
+    rt.frame(0.0);
+    assert!(rt.pointer.press.held().is_none());
+    assert_eq!(
+        rt.state.row_drags,
+        vec![
+            (Phase::Down, 0.0, false),
+            (Phase::Move, 2.0, false),
+            (Phase::Up, 30.0, true),
+        ]
+    );
+    assert_eq!(
+        rt.state.list_drags,
+        vec![
+            (Phase::Down, 0.0, false),
+            (Phase::Move, 30.0, false),
+            (Phase::Up, 30.0, false),
+        ]
+    );
+}

@@ -130,14 +130,12 @@ impl RuntimeCore {
         claimed
     }
 
-    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the current
-    /// held mouse press, or empty candidates if the press cannot be claimed.
-    ///
-    /// A descendant with its own `on_drag` keeps its press unless it declares an axis via
-    /// [`El::claims_drag_axis`], in which case only orthogonal claiming ancestors (`!axis`) may
-    /// compete and claim the press.
-    fn discover_mouse_claim_candidates(&self) -> ClaimCandidates {
-        let Some(held) = self.pointer.press.held() else { return ClaimCandidates::default() };
+    /// Validates the currently held mouse press target for ancestor claiming, returning its live
+    /// node index and optional axis restriction (`Some(!child_axis)` when the target has its own
+    /// `on_drag` and declared `child_axis` via [`El::claims_drag_axis`], or `None` when any axis
+    /// may claim). Returns `None` if the held press cannot be claimed under a mouse.
+    fn mouse_claim_target(&self) -> Option<(usize, Option<bool>)> {
+        let held = self.pointer.press.held()?;
         if held.touch
             || held.button != crate::PointerButton::Primary
             || held.modified_press.is_some()
@@ -146,25 +144,36 @@ impl RuntimeCore {
             || self.edit.input_click.captured()
             || self.edit.selectable.phase.drag_active()
         {
-            return ClaimCandidates::default();
+            return None;
         }
-        let Some(i) = self.live_index(&held.path) else { return ClaimCandidates::default() };
+        let i = self.live_index(&held.path)?;
         let n = &self.tree.nodes[i];
         if self.drags_out(n)
             || n.handlers.app_drag.is_some()
             || self.is_selectable(i)
             || self.textbox_input(i).is_some()
         {
-            return ClaimCandidates::default();
+            return None;
         }
         let only_axis = if held.drag_handler.is_some() || n.handlers.on_drag.is_some() {
-            let Some(child_axis) = n.handlers.claims_drag_axis else {
-                return ClaimCandidates::default();
-            };
-            Some(!child_axis)
+            Some(!n.handlers.claims_drag_axis?)
         } else {
             None
         };
+        Some((i, only_axis))
+    }
+
+    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the current
+    /// held mouse press, or empty candidates if the press cannot be claimed.
+    ///
+    /// A descendant with its own `on_drag` keeps its press unless it declares an axis via
+    /// [`El::claims_drag_axis`], in which case only orthogonal claiming ancestors (`!axis`) may
+    /// compete and claim the press.
+    fn discover_mouse_claim_candidates(&self) -> ClaimCandidates {
+        let Some((i, only_axis)) = self.mouse_claim_target() else {
+            return ClaimCandidates::default();
+        };
+        let n = &self.tree.nodes[i];
         let mut candidates = ClaimCandidates::default();
         let mut p = n.parent();
         while let Some(a) = p {
@@ -322,6 +331,15 @@ impl RuntimeCore {
             .held()
             .map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time))
         {
+            if !touch {
+                let Some((ci, only_axis)) = self.mouse_claim_target() else { return false };
+                if only_axis.is_some_and(|want| want != horizontal)
+                    || ci == ai
+                    || !self.node_holds(ai, ci)
+                {
+                    return false;
+                }
+            }
             if self.pointer.app_drag.is_pending() {
                 self.cancel_app_drag_with(false);
             }
