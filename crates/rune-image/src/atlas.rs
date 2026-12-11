@@ -474,7 +474,7 @@ impl ImageAtlas {
         Some((placed, next, held))
     }
 
-    /// Returns a content version tag `(pixels_id, generation_and_frame)` for a slot placed by
+    /// Returns a content version tag `(pixels_id, version_and_rect)` for a slot placed by
     /// `place_at*` on `pixels`, without locking `pixels`.
     #[doc(hidden)]
     pub fn placed_version(&self, pixels: &Pixels, placed: &Placed) -> (u64, u64) {
@@ -483,10 +483,31 @@ impl ImageAtlas {
                 && slot.page == placed.page
                 && [slot.x, slot.y, slot.w, slot.h] == placed.rect
             {
-                return (pixels.id, slot.generation ^ ((slot.frame as u64).rotate_left(32)));
+                return slot_content_tag(pixels.id, level, slot);
             }
         }
         pixels.signature()
+    }
+
+    /// Populates `out` with the content tags of every live, in-bounds slot currently resident on
+    /// active `page`, so renderers can verify a slot has actually been uploaded before binding or
+    /// sampling it in custom element shaders.
+    #[doc(hidden)]
+    pub fn collect_page_slot_tags(&self, page: usize, out: &mut Vec<(u64, u64)>) {
+        out.clear();
+        let Some(p) = self.pages.get(page) else { return };
+        if !p.is_active() {
+            return;
+        }
+        for (&(id, level), slot) in self.slots.iter() {
+            if slot.page == page
+                && slot.generation != 0
+                && slot.x + slot.w <= p.width
+                && slot.y + slot.h <= p.height
+            {
+                out.push(slot_content_tag(id, level, slot));
+            }
+        }
     }
 
     /// Whether placing the still image `held` describes would yield the same placement without
@@ -571,6 +592,19 @@ impl ImageAtlas {
         self.sync_gauge();
         had
     }
+}
+
+#[inline]
+fn slot_content_tag(id: u64, level: usize, slot: &Slot) -> (u64, u64) {
+    let rect_bits = (u64::from(slot.x) << 48)
+        ^ (u64::from(slot.y) << 32)
+        ^ (u64::from(slot.w) << 16)
+        ^ u64::from(slot.h);
+    let ver = slot.generation
+        ^ (slot.frame as u64).rotate_left(32)
+        ^ (level as u64).rotate_left(48)
+        ^ rect_bits.rotate_left(17);
+    (id, ver)
 }
 
 #[cfg(test)]

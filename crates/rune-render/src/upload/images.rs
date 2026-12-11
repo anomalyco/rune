@@ -90,6 +90,7 @@ impl Renderer {
                 staging.write_texture_rect(texture, x, y, w, h, bytes);
             });
             if recreated || uploaded {
+                self.layers.sync_uploaded_image_slots(index, images);
                 self.layers.invalidate_caches_for_image_page(index);
                 self.layers.bump_image_page_content(index);
             }

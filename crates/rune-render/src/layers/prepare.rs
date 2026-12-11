@@ -263,7 +263,7 @@ impl Renderer {
                             rect,
                             self.srgb_blend,
                             &self.images,
-                            self.layers.page_bindings.image_versions(),
+                            &self.layers.page_bindings,
                         );
                     }
                     if !skip_render {

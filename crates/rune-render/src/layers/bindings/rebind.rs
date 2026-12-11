@@ -223,10 +223,9 @@ impl Renderer {
         if let Some(cache) = layers.element_shaders.as_ref() {
             let staging = self.uploads.staging.as_ref();
             let pending_shaders = &layers.pending_shaders;
-            let image_versions = pb.image_versions();
             for t in layers.targets.iter_mut().flatten() {
                 if let Some(sh) = &mut t.shader {
-                    sh.sync_image_bindings(device, cache, staging, pending_shaders, &self.images, image_versions);
+                    sh.sync_image_bindings(device, cache, staging, pending_shaders, &self.images, pb);
                 }
             }
         }

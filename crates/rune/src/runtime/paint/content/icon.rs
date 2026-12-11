@@ -207,7 +207,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    pub(super) fn wake_clock(&self, now: f64) -> WakeClock {
+    pub(in crate::runtime::paint) fn wake_clock(&self, now: f64) -> WakeClock {
         WakeClock { live_visible: self.frame.live.visible(), clock: self.clock, time_scale: self.time_scale, now }
     }
 }
@@ -215,7 +215,7 @@ impl RuntimeCore {
 /// What an animated image's wake reads of the frame: whether the window shows, its clock and
 /// time scale, and animation time `now`.
 #[derive(Clone, Copy)]
-pub(super) struct WakeClock {
+pub(in crate::runtime::paint) struct WakeClock {
     live_visible: bool,
     clock: f64,
     time_scale: f32,
@@ -224,7 +224,7 @@ pub(super) struct WakeClock {
 
 impl WakeClock {
     /// Wakes a shown window for an animated image's next frame at animation time `at`.
-    pub(super) fn arm_image_wake(self, paint: &mut state::PaintState, motion: &mut crate::runtime::tracks::MotionState, at: f64) {
+    pub(in crate::runtime::paint) fn arm_image_wake(self, paint: &mut state::PaintState, motion: &mut crate::runtime::tracks::MotionState, at: f64) {
         let WakeClock { live_visible, clock, time_scale, now } = self;
         if live_visible && time_scale > 0.0 {
             let wake = clock + (at - now).max(0.0) / time_scale as f64;

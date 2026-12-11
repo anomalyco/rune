@@ -221,7 +221,10 @@ fn shader_texture_live_wake_empty_transition_and_damage_on_inplace_mutation() {
     assert_ne!(d0.state_hash, d1.state_hash);
     let atlas = GlyphAtlas::of(&rt.text.atlas);
     let p1 = damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true, false);
-    assert!(!matches!(p1, Plan::Whole), "damage stays bounded to element");
+    assert!(
+        matches!(p1, Plan::Part { ref draw, .. } if draw.as_slice() == [[8, 8, 36, 36]]),
+        "damage stays bounded to element, got {p1:?}",
+    );
     let prev = rt.instances.clone();
 
     // Same-size in-place mutation keeps the same atlas slot but changes content_tag & state_hash.
@@ -236,7 +239,7 @@ fn shader_texture_live_wake_empty_transition_and_damage_on_inplace_mutation() {
     let atlas = GlyphAtlas::of(&rt.text.atlas);
     let p2 = damage.plan_with(Some(&prev), &rt.instances, size, clear, 1, atlas, rt.fade_stops(), true, false);
     assert!(
-        matches!(p2, Plan::Partial(ref rects) if !rects.is_empty()),
+        matches!(p2, Plan::Part { ref draw, .. } if draw.as_slice() == [[8, 8, 36, 36]]),
         "in-place Pixels update must emit partial damage on the shaded layer, got {p2:?}",
     );
 }
@@ -586,4 +589,186 @@ fn gpu_four_slots_empty_fallback_prepare_before_upload_and_single_tex_compat() {
         .find_map(|t| t.shader.as_ref())
         .expect("single-tex scratch");
     assert!(scratch.tex_bind_group.is_none(), "single-texture shader must not allocate an extra bind group");
+}
+
+#[test]
+fn reused_atlas_slot_is_not_uploaded_until_page_sync() {
+    let mut atlas = crate::pixels::ImageAtlas::default();
+    let mut pb = crate::render::layers::bindings::PageBindings::default();
+    let keep = solid_pixels(4, 4, [255, 255, 255, 255]);
+    let a = solid_pixels(4, 4, [0, 255, 0, 255]);
+
+    // Frame 1: upload both slots onto page 0.
+    let pk = atlas.place(&keep, [4.0, 4.0]).unwrap();
+    let pa = atlas.place(&a, [4.0, 4.0]).unwrap();
+    let tag_k = atlas.placed_version(&keep, &pk);
+    let tag_a = atlas.placed_version(&a, &pa);
+    atlas.end_frame();
+    pb.sync_uploaded_image_slots(pa.page, &atlas);
+    assert!(pb.is_image_slot_uploaded(pk.page, tag_k));
+    assert!(pb.is_image_slot_uploaded(pa.page, tag_a));
+
+    // Frame 2: evict `a` while `keep` keeps page 0 active on GPU.
+    let _ = atlas.place(&keep, [4.0, 4.0]).unwrap();
+    atlas.end_frame();
+    drop(a);
+    atlas.rest();
+
+    // Frame 3: `b` reuses `a`'s exact freed atlas slot on page 0.
+    let b = solid_pixels(4, 4, [0, 0, 255, 255]);
+    let pb_slot = atlas.place(&b, [4.0, 4.0]).unwrap();
+    assert_eq!(pb_slot.page, pa.page);
+    assert_eq!(pb_slot.rect, pa.rect);
+    let tag_b = atlas.placed_version(&b, &pb_slot);
+    assert_ne!(tag_b, tag_a);
+
+    // Before upload_images syncs page 0, the reused slot is NOT uploaded -> uniform stays zeroed.
+    assert!(pb.is_image_slot_uploaded(pk.page, tag_k));
+    assert!(
+        !pb.is_image_slot_uploaded(pb_slot.page, tag_b),
+        "reused atlas slot must remain unbound until upload_images writes it",
+    );
+    let mut tex = [ElementShaderTexture::default(); MAX_SHADER_TEXTURES];
+    tex[0] = ElementShaderTexture {
+        page: Some(pb_slot.page as u32),
+        atlas_uv: pb_slot.rect.map(|v| v as f32),
+        place_rect: [0.0, 0.0, 4.0, 4.0],
+        size: [4.0, 4.0],
+        flags: 0,
+        content_tag: tag_b,
+    };
+    let draw = ElementShaderDraw::new(
+        0,
+        ShaderSpec::new(PASSTHROUGH_TEX0_WGSL),
+        [4.0, 4.0],
+        [0.0, 0.0, 4.0, 4.0],
+        1.0,
+        0.0,
+        [[0.0; 4]; 16],
+        0,
+    )
+    .with_textures(tex);
+    let mask_before = u8::from(pb.is_image_slot_uploaded(pb_slot.page, tag_b));
+    assert_eq!(mask_before, 0);
+    assert_eq!(
+        draw.uniform_block_with_bound([0.0, 0.0, 4.0, 4.0], true, mask_before).tex[0],
+        ShaderTexUniform::default(),
+    );
+
+    // Once upload_images syncs page 0, the reused slot binds and the evicted tag is gone.
+    pb.sync_uploaded_image_slots(pb_slot.page, &atlas);
+    assert!(pb.is_image_slot_uploaded(pb_slot.page, tag_b));
+    assert!(!pb.is_image_slot_uploaded(pa.page, tag_a));
+    let mask_after = u8::from(pb.is_image_slot_uploaded(pb_slot.page, tag_b));
+    assert_eq!(mask_after, 1);
+    assert_eq!(
+        draw.uniform_block_with_bound([0.0, 0.0, 4.0, 4.0], true, mask_after).tex[0].atlas_uv,
+        pb_slot.rect.map(|v| v as f32),
+    );
+}
+
+#[test]
+fn gpu_reused_atlas_slot_is_transparent_until_uploaded() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    struct State {
+        keep: Pixels,
+        slot: Option<Pixels>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el()
+            .size(32.0, 32.0)
+            .child(el().absolute(0.0, 0.0).size(4.0, 4.0).pixels(&s.keep));
+        if let Some(px) = &s.slot {
+            root = root.child(
+                el().absolute(8.0, 0.0)
+                    .size(24.0, 32.0)
+                    .shader(ElementShader::new(PASSTHROUGH_TEX0_WGSL).texture(px)),
+            );
+        }
+        root
+    }
+
+    let green = solid_pixels(4, 4, [0, 255, 0, 255]);
+    let blue = solid_pixels(4, 4, [0, 0, 255, 255]);
+    let mut rt = Runtime::new(
+        State { keep: solid_pixels(4, 4, [255, 255, 255, 255]), slot: Some(green) },
+        view,
+        (32.0, 32.0),
+        Env::new(true, 1.0),
+    );
+    rt.transparent = true;
+    let mut ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    ren.set_sync_element_shaders(true);
+    let tgt = Offscreen::new(&gpu.device, 32, 32);
+
+    // Frame 1: upload `keep` and `green` onto page 0 and verify green renders.
+    rt.frame(0.0);
+    let d_green = rt.core().element_shaders()[0].textures[0];
+    ren.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &tgt, &mut rt);
+    assert_rgba_near(pixel_at(&tgt.read(&gpu.device), 32, 20, 16), [0, 255, 0, 255], 2, "initial green");
+
+    // Frame 2: drop `green` and rest the atlas while `keep` keeps page 0 alive on GPU.
+    rt.state.slot = None;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    rt.core_mut().images.rest();
+
+    // Frame 3: place `blue` reusing `green`'s freed atlas slot on page 0.
+    rt.state.slot = Some(blue);
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    let d_blue = rt.core().element_shaders()[0].textures[0];
+    assert_eq!(d_blue.page, d_green.page, "blue reuses page 0");
+    assert_eq!(d_blue.atlas_uv, d_green.atlas_uv, "blue reuses green's freed atlas slot");
+    assert_ne!(d_blue.content_tag, d_green.content_tag);
+
+    // Prepare and draw BEFORE upload_images: page 0 exists on GPU, but `blue`'s slot is not
+    // uploaded yet, so rune_tex0 must return transparent zero instead of stale green.
+    {
+        let core = rt.core_mut();
+        ren.set_element_shaders(core.element_shaders());
+        ren.prepare(&gpu.device, &gpu.queue, &mut core.text.atlas, &core.instances, (32, 32));
+    }
+    let scratch_before = ren
+        .layers
+        .targets
+        .iter()
+        .flatten()
+        .find_map(|t| t.shader.as_ref())
+        .expect("reused-slot scratch before upload");
+    assert!(scratch_before.tex_bind_group.is_none(), "unuploaded reused slot must not bind page 0 yet");
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    ren.draw(&mut encoder, &tgt.view, rt.core().clear_color());
+    tgt.copy(&mut encoder);
+    let _sub = ren.submit(&gpu.queue, encoder);
+    assert_rgba_near(
+        pixel_at(&tgt.read(&gpu.device), 32, 20, 16),
+        [0, 0, 0, 0],
+        0,
+        "reused-but-not-yet-uploaded slot must return transparent zero",
+    );
+
+    // Once upload_images uploads the slot, sync_image_bindings binds it and blue renders.
+    {
+        let core = rt.core_mut();
+        ren.upload_images(&gpu.device, &gpu.queue, &mut core.images);
+    }
+    let scratch_after = ren
+        .layers
+        .targets
+        .iter()
+        .flatten()
+        .find_map(|t| t.shader.as_ref())
+        .expect("reused-slot scratch after upload");
+    assert!(scratch_after.tex_bind_group.is_some(), "uploaded reused slot must bind page 0");
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    ren.draw(&mut encoder, &tgt.view, rt.core().clear_color());
+    tgt.copy(&mut encoder);
+    let _sub = ren.submit(&gpu.queue, encoder);
+    assert_rgba_near(
+        pixel_at(&tgt.read(&gpu.device), 32, 20, 16),
+        [0, 0, 255, 255],
+        2,
+        "reused slot renders blue once uploaded",
+    );
 }

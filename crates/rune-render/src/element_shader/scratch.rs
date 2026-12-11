@@ -89,7 +89,7 @@ impl Cache {
             pending_layer_rect: [0.0; 4],
             pending_srgb_blend: false,
             pending_draw_idx: None,
-            needed_pages: [None; MAX_SHADER_TEXTURES],
+            needed_slots: [None; MAX_SHADER_TEXTURES],
             bound_pages: [None; MAX_SHADER_TEXTURES],
         }
     }
@@ -147,7 +147,7 @@ pub struct Scratch {
     pub pending_layer_rect: [f32; 4],
     pub pending_srgb_blend: bool,
     pub pending_draw_idx: Option<usize>,
-    pub needed_pages: [Option<usize>; MAX_SHADER_TEXTURES],
+    pub needed_slots: [Option<(usize, (u64, u64))>; MAX_SHADER_TEXTURES],
     pub bound_pages: [Option<(usize, u64)>; MAX_SHADER_TEXTURES],
 }
 
@@ -212,16 +212,17 @@ impl Scratch {
         device: &wgpu::Device,
         cache: &Cache,
         images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
-        image_versions: &[u64],
+        page_bindings: &crate::layers::bindings::PageBindings,
     ) -> bool {
+        let image_versions = page_bindings.image_versions();
         let mut target_bound = [None; MAX_SHADER_TEXTURES];
         let mut any_live = false;
         for i in 0..MAX_SHADER_TEXTURES {
-            if let Some(page) = self.needed_pages[i]
+            if let Some((page, content_tag)) = self.needed_slots[i]
                 && images.get(page).and_then(Option::as_ref).is_some()
             {
                 let ver = image_versions.get(page).copied().unwrap_or(0);
-                if ver != 0 {
+                if ver != 0 && page_bindings.is_image_slot_uploaded(page, content_tag) {
                     target_bound[i] = Some((page, ver));
                     any_live = true;
                 }
@@ -276,15 +277,18 @@ impl Scratch {
         layer_rect: [f32; 4],
         srgb_blend: bool,
         images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
-        image_versions: &[u64],
+        page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         self.pipeline_hash = Some(pipeline_hash);
         self.size = [layer_rect[2], layer_rect[3]];
         self.pending_layer_rect = layer_rect;
         self.pending_srgb_blend = srgb_blend;
         self.pending_draw_idx = Some(draw_idx);
-        self.needed_pages = std::array::from_fn(|i| draw.textures[i].page.map(|p| p as usize));
-        self.sync_textures(device, cache, images, image_versions);
+        self.needed_slots = std::array::from_fn(|i| {
+            let tex = draw.textures[i];
+            tex.page.map(|p| (p as usize, tex.content_tag))
+        });
+        self.sync_textures(device, cache, images, page_bindings);
         self.write_uniforms_if_needed(staging, draw, layer_rect, srgb_blend);
     }
 
@@ -297,15 +301,15 @@ impl Scratch {
         staging: Option<&rune_staging::Staging>,
         pending_shaders: &[ElementShaderDraw],
         images: &[Option<(wgpu::Texture, wgpu::BindGroup)>],
-        image_versions: &[u64],
+        page_bindings: &crate::layers::bindings::PageBindings,
     ) {
         if !self.active()
-            || (self.needed_pages.iter().all(Option::is_none)
+            || (self.needed_slots.iter().all(Option::is_none)
                 && self.bound_pages.iter().all(Option::is_none))
         {
             return;
         }
-        let changed = self.sync_textures(device, cache, images, image_versions);
+        let changed = self.sync_textures(device, cache, images, page_bindings);
         if (changed || self.last_key.is_none())
             && let Some(staging) = staging
             && let Some(draw_idx) = self.pending_draw_idx
