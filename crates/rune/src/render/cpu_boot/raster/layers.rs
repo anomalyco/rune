@@ -32,7 +32,7 @@ impl Painter<'_, '_> {
         let l = self.bins.layers[plan];
         let mode = l.blend_mode;
         let begin = &self.scene.instances[l.begin as usize];
-        let clip = Clip::of_stops(begin, self.scene.fade_stops);
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = begin.fill[3];
         let segs = self.segments(r, None, &clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
@@ -107,7 +107,7 @@ impl Painter<'_, '_> {
         let begin = &self.scene.instances[l.begin as usize];
         let [rx0, ry0, rw, rh] = begin.rect;
         if rw <= 0.0 || rh <= 0.0 || entry.width == 0 || entry.height == 0 { return; }
-        let clip = Clip::of_stops(begin, self.scene.fade_stops);
+        let clip = Clip::of_stops(begin, begin.layer_fade_stops().unwrap_or(self.scene.fade_stops));
         let opacity = begin.fill[3].clamp(0.0, 1.0);
         if opacity <= 0.0 { return; }
         let src_w = entry.width as usize;

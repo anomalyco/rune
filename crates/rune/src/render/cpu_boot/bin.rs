@@ -237,7 +237,7 @@ fn plan_layers_inner(
             let blend_mode = i.layer_blend_mode();
             let additive_parent = parent.is_some_and(|p| plans[p].additive);
             let hole = if cache { [0.0; 4] } else { i.radii };
-            let flat = !cache && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
+            let flat = !cache && i.layer_fade_stops().is_none() && opacity == 1.0 && !additive && !additive_parent && blend_mode.is_normal() && i.fade[3] == 0
                 && is_scissor_clip(i.clip, i.fade) && hole[3] == 0.0;
             let turn = if hidden { None } else { quarter(i) };
             let free = turn.is_some() || parent_free;

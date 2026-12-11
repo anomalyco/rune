@@ -148,7 +148,8 @@ pub fn needed_layer_features(instances: &[Instance]) -> (bool, bool, bool) {
                         || i.params[3] == LAYER_MASK_PARAM
                         || i.params[3] == LAYER_MOTION_BLUR_PARAM
                         || i.params[3] == LAYER_SCROLL_FADE_BLUR_PARAM
-                        || i.params[3] == LAYER_DROP_SHADOW_PARAM;
+                        || i.params[3] == LAYER_DROP_SHADOW_PARAM
+                        || i.layer_fade_stops().is_some();
                     let turn = i.layer_transform().is_some();
                     let hole = if cache { [0.0; 4] } else { i.radii };
                     plus_lighter |= additive;

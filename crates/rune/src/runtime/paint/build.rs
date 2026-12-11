@@ -590,6 +590,7 @@ impl RuntimeCore {
                 let empty_clip = !(clip[2] > clip[0] && clip[3] > clip[1])
                     || (!pinh.in_cache() && node_turn.is_some_and(|t| !(t.outer_clip[2] > t.outer_clip[0] && t.outer_clip[3] > t.outer_clip[1])));
                 if direct_shape_turn.is_none() && !pinh.skip_paint() && !node_turn.is_some_and(Turn::is_singular) && !empty_clip {
+                    if is_flight { let fs = self.fade_stops(); layers::maybe_isolate_flight_fade_stops(i, n.id, true, false, self.paint.is_snapshot(), self.motion.flight_clips(), fs, [r[0], r[1], w, h], (&mut clip, &mut fade, &mut fade_origin), &mut self.instances, &mut layers, self.surfaces.len()); }
                     turned_layer_idx = snapshot::open_turned_or_snapshot(&mut self.paint, &mut self.instances, &mut layers, (i, n.key.as_deref(), self.surfaces.len()),
                         [r[0], r[1], w, h], lt, (&mut clip, &mut fade, &mut fade_origin, &mut rounded), s);
                     if gpu_presence_k.is_some() && let Some(t_idx) = turned_layer_idx {

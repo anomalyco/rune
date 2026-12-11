@@ -3,6 +3,101 @@
 
 use super::super::*;
 
+/// If `is_flight` is true and `flight_clips` retains a stop curve for `node_id` that differs from
+/// `frame_stops` while `fade` still carries stop-tagged edges, isolates `(clip, fade, fade_origin)`
+/// onto an enclosing `Kind::Layer` (`LAYER_FADE_STOPS_PARAM`) carrying the flight's own curve.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint::build) fn maybe_isolate_flight_fade_stops(
+    i: usize,
+    node_id: NodeId,
+    is_flight: bool,
+    skip_paint: bool,
+    is_snapshot: bool,
+    flight_clips: &crate::runtime::motion::flight_clip::FlightClips,
+    frame_stops: [f32; 2],
+    bounds: [f32; 4],
+    (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+    instances: &mut Vec<Instance>,
+    layers: &mut Vec<(usize, usize, usize)>,
+    surfaces_len: usize,
+) {
+    if !is_flight
+        || skip_paint
+        || is_snapshot
+        || !(clip[2] > clip[0] && clip[3] > clip[1])
+    {
+        return;
+    }
+    let Some(stops) = flight_clips.isolated_fade_stops(node_id, *fade, frame_stops) else {
+        return;
+    };
+    let mut marker = Instance::begin_layer(bounds, *clip, Default::default()).with_fade_stops(stops);
+    marker.fade = crate::render::pack_fade(*fade, *fade_origin, *clip);
+    layers.push((i, instances.len(), surfaces_len));
+    instances.push(marker);
+    *clip = NO_CLIP;
+    *fade = [0.0; 4];
+    *fade_origin = NO_CLIP;
+}
+
+/// Applies a deferred `MixedMaskFade` split and/or per-flight stop-curve isolation onto enclosing
+/// `Kind::Layer` marker(s) before nested rounded clips and own-node isolation run.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn isolate_mixed_and_flight_fade(
+    i: usize,
+    node_id: NodeId,
+    is_flight: bool,
+    skip_paint: bool,
+    paint_visible_alpha: bool,
+    is_snapshot: bool,
+    flight_clips: &crate::runtime::motion::flight_clip::FlightClips,
+    frame_stops: [f32; 2],
+    bounds: [f32; 4],
+    mixed_mask_fade: Option<super::MixedMaskFade>,
+    (clip, fade, fade_origin): (&mut [f32; 4], &mut [f32; 4], &mut [f32; 4]),
+    instances: &mut Vec<Instance>,
+    layers: &mut Vec<(usize, usize, usize)>,
+    surfaces_len: usize,
+) {
+    if skip_paint || !paint_visible_alpha {
+        return;
+    }
+    if let Some(mf) = mixed_mask_fade
+        && clip[2] > clip[0]
+        && clip[3] > clip[1]
+        && mf.outer_clip[2] > mf.outer_clip[0]
+        && mf.outer_clip[3] > mf.outer_clip[1]
+    {
+        let mut marker = Instance::begin_layer(bounds, mf.outer_clip, Default::default());
+        if is_flight
+            && !is_snapshot
+            && let Some(stops) = flight_clips.isolated_fade_stops(node_id, mf.outer_fade, frame_stops)
+        {
+            marker = marker.with_fade_stops(stops);
+        }
+        marker.fade = crate::render::pack_fade(mf.outer_fade, mf.outer_origin, mf.outer_clip);
+        layers.push((i, instances.len(), surfaces_len));
+        instances.push(marker);
+        *clip = mf.inner_clip;
+        *fade = mf.inner_fade;
+        *fade_origin = mf.inner_origin;
+    }
+    maybe_isolate_flight_fade_stops(
+        i,
+        node_id,
+        is_flight,
+        false,
+        is_snapshot,
+        flight_clips,
+        frame_stops,
+        bounds,
+        (clip, fade, fade_origin),
+        instances,
+        layers,
+        surfaces_len,
+    );
+}
+
 impl RuntimeCore {
     /// When `own` (anchored at `inner_origin`) overlaps an active inherited `fade` (anchored at
     /// `fade_origin`) inside `next_clip` with a different ramp-curve tag (smoothstep, linear, or

@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::super::{Instance, LayerSpec, LayerTransform, Renderer};
-use super::{Layers, Target};
+use super::{CompositeGlobalsState, Layers, Target};
 
 pub use slot::{DescriptorSlot, SlotMeta, SlotSync};
 
@@ -231,6 +231,9 @@ impl Target {
         self.cached_images.clear();
         self.invalidate_render_reuse();
         self.clear_page_bindings();
+        if self.composite_globals.take().is_some() {
+            self.composite_globals_state = CompositeGlobalsState::Stale;
+        }
     }
 }
 
@@ -243,6 +246,11 @@ impl Layers {
         self.scroll_fade_blur.forget_descriptors();
         if let Some(m) = &mut self.mask {
             m.forget_descriptors();
+        }
+        for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare) {
+            if let Some((_, cached)) = &mut t.composite_globals {
+                *cached = [u32::MAX; 8];
+            }
         }
     }
 

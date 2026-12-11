@@ -69,6 +69,8 @@ pub(crate) struct TreeState {
     pub(in crate::runtime) built: bool,
     /// Whether this runtime has an attached playground (`hooks.playground.is_some()`).
     pub(crate) has_playground: bool,
+    /// Whether any mounted or exiting node in `nodes` specifies explicit `ScrollFade::stops`.
+    pub(in crate::runtime) has_fade_stops: bool,
     pub(in crate::runtime) exit_mask: exit_mask::Mask,
     pub(in crate::runtime) key_index: key_index::KeyIndex,
     /// Packed explicit piecewise-linear scroll-fade stops (`ScrollFade::stops`) for `Globals::flags[2..4]`.
@@ -331,6 +333,7 @@ impl TreeState {
             has_explicit_cursor: false,
             built: false,
             has_playground: false,
+            has_fade_stops: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
             spare_nodes: Vec::new(),

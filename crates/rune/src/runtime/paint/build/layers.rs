@@ -5,6 +5,7 @@ use super::*;
 mod drop_shadow;
 mod motion_blur;
 mod scroll_fade_blur;
+pub(super) use scroll_fade_blur::maybe_isolate_flight_fade_stops;
 
 #[derive(Clone, Copy)]
 pub(super) struct LayerScope {
@@ -341,22 +342,12 @@ impl RuntimeCore {
             .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
                 (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pinh.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
         let paint_visible_alpha = (paint_own * pinh.paint_opacity) > 0.001;
-        if let Some(mf) = mixed_mask_fade
-            && !skip_paint
-            && paint_visible_alpha
-            && clip[2] > clip[0]
-            && clip[3] > clip[1]
-            && mf.outer_clip[2] > mf.outer_clip[0]
-            && mf.outer_clip[3] > mf.outer_clip[1]
-        {
-            let mut marker = Instance::begin_layer([r[0], r[1], w, h], mf.outer_clip, Default::default());
-            marker.fade = crate::render::pack_fade(mf.outer_fade, mf.outer_origin, mf.outer_clip);
-            layers.push((i, self.instances.len(), self.surfaces.len()));
-            self.instances.push(marker);
-            *clip = mf.inner_clip;
-            *fade = mf.inner_fade;
-            *fade_origin = mf.inner_origin;
-        }
+        let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
+        scroll_fade_blur::isolate_mixed_and_flight_fade(
+            i, n.id, is_flight, skip_paint, paint_visible_alpha, self.paint.is_snapshot(),
+            self.motion.flight_clips(), frame_stops, [r[0], r[1], w, h], mixed_mask_fade,
+            (clip, fade, fade_origin), &mut self.instances, layers, self.surfaces.len(),
+        );
         // Drop a redundant ancestor rounded mask when a nested rounded clip is geometrically
         // contained inside it (or disjoint from it) before checking rectangular cuts or opening
         // an isolating layer.

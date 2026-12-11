@@ -43,20 +43,32 @@ impl Renderer {
             let parent = self.layer_target(self.layers.plan[index].parent);
             let parent_target = parent.and_then(|p| self.layers.targets.get(p).and_then(Option::as_ref));
             let parent_key = parent_target.map(|p| (p.identity, p.slab_slot.index()));
+            let want_state = if self.layers.plan[index].fade_stops.is_some() && t.composite_globals.is_some() {
+                CompositeGlobalsState::Custom
+            } else {
+                CompositeGlobalsState::Main
+            };
             if t.composite_parent == parent_key
                 && (parent_key.is_none() || t.composite_slab_gen == slab_gen)
+                && t.composite_globals_state == want_state
             {
                 continue;
             }
             let parent_proj = parent_key.and_then(|(_, slot)| self.layers.slabs.projection_binding(slot));
+            let globals_buf = if want_state == CompositeGlobalsState::Custom {
+                t.composite_globals.as_ref().map_or(&self.globals, |(b, _)| b)
+            } else {
+                &self.globals
+            };
             let composite = slab::bind_group(
-                device, &self.bind_layout, &self.globals, self.uber.outlines(),
+                device, &self.bind_layout, globals_buf, self.uber.outlines(),
                 &self.atlas, &t.texture, &self.image_sampler, parent_proj,
             );
             if let Some(t) = self.layers.targets.get_mut(index).and_then(Option::as_mut) {
                 t.composite = composite;
                 t.composite_parent = parent_key;
                 t.composite_slab_gen = slab_gen;
+                t.composite_globals_state = want_state;
             }
         }
         if !self.layers.tiled.active.is_empty() {
@@ -81,6 +93,7 @@ impl Renderer {
             );
             t.composite = Self::bind_group(device, layout, globals, outlines, atlas, &t.texture, sampler, None);
             t.composite_parent = Some((0, 0));
+            t.composite_globals_state = CompositeGlobalsState::Main;
             t.clear_bound_pages();
         }
     }
@@ -144,6 +157,7 @@ impl Renderer {
                 );
                 t.composite_parent = Some((0, 0));
                 t.composite_slab_gen = slab_gen;
+                t.composite_globals_state = CompositeGlobalsState::Main;
             }
             t.clear_bound_pages();
             t.slab_gen = slab_gen;
