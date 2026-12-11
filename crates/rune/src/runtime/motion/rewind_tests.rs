@@ -17,7 +17,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
 
     fn form_view(s: &FormState, _: &mut Cx<FormState>) -> El {
         let mut redacted_parent = text("masked-parent").key("redacted-parent");
-        redacted_parent.text_mut().unwrap().redacted = true;
+        redacted_parent.static_text_mut().unwrap().redacted = true;
         let redacted_parent = redacted_parent.child(
             el().key("redacted-child")
                 .child(el().key("redacted-grandchild").trace_name("redacted_leaf")),
@@ -120,7 +120,7 @@ fn has_secure_nodes_and_record_rewind_redact_exiting_children_under_newly_secure
         col()
             .key("root")
             .size(240.0, 160.0)
-            .child(memo(s.tick, |_| {
+            .child(memo("memo-slot", s.tick, || {
                 el().key("memo-public").size(80.0, 20.0).fill(Color::WHITE)
             }))
             .child(vault)
