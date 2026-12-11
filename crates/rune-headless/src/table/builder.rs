@@ -2,19 +2,21 @@
 //! [`rune::El::virtual_rows_erased`], and WAI-ARIA `table` / `grid` / `treegrid` helpers.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::ops::RangeInclusive;
 use std::rc::Rc;
 
 use rune::{
-    DragHandler, El, GrowthSpec, KeyHandler, ScrollSpec, StateAccess, StateRef, Tx, TxHandler, col,
-    el, row,
+    BoolHandler, DragHandler, El, GrowthSpec, KeyHandler, PointerHandler, ScrollSpec, StateAccess,
+    StateRef, Tx, TxHandler, col, el, row,
 };
 
 use crate::{Lens, StrHandler, pin_lens};
 
 use super::state::{TableColumnSpec, TableState};
 use super::{
-    SortDir, TableRole, TableRowNesting, aria_column_header, aria_resize_handle, aria_row,
-    aria_table,
+    CellCoord, CellSelection, SortDir, TableRole, TableRowNesting, aria_cell_selected,
+    aria_column_header, aria_resize_handle, aria_row, aria_table,
 };
 
 /// Type-erased read-only projection from [`StateRef`] to `&TableState`.
@@ -29,6 +31,53 @@ pub type TableHeaderRender = Rc<dyn Fn(TableHeaderRenderState<'_>) -> El>;
 pub type TableRowRender = Rc<dyn Fn(StateRef<'_>, TableRowRenderState<'_>) -> El>;
 /// Type-erased optional treegrid row nesting provider.
 pub type TableRowNestingFn = Rc<dyn Fn(StateRef<'_>, usize) -> Option<TableRowNesting>>;
+/// Type-erased cell selection callback `(state, coord, tx)`.
+pub type TableCellSelectHandler = Rc<dyn Fn(StateAccess<'_>, CellCoord, &mut Tx)>;
+
+/// Canonical virtual-row element key (`"{table_key}-row-{row_id}"`) used by [`Table`].
+pub fn table_row_key(table_key: &str, row_id: &str) -> String {
+    [table_key, "-row-", row_id].concat()
+}
+
+/// Canonical grid-cell element key (`"{table_key}-cell-{row}-{col}"`) used by [`Table`] for
+/// `aria-activedescendant` and horizontal reveal.
+pub fn table_cell_key(table_key: &str, coord: CellCoord) -> String {
+    format!("{table_key}-cell-{}-{}", coord.row, coord.col)
+}
+
+struct CellBindCtx {
+    table_key: String,
+    focus_key: String,
+    role: TableRole,
+    state_mut: Option<Lens<TableState>>,
+    on_cell_select: Option<TableCellSelectHandler>,
+}
+
+struct ActiveRowCtx {
+    cells: CellSelection,
+    bind: Rc<CellBindCtx>,
+}
+
+thread_local! {
+    static ACTIVE_ROW_CTX: RefCell<Vec<ActiveRowCtx>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RowCtxGuard;
+
+impl RowCtxGuard {
+    fn push(cells: CellSelection, bind: Rc<CellBindCtx>) -> Self {
+        ACTIVE_ROW_CTX.with(|stack| stack.borrow_mut().push(ActiveRowCtx { cells, bind }));
+        Self
+    }
+}
+
+impl Drop for RowCtxGuard {
+    fn drop(&mut self) {
+        ACTIVE_ROW_CTX.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
 
 /// Snapshot passed to [`Table::render_header`] for each visible column.
 #[derive(Clone, Copy, Debug)]
@@ -62,6 +111,136 @@ pub struct TableRowRenderState<'a> {
     pub nesting: Option<TableRowNesting>,
 }
 
+impl TableRowRenderState<'_> {
+    /// Snapshot of the table's current 2D [`CellSelection`] during [`Table::render_row`]
+    /// (empty [`CellSelection::default`] when constructed outside [`Table::build`]).
+    pub fn cells(&self) -> CellSelection {
+        ACTIVE_ROW_CTX.with(|stack| {
+            stack.borrow().last().map_or_else(CellSelection::default, |ctx| ctx.cells)
+        })
+    }
+
+    /// 0-based active column index when this row contains the active grid cell.
+    pub fn active_col(&self) -> Option<usize> {
+        self.cells().active_col_for_row(self.index)
+    }
+
+    /// Inclusive `(start_col, end_col)` 0-based column bounds selected on this row by the active
+    /// [`CellSelection`] rectangle, if this row intersects that range.
+    pub fn selected_cols(&self) -> Option<(usize, usize)> {
+        self.cells().selected_cols_for_row(self.index)
+    }
+
+    /// Inclusive 0-based column range selected on this row by the active [`CellSelection`]
+    /// rectangle, if this row intersects that range.
+    pub fn selected_col_range(&self) -> Option<RangeInclusive<usize>> {
+        self.selected_cols().map(|(lo, hi)| lo..=hi)
+    }
+
+    /// Returns `true` when `(self.index, col)` is the active grid cell.
+    pub fn is_cell_active(&self, col: usize) -> bool {
+        self.active_col() == Some(col)
+    }
+
+    /// Returns `true` when `(self.index, col)` lies inside the active [`CellSelection`]
+    /// rectangle.
+    pub fn is_cell_selected(&self, col: usize) -> bool {
+        self.selected_cols().is_some_and(|(lo, hi)| (lo..=hi).contains(&col))
+    }
+
+    /// Canonical element key (`"{table_key}-cell-{row}-{col}"`) for cell `(self.index, col)`,
+    /// matching [`Table`]'s `aria-activedescendant` and horizontal reveal target.
+    pub fn cell_key(&self, col: usize) -> String {
+        let coord = CellCoord::new(self.index, col);
+        ACTIVE_ROW_CTX.with(|stack| {
+            let stack = stack.borrow();
+            let table_key = stack.last().map_or("", |c| c.bind.table_key.as_str());
+            table_cell_key(table_key, coord)
+        })
+    }
+
+    /// Decorates `el` as an interactive grid cell (or static table cell) at 0-based visible
+    /// column `col`: assigns the canonical [`table_cell_key`] on interactive grids — overriding
+    /// any prior key on `el` so `aria-activedescendant` and horizontal reveal always target this
+    /// cell (place custom keys on a child element inside the cell if needed; static
+    /// [`TableRole::Table`] preserves a pre-set key) — applies `role="gridcell"` / `"cell"`,
+    /// 1-based `aria-colindex`, and `aria-selected`, and wires pointer press, `Shift`-click
+    /// range extension, and drag-over rectangular selection against [`TableState`].
+    pub fn cell(&self, el: El, col: usize) -> El {
+        self.cell_with_span(el, col, None)
+    }
+
+    /// Like [`Self::cell`], also emitting `aria-colspan` when `col_span` is `Some`.
+    pub fn cell_with_span(&self, el: El, col: usize, col_span: Option<usize>) -> El {
+        let coord = CellCoord::new(self.index, col);
+        let bind =
+            ACTIVE_ROW_CTX.with(|stack| stack.borrow().last().map(|ctx| Rc::clone(&ctx.bind)));
+        let interactive = bind.as_deref().is_none_or(|c| c.role != TableRole::Table);
+        let selected = interactive.then(|| self.is_cell_selected(col));
+        let mut cell = el;
+        if let Some(ctx) = bind.as_deref()
+            && (interactive || cell.key_ref().is_none())
+        {
+            cell = cell.key(table_cell_key(&ctx.table_key, coord));
+        }
+        cell = aria_cell_selected(cell, interactive, Some(col + 1), col_span, selected);
+        let Some(ctx) = bind.as_deref().filter(|c| c.role != TableRole::Table) else {
+            return cell;
+        };
+        if ctx.state_mut.is_none() && ctx.on_cell_select.is_none() {
+            return cell;
+        }
+        let state_mut_press = ctx.state_mut.clone();
+        let on_cell_select = ctx.on_cell_select.clone();
+        let focus_key = ctx.focus_key.clone();
+        cell = cell
+            .press_on_down()
+            .focusable(false)
+            .chain_on_press(TxHandler::from_erased(move |mut sa, tx| {
+                if let Some(lens) = &state_mut_press {
+                    lens(sa.reborrow()).press_cell(coord, tx.mods());
+                }
+                tx.focus(focus_key.clone(), false);
+                if let Some(cb) = &on_cell_select {
+                    cb(sa, coord, tx);
+                }
+            }));
+        if let Some(state_mut_drag) = ctx.state_mut.clone() {
+            let state_mut_end = state_mut_drag.clone();
+            let on_cell_drag = ctx.on_cell_select.clone();
+            cell = cell
+                .chain_on_pressing_change_handler(BoolHandler::from_erased(
+                    move |sa, pressing, tx| {
+                        if !pressing {
+                            let st = state_mut_end(sa);
+                            if st.is_cell_dragging() {
+                                st.end_cell_drag();
+                            }
+                        }
+                        tx.live_only();
+                    },
+                ))
+                .chain_on_pointer_move_local_handler(PointerHandler::from_erased(
+                    move |mut sa, ev, tx| {
+                        if !ev.pressing || ev.touch() {
+                            tx.live_only();
+                            return;
+                        }
+                        let changed = state_mut_drag(sa.reborrow()).drag_over_cell(coord);
+                        if changed {
+                            if let Some(cb) = &on_cell_drag {
+                                cb(sa, coord, tx);
+                            }
+                        } else {
+                            tx.live_only();
+                        }
+                    },
+                ));
+        }
+        cell
+    }
+}
+
 /// Zero-chrome, type-erased virtualized headless table/grid/treegrid builder.
 pub struct Table {
     key: String,
@@ -86,6 +265,7 @@ pub struct Table {
     render_row: Option<TableRowRender>,
     on_sort: Option<TableSortHandler>,
     on_row_select: Option<StrHandler>,
+    on_cell_select: Option<TableCellSelectHandler>,
 }
 
 impl Table {
@@ -119,6 +299,7 @@ impl Table {
             render_row: None,
             on_sort: None,
             on_row_select: None,
+            on_cell_select: None,
         }
     }
 
@@ -301,6 +482,22 @@ impl Table {
         self
     }
 
+    /// Registers a typed callback invoked when a grid cell is pressed or drag-extended.
+    pub fn on_cell_select<S: 'static>(
+        self,
+        f: impl Fn(&mut S, CellCoord, &mut Tx) + 'static,
+    ) -> Self {
+        self.on_cell_select_handler(Rc::new(move |s, coord, tx| {
+            f(s.downcast::<S>(), coord, tx)
+        }))
+    }
+
+    /// Type-erased counterpart to [`Self::on_cell_select`].
+    pub fn on_cell_select_handler(mut self, handler: TableCellSelectHandler) -> Self {
+        self.on_cell_select = Some(handler);
+        self
+    }
+
     /// Builds the zero-chrome virtualized `table`/`grid`/`treegrid` element using `snapshot`.
     pub fn build(self, snapshot: &TableState) -> El {
         let declared_ids: Vec<&str> = self.columns.iter().map(|c| c.id.as_str()).collect();
@@ -312,6 +509,16 @@ impl Table {
         if root.key_ref().is_none() && !self.key.is_empty() {
             root = root.key(self.key.clone());
         }
+        let viewport_key = [self.key.as_str(), "-viewport"].concat();
+        let focus_key = root
+            .key_ref()
+            .filter(|k| !k.is_empty())
+            .map_or_else(|| self.key.clone(), str::to_owned);
+        let reveal_scope = if focus_key.is_empty() {
+            viewport_key.clone()
+        } else {
+            focus_key.clone()
+        };
         root = aria_table(
             root,
             self.role,
@@ -324,6 +531,9 @@ impl Table {
             if self.multi_select {
                 root = root.multiselectable(true);
             }
+            if let Some(active) = snapshot.cells().active {
+                root = root.active_descendant(table_cell_key(&self.key, active));
+            }
         }
 
         // Keyboard cell navigation when interactive and state_mut is bound.
@@ -333,10 +543,26 @@ impl Table {
             let rows = self.row_count;
             let cols = vis_col_count;
             let page = self.page_rows;
-            root = root.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
-                state_mut(s)
-                    .handle_cell_key(ev, tx.key_direction(), rows, cols, page)
-                    .is_some()
+            let row_id = self.row_id.clone();
+            let table_key = self.key.clone();
+            let scope = reveal_scope;
+            root = root.on_key_handler(KeyHandler::from_erased(move |mut s, ev, tx| {
+                let Some(next) = state_mut(s.reborrow()).handle_cell_key(
+                    ev,
+                    tx.key_direction(),
+                    rows,
+                    cols,
+                    page,
+                ) else {
+                    return false;
+                };
+                let row_key = match &row_id {
+                    Some(f) => table_row_key(&table_key, &f(s.as_state_ref(), next.row)),
+                    None => format!("{table_key}-row-{}", next.row),
+                };
+                tx.scroll_into_view_in(scope.clone(), row_key);
+                tx.scroll_into_view_in(scope.clone(), table_cell_key(&table_key, next));
+                true
             }));
         }
 
@@ -417,8 +643,16 @@ impl Table {
         let on_row_select = self.on_row_select;
         let row_count = self.row_count;
         let multi = self.multi_select;
+        let interactive_grid = self.role != TableRole::Table;
         let key_k = table_key.clone();
         let key_b = table_key.clone();
+        let cell_ctx = Rc::new(CellBindCtx {
+            table_key: table_key.clone(),
+            focus_key: focus_key.clone(),
+            role: self.role,
+            state_mut: state_mut.clone(),
+            on_cell_select: self.on_cell_select,
+        });
 
         let body = col()
             .key([table_key.as_str(), "-rows"].concat())
@@ -428,7 +662,7 @@ impl Table {
                 row_count,
                 self.estimated_row_height,
                 move |s, idx| match &row_id_k {
-                    Some(f) => Cow::Owned([key_k.as_str(), "-row-", &*f(s, idx)].concat()),
+                    Some(f) => Cow::Owned(table_row_key(&key_k, &f(s, idx))),
                     None => Cow::Owned(format!("{key_k}-row-{idx}")),
                 },
                 move |s, idx| {
@@ -436,49 +670,65 @@ impl Table {
                         Some(f) => f(s, idx),
                         None => Cow::Owned(idx.to_string()),
                     };
-                    let (selected, focused) = match &state_ref {
+                    let (selected, focused, cells) = match &state_ref {
                         Some(get) => {
                             let st = get(s);
-                            (st.is_row_selected(&id_cow), st.focused_row() == Some(idx))
+                            (
+                                st.is_row_selected(&id_cow),
+                                st.focused_row() == Some(idx),
+                                *st.cells(),
+                            )
                         }
-                        None => (false, false),
+                        None => (false, false, CellSelection::default()),
                     };
                     let nesting = row_nesting.as_ref().and_then(|f| f(s, idx));
                     let row_index = idx + row_offset;
                     let mut row_el = match &render_row {
-                        Some(r) => r(
-                            s,
-                            TableRowRenderState {
-                                index: idx,
-                                row_index,
-                                id: &id_cow,
-                                selected,
-                                focused,
-                                nesting,
-                            },
-                        ),
+                        Some(r) => {
+                            let _guard = RowCtxGuard::push(cells, Rc::clone(&cell_ctx));
+                            r(
+                                s,
+                                TableRowRenderState {
+                                    index: idx,
+                                    row_index,
+                                    id: &id_cow,
+                                    selected,
+                                    focused,
+                                    nesting,
+                                },
+                            )
+                        }
                         None => row(),
                     };
                     if row_el.key_ref().is_none() {
-                        row_el = row_el.key([key_b.as_str(), "-row-", &*id_cow].concat());
+                        row_el = row_el.key(table_row_key(&key_b, &id_cow));
                     }
                     if state_mut.is_some() || on_row_select.is_some() {
                         let id_owned = id_cow.into_owned();
                         let state_mut = state_mut.clone();
                         let on_row_select = on_row_select.clone();
-                        let focus_key = key_b.clone();
+                        let focus_key = focus_key.clone();
                         row_el = row_el.on_press(TxHandler::from_erased(
                             move |mut sa, tx| {
                                 if let Some(lens) = &state_mut {
                                     let st = lens(sa.reborrow());
-                                    if multi && tx.mods().cmd {
+                                    let mods = tx.mods();
+                                    if multi && mods.cmd {
                                         let id_c = id_owned.clone();
-                                        st.click_row(row_count, idx, true, tx.mods(), |_| {
+                                        st.click_row(row_count, idx, true, mods, |_| {
                                             id_c.clone()
                                         });
                                     } else {
                                         st.select_row(id_owned.clone());
                                         st.set_focused_row(Some(idx));
+                                    }
+                                    if interactive_grid && vis_col_count > 0 {
+                                        let col = st
+                                            .cells()
+                                            .active
+                                            .map_or(0, |c| c.col.min(vis_col_count - 1));
+                                        st.press_cell(CellCoord::new(idx, col), mods);
+                                        st.end_cell_drag();
                                     }
                                 }
                                 tx.focus(focus_key.clone(), false);
@@ -495,7 +745,7 @@ impl Table {
 
         root.child(
             col()
-                .key([table_key.as_str(), "-viewport"].concat())
+                .key(viewport_key)
                 .w_full()
                 .grow(1.0)
                 .scroll(ScrollSpec { stick_bottom: false })
