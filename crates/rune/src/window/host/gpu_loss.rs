@@ -211,6 +211,18 @@ impl Host {
         if self.poll_gpu_loss() {
             return false;
         }
+        let (minimized, raw_inner) = self.win.as_ref().map_or((false, (0, 0)), |w| {
+            let s = w.window.inner_size();
+            (w.minimized(), (s.width, s.height))
+        });
+        match crate::window::host::create::recovery_gate(self.life.finished(), self.win.is_some(), minimized, raw_inner) {
+            crate::window::host::create::RecoveryGate::Cancelled => return false,
+            crate::window::host::create::RecoveryGate::Suspended => {
+                if let Some(w) = self.win.as_mut() { w.surface_ok = false; w.backoff_step(BackoffEvent::Lapsed); }
+                return false;
+            }
+            crate::window::host::create::RecoveryGate::Proceed => {}
+        }
         let (Some(w), Some((gpu, _))) = (self.win.as_mut(), self.gpu.as_ref()) else {
             self.latch_loss_latch(GpuFailureKind::DeviceLost, "the GPU device is gone");
             return false;
@@ -225,22 +237,39 @@ impl Host {
         w.presented = None;
         w.damage.reset();
         #[cfg(target_os = "windows")]
-        {
+        let lost_topmost = {
+            let invalid = !w.native.mode.is_handover_valid();
+            if invalid {
+                #[cfg(feature = "windows-system-material")]
+                { let native = &mut w.native; native.materials.on_device_loss(native.mode.handover_mut()); }
+                { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
+            }
             w.native.slot.reset();
-        }
+            invalid.then(|| w.native.mode.handover().map(crate::platform::win32::dcomp_handover::Handover::topmost)).flatten()
+        };
         #[cfg(target_os = "macos")]
         w.native.slot_wake.detach_surface(w.surface.as_ref());
         drop(w.surface.take());
         #[cfg(target_os = "windows")]
-        let visual = w.native.mode.visual();
+        let visual_res: Result<Option<*mut std::ffi::c_void>, String> = if let Some(topmost) = lost_topmost {
+            drop(w.native.mode.take_handover());
+            crate::platform::win32::hwnd(&window)
+                .ok_or_else(|| "window has no Win32 HWND".to_owned())
+                .and_then(|hwnd| crate::platform::win32::dcomp_handover::Handover::new_with_topmost(hwnd as isize, topmost))
+                .map(|handover| { let v = handover.visual(); w.native.mode.install_rebinding(handover); Some(v) })
+        } else {
+            Ok(w.native.mode.visual())
+        };
         let surface_res = {
             #[cfg(target_os = "windows")]
-            if let Some(visual) = visual {
-                // SAFETY: `w.native.mode` keeps the visual's `Handover` alive with this surface.
-                unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }
-                    .map_err(|e| e.to_string())
-            } else {
-                gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())
+            match visual_res {
+                Ok(Some(visual)) => {
+                    // SAFETY: `w.native.mode` keeps the visual's `Handover` alive with this surface.
+                    unsafe { gpu.instance.create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CompositionVisual(visual)) }
+                        .map_err(|e| e.to_string())
+                }
+                Ok(None) => gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string()),
+                Err(err) => Err(err),
             }
             #[cfg(not(target_os = "windows"))]
             gpu.instance.create_surface(window.clone()).map_err(|e| e.to_string())

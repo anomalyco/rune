@@ -82,6 +82,13 @@ impl Windows {
                     proxy.send_event(WakeEvent::MaterialPolicyChanged).ok();
                 }));
             }
+            #[cfg(target_os = "windows")]
+            {
+                let proxy = this.proxy.clone();
+                crate::platform::win32::session_lock::set_revalidate_waker(std::sync::Arc::new(move || {
+                    proxy.send_event(WakeEvent::SessionRevalidate).ok();
+                }));
+            }
             app_events::install_quit(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);

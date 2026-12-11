@@ -639,6 +639,8 @@ pub(super) fn submit_and_present_window(
         *drawable = l.native.dxgi_present.record_present(surface, crate::time::now(), hz);
     }
     let mut idle_wait = FrameIdleWait::default();
+    #[cfg(target_os = "windows")]
+    let mut terminal_commit_error = None;
     // A swap chain made again on a handed-over window's visual takes over now (`cpu_frame`).
     #[cfg(target_os = "windows")]
     if matches!(l.native.mode, handover::SurfaceMode::Rebinding { .. })
@@ -648,8 +650,11 @@ pub(super) fn submit_and_present_window(
         )
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
-        if let Err(error) = handover.commit() { eprintln!("rune: the window's new swap chain couldn't take over: {error}"); }
-        l.native.mode = handover::SurfaceMode::Handed { handover };
+        if let Err(error) = handover.commit() {
+            terminal_commit_error = super::create::handle_rebind_commit_failure(l, handover, host.terminal_loss.is_terminal(), error);
+        } else {
+            l.native.mode = handover::SurfaceMode::Handed { handover };
+        }
     }
     // Synchronized drag resize exit (`RUNE_RESIZE_SYNC=1`): once this normal flip-model frame
     // finishes on the GPU, re-attach DirectComposition and free drag resources.
@@ -683,7 +688,7 @@ pub(super) fn submit_and_present_window(
     }
     // The window shows once the GPU has finished a frame matching its current size.
     #[cfg(target_os = "windows")]
-    if l.native.cloak.held() && {
+    if l.surface_ok && l.native.cloak.held() && {
         let inner = l.window.inner_size();
         crate::platform::win32::Cloak::size_matches(
             (l.config.width, l.config.height),
@@ -699,7 +704,7 @@ pub(super) fn submit_and_present_window(
     }
     // The frame reached the screen only if the device stayed alive through submit, present, and
     // any synchronous wait above; a lost frame must keep `surface_retries` moving toward GiveUp.
-    let present_ok = finalize_present_retries(gpu.is_lost(), &mut l.surface_retries);
+    let present_ok = finalize_present_retries(gpu.is_lost() || !l.surface_ok, &mut l.surface_retries);
     if present_ok {
         if pose_only && let Some(fid) = encoded_present_frame_id {
             host.note_retained_pose_submit_succeeded(fid);
@@ -710,6 +715,11 @@ pub(super) fn submit_and_present_window(
             host.retire_failed_retained_frame(fid, pose_only, crate::present::PoseRejectReason::SurfaceOrDeviceLost);
         }
         *encoded_present_frame_id_out = None;
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(reason) = terminal_commit_error {
+        host.fail_terminal_rebind_commit(reason);
+        return crate::time::now();
     }
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else { return crate::time::now(); };
     if present_ok {

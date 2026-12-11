@@ -122,6 +122,55 @@ impl SurfaceMode {
         }
     }
 
+    /// Fast, zero-COM check for whether any owned `Handover` has already been marked invalid.
+    pub(in crate::window) fn handover_invalidated(&self) -> bool {
+        self.handover().is_some_and(Handover::is_invalidated)
+    }
+
+    /// Queries `IDCompositionDevice::CheckDeviceState` on any owned `Handover`. Returns `true`
+    /// when no `Handover` is owned (plain HWND or CPU surface).
+    pub(in crate::window) fn is_handover_valid(&self) -> bool {
+        self.handover().is_none_or(Handover::is_device_valid)
+    }
+
+    /// Snapshot of an owned `Handover`'s device validity, target slot, and monotonic generation.
+    pub(in crate::window) fn handover_status(&self) -> Option<crate::window::host::create::HandoverStatus> {
+        self.handover().map(|handover| crate::window::host::create::HandoverStatus {
+            valid: handover.is_device_valid(),
+            topmost: handover.topmost(),
+            generation: handover.generation(),
+        })
+    }
+
+    /// Marks an owned `Handover` invalid so the next recovery tears it down and reconstructs a
+    /// fresh composition device/target instead of reusing a broken visual.
+    pub(in crate::window) fn invalidate_handover(&self) {
+        if let Some(handover) = self.handover() {
+            handover.invalidate();
+        }
+    }
+
+    /// Detaches and returns an owned `Handover`, resetting `self` to `SurfaceMode::Gpu` so the
+    /// caller can drop the old-generation COM objects in order before creating a replacement
+    /// target or plain HWND swap chain.
+    pub(in crate::window) fn take_handover(&mut self) -> Option<Handover> {
+        match self {
+            SurfaceMode::Handed { .. } | SurfaceMode::Rebinding { .. } => {
+                match std::mem::take(self) {
+                    SurfaceMode::Handed { handover } | SurfaceMode::Rebinding { handover } => Some(handover),
+                    SurfaceMode::Gpu | SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. } => unreachable!(),
+                }
+            }
+            SurfaceMode::Gpu | SurfaceMode::Cpu { .. } | SurfaceMode::HandingOver { .. } => None,
+        }
+    }
+
+    /// Installs a freshly constructed `Handover` in `Rebinding` state so it commits only once the
+    /// replacement swap chain presents its first valid frame.
+    pub(in crate::window) fn install_rebinding(&mut self, handover: Handover) {
+        *self = SurfaceMode::Rebinding { handover };
+    }
+
     /// A new swap chain went on the handed-over window's visual (`Host::reattach`).
     pub(in crate::window) fn rebind(&mut self) {
         if let SurfaceMode::Handed { .. } = self {
