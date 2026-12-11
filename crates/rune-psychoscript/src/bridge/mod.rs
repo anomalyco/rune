@@ -350,6 +350,9 @@ struct LimitsKey {
     max_source_bytes: Option<usize>,
     slice_ms: Option<u64>,
     max_steps: Option<u64>,
+    max_objects: Option<usize>,
+    max_strings: Option<usize>,
+    max_array_length: Option<usize>,
     clock_thread_cpu: bool,
 }
 
@@ -364,6 +367,9 @@ impl From<psychoscript::Limits> for LimitsKey {
             clock,
             slice_ms,
             max_steps,
+            max_objects,
+            max_strings,
+            max_array_length,
         } = l;
         LimitsKey {
             timeout_ms,
@@ -373,6 +379,9 @@ impl From<psychoscript::Limits> for LimitsKey {
             max_source_bytes,
             slice_ms,
             max_steps,
+            max_objects,
+            max_strings,
+            max_array_length,
             clock_thread_cpu: clock == psychoscript::Clock::ThreadCpu,
         }
     }
