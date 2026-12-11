@@ -19,7 +19,7 @@ use wgpu::custom::BlasCompactCallback;
 
 use crate::lazy_init::{Effect, Subresource};
 
-use super::super::encode::clear_subresource;
+use super::super::encode::{clear_subresource, zero_shared_subresource};
 use super::super::ray_query::BlasRaw;
 use super::super::resource::TextureRaw;
 use super::super::{Obj, Shared};
@@ -241,7 +241,10 @@ impl Shared {
         );
     }
 
-    /// Encodes clear-only render passes for `subresources` into the pre-submit clears command buffer.
+    /// Zeroes `subresources` before subsequent GPU work: `MTLStorageMode::Shared` textures zero
+    /// directly on the CPU per subresource (falling back to a clear-only render pass only when an
+    /// active encoder or upload holds a Shared render target), and Private textures encode
+    /// clear-only render passes into the pre-submit clears command buffer, never opening a blit.
     pub(in super::super) fn clear_subresources(
         &self,
         texture: &Arc<TextureRaw>,
@@ -252,6 +255,15 @@ impl Shared {
         }
         let mut iter = subresources.into_iter().peekable();
         if iter.peek().is_none() {
+            return;
+        }
+        if texture.is_shared()
+            && (texture.wait_idle(self)
+                || !texture.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+        {
+            for sub in iter {
+                zero_shared_subresource(self, texture, sub);
+            }
             return;
         }
         let mut st = self.lock();

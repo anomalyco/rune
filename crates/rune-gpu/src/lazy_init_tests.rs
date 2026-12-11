@@ -161,3 +161,31 @@ fn shared_initialized_target_marks_discarded_subresource_for_zero_clear() {
     assert_eq!(effects, vec![Effect::ClearSubresource(sub(0, 0))]);
     assert!(!shared.has_uninit());
 }
+
+#[test]
+fn shared_full_first_write_emits_no_clear_effects() {
+    let shared = LazyInit::new(1, 1);
+    assert!(shared.has_uninit());
+    let effects = collect(shared.step(Event::WriteFull(SubresourceRange::single(0, 0))));
+    assert!(effects.is_empty(), "full first write must not emit ClearSubresource");
+    assert!(!shared.has_uninit());
+    assert!(collect(shared.step(Event::Read(SubresourceRange::single(0, 0)))).is_empty());
+    assert!(collect(shared.step(Event::WritePartial(SubresourceRange::single(0, 0)))).is_empty());
+}
+
+#[test]
+fn shared_multi_mip_tracks_each_mip_independently() {
+    let shared = LazyInit::new(3, 1);
+    assert!(collect(shared.step(Event::WriteFull(SubresourceRange::single(0, 0)))).is_empty());
+    assert!(shared.has_uninit(), "mips 1 and 2 remain uninitialized");
+    assert!(
+        collect(shared.step(Event::WritePartial(SubresourceRange::single(0, 0)))).is_empty(),
+        "partial write to already-initialized mip 0 must not emit clears"
+    );
+    let mip1 = collect(shared.step(Event::Read(SubresourceRange::single(1, 0))));
+    assert_eq!(mip1, vec![Effect::ClearSubresource(sub(1, 0))]);
+    assert!(shared.has_uninit(), "mip 2 still uninitialized");
+    let mip2 = collect(shared.step(Event::WritePartial(SubresourceRange::single(2, 0))));
+    assert_eq!(mip2, vec![Effect::ClearSubresource(sub(2, 0))]);
+    assert!(!shared.has_uninit());
+}

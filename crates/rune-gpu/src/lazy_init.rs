@@ -1,10 +1,10 @@
-//! Per-(mip, layer) lazy zero-initialization state machine for Private render-target textures.
+//! Per-(mip, layer) lazy zero-initialization state machine for Metal textures.
 //!
-//! A newly created Private `RENDER_ATTACHMENT` texture starts with every `(mip, layer)` marked
-//! uninitialized instead of queuing an eager `zero_texture` blit. The state machine decides
-//! whether an upcoming render-pass attachment, shader sample, copy, or partial write needs a
-//! load-action promotion or a clear-only render pass, and transitions to `State::Initialized`
-//! once every subresource has been initialized.
+//! Newly created Private `RENDER_ATTACHMENT` and `MTLStorageMode::Shared` textures start with
+//! every `(mip, layer)` marked uninitialized instead of eagerly zeroing on creation. The state
+//! machine decides whether an upcoming render-pass attachment, shader sample, copy, or partial
+//! write needs a load-action promotion, a clear-only render pass, or a per-subresource CPU
+//! zeroing pass, and transitions to `State::Initialized` once every subresource is initialized.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -257,8 +257,9 @@ impl LazyInit {
         Self { shape, any_uninit, state: Mutex::new(state) }
     }
 
-    /// Starts fully initialized (e.g. a CPU-zeroed `Shared` render target) while preserving
-    /// `shape` so a subsequent `StoreOp::Discard` can mark the discarded subresource uninitialized.
+    /// Starts fully initialized while preserving `shape` so a subsequent `StoreOp::Discard` can
+    /// mark the discarded subresource uninitialized.
+    #[cfg(test)]
     pub(crate) fn initialized(mips: u32, layers: u32) -> Self {
         Self {
             shape: Shape::new(mips, layers),

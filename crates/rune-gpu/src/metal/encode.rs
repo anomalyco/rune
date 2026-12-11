@@ -19,7 +19,7 @@ use objc2::runtime::ProtocolObject;
 use parking_lot::Mutex;
 use wgpu::custom::*;
 
-use crate::lazy_init::{Effect, Event, SubresourceRange};
+use crate::lazy_init::{Effect, Event, Subresource, SubresourceRange};
 use super::compute::MetalComputePass;
 use super::pass::MetalPass;
 use super::query::QuerySet;
@@ -337,19 +337,32 @@ impl Zeros {
     }
 }
 
-/// Walks every `(mip, slice, y)` strip of `texture` that fits in `ZEROS` bytes.
-fn for_each_zero_strip(texture: &TextureRaw, mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, usize, usize, usize, usize, usize, usize, usize, bool)) {
+/// Walks every `(slice, z, y)` strip of one `(mip, layer)` subresource that fits in `ZEROS` bytes.
+fn for_each_zero_strip_subresource(
+    texture: &TextureRaw,
+    mip: u32,
+    layer: u32,
+    mut f: impl FnMut(&ProtocolObject<dyn MTLTexture>, usize, usize, usize, usize, usize, usize, usize, usize, bool),
+) {
     let (Some(raw), Some(block)) = (&texture.raw, texture.format.block_copy_size(None)) else { return };
+    if mip >= texture.mips || layer >= texture.layers { return }
     let (bw, bh) = texture.format.block_dimensions();
     let three = texture.dimension == wgpu::TextureDimension::D3;
-    for mip in 0..texture.mips as usize {
-        let (w, h) = ((raw.width() >> mip).max(1), (raw.height() >> mip).max(1));
-        let row = w.div_ceil(bw as usize) * block as usize;
-        let strip = (ZEROS / row).max(1) * bh as usize;
-        let slices = if three { (raw.depth() >> mip).max(1) } else { texture.layers as usize };
-        for s in 0..slices {
-            let (slice, z) = if three { (0, s) } else { (s, 0) };
-            for y in (0..h).step_by(strip) { f(raw, mip, slice, z, y, w, strip.min(h - y), row, bh as usize, three); }
+    let mip_us = mip as usize;
+    let (w, h) = ((raw.width() >> mip_us).max(1), (raw.height() >> mip_us).max(1));
+    let row = w.div_ceil(bw as usize) * block as usize;
+    let strip = (ZEROS / row).max(1) * bh as usize;
+    if three {
+        let depth = (raw.depth() >> mip_us).max(1);
+        for z in 0..depth {
+            for y in (0..h).step_by(strip) {
+                f(raw, mip_us, 0, z, y, w, strip.min(h - y), row, bh as usize, true);
+            }
+        }
+    } else {
+        let slice = layer as usize;
+        for y in (0..h).step_by(strip) {
+            f(raw, mip_us, slice, 0, y, w, strip.min(h - y), row, bh as usize, false);
         }
     }
 }
@@ -357,24 +370,31 @@ fn for_each_zero_strip(texture: &TextureRaw, mut f: impl FnMut(&ProtocolObject<d
 /// Zeroes every mip and layer of a new texture, which wgpu promises reads as zero until written.
 pub(super) fn zero_texture(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, zeros: &Zeros, texture: &TextureRaw) {
     if texture.sample_count > 1 { return }
-    for_each_zero_strip(texture, |raw, mip, slice, z, y, w, rows, row, _, _| {
-        // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
-        unsafe {
-            blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-                &zeros.0, 0, row, 0, MTLSize { width: w, height: rows, depth: 1 }, raw, slice, mip, MTLOrigin { x: 0, y, z })
+    for mip in 0..texture.mips {
+        for layer in 0..texture.layers {
+            for_each_zero_strip_subresource(texture, mip, layer, |raw, mip, slice, z, y, w, rows, row, _, _| {
+                // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes.
+                unsafe {
+                    blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+                        &zeros.0, 0, row, 0, MTLSize { width: w, height: rows, depth: 1 }, raw, slice, mip, MTLOrigin { x: 0, y, z })
+                }
+            });
         }
-    });
+    }
 }
 
-/// Zeroes every mip and layer of a new `MTLStorageMode::Shared` texture on the CPU, avoiding a
-/// `zero_texture` blit encoder.
-pub(super) fn zero_shared_texture(texture: &TextureRaw) {
+/// Zeroes one `(mip, layer)` subresource of an `MTLStorageMode::Shared` texture on the CPU via
+/// `replaceRegion`, never opening a blit command encoder (#3806, #6101).
+pub(super) fn zero_shared_subresource(shared: &Shared, texture: &TextureRaw, sub: Subresource) {
     static ZERO_BYTES: [u8; ZEROS] = [0; ZEROS];
+    if texture.raw.is_none() || sub.mip >= texture.mips || sub.layer >= texture.layers { return }
+    shared.note_shared_texture_zero();
+    texture.note_zeroed();
     let one_d = texture.dimension == wgpu::TextureDimension::D1;
     let zero_ptr = NonNull::new(ZERO_BYTES.as_slice().as_ptr().cast_mut())
         .expect("static slice pointer is non-null")
         .cast::<core::ffi::c_void>();
-    for_each_zero_strip(texture, |raw, mip, slice, z, y, w, rows, row, bh, three| {
+    for_each_zero_strip_subresource(texture, sub.mip, sub.layer, |raw, mip, slice, z, y, w, rows, row, bh, three| {
         let region = MTLRegion { origin: MTLOrigin { x: 0, y, z }, size: MTLSize { width: w, height: rows, depth: 1 } };
         let (bpr, bpi) = (if one_d { 0 } else { row }, if three { row * rows.div_ceil(bh) } else { 0 });
         // SAFETY: each strip is within the mip and reads at most `ZEROS` bytes; `zero_ptr` carries
@@ -386,7 +406,7 @@ pub(super) fn zero_shared_texture(texture: &TextureRaw) {
 /// Writes a tightly packed `width × height` rectangle of an idle shared texture at `(x, y)`.
 /// False, writing nothing, for a format without a block size, an empty rectangle, `data` too
 /// short, or a rectangle past the texture's mip 0.
-pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
+pub(super) fn replace_texture_rect(shared: &Shared, texture: &TextureRaw, x: u32, y: u32, width: u32, height: u32, data: &[u8]) -> bool {
     let Some(raw) = &texture.raw else { return false };
     let Some(block) = texture.format.block_copy_size(None) else { return false };
     if width == 0 || height == 0 { return false }
@@ -397,6 +417,17 @@ pub(super) fn replace_texture_rect(texture: &TextureRaw, x: u32, y: u32, width: 
         || (y as usize).checked_add(height as usize).is_none_or(|end| end > raw.height())
     {
         return false;
+    }
+    if let Some(lazy) = &texture.lazy_init && lazy.has_uninit() {
+        let at = wgpu::Origin3d { x, y, z: 0 };
+        let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
+        let range = SubresourceRange { base_mip: 0, mips: 1, base_layer: 0, layers: 1 };
+        let event = if is_full_mip(texture, 0, at, size) { Event::WriteFull(range) } else { Event::WritePartial(range) };
+        for effect in lazy.step(event) {
+            if let Effect::ClearSubresource(sub) = effect {
+                zero_shared_subresource(shared, texture, sub);
+            }
+        }
     }
     let region = MTLRegion {
         origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
@@ -435,15 +466,26 @@ pub(super) fn replace_texture(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d
     }
 }
 
-/// Whether a 2D copy at `(at, size)` covers every texel of mip `mip` of `texture`.
+/// Whether a copy at `(at, size)` covers every texel of mip `mip` of `texture` (for every
+/// target array layer in 2D/2DArray, or the full mip depth in 3D).
 pub(super) fn is_full_mip(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> bool {
     let w = texture.size.width.checked_shr(mip).unwrap_or(0).max(1);
     let h = texture.size.height.checked_shr(mip).unwrap_or(0).max(1);
-    at.x == 0 && at.y == 0 && size.width >= w && size.height >= h
+    let d_ok = if texture.dimension == wgpu::TextureDimension::D3 {
+        let d = texture.size.depth_or_array_layers.checked_shr(mip).unwrap_or(0).max(1);
+        at.z == 0 && size.depth_or_array_layers >= d
+    } else {
+        true
+    };
+    at.x == 0 && at.y == 0 && size.width >= w && size.height >= h && d_ok
 }
 
-fn copy_range(mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> SubresourceRange {
-    SubresourceRange { base_mip: mip, mips: 1, base_layer: at.z, layers: size.depth_or_array_layers }
+pub(super) fn copy_range(texture: &TextureRaw, mip: u32, at: wgpu::Origin3d, size: wgpu::Extent3d) -> SubresourceRange {
+    if texture.dimension == wgpu::TextureDimension::D3 {
+        SubresourceRange { base_mip: mip, mips: 1, base_layer: 0, layers: 1 }
+    } else {
+        SubresourceRange { base_mip: mip, mips: 1, base_layer: at.z, layers: size.depth_or_array_layers }
+    }
 }
 
 /// Clears one `(mip, layer)` of a Private render-attachment texture to zero via a clear-only render
@@ -452,11 +494,23 @@ pub(super) fn clear_subresource(shared: &Shared, cb: &ProtocolObject<dyn MTLComm
     super::clear::clear_subresource_aspect(shared, cb, texture, mip, layer, crate::texture_clear::ClearAspect::for_format_all(texture.format))
 }
 
-/// Executes any lazy-clear effects for `texture` directly on `rec.pass_buffer()` before a copy.
+/// Executes any lazy-clear effects for `texture` before a copy or mipgen: Shared textures zero on
+/// the CPU per subresource (falling back to a GPU clear render pass only for an in-encoder Shared
+/// render target), and Private render targets clear via a clear-only render pass on `rec`.
 /// Returns `false` if the command buffer or clear render encoder returned `nil`.
 pub(super) fn clear_on_encoder(rec: &mut Rec, texture: &Arc<TextureRaw>, effects: Effects<Effect>) -> bool {
     if effects.is_empty() { return true }
     let shared = rec.shared_arc();
+    if texture.is_shared()
+        && (texture.wait_idle(&shared) || !texture.usage.contains(wgpu::TextureUsages::RENDER_ATTACHMENT))
+    {
+        for effect in effects {
+            if let Effect::ClearSubresource(sub) = effect {
+                zero_shared_subresource(&shared, texture, sub);
+            }
+        }
+        return true;
+    }
     let Some(cb) = rec.pass_buffer() else { return false };
     for effect in effects {
         if let Effect::ClearSubresource(sub) = effect && !clear_subresource(&shared, cb, texture, sub.mip, sub.layer) {
@@ -517,7 +571,7 @@ fn texture_to_buffer(blit: &ProtocolObject<dyn MTLBlitCommandEncoder>, src: Text
 fn lazy_clear_copy(rec: &mut Rec, tex: &Arc<TextureRaw>, info: &wgpu::TexelCopyTextureInfo<'_>, size: wgpu::Extent3d, is_write: bool) -> bool {
     let Some(lazy) = &tex.lazy_init else { return true };
     if !lazy.has_uninit() { return true }
-    let range = copy_range(info.mip_level, info.origin, size);
+    let range = copy_range(tex, info.mip_level, info.origin, size);
     let event = if !is_write { Event::Read(range) } else if is_full_mip(tex, info.mip_level, info.origin, size) { Event::WriteFull(range) } else { Event::WritePartial(range) };
     clear_on_encoder(rec, tex, lazy.step(event))
 }
