@@ -39,7 +39,7 @@ pub mod android;
 #[cfg(test)]
 mod android_tests;
 mod content;
-mod html;
+pub(crate) mod html;
 #[cfg(any(target_os = "ios", test))]
 mod ios;
 #[cfg(test)]
@@ -57,7 +57,7 @@ pub mod uri_list;
 pub mod watch;
 mod write;
 #[cfg(any(target_os = "windows", test))]
-mod windows;
+pub(crate) mod windows;
 #[cfg(test)]
 mod windows_tests;
 #[cfg(any(x11, test))]

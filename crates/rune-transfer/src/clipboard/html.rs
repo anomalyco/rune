@@ -397,12 +397,24 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Returns whether `html` already begins with a Windows `CF_HTML` (`HTML Format`) header.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) fn is_cf_html(html: &str) -> bool {
+    html.starts_with("Version:0.9\r\nStartHTML:")
+        || html.starts_with("Version:1.0\r\nStartHTML:")
+}
+
 /// Packs an HTML fragment into a Windows `CF_HTML` (`HTML Format`) payload whose header
 /// offsets (`StartHTML`, `EndHTML`, `StartFragment`, `EndFragment`) are UTF-8 byte offsets
-/// from the start of the payload, including the header. arboard writes Windows copies itself;
-/// this builds payloads for [`unpack_cf_html`]'s tests.
+/// from the start of the payload, including the header.
+///
+/// Inputs that already begin with a `CF_HTML` header (`Version:0.9\r\nStartHTML:` or
+/// `Version:1.0\r\nStartHTML:`) are returned verbatim to avoid double-wrapping.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn pack_cf_html(fragment: &str) -> String {
+    if is_cf_html(fragment) {
+        return fragment.to_owned();
+    }
     use std::fmt::Write as _;
     const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";

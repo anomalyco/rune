@@ -1,4 +1,4 @@
-use super::{pack_cf_html, sanitize_html as clean, unpack_cf_html};
+use super::{is_cf_html, pack_cf_html, sanitize_html as clean, unpack_cf_html};
 
 #[test]
 fn formatting_survives() {
@@ -125,4 +125,39 @@ fn cf_html_uses_utf8_byte_offsets_and_tolerates_minus_one_offsets() {
 
     let out_of_bounds = "Version:0.9\r\nStartHTML:0000000100\r\nEndHTML:0000099999\r\nStartFragment:0000000500\r\nEndFragment:0000099999\r\n<b>fallback</b>";
     assert_eq!(unpack_cf_html(out_of_bounds.as_bytes()).as_deref(), Some("<b>fallback</b>"));
+}
+
+#[test]
+fn pack_cf_html_avoids_double_wrapping_and_emits_exact_utf8_offsets() {
+    let fragment = "<b>Café 🦀</b>";
+    let packed = pack_cf_html(fragment);
+    assert!(is_cf_html(&packed));
+    assert!(!is_cf_html(fragment));
+
+    let parse_header = |key: &str| -> usize {
+        packed
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .expect(key)
+            .parse()
+            .expect("numeric CF_HTML offset")
+    };
+    let start_html = parse_header("StartHTML:");
+    let end_html = parse_header("EndHTML:");
+    let start_frag = parse_header("StartFragment:");
+    let end_frag = parse_header("EndFragment:");
+
+    assert_eq!(end_html, packed.len());
+    assert!(packed[start_html..end_html].starts_with("<html>\r\n<body>\r\n<!--StartFragment-->"));
+    assert!(packed[start_html..end_html].ends_with("<!--EndFragment-->\r\n</body>\r\n</html>"));
+    assert_eq!(&packed[start_frag..end_frag], fragment);
+
+    let repacked = pack_cf_html(&packed);
+    assert_eq!(repacked, packed);
+    assert_eq!(repacked.matches("Version:0.9\r\nStartHTML:").count(), 1);
+    assert_eq!(unpack_cf_html(repacked.as_bytes()).as_deref(), Some(fragment));
+
+    let v1 = packed.replacen("Version:0.9\r\n", "Version:1.0\r\n", 1);
+    assert!(is_cf_html(&v1));
+    assert_eq!(pack_cf_html(&v1), v1);
 }

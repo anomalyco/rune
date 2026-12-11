@@ -234,9 +234,12 @@ impl DragItem {
     /// or [`MAX_CUSTOM_DATA_BYTES`] are ignored.
     ///
     /// On macOS each MIME type is written to the first `NSPasteboardItem` under its UTI (or a
-    /// deterministic `dyn.*` UTI for unregistered types). On Windows each MIME type is registered
-    /// as a clipboard format (`RegisterClipboardFormatW`, cached process-wide up to 256 distinct
-    /// custom names) and attached to the OLE `IDataObject`. On Wayland each MIME type is offered
+    /// deterministic `dyn.*` UTI for unregistered types). On Windows standard MIME types map to
+    /// their native clipboard formats (`text/html` -> `HTML Format` with `CF_HTML` framing,
+    /// `text/rtf` / `application/rtf` -> `Rich Text Format`, `text/plain` -> `CF_UNICODETEXT`,
+    /// `image/png` -> `PNG`) while other MIME types are registered via `RegisterClipboardFormatW`
+    /// (cached process-wide up to 256 distinct custom names) and attached to the OLE `IDataObject`.
+    /// On Wayland each MIME type is offered
     /// on `wl_data_source` in insertion order (overriding any colliding built-in MIME type) and
     /// streamed off the UI thread over a non-blocking pipe.
     ///
