@@ -207,6 +207,7 @@ impl Host {
             on_open_failed,
             on_close,
             on_rest: None,
+            on_memory_warning: None,
             on_active_trim,
             on_quit: None,
             on_quit_cleanup: None,

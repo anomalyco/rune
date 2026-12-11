@@ -231,6 +231,21 @@ impl Host {
         self.flush_rest_if_ran(event_loop, before)
     }
 
+    /// Handles a desktop OS memory-pressure warning inside the window's turn scope: trims Rune's
+    /// own caches (dropping images too when unseen), invokes `App::on_rest` and
+    /// `App::on_memory_warning` in order, trims renderer pools / heap, and flushes any `Tx` side
+    /// effects queued by those hooks.
+    pub(in crate::window) fn memory_warning_in_turn(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.started || self.life.finished() || self.poll_gpu_loss() {
+            return;
+        }
+        let all = !self.life.shown()
+            || !self.life.uncovered()
+            || self.shown_win().is_none_or(|w| w.minimized());
+        self.give_back_with_warning(all, true);
+        self.flush_rest_side_effects(event_loop);
+    }
+
     /// Windows: runs [`Self::look`] and flushes `Tx` side effects if covering the window invoked
     /// `App::on_rest`. Returns `true` if shell dispatch finished the host or began exiting.
     #[cfg(target_os = "windows")]

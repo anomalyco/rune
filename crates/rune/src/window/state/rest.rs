@@ -161,21 +161,12 @@ pub(crate) fn step(state: &mut Rest, event: RestEvent) -> Effects<RestEffect> {
     }
 }
 
-/// Whether the system says memory is low (Windows' low-memory resource notification).
-#[cfg(target_os = "windows")]
-#[allow(unsafe_code)]
+/// Whether the operating system currently reports low memory or memory pressure (macOS
+/// `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Linux `/proc/pressure/memory` & `/proc/meminfo` /
+/// cgroup v2 limits, and Windows `LowMemoryResourceNotification`).
 pub(crate) fn low_memory() -> bool {
-    use windows_sys::Win32::System::Memory::{CreateMemoryResourceNotification, LowMemoryResourceNotification, QueryMemoryResourceNotification};
-    static EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    // SAFETY: the notification handle is made once and never closed; the query writes one BOOL.
-    let event = *EVENT.get_or_init(|| unsafe { CreateMemoryResourceNotification(LowMemoryResourceNotification) } as usize);
-    let mut low = 0;
-    // SAFETY: as above.
-    event != 0 && unsafe { QueryMemoryResourceNotification(event as _, &mut low) } != 0 && low != 0
+    crate::platform::memory_pressure::low_memory()
 }
-
-#[cfg(not(target_os = "windows"))]
-pub(crate) fn low_memory() -> bool { false }
 /// Whether `give_back(false)` (visible idle rest after [`REST_AFTER`]) should issue one
 /// non-blocking `Device::poll(Poll)` before trimming renderer caches.
 ///

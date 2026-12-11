@@ -281,6 +281,11 @@ impl ApplicationHandler<WakeEvent> for Windows {
                     this.cleanup(event_loop);
                     return;
                 }
+                WakeEvent::MemoryWarning => {
+                    this.memory_warning(event_loop);
+                    this.cleanup(event_loop);
+                    return;
+                }
                 #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
                 WakeEvent::MaterialPolicyChanged => {
                     for host in this.hosts.iter_mut().flatten() {

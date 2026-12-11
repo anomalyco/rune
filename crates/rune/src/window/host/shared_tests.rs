@@ -238,6 +238,7 @@ fn shared_window_on_frame_drawn_runs_via_typed_window_app_with_window_key_and_sh
         on_open_failed: None,
         on_close: None,
         on_rest: None,
+        on_memory_warning: None,
         on_active_trim: None,
         on_quit: None,
         on_quit_cleanup: None,

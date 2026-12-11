@@ -161,6 +161,8 @@ pub(super) struct Windows {
     pub(super) power_watch: crate::power::PowerWatch,
     /// Opt-in platform clipboard change watcher for `App::on_clipboard_change`.
     pub(super) clipboard_watch: crate::clipboard::watch::ClipboardWatch,
+    /// Desktop OS memory-pressure monitor driving `rest::low_memory()` and `App::on_memory_warning`.
+    pub(super) memory_pressure: crate::platform::memory_pressure::MemoryPressureWatch,
     /// Wayland `ext_session_lock_v1` lifecycle controller (reports `Unsupported` off Wayland).
     pub(super) session_lock: session_lock::SessionLockController,
     /// Front-to-back host focus/open order for cross-window in-app drag z-order fallback.

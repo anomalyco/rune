@@ -266,7 +266,7 @@ use chrome::uses_drag_regions;
 #[cfg(not(target_arch = "wasm32"))]
 use host::Host;
 #[cfg(all(test, not(target_arch = "wasm32")))]
-pub(crate) use host::app::{TypedWindowApp, WindowApp};
+pub(crate) use host::app::{TypedWindowApp, WindowApp, memory_warning_app};
 #[cfg(test)]
 use host::setup_waker;
 #[cfg(test)]

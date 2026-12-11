@@ -101,6 +101,11 @@ pub(crate) enum WakeEvent {
     /// OS clipboard changed (`crate::clipboard::watch`); delivered to every live host's `App::on_clipboard_change`.
     #[cfg(not(target_arch = "wasm32"))]
     ClipboardChange,
+    /// Desktop OS memory-pressure warning (`crate::platform::memory_pressure`); trims Rune's own
+    /// caches and runs `App::on_rest` / `App::on_memory_warning` on every live host.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    MemoryWarning,
     /// Windows: system effects policy changed (Transparency effects, Energy/Battery Saver,
     /// `CompositionCapabilities`, High Contrast, or Remote Desktop); every host reconciles
     /// `El::system_material` native vs fallback state.
@@ -263,6 +268,8 @@ pub(crate) trait AnyHost {
     fn has_clipboard_change_hook(&self) -> bool { false }
     /// Runs `App::on_clipboard_change` as an update.
     fn clipboard_change_hook(&mut self, _event_loop: &ActiveEventLoop) {}
+    /// Trims caches and runs `App::on_rest` / `App::on_memory_warning` on desktop memory pressure.
+    fn memory_warning(&mut self, _event_loop: &ActiveEventLoop) {}
     /// Applies what was asked of it through its handle since the last wake, now rather than
     /// when that wake arrives.
     fn apply_pending(&mut self, _event_loop: &ActiveEventLoop) {}

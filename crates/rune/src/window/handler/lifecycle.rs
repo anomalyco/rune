@@ -92,6 +92,7 @@ impl Windows {
             app_events::install_quit(&this.hosts, &this.proxy);
             this.power_watch.sync(&this.hosts, &this.proxy);
             this.clipboard_watch.sync(&this.hosts, &this.proxy);
+            this.memory_pressure.start(&this.proxy);
             crate::open_url::incoming::settle();
             // A window opened at launch took it; a GPU kept for a later one would sit idle until then.
             crate::render::discard_prewarm();
@@ -168,6 +169,10 @@ impl Windows {
             // The frames windows want next (`redraw`), and on Windows the paints the system keeps
             // putting off behind another window's.
             let now = crate::time::now();
+            if !event_loop.exiting() && this.memory_pressure.poll(now) {
+                this.memory_warning(event_loop);
+                this.cleanup(event_loop);
+            }
             #[cfg(any(feature = "tooling", feature = "hot", debug_assertions, test))]
             if !event_loop.exiting()
                 && let Some(inspect) = this.inspect.as_mut()
@@ -306,6 +311,7 @@ impl Windows {
         self.display_watch.shutdown();
         self.power_watch.shutdown();
         self.clipboard_watch.shutdown();
+        self.memory_pressure.shutdown();
         let step = app_events::exiting_hosts(
             &mut self.hosts,
             &mut self.on_display_close,

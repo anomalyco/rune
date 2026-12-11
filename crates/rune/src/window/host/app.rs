@@ -42,6 +42,20 @@ pub(in crate::window) fn give_back_app(app: &mut dyn WindowApp, all: bool, launc
     !all && stale
 }
 
+/// Runs the runtime and app half of a desktop OS memory-pressure warning: drops images on unseen
+/// non-launcher windows, trims Rune's rest caches, invokes `on_rest` (if any) followed by
+/// `on_memory_warning` (if any), and returns whether a still-visible window (`!all`) became stale
+/// and needs a redraw.
+pub(in crate::window) fn memory_warning_app(app: &mut dyn WindowApp, all: bool, launcher: bool) -> bool {
+    if all && !launcher {
+        app.rt_mut().drop_images();
+    }
+    app.rt_mut().rest();
+    let rest_stale = app.run_on_rest();
+    let warn_stale = app.run_on_memory_warning();
+    !all && (rest_stale || warn_stale)
+}
+
 /// Everything the non-generic window host needs of its typed app state `S`.
 pub(crate) trait WindowApp {
     fn rt(&self) -> &RuntimeCore;
@@ -60,6 +74,7 @@ pub(crate) trait WindowApp {
     fn keep_visible_during_quit_cleanup(&self) -> bool;
     fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup) -> bool;
     fn run_on_rest(&mut self) -> bool;
+    fn run_on_memory_warning(&mut self) -> bool;
     fn run_on_active_trim(&mut self) -> bool;
     fn queue_on_reopen(&mut self, has_visible_windows: bool) -> Option<Arc<AtomicBool>>;
     fn has_power(&self) -> bool;
@@ -206,6 +221,7 @@ pub(in crate::window) fn test_app_with_requests<S: 'static>(
         on_open_failed: None,
         on_close,
         on_rest: None,
+        on_memory_warning: None,
         on_active_trim: None,
         on_quit,
         on_quit_cleanup: None,
@@ -242,6 +258,7 @@ pub(crate) struct TypedWindowApp<S: 'static> {
     pub(super) on_open_failed: Option<fn(&mut S, &str, &mut Tx)>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_active_trim: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
@@ -280,6 +297,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_open_failed: None,
             on_close: None,
             on_rest: None,
+            on_memory_warning: None,
             on_active_trim: None,
             on_quit: None,
             on_quit_cleanup: None,
@@ -345,6 +363,7 @@ impl<S: 'static> TypedWindowApp<S> {
             on_open_failed: spec.on_open_failed,
             on_close: spec.on_close,
             on_rest: None,
+            on_memory_warning: None,
             on_active_trim: spec.on_active_trim,
             on_quit: None,
             on_quit_cleanup: None,
@@ -370,8 +389,8 @@ impl<S: 'static> TypedWindowApp<S> {
 
     #[cfg(test)]
     pub(crate) fn from_app(mut app: crate::App<S>, waker: crate::runtime::Waker) -> Self {
-        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
-            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
+        let (on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_reopen, on_power, on_clipboard_change, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup) = (
+            app.on_close_request, app.on_quit_request, app.on_open_failed, app.on_close, app.on_rest, app.on_memory_warning, app.on_active_trim, app.on_reopen, app.on_power, app.on_clipboard_change, app.on_quit, app.on_quit_cleanup, app.keep_visible_during_quit_cleanup,
         );
         let on_open_args = app.on_open_args.take();
         let on_spotlight_open = app.on_spotlight_open.take();
@@ -396,7 +415,7 @@ impl<S: 'static> TypedWindowApp<S> {
         };
         let turn_scope = rt.take_turn_scope();
         Self {
-            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
+            rt, shared, shared_waker: waker, shared_defaults: Some(shared_defaults), comp, on_frame_drawn: None, on_close_request, on_quit_request, on_open_failed, on_close, on_rest, on_memory_warning, on_active_trim, on_quit, on_quit_cleanup, keep_visible_during_quit_cleanup, on_reopen, on_power, on_clipboard_change, on_open_args, on_spotlight_open, on_services, on_window_event, on_geometry, on_placement, on_edr, turn_scope, turn_scope_key: None,
             keep_layout, kept_layout: layout_seed,
             #[cfg(all(debug_assertions, not(target_os = "android")))]
             dev_state,
@@ -560,6 +579,15 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         let Some(f) = self.on_rest else { return false };
         #[cfg(feature = "hot")]
         let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_rest", f, s, tx));
+        #[cfg(not(feature = "hot"))]
+        let stale = self.rt.update_if(f);
+        stale
+    }
+
+    fn run_on_memory_warning(&mut self) -> bool {
+        let Some(f) = self.on_memory_warning else { return false };
+        #[cfg(feature = "hot")]
+        let stale = self.rt.update_if(|s, tx| crate::hot::patched_or_original!("on_memory_warning", f, s, tx));
         #[cfg(not(feature = "hot"))]
         let stale = self.rt.update_if(f);
         stale
