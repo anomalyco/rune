@@ -78,6 +78,11 @@ pub(super) trait AndroidPage {
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
+    fn trim_memory(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool;
     #[allow(clippy::too_many_arguments)]
     fn touch(
         &mut self,
@@ -320,6 +325,18 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
             #[cfg(not(target_os = "android"))]
             crate::clipboard::flush_memory(rt.core_mut());
         }
+    }
+
+    fn trim_memory(
+        &mut self,
+        #[cfg(target_os = "android")] gpu: Option<&crate::render::Gpu>,
+        action: super::memory::TrimMemoryAction,
+    ) -> bool {
+        self.trim_memory_inner(
+            #[cfg(target_os = "android")]
+            gpu,
+            action,
+        )
     }
 
     fn touch(

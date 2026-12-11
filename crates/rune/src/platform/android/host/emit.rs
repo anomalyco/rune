@@ -216,7 +216,9 @@ pub(super) fn dispatch_with_target(
     HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else { return };
-        if !host.matches_view(env, view_obj) {
+        if (matches!(event, Event::TrimMemory(_)) && view_obj.is_null())
+            || !host.matches_view(env, view_obj)
+        {
             return;
         }
         if let Some(hz) = refresh_hz {
@@ -500,6 +502,15 @@ pub(super) fn dispatch_with_target(
                     apply_view_schedule(env, &host.bridge, Effect::CancelFrame);
                     if let Some(detached) = host.take_bridge_for_detach(env) {
                         shutdown_bridge.bridge = Some(detached);
+                    }
+                }
+                Effect::TrimMemory(action) => {
+                    let stale = host.stack.trim_memory_on_surface(host.surface.as_ref(), action);
+                    if stale && host.state.can_draw() {
+                        let follow = machine::step(&mut host.state, Event::Wake);
+                        for next in follow {
+                            apply_view_schedule(env, &host.bridge, next);
+                        }
                     }
                 }
                 Effect::Shutdown => {

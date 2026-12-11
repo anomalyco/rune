@@ -73,6 +73,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeDetachForConfigChange", c"()J", native_detach_for_config_change as *const () as *mut c_void),
             jni_method(c"nativeReattach", c"(J)Z", native_reattach as *const () as *mut c_void),
             jni_method(c"nativeDestroyParked", c"(J)Z", native_destroy_parked as *const () as *mut c_void),
+            jni_method(c"nativeTrimMemory", c"(I)V", native_trim_memory as *const () as *mut c_void),
             jni_method(c"nativeDestroy", c"()V", native_destroy as *const () as *mut c_void),
             jni_method(c"nativeFilePickResult", c"(J[Ljava/lang/String;[Ljava/lang/String;)V", document::native_file_pick_result as *const () as *mut c_void),
             jni_method(c"nativeFilePickCancelled", c"(J)V", document::native_file_pick_cancelled as *const () as *mut c_void),
@@ -743,6 +744,23 @@ unsafe extern "system" fn native_destroy_parked(
         } else {
             JNI_FALSE
         }
+    })
+}
+
+unsafe extern "system" fn native_trim_memory(env: *mut JNIEnv, this: jobject, level: jint) {
+    jni_guard((), || {
+        if this.is_null() {
+            return;
+        }
+        let is_current = HOST.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|host| !host.state.is_inactive() && host.matches_view(env, this))
+        });
+        if !is_current {
+            return;
+        }
+        let _ = dispatch(env, this, Event::TrimMemory(level), ptr::null_mut());
     })
 }
 

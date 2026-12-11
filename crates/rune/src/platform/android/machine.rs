@@ -7,6 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::editor::EditorConfig;
+use super::memory::{TrimMemoryAction, classify_trim_memory};
 use super::touch;
 use crate::TouchPhase;
 use crate::machine::Effects;
@@ -113,7 +114,7 @@ impl State {
     }
 
     #[inline]
-    fn can_draw(&self) -> bool {
+    pub(crate) fn can_draw(&self) -> bool {
         !self.destroyed
             && !self.detached
             && self.resumed
@@ -196,6 +197,9 @@ pub(crate) enum Event {
     ReattachActivity,
     /// Destroy a parked host only if it is still detached with this exact retain token.
     DestroyParked(u64),
+    /// Android `ComponentCallbacks2.onTrimMemory(level)` (or `onLowMemory()` mapped to
+    /// `TRIM_MEMORY_COMPLETE`).
+    TrimMemory(i32),
     /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,
 }
@@ -262,6 +266,9 @@ pub(crate) enum Effect {
     /// Detach and release the old `RuneView` JNI bridge, link target, surface, and pending wakes
     /// while keeping the `PageStack`, `Runtime`s, and GPU device parked for Activity recreation.
     DetachHost,
+    /// Release runtime and GPU caches according to `action`, and invoke app `on_rest` /
+    /// `on_memory_warning` hooks as appropriate.
+    TrimMemory(TrimMemoryAction),
     Shutdown,
 }
 
@@ -729,6 +736,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             effects.push(Effect::DetachHost);
         }
         Event::ReattachActivity | Event::DestroyParked(_) => {}
+        Event::TrimMemory(level) => {
+            if let Some(action) = classify_trim_memory(level) {
+                effects.push(Effect::TrimMemory(action));
+            }
+        }
         Event::Destroy => {
             (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
             if state.ime_editor.take().is_some() {

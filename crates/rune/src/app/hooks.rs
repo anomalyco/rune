@@ -133,16 +133,20 @@ impl<S: 'static> App<S> {
         on_visibility(f: fn(&mut S, bool, &mut Tx)) => runtime.on_visibility;
         /// Runs when a window rests: it has drawn nothing for 10 s (1 s while the system says memory
         /// is low), or it was hidden, minimised or covered whole (and on iOS when the app enters the
-        /// background or receives `UIApplicationDidReceiveMemoryWarningNotification`). By then its
-        /// renderer and Rune's own caches have given back what they keep for frames to come
-        /// (`window::rest`); this is for the app's caches of what isn't on screen. Return whether
-        /// state the view reads changed (normally false: nothing on screen should).
+        /// background or receives `UIApplicationDidReceiveMemoryWarningNotification`, and on Android
+        /// when `ComponentCallbacks2.onTrimMemory` reports `TRIM_MEMORY_RUNNING_LOW`,
+        /// `TRIM_MEMORY_UI_HIDDEN`, or memory pressure). By then its renderer and Rune's own caches
+        /// have given back what they keep for frames to come (`window::rest`); this is for the
+        /// app's caches of what isn't on screen. Return whether state the view reads changed
+        /// (normally false: nothing on screen should).
         on_rest(f: fn(&mut S, &mut Tx) -> bool) => on_rest;
         /// Runs when the operating system reports memory pressure
-        /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS), after Rune has trimmed its
-        /// own image atlases, glyph/text caches, and GPU scratch buffers (and after [`Self::on_rest`]
-        /// if registered). Drop non-essential app caches here and return whether visible state
-        /// changed (normally `false`).
+        /// (`UIApplicationDidReceiveMemoryWarningNotification` on iOS; Android
+        /// `ComponentCallbacks2.onTrimMemory` with `TRIM_MEMORY_RUNNING_CRITICAL`,
+        /// `TRIM_MEMORY_BACKGROUND` or higher, or `onLowMemory`), after Rune has trimmed its own
+        /// image atlases, glyph/text caches, and GPU scratch buffers (and after [`Self::on_rest`] if
+        /// registered). Drop non-essential app caches here and return whether visible state changed
+        /// (normally `false`).
         on_memory_warning(f: fn(&mut S, &mut Tx) -> bool) => on_memory_warning;
         /// Hear the input method for an editor the app draws itself, whose caret is marked with
         /// [`El::ime_cursor`](crate::El::ime_cursor): `Ime::Preedit` with its cursor range (draw it

@@ -2,6 +2,7 @@ package dev.rune
 
 import android.app.Activity
 import android.content.ActivityNotFoundException
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -97,6 +98,9 @@ open class RuneView @JvmOverloads constructor(
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+    @Volatile
+    private var destroyed = false
+    private var componentCallbacks: ComponentCallbacks2? = null
     private var crossWindowBlurListener: Consumer<Boolean>? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
@@ -135,6 +139,27 @@ open class RuneView @JvmOverloads constructor(
             return nativeA11yPerformAction(virtualViewId, action, arguments)
         }
     }
+
+    /**
+     * Whether [RuneView] automatically registers a [ComponentCallbacks2] listener on
+     * `context.applicationContext` while attached to a window.
+     *
+     * Enabled by default so embedded hosts receive OS `onTrimMemory` / `onLowMemory` signals
+     * automatically. [RuneActivity] sets this to `false` because it forwards its own
+     * [Activity.onTrimMemory] / [Activity.onLowMemory] callbacks directly to [onTrimMemory] /
+     * [onLowMemory] without duplicating delivery. Hosts that forward manually from their own
+     * [android.app.Application.onTrimMemory] can likewise set this to `false`.
+     */
+    var autoRegisterMemoryCallbacks: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            if (!value) {
+                unregisterComponentCallbacks()
+            } else if (isAttachedToWindow && !detached && !destroyed) {
+                registerComponentCallbacks()
+            }
+        }
 
     /**
      * Optional launcher for Android Storage Access Framework document pickers
@@ -204,6 +229,7 @@ open class RuneView @JvmOverloads constructor(
         super.onAttachedToWindow()
         if (detached) return
         registerCrossWindowBlurListener()
+        registerComponentCallbacks()
         syncSystemAppearance()
         syncTextScale()
         syncDarkMode()
@@ -212,6 +238,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     override fun onDetachedFromWindow() {
+        unregisterComponentCallbacks()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
         selectionOverlay.dismissAll()
@@ -733,6 +760,41 @@ open class RuneView @JvmOverloads constructor(
         val wm = context.getSystemService(WindowManager::class.java) ?: return
         try {
             wm.removeCrossWindowBlurEnabledListener(listener)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
+        }
+    }
+
+    private fun registerComponentCallbacks() {
+        if (!autoRegisterMemoryCallbacks || detached || destroyed || componentCallbacks != null) return
+        val appCtx = context.applicationContext ?: return
+        val cb = object : ComponentCallbacks2 {
+            override fun onTrimMemory(level: Int) {
+                this@RuneView.onTrimMemory(level)
+            }
+
+            override fun onConfigurationChanged(newConfig: Configuration) = Unit
+
+            @Suppress("DEPRECATION")
+            @Deprecated("Deprecated in Android 14; kept as fallback for older APIs.")
+            override fun onLowMemory() {
+                this@RuneView.onLowMemory()
+            }
+        }
+        try {
+            appCtx.registerComponentCallbacks(cb)
+            componentCallbacks = cb
+        } catch (_: Throwable) {
+            // Ignore host environments whose application context rejects component callbacks.
+        }
+    }
+
+    private fun unregisterComponentCallbacks() {
+        val cb = componentCallbacks ?: return
+        componentCallbacks = null
+        val appCtx = context.applicationContext ?: return
+        try {
+            appCtx.unregisterComponentCallbacks(cb)
         } catch (_: Throwable) {
             // Ignore teardown races.
         }
@@ -1357,6 +1419,35 @@ open class RuneView @JvmOverloads constructor(
         if (!detached) nativeStop()
     }
 
+    /**
+     * Forwards an Android [ComponentCallbacks2.onTrimMemory] level into Rune so it trims unused
+     * or unseen image, glyph/text, and GPU caches and invokes `App::on_rest` /
+     * `App::on_memory_warning` as appropriate.
+     *
+     * Safe to call from an embedding [Activity], a custom [android.app.Application.onTrimMemory],
+     * or while stopped; ignored while detached from a window or once [detachForConfigChange] /
+     * [onDestroy] has run.
+     */
+    fun onTrimMemory(level: Int) {
+        if (detached || destroyed || !isAttachedToWindow) return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            nativeTrimMemory(level)
+        } else {
+            mainHandler.post {
+                if (detached || destroyed || !isAttachedToWindow) return@post
+                nativeTrimMemory(level)
+            }
+        }
+    }
+
+    /**
+     * Legacy [ComponentCallbacks2.onLowMemory] fallback for pre-Android 14 devices; forwards as
+     * `TRIM_MEMORY_COMPLETE` (80).
+     */
+    fun onLowMemory() {
+        onTrimMemory(TRIM_MEMORY_COMPLETE_LEVEL)
+    }
+
     fun onDarkModeChanged(dark: Boolean) {
         if (detached) return
         nativeDarkMode(dark)
@@ -1415,6 +1506,7 @@ open class RuneView @JvmOverloads constructor(
 
     private fun teardownViewCallbacks() {
         detached = true
+        unregisterComponentCallbacks()
         imeEnabled = false
         imeAutofillHint = null
         imeAutofillOff = false
@@ -1456,6 +1548,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     fun onDestroy() {
+        destroyed = true
         if (detached) return
         teardownViewCallbacks()
         val token = parkedHostToken
@@ -1520,6 +1613,7 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativeWake()
     private external fun nativeDetachForConfigChange(): Long
     private external fun nativeReattach(token: Long): Boolean
+    private external fun nativeTrimMemory(level: Int)
     private external fun nativeDestroy()
     private external fun nativeFilePickResult(
         requestId: Long,
@@ -1632,6 +1726,8 @@ open class RuneView @JvmOverloads constructor(
 
         @JvmStatic
         private external fun nativeDestroyParked(token: Long): Boolean
+        /** `ComponentCallbacks2.TRIM_MEMORY_COMPLETE`, kept literal for API 34+ warning cleanliness. */
+        private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0

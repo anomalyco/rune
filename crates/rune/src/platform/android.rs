@@ -34,6 +34,9 @@ mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
+pub(crate) mod memory;
+#[cfg(test)]
+mod memory_tests;
 mod page;
 pub(crate) mod perf_hint;
 #[cfg(test)]

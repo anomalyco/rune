@@ -323,6 +323,8 @@ impl<S: 'static> WindowSpec<S> {
         on_frame_landed(f: impl Fn(&mut S, crate::FrameLanded, &mut crate::Tx) + 'static);
         /// Runs when this window rests, like `App::on_rest`.
         on_rest(f: fn(&mut S, &mut crate::Tx) -> bool);
+        /// Runs when the operating system reports memory pressure, like [`App::on_memory_warning`].
+        on_memory_warning(f: fn(&mut S, &mut crate::Tx) -> bool);
         /// Runs periodically while this window draws continuously without resting, like
         /// [`App::on_active_trim`].
         on_active_trim(f: fn(&mut S, &mut crate::Tx) -> bool);
