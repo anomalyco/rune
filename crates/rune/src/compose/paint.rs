@@ -28,10 +28,17 @@ pub(crate) fn draw_default_ui(
     }
     renderer.set_fade_stops(rt.fade_stops());
     crate::frame::host_step::sync_effect_slices(renderer, rt);
-    let (clock_before, outlines_before) = (rt.text.atlas.clock(), rt.text.atlas.outlines.generation());
+    let (clock_before, outlines_before, caches_before) = (
+        rt.text.atlas.clock(),
+        rt.text.atlas.outlines.generation(),
+        rt.text.atlas.resident_caches.len(),
+    );
     let paint = rt.paint_buffers_mut();
     renderer.prepare_ui(device, queue, paint.atlas, paint.instances, size);
-    if rt.text.atlas.clock() != clock_before || rt.text.atlas.outlines.generation() != outlines_before {
+    if rt.text.atlas.clock() != clock_before
+        || rt.text.atlas.outlines.generation() != outlines_before
+        || rt.text.atlas.resident_caches.len() < caches_before
+    {
         rt.invalidate();
     }
     renderer.draw(encoder, target, clear);

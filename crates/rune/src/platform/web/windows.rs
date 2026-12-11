@@ -155,17 +155,28 @@ impl WebWindows {
         if !self.gpu.iter().any(Option::is_some) {
             return;
         }
-        self.manager.for_each_rt_mut(|rt| {
-            rt.text.atlas.resident_caches.clear();
+        let gpu_slots = &mut self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, rt| {
+            let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else {
+                return;
+            };
+            let had_images = !rt.images.pages.is_empty();
+            let caches_before = rt.text.atlas.resident_caches.len();
+            let tiles_before = rt.text.atlas.resident_cache_tiles.len();
             rt.drop_images();
             rt.rest();
-        });
-        let mut resident = std::collections::HashMap::new();
-        let empty_images = crate::pixels::ImageAtlas::default();
-        for slot in self.gpu.iter_mut().flatten() {
-            let _ = slot.renderer.give_back(true, &mut resident, &empty_images);
+            slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+            let _ = slot.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
             slot.renderer.trim_uploads();
-        }
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            let evicted = atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before;
+            if had_images || evicted {
+                rt.invalidate();
+            }
+        });
         self.staged = Vec::new();
     }
 

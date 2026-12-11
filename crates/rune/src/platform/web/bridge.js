@@ -478,16 +478,18 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
     const ownsTarget = target => ownsBridgeTarget(h, target);
     const modState = (event, name) => typeof event.getModifierState === 'function' && !!event.getModifierState(name);
     const syncMods = event => {
-        if (event.pointerType === 'touch') return;
-        const bits = (event.shiftKey ? 1 : 0)
+        const basic = (event.shiftKey ? 1 : 0)
             | (event.ctrlKey ? 2 : 0)
             | (event.altKey ? 4 : 0)
-            | (event.metaKey ? 8 : 0)
-            | (modState(event, 'CapsLock') ? 16 : 0)
-            | (modState(event, 'NumLock') ? 32 : 0)
-            | (modState(event, 'ScrollLock') ? 64 : 0)
-            | (modState(event, 'AltGraph') ? 128 : 0)
-            | (modState(event, 'Hyper') ? 256 : 0);
+            | (event.metaKey ? 8 : 0);
+        const lockBits = event.pointerType === 'touch'
+            ? (h.modBits & ~15)
+            : (modState(event, 'CapsLock') ? 16 : 0)
+                | (modState(event, 'NumLock') ? 32 : 0)
+                | (modState(event, 'ScrollLock') ? 64 : 0)
+                | (modState(event, 'AltGraph') ? 128 : 0)
+                | (modState(event, 'Hyper') ? 256 : 0);
+        const bits = basic | lockBits;
         if (bits === h.modBits) return;
         h.modBits = bits;
         send({

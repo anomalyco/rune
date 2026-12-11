@@ -315,8 +315,14 @@ impl Layers {
         self.page_bindings.image_versions.clear();
         self.page_bindings.image_content_versions.clear();
         self.page_bindings.uploaded_image_slots.clear();
+        let _ = self.tiled.evict_image_backed_active(None);
+        self.tiled.retained.retain(|rt| rt.target.cached_images.is_empty());
         for t in self.targets.iter_mut().flatten().chain(&mut self.retained).chain(&mut self.spare).chain(self.tiled.all_targets_mut()).chain(self.scroll_fade_blur.all_targets_mut()) {
             t.clear_bound_images();
+            if !t.cached_images.is_empty() {
+                t.cache = None;
+                t.cached_images.clear();
+            }
         }
     }
 

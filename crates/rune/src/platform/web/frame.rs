@@ -230,7 +230,8 @@ impl FrameHost for WebFrameHost<'_> {
         } else {
             let compositing = self.r.app.compositor_animating(); self.r.app.clock_advance(&mut self.r.clock, now, compositing)
         };
-        let animating = animating || self.r.in_canvas.step(dt);
+        let in_canvas_animating = self.r.in_canvas.step(dt);
+        let animating = animating || in_canvas_animating;
         StepInfo { runtime_animating: animating, animating, dt, update_ms: 0.0, presents_at: None }
     }
 

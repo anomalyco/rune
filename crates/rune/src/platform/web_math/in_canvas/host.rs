@@ -693,6 +693,15 @@ impl InCanvasManager {
         }
     }
 
+    /// Invokes `f` on every live slot's `(slot_index, &mut RuntimeCore)`.
+    pub(crate) fn for_each_slot_rt_mut(&mut self, mut f: impl FnMut(usize, &mut RuntimeCore)) {
+        for (idx, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(rt) = slot.as_mut().and_then(Slot::rt_mut) {
+                f(idx, rt);
+            }
+        }
+    }
+
     /// Permanently closes all live in-canvas windows and overlays during app teardown.
     pub(crate) fn shutdown(&mut self) {
         self.interaction = InteractionState::Idle;

@@ -2028,7 +2028,7 @@ test('viewport routes pagehide/pageshow and freeze/resume into visibility and un
 });
 
 test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHeight on visualViewport scroll', async () => {
-    const { doc, body, visualViewport, observers } = installDom({ width: 390, height: 844 });
+    const { doc, win, body, visualViewport, observers } = installDom({ width: 390, height: 844 });
     const canvas = doc.createElement('canvas');
     body.append(canvas);
     const events = [];
@@ -2064,6 +2064,21 @@ test('viewport caches 100lvh via ResizeObserver without reading largest.offsetHe
     assert.equal(offsetHeightReads, 0);
     assert.equal(events.length, 5);
     assert.ok(events.every(e => e.kind === 'viewport' && e.h === 912));
+
+    // window resize refreshes 100lvh immediately so split-screen / DevTools shrink never races ResizeObserver.
+    events.length = 0;
+    fakeHeight = 422;
+    win.dispatchEvent({ type: 'resize' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events.length, 1);
+    assert.equal(events[0].kind, 'viewport');
+    assert.equal(events[0].h, 422);
+
+    // Subsequent visualViewport scroll events reuse the refreshed height with zero layout reads.
+    events.length = 0;
+    visualViewport.dispatchEvent({ type: 'scroll' });
+    assert.equal(offsetHeightReads, 1);
+    assert.equal(events[0].h, 422);
 
     dispose();
     assert.equal(largestObs.disconnected, true);

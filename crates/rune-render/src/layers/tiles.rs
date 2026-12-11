@@ -257,6 +257,43 @@ impl TiledLayers {
             .any(|al| al.tiles.iter().any(|t| t.needs_render))
     }
 
+    /// Drops any active tile whose cached raster sampled an image atlas page (used when
+    /// `Renderer::give_back(true)` or `Layers::clear_images` clears all GPU image textures),
+    /// drops emptied active layers (rebuilding `by_layer`), marks partially evicted layers
+    /// incomplete, and removes affected node IDs from `resident` when provided.
+    pub fn evict_image_backed_active(
+        &mut self,
+        mut resident: Option<&mut std::collections::HashMap<u64, u64>>,
+    ) -> bool {
+        let mut evicted = false;
+        let mut removed_layer = false;
+        self.active.retain_mut(|al| {
+            let before = al.tiles.len();
+            al.tiles.retain(|tile| tile.target.cached_images.is_empty());
+            if al.tiles.len() != before {
+                al.complete = false;
+                if let Some(res) = resident.as_deref_mut() {
+                    res.remove(&al.node);
+                }
+                evicted = true;
+            }
+            let keep = !al.tiles.is_empty();
+            if !keep {
+                removed_layer = true;
+            }
+            keep
+        });
+        if removed_layer {
+            self.by_layer.fill(None);
+            for (idx, al) in self.active.iter().enumerate() {
+                if let Some(slot) = self.by_layer.get_mut(al.layer_index) {
+                    *slot = NonZeroU32::new((idx + 1) as u32);
+                }
+            }
+        }
+        evicted
+    }
+
     /// Evicts any active or retained tile whose cached raster sampled image atlas `page`,
     /// recycling its GPU texture into `spare`.
     pub fn invalidate_for_image_page(&mut self, page: usize, spare: &mut Vec<Target>) {

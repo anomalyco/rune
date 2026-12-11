@@ -841,6 +841,11 @@ export function viewport(canvas, callback, embedded) {
         if (disposed) return;
         callback(JSON.stringify({ kind: 'viewport', ...readViewport() }));
     };
+    const onWindowResize = () => {
+        if (disposed) return;
+        largestHeight = largest.offsetHeight || 0;
+        update();
+    };
     const motion = matchMedia('(prefers-reduced-motion: reduce)');
     const reduced = () => callback(JSON.stringify({ kind: 'motion', reduced: motion.matches }));
     const transparency = matchMedia('(prefers-reduced-transparency: reduce)');
@@ -944,7 +949,7 @@ export function viewport(canvas, callback, embedded) {
     watchDpr(lastDpr);
     window.visualViewport?.addEventListener('resize', update);
     window.visualViewport?.addEventListener('scroll', update);
-    window.addEventListener('resize', update);
+    window.addEventListener('resize', onWindowResize);
     // The safe area can change with no resize (Safari settles nv() after a rotation's resize;
     // a Home Screen app's status bar): the probe's padding is the insets, so its border box follows
     // them (its content box is always empty, which is what an observer watches by default).
@@ -1022,7 +1027,7 @@ export function viewport(canvas, callback, embedded) {
         dprObserver = null;
         window.visualViewport?.removeEventListener('resize', update);
         window.visualViewport?.removeEventListener('scroll', update);
-        window.removeEventListener('resize', update);
+        window.removeEventListener('resize', onWindowResize);
         insets.disconnect();
         largestObserver.disconnect();
         textScaleObserver.disconnect();

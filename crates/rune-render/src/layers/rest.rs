@@ -348,12 +348,29 @@ impl Renderer {
             self.trim_damage_idle()
         };
         #[cfg(target_arch = "wasm32")]
-        let released_damage = false;
+        let released_damage = if all {
+            let had_damage = self.retained_damage_residency().is_some();
+            self.release_damage_copy();
+            had_damage
+        } else {
+            false
+        };
         if all {
             for slot in &mut self.layers.targets {
-                if slot.as_ref().is_some_and(|t| t.cache.is_none()) { *slot = None; }
+                if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                    *slot = None;
+                } else if let Some(t) = slot.as_mut()
+                    && !t.cached_images.is_empty()
+                {
+                    if let Some((node, _)) = t.cache.take() {
+                        resident.remove(&node);
+                    }
+                    *slot = None;
+                }
             }
+            let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             self.layers.scroll_fade_blur.release_targets();
+            self.layers.drop_shadow.release_targets();
             self.clear_images();
             #[cfg(not(target_arch = "wasm32"))]
             self.cancel_lcd_build();
