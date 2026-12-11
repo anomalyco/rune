@@ -461,27 +461,31 @@ fn path_handle_read_range_at_i64_max_on_short_file_returns_empty() {
 }
 
 #[test]
-fn path_handle_zero_len_file_handles_offset_zero_vs_nonzero() {
+fn path_handle_zero_len_file_reads_empty_at_all_offsets() {
     let path = temp_path("zero-len");
     let handle = FileHandle::from_path(&path);
     handle.write_bytes(&[]).unwrap();
 
-    // `st_size == 0` with `offset == 0` falls through to `read` (preserving Linux
-    // `/proc/self/status` pseudo-files) and yields empty on a truly empty regular file.
+    // `st_size == 0` is treated as unknown length (preserving multi-chunk reads on Linux
+    // `/proc/self/status` pseudo-files); on a truly empty regular file, `seek` + `read`
+    // cleanly yields empty at both offset 0 and positive offsets.
     assert!(handle.read_range_bytes(0, 16).unwrap().is_empty());
     assert!(pollster::block_on(handle.read_range(0, 16)).unwrap().is_empty());
-
-    // `st_size == 0` with `offset > 0` (including `i64::MAX`) short-circuits before seeking.
     assert!(handle.read_range_bytes(1, 16).unwrap().is_empty());
+    assert!(handle.read_range_bytes(16, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(16, 16)).unwrap().is_empty());
+
+    // `offset >= i64::MAX` short-circuits before seeking to avoid `EINVAL` on filesystems like ext4.
     assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
     assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
 
     std::fs::remove_file(&path).ok();
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn proc_self_status_reads_at_offset_zero_and_short_circuits_nonzero_offsets() {
+fn proc_self_status_supports_multi_chunk_reads_and_short_circuits_i64_max() {
     let path = Path::new("/proc/self/status");
     let Ok(meta) = std::fs::metadata(path) else {
         return;
@@ -490,17 +494,25 @@ fn proc_self_status_reads_at_offset_zero_and_short_circuits_nonzero_offsets() {
     assert_eq!(meta.len(), 0);
 
     let handle = FileHandle::from_path(path);
-    // `st_size == 0` with `offset == 0` must not short-circuit so procfs pseudo-files still read.
-    let head = handle.read_range_bytes(0, 64).unwrap();
-    assert!(!head.is_empty());
-    assert!(head.len() <= 64);
-    let async_head = pollster::block_on(handle.read_range(0, 64)).unwrap();
-    assert!(!async_head.is_empty());
-    assert!(async_head.len() <= 64);
+    let full = pollster::block_on(handle.read()).unwrap();
+    assert!(full.len() >= 32);
 
-    // `st_size == 0` with `offset > 0` short-circuits before seeking.
-    assert!(handle.read_range_bytes(1, 64).unwrap().is_empty());
-    assert!(handle.read_range_bytes(i64::MAX as u64, 64).unwrap().is_empty());
+    // `st_size == 0` must be treated as unknown length so both chunk 1 (`offset = 0`) and
+    // chunk 2 (`offset = 16`) read cleanly on procfs pseudo-files and match `read()`.
+    let chunk1 = handle.read_range_bytes(0, 16).unwrap();
+    let chunk2 = handle.read_range_bytes(16, 16).unwrap();
+    assert_eq!(chunk1, &full[..16]);
+    assert_eq!(chunk2, &full[16..32]);
+
+    let async_chunk1 = pollster::block_on(handle.read_range(0, 16)).unwrap();
+    let async_chunk2 = pollster::block_on(handle.read_range(16, 16)).unwrap();
+    assert_eq!(async_chunk1, &full[..16]);
+    assert_eq!(async_chunk2, &full[16..32]);
+
+    // `offset >= i64::MAX` still short-circuits before seeking (`EINVAL`).
+    assert!(handle.read_range_bytes(i64::MAX as u64, 16).unwrap().is_empty());
+    assert!(pollster::block_on(handle.read_range(i64::MAX as u64, 16)).unwrap().is_empty());
+    assert!(handle.read_range_bytes(u64::MAX, 16).unwrap().is_empty());
 }
 
 #[test]

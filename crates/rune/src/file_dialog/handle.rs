@@ -511,14 +511,14 @@ pub(crate) fn read_file_range(
 ) -> io::Result<Vec<u8>> {
     use std::io::Seek;
 
-    if len == 0 || offset > i64::MAX as u64 {
+    if len == 0 || offset >= i64::MAX as u64 {
         return Ok(Vec::new());
     }
     let cap = match file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()) {
         // Pseudo-files like Linux `/proc/self/status` report `is_file() == true` and
-        // `st_size == 0` while still being readable from offset 0. Only short-circuit
-        // before seeking when `file_len > 0 && offset >= file_len` or `file_len == 0 && offset > 0`.
-        Some(0) if offset == 0 => 0,
+        // `st_size == 0` even when readable content exists, so treat `0` as unknown length
+        // and let `seek` + `read` determine EOF.
+        Some(0) | None => 0,
         Some(file_len) if offset >= file_len => return Ok(Vec::new()),
         Some(file_len) => {
             let remaining = file_len - offset;
@@ -526,7 +526,6 @@ pub(crate) fn read_file_range(
                 .unwrap_or(len)
                 .min(MAX_RANGE_PREALLOC)
         }
-        None => 0,
     };
     if offset > 0 {
         match file.seek(io::SeekFrom::Start(offset)) {
