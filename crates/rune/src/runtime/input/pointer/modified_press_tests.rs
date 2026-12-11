@@ -41,7 +41,7 @@ fn modified_press_preserves_el_and_node_sizes_and_cold_storage() {
     // and never promotes a default group role to button.
     let handler = TxHandler::any(|_| {});
     let chord = el().on_press_with(Mods::ALT, handler.clone());
-    assert_eq!(chord.role, crate::el::RoleTag::GROUP);
+    assert!(chord.role == crate::el::RoleTag::GROUP);
     let h = chord.handlers.get().expect("on_press_with allocates Handlers");
     assert!(!h.rare.is_empty(), "on_press_with lives in HandlersRare");
     let entries = h.modified_presses.as_deref().expect("entry stored");
@@ -420,4 +420,94 @@ fn modified_press_updates_across_memo_reuse_and_keep_epoch() {
     rt.frame(0.0);
     click_with(&mut rt, Mods::CMD, 50.0, 40.0);
     assert_eq!(rt.state.hits, ["alt", "cmd"]);
+}
+
+#[test]
+fn latest_registered_aliased_modifier_chord_always_wins() {
+    #[derive(Default)]
+    struct S {
+        events: Vec<&'static str>,
+    }
+
+    fn view(_: &S, _: &mut Cx<S>) -> El {
+        col()
+            .size(240.0, 180.0)
+            .child(
+                // Re-registering CMD after CTRL must move CMD to the latest slot so CMD wins
+                // over CTRL on Linux/Windows where both fold to PRIMARY, while keeping CTRL
+                // distinct on macOS.
+                el().key("cmd_ctrl_cmd")
+                    .size(200.0, 50.0)
+                    .on_press_with(Mods::CMD, |s: &mut S| s.events.push("cmd-1"))
+                    .on_press_with(Mods::CTRL, |s: &mut S| s.events.push("ctrl-2"))
+                    .on_press_with(Mods::CMD, |s: &mut S| s.events.push("cmd-3")),
+            )
+            .child(
+                // Symmetric: CTRL -> CMD -> CTRL keeps CTRL as the latest aliased winner off macOS.
+                el().key("ctrl_cmd_ctrl")
+                    .size(200.0, 50.0)
+                    .on_press_with(Mods::CTRL, |s: &mut S| s.events.push("ctrl-1"))
+                    .on_press_with(Mods::CMD, |s: &mut S| s.events.push("cmd-2"))
+                    .on_press_with(Mods::CTRL, |s: &mut S| s.events.push("ctrl-3")),
+            )
+            .child(
+                // On macOS, CMD and LOGO alias to PRIMARY; re-registering CMD after LOGO must win.
+                el().key("cmd_logo_cmd")
+                    .size(200.0, 50.0)
+                    .on_press_with(Mods::CMD, |s: &mut S| s.events.push("cmd-1"))
+                    .on_press_with(Mods::LOGO, |s: &mut S| s.events.push("logo-2"))
+                    .on_press_with(Mods::CMD, |s: &mut S| s.events.push("cmd-3")),
+            )
+    }
+
+    // Deduplication: re-registering an exact chord keeps one entry per distinct Mods.
+    let dedup = el()
+        .on_press_with(Mods::CMD, |_: &mut S| {})
+        .on_press_with(Mods::CTRL, |_: &mut S| {})
+        .on_press_with(Mods::CMD, |_: &mut S| {});
+    let entries = dedup
+        .handlers
+        .get()
+        .and_then(|h| h.modified_presses.as_deref())
+        .expect("entries stored");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].mods, Mods::CTRL);
+    assert_eq!(entries[1].mods, Mods::CMD);
+
+    let mut rt = Runtime::new(S::default(), view, (240.0, 180.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let (x1, y1) = rt.find("cmd_ctrl_cmd").unwrap();
+    let (x2, y2) = rt.find("ctrl_cmd_ctrl").unwrap();
+    let (x3, y3) = rt.find("cmd_logo_cmd").unwrap();
+
+    // Linux & Windows: CMD and CTRL alias to PRIMARY; latest registration wins.
+    for platform in [KeyPlatform::Linux, KeyPlatform::Windows] {
+        rt.set_key_platform(platform);
+        rt.state.events.clear();
+        click_with(&mut rt, Mods::CTRL, x1, y1);
+        click_with(&mut rt, Mods::CMD, x1, y1);
+        click_with(&mut rt, Mods::CMD, x2, y2);
+        click_with(&mut rt, Mods::CTRL, x2, y2);
+        click_with(&mut rt, Mods::CMD, x3, y3);
+        click_with(&mut rt, Mods::LOGO, x3, y3);
+        assert_eq!(
+            rt.state.events,
+            ["cmd-3", "cmd-3", "ctrl-3", "ctrl-3", "cmd-3", "logo-2"]
+        );
+    }
+
+    // macOS: CMD and LOGO alias to PRIMARY while CTRL stays distinct.
+    rt.set_key_platform(KeyPlatform::Mac);
+    rt.state.events.clear();
+    click_with(&mut rt, Mods::CMD, x1, y1);
+    click_with(&mut rt, Mods::CTRL, x1, y1);
+    click_with(&mut rt, Mods::CMD, x2, y2);
+    click_with(&mut rt, Mods::CTRL, x2, y2);
+    click_with(&mut rt, Mods::LOGO, x3, y3);
+    click_with(&mut rt, Mods::CMD, x3, y3);
+    assert_eq!(
+        rt.state.events,
+        ["cmd-3", "ctrl-2", "cmd-2", "ctrl-3", "cmd-3", "cmd-3"]
+    );
 }

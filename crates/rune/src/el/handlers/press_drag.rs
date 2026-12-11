@@ -109,8 +109,10 @@ impl El {
     /// press handlers intact.
     ///
     /// Distinct chords stack on the same element; registering the same `mods` again replaces its
-    /// handler. An empty [`Mods::NONE`](crate::Mods::NONE) is a no-op so it never intercepts plain
-    /// clicks. Accepts any [`IntoPressHandler`].
+    /// handler and moves it to the latest registration position (so when two chords alias on the
+    /// active platform, such as `Mods::CMD` and `Mods::CTRL` off macOS, the latest registration
+    /// always wins). An empty [`Mods::NONE`](crate::Mods::NONE) is a no-op so it never intercepts
+    /// plain clicks. Accepts any [`IntoPressHandler`].
     #[inline]
     pub fn on_press_with<M>(mut self, mods: crate::Mods, handler: impl IntoPressHandler<M>) -> Self {
         if mods.is_empty() {
@@ -118,11 +120,10 @@ impl El {
         }
         let f = handler.into_tx_handler().0;
         let list = self.handlers.modified_presses.get_or_insert_with(Box::default);
-        if let Some(existing) = list.iter_mut().find(|entry| entry.mods == mods) {
-            existing.handler = f;
-        } else {
-            list.push(crate::el::ModifiedPress { mods, handler: f });
+        if let Some(pos) = list.iter().position(|entry| entry.mods == mods) {
+            list.remove(pos);
         }
+        list.push(crate::el::ModifiedPress { mods, handler: f });
         self
     }
 
