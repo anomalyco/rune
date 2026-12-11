@@ -119,7 +119,7 @@ fn transparent_window_with_active_backdrop_does_not_ghost_previous_text_under_da
     assert_eq!(opaque_frame2, opaque_fresh, "opaque partial damage must match fresh render");
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "media"))]
 #[test]
 fn surface_to_empty_surface_catchup_requests_whole_present() {
     use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface, SurfaceFit};

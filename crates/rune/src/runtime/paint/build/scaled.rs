@@ -150,7 +150,7 @@ pub(super) enum WalkScope<'a> {
 struct ScaledGuard<'a> {
     core: &'a mut RuntimeCore,
     instances: Vec<Instance>,
-    surfaces: Vec<crate::native_surface::SurfaceDraw>,
+    surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
     text_quads: quads::TextQuads,
     text_rows: HashMap<NodeId, (f32, f32)>,

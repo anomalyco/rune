@@ -95,6 +95,7 @@ impl Drop for Win {
         self.a11y.take();
         self.native.slot.reset();
         self.native.dxgi_present.reset();
+        #[cfg(feature = "media")]
         self.native.video_layers.release(None);
         self.alpha.take();
         self.surface.take();

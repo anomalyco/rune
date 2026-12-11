@@ -307,7 +307,7 @@ impl WindowFrame<'_> {
         if l.has_pending_surface_resize() {
             return false;
         }
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if l.native.video_layers.needs_frame() {
             return false;
         }

@@ -53,7 +53,9 @@ mod thread;
 pub(in crate::window) use surface::{GpuJob, PrepareOutcome, Prepared, Readback, SurfaceMode};
 #[cfg(target_os = "windows")]
 pub(crate) use thread::warm_gpu_cache;
-pub(crate) use surface::{hold_premultiplied, vrr_alpha_mode};
+#[cfg(any(feature = "media", test))]
+pub(crate) use surface::hold_premultiplied;
+pub(crate) use surface::vrr_alpha_mode;
 #[cfg(test)]
 pub(crate) use surface::vrr_guard;
 

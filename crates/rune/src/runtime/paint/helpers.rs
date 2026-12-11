@@ -208,7 +208,7 @@ pub(in crate::runtime) fn can_direct_rotate_leaf(
     }
     let v = &n.vis;
     let common_ok = v.gradient.is_none() && v.radial.is_none() && v.outline.is_none()
-        && v.shadows.is_empty() && v.icon.is_none() && v.pixels.is_none() && v.surface.is_none()
+        && v.shadows.is_empty() && v.icon.is_none() && v.pixels.is_none() && !v.has_surface()
         && v.grid.is_none() && v.effect.is_none() && v.backdrop_blur == 0.0
         && v.clip.is_none() && v.clip_radius.is_none() && v.cutouts.is_empty()
         && v.cold.get().is_none_or(|c| {
@@ -265,7 +265,7 @@ pub(in crate::runtime) fn own_paints(n: &Node) -> usize {
     [
         v.fill.a > 0.0 || v.group_fill.is_some_and(|c| c.a > 0.0) || v.hover_fill.is_some_and(|c| c.a > 0.0) || v.press_fill.is_some_and(|c| c.a > 0.0),
         v.border_width() > 0.0 && (v.border().a > 0.0 || v.border_bottom.is_some() || v.group_border.is_some_and(|c| c.a > 0.0) || v.hover_border.is_some_and(|c| c.a > 0.0) || v.press_border.is_some_and(|c| c.a > 0.0)),
-        v.gradient.is_some() || v.radial.is_some() || v.surface.is_some(),
+        v.gradient.is_some() || v.radial.is_some() || v.has_surface(),
         v.has_shape(),
         v.grid.is_some() || v.cold.get().is_some_and(|c| c.dot_cycle.is_some()),
         v.pixels.is_some(),

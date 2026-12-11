@@ -168,6 +168,7 @@ fn render_frame(
     renderer.set_fade_stops(rt.fade_stops());
     let paint = rt.paint_buffers_mut();
     renderer.upload_images(&gpu.device, &gpu.queue, paint.images);
+    #[cfg(feature = "media")]
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, paint.surfaces, size);
     renderer.prepare(&gpu.device, &gpu.queue, paint.atlas, paint.instances, size);
     let mut encoder = gpu.device.create_command_encoder(&Default::default());

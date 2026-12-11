@@ -521,7 +521,11 @@ impl RuntimeCore {
     fn paint_preview_nodes(&mut self, origin: [f32; 2], s: f32) {
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         let snap_px = |v: f32| grid(v, s) * s;
-        let (n_nodes, now, video_clock) = (self.tree.nodes.len(), self.t, crate::video::Clock::Virtual(self.clock));
+        #[cfg(feature = "media")]
+        let video_clock = crate::video::Clock::Virtual(self.clock);
+        #[cfg(not(feature = "media"))]
+        let video_clock = super::finish::VideoClock;
+        let (n_nodes, now) = (self.tree.nodes.len(), self.t);
         let (mut video_signature, mut glyph_count) = (0u64, 0usize);
         let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
         let (mut layers, mut active_cache): (Vec<(usize, usize, usize)>, Option<ActiveCache>) = (Vec::new(), None);

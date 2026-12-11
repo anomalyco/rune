@@ -152,7 +152,7 @@ impl IsolatedWalkOutput {
     pub(super) fn translate_to_origin(
         &mut self,
         instances: &mut [Instance],
-        surfaces: &mut [crate::native_surface::SurfaceDraw],
+        surfaces: &mut [crate::render::PaintSurfaceDraw],
     ) {
         if self.origin_px == [0.0, 0.0] {
             return;
@@ -161,6 +161,7 @@ impl IsolatedWalkOutput {
         for inst in instances.iter_mut() {
             inst.translate(dx, dy);
         }
+        #[cfg(feature = "media")]
         for surf in surfaces {
             surf.rect[0] += dx;
             surf.rect[1] += dy;
@@ -170,6 +171,8 @@ impl IsolatedWalkOutput {
                 }
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
         macro_rules! shift_draws {
             ($draws:expr) => {
                 for d in &mut $draws {

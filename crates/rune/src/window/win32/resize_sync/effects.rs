@@ -192,6 +192,7 @@ impl Host {
             let config_size = (w.config.width, w.config.height);
             let native = &mut w.native;
             native.resize_sync.surface_size_before_drag.get_or_insert(config_size);
+            #[cfg(feature = "media")]
             native.video_layers.release(native.mode.handover());
         }
         match self.render_and_present_drag(size, DragFramePhase::Begin) {

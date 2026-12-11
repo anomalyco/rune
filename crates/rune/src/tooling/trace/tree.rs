@@ -29,6 +29,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
 }
 
 pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> Value {
+    #[cfg(feature = "media")]
     let videos = rt.videos();
     let shadows = rt.presented_shadows_by_path();
     let baselines = rt.presented_baselines_by_path();
@@ -168,6 +169,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
             if let Some(r) = e.edit_range && !secure {
                 v["selection"] = r.to_vec().into();
             }
+            #[cfg(feature = "media")]
             if let Some(video) = videos.get(&e.path) {
                 v["video"] = video_json(video);
             }
@@ -245,6 +247,7 @@ pub(crate) fn tree_json_core(rt: &crate::runtime::RuntimeCore, real_t: f64) -> V
     tree
 }
 
+#[cfg(feature = "media")]
 fn video_json(v: &crate::video::Snapshot) -> Value {
     use crate::PlayerState;
     let (state, error) = match &v.state {

@@ -533,7 +533,7 @@ fn is_layout_only_node(n: &Node) -> bool {
                 && c.shape.is_none()
                 && c.shape_builder.is_none()
                 && c.icon.is_none()
-                && c.surface.is_none()
+                && !c.has_surface()
                 && c.grid.is_none()
                 && c.dot_cycle.is_none()
         })

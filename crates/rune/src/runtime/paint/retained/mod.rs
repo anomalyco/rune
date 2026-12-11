@@ -704,7 +704,12 @@ impl RuntimeCore {
                 &mut self.marks,
                 &mut self.hit.overlay_hits,
                 track_marks,
-                self.surfaces.iter().map(|s| s.before_instance),
+                {
+                    #[cfg(feature = "media")]
+                    { self.surfaces.iter().map(|s| s.before_instance) }
+                    #[cfg(not(feature = "media"))]
+                    { std::iter::empty::<u32>() }
+                },
                 self.paint.element_shaders.iter().map(|e| e.layer_instance),
                 self.paint.layer_masks.iter().map(|m| m.layer_instance),
             );

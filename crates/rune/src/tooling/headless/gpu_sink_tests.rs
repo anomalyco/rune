@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
+use crate::image::{ColorGamut, ColorInfo, Matrix, Transfer};
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR};
 use crate::tooling::{
     CapturedGpuFrame, GpuFrameRequest, GpuFrameSink, capture_color_info, headless_run, record,

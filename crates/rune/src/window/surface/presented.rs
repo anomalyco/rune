@@ -148,6 +148,7 @@ pub(crate) struct Presented {
     digest_cache: std::cell::Cell<Option<(DigestKey, [u64; 2])>>,
     #[cfg(test)]
     digest_computations: std::cell::Cell<u64>,
+    #[cfg(feature = "media")]
     surfaces: Vec<crate::native_surface::SurfaceStamp>,
     materials: Vec<crate::system_material::MaterialDraw>,
     native_views: Vec<crate::native_view::NativeViewStamp>,
@@ -263,6 +264,7 @@ impl Presented {
             p.instances_len = 0;
             p.instances_digest = [0; 2];
             p.digest_cache.set(None);
+            #[cfg(feature = "media")]
             p.surfaces.clear();
             p.materials.clear();
             p.native_views.clear();
@@ -425,6 +427,7 @@ impl Presented {
             digest_cache: std::cell::Cell::new(None),
             #[cfg(test)]
             digest_computations: std::cell::Cell::new(0),
+            #[cfg(feature = "media")]
             surfaces: Vec::new(),
             materials: Vec::new(),
             native_views: Vec::new(),
@@ -453,6 +456,7 @@ impl Presented {
         });
         p.valid = resting;
         p.shown = true;
+        #[cfg(feature = "media")]
         p.surfaces.clear();
         p.materials.clear();
         p.native_views.clear();
@@ -468,6 +472,7 @@ impl Presented {
         } else {
             p.instances_len = rt.instances.len();
             p.instances_digest = p.digest_for(rt);
+            #[cfg(feature = "media")]
             p.surfaces.extend(rt.surfaces.iter().map(crate::native_surface::SurfaceDraw::stamp));
             p.materials.extend_from_slice(rt.system_materials());
             p.native_views.extend(rt.native_views().iter().map(crate::native_view::NativeViewDraw::stamp));
@@ -640,8 +645,15 @@ impl Presented {
             && self.host_dot_cycles.as_slice() == rt.paint.host_dot_cycles()
             && self.native_views.len() == rt.native_views().len()
             && self.native_views.iter().zip(rt.native_views()).all(|(shown, draw)| *shown == draw.stamp())
-            && self.surfaces.len() == rt.surfaces.len()
-            && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+            && {
+                #[cfg(feature = "media")]
+                {
+                    self.surfaces.len() == rt.surfaces.len()
+                        && self.surfaces.iter().zip(&rt.surfaces).all(|(shown, draw)| *shown == draw.stamp())
+                }
+                #[cfg(not(feature = "media"))]
+                { true }
+            }
             && self.element_shaders.len() == rt.element_shaders().len()
             && self.element_shaders.iter().zip(rt.element_shaders()).all(|(shown, draw)| same_element_shader(shown, draw))
             && self.layer_masks.as_slice() == rt.layer_masks()
@@ -660,7 +672,7 @@ impl Presented {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 #[path = "presented_tests.rs"]
 mod tests;
 #[cfg(test)]

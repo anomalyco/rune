@@ -4,7 +4,9 @@ use super::*;
 use crate::el::portal::scan_portal_flags;
 use crate::memo::retained::RetainedRegion;
 use crate::text::Span;
-use crate::{Cx, El, NativeSurface, Pixels, SurfaceFit, TextEdit, TextStyle, col, el, text, text_input};
+#[cfg(feature = "media")]
+use crate::{NativeSurface, SurfaceFit};
+use crate::{Cx, El, Pixels, TextEdit, TextStyle, col, el, text, text_input};
 
 fn oracle_has_path_bind(e: &El) -> bool {
     e.cold.get().is_some_and(|c| {
@@ -16,7 +18,7 @@ fn oracle_has_path_bind(e: &El) -> bool {
 }
 
 fn oracle_has_surface(e: &El) -> bool {
-    e.vis.cold.get().is_some_and(|v| v.surface.is_some())
+    e.vis.cold.get().is_some_and(|v| v.has_surface())
         || e.cold.get().is_some_and(|c| {
             c.portal.as_deref().is_some_and(|p| p.portals.iter().any(|entry| oracle_has_surface(&entry.content)))
         })
@@ -213,6 +215,7 @@ fn single_pass_seal_shrinks_doubling_slack_and_prekeys_text_shapes() {
     assert_eq!(expanded.children[0].key.as_deref(), Some("nested"));
     assert_eq!(expanded.children[1].key.as_deref(), Some("extra"));
 }
+#[cfg(feature = "media")]
 #[test]
 fn single_pass_seal_handles_nested_memo_extended_duplicate_keys_and_surfaces() {
     let surf = NativeSurface::new();

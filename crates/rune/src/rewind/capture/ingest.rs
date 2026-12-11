@@ -135,6 +135,7 @@ fn collect_unsupported_features<'a>(
         if n.vis.pixels.is_some() || n.vis.web_image.is_some() {
             bump("image", cid);
         }
+        #[cfg(feature = "media")]
         if let Some((surf, _)) = &n.vis.surface {
             if let Some(video) = surf.video() {
                 match video.snapshot().kind {

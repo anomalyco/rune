@@ -344,11 +344,11 @@ mod layout_seed_tests;
 mod panic_recovery_tests;
 #[cfg(test)]
 mod pixel_snap_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod recorder_tests;
 #[cfg(test)]
 mod size_tests;
-#[cfg(test)]
+#[cfg(all(test, feature = "media"))]
 mod video_tests;
 
 /// Zero-sized alignment barrier terminating `RuntimeCore` and the identical `#[repr(C)]`
@@ -427,7 +427,10 @@ runtime_core_fields! {
     /// Keyboard focus, modal focus/scope, type-select, held keys and modifier tracking.
     kbd: focus_machine::KeyboardState,
 
+    #[cfg(feature = "media")]
     pub surfaces: Vec<crate::native_surface::SurfaceDraw>,
+    #[cfg(not(feature = "media"))]
+    pub(crate) surfaces: Vec<crate::render::PaintSurfaceDraw>,
     /// RGBA images elements show (`El::pixels`), uploaded by the renderer.
     pub images: crate::pixels::ImageAtlas,
     pub text: TextSystem,

@@ -10,7 +10,7 @@ use std::num::NonZeroU64;
 
 use bytemuck::{Pod, Zeroable};
 
-use crate::native_surface::{DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS};
+use crate::image::{DEFAULT_HDR_PEAK_NITS, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS};
 use crate::tooling::CaptureEncode;
 
 /// Scale factor matching `rune_media::native_surface::hdr::HLG_PEAK_SCALE` and `video.wgsl`:
@@ -364,7 +364,7 @@ pub(in crate::tooling) fn encode_pq_bt2020_cpu(
     let bt2020 = crate::color::linear_srgb_to_bt2020(sanitize_finite_cpu(rgb_linear_srgb));
     let sdr_over_pq = white / PQ_PEAK_NITS;
     let peak_norm = peak / PQ_PEAK_NITS;
-    bt2020.map(|c| crate::native_surface::pq_inv_eotf((c * sdr_over_pq).clamp(0.0, peak_norm)))
+    bt2020.map(|c| crate::image::pq_inv_eotf((c * sdr_over_pq).clamp(0.0, peak_norm)))
 }
 
 /// CPU reference mirror of [`WGSL`] `encode_hlg` on extended linear sRGB input.

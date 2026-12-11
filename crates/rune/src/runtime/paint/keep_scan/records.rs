@@ -132,7 +132,7 @@ impl RuntimeCore {
         let node_idx = if let Some(idx) = instance_index {
             self.paint.keep.node_for_instance(&self.tree.nodes, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
-            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.surface.is_some() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
+            self.tree.nodes.iter().enumerate().find_map(|(i, n)| (n.vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false)).then_some(i))?
         } else { return None; };
         let label = crate::runtime::commit::path::keyed_scope(&self.tree.nodes[node_idx].path);
         (!label.is_empty()).then_some(label)

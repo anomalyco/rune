@@ -29,7 +29,7 @@ impl paint_state::PaintState {
     /// layer marker (`instances.len() < before`).
     pub(in crate::runtime::paint) fn end_paint_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         start: usize, surface_start: usize,
     ) -> bool {
         let before = instances.len();

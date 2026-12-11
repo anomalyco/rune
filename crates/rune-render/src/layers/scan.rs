@@ -179,6 +179,7 @@ impl Renderer {
         let layer_and_uber =
             NonZeroU8::new(0x80 | super::policy::layer_format_tag(self.layer_format()) | uber_bits)
                 .expect("0x80 sentinel is non-zero");
+        #[cfg(feature = "media")]
         let (surface_count, mut h1, mut h2) = match &self.surfaces {
             Some(s) => {
                 let count = s.len();
@@ -190,6 +191,8 @@ impl Renderer {
             }
             None => (0, 0, 0),
         };
+        #[cfg(not(feature = "media"))]
+        let (surface_count, mut h1, mut h2) = (0u32, 0u64, 0u64);
         let layers = &self.layers;
         let has_retained_effects = !layers.pending_masks.is_empty()
             || !layers.pending_scroll_fade_blurs.is_empty()

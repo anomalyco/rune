@@ -3,8 +3,14 @@ use super::*;
 
 mod frame;
 
+#[cfg(feature = "media")]
+pub(super) type VideoClock = crate::video::Clock;
+#[cfg(not(feature = "media"))]
+#[derive(Clone, Copy)]
+pub(super) struct VideoClock;
+
 pub(super) struct PaintFrameInit {
-    pub(super) video_clock: crate::video::Clock,
+    pub(super) video_clock: VideoClock,
     pub(super) video_signature: u64,
     pub(super) n_nodes: usize,
     pub(super) sel_ranges: Vec<(usize, usize, usize)>,

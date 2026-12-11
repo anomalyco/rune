@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     AccessibilityLink, Color, Cx, El, Env, GrowthSpec, Live, Runtime, ScrollFade, ScrollSpec,
-    SurfaceFit, TextEdit, TextStyle, Video, col, el, row, text, text_input,
+    TextEdit, TextStyle, col, el, row, text, text_input,
 };
 
 fn rgb(r: f32, g: f32, b: f32) -> Color {
@@ -550,11 +550,10 @@ fn focused_input_and_ime_area_in_offscreen_row_stay_exact() {
     }
 }
 
-#[test]
+#[cfg(feature = "media")] #[test]
 fn video_surface_in_offscreen_row_folds_signature_without_spurious_commit() {
-    struct Vid {
-        video: Video,
-    }
+    use crate::{SurfaceFit, Video};
+    struct Vid { video: Video }
     fn vid_view(_s: &Vid, _: &mut Cx<Vid>) -> El {
         let list = col().w_full().growth(GrowthSpec::default()).virtual_rows(
             200,

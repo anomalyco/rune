@@ -12,7 +12,7 @@ struct PaintPass {
     scale: f32,
     n_nodes: usize,
     now: f64,
-    video_clock: crate::video::Clock,
+    video_clock: super::super::finish::VideoClock,
     video_signature: u64,
     glyph_count: usize,
     sel_ranges: Vec<(usize, usize, usize)>,
@@ -88,7 +88,10 @@ impl RuntimeCore {
             scale: s,
             n_nodes: self.tree.nodes.len(),
             now: self.t,
+            #[cfg(feature = "media")]
             video_clock: crate::video::Clock::Virtual(self.clock),
+            #[cfg(not(feature = "media"))]
+            video_clock: super::super::finish::VideoClock,
             video_signature: 0,
             glyph_count: 0,
             sel_ranges: self.painted_selection_ranges(),

@@ -136,7 +136,7 @@ impl Gpu {
         use crate::gpu::fallback::{self, Candidate, Effect, Event, Failure, Policy, State};
         // D3D12 keeps one device per adapter in a process: while a removed one is still held, a
         // new device on that adapter is the removed one again.
-        crate::native_surface::release_removed_device();
+        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
         let pick = match Self::pick_quiet_with_linux_gl_locked(&mut instance, surface, presented, hardware_only) {
             Ok(pick) => pick,
             Err(crate::gpu::pick::PickError::NoHardwareAdapter(msg)) => {
@@ -171,7 +171,7 @@ impl Gpu {
         let mut event = match Self::device_on(&adapter, wanted) {
             Ok((device, queue)) => {
                 crate::marks::mark("gpu.device");
-                crate::native_surface::note_device(&device, draws_surfaces);
+                #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
                 return Ok(Gpu::made(instance, adapter, device, queue, draws_surfaces));
             }
             Err(error) => Event::Failed { kind: Failure::DeviceCreate, error },
@@ -211,7 +211,7 @@ impl Gpu {
                             );
                             eprintln!("rune: {msg}");
                             pending.push((rune_core::diagnostic::DiagnosticCode::GpuAdapterFallback, msg));
-                            crate::native_surface::note_device(&device, draws_surfaces);
+                            #[cfg(feature = "media")] crate::native_surface::note_device(&device, draws_surfaces);
                             return Ok(Gpu::made(instance, adapters[index].clone(), device, queue, draws_surfaces));
                         }
                         Err(error) => {
@@ -382,7 +382,7 @@ impl Gpu {
         policy_override: Option<crate::gpu::fallback::Policy>, translucent: bool,
     ) -> Result<(wgpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
         let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        crate::native_surface::release_removed_device();
+        #[cfg(feature = "media")] crate::native_surface::release_removed_device();
         let pick = crate::gpu::pick::pick_quiet(instance, surface, false)
             .map_err(|message| SurfaceSetupError { kind: crate::gpu::fallback::Failure::DeviceCreate, message })?;
         let policy = policy_override.unwrap_or_else(|| pick.policy());
@@ -414,7 +414,7 @@ impl Gpu {
     ) -> Result<wgpu::Adapter, SurfaceSetupError> {
         let pick = {
             let _serial = GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-            crate::native_surface::release_removed_device();
+            #[cfg(feature = "media")] crate::native_surface::release_removed_device();
             crate::gpu::pick::pick_software_quiet(instance, surface)
         };
         let pick = pick

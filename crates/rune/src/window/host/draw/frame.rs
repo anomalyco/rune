@@ -21,7 +21,7 @@ impl FrameHost for WindowFrame<'_> {
         let owed = false;
         if covered && !owed {
             // A covered window's clips stop presenting on their layers, as they stop being pulled.
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", feature = "media"))]
             if let Some(w) = self.host.win.as_mut() {
                 let native = &mut w.native;
                 native.video_layers.release(native.mode.handover());
@@ -65,7 +65,7 @@ impl FrameHost for WindowFrame<'_> {
             .map_or(0., |l| self.host.corner_radius(l));
         // A clip's layer began or stopped showing: the UI's swap chain composites premultiplied
         // only while one does (`video_layer`), made again before this frame draws.
-        #[cfg(target_os = "windows")]
+        #[cfg(all(target_os = "windows", feature = "media"))]
         if let Some(premultiplied) = self
             .host
             .win

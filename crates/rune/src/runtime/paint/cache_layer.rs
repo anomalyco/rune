@@ -294,7 +294,7 @@ impl RuntimeCore {
                     || n.vis.web_image.is_some()
                     || n.native_view.is_some()
                     || n.text().is_some_and(|t| t.cold.pills.iter().any(crate::text::PillChip::has_image))
-                    || n.vis.surface.is_some()
+                    || n.vis.has_surface()
                     // Native material views (macOS, opt-in Windows) and Wayland compositor blur
                     // regions alter fills, punch shadow holes, and read live ancestor clips, so
                     // draw live while active; fallback-only materials stay cached and replay their

@@ -146,6 +146,7 @@ impl Host {
                     let native = &mut w.native;
                     native.materials.on_device_loss(native.mode.handover_mut());
                 }
+                #[cfg(feature = "media")]
                 w.native.video_layers.release(w.native.mode.handover());
                 w.native.slot.reset();
                 let _ = w.native.poll_pace.step(crate::window::poll_pace::PollPaceEvent::Reset);
@@ -243,6 +244,7 @@ impl Host {
             if invalid {
                 #[cfg(feature = "windows-system-material")]
                 { let native = &mut w.native; native.materials.on_device_loss(native.mode.handover_mut()); }
+                #[cfg(feature = "media")]
                 { let native = &mut w.native; native.video_layers.release(native.mode.handover()); }
             }
             w.native.slot.reset();
@@ -360,10 +362,13 @@ impl Host {
         w.damage.reset();
         #[cfg(target_os = "windows")]
         {
-            let vendor = self.gpu.as_ref().map_or(0, |(gpu, _)| gpu.adapter.get_info().vendor);
-            w.native.video_layers.hold_premultiplied(
-                crate::window::win32::handover::hold_premultiplied(transparent, vendor, w.config.alpha_mode),
-            );
+            #[cfg(feature = "media")]
+            {
+                let vendor = self.gpu.as_ref().map_or(0, |(gpu, _)| gpu.adapter.get_info().vendor);
+                w.native.video_layers.hold_premultiplied(
+                    crate::window::win32::handover::hold_premultiplied(transparent, vendor, w.config.alpha_mode),
+                );
+            }
             w.native.slot.reset();
             w.native.dxgi_present.reset();
             w.native.mode.rebind();

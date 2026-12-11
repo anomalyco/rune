@@ -193,6 +193,7 @@ pub(in crate::window) struct Native {
     pub(in crate::window) native_views: crate::native_view::windows::NativeViews,
     /// Playing clips shown on their own layer under the UI (`video_layer`). Declared before
     /// `mode` so child `IDCompositionVisual` handles drop before `Handover` drops.
+    #[cfg(feature = "media")]
     pub(in crate::window) video_layers: crate::window::win32::video_layer::VideoLayers,
     /// Whether the CPU renderer or the GPU draws its frames (`cpu_frame`).
     pub(in crate::window) mode: crate::window::win32::handover::SurfaceMode,

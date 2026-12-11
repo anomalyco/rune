@@ -239,6 +239,7 @@ impl RuntimeCore {
                     if self.track_marks {
                         self.marks.splice(p.abs_start..p.abs_end, repeat_n(p.mark, new_len));
                     }
+                    #[cfg(feature = "media")]
                     for surface in &mut self.surfaces {
                         if surface.before_instance as usize >= p.abs_end {
                             surface.before_instance = shift_u32(surface.before_instance, delta);

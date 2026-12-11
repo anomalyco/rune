@@ -150,6 +150,7 @@ impl Renderer {
             self.add_layer_format(device, self.format);
             for index in 0..self.extra.len() { self.add_layer_format(device, self.extra[index].0); }
         }
+        #[cfg(feature = "media")]
         if self.layers.plan.iter().any(|l| l.blend == Blend::PlusLighter) && let Some(s) = &mut self.surfaces {
             s.add_plus_lighter(device, layer_fmt);
         }
@@ -164,6 +165,7 @@ impl Renderer {
         self.layers.record_pages(instances);
         self.layers.record_hazards(instances, shader_waiting_isolation);
         self.refresh_layer_bindings(device);
+        #[cfg(feature = "media")]
         if before > 0 || !self.layers.plan.is_empty() { self.position_layer_surfaces(queue); }
         self.layers.plan_guard = if had_unclosed || self.layers.plan.is_empty() {
             None

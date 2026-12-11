@@ -50,7 +50,7 @@ impl RuntimeCore {
                 break;
             }
             let node = &self.tree.nodes[j];
-            if node.vis.surface.is_some() {
+            if node.vis.has_surface() {
                 traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
             }
             if node.vis.slant != 0.0 {
@@ -287,9 +287,11 @@ impl RuntimeCore {
                     inst.clip = intersect_instance_clip(inst.clip, eff_clip_px);
                 }
             }
+            #[cfg(feature = "media")]
             let surf_start = cap.surface_start.min(self.surfaces.len());
             let shader_start = cap.shader_start.min(self.paint.element_shaders.len());
             let mask_start = cap.mask_start.min(self.paint.layer_masks.len());
+            #[cfg(feature = "media")]
             for surf in &mut self.surfaces[surf_start..] {
                 surf.rect[0] += dx_px;
                 surf.rect[1] += dy_px;
@@ -338,6 +340,7 @@ impl RuntimeCore {
                     self.marks.insert(inst_start, root_mark);
                     self.marks.push(root_mark);
                 }
+                #[cfg(feature = "media")]
                 for surf in &mut self.surfaces[surf_start..] {
                     surf.before_instance = surf.before_instance.saturating_add(1);
                 }
@@ -553,10 +556,11 @@ fn retain_shifted_rects(
 /// retained layer (`surface_idx < surface_slot`) stay behind it.
 pub(super) fn apply_composite_shifts(
     bridge: &crate::present::PresentBridge,
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     shaders: &mut [crate::render::ElementShaderDraw],
     masks: &mut [crate::render::LayerMaskDraw],
 ) {
+    #[cfg(feature = "media")]
     for (idx, (surface, &base)) in surfaces
         .iter_mut()
         .zip(&bridge.base_surface_offsets)
@@ -564,6 +568,8 @@ pub(super) fn apply_composite_shifts(
     {
         surface.before_instance = bridge.shifts.surface_offset_for(idx, base);
     }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
     for (shader, &base) in shaders.iter_mut().zip(&bridge.base_shader_offsets) {
         shader.layer_instance = bridge.shifts.offset_for(base);
     }

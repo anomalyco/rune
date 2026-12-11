@@ -48,17 +48,23 @@ fn pick_oldest_retained(mono: &[Target], tiled: &[RetainedTile]) -> Option<Retai
     }
 }
 
+#[cfg(feature = "media")]
+pub type TileSurfaceRef<'a> = &'a rune_media::native_surface::SurfaceRenderer;
+#[cfg(not(feature = "media"))]
+pub type TileSurfaceRef<'a> = &'a ();
+
 pub fn scope_is_tileable(
     index: usize,
     plan: &[Layer],
     effects: &[(u32, Instance)],
-    surfaces: Option<&rune_media::native_surface::SurfaceRenderer>,
+    surfaces: Option<TileSurfaceRef<'_>>,
 ) -> bool {
     let l = &plan[index];
     let first_eff = effects.partition_point(|&(at, _)| at <= l.begin);
     if effects.get(first_eff).is_some_and(|&(at, _)| at < l.end) {
         return false;
     }
+    #[cfg(feature = "media")]
     if let Some(s) = surfaces {
         for k in 0..s.len() {
             let before = s.before_instance(k);
@@ -67,6 +73,8 @@ pub fn scope_is_tileable(
             }
         }
     }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
     for c in &plan[index + 1..] {
         if c.begin > l.end {
             break;
@@ -301,7 +309,12 @@ impl Renderer {
                     index,
                     &self.layers.plan,
                     &self.effects,
-                    self.surfaces.as_ref(),
+                    {
+                        #[cfg(feature = "media")]
+                        { self.surfaces.as_ref() }
+                        #[cfg(not(feature = "media"))]
+                        { None }
+                    },
                 ) {
                 TileGrid::compute(l.edges, l.vis, tile_size)
             } else {

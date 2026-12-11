@@ -248,7 +248,7 @@ fn scan_portal_content_flags(el: &El) -> SealFlags {
     if own_has_pixels(el) {
         flags.insert_if(SealFlags::HAS_PIXELS, true);
     }
-    if el.vis.cold.get().is_some_and(|v| v.surface.is_some()) {
+    if el.vis.cold.get().is_some_and(|v| v.has_surface()) {
         flags.insert_if(SealFlags::HAS_SURFACE, true);
     }
     if let Some(c) = el.cold.get() {
@@ -415,7 +415,7 @@ pub(super) fn seal_memo_el(
             if vc.pixels.is_some() || vc.image_menu.is_some() {
                 flags.insert_if(SealFlags::HAS_PIXELS, true);
             }
-            if vc.surface.is_some() {
+            if vc.has_surface() {
                 flags.insert_if(SealFlags::HAS_SURFACE, true);
             }
             if !shared.is_some_and(|r| crate::el::VisualColdSlot::cold_ptr_eq(&el.vis.cold, &r.vis.cold)) {

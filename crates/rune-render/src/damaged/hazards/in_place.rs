@@ -38,7 +38,7 @@ impl Renderer {
         if blocked_effect {
             return Err("effect");
         }
-        if self.surfaces.as_ref().is_some_and(|s| !s.draws_nothing()) {
+        if self.has_active_surfaces() {
             return Err("surface");
         }
         Ok(())

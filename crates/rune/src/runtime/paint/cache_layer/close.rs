@@ -9,7 +9,7 @@ impl state::PaintState {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn close_cached_layer(
         &mut self, nodes: &[Node], instances: &mut Vec<Instance>,
-        surfaces: &mut [crate::native_surface::SurfaceDraw], marks: &mut Vec<u32>,
+        surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>,
         track_marks: bool, text: &mut TextSystem, commit_gen: u64, ac: ActiveCache,
         start: usize, surface_start: usize, glyph_count: &mut usize,
     ) {

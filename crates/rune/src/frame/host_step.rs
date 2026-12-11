@@ -291,11 +291,15 @@ pub(crate) fn prepare_gpu_resources_with(
     before_surfaces: impl FnOnce(&mut Renderer, &RuntimeCore),
 ) {
     renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+    #[cfg(feature = "media")]
     if async_surfaces {
         renderer.build_surfaces(&gpu.device, &rt.surfaces, rt.live_notifier());
     }
     before_surfaces(renderer, rt);
+    #[cfg(feature = "media")]
     renderer.prepare_surfaces(&gpu.device, &gpu.queue, &rt.surfaces, size);
+    #[cfg(not(feature = "media"))]
+    let _ = size;
     sync_effect_slices(renderer, rt);
     renderer.set_sync_element_shaders(rt.has_pending_frame_captures());
     if async_surfaces {

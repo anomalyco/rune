@@ -599,7 +599,7 @@ pub(in crate::runtime::paint) fn apply_rounded_clip_to_instance(inst: &mut Insta
 /// that layer's `fade[3]`) once on composite.
 pub(in crate::runtime::paint) fn strip_layer_round_radii(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     (layer_clip, layer_radii): ([f32; 4], [f32; 4]),
 ) {
     if !(layer_clip[2] > layer_clip[0]
@@ -638,9 +638,12 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
             strip(inst.rect, &mut inst.radii);
         }
     }
+    #[cfg(feature = "media")]
     for surface in surfaces {
         strip(surface.rect, &mut surface.radii);
     }
+    #[cfg(not(feature = "media"))]
+    let _ = surfaces;
 }
 
 /// Applies direct rounded-clip corners (skipping corners already enforced by each primitive's own
@@ -649,7 +652,7 @@ pub(in crate::runtime::paint) fn strip_layer_round_radii(
 #[inline]
 pub(in crate::runtime::paint) fn apply_node_rounded_clip(
     instances: &mut [Instance],
-    surfaces: &mut [crate::native_surface::SurfaceDraw],
+    surfaces: &mut [crate::render::PaintSurfaceDraw],
     clip: [f32; 4],
     rounded: Option<([f32; 4], [f32; 4])>,
     layer_round: Option<([f32; 4], [f32; 4])>,
@@ -663,6 +666,7 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
             }
             apply_rounded_clip_to_instance(instance, radii);
         }
+        #[cfg(feature = "media")]
         for surface in surfaces {
             let [x, y, w, h] = surface.rect;
             let residual = if w > 0.0 && h > 0.0 {
@@ -674,6 +678,8 @@ pub(in crate::runtime::paint) fn apply_node_rounded_clip(
                 surface.fade[3] = crate::render::pack_clip_radii(clip, r);
             }
         }
+        #[cfg(not(feature = "media"))]
+        let _ = surfaces;
     } else if let Some(lr) = layer_round {
         strip_layer_round_radii(instances, surfaces, lr);
     }

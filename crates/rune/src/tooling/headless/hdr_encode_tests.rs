@@ -5,10 +5,12 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::color::{linear_bt2020_to_srgb, linear_p3_to_srgb};
-use crate::native_surface::{
+use crate::image::{
     ColorGamut, ColorInfo, DEFAULT_HDR_PEAK_NITS, Matrix, PQ_PEAK_NITS, SDR_REFERENCE_WHITE_NITS,
-    Transfer, hlg_to_linear_edr_rgb, pq_eotf, pq_inv_eotf,
+    Transfer, pq_eotf, pq_inv_eotf,
 };
+#[cfg(feature = "media")]
+use crate::native_surface::hlg_to_linear_edr_rgb;
 use crate::render::{OFFSCREEN_FORMAT, OFFSCREEN_FORMAT_LINEAR, f16_bits_to_f32};
 use crate::tooling::{
     CaptureEncode, CapturedGpuFrame, GpuFrameRequest, GpuFrameSink, capture_color_info,
@@ -19,9 +21,10 @@ use crate::{App, AppSpec, Color, Cx, El, el, row};
 use super::gpu_sink::{
     CapturePlan, is_hdr_encode_format, resolve_capture_plan, validate_format_and_encode,
 };
+#[cfg(feature = "media")]
+use super::hdr_encode::{HLG_PEAK_SCALE, encode_hlg_bt2020_cpu, hlg_oetf};
 use super::hdr_encode::{
-    HLG_PEAK_SCALE, HdrEncodeUniforms, WGSL, encode_hdr_bt2020_cpu, encode_hlg_bt2020_cpu,
-    encode_pq_bt2020_cpu, hlg_oetf, sanitize_pq_params,
+    HdrEncodeUniforms, WGSL, encode_hdr_bt2020_cpu, encode_pq_bt2020_cpu, sanitize_pq_params,
 };
 
 // --- Pure unit tests (no GPU adapter required) ---
@@ -234,6 +237,7 @@ fn cpu_pq_bt2020_round_trips_with_rune_media_pq_eotf_and_bt2020_decode() {
     assert!((inf_enc[0] - peak_code).abs() < 1e-5);
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn cpu_hlg_bt2020_round_trips_with_rune_media_hlg_decode() {
     // OETF knee continuity at E = 1/12 (0.5 signal) and endpoint 1.0.
@@ -415,6 +419,7 @@ fn custom_pq_view(_: &(), _: &mut Cx<()>) -> El {
     })
 }
 
+#[cfg(feature = "media")]
 fn hlg_patches_view(_: &(), _: &mut Cx<()>) -> El {
     let colors = [
         Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 },
@@ -546,6 +551,7 @@ fn headless_gpu_sink_pq_rgba16float_custom_sdr_white_and_wide_gamut() {
     }
 }
 
+#[cfg(feature = "media")]
 #[test]
 fn headless_gpu_sink_hlg_10bit_default_and_f16_round_trip_with_rune_media() {
     if !crate::render::Gpu::test_adapter_available() {

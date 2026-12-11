@@ -6,13 +6,17 @@ license.workspace = true
 description = "Window-free instanced wgpu renderer, offscreen layer compositor, partial-damage tracker, shader/pipeline caches, and GPU residency accounting for Rune."
 
 [features]
-default = ["metal-backend", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media/default", "rune-text/default"]
+default = ["media", "metal-backend", "rune-core/default", "rune-gpu/default", "rune-image/default", "rune-media?/default", "rune-text/default"]
 # A measuring build's heap dumps (`procwatch`'s `alloc-sites`) also list renderer GPU pool allocations.
 alloc-sites = ["procwatch/alloc-sites", "wgpu/counters"]
 # Headless benchmark instrumentation; ordinary builds contain no phase clocks.
 frame-profile = []
+# Zero-copy native video/external surfaces (`SurfaceRenderer`, `SurfaceImporter`, `SurfaceDraw`,
+# `Renderer::{build_surfaces,prepare_surfaces,surface_texture}`). On by default; off, `rune-media`
+# is omitted from the dependency graph and native-surface renderer hooks compile out.
+media = ["dep:rune-media"]
 # macOS and iOS: interoperate with Rune's native Metal backend (precompiled native metallibs and raw device checks).
-metal-backend = ["rune-gpu/metal-backend", "rune-media/metal-backend"]
+metal-backend = ["rune-gpu/metal-backend", "rune-media?/metal-backend"]
 # Live GPU resource counters (`Device::get_internal_counters`) for upload tests and `upload_bench`.
 test-gpu-counters = ["wgpu/counters"]
 # GPU-free wgpu noop backend for Linux surface-failure and device-loss tests.
@@ -29,7 +33,7 @@ procwatch = { workspace = true }
 rune-core = { workspace = true }
 rune-gpu = { workspace = true }
 rune-image = { workspace = true }
-rune-media = { workspace = true }
+rune-media = { workspace = true, optional = true }
 rune-motion = { workspace = true }
 rune-paint = { workspace = true }
 rune-present = { workspace = true }

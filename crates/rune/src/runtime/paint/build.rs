@@ -56,7 +56,7 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             if n.material.is_some() { self.paint.has_materials = true; }
-            if n.vis.surface.is_some() { self.paint.fast.had_any_surface = true; }
+            if n.vis.has_surface() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
             let presented_y = p.rect.y;
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
@@ -716,6 +716,7 @@ impl RuntimeCore {
             if painted && (n.looping.is_some() || loop_value.is_some()) { self.paint.fast.had_painted_loop = true; }
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
+            #[cfg(feature = "media")]
             if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = crate::video::fold_unpulled(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;

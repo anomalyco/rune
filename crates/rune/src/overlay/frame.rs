@@ -171,8 +171,11 @@ pub(super) fn render_frame(app: &mut dyn OverlayApp, f: OverlayRenderArgs<'_>) -
     {
         let rt = app.rt_mut();
         f.ui.upload_images(f.device, f.queue, &mut rt.images);
-        f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
-        f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        #[cfg(feature = "media")]
+        {
+            f.ui.build_surfaces(f.device, &rt.surfaces, rt.live_notifier());
+            f.ui.prepare_surfaces(f.device, f.queue, &rt.surfaces, f.size);
+        }
         f.ui.set_element_shaders(rt.element_shaders());
         f.ui.set_layer_masks(rt.layer_masks());
         f.ui.set_layer_motion_blurs(rt.layer_motion_blurs());

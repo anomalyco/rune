@@ -338,7 +338,7 @@ pub(super) fn static_ok(n: &Node) -> bool {
     n.input.is_none()
         && !n.ime_cursor()
         && n.live.is_empty()
-        && n.vis.surface.is_none()
+        && !n.vis.has_surface()
         && !n.vis_flags.cache()
         && !n.vis_flags.raise()
         && n.static_scale == 1.0

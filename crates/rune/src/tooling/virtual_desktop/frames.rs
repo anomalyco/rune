@@ -110,7 +110,7 @@ pub(crate) fn run(windows: Vec<AnyWindowSpec>, mut selected: Option<usize>, args
     let comp = Composite::try_new(&gpu, &backdrop, (wp, hp)).map_err(StartError::Headless)?;
     let mut writer = crate::tooling::record::Writer::new((wp, hp));
     if let Some(path) = &args.video {
-        let cfg = crate::tooling::record::VideoConfig::from_args(&args, false, crate::native_surface::ColorInfo::default());
+        let cfg = crate::tooling::record::VideoConfig::from_args(&args, false, crate::image::ColorInfo::default());
         writer.video(path, args.video_rate(), &cfg).map_err(StartError::Headless)?;
     }
     let target = Target::new(&gpu.device, wp, hp);

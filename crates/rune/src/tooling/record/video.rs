@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::native_surface::{ColorGamut, ColorInfo, Matrix, Transfer};
+use crate::image::{ColorGamut, ColorInfo, Matrix, Transfer};
 
 /// The container and default codec `--video` picks from the file extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
