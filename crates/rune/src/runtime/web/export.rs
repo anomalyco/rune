@@ -172,7 +172,7 @@ impl RuntimeCore {
     #[inline]
     fn export_style(&self, i: usize) -> Style {
         let mut style = self.commit.layout.style(self.tree.nodes[i].taffy).to_style();
-        if i == 0 && let Some(h) = self.commit.reuse.root_authored_height {
+        if i == 0 && let Some(h) = self.commit.root_authored_height() {
             style.size.height = h;
         }
         style

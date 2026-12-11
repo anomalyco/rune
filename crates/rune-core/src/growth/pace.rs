@@ -153,10 +153,9 @@ impl GrowTrack {
         let short_pull = (1.0 - ((self.target - 22.0) / 18.0).clamp(0.0, 1.0)) * use_short;
         let k_p_max = if edge_trail > 0.0 { pace::K_P_TRAIL } else { pace::K_P_STREAM };
         let k_floor = 2.0 + (k_p_max - 2.0) * boost.max(short_pull);
-        let idle_gate = if edge_trail > 0.0 { 1.0 } else if self.target < 40.0 { paused } else { 0.0 };
-        let idle_pull = (1.0 - (rc / 18.0).clamp(0.0, 1.0)) * idle_gate;
-        let (idle_gain, short_gain) = if edge_trail > 0.0 { (4.2, 3.0) } else { (12.0, 14.0) };
-        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + idle_gain * idle_pull * idle_pull + short_gain * short_pull;
+        let idle_pull = (1.0 - (rc / 18.0).clamp(0.0, 1.0)) * use_short;
+        let short_gain = if edge_trail > 0.0 { 3.0 } else { 14.0 };
+        let creep_floor = (1.45 + (k_p_max - 1.45) * boost) + 4.2 * idle_pull * idle_pull + short_gain * short_pull;
         let k_stream = (rc / 5.0).clamp(k_floor, k_p_max);
         // Both branches meet at `v_c` on `rem == c_eff`: the reference is C^0-continuous and
         // strictly monotone across the cushion edge, so a 1-line block wrapping past `22..40 pt`

@@ -489,9 +489,6 @@ impl RuntimeCore {
                 commit::PendingSettle::KeepScroll => tx.commit = tx.commit.merge(Commit::SettleKeepScroll),
                 commit::PendingSettle::None => {}
             }
-            if self.take_unfroze_dirty() && !ran && !tx.asked_motion && !ran_layout && !read_moved {
-                tx.commit = tx.commit.merge(Commit::Instant);
-            }
             self.settled = tx.commit.lands();
             self.commit.set_state_unchanged(!ran && !self.commit.dirty && !ran_layout && !settling && self.commit.commits > 0);
             #[cfg(debug_assertions)]

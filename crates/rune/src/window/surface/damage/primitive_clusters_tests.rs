@@ -395,7 +395,7 @@ fn dense_primitive_many_boundary_fullscreen_scroll_and_alternating_whole_partial
     let frame_p2 = build_pair(MANY + 120, 200_000.0);
     let frame_p3 = build_pair(MANY + 120, 400_000.0);
     let mut dmg = Damage::default();
-    assert!(matches!(dmg.plan_with(None, &frame_p1, size, clear, 1, atlas, fade, true, false), Plan::All(_)));
+    assert!(matches!(dmg.plan_with(None, &frame_p1, size, clear, 1, atlas, fade, true, false), Plan::All("no previous frame")));
     let check_part = |plan: Plan, label: &str| {
         let Plan::Part { draw, present } = plan else {
             panic!("{label}: expected Plan::Part, got {plan:?}");

@@ -66,6 +66,10 @@ impl CommitState {
     /// Native accessibility activity last observed by a view that called `Cx::a11y_active`.
     #[inline]
     pub(crate) fn a11y_view(&self) -> Option<bool> { self.reuse.a11y_view }
+
+    /// Root element's authored `size.height` before `apply_root_sizing` clamped it to the viewport.
+    #[inline]
+    pub(in crate::runtime) fn root_authored_height(&self) -> Option<Dimension> { self.reuse.root_authored_height }
 }
 
 impl Reuse {

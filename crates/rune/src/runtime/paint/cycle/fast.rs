@@ -421,7 +421,7 @@ impl RuntimeCore {
                     && q.fill.map(f32::to_bits) == info.fill_base.map(|c| (c * info.o).to_bits())
             };
         let kind = if plain_rect {
-            SlotKind::Rect { at: info.primitive_start, ink: info.fill_base, rect: self.instances[info.primitive_start].rect }
+            SlotKind::Rect { at: info.primitive_start, ink: info.fill_base, ink_opaque: info.fill_base, rect: self.instances[info.primitive_start].rect }
         } else {
             let mut items = Vec::with_capacity(inst_end.saturating_sub(info.primitive_start));
             for idx in info.primitive_start..inst_end {
