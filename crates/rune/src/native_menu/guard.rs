@@ -5,11 +5,19 @@ use std::sync::{Arc, Weak};
 use crate::app::Shared;
 use crate::machine::Attempt;
 
+#[cfg(target_os = "ios")]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+#[cfg(target_os = "ios")]
+use super::ios;
 #[cfg(target_os = "macos")]
 use super::{bar_wait, default_macos, macos, standard_macos};
 #[cfg(target_os = "windows")]
 use super::win32;
 use super::{Dispatch, HubCore, MenuError, Presence, dispatch_typed, enqueue_core, validate};
+
+#[cfg(target_os = "ios")]
+static NEXT_IOS_GUARD: AtomicU64 = AtomicU64::new(1);
 
 /// Who holds the macOS menu bar's custom items: nobody, or the guard of the App whose window
 /// last took focus (`MenuGuard::claim`), with the items it put there.
@@ -106,8 +114,8 @@ pub(crate) struct MenuGuard {
     dispatch: Dispatch,
     /// Whether the bar holds this guard's items.
     placed: Placed,
-    /// This guard's name in `BAR`.
-    #[cfg(target_os = "macos")]
+    /// This guard's name in the process-wide menu bar (`BAR` on macOS, `ACTIVE` on iOS).
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     id: u64,
     /// Attached per-window Win32 menu bar on standard OS-decorated Windows windows.
     #[cfg(target_os = "windows")]
@@ -148,6 +156,8 @@ impl MenuGuard {
             placed: Placed::Fresh,
             #[cfg(target_os = "macos")]
             id: NEXT_GUARD.with(|n| n.replace(n.get() + 1)),
+            #[cfg(target_os = "ios")]
+            id: NEXT_IOS_GUARD.fetch_add(1, Ordering::Relaxed),
             #[cfg(target_os = "windows")]
             win32: None,
         };
@@ -222,6 +232,17 @@ impl MenuGuard {
                 self.drain();
             }
         }
+        #[cfg(target_os = "ios")]
+        {
+            let Some(core) = self.core.upgrade() else { return };
+            let state = crate::sync::lock_unpoisoned(&core.state);
+            if state.presence.headless() || state.descriptions.is_empty() { return; }
+            drop(state);
+            if ios::release_for_claim(self.id) {
+                self.placed = Placed::Fresh;
+                self.drain();
+            }
+        }
     }
 
     pub(crate) fn drain(&mut self) {
@@ -235,7 +256,7 @@ impl MenuGuard {
         drop(state);
         let result = validate(&descriptions).and_then(|()| {
             if headless { return Ok(()); }
-            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "ios"))]
             let make_sink = || -> Arc<dyn Fn(&str) + Send + Sync> {
                 let weak = self.core.clone();
                 let dispatch = self.dispatch.clone();
@@ -272,12 +293,16 @@ impl MenuGuard {
                     result
                 })
             }
+            #[cfg(target_os = "ios")]
+            {
+                ios::sync_guard(self.id, &descriptions, make_sink())
+            }
             #[cfg(target_os = "windows")]
             {
                 let Some(native) = &mut self.win32 else { return Ok(()); };
                 native.set(&descriptions, make_sink())
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
             { if descriptions.is_empty() { Ok(()) } else { Err(MenuError::Unsupported) } }
         });
         // The app's labels may have changed with its language since the menus were made.
@@ -306,5 +331,7 @@ impl Drop for MenuGuard {
             let mut bar = bar.borrow_mut();
             if matches!(&bar.0, Bar::Owned { guard, .. } if *guard == self.id) { bar.0 = Bar::Free; }
         }).ok();
+        #[cfg(target_os = "ios")]
+        ios::clear_guard(self.id);
     }
 }

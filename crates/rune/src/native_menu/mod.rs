@@ -7,6 +7,9 @@
 //!   submenus, separators, checked/enabled states, `WM_COMMAND` dispatch, and keyboard
 //!   accelerators. Custom-titlebar (`App::titlebar`) and borderless windows keep the Win32 menu
 //!   bar unattached so Rune's custom chrome is not clobbered.
+//! - **iOS / iPadOS:** publishes the active App's menu tree and hardware-keyboard shortcuts into
+//!   `UIMenuSystem.mainSystem` via `UIMenuBuilder`, `UIMenu`, `UIKeyCommand`, and `UICommand`
+//!   (rebuilding on menu changes and validating live enabled/checked state in `validateCommand:`).
 //! - **Other native platforms** return `MenuError::Unsupported`; headless scripts use the same
 //!   item lookup and action dispatch on every platform.
 use std::sync::{Arc, Mutex};
@@ -17,6 +20,8 @@ mod about_panel;
 #[cfg(any(test, target_os = "macos"))]
 mod bar_wait;
 mod guard;
+#[cfg(any(test, target_os = "ios"))]
+pub(crate) mod ios;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
 #[cfg(target_os = "macos")]
@@ -38,7 +43,8 @@ pub(crate) mod win32;
 
 pub use about_panel::AboutPanel;
 
-const NATIVE_SUPPORTED: bool = cfg!(any(target_os = "macos", target_os = "windows"));
+const NATIVE_SUPPORTED: bool =
+    cfg!(any(target_os = "macos", target_os = "windows", target_os = "ios"));
 pub(crate) use guard::MenuGuard;
 #[cfg(target_os = "macos")]
 pub(crate) use guard::{
@@ -526,12 +532,13 @@ impl<S: 'static> App<S> {
     }
 }
 impl<S: 'static> AppHandle<S> {
-    /// Replace all this App's custom items, preserving native defaults on macOS and rebuilding
-    /// the attached Win32 menu bar on standard OS-decorated Windows windows. Validates and queues
-    /// the new snapshot; enabled/checked changes reach the native menu bar on the next event-loop
-    /// drain. Native installation failures are retained by take_menu_errors(). On unsupported
-    /// platforms (Linux, web, mobile) this returns Unsupported without changing anything (except
-    /// inside a headless run). Named top-level menus also take the app's current labels
+    /// Replace all this App's custom items, preserving native defaults on macOS, rebuilding
+    /// the attached Win32 menu bar on standard OS-decorated Windows windows, and rebuilding
+    /// `UIMenuSystem.mainSystem` on iOS / iPadOS. Validates and queues the new snapshot;
+    /// enabled/checked changes reach the native menu bar on the next event-loop drain. Native
+    /// installation failures are retained by take_menu_errors(). On unsupported platforms
+    /// (Linux, web, Android) this returns Unsupported without changing anything (except inside a
+    /// headless run). Named top-level menus also take the app's current labels
     /// (`rune::set_labels`), so an app calls this again after its language changes.
     pub fn set_menu(&self, items: impl IntoIterator<Item = MenuItem<S>>) -> Result<(), MenuError> {
         let items = items.into_iter();

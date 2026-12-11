@@ -78,6 +78,7 @@ pub(super) fn rune_view_class() -> &'static AnyClass {
             );
             presses::register_methods(builder);
             edit_actions::register_methods(builder);
+            crate::native_menu::ios::register_view_methods(builder);
             undo::register_motion_methods(builder);
             #[cfg(feature = "accessibility")]
             accessibility::register_view_methods(builder);

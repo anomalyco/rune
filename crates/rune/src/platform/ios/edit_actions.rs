@@ -82,22 +82,31 @@ mod uikit {
         action: Sel,
         sender: *mut AnyObject,
     ) -> Bool {
-        if this.is_null() {
-            return Bool::NO;
-        }
-        if let Some(edit_action) = action.name().to_str().ok().and_then(from_selector_name) {
-            // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread with a live `RuneView`.
-            let allowed = unsafe { query_can_perform(this, edit_action) };
-            return Bool::new(allowed);
-        }
-        // SAFETY: forward unrecognized selectors to `UIView`'s superclass implementation.
-        unsafe {
-            if let Some(superclass) = AnyClass::get(c"UIView") {
-                msg_send![super(&*this, superclass), canPerformAction: action, withSender: sender]
-            } else {
-                Bool::NO
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if this.is_null() {
+                return Bool::NO;
             }
-        }
+            if action == sel!(runeMenuCommand:) {
+                // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread.
+                return Bool::new(unsafe {
+                    crate::native_menu::ios::can_perform_menu_command(sender)
+                });
+            }
+            if let Some(edit_action) = action.name().to_str().ok().and_then(from_selector_name) {
+                // SAFETY: UIKit calls `canPerformAction:withSender:` on the main thread with a live `RuneView`.
+                let allowed = unsafe { query_can_perform(this, edit_action) };
+                return Bool::new(allowed);
+            }
+            // SAFETY: forward unrecognized selectors to `UIView`'s superclass implementation.
+            unsafe {
+                if let Some(superclass) = AnyClass::get(c"UIView") {
+                    msg_send![super(&*this, superclass), canPerformAction: action, withSender: sender]
+                } else {
+                    Bool::NO
+                }
+            }
+        }))
+        .unwrap_or(Bool::NO)
     }
 
     extern "C" fn edit_copy(this: *mut AnyObject, _cmd: Sel, _sender: *mut AnyObject) {
