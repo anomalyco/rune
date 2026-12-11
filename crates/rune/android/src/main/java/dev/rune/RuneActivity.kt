@@ -30,12 +30,23 @@ open class RuneActivity : Activity() {
     protected lateinit var runeView: RuneView
         private set
 
+    private class RetainedInstance(
+        val hostToken: Long,
+        val pendingPickRequestId: Long?,
+        val pendingCredentialId: Long?,
+    )
+
     private var lastDark: Boolean = false
     private var lastFontScale: Float = 1f
     private var backCallback: Any? = null
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
     private lateinit var displayFeatures: RuneDisplayFeatures
+
+    @Suppress("DEPRECATION")
+    private fun takeRetainedInstance(): RetainedInstance? {
+        return lastNonConfigurationInstance as? RetainedInstance
+    }
 
     /** Override to supply the Rust cdylib name without manifest meta-data. */
     protected open fun nativeLibraryName(): String {
@@ -75,8 +86,12 @@ open class RuneActivity : Activity() {
         configureEdgeToEdge()
         lastDark = isDark(resources.configuration)
         lastFontScale = fontScale(resources.configuration)
-        runeView = RuneView(this, nativeLibraryName())
+        val retained = takeRetainedInstance()
+        val hostToken = retained?.hostToken ?: 0L
+        pendingPickRequestId = retained?.pendingPickRequestId
+        runeView = RuneView(this, nativeLibraryName(), hostToken)
         userPresence = RuneUserPresence(this, runeView, REQUEST_CODE_USER_PRESENCE)
+        retained?.pendingCredentialId?.let { userPresence.restorePendingCredentialId(it) }
         displayFeatures = RuneDisplayFeatures(this, runeView)
         runeView.onDocumentPick = { requestId, intent ->
             launchDocumentPicker(requestId, intent)
@@ -228,6 +243,31 @@ open class RuneActivity : Activity() {
         }
     }
 
+    @Suppress("DEPRECATION")
+    @Deprecated("Deprecated in Android framework; used to keep dev.rune free of AndroidX dependencies.")
+    override fun onRetainNonConfigurationInstance(): Any? {
+        val hostToken = if (::runeView.isInitialized) {
+            runeView.detachForConfigChange()
+        } else {
+            0L
+        }
+        val pickId = pendingPickRequestId
+        pendingPickRequestId = null
+        val credId = if (::userPresence.isInitialized) {
+            userPresence.takePendingCredentialId()
+        } else {
+            null
+        }
+        if (hostToken == 0L && pickId == null && credId == null) {
+            return null
+        }
+        return RetainedInstance(
+            hostToken = hostToken,
+            pendingPickRequestId = pickId,
+            pendingCredentialId = credId,
+        )
+    }
+
     override fun onDestroy() {
         if (Build.VERSION.SDK_INT >= 33) {
             (backCallback as? OnBackInvokedCallback)?.let { cb ->
@@ -235,9 +275,28 @@ open class RuneActivity : Activity() {
             }
             backCallback = null
         }
-        displayFeatures.stop()
-        userPresence.onDestroy()
-        runeView.onDestroy()
+        if (::displayFeatures.isInitialized) {
+            displayFeatures.stop()
+        }
+        if (isChangingConfigurations) {
+            if (::userPresence.isInitialized) {
+                userPresence.detachForConfigChange()
+            }
+            if (::runeView.isInitialized) {
+                runeView.onDocumentPick = null
+                runeView.onUserPresence = null
+                runeView.detachForConfigChange()
+            }
+        } else {
+            if (::userPresence.isInitialized) {
+                userPresence.onDestroy()
+            }
+            if (::runeView.isInitialized) {
+                runeView.onDocumentPick = null
+                runeView.onUserPresence = null
+                runeView.onDestroy()
+            }
+        }
         super.onDestroy()
     }
 

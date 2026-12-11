@@ -52,6 +52,9 @@ pub(crate) struct State {
     pub(crate) text_scale: f32,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
+    /// Temporarily detached while Android recreates the hosting `Activity` for a configuration
+    /// change. The Rust runtime and GPU device stay parked until `ReattachActivity` or `Destroy`.
+    pub(crate) detached: bool,
     pub(crate) destroyed: bool,
 }
 
@@ -72,6 +75,7 @@ impl Default for State {
             reduced_transparency: false,
             text_scale: DEFAULT_TEXT_SCALE,
             ime_editor: None,
+            detached: false,
             destroyed: false,
         }
     }
@@ -84,9 +88,16 @@ impl State {
         matches!(self.surface, Surface::Attached { .. })
     }
 
+    /// Whether no live `RuneView` is bound (detached for a configuration change or destroyed).
+    #[inline]
+    pub(crate) fn is_inactive(&self) -> bool {
+        self.destroyed || self.detached
+    }
+
     #[inline]
     fn can_draw(&self) -> bool {
         !self.destroyed
+            && !self.detached
             && self.resumed
             && matches!(self.surface, Surface::Attached { width_px, height_px, .. } if width_px > 0 && height_px > 0)
     }
@@ -158,7 +169,12 @@ pub(crate) enum Event {
         time_ms: i64,
         telemetry: touch::RawAndroidTouchTelemetry,
     },
-    /// Activity destroyed.
+    /// Activity destroyed for a configuration change (`isChangingConfigurations == true`):
+    /// release the old `Activity`/`RuneView` and surface while keeping the Rust runtime parked.
+    DetachForConfigChange,
+    /// Recreated Activity/RuneView reclaimed the parked runtime after a configuration change.
+    ReattachActivity,
+    /// Activity destroyed permanently (`isChangingConfigurations == false`, or parked host abandoned).
     Destroy,
 }
 
@@ -220,6 +236,9 @@ pub(crate) enum Effect {
     CancelFrame,
     ScheduleWakeAfter(f64),
     DrawFrame,
+    /// Detach and release the old `RuneView` JNI bridge, link target, surface, and pending wakes
+    /// while keeping the `PageStack`, `Runtime`s, and GPU device parked for Activity recreation.
+    DetachHost,
     Shutdown,
 }
 
@@ -347,6 +366,26 @@ fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
 pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     let mut effects = Effects::none();
     if state.destroyed {
+        return effects;
+    }
+    if state.detached {
+        match event {
+            Event::ReattachActivity => {
+                state.detached = false;
+                state.pending_wake = true;
+            }
+            Event::Wake => {
+                state.pending_wake = true;
+            }
+            Event::Destroy => {
+                state.detached = false;
+                state.destroyed = true;
+                state.started = false;
+                state.resumed = false;
+                effects.push(Effect::Shutdown);
+            }
+            _ => {}
+        }
         return effects;
     }
 
@@ -660,8 +699,27 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             });
             request_frame(state, &mut effects);
         }
+        Event::DetachForConfigChange => {
+            pause_activity(state, &mut effects);
+            if state.started {
+                state.started = false;
+                effects.push(Effect::SetVisible(false));
+            }
+            if let Surface::Attached { frame_scheduled, .. } = state.surface {
+                if frame_scheduled {
+                    effects.push(Effect::CancelFrame);
+                }
+                state.surface = Surface::Detached;
+                effects.push(Effect::DetachSurface);
+            }
+            state.detached = true;
+            state.pending_wake = true;
+            effects.push(Effect::DetachHost);
+        }
+        Event::ReattachActivity => {}
         Event::Destroy => {
             state.destroyed = true;
+            state.detached = false;
             state.started = false;
             state.resumed = false;
             if state.ime_editor.take().is_some() {
@@ -709,6 +767,10 @@ pub(crate) fn dispatch_back_escape<S: 'static>(rt: &mut crate::Runtime<S>) -> bo
     let (core, mut app) = rt.split_mut();
     dispatch_back_escape_core(core, &mut app)
 }
+
+#[cfg(test)]
+#[path = "config_change_tests.rs"]
+mod config_change_tests;
 
 #[cfg(test)]
 #[path = "text_scale_tests.rs"]

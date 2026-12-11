@@ -49,12 +49,15 @@ import java.util.function.Consumer
  * and tears down the GPU swapchain synchronously inside
  * [surfaceDestroyed].
  */
-open class RuneView(
+open class RuneView @JvmOverloads constructor(
     context: Context,
     libName: String,
+    retainedHostToken: Long = 0L,
 ) : SurfaceView(context), SurfaceHolder.Callback, Choreographer.FrameCallback {
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var detached = false
     private var frameScheduled = false
     private var surfaceTranslucent = false
     private var votedRefreshHz: Float = 0f
@@ -68,8 +71,8 @@ open class RuneView(
     private val autofillFieldBounds = Rect()
     private val autofillManager: AutofillManager? =
         context.getSystemService(AutofillManager::class.java)
-    private val wakeRunnable = Runnable { nativeWake() }
-    private val timerWakeRunnable = Runnable { nativeWake() }
+    private val wakeRunnable = Runnable { if (!detached) nativeWake() }
+    private val timerWakeRunnable = Runnable { if (!detached) nativeWake() }
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
     private val selectionOverlay: RuneSelectionOverlay
@@ -81,6 +84,7 @@ open class RuneView(
 
     private val a11yProvider = object : AccessibilityNodeProvider() {
         override fun createAccessibilityNodeInfo(virtualViewId: Int): AccessibilityNodeInfo? {
+            if (detached) return null
             val info = nativeA11yCreateNodeInfo(virtualViewId) ?: return null
             if (virtualViewId == HOST_VIEW_ID) {
                 makeRootPassive(info)
@@ -91,6 +95,7 @@ open class RuneView(
         }
 
         override fun findFocus(focus: Int): AccessibilityNodeInfo? {
+            if (detached) return null
             val info = nativeA11yFindFocus(focus) ?: return null
             applyNodeFlags(info)
             return info
@@ -101,6 +106,7 @@ open class RuneView(
             action: Int,
             arguments: Bundle?,
         ): Boolean {
+            if (detached) return false
             if (virtualViewId == HOST_VIEW_ID &&
                 (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS ||
                     action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS)
@@ -146,11 +152,11 @@ open class RuneView(
         clipboard = RuneClipboard.getOrCreate(context)
         selectionOverlay = RuneSelectionOverlay(
             hostView = this,
-            onHandleGrab = { kind, xPx, yPx -> nativeSelectionHandleGrab(kind, xPx, yPx) },
-            onHandleMove = { xPx, yPx -> nativeSelectionHandleMove(xPx, yPx) },
-            onHandleRelease = { nativeSelectionHandleRelease() },
-            onCaretTap = { nativeSelectionCaretTap() },
-            onToolbarAction = { action -> nativeSelectionToolbarAction(action) },
+            onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
+            onHandleMove = { xPx, yPx -> if (!detached) nativeSelectionHandleMove(xPx, yPx) },
+            onHandleRelease = { if (!detached) nativeSelectionHandleRelease() },
+            onCaretTap = { if (!detached) nativeSelectionCaretTap() },
+            onToolbarAction = { action -> if (!detached) nativeSelectionToolbarAction(action) },
         )
         holder.addCallback(this)
         isFocusable = true
@@ -159,18 +165,23 @@ open class RuneView(
         setOnApplyWindowInsetsListener { _, insets ->
             dispatchInsets(insets)
         }
-        nativeInit()
+        if (retainedHostToken == 0L || !nativeReattach(retainedHostToken)) {
+            nativeInit()
+        }
         syncTouchControls()
         syncLongPressTimeout()
         syncSystemAppearance()
         syncTextScale()
+        syncDarkMode()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        if (detached) return
         registerCrossWindowBlurListener()
         syncSystemAppearance()
         syncTextScale()
+        syncDarkMode()
         requestApplyInsets()
     }
 
@@ -183,6 +194,7 @@ open class RuneView(
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        if (detached) return
         syncTouchControls(newConfig)
         syncSystemAppearance()
         syncTextScale(newConfig)
@@ -196,7 +208,7 @@ open class RuneView(
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
-        if (accessibilityManager?.isTouchExplorationEnabled == true &&
+        if (!detached && accessibilityManager?.isTouchExplorationEnabled == true &&
             nativeA11yHover(event.actionMasked, event.x, event.y)
         ) {
             return true
@@ -260,10 +272,10 @@ open class RuneView(
         }
     }
 
-    override fun onCheckIsTextEditor(): Boolean = imeEnabled
+    override fun onCheckIsTextEditor(): Boolean = !detached && imeEnabled
 
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
-        if (!imeEnabled) {
+        if (detached || !imeEnabled) {
             return null
         }
         outAttrs.inputType = imeInputType
@@ -288,7 +300,7 @@ open class RuneView(
         super.onProvideAutofillVirtualStructure(structure, flags)
         val hint = imeAutofillHint ?: return
         val vid = autofillVirtualId
-        if (!imeEnabled || imeAutofillOff || vid == 0) return
+        if (detached || !imeEnabled || imeAutofillOff || vid == 0) return
 
         // Use ViewStructure.getAutofillId() (API 26) rather than View.getAutofillId() (API 28).
         val hostId = structure.autofillId ?: return
@@ -320,7 +332,7 @@ open class RuneView(
     }
 
     override fun autofill(values: SparseArray<AutofillValue>) {
-        if (!imeEnabled) return
+        if (detached || !imeEnabled) return
         val vid = autofillVirtualId
         if (vid == 0) return
         val value = values.get(vid) ?: return
@@ -328,7 +340,7 @@ open class RuneView(
     }
 
     override fun autofill(value: AutofillValue?) {
-        if (!imeEnabled || value == null) return
+        if (detached || !imeEnabled || value == null) return
         applyAutofillValue(value)
     }
 
@@ -429,6 +441,7 @@ open class RuneView(
         fieldRight: Int,
         fieldBottom: Int,
     ) {
+        if (detached) return
         val wasEnabled = imeEnabled
         val prevHint = imeAutofillHint
         imeEnabled = enabled
@@ -455,7 +468,7 @@ open class RuneView(
             }
             if (!imm.showSoftInput(this, 0)) {
                 post {
-                    if (imeEnabled && windowToken != null) {
+                    if (!detached && imeEnabled && windowToken != null) {
                         if (!hasFocus()) {
                             requestFocus()
                         }
@@ -486,7 +499,7 @@ open class RuneView(
      * or composing span changes without requiring `restartInput`.
      */
     fun updateImeSelection(selStart: Int, selEnd: Int, composingStart: Int, composingEnd: Int) {
-        if (!imeEnabled) return
+        if (detached || !imeEnabled) return
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
             ?: return
         imm.updateSelection(this, selStart, selEnd, composingStart, composingEnd)
@@ -508,7 +521,7 @@ open class RuneView(
 
     @Suppress("DEPRECATION")
     override fun onKeyMultiple(keyCode: Int, repeatCount: Int, event: KeyEvent): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_UNKNOWN) {
+        if (!detached && keyCode == KeyEvent.KEYCODE_UNKNOWN) {
             val chars = event.characters
             if (!chars.isNullOrEmpty()) {
                 nativeCommitText(chars)
@@ -519,59 +532,60 @@ open class RuneView(
     }
 
     internal fun onImeCommitText(text: String) {
-        nativeCommitText(text)
+        if (!detached) nativeCommitText(text)
     }
 
     internal fun onImeSetComposingText(text: String, newCursorPosition: Int) {
-        nativeSetComposingText(text, newCursorPosition)
+        if (!detached) nativeSetComposingText(text, newCursorPosition)
     }
 
     internal fun onImeSetComposingRegion(start: Int, end: Int) {
-        nativeSetComposingRegion(start, end)
+        if (!detached) nativeSetComposingRegion(start, end)
     }
 
     internal fun onImeFinishComposingText() {
-        nativeFinishComposingText()
+        if (!detached) nativeFinishComposingText()
     }
 
     internal fun onImeSetSelection(start: Int, end: Int) {
-        nativeSetSelection(start, end)
+        if (!detached) nativeSetSelection(start, end)
     }
 
     internal fun onImeDeleteSurroundingText(beforeLength: Int, afterLength: Int) {
-        nativeDeleteSurroundingText(beforeLength, afterLength)
+        if (!detached) nativeDeleteSurroundingText(beforeLength, afterLength)
     }
 
     internal fun onImeDeleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int) {
-        nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
+        if (!detached) nativeDeleteSurroundingTextInCodePoints(beforeLength, afterLength)
     }
 
     internal fun onImeGetTextBeforeCursor(n: Int): String? {
-        return nativeGetTextBeforeCursor(n)
+        return if (detached) null else nativeGetTextBeforeCursor(n)
     }
 
     internal fun onImeGetTextAfterCursor(n: Int): String? {
-        return nativeGetTextAfterCursor(n)
+        return if (detached) null else nativeGetTextAfterCursor(n)
     }
 
     internal fun onImeGetSelectedText(): String? {
-        return nativeGetSelectedText()
+        return if (detached) null else nativeGetSelectedText()
     }
 
     internal fun onImeGetWindowText(): String? {
-        return nativeGetWindowText()
+        return if (detached) null else nativeGetWindowText()
     }
 
     internal fun onImeGetSelection(): IntArray? {
-        return nativeGetSelection()
+        return if (detached) null else nativeGetSelection()
     }
 
     internal fun onImeEditorAction(editorAction: Int): Boolean {
-        return nativeEditorAction(editorAction)
+        return !detached && nativeEditorAction(editorAction)
     }
 
     @Suppress("DEPRECATION")
     internal fun onImeKeyEvent(event: KeyEvent): Boolean {
+        if (detached) return false
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> dispatchKeyDown(event)
             KeyEvent.ACTION_UP -> dispatchKeyUp(event)
@@ -590,6 +604,7 @@ open class RuneView(
     }
 
     private fun dispatchKeyDown(event: KeyEvent): Boolean {
+        if (detached) return false
         return nativeKeyDown(
             event.keyCode,
             event.metaState,
@@ -600,6 +615,7 @@ open class RuneView(
     }
 
     private fun dispatchKeyUp(event: KeyEvent): Boolean {
+        if (detached) return false
         return nativeKeyUp(
             event.keyCode,
             event.metaState,
@@ -626,15 +642,19 @@ open class RuneView(
     }
 
     private fun syncTouchControls(config: Configuration = resources.configuration) {
-        nativeTouchControls(hasTouchControls(config))
+        if (!detached) nativeTouchControls(hasTouchControls(config))
     }
 
     private fun syncLongPressTimeout() {
-        nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
+        if (!detached) nativeLongPressTimeout(ViewConfiguration.getLongPressTimeout())
     }
 
     private fun syncTextScale(config: Configuration = resources.configuration) {
-        nativeTextScale(config.fontScale)
+        if (!detached) nativeTextScale(config.fontScale)
+    }
+
+    private fun syncDarkMode() {
+        if (!detached) nativeDarkMode(isDarkMode())
     }
 
     private fun resolveThemeColor(attr: Int): Int? {
@@ -657,6 +677,7 @@ open class RuneView(
     }
 
     private fun syncSystemAppearance(blurEnabledOverride: Boolean? = null) {
+        if (detached) return
         val accent = resolveThemeColor(android.R.attr.colorAccent)
         val selection = resolveThemeColor(android.R.attr.textColorHighlight)
         val blur = blurEnabledOverride ?: readCrossWindowBlurEnabled()
@@ -697,6 +718,7 @@ open class RuneView(
     }
 
     private fun dispatchInsets(insets: WindowInsets): WindowInsets {
+        if (detached) return insets
         val scale = density()
         if (Build.VERSION.SDK_INT >= 30) {
             val bars = insets.getInsets(
@@ -777,6 +799,7 @@ open class RuneView(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onTouchEvent(event)
         val action = event.actionMasked
         val flags = event.flags
         val count = event.pointerCount
@@ -841,6 +864,7 @@ open class RuneView(
     }
 
     override fun onHoverEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onHoverEvent(event)
         val action = event.actionMasked
         if (event.pointerCount <= 0) return super.onHoverEvent(event)
         val tool = event.getToolType(0)
@@ -938,6 +962,7 @@ open class RuneView(
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
+        if (detached) return
         votedRefreshHz = 0f
         voteHighRefreshRate(holder.surface)
         val frame = holder.surfaceFrame
@@ -947,6 +972,7 @@ open class RuneView(
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        if (detached) return
         voteHighRefreshRate(holder.surface)
         nativeSurfaceChanged(width, height, density())
     }
@@ -955,17 +981,21 @@ open class RuneView(
         votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
-        nativeSurfaceDestroyed()
+        if (!detached) {
+            nativeSurfaceDestroyed()
+        }
     }
 
     override fun doFrame(frameTimeNanos: Long) {
         frameScheduled = false
+        if (detached) return
         val lagNanos = if (frameTimeNanos > 0L) System.nanoTime() - frameTimeNanos else 0L
         nativeFrame(lagNanos)
     }
 
     /** Called by Rust (UI thread) when a redraw is needed on the next vsync. */
     fun scheduleFrame() {
+        if (detached) return
         if (!frameScheduled) {
             frameScheduled = true
             Choreographer.getInstance().postFrameCallback(this)
@@ -985,16 +1015,18 @@ open class RuneView(
 
     /** Called by Rust (UI thread) when a runtime timer needs a wake after [delayMs] ms. */
     fun scheduleWakeAfter(delayMs: Long) {
+        if (detached) return
         mainHandler.removeCallbacks(timerWakeRunnable)
         mainHandler.postDelayed(timerWakeRunnable, delayMs.coerceAtLeast(1L))
     }
 
     /** Called by Rust (UI thread) when scroll-paced accessibility sync needs a delayed wake. */
     fun scheduleA11yWakeAfter(attempt: Long, delayMs: Long) {
+        if (detached) return
         cancelA11yWake()
         val runnable = Runnable {
             a11yWakeRunnable = null
-            nativeA11yWake(attempt)
+            if (!detached) nativeA11yWake(attempt)
         }
         a11yWakeRunnable = runnable
         mainHandler.postDelayed(runnable, delayMs.coerceAtLeast(1L))
@@ -1008,7 +1040,9 @@ open class RuneView(
 
     /** Called by Rust from any thread (via JNI) when a [Waker] or [AppHandle] wakes the app. */
     fun postWake() {
-        mainHandler.post(wakeRunnable)
+        if (!detached) {
+            mainHandler.post(wakeRunnable)
+        }
     }
 
     /**
@@ -1064,7 +1098,7 @@ open class RuneView(
      * before startup settled.
      */
     fun handleOpenUrl(url: String?): Boolean {
-        if (url.isNullOrBlank()) return false
+        if (detached || url.isNullOrBlank()) return false
         return nativeOpenUrl(url)
     }
 
@@ -1278,10 +1312,11 @@ open class RuneView(
     }
 
     fun onStart() {
-        nativeStart()
+        if (!detached) nativeStart()
     }
 
     fun onResume() {
+        if (detached) return
         voteHighRefreshRate(holder.surface)
         syncLongPressTimeout()
         syncSystemAppearance()
@@ -1293,14 +1328,15 @@ open class RuneView(
         clearRefreshRateVote(holder.surface)
         selectionOverlay.dismissAll()
         cancelFrame()
-        nativePause()
+        if (!detached) nativePause()
     }
 
     fun onStop() {
-        nativeStop()
+        if (!detached) nativeStop()
     }
 
     fun onDarkModeChanged(dark: Boolean) {
+        if (detached) return
         nativeDarkMode(dark)
         syncSystemAppearance()
     }
@@ -1310,7 +1346,7 @@ open class RuneView(
      * `Cx::system_text_scale()`. Non-finite or non-positive values fall back to `1.0`.
      */
     fun onTextScaleChanged(fontScale: Float) {
-        nativeTextScale(fontScale)
+        if (!detached) nativeTextScale(fontScale)
     }
 
     /**
@@ -1318,11 +1354,11 @@ open class RuneView(
      * in window physical pixels into `Cx::display_features()`.
      */
     fun onDisplayFeaturesChanged(packed: IntArray, density: Float = density()) {
-        nativeDisplayFeatures(packed, density)
+        if (!detached) nativeDisplayFeatures(packed, density)
     }
 
     /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
-    fun handleBack(): Boolean = nativeBack()
+    fun handleBack(): Boolean = !detached && nativeBack()
 
     /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
@@ -1347,10 +1383,43 @@ open class RuneView(
         )
     }
 
-    fun onDestroy() {
+    private fun teardownViewCallbacks() {
+        detached = true
+        imeEnabled = false
+        imeAutofillHint = null
+        imeAutofillOff = false
+        autofillFieldBounds.setEmpty()
+        onDocumentPick = null
+        onUserPresence = null
+        holder.removeCallback(this)
+        setOnApplyWindowInsetsListener(null)
         unregisterCrossWindowBlurListener()
+        exitAutofillSession()
         selectionOverlay.dismissAll()
+        clearRefreshRateVote(holder.surface)
+        votedRefreshHz = 0f
         cancelFrame()
+        mainHandler.removeCallbacksAndMessages(null)
+    }
+
+    /**
+     * Detaches this view from the live Rust runtime without shutting it down so a recreated
+     * [Activity] can reclaim preserved pages, scroll offsets, focus, and text input by passing
+     * the returned token to `RuneView(context, libName, retainedHostToken)`.
+     *
+     * Releases all surface, window-inset, blur, autofill, overlay, and Choreographer callbacks
+     * so the destroyed [Activity] and [RuneView] can be garbage-collected cleanly. Safe to call
+     * more than once; subsequent calls return `0L`.
+     */
+    fun detachForConfigChange(): Long {
+        if (detached) return 0L
+        teardownViewCallbacks()
+        return nativeDetachForConfigChange()
+    }
+
+    fun onDestroy() {
+        if (detached) return
+        teardownViewCallbacks()
         nativeDestroy()
     }
 
@@ -1407,6 +1476,8 @@ open class RuneView(
     private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
+    private external fun nativeDetachForConfigChange(): Long
+    private external fun nativeReattach(token: Long): Boolean
     private external fun nativeDestroy()
     private external fun nativeFilePickResult(
         requestId: Long,

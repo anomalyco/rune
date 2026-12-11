@@ -15,6 +15,7 @@
 
 use std::cell::RefCell;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni_sys::{JNIEnv, jmethodID, jobject};
@@ -48,6 +49,18 @@ pub(super) use self::selection::{
 };
 
 static APP_ENTRY: OnceLock<fn()> = OnceLock::new();
+static NEXT_RETAIN_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_retain_token() -> u64 {
+    loop {
+        let raw = NEXT_RETAIN_TOKEN.fetch_add(1, Ordering::Relaxed);
+        // Keep tokens strictly positive in signed 64-bit JNI `jlong` (`1..=i64::MAX`).
+        let token = raw & (i64::MAX as u64);
+        if token != 0 {
+            return token;
+        }
+    }
+}
 
 /// JNI global reference to the live `dev.rune.RuneView` instance and its cached Java callbacks.
 pub(super) struct ViewBridge {
@@ -85,6 +98,7 @@ pub(super) struct Host {
     surface: Option<AndroidSurface>,
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
+    retain_token: u64,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -109,6 +123,7 @@ impl Host {
             surface: None,
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
+            retain_token: 0,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -128,6 +143,28 @@ impl Host {
         }
     }
 
+    /// Returns `true` when `view_obj` is null (synthetic internal wake) or refers to the exact
+    /// `RuneView` currently bound to `self.bridge`. Filters late callbacks from a detached view.
+    pub(super) fn matches_view(&self, env: *mut JNIEnv, view_obj: jobject) -> bool {
+        if view_obj.is_null() {
+            return true;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(view) = guard.as_ref() else {
+            return false;
+        };
+        if env.is_null() || view.obj.is_null() {
+            return false;
+        }
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`, `view.obj` is a live global ref under
+        // `guard`, and `view_obj` is a valid JNI ref for the active native call.
+        unsafe {
+            (**env)
+                .IsSameObject
+                .is_some_and(|same| same(env, view.obj, view_obj) != jni_sys::JNI_FALSE)
+        }
+    }
+
     /// Returns a pending `RuneView.setSurfaceTranslucent(boolean)` call when the top page's
     /// transparency differs from what was last pushed to `RuneView`. Call the returned JNI method
     /// only after releasing the `HOST` borrow, because `SurfaceHolder.setFormat` can invoke
@@ -140,15 +177,35 @@ impl Host {
         if want == self.surface_translucent {
             return None;
         }
-        self.surface_translucent = want;
         let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
         let view = guard.as_ref()?;
         if view.set_surface_translucent.is_null() {
             return None;
         }
         // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
-        unsafe { bridge::LocalRef::promote(env, view.obj) }
-            .map(|obj| (obj, view.set_surface_translucent, want))
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.surface_translucent = want;
+        Some((obj, view.set_surface_translucent, want))
+    }
+
+    /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
+    /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
+    /// configuration change.
+    pub(super) fn take_bridge_for_detach(&mut self, env: *mut JNIEnv) -> Option<ViewBridge> {
+        self.perf_hint.on_suspend();
+        if let Some(surface) = &mut self.surface {
+            surface.detach_surface();
+        }
+        let drained = self.stack.take_haptics();
+        drop(drained);
+        self.release_native_window();
+        self.surface_translucent = false;
+        // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
+        unsafe { bridge::clear_link_target(env) };
+        if self.retain_token == 0 {
+            self.retain_token = next_retain_token();
+        }
+        self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
 
     fn release_native_window(&mut self) {
@@ -200,7 +257,14 @@ thread_local! {
 
 #[cfg(feature = "accessibility")]
 pub(super) fn with_host_mut<R>(f: impl FnOnce(&mut Host) -> R) -> Option<R> {
-    HOST.with(|slot| slot.borrow_mut().as_mut().map(f))
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow.as_mut()?;
+        if host.state.is_inactive() {
+            return None;
+        }
+        Some(f(host))
+    })
 }
 
 fn install_initial_specs(specs: Vec<AnyWindowSpec>) {
