@@ -336,6 +336,7 @@ impl Entry {
                 return false;
             };
             let face = Face::of(&glyph_run, coords);
+            let shift_x = crate::layout::mono_cells::center_shift_px(glyph_run.style().brush.0, face.size);
             let at = self.coords.len() as u32;
             self.coords.extend_from_slice(coords);
             self.faces.push((face, at, self.coords.len() as u32));
@@ -343,7 +344,7 @@ impl Entry {
             for g in glyph_run.glyphs() {
                 let byte = table.get(gi).copied().unwrap_or(0);
                 gi += 1;
-                self.push_glyph(g.id, rel, g.x, g.y, byte, face_idx);
+                self.push_glyph(g.id, rel, g.x + shift_x, g.y, byte, face_idx);
                 rel += g.advance;
             }
         }

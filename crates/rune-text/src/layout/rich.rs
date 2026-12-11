@@ -577,15 +577,29 @@ pub(crate) fn mono_tab_stops(
     let mut out = Vec::new();
     let scan_run = |out: &mut Vec<(usize, u32)>, start: usize, run: &str| {
         let mut column = 0u32;
-        for (i, ch) in run.char_indices() {
-            match ch {
-                '\n' => column = 0,
-                '\t' => {
-                    let fill = stop - column % stop;
-                    out.push((start + i, fill));
-                    column += fill;
+        if run.is_ascii() {
+            for (i, ch) in run.char_indices() {
+                match ch {
+                    '\n' => column = 0,
+                    '\t' => {
+                        let fill = stop - column % stop;
+                        out.push((start + i, fill));
+                        column += fill;
+                    }
+                    _ => column += 1,
                 }
-                _ => column += 1,
+            }
+        } else {
+            for (i, grapheme) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(run, true) {
+                match grapheme {
+                    "\n" | "\r\n" => column = 0,
+                    "\t" => {
+                        let fill = stop - column % stop;
+                        out.push((start + i, fill));
+                        column += fill;
+                    }
+                    _ => column += super::mono_cells::tab_grapheme_columns(grapheme),
+                }
             }
         }
     };
