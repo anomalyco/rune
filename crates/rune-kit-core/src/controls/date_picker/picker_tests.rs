@@ -247,3 +247,189 @@ fn localized_labels_render_japanese_heading_weekdays_days_and_nav() {
     assert_eq!(find("jcal-wd-3").label.as_deref(), Some("水曜日"));
     assert_eq!(find("jcal-day-2026-04-15").label.as_deref(), Some("2026年4月15日 (水曜日)"));
 }
+
+struct RangeHarness {
+    picker: DatePickerState,
+    min: Option<DateValue>,
+    max: Option<DateValue>,
+    disable_weekends: bool,
+    anchors: Vec<DateValue>,
+    ranges: Vec<DateRange>,
+    single_selects: Vec<DateValue>,
+    escapes: usize,
+}
+
+impl RangeHarness {
+    fn new(selected: Option<DateRange>, year: i32, month: u8) -> Self {
+        let picker = match selected {
+            Some(r) => DatePickerState::new_range(Some(r)),
+            None => DatePickerState::for_month_range(year, month),
+        };
+        RangeHarness {
+            picker,
+            min: None,
+            max: None,
+            disable_weekends: false,
+            anchors: Vec::new(),
+            ranges: Vec::new(),
+            single_selects: Vec::new(),
+            escapes: 0,
+        }
+    }
+}
+
+fn range_view(s: &RangeHarness, _: &mut Cx<RangeHarness>) -> El {
+    let k = Kit::neutral(true);
+    let mut p = DatePicker::new(&s.picker)
+        .key("rcal")
+        .on_edit(|s: &mut RangeHarness| &mut s.picker)
+        .on_select(|s: &mut RangeHarness, d| s.single_selects.push(d))
+        .on_range_anchor(|s: &mut RangeHarness, d| s.anchors.push(d))
+        .on_select_range(|s: &mut RangeHarness, r| s.ranges.push(r))
+        .on_escape(|s: &mut RangeHarness, _| s.escapes += 1);
+    if let Some(min) = s.min {
+        p = p.min(min);
+    }
+    if let Some(max) = s.max {
+        p = p.max(max);
+    }
+    if s.disable_weekends {
+        p = p.is_disabled(|d| matches!(d.weekday(), Weekday::Saturday | Weekday::Sunday));
+    }
+    col().padding(16.0).child(p.build(&k))
+}
+
+fn mount_range(s: RangeHarness) -> Runtime<RangeHarness> {
+    let mut rt = Runtime::new(s, range_view, (360.0, 360.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn range_el_info(rt: &Runtime<RangeHarness>, key: &str) -> rune::runtime::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element keyed {key:?}"))
+}
+
+fn range_click(rt: &mut Runtime<RangeHarness>, key: &str) {
+    let r = range_el_info(rt, key).rect;
+    let (x, y) = (r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+}
+
+fn range_hover(rt: &mut Runtime<RangeHarness>, key: &str) {
+    let r = range_el_info(rt, key).rect;
+    rt.pointer_move(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+}
+
+fn range_key(rt: &mut Runtime<RangeHarness>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn kit_range_picker_forward_reverse_hover_preview_and_single_day() {
+    let mut rt = mount_range(RangeHarness::new(None, 2026, 4));
+
+    // Forward two-click range with hover preview.
+    range_click(&mut rt, "rcal-day-2026-04-10");
+    assert_eq!(rt.state.anchors, vec![DateValue::new(2026, 4, 10).unwrap()]);
+    assert!(rt.state.ranges.is_empty());
+    assert!(rt.state.single_selects.is_empty());
+
+    range_hover(&mut rt, "rcal-day-2026-04-14");
+    assert_eq!(
+        rt.state.picker.preview_range(),
+        Some(DateRange::new(
+            DateValue::new(2026, 4, 10).unwrap(),
+            DateValue::new(2026, 4, 14).unwrap(),
+        ))
+    );
+
+    range_click(&mut rt, "rcal-day-2026-04-14");
+    let fwd = DateRange::new(
+        DateValue::new(2026, 4, 10).unwrap(),
+        DateValue::new(2026, 4, 14).unwrap(),
+    );
+    assert_eq!(rt.state.ranges, vec![fwd]);
+    for day in 10..=14 {
+        assert!(
+            range_el_info(&rt, &format!("rcal-day-2026-04-{day:02}")).item_selected,
+            "expected Apr {day} to be selected"
+        );
+    }
+    assert!(!range_el_info(&rt, "rcal-day-2026-04-09").item_selected);
+    assert!(!range_el_info(&rt, "rcal-day-2026-04-15").item_selected);
+
+    // Reverse two-click range: anchor Apr 22, hover and click earlier Apr 18.
+    range_click(&mut rt, "rcal-day-2026-04-22");
+    range_hover(&mut rt, "rcal-day-2026-04-18");
+    let rev = DateRange {
+        start: DateValue::new(2026, 4, 18).unwrap(),
+        end: DateValue::new(2026, 4, 22).unwrap(),
+    };
+    assert_eq!(rt.state.picker.preview_range(), Some(rev));
+    range_click(&mut rt, "rcal-day-2026-04-18");
+    assert_eq!(rt.state.picker.selected_range(), Some(rev));
+    assert_eq!(rt.state.ranges.last().copied(), Some(rev));
+
+    // Single-day range: pick Apr 15 twice.
+    range_click(&mut rt, "rcal-day-2026-04-15");
+    range_click(&mut rt, "rcal-day-2026-04-15");
+    let single = DateRange::single(DateValue::new(2026, 4, 15).unwrap());
+    assert_eq!(rt.state.picker.selected_range(), Some(single));
+    assert!(range_el_info(&rt, "rcal-day-2026-04-15").item_selected);
+    assert_eq!(
+        range_el_info(&rt, "rcal-day-2026-04-15").description.as_deref(),
+        Some("Range start and end")
+    );
+    assert!(!range_el_info(&rt, "rcal-day-2026-04-14").item_selected);
+    assert!(!range_el_info(&rt, "rcal-day-2026-04-16").item_selected);
+}
+
+#[test]
+fn kit_range_picker_keyboard_cross_month_and_disabled_bounds() {
+    let mut h = RangeHarness::new(None, 2026, 4);
+    h.min = DateValue::new(2026, 4, 10);
+    h.max = DateValue::new(2026, 5, 10);
+    h.disable_weekends = true;
+    let mut rt = mount_range(h);
+
+    // Out-of-bounds (Apr 9) and weekend (Apr 18, Saturday) cannot start a range.
+    range_click(&mut rt, "rcal-day-2026-04-09");
+    range_click(&mut rt, "rcal-day-2026-04-18");
+    assert_eq!(rt.state.picker.range_anchor(), None);
+    assert!(rt.state.ranges.is_empty());
+
+    // Anchor on Friday Apr 17 via click, move right onto disabled Saturday Apr 18, Enter refused.
+    range_click(&mut rt, "rcal-day-2026-04-17");
+    assert_eq!(rt.state.picker.range_anchor(), DateValue::new(2026, 4, 17));
+    range_key(&mut rt, Key::Right);
+    range_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.picker.selected_range(), None);
+    assert_eq!(rt.state.picker.range_anchor(), DateValue::new(2026, 4, 17));
+
+    // PageDown clamps to max (May 10, Sunday - disabled), then Left moves to May 8 (Friday - enabled).
+    range_key(&mut rt, Key::PageDown);
+    assert_eq!(rt.state.picker.month(), 5);
+    assert_eq!(rt.state.picker.focused(), DateValue::new(2026, 5, 10).unwrap());
+    range_key(&mut rt, Key::Left); // May 9 (Saturday, disabled)
+    range_key(&mut rt, Key::Left); // May 8 (Friday, enabled)
+    let expected = DateRange::new(
+        DateValue::new(2026, 4, 17).unwrap(),
+        DateValue::new(2026, 5, 8).unwrap(),
+    );
+    assert_eq!(rt.state.picker.preview_range(), Some(expected));
+
+    // Enter commits the cross-month range.
+    range_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.picker.selected_range(), Some(expected));
+    assert!(range_el_info(&rt, "rcal-day-2026-05-08").item_selected);
+    assert!(range_el_info(&rt, "rcal-day-2026-05-01").item_selected);
+    // Disabled weekend day inside the span remains non-selected and aria-disabled.
+    assert!(!range_el_info(&rt, "rcal-day-2026-05-02").item_selected);
+}

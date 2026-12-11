@@ -13,6 +13,8 @@ mod labels;
 mod machine;
 mod picker;
 mod picker_state;
+mod popover;
+mod range;
 mod slots;
 mod time_field;
 mod time_state;
@@ -33,11 +35,12 @@ pub use machine::{
 };
 pub use picker::{
     CalendarDayState, CalendarNavAction, CalendarNavState, CalendarWeekdayState, DatePicker,
-    DatePickerPopover,
 };
 pub use picker_state::{
     DatePickerEffect, DatePickerEvent, DatePickerPhase, DatePickerState, DatePopoverPhase,
 };
+pub use popover::DatePickerPopover;
+pub use range::{CalendarRangeState, DateRange, DateSelectionMode, RangeRole};
 pub use time_field::TimeField;
 pub use time_state::TimeFieldState;
 pub use value::{
@@ -51,3 +54,7 @@ mod unit_tests;
 #[cfg(test)]
 #[path = "widget_tests.rs"]
 mod widget_tests;
+
+#[cfg(test)]
+#[path = "range_tests.rs"]
+mod range_tests;

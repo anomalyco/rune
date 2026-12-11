@@ -1,22 +1,30 @@
 //! Headless month-grid calendar [`DatePicker`] primitive (`role="grid"`, `role="columnheader"`,
 //! `role="gridcell"`, `LiveRegion::Polite` month heading, roving `tab_index`, RTL keyboard nav,
-//! `min`/`max` bounds, and custom disabled-date predicates) with zero default visual chrome.
+//! `min`/`max` bounds, custom disabled-date predicates, and optional two-pick range selection)
+//! with zero default visual chrome.
 
-use std::any::Any;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
-use rune::{BoolHandler, Current, El, KeyHandler, LiveRegion, StateAccess, Tx, TxHandler, col, el, row, text};
+use rune::{
+    BoolHandler, Current, El, KeyHandler, LiveRegion, PointerHandler, StateAccess, Tx, TxHandler,
+    col, el, row, text,
+};
 
-use super::bind::{LegacyCloseFn, SelectFn, erase_notify, erase_opt_lens, erase_tx};
+use super::bind::{SelectFn, erase_notify, erase_opt_lens, erase_tx};
 use super::calendar::{
     CalendarDay, CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key,
 };
 use super::keys::picker_key_event;
 use super::labels::DateLabels;
 use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
+pub(crate) use super::popover::{DatePickerEmbed, DatePickerPopover};
+use super::range::{
+    DateRange, RangeRole, range_anchor_announcement, range_cell_description,
+    range_commit_announcement, range_grid_status,
+};
 use super::value::{DateValue, Weekday};
-use crate::{Dismiss, Lens, Notify, OptionalLens, Placement, Popover, nonblank, pin_opt_lens};
+use crate::{Lens, Notify, OptionalLens, nonblank, pin_opt_lens};
 
 type RenderNav = Box<dyn Fn(CalendarNavState<'_>) -> El>;
 type RenderHeading = Box<dyn Fn(CalendarMonth) -> El>;
@@ -118,8 +126,15 @@ pub struct CalendarDayState {
     pub row_index: usize,
     /// One-based ARIA column index (`1..=7`).
     pub column_index: usize,
-    /// Whether `day.date` equals the picker's selected date.
+    /// Whether `day.date` is selected (single selected date, committed range member, or pending
+    /// range anchor).
     pub selected: bool,
+    /// Position of `day.date` within the committed or previewed [`DateRange`] (`RangeRole::None`
+    /// in single-date mode or outside any active range).
+    pub range_role: RangeRole,
+    /// `true` when `range_role` represents a live hover/focus preview before the second pick
+    /// commits the range.
+    pub range_preview: bool,
     /// Whether `day.date` equals the configured `today` date (`aria-current="date"`).
     pub today: bool,
     /// Whether this individual day is out of bounds or rejected by `is_disabled`.
@@ -130,133 +145,21 @@ pub struct CalendarDayState {
     pub roving: bool,
 }
 
-/// Pre-wired popover coordination handle returned by [`DateField::build_parts`](super::DateField::build_parts)
-/// and [`DateTimeField::build_parts`](super::DateTimeField::build_parts).
-///
-/// Lets styled wrappers (including `rune-kit` and custom design systems) mount the calendar inside
-/// their own popover surface while reusing the exact keys, placement, close-and-refocus callback,
-/// and pre-wired [`DatePicker`] builder.
-pub struct DatePickerPopover {
-    popover_key: String,
-    calendar_key: String,
-    picker_btn_key: String,
-    label: String,
-    placement: Placement,
-    open: bool,
-    on_close: Option<TxHandler>,
-    on_close_any: Option<LegacyCloseFn>,
-    picker: Option<DatePicker>,
-}
-
-impl DatePickerPopover {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        popover_key: String,
-        calendar_key: String,
-        picker_btn_key: String,
-        label: String,
-        placement: Placement,
-        open: bool,
-        on_close: Option<TxHandler>,
-        on_close_any: Option<LegacyCloseFn>,
-        picker: Option<DatePicker>,
-    ) -> Self {
-        Self { popover_key, calendar_key, picker_btn_key, label, placement, open, on_close, on_close_any, picker }
+impl CalendarDayState {
+    /// Whether this day falls inside the committed or previewed range (`range_role != None`).
+    pub const fn in_range(self) -> bool {
+        self.range_role.is_in_range()
     }
 
-    /// Popover key (`"{prefix}-popover"`).
-    pub fn popover_key(&self) -> &str {
-        &self.popover_key
+    /// Whether this day starts the active range (`Start` or `Single`).
+    pub const fn is_range_start(self) -> bool {
+        self.range_role.is_start()
     }
 
-    /// Embedded calendar key (`"{prefix}-calendar"`).
-    pub fn calendar_key(&self) -> &str {
-        &self.calendar_key
+    /// Whether this day ends the active range (`End` or `Single`).
+    pub const fn is_range_end(self) -> bool {
+        self.range_role.is_end()
     }
-
-    /// Trigger button key (`"{prefix}-picker"`).
-    pub fn picker_button_key(&self) -> &str {
-        &self.picker_btn_key
-    }
-
-    /// Accessible dialog label for the popover.
-    pub fn label(&self) -> &str {
-        &self.label
-    }
-
-    /// Preferred floating placement relative to the field.
-    pub fn placement(&self) -> Placement {
-        self.placement
-    }
-
-    /// Whether the calendar popover is currently open.
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
-    /// Takes the pre-wired headless [`DatePicker`] when the popover is open.
-    pub fn take_picker(&mut self) -> Option<DatePicker> {
-        self.picker.take()
-    }
-
-    /// Returns the legacy `&mut dyn Any` close-and-refocus handler when bound via generic
-    /// `on_edit<S>`. Prefer [`Self::close_tx_handler`], which also works with `on_edit_lens`.
-    pub fn close_handler(&self) -> Option<Rc<dyn Fn(&mut (dyn Any + 'static), &mut Tx)>> {
-        self.on_close_any.clone()
-    }
-
-    /// Returns the type-erased [`TxHandler`] close-and-refocus handler (`close_picker()` + focus
-    /// trigger button) for both generic `on_edit<S>` and erased `on_edit_lens` bindings.
-    pub fn close_tx_handler(&self) -> Option<TxHandler> {
-        self.on_close.clone()
-    }
-
-    /// Builds a non-modal [`Dismiss`] wired to close the popover and return focus to the button.
-    pub fn dismiss(&self, scrim_key: impl Into<String>, escape: bool) -> Option<Dismiss> {
-        let close = self.on_close.clone()?;
-        Some(if escape {
-            Dismiss::non_modal_handler(scrim_key, close)
-        } else {
-            Dismiss::outside_only_handler(scrim_key, close)
-        })
-    }
-
-    /// Mounts this popover using headless [`Popover`] with `trigger` and optional `content`
-    /// (defaulting to the unstyled embedded [`DatePicker`] when `content` is `None`).
-    pub fn build_popover(mut self, trigger: El, content: Option<El>, layer: &mut Vec<El>) -> El {
-        let mut pop = Popover::new(&self.popover_key)
-            .trigger(trigger)
-            .label(self.label.clone())
-            .placement(self.placement)
-            .modal(false)
-            .open(self.open);
-        if let Some(close) = self.on_close.clone() {
-            pop = pop.on_close_handler(close);
-        }
-        if self.open {
-            let body = content.or_else(|| self.picker.take().map(DatePicker::build));
-            if let Some(body) = body {
-                pop = pop.content(body);
-            }
-        }
-        pop.build(layer)
-    }
-}
-
-/// Configuration for embedding a pre-erased [`DatePicker`] inside [`DateField`](super::DateField)
-/// or [`DateTimeField`](super::DateTimeField).
-pub(crate) struct DatePickerEmbed {
-    pub key: String,
-    pub label: Option<String>,
-    pub labels: Option<DateLabels>,
-    pub today: Option<DateValue>,
-    pub min: Option<DateValue>,
-    pub max: Option<DateValue>,
-    pub first_day_of_week: Weekday,
-    pub is_disabled: Option<DisabledDateFn>,
-    pub lens: Option<OptionalLens<DatePickerState>>,
-    pub on_select: Option<SelectFn<DateValue>>,
-    pub on_escape: Option<TxHandler>,
 }
 
 /// Headless month-grid calendar builder (`role="grid"` with `role="columnheader"` weekdays and
@@ -274,6 +177,8 @@ pub struct DatePicker {
     disabled: bool,
     lens: Option<OptionalLens<DatePickerState>>,
     on_select: Option<SelectFn<DateValue>>,
+    on_select_range: Option<SelectFn<DateRange>>,
+    on_range_anchor: Option<SelectFn<DateValue>>,
     on_escape: Option<TxHandler>,
     root_container: Option<El>,
     header_container: Option<El>,
@@ -303,6 +208,8 @@ impl DatePicker {
             disabled: false,
             lens: None,
             on_select: None,
+            on_select_range: None,
+            on_range_anchor: None,
             on_escape: None,
             root_container: None,
             header_container: None,
@@ -415,13 +322,25 @@ impl DatePicker {
     }
     /// Installs a pre-erased [`OptionalLens<DatePickerState>`].
     pub fn on_edit_opt_lens(mut self, lens: OptionalLens<DatePickerState>) -> Self { self.lens = Some(lens); self }
-    /// Called when the user selects an enabled date via click, `Enter`, or `Space`.
+    /// Called when the user selects an enabled date via click, `Enter`, or `Space` (single-date mode).
     pub fn on_select<S: 'static>(self, f: impl Fn(&mut S, DateValue) + 'static) -> Self { self.on_select_tx(move |s: &mut S, d, _| f(s, d)) }
     /// [`Self::on_select`] with access to [`Tx`].
     pub fn on_select_tx<S: 'static>(self, f: impl Fn(&mut S, DateValue, &mut Tx) + 'static) -> Self { self.on_select_handler(erase_notify(f)) }
-    /// Installs a pre-erased selection callback.
+    /// Installs a pre-erased single-date selection callback.
     pub fn on_select_handler(mut self, handler: Notify<DateValue>) -> Self { self.on_select = Some(handler); self }
-    /// Called when the user presses `Escape` while a calendar cell has focus.
+    /// Called when the user commits a normalized [`DateRange`] via two picks in range mode.
+    pub fn on_select_range<S: 'static>(self, f: impl Fn(&mut S, DateRange) + 'static) -> Self { self.on_select_range_tx(move |s: &mut S, r, _| f(s, r)) }
+    /// [`Self::on_select_range`] with access to [`Tx`].
+    pub fn on_select_range_tx<S: 'static>(self, f: impl Fn(&mut S, DateRange, &mut Tx) + 'static) -> Self { self.on_select_range_handler(erase_notify(f)) }
+    /// Installs a pre-erased range selection callback.
+    pub fn on_select_range_handler(mut self, handler: Notify<DateRange>) -> Self { self.on_select_range = Some(handler); self }
+    /// Called when the first pick in range mode anchors the start date (staying open for the second pick).
+    pub fn on_range_anchor<S: 'static>(self, f: impl Fn(&mut S, DateValue) + 'static) -> Self { self.on_range_anchor_tx(move |s: &mut S, d, _| f(s, d)) }
+    /// [`Self::on_range_anchor`] with access to [`Tx`].
+    pub fn on_range_anchor_tx<S: 'static>(self, f: impl Fn(&mut S, DateValue, &mut Tx) + 'static) -> Self { self.on_range_anchor_handler(erase_notify(f)) }
+    /// Installs a pre-erased range-anchor callback.
+    pub fn on_range_anchor_handler(mut self, handler: Notify<DateValue>) -> Self { self.on_range_anchor = Some(handler); self }
+    /// Called when the user presses `Escape` while a calendar cell has focus (and no range anchor is pending).
     pub fn on_escape<S: 'static>(self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_escape_handler(erase_tx(f)) }
     /// Installs a pre-erased `Escape` dismissal [`TxHandler`].
     pub fn on_escape_handler(mut self, handler: TxHandler) -> Self { self.on_escape = Some(handler); self }
@@ -489,6 +408,7 @@ impl DatePicker {
     /// Builds the headless calendar [`El`] with full WAI-ARIA `grid` / `gridcell` wiring.
     pub fn build(self) -> El {
         let disabled = self.disabled;
+        let range_mode = self.state.is_range_mode();
         let constraints = DateConstraints::normalized(self.min, self.max, self.is_disabled);
         let prefix = self.key.unwrap_or_else(|| format!("date-picker-{}", self.state.id));
         let month = self.state.view_month();
@@ -505,10 +425,14 @@ impl DatePicker {
                 Some(PickerWiring {
                     lens: Rc::clone(lens),
                     on_select: self.on_select.clone(),
+                    on_select_range: self.on_select_range.clone(),
+                    on_range_anchor: self.on_range_anchor.clone(),
                     on_escape: self.on_escape.clone(),
                     first_day_of_week: self.first_day_of_week,
                     constraints: constraints.clone(),
+                    labels: self.labels.clone(),
                     prefix: Rc::from(prefix.as_str()),
+                    range_mode,
                 })
             })
             .flatten();
@@ -566,7 +490,10 @@ impl DatePicker {
 
         let has_explicit_label = self.label.is_some();
         let grid_label = self.label.unwrap_or_else(|| {
-            labels.map_or_else(|| ["Calendar, ", heading_title.as_str()].concat(), |l| l.grid_label(month))
+            labels.map_or_else(
+                || ["Calendar, ", heading_title.as_str()].concat(),
+                |l| l.grid_label(month),
+            )
         });
         let mut weekday_row = self
             .weekdays_row
@@ -575,8 +502,11 @@ impl DatePicker {
             .role("row")
             .row_index(1);
         for (col_idx, wd) in grid.weekdays.into_iter().enumerate() {
-            let info =
-                CalendarWeekdayState { weekday: wd, col_index: col_idx, aria_col_index: col_idx + 1 };
+            let info = CalendarWeekdayState {
+                weekday: wd,
+                col_index: col_idx,
+                aria_col_index: col_idx + 1,
+            };
             let wd_short = labels.map_or(wd.short_name(), |l| l.weekday_short(wd));
             let wd_full = labels.map_or(wd.full_name(), |l| l.weekday_full(wd));
             let visual = match &self.render_weekday {
@@ -605,6 +535,12 @@ impl DatePicker {
         if has_explicit_label || grid_col.label_ref().is_none_or(|l| l.trim().is_empty()) {
             grid_col = grid_col.label(grid_label);
         }
+        if range_mode {
+            grid_col = grid_col.multiselectable(true);
+            if let Some(status) = range_grid_status(self.state.range_state(), labels) {
+                grid_col = grid_col.description(status);
+            }
+        }
 
         for (week_idx, week) in grid.weeks.into_iter().enumerate() {
             let a11y_row = week_idx + 2;
@@ -625,15 +561,23 @@ impl DatePicker {
                     week_row = week_row.child(empty.a11y_hidden());
                     continue;
                 };
-                let is_selected = self.state.selected() == Some(day.date);
-                let is_today = self.today == Some(day.date);
                 let day_disabled = constraints.is_disabled(day.date);
+                let (range_role, range_preview, is_selected) = if range_mode {
+                    let (role, preview) = self.state.range_state().day_role(day.date);
+                    let sel = !day_disabled && self.state.range_state().is_selected(day.date);
+                    (role, preview, sel)
+                } else {
+                    (RangeRole::None, false, self.state.selected() == Some(day.date))
+                };
+                let is_today = self.today == Some(day.date);
                 let is_roving = day.date == roving;
                 let info = CalendarDayState {
                     day,
                     row_index: a11y_row,
                     column_index: col_idx + 1,
                     selected: is_selected,
+                    range_role,
+                    range_preview,
                     today: is_today,
                     day_disabled,
                     widget_disabled: disabled,
@@ -651,8 +595,14 @@ impl DatePicker {
                     .column_index(col_idx + 1)
                     .focus_selected(is_selected);
                 if cell_el.label_ref().is_none_or(|l| l.trim().is_empty()) {
-                    let day_label = labels.map_or_else(|| day.date.full_label(), |l| l.day_label(day.date));
+                    let day_label =
+                        labels.map_or_else(|| day.date.full_label(), |l| l.day_label(day.date));
                     cell_el = cell_el.label(day_label);
+                }
+                if range_mode
+                    && let Some(desc) = range_cell_description(range_role, range_preview)
+                {
+                    cell_el = cell_el.description_static(desc);
                 }
                 if is_today {
                     cell_el = cell_el.current(Current::Date);
@@ -687,10 +637,14 @@ impl DatePicker {
 struct PickerWiring {
     lens: OptionalLens<DatePickerState>,
     on_select: Option<SelectFn<DateValue>>,
+    on_select_range: Option<SelectFn<DateRange>>,
+    on_range_anchor: Option<SelectFn<DateValue>>,
     on_escape: Option<TxHandler>,
     first_day_of_week: Weekday,
     constraints: DateConstraints,
+    labels: Option<DateLabels>,
     prefix: Rc<str>,
+    range_mode: bool,
 }
 
 impl PickerWiring {
@@ -701,10 +655,35 @@ impl PickerWiring {
             match eff {
                 DatePickerEffect::FocusDate(d) => tx.focus(day_key(&self.prefix, d), true),
                 DatePickerEffect::Selected(d) => {
-                    if let Some(cb) = &self.on_select { cb(s.reborrow(), d, tx); }
+                    if let Some(cb) = &self.on_select {
+                        cb(s.reborrow(), d, tx);
+                    }
+                }
+                DatePickerEffect::RangeAnchor(d) => {
+                    tx.announce(
+                        range_anchor_announcement(d, self.labels.as_ref()),
+                        LiveRegion::Polite,
+                    );
+                    if let Some(cb) = &self.on_range_anchor {
+                        cb(s.reborrow(), d, tx);
+                    }
+                }
+                DatePickerEffect::RangeSelected(range) => {
+                    tx.announce(
+                        range_commit_announcement(range, self.labels.as_ref()),
+                        LiveRegion::Polite,
+                    );
+                    if let Some(cb) = &self.on_select_range {
+                        cb(s.reborrow(), range, tx);
+                    }
+                }
+                DatePickerEffect::RangeCancelled => {
+                    tx.announce("Cancelled range selection", LiveRegion::Polite);
                 }
                 DatePickerEffect::Dismiss => {
-                    if let Some(cb) = &self.on_escape { cb.call(s.reborrow(), tx); }
+                    if let Some(cb) = &self.on_escape {
+                        cb.call(s.reborrow(), tx);
+                    }
                 }
             }
         }
@@ -718,7 +697,11 @@ impl PickerWiring {
     fn bind_day(&self, mut e: El, date: DateValue, day_disabled: bool) -> El {
         let w_focus = self.clone_wire();
         e = e.on_focus_change_handler(BoolHandler::from_erased(move |s, focused, tx| {
-            let ev = if focused { DatePickerEvent::CellFocused(date) } else { DatePickerEvent::CellBlurred(date) };
+            let ev = if focused {
+                DatePickerEvent::CellFocused(date)
+            } else {
+                DatePickerEvent::CellBlurred(date)
+            };
             w_focus.dispatch(s, tx, ev);
         }));
         let w_key = self.clone_wire();
@@ -728,8 +711,42 @@ impl PickerWiring {
             true
         }));
         if !day_disabled {
+            if self.range_mode {
+                // Pointer-move drives hover preview so stationary cursors never hijack keyboard
+                // month navigation; hover-change(false) clears preview on pointer leave.
+                let w_move = self.clone_wire();
+                e = e.chain_on_pointer_move_local_handler(PointerHandler::from_erased(
+                    move |mut s, _ev, tx| {
+                        let Some(st) = (w_move.lens)(s.reborrow()) else { return };
+                        if !st.range_state().is_selecting()
+                            || st.range_state().hovered() == Some(date)
+                        {
+                            tx.live_only();
+                            return;
+                        }
+                        w_move.dispatch(s, tx, DatePickerEvent::CellHovered(date));
+                    },
+                ));
+                let w_hover = self.clone_wire();
+                e = e.chain_on_hover_change_handler(BoolHandler::from_erased(
+                    move |mut s, inside, tx| {
+                        if inside {
+                            tx.live_only();
+                            return;
+                        }
+                        let Some(st) = (w_hover.lens)(s.reborrow()) else { return };
+                        if st.range_state().hovered() != Some(date) {
+                            tx.live_only();
+                            return;
+                        }
+                        w_hover.dispatch(s, tx, DatePickerEvent::CellUnhovered(date));
+                    },
+                ));
+            }
             let w_press = self.clone_wire();
-            e = e.on_press(TxHandler::from_erased(move |s, tx| w_press.dispatch(s, tx, DatePickerEvent::Select(date))));
+            e = e.on_press(TxHandler::from_erased(move |s, tx| {
+                w_press.dispatch(s, tx, DatePickerEvent::Select(date))
+            }));
         }
         e
     }
@@ -738,10 +755,14 @@ impl PickerWiring {
         PickerWiring {
             lens: Rc::clone(&self.lens),
             on_select: self.on_select.clone(),
+            on_select_range: self.on_select_range.clone(),
+            on_range_anchor: self.on_range_anchor.clone(),
             on_escape: self.on_escape.clone(),
             first_day_of_week: self.first_day_of_week,
             constraints: self.constraints.clone(),
+            labels: self.labels.clone(),
             prefix: Rc::clone(&self.prefix),
+            range_mode: self.range_mode,
         }
     }
 }
