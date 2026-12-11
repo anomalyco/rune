@@ -599,7 +599,7 @@ impl PageStack {
     }
 
     #[cfg(target_os = "android")]
-    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarActions> {
+    pub(crate) fn take_text_menu(&mut self, can_select_all: bool) -> Option<super::selection::ToolbarMenu> {
         self.top_page_mut()?.take_text_menu(can_select_all)
     }
 

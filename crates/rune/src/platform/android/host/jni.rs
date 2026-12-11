@@ -21,7 +21,9 @@ use crate::platform::android::input::{self, MappedKey, TextInputAction};
 use crate::platform::android::machine::Event;
 use crate::platform::android::picker::PickAnswer;
 use crate::platform::android::selection::{self, Presentation};
-use crate::platform::android::{a11y, document, incoming_share, links, logcat, presence_jni, selection_jni};
+use crate::platform::android::{
+    a11y, document, incoming_share, links, logcat, presence_jni, selection_jni, spell_jni,
+};
 use crate::Key;
 
 use super::emit::{dispatch, dispatch_with_target};
@@ -92,6 +94,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
         methods.extend(super::insets::native_methods());
         methods.extend(super::back::native_methods());
         methods.extend(super::saved_state::native_methods());
+        methods.extend(spell_jni::native_methods());
 
         // SAFETY: `env` is a valid JNIEnv for the thread running `JNI_OnLoad`.
         if !unsafe { bridge::register_natives(env, c"dev/rune/RuneView", &methods) } {
@@ -436,6 +439,7 @@ unsafe extern "system" fn native_set_locales(
         // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
         let raw = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw);
+        crate::spell::android::invalidate();
         dispatch(env, this, Event::LanguagesChanged(langs), ptr::null_mut());
     })
 }
@@ -703,7 +707,7 @@ unsafe extern "system" fn native_reattach(
             // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `unused.obj` is a global ref.
             unsafe {
                 bridge::jni_delete_global_ref(env, unused.obj);
-                bridge::clear_link_target(env);
+                super::clear_bound_targets(env);
             }
             return JNI_FALSE;
         }

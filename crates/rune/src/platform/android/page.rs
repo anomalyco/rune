@@ -35,7 +35,7 @@ use super::picker::{self, PickAnswer, PickStep};
 #[cfg(target_os = "android")]
 use super::presence::{self, PresenceStep};
 #[cfg(target_os = "android")]
-use super::selection::ToolbarActions;
+use super::selection::ToolbarMenu;
 #[cfg(target_os = "android")]
 use super::surface::AndroidSurface;
 
@@ -170,7 +170,7 @@ pub(super) trait AndroidPage {
     #[cfg(target_os = "android")]
     fn selection_snapshot(&self) -> Option<TouchSelectionSnapshot>;
     #[cfg(target_os = "android")]
-    fn take_text_menu(&mut self, can_select_all: bool) -> Option<ToolbarActions>;
+    fn take_text_menu(&mut self, can_select_all: bool) -> Option<ToolbarMenu>;
     #[cfg(target_os = "android")]
     fn resolve_text_menu(&mut self, picked: Option<&str>);
     #[cfg(target_os = "android")]
@@ -678,9 +678,9 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     #[cfg(target_os = "android")]
-    fn take_text_menu(&mut self, can_select_all: bool) -> Option<ToolbarActions> {
+    fn take_text_menu(&mut self, can_select_all: bool) -> Option<ToolbarMenu> {
         let show = self.rt.as_mut()?.core_mut().take_text_menu()?;
-        Some(ToolbarActions::from_popup_menu(&show.menu, can_select_all))
+        Some(ToolbarMenu::from_popup_menu(&show.menu, can_select_all))
     }
 
     #[cfg(target_os = "android")]

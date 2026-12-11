@@ -2,7 +2,8 @@
 //! `ActionMode` toolbar, `Magnifier`, and 4-second caret-handle timeout).
 //!
 //! Compiles on every target so handle visibility, toolbar avoidance geometry, drag/magnifier
-//! transitions, 4-second caret expiry, and Home/rotation suspend-restore are host-tested.
+//! transitions, 4-second caret expiry, spellcheck suggestion actions, and Home/rotation
+//! suspend-restore are host-tested.
 
 use crate::PopupMenu;
 use crate::machine::{Attempt, Effects, Seq};
@@ -29,6 +30,23 @@ pub(crate) const TOOLBAR_COPY: i32 = 2;
 pub(crate) const TOOLBAR_PASTE: i32 = 3;
 /// JNI action code for `android.R.id.selectAll`.
 pub(crate) const TOOLBAR_SELECT_ALL: i32 = 4;
+/// JNI action code for Learn Spelling ("Add to dictionary").
+pub(crate) const TOOLBAR_LEARN_SPELLING: i32 = 5;
+/// Base JNI action code for spellcheck replacement suggestions (`100..=104` -> `"suggestion-0"`..`"suggestion-4"`).
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) const TOOLBAR_SUGGESTION_BASE: i32 = 100;
+/// Maximum number of spellcheck replacement suggestions offered in Android's floating toolbar.
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) const MAX_TOOLBAR_SUGGESTIONS: usize = 5;
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+const SUGGESTION_IDS: [&str; MAX_TOOLBAR_SUGGESTIONS] = [
+    "suggestion-0",
+    "suggestion-1",
+    "suggestion-2",
+    "suggestion-3",
+    "suggestion-4",
+];
 
 /// Bitmask of enabled standard actions in Android's floating `ActionMode` toolbar.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +59,7 @@ impl ToolbarActions {
     pub(crate) const COPY: u32 = 1 << 1;
     pub(crate) const PASTE: u32 = 1 << 2;
     pub(crate) const SELECT_ALL: u32 = 1 << 3;
+    pub(crate) const LEARN_SPELLING: u32 = 1 << 4;
 
     #[inline]
     pub(crate) const fn is_empty(self) -> bool {
@@ -74,6 +93,9 @@ impl ToolbarActions {
         if can_select_all && menu.find("select-all").is_some_and(|i| i.is_enabled()) {
             bits |= Self::SELECT_ALL;
         }
+        if menu.find("learn-spelling").is_some_and(|i| i.is_enabled()) {
+            bits |= Self::LEARN_SPELLING;
+        }
         Self(bits)
     }
 
@@ -84,8 +106,56 @@ impl ToolbarActions {
             TOOLBAR_COPY => Some("copy"),
             TOOLBAR_PASTE => Some("paste"),
             TOOLBAR_SELECT_ALL => Some("select-all"),
+            TOOLBAR_LEARN_SPELLING => Some("learn-spelling"),
+            100 => Some("suggestion-0"),
+            101 => Some("suggestion-1"),
+            102 => Some("suggestion-2"),
+            103 => Some("suggestion-3"),
+            104 => Some("suggestion-4"),
             _ => None,
         }
+    }
+}
+
+/// Complete floating `ActionMode` menu payload extracted from a Rune text `PopupMenu`: standard
+/// edit action bits plus any misspelled-word replacement suggestions and localized Learn Spelling
+/// label.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub(crate) struct ToolbarMenu {
+    pub(crate) actions: ToolbarActions,
+    pub(crate) suggestions: Vec<Box<str>>,
+    pub(crate) learn_label: Option<Box<str>>,
+}
+
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+impl ToolbarMenu {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn from_actions(actions: ToolbarActions) -> Self {
+        Self { actions, suggestions: Vec::new(), learn_label: None }
+    }
+
+    pub(crate) fn from_popup_menu(menu: &PopupMenu, can_select_all: bool) -> Self {
+        let actions = ToolbarActions::from_popup_menu(menu, can_select_all);
+        let mut suggestions = Vec::new();
+        for id in SUGGESTION_IDS {
+            if let Some(item) = menu.find(id)
+                && item.is_enabled()
+                && !item.title().is_empty()
+            {
+                suggestions.push(Box::from(item.title()));
+            }
+        }
+        let learn_label = menu
+            .find("learn-spelling")
+            .filter(|i| i.is_enabled() && !i.title().is_empty())
+            .map(|i| Box::from(i.title()));
+        Self { actions, suggestions, learn_label }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.actions.is_empty() && self.suggestions.is_empty()
     }
 }
 
@@ -138,13 +208,17 @@ impl HandlePose {
 }
 
 /// Complete desired state of Android's native selection overlay in logical dp.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Presentation {
     pub start: Option<HandlePose>,
     pub end: Option<HandlePose>,
     pub caret: Option<HandlePose>,
     pub magnifier: Option<(f32, f32)>,
     pub toolbar_actions: ToolbarActions,
+    /// Spellcheck replacement suggestions displayed at the start of the floating `ActionMode`.
+    pub toolbar_suggestions: Vec<Box<str>>,
+    /// Localized Learn Spelling label when `ToolbarActions::LEARN_SPELLING` is enabled.
+    pub toolbar_learn_label: Option<Box<str>>,
     /// Content rect `[left, top, right, bottom]` in logical dp that the floating `ActionMode`
     /// avoids covering, extended down to the foot of any visible 48dp handle target.
     pub toolbar_rect: [f32; 4],
@@ -170,7 +244,7 @@ pub(crate) fn toolbar_avoidance_rect(base: [f32; 4], handles: [Option<HandlePose
 }
 
 /// Explicit mode of the Android text-selection overlay.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) enum Mode {
     /// No handles, no magnifier, no toolbar.
@@ -183,14 +257,14 @@ pub(crate) enum Mode {
         /// Auto-hide deadline in seconds (`None` while the toolbar is open).
         hide_at: Option<f64>,
         attempt: Attempt,
-        toolbar: ToolbarActions,
+        toolbar: ToolbarMenu,
         content_rect: [f32; 4],
     },
     /// Showing a range selection's start/end handles, optionally with the floating toolbar.
     Range {
         start: Option<HandlePose>,
         end: Option<HandlePose>,
-        toolbar: ToolbarActions,
+        toolbar: ToolbarMenu,
         content_rect: [f32; 4],
     },
     /// Actively dragging a handle: toolbar hidden, magnifier tracking the active line.
@@ -206,7 +280,7 @@ pub(crate) enum Mode {
 }
 
 /// Complete host-side selection overlay state machine.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) struct State {
     pub(crate) mode: Mode,
@@ -239,8 +313,8 @@ impl State {
         if self.suspended {
             return None;
         }
-        match self.mode {
-            Mode::Caret { hide_at: Some(due), .. } => Some((due - now).max(0.0)),
+        match &self.mode {
+            Mode::Caret { hide_at: Some(due), .. } => Some((*due - now).max(0.0)),
             _ => None,
         }
     }
@@ -250,48 +324,54 @@ impl State {
         if self.suspended {
             return Presentation::default();
         }
-        match self.mode {
+        match &self.mode {
             Mode::Hidden => Presentation::default(),
             Mode::Caret { caret, toolbar, content_rect, .. } => {
-                let any_visible = caret.is_some() || rect_non_empty(content_rect);
-                let toolbar_actions = if any_visible { toolbar } else { ToolbarActions::NONE };
-                let toolbar_rect = if toolbar_actions.is_empty() {
-                    [0.0; 4]
+                let any_visible = caret.is_some() || rect_non_empty(*content_rect);
+                let visible_menu = any_visible && !toolbar.is_empty();
+                let toolbar_rect = if visible_menu {
+                    toolbar_avoidance_rect(*content_rect, [None, None, *caret])
                 } else {
-                    toolbar_avoidance_rect(content_rect, [None, None, caret])
+                    [0.0; 4]
                 };
                 Presentation {
                     start: None,
                     end: None,
-                    caret,
+                    caret: *caret,
                     magnifier: None,
-                    toolbar_actions,
+                    toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                    toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                    toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
                     toolbar_rect,
                 }
             }
             Mode::Range { start, end, toolbar, content_rect } => {
-                let any_visible = start.is_some() || end.is_some() || rect_non_empty(content_rect);
-                let toolbar_actions = if any_visible { toolbar } else { ToolbarActions::NONE };
-                let toolbar_rect = if toolbar_actions.is_empty() {
-                    [0.0; 4]
+                let any_visible = start.is_some() || end.is_some() || rect_non_empty(*content_rect);
+                let visible_menu = any_visible && !toolbar.is_empty();
+                let toolbar_rect = if visible_menu {
+                    toolbar_avoidance_rect(*content_rect, [*start, *end, None])
                 } else {
-                    toolbar_avoidance_rect(content_rect, [start, end, None])
+                    [0.0; 4]
                 };
                 Presentation {
-                    start,
-                    end,
+                    start: *start,
+                    end: *end,
                     caret: None,
                     magnifier: None,
-                    toolbar_actions,
+                    toolbar_actions: if visible_menu { toolbar.actions } else { ToolbarActions::NONE },
+                    toolbar_suggestions: if visible_menu { toolbar.suggestions.clone() } else { Vec::new() },
+                    toolbar_learn_label: if visible_menu { toolbar.learn_label.clone() } else { None },
                     toolbar_rect,
                 }
             }
             Mode::Dragging { start, end, caret, magnifier, .. } => Presentation {
-                start,
-                end,
-                caret,
-                magnifier,
+                start: *start,
+                end: *end,
+                caret: *caret,
+                magnifier: *magnifier,
                 toolbar_actions: ToolbarActions::NONE,
+                toolbar_suggestions: Vec::new(),
+                toolbar_learn_label: None,
                 toolbar_rect: [0.0; 4],
             },
         }
@@ -299,14 +379,14 @@ impl State {
 }
 
 /// Inputs driving [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) enum Event {
     /// Post-frame synchronization with Rune's live selection geometry and any newly taken text menu.
     Sync {
         now: f64,
         snapshot: Option<TouchSelectionSnapshot>,
-        menu: Option<ToolbarActions>,
+        menu: Option<ToolbarMenu>,
     },
     /// Clock tick checking whether the 4-second caret handle timeout has elapsed.
     Tick { now: f64 },
@@ -318,7 +398,7 @@ pub(crate) enum Event {
     HandleRelease { now: f64 },
     /// Finger tapped the collapsed caret handle without dragging.
     CaretHandleTapped { now: f64 },
-    /// User picked a floating `ActionMode` item (`TOOLBAR_CUT..=TOOLBAR_SELECT_ALL`).
+    /// User picked a floating `ActionMode` item (`TOOLBAR_CUT..=TOOLBAR_LEARN_SPELLING` or suggestion).
     ToolbarAction { code: i32, now: f64 },
     /// Android dismissed the floating `ActionMode` externally.
     ToolbarDismissed { now: f64 },
@@ -329,7 +409,7 @@ pub(crate) enum Event {
 }
 
 /// Declarative side effects returned by [`step`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
 pub(crate) enum Effect {
     GrabHandle { handle: HandleKind, x: f32, y: f32 },
@@ -344,7 +424,7 @@ pub(crate) enum Effect {
 fn emit_presentation_if_changed(state: &mut State, effects: &mut Effects<Effect>) {
     let next = state.presentation();
     if next != state.last_applied {
-        state.last_applied = next;
+        state.last_applied = next.clone();
         effects.push(Effect::Apply(next));
     }
 }
@@ -356,13 +436,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
     match event {
         Event::Suspend => {
             if matches!(
-                state.mode,
+                &state.mode,
                 Mode::Caret { toolbar, .. } | Mode::Range { toolbar, .. } if !toolbar.is_empty()
             ) {
                 state.restore_toolbar = true;
             }
-            if let Mode::Dragging { reopen_toolbar, .. } = state.mode {
-                if reopen_toolbar {
+            if let Mode::Dragging { reopen_toolbar, .. } = &state.mode {
+                if *reopen_toolbar {
                     state.restore_toolbar = true;
                 }
                 state.mode = Mode::Hidden;
@@ -376,37 +456,37 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             emit_presentation_if_changed(state, &mut effects);
         }
         Event::Tick { now } => {
-            if let Mode::Caret { revision, hide_at: Some(due), toolbar, .. } = state.mode
+            if let Mode::Caret { revision, hide_at: Some(due), toolbar, .. } = &state.mode
                 && toolbar.is_empty()
-                && now >= due
+                && now >= *due
             {
-                state.dismissed_caret_rev = Some(revision);
+                state.dismissed_caret_rev = Some(*revision);
                 state.mode = Mode::Hidden;
                 emit_presentation_if_changed(state, &mut effects);
             }
         }
         Event::HandleGrab { handle, x, y } => {
-            let had_toolbar = match state.mode {
+            let had_toolbar = match &state.mode {
                 Mode::Caret { toolbar, .. } | Mode::Range { toolbar, .. } => !toolbar.is_empty(),
                 Mode::Hidden | Mode::Dragging { .. } => false,
             };
             if had_toolbar {
                 effects.push(Effect::ResolveTextMenu(None));
             }
-            let (start, end, caret, mag) = match state.mode {
+            let (start, end, caret, mag) = match &state.mode {
                 Mode::Range { start, end, .. } => {
                     let active = match handle {
-                        HandleKind::Start => start,
-                        HandleKind::End => end,
+                        HandleKind::Start => *start,
+                        HandleKind::End => *end,
                         HandleKind::Caret => None,
                     };
-                    (start, end, None, active.map(|p| (p.x, p.mid_y())).or(Some((x, y))))
+                    (*start, *end, None, active.map(|p| (p.x, p.mid_y())).or(Some((x, y))))
                 }
                 Mode::Caret { caret, .. } => {
-                    (None, None, caret, caret.map(|p| (p.x, p.mid_y())).or(Some((x, y))))
+                    (None, None, *caret, (*caret).map(|p| (p.x, p.mid_y())).or(Some((x, y))))
                 }
                 Mode::Dragging { start, end, caret, magnifier, .. } => {
-                    (start, end, caret, magnifier.or(Some((x, y))))
+                    (*start, *end, *caret, (*magnifier).or(Some((x, y))))
                 }
                 Mode::Hidden => (None, None, None, Some((x, y))),
             };
@@ -430,7 +510,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::HandleRelease { now } => {
-            let Mode::Dragging { handle, reopen_toolbar, start, end, caret, .. } = state.mode else {
+            let &Mode::Dragging { handle, reopen_toolbar, start, end, caret, .. } = &state.mode else {
                 return effects;
             };
             effects.push(Effect::ReleaseHandle);
@@ -443,7 +523,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         caret,
                         hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
                         attempt,
-                        toolbar: ToolbarActions::NONE,
+                        toolbar: ToolbarMenu::default(),
                         content_rect: rect,
                     };
                 }
@@ -452,7 +532,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                     state.mode = Mode::Range {
                         start,
                         end,
-                        toolbar: ToolbarActions::NONE,
+                        toolbar: ToolbarMenu::default(),
                         content_rect: rect,
                     };
                     if reopen_toolbar {
@@ -468,7 +548,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 if toolbar.is_empty() {
                     effects.push(Effect::RequestTextMenu);
                 } else {
-                    *toolbar = ToolbarActions::NONE;
+                    *toolbar = ToolbarMenu::default();
                     *hide_at = Some(now + CARET_HANDLE_TIMEOUT_SECS);
                     *attempt = state.seq.next();
                     effects.push(Effect::ResolveTextMenu(None));
@@ -480,12 +560,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if let Some(id) = ToolbarActions::action_id(code) {
                 match &mut state.mode {
                     Mode::Caret { toolbar, hide_at, attempt, .. } => {
-                        *toolbar = ToolbarActions::NONE;
+                        *toolbar = ToolbarMenu::default();
                         *hide_at = Some(now + CARET_HANDLE_TIMEOUT_SECS);
                         *attempt = state.seq.next();
                     }
                     Mode::Range { toolbar, .. } => {
-                        *toolbar = ToolbarActions::NONE;
+                        *toolbar = ToolbarMenu::default();
                     }
                     Mode::Hidden | Mode::Dragging { .. } => {}
                 }
@@ -502,7 +582,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let had_toolbar = match &mut state.mode {
                 Mode::Caret { toolbar, hide_at, attempt, .. } => {
                     let was = !toolbar.is_empty();
-                    *toolbar = ToolbarActions::NONE;
+                    *toolbar = ToolbarMenu::default();
                     if was {
                         *hide_at = Some(now + CARET_HANDLE_TIMEOUT_SECS);
                         *attempt = state.seq.next();
@@ -511,7 +591,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 }
                 Mode::Range { toolbar, .. } => {
                     let was = !toolbar.is_empty();
-                    *toolbar = ToolbarActions::NONE;
+                    *toolbar = ToolbarMenu::default();
                     was
                 }
                 Mode::Hidden | Mode::Dragging { .. } => false,
@@ -525,10 +605,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::Sync { now, snapshot, menu } => {
             let Some(snap) = snapshot else {
                 let had_toolbar = matches!(
-                    state.mode,
+                    &state.mode,
                     Mode::Caret { toolbar, .. } | Mode::Range { toolbar, .. } if !toolbar.is_empty()
                 );
-                if matches!(state.mode, Mode::Dragging { .. }) {
+                if matches!(&state.mode, Mode::Dragging { .. }) {
                     effects.push(Effect::ReleaseHandle);
                 }
                 if had_toolbar || menu.is_some() {
@@ -582,7 +662,12 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             toolbar: actions,
                             content_rect: snap.content_rect,
                         };
-                    } else if let Mode::Caret { revision, hide_at, attempt, toolbar, .. } = state.mode {
+                    } else if matches!(&state.mode, Mode::Caret { .. }) {
+                        let Mode::Caret { revision, hide_at, attempt, toolbar, .. } =
+                            std::mem::replace(&mut state.mode, Mode::Hidden)
+                        else {
+                            return effects;
+                        };
                         if revision != snap.revision {
                             state.dismissed_caret_rev = None;
                             let next_attempt = state.seq.next();
@@ -591,7 +676,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                                 caret,
                                 hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
                                 attempt: next_attempt,
-                                toolbar: ToolbarActions::NONE,
+                                toolbar: ToolbarMenu::default(),
                                 content_rect: snap.content_rect,
                             };
                         } else if toolbar.is_empty() && hide_at.is_some_and(|due| now >= due) {
@@ -614,7 +699,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             caret,
                             hide_at: Some(now + CARET_HANDLE_TIMEOUT_SECS),
                             attempt,
-                            toolbar: ToolbarActions::NONE,
+                            toolbar: ToolbarMenu::default(),
                             content_rect: snap.content_rect,
                         };
                     } else {
@@ -628,10 +713,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 TouchSelectionKind::FieldRange | TouchSelectionKind::SelectableRange => {
                     let start = HandlePose::from_anchor(snap.start);
                     let end = snap.end.and_then(HandlePose::from_anchor);
-                    let prev_toolbar = match state.mode {
+                    let prev_toolbar = match std::mem::replace(&mut state.mode, Mode::Hidden) {
                         Mode::Range { toolbar, .. } => toolbar,
-                        _ => ToolbarActions::NONE,
+                        _ => ToolbarMenu::default(),
                     };
+                    let has_menu_actions = menu_actions.is_some();
                     let toolbar = menu_actions.unwrap_or(prev_toolbar);
                     state.mode = Mode::Range {
                         start,
@@ -639,7 +725,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                         toolbar,
                         content_rect: snap.content_rect,
                     };
-                    if menu_actions.is_some() {
+                    if has_menu_actions {
                         state.restore_toolbar = false;
                     } else if state.restore_toolbar && !state.suspended {
                         state.restore_toolbar = false;
