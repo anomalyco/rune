@@ -58,6 +58,9 @@ pub(crate) enum SessionEffect {
     /// Re-call `becomeFirstResponder` on an already-open responder after the user re-tapped a
     /// focused field whose keyboard had been dismissed.
     ReopenResponder { id: SessionId },
+    /// Call `resignFirstResponder` on an active responder to dismiss the soft keyboard (e.g.
+    /// from `KeyboardDismissMode::OnDrag` or `Interactive`) without retiring the session.
+    DismissResponder { id: SessionId },
     /// Apply updated `UITextInputTraits` on `id` and call `reloadInputViews`.
     ReloadTraits { id: SessionId, traits: TextTraits },
     /// Notify `id`'s `UITextInputDelegate` that document text or selection changed externally.
@@ -364,5 +367,18 @@ impl SessionManager {
         // Clear any local marked range because `Action::KeyboardClosed` will commit/cancel it.
         cur.doc.clear_marked();
         Some(cur.target.clone())
+    }
+
+    /// Dismisses the active soft-keyboard responder without retiring the session (triggered by a
+    /// scroll viewport's `KeyboardDismissMode::OnDrag` or `Interactive` gesture).
+    #[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+    pub(crate) fn dismiss_active(&mut self) -> Option<SessionEffect> {
+        let cur = self.active.as_mut()?;
+        if cur.dismissed {
+            return None;
+        }
+        cur.dismissed = true;
+        cur.doc.clear_marked();
+        Some(SessionEffect::DismissResponder { id: cur.id })
     }
 }

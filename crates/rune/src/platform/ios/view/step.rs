@@ -399,6 +399,9 @@ unsafe fn run_event(
                 Effect::SetTextScale(scale) => inner.app.set_text_scale(scale),
                 Effect::SetSafeArea(insets) => inner.app.set_safe_area(insets),
                 Effect::SetKeyboardInset(points) => inner.app.set_keyboard_inset(points),
+                Effect::AnimateKeyboardInset { target, duration_secs, curve } => {
+                    inner.app.animate_keyboard_inset(target, duration_secs, curve);
+                }
                 Effect::SetDisplayFeatures(features) => inner.app.set_display_features(features),
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
@@ -517,12 +520,18 @@ unsafe fn run_event(
                                 );
                             }
                         }
+                        let dismiss_kb = inner.app.take_keyboard_dismiss_request();
                         if let Some(snapshot) = inner.app.sample_text_session() {
                             let sync = inner.text_sessions.sync(snapshot);
                             if let Some(closed) = sync.closed_target {
                                 inner.app.queue_keyboard_closed(closed);
                             }
                             text_effects.extend(sync.effects);
+                        }
+                        if dismiss_kb
+                            && let Some(effect) = inner.text_sessions.dismiss_active()
+                        {
+                            text_effects.push(effect);
                         }
                         selection::sync_after_frame(inner, selection_ui);
                         if inner.state.hovering {

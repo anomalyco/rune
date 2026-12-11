@@ -39,8 +39,15 @@ pub(crate) enum Event {
     },
     /// `safeAreaInsetsDidChange` reported insets already mapped to `[top, right, bottom, left]`.
     SafeAreaChanged([f32; 4]),
-    /// Host or keyboard observer reported bottom keyboard overlap in points.
+    /// Host FFI reported an immediate bottom keyboard overlap in points.
     KeyboardInsetChanged(f32),
+    /// UIKit keyboard notification reported an animated frame/show/hide transition.
+    KeyboardInsetAnimated {
+        begin: f32,
+        end: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+    },
     DisplayFeaturesChanged(Vec<crate::DisplayFeature>),
     /// `traitCollectionDidChange:` reported a resolved light/dark style.
     TraitDarkChanged(bool),
@@ -117,6 +124,11 @@ pub(crate) enum Effect {
     SetTextScale(f32),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
+    AnimateKeyboardInset {
+        target: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+    },
     SetDisplayFeatures(Vec<crate::DisplayFeature>),
     SetVisible(bool),
     SetActive(bool),

@@ -325,6 +325,21 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let v = insets::sanitize_keyboard_inset(raw);
             if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
         }
+        Event::KeyboardInsetAnimated { begin, end, duration_secs, curve } => {
+            let begin = insets::sanitize_keyboard_inset(begin);
+            let end = insets::sanitize_keyboard_inset(end);
+            let duration_secs = super::keyboard::sanitize_animation_duration(f64::from(duration_secs));
+            let target_changed = replace_ne(&mut state.prefs.keyboard_inset, end);
+            let animate = duration_secs > 0.0 && !state.prefs.reduced_motion;
+            if target_changed || (animate && begin != end) {
+                let effect = if animate {
+                    Effect::AnimateKeyboardInset { target: end, duration_secs, curve }
+                } else {
+                    Effect::SetKeyboardInset(end)
+                };
+                state.emit_pref(&mut effects, effect);
+            }
+        }
         Event::DisplayFeaturesChanged(mut raw) => {
             for f in &mut raw {
                 *f = f.sanitized();

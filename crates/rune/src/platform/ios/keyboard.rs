@@ -1,24 +1,54 @@
 //! iOS software-keyboard frame observer (`UIKeyboardWillChangeFrameNotification` /
-//! `UIKeyboardWillHideNotification`) feeding `Cx::keyboard_inset()`.
+//! `UIKeyboardWillShowNotification` / `UIKeyboardWillHideNotification`) feeding animated
+//! `Cx::keyboard_inset()` transitions.
 //!
-//! Pure geometry and `NSValue` type-encoding checks compile on every target so bottom-overlap
-//! math, offscreen dismissal, side-by-side embedded views, non-finite inputs, and `CGRect`
-//! encoding validation are verified off-device.
+//! Pure geometry, animation-curve mapping, duration sanitization, and `NSValue` type-encoding
+//! checks compile on every target so bottom-overlap math, offscreen dismissal, side-by-side
+//! embedded views, non-finite inputs, UIKit curve decoding, and `CGRect` encoding validation are
+//! verified off-device.
+
+use crate::KeyboardCurve;
 
 use super::insets;
 
 /// `UIKeyboardWillChangeFrameNotification` name.
 #[cfg(target_os = "ios")]
 pub(crate) const KEYBOARD_WILL_CHANGE_FRAME: &str = "UIKeyboardWillChangeFrameNotification";
+/// `UIKeyboardWillShowNotification` name.
+#[cfg(target_os = "ios")]
+pub(crate) const KEYBOARD_WILL_SHOW: &str = "UIKeyboardWillShowNotification";
 /// `UIKeyboardWillHideNotification` name.
 #[cfg(target_os = "ios")]
 pub(crate) const KEYBOARD_WILL_HIDE: &str = "UIKeyboardWillHideNotification";
+/// `UIKeyboardFrameBeginUserInfoKey` dictionary key.
+#[cfg(target_os = "ios")]
+pub(crate) const KEYBOARD_FRAME_BEGIN_KEY: &str = "UIKeyboardFrameBeginUserInfoKey";
 /// `UIKeyboardFrameEndUserInfoKey` dictionary key.
 #[cfg(target_os = "ios")]
 pub(crate) const KEYBOARD_FRAME_END_KEY: &str = "UIKeyboardFrameEndUserInfoKey";
+/// `UIKeyboardAnimationDurationUserInfoKey` dictionary key.
+#[cfg(target_os = "ios")]
+pub(crate) const KEYBOARD_ANIMATION_DURATION_KEY: &str = "UIKeyboardAnimationDurationUserInfoKey";
+/// `UIKeyboardAnimationCurveUserInfoKey` dictionary key.
+#[cfg(target_os = "ios")]
+pub(crate) const KEYBOARD_ANIMATION_CURVE_KEY: &str = "UIKeyboardAnimationCurveUserInfoKey";
+
+/// Parsed payload of a UIKit keyboard frame/show/hide notification in logical view points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) struct KeyboardNotification {
+    /// Bottom overlap at the start of the transition (`UIKeyboardFrameBeginUserInfoKey`).
+    pub(crate) begin_inset: f32,
+    /// Bottom overlap at the end of the transition (`UIKeyboardFrameEndUserInfoKey`).
+    pub(crate) end_inset: f32,
+    /// Animation duration in seconds (`UIKeyboardAnimationDurationUserInfoKey`), sanitized `>= 0`.
+    pub(crate) duration_secs: f32,
+    /// Animation timing curve (`UIKeyboardAnimationCurveUserInfoKey`).
+    pub(crate) curve: KeyboardCurve,
+}
 
 /// Computes the bottom software-keyboard overlap height in logical points for a view whose bounds
-/// are `view_bounds = [x, y, width, height]` and a keyboard end frame already converted into the
+/// are `view_bounds = [x, y, width, height]` and a keyboard frame already converted into the
 /// view's coordinate space (`kb_in_view = [x, y, width, height]`).
 ///
 /// Returns `0.0` when either rect is non-finite or empty, or when the keyboard does not overlap
@@ -48,6 +78,50 @@ pub(crate) fn keyboard_inset_from_rects(view_bounds: [f32; 4], kb_in_view: [f32;
     insets::sanitize_keyboard_inset(overlap)
 }
 
+/// Converts a UIKit `UIKeyboardAnimationCurveUserInfoKey` raw `NSInteger` into [`KeyboardCurve`].
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn curve_from_uikit_raw(raw: isize) -> KeyboardCurve {
+    KeyboardCurve::from_uikit_raw(raw)
+}
+
+/// Sanitizes a UIKit `UIKeyboardAnimationDurationUserInfoKey` value (seconds) into a finite,
+/// bounded non-negative `f32`.
+#[inline]
+pub(crate) fn sanitize_animation_duration(secs: f64) -> f32 {
+    if secs.is_finite() && secs > 0.0 {
+        crate::runtime::sanitize_keyboard_anim_duration(secs as f32)
+    } else {
+        0.0
+    }
+}
+
+/// Resolves a pure [`KeyboardNotification`] from view-space begin/end rects and raw UIKit
+/// duration/curve user-info values. For hide notifications (`is_hide == true`), `end_inset` is
+/// forced to `0.0` while preserving `begin_inset`, `duration_secs`, and `curve`.
+#[cfg_attr(not(any(target_os = "ios", test)), allow(dead_code))]
+pub(crate) fn keyboard_notification_from_rects(
+    view_bounds: [f32; 4],
+    begin_in_view: Option<[f32; 4]>,
+    end_in_view: Option<[f32; 4]>,
+    duration_secs: Option<f64>,
+    raw_curve: Option<isize>,
+    is_hide: bool,
+) -> KeyboardNotification {
+    let begin_inset = begin_in_view.map_or(0.0, |r| keyboard_inset_from_rects(view_bounds, r));
+    let end_inset = if is_hide {
+        0.0
+    } else {
+        end_in_view.map_or(0.0, |r| keyboard_inset_from_rects(view_bounds, r))
+    };
+    KeyboardNotification {
+        begin_inset,
+        end_inset,
+        duration_secs: duration_secs.map_or(0.0, sanitize_animation_duration),
+        curve: raw_curve.map_or(KeyboardCurve::IosKeyboard, curve_from_uikit_raw),
+    }
+}
+
 /// Validates an Objective-C `NSValue.objCType` C string as holding a `CGRect` (64-bit `double`
 /// or 32-bit `float` `CGFloat` fields) before reading its bytes.
 #[cfg(test)]
@@ -75,13 +149,15 @@ mod uikit {
     use objc2::{MainThreadMarker, msg_send};
     use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_foundation::{
-        NSNotification, NSNotificationCenter, NSObjectProtocol, NSString, NSValue,
+        NSNotification, NSNotificationCenter, NSNumber, NSObjectProtocol, NSString, NSValue,
     };
 
     use super::{
-        KEYBOARD_FRAME_END_KEY, KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE,
-        keyboard_inset_from_rects,
+        KEYBOARD_ANIMATION_CURVE_KEY, KEYBOARD_ANIMATION_DURATION_KEY, KEYBOARD_FRAME_BEGIN_KEY,
+        KEYBOARD_FRAME_END_KEY, KEYBOARD_WILL_CHANGE_FRAME, KEYBOARD_WILL_HIDE, KEYBOARD_WILL_SHOW,
+        KeyboardNotification, keyboard_notification_from_rects,
     };
+    use crate::KeyboardCurve;
     use crate::platform::ios::display_link::WakeSlot;
     use crate::platform::ios::machine::Event;
     use crate::platform::ios::view::step_view_retained;
@@ -113,51 +189,143 @@ mod uikit {
         Some(rect)
     }
 
-    unsafe fn inset_from_notification(view: &AnyObject, notification: &NSNotification) -> f32 {
-        // SAFETY: `UIView.window` is a standard main-thread UIKit property on a live `UIView`.
-        let window: *mut AnyObject = unsafe { msg_send![view, window] };
-        if window.is_null() {
-            return 0.0;
-        }
-        let Some(user_info) = notification.userInfo() else {
-            return 0.0;
+    unsafe fn convert_screen_rect_to_view(
+        window: *mut AnyObject,
+        view: &AnyObject,
+        screen_rect: CGRect,
+    ) -> [f32; 4] {
+        // SAFETY: `window` is a live non-null `UIWindow` on the main thread; nil `fromWindow:`
+        // denotes screen coordinates.
+        let win_rect: CGRect = unsafe {
+            msg_send![window, convertRect: screen_rect, fromWindow: ptr::null::<AnyObject>()]
         };
-        let key = NSString::from_str(KEYBOARD_FRAME_END_KEY);
-        let Some(value) = user_info.objectForKey(&key) else {
-            return 0.0;
-        };
-        let Some(screen_rect) = read_cgrect_value(&value) else {
-            return 0.0;
-        };
-        // Convert screen coordinates -> window coordinates -> `RuneView` local bounds coordinates.
-        // SAFETY: `window` is the live non-null `UIWindow` returned above on the main thread;
-        // nil `fromWindow:` denotes screen coordinates.
-        let win_rect: CGRect =
-            unsafe { msg_send![window, convertRect: screen_rect, fromWindow: ptr::null::<AnyObject>()] };
         // SAFETY: `view` is a live `UIView` on the main thread; nil `fromView:` denotes window
         // coordinates.
         let kb_in_view: CGRect =
             unsafe { msg_send![view, convertRect: win_rect, fromView: ptr::null::<AnyObject>()] };
+        [
+            kb_in_view.origin.x as f32,
+            kb_in_view.origin.y as f32,
+            kb_in_view.size.width as f32,
+            kb_in_view.size.height as f32,
+        ]
+    }
+
+    unsafe fn notification_from_uikit(
+        view: &AnyObject,
+        notification: &NSNotification,
+        is_hide: bool,
+    ) -> KeyboardNotification {
+        let Some(user_info) = notification.userInfo() else {
+            return KeyboardNotification {
+                begin_inset: 0.0,
+                end_inset: 0.0,
+                duration_secs: 0.0,
+                curve: KeyboardCurve::IosKeyboard,
+            };
+        };
+
+        let duration_key = NSString::from_str(KEYBOARD_ANIMATION_DURATION_KEY);
+        let duration_secs = user_info
+            .objectForKey(&duration_key)
+            .and_then(|v| v.downcast_ref::<NSNumber>().map(NSNumber::doubleValue));
+
+        let curve_key = NSString::from_str(KEYBOARD_ANIMATION_CURVE_KEY);
+        let raw_curve = user_info
+            .objectForKey(&curve_key)
+            .and_then(|v| v.downcast_ref::<NSNumber>().map(|n| n.longLongValue() as isize));
+
+        // SAFETY: `UIView.window` is a standard main-thread UIKit property on a live `UIView`.
+        let window: *mut AnyObject = unsafe { msg_send![view, window] };
+        if window.is_null() {
+            return keyboard_notification_from_rects(
+                [0.0; 4],
+                None,
+                None,
+                duration_secs,
+                raw_curve,
+                is_hide,
+            );
+        }
+
+        let begin_key = NSString::from_str(KEYBOARD_FRAME_BEGIN_KEY);
+        let begin_in_view = user_info
+            .objectForKey(&begin_key)
+            .and_then(|v| read_cgrect_value(&v))
+            .map(|r| unsafe { convert_screen_rect_to_view(window, view, r) });
+
+        let end_key = NSString::from_str(KEYBOARD_FRAME_END_KEY);
+        let end_in_view = user_info
+            .objectForKey(&end_key)
+            .and_then(|v| read_cgrect_value(&v))
+            .map(|r| unsafe { convert_screen_rect_to_view(window, view, r) });
+
         // SAFETY: `UIView.bounds` is a standard main-thread property on a live `UIView`.
         let bounds: CGRect = unsafe { msg_send![view, bounds] };
-        keyboard_inset_from_rects(
-            [
-                bounds.origin.x as f32,
-                bounds.origin.y as f32,
-                bounds.size.width as f32,
-                bounds.size.height as f32,
-            ],
-            [
-                kb_in_view.origin.x as f32,
-                kb_in_view.origin.y as f32,
-                kb_in_view.size.width as f32,
-                kb_in_view.size.height as f32,
-            ],
+        let view_bounds = [
+            bounds.origin.x as f32,
+            bounds.origin.y as f32,
+            bounds.size.width as f32,
+            bounds.size.height as f32,
+        ];
+
+        keyboard_notification_from_rects(
+            view_bounds,
+            begin_in_view,
+            end_in_view,
+            duration_secs,
+            raw_curve,
+            is_hide,
         )
     }
 
-    /// Registers main-thread `NSNotificationCenter` observers for keyboard frame changes and
-    /// dismissal, forwarding bottom overlap in points into `RuneView`'s `KeyboardInsetChanged`.
+    unsafe fn add_keyboard_observer(
+        center: &NSNotificationCenter,
+        slot: Arc<WakeSlot>,
+        name: &str,
+        is_hide: bool,
+    ) -> Retained<ProtocolObject<dyn NSObjectProtocol>> {
+        let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+            // Main thread only: never touch `UIView` or `NSNotification` from a background thread.
+            if MainThreadMarker::new().is_none() {
+                return;
+            }
+            if let Some(view) = slot.upgrade() {
+                // SAFETY: verified main thread; Foundation passes a live `NSNotification` for
+                // the duration of this callback, and `view` is strongly retained.
+                let parsed =
+                    unsafe { notification_from_uikit(&*view, notification.as_ref(), is_hide) };
+                // SAFETY: verified main thread with a strongly retained live `RuneView`.
+                unsafe {
+                    step_view_retained(
+                        &view,
+                        Event::KeyboardInsetAnimated {
+                            begin: parsed.begin_inset,
+                            end: parsed.end_inset,
+                            duration_secs: parsed.duration_secs,
+                            curve: parsed.curve,
+                        },
+                    );
+                }
+            }
+        });
+        let ns_name = NSString::from_str(name);
+        // SAFETY: `block` captures only `Arc<WakeSlot>` (`Send + Sync`) and `bool`, checks
+        // `MainThreadMarker` before touching UIKit, delivers synchronously on the posting queue,
+        // and the returned token is removed on teardown.
+        unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(&*ns_name),
+                None,
+                None,
+                &block,
+            )
+        }
+    }
+
+    /// Registers main-thread `NSNotificationCenter` observers for keyboard frame changes,
+    /// presentation, and dismissal, forwarding begin/end overlap, duration, and curve into
+    /// `RuneView`'s `KeyboardInsetAnimated` event.
     ///
     /// # Safety
     /// Must be called on UIKit's main thread; returned tokens must be removed via
@@ -166,59 +334,14 @@ mod uikit {
         slot: Arc<WakeSlot>,
     ) -> Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>> {
         let center = NSNotificationCenter::defaultCenter();
-        let mut tokens = Vec::with_capacity(2);
-
-        let change_slot = Arc::clone(&slot);
-        let change_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
-            // Main thread only: never touch `UIView` or `NSNotification` from a background thread.
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            if let Some(view) = change_slot.upgrade() {
-                // SAFETY: verified main thread; Foundation passes a live `NSNotification` for
-                // the duration of this callback, and `view` is strongly retained.
-                let inset = unsafe { inset_from_notification(&*view, notification.as_ref()) };
-                // SAFETY: verified main thread with a strongly retained live `RuneView`.
-                unsafe { step_view_retained(&view, Event::KeyboardInsetChanged(inset)) };
-            }
-        });
-        let change_name = NSString::from_str(KEYBOARD_WILL_CHANGE_FRAME);
-        // SAFETY: `change_block` captures only `Arc<WakeSlot>` (`Send + Sync`) and checks
-        // `MainThreadMarker` before touching UIKit; nil object/queue delivers synchronously and
-        // the returned token is removed on teardown.
-        tokens.push(unsafe {
-            center.addObserverForName_object_queue_usingBlock(
-                Some(&*change_name),
-                None,
-                None,
-                &change_block,
-            )
-        });
-
-        let hide_slot = slot;
-        let hide_block = RcBlock::new(move |_notification: NonNull<NSNotification>| {
-            if MainThreadMarker::new().is_none() {
-                return;
-            }
-            if let Some(view) = hide_slot.upgrade() {
-                // SAFETY: verified main thread with a strongly retained live `RuneView`.
-                unsafe { step_view_retained(&view, Event::KeyboardInsetChanged(0.0)) };
-            }
-        });
-        let hide_name = NSString::from_str(KEYBOARD_WILL_HIDE);
-        // SAFETY: `hide_block` captures only `Arc<WakeSlot>` (`Send + Sync`) and checks
-        // `MainThreadMarker` before touching UIKit; nil object/queue delivers synchronously and
-        // the returned token is removed on teardown.
-        tokens.push(unsafe {
-            center.addObserverForName_object_queue_usingBlock(
-                Some(&*hide_name),
-                None,
-                None,
-                &hide_block,
-            )
-        });
-
-        tokens
+        // SAFETY: caller guarantees main-thread registration and teardown removal.
+        unsafe {
+            vec![
+                add_keyboard_observer(&center, Arc::clone(&slot), KEYBOARD_WILL_CHANGE_FRAME, false),
+                add_keyboard_observer(&center, Arc::clone(&slot), KEYBOARD_WILL_SHOW, false),
+                add_keyboard_observer(&center, slot, KEYBOARD_WILL_HIDE, true),
+            ]
+        }
     }
 }
 

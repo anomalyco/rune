@@ -16,7 +16,7 @@ macro_rules! measurement {
             titlebar_inset: $core.host.titlebar_inset / $core.host.zoom.k,
             chrome: $core.host.titlebar.insets.zoomed($core.host.zoom.k),
             safe_area: $core.safe_area(),
-            keyboard_inset: $core.keyboard_inset(), keyboard_inset_read: $core.host.keyboard_inset_read.clone(), keyboard_cues: $core.kbd.access_keys.show_cues(),
+            keyboard_inset: $core.keyboard_inset(), keyboard_inset_target: $core.keyboard_inset_target(), keyboard_inset_read: $core.host.keyboard_inset_read.clone(), keyboard_cues: $core.kbd.access_keys.show_cues(),
             popup_fallback_open: $core.host.popup_fallback_open.clone(),
             keymap: $core.kbd.keymap.cx_cell(),
             edr_headroom: $core.host.edr_headroom.clone(),

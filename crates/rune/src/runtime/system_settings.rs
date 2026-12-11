@@ -141,7 +141,7 @@ impl window_requests::HostState {
         system_caret_blink -> Option<crate::platform::caret_blink::CaretBlinkTiming> => system_caret_blink;
         /// Host system text-size scale factor; `1.0` by default in a headless runtime.
         system_text_scale -> f32 => system_text_scale;
-        keyboard_inset -> f32 => keyboard_inset;
+
         system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars => scroll_bars.state;
         system_scroll_bars -> crate::ScrollBars => scroll_bars.state.bars;
         system_scroller_overlay -> bool => scroll_bars.state.scroller_overlay;
@@ -207,12 +207,67 @@ impl window_requests::HostState {
         true
     }
 
+    #[inline]
+    pub(crate) fn keyboard_inset(&self) -> f32 { self.keyboard_inset.current() }
+
+    #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 { self.keyboard_inset.target() }
+
+    #[inline]
+    pub(crate) fn keyboard_inset_animating(&self) -> bool { self.keyboard_inset.is_animating() }
+
     pub(super) fn set_keyboard_inset(&mut self, points: f32) -> bool {
-        let clean = if points.is_finite() { points.max(0.0) } else { 0.0 };
-        if self.keyboard_inset == clean { return false; }
-        self.keyboard_inset = clean;
+        if !self.keyboard_inset.set_immediate(points) { return false; }
         self.languages_gen = self.languages_gen.wrapping_add(1);
         true
+    }
+
+    pub(in crate::runtime) fn animate_keyboard_inset(
+        &mut self,
+        target: f32,
+        duration_secs: f32,
+        curve: crate::KeyboardCurve,
+        reduced_motion: bool,
+    ) -> bool {
+        if !self.keyboard_inset.animate_to(target, duration_secs, curve, reduced_motion) {
+            return false;
+        }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::runtime) fn step_keyboard_inset(&mut self, dt_secs: f64, reduced_motion: bool) -> (bool, bool) {
+        let (changed, landed_positive) = self.keyboard_inset.step(dt_secs, reduced_motion);
+        if changed {
+            self.languages_gen = self.languages_gen.wrapping_add(1);
+        }
+        (changed, landed_positive)
+    }
+
+    pub(in crate::runtime) fn update_interactive_keyboard_inset(
+        &mut self,
+        y: f32,
+        time: f64,
+        view_h: f32,
+        zoom: f32,
+    ) -> bool {
+        if !self.keyboard_inset.update_interactive(y, time, view_h, zoom) {
+            return false;
+        }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    pub(in crate::runtime) fn end_interactive_keyboard_inset(
+        &mut self,
+        cancelled: bool,
+        reduced_motion: bool,
+    ) -> cx::keyboard_inset::InteractiveEndOutcome {
+        let outcome = self.keyboard_inset.end_interactive(cancelled, reduced_motion);
+        if outcome != cx::keyboard_inset::InteractiveEndOutcome::None {
+            self.languages_gen = self.languages_gen.wrapping_add(1);
+        }
+        outcome
     }
 
     #[inline]
@@ -278,7 +333,9 @@ impl RuntimeCore {
         /// set via [`Self::set_safe_area`], else browser insets on `wasm32`, else `[0.0; 4]`.
         pub(crate) fn safe_area -> [f32; 4];
         /// Current on-screen software keyboard bottom overlap in logical points (`0.0` when closed).
-        pub(crate) fn keyboard_inset -> f32;
+        pub fn keyboard_inset -> f32;
+        /// Settled target of `keyboard_inset` while a keyboard animation is in flight.
+        pub fn keyboard_inset_target -> f32;
         pub(crate) fn display_features -> &[crate::DisplayFeature];
         pub(crate) fn system_scroll_bars_state -> crate::platform::scroll_bars::SystemScrollBars;
     }

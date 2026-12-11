@@ -123,7 +123,7 @@ pub use el::{
     GrowthSpec, HasPopup, HelpKey, ImePurpose, InlineIcon, InlineImage, InlineTextStr,
     InputCopyHandler, InputMode, InputPasteHandler, InputPress, InputPressHandler,
     IntoPressHandler, IntoTextStr, JustifyItems,
-    JustifySelf, KeyHandler, LayoutHandler, LineFill, LinkFocusHandler, LinkHandler, LinkHoverHandler,
+    JustifySelf, KeyHandler, KeyboardDismissMode, LayoutHandler, LineFill, LinkFocusHandler, LinkHandler, LinkHoverHandler,
     LinkSecondaryHandler, LiveRegion, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS,
     MagnifyHandler, OptionAsAlt, Orientation, Outline, OverlayTarget, OverscrollBehavior, PasteContentHandler,
     PasteHandler, PayloadDragEndHandler, PayloadDragStartHandler, PayloadDropHandler,
@@ -352,7 +352,7 @@ pub use runtime::gesture_arena::{
 pub use runtime::{
     CaretKind, ClickError, Cx, DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind,
     DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState, DuplicateKey,
-    EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout,
+    EdrHeadroom, ElementInfo, Env, FrameSnapshot, HelpLook, HighlightAnchor, HighlightLayout, KeyboardCurve,
     HighlightLayoutBatch, HighlightLayoutQuery, ImageMenu, LayoutSeed, MatchedHandover,
     MotionElement, Occluder, PaintCluster, PaintCommand, PaintTextRun, PanicPhase, PanicReport,
     PasteRequest, Pick, Picked, Pose, Provided, ResolvedTextStyle, RoundedBox, Runtime, SceneClock,

@@ -118,6 +118,25 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         core_mut pub fn set_keyboard_inset(&mut self, points: f32);
+        /// Current software-keyboard bottom overlap in logical points (`Cx::keyboard_inset`).
+        core pub fn keyboard_inset(&self) -> f32;
+        /// Settled target of [`Self::keyboard_inset`] while a keyboard animation is in flight.
+        core pub fn keyboard_inset_target(&self) -> f32;
+        /// Animates [`Cx::keyboard_inset`](crate::Cx::keyboard_inset) smoothly from its current
+        /// height to `target` over `duration_secs` along `curve`, snapping immediately when
+        /// `duration_secs <= 0.0` or Reduce Motion is active.
+        core_mut pub fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);
+        /// Consumes and returns whether a scroll viewport's
+        /// [`KeyboardDismissMode::OnDrag`](crate::KeyboardDismissMode::OnDrag) or
+        /// [`KeyboardDismissMode::Interactive`](crate::KeyboardDismissMode::Interactive) gesture
+        /// requested soft-keyboard dismissal.
+        core_mut pub fn take_keyboard_dismiss_request(&mut self) -> bool;
+        /// Whether a scroll viewport gesture has requested soft-keyboard dismissal and the host
+        /// has not yet consumed the request.
+        core pub fn keyboard_dismiss_requested(&self) -> bool;
+        /// Whether a [`KeyboardDismissMode::Interactive`](crate::KeyboardDismissMode::Interactive)
+        /// drag has crossed into the keyboard band and is actively tracking the finger.
+        core pub fn keyboard_interactive_dismiss_active(&self) -> bool;
         /// Returns the foldable display features currently reported by
         /// [`Cx::display_features`](crate::Cx::display_features).
         core pub fn display_features(&self) -> &[crate::DisplayFeature];

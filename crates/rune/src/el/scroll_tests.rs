@@ -127,3 +127,26 @@ fn overscroll_behavior_builders_and_invariants() {
     assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn keyboard_dismiss_mode_defaults_to_none_and_updates_in_cold_storage() {
+    let plain = col().scroll(ScrollSpec::default());
+    assert_eq!(plain.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::None);
+
+    let mut on_drag = col()
+        .scroll(ScrollSpec::default())
+        .keyboard_dismiss_mode(KeyboardDismissMode::OnDrag);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::OnDrag);
+
+    on_drag.set_keyboard_dismiss_mode(KeyboardDismissMode::Interactive);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::Interactive);
+
+    on_drag.set_keyboard_dismiss_mode(KeyboardDismissMode::None);
+    assert_eq!(on_drag.cold.scroll_edges.keyboard_dismiss, KeyboardDismissMode::None);
+
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<crate::El>(), 160);
+        assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144);
+    }
+}
