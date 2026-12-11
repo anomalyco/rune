@@ -374,8 +374,9 @@ impl CpuPainter {
         // Only a frame that changed many tiles can be a scroll; and a move is kept only when it
         // leaves fewer tiles to paint than the hashes alone do.
         let clear_changed = self.clear != scene.clear.map(f32::to_bits);
+        let atlas_reset = self.resets != scene.atlas_resets;
         let planning = crate::time::now();
-        let mut shift = if all || resized || clear_changed || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
+        let mut shift = if all || resized || clear_changed || atlas_reset || by_hash < MIN_SCROLL_TILES { None } else { self.prev.as_ref().and_then(|p| scroll::plan(p, scene, bins, &self.image_stamps, &Threads { pool: &self.pool, extra: self.pool.threads() - 1 }, &mut self.scroll_scratch)) };
         let touched = |s: &scroll::Shift<'_>, t: usize| {
             let (tx, ty) = (t as u32 % bins.cols, t as u32 / bins.cols);
             tx * TILE_W < s.rect[2] && (tx + 1) * TILE_W > s.rect[0] && ty * TILE_H < s.rect[3] && (ty + 1) * TILE_H > s.rect[1]
@@ -477,6 +478,7 @@ impl CpuPainter {
                 prev.instances.extend_from_slice(scene.instances);
                 std::mem::swap(&mut prev.bins, &mut self.spare_bins);
                 scroll::Prev::collect_image_hashes(scene, &self.image_stamps, &mut prev.image_hashes);
+                prev.atlas_resets = scene.atlas_resets;
             }
             None => {
                 let mut image_hashes = Vec::new();
@@ -485,6 +487,7 @@ impl CpuPainter {
                     instances: scene.instances.to_vec(),
                     bins: std::mem::take(&mut self.spare_bins),
                     image_hashes,
+                    atlas_resets: scene.atlas_resets,
                 });
             }
         }

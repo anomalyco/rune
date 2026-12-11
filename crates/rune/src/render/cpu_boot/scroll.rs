@@ -18,7 +18,7 @@ use super::bin::{Bins, Show, Solid, TILE_H, TILE_W, covers, cut, interior};
 use super::image_stamps::ImageStamps;
 use super::shade::{Clip, has_sides, is_slanted};
 use crate::render::instance::shader_consts;
-use crate::render::{INSTANCE_WORDS, Instance, Kind, word};
+use crate::render::{INSTANCE_WORDS, Instance, Kind, corner_extent, word};
 
 /// What the last frame drew, kept for the next frame's comparison.
 pub(super) struct Prev {
@@ -27,6 +27,9 @@ pub(super) struct Prev {
     /// Sorted `(instance_index, texel_hash)` pairs for `Kind::Image` instances in `instances`,
     /// hashed from the atlas texels sampled on that frame.
     pub image_hashes: Vec<(u32, u64)>,
+    /// Glyph atlas eviction counter (`Scene::atlas_resets`) on that frame, guarding moved
+    /// `Kind::Glyph` instances against UV reuse across an atlas reset.
+    pub atlas_resets: u64,
 }
 
 impl Prev {
@@ -595,6 +598,11 @@ fn same(
         };
     }
     if !moved_by(a, b, dx, dy) { return false; }
+    // A glyph atlas reset can reassign an atlas UV rectangle to a different glyph mask, so never
+    // treat a shifted `Kind::Glyph` as unchanged across an eviction generation change.
+    if kind == Some(Kind::Glyph) && prev.atlas_resets != scene.atlas_resets {
+        return false;
+    }
     // An animated or mutated image rewrites texels in place at unchanged atlas UVs, so never treat
     // a shifted `Kind::Image` as unchanged unless its page stamp is unchanged or its sampled
     // atlas texels match the prior frame.
@@ -665,20 +673,25 @@ fn layer_covers(scene: &Scene<'_>, bins: &Bins, n: u32, both: [f32; 4], dx: i32,
         && (dy == 0 || (b[1] <= both[1] && b[3] >= both[3] && clip_axis_alike(&c, both, false)))
 }
 
+/// Maximum corner reach along either axis, matching `shade::sd_rounded` / `sd_continuous`
+/// (`CONTINUOUS_K * (-r).min(m)` for negative continuous radii, `r.min(m)` for circular radii).
+fn corner_reach(i: &Instance) -> f32 {
+    let m = (i.rect[2] * 0.5).min(i.rect[3] * 0.5).max(0.0);
+    i.radii.iter().fold(0.0f32, |acc, &r| {
+        acc.max(if r < 0.0 { corner_extent(-(-r).min(m)) } else { r.min(m) })
+    })
+}
+
 /// Whether an instance in place draws every row of `r` alike: a box or a shadow whose rows
 /// there are all in its straight middle, far enough from its top and bottom edges and corners
 /// that what it draws depends on x alone, inside a clip that cuts them alike.
 fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
     let (top, bottom) = (r[1] + 0.5, r[3] - 0.5);
     let middle = |margin: f32| top >= i.rect[1] + margin && bottom <= i.rect[1] + i.rect[3] - margin;
-    let reach = i.radii.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let reach = corner_reach(i);
     let alike = match i.kind() {
         Some(Kind::Rect) => !has_sides(i) && !is_slanted(i) && middle(reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0),
-        Some(Kind::Shadow) => i.uv[2] <= 0.0 && {
-            let half = [i.rect[2] * 0.5, i.rect[3] * 0.5];
-            let corner = reach.min(half[0].min(half[1]));
-            middle(corner + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0)
-        },
+        Some(Kind::Shadow) => i.uv[2] <= 0.0 && middle(reach + shader_consts::SHADOW_INSIDE_SIGMA * i.params[2].max(shader_consts::SHADOW_MIN_SIGMA) + 1.0),
         Some(
             Kind::Glyph | Kind::Inset | Kind::Gradient | Kind::Segment | Kind::Triangle
             | Kind::Image | Kind::Layer | Kind::LayerEnd | Kind::Dashed | Kind::Radial
@@ -693,7 +706,7 @@ fn rows_alike(i: &Instance, r: [f32; 4]) -> bool {
 /// depends on y alone, inside a clip that cuts them alike.
 fn cols_alike(i: &Instance, r: [f32; 4]) -> bool {
     let (left, right) = (r[0] + 0.5, r[2] - 0.5);
-    let reach = i.radii.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    let reach = corner_reach(i);
     let margin = reach + 4.0 * (i.params[0].max(0.0) + i.params[2].max(shader_consts::SOFT_MIN)) + 4.0;
     matches!(i.kind(), Some(Kind::Rect)) && !has_sides(i) && !is_slanted(i)
         && left >= i.rect[0] + margin && right <= i.rect[0] + i.rect[2] - margin

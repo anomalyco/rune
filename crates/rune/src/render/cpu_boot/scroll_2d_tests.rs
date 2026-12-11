@@ -1,8 +1,15 @@
+use std::borrow::Cow;
+
 use bytemuck::Zeroable;
 
-use super::{ScrollBlit, UploadPlan, blit_for, key_x, moved_by};
+use super::{
+    Prev, ScrollBlit, ScrollScratch, UploadPlan, blit_for, cols_alike, key_x, moved_by, plan,
+    rows_alike,
+};
 use crate::pixels::ImageAtlas;
-use crate::render::cpu_boot::{CpuPainter, Scene, Target, paint};
+use crate::render::cpu_boot::{
+    CpuPainter, Scene, Target, bin::Bins, image_stamps::ImageStamps, paint, raster::Spawn,
+};
 use crate::render::{
     Instance, KIND_BACKDROP_BLUR, KIND_GLYPH, KIND_IMAGE, KIND_LAYER, KIND_RECT, KIND_SEGMENT,
     KIND_TRIANGLE, NO_CLIP,
@@ -436,4 +443,184 @@ fn localized_patch_yields_horizontal_pane_slide_to_scroll_blit_and_2d_pan_matche
         assert_eq!(cpu_buf, expected, "step {idx}: cpu_buf mismatch");
         assert_eq!(blit_surface, expected, "step {idx}: blit_surface mismatch");
     }
+}
+
+fn glyph_scene<'a>(
+    insts: &'a [Instance],
+    atlas: &'a Atlas,
+    images: &'a ImageAtlas,
+    page: &'a [u8],
+    size: (u32, u32),
+    resets: u64,
+) -> Scene<'a> {
+    let mut scene = Scene::new(insts, atlas, images, size, CLEAR_2D).srgb_blend(true);
+    scene.glyph_pages = std::iter::once(Cow::Borrowed(page)).collect();
+    scene.atlas_resets = resets;
+    scene
+}
+
+#[test]
+fn continuous_corner_stationary_header_over_horizontal_slide_never_smears() {
+    let size = (448u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [0.0, 0.0, 448.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    // Stationary continuous-corner (negative radii) rounded header overlapping the sliding pane:
+    // `r = -40` extends to `CONTINUOUS_K * 40 ≈ 61.15 px` from the left/right edges (`x = 18..79.15`
+    // and `x = 368.85..430`), well past `|r| = 40` (`x = 18..58`).
+    let header = Instance {
+        rect: [18.0, 0.0, 412.0, 80.0],
+        radii: [-40.0; 4],
+        fill: [0.92, 0.36, 0.20, 0.88],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    // Shoulder band `[64, 144)` starts at `x = 64.5` (`q_x = 46.5 < CONTINUOUS_K * 40`), so it MUST
+    // NOT pass `cols_alike`, while the straight middle `[128, 208)` (`q_x >= 110.5`) still passes.
+    assert!(!cols_alike(&header, [64.0, 0.0, 144.0, 32.0]));
+    assert!(cols_alike(&header, [128.0, 0.0, 208.0, 32.0]));
+
+    // Symmetric check on a vertical stationary continuous-corner rail for `rows_alike`.
+    let rail = Instance { rect: [0.0, 18.0, 80.0, 412.0], ..header };
+    assert!(!rows_alike(&rail, [0.0, 64.0, 64.0, 112.0]));
+    assert!(rows_alike(&rail, [0.0, 128.0, 64.0, 192.0]));
+
+    let build = |shift_x: f32| -> Vec<Instance> {
+        let mut out = horizontal_pane_scene(size, clip, shift_x);
+        out.push(header);
+        out
+    };
+
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+    let mut present_surface = vec![0u8; stride * size.1 as usize];
+
+    for (idx, sx) in [-200.0f32, -216.0, -200.0, -184.0, -200.0].into_iter().enumerate() {
+        let insts = build(sx);
+        let p = painter
+            .paint(
+                &Scene::new(&insts, &atlas, &images, size, CLEAR_2D).srgb_blend(true),
+                &mut Target::new(&mut cpu_buf, size.0, size.1),
+            )
+            .expect("continuous-corner horizontal paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        if idx > 0 {
+            assert!(plan.blit.is_some(), "frame {idx}: straight middle should still emit horizontal ScrollBlit");
+        }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        apply_present_rects(&mut present_surface, &cpu_buf, stride, plan.present_rects);
+        let expected = reference_frame(&insts, size, stride);
+        assert_eq!(cpu_buf, expected, "frame {idx}: continuous-corner header smeared in cpu_buf");
+        assert_eq!(blit_surface, expected, "frame {idx}: continuous-corner header smeared in blit_surface");
+        assert_eq!(present_surface, expected, "frame {idx}: continuous-corner header smeared in present_surface");
+    }
+}
+
+#[test]
+fn glyph_atlas_reset_invalidates_scroll_blit_and_repaints_new_glyph_masks() {
+    let size = (448u32, 320u32);
+    let stride = size.0 as usize * 4;
+    let clip = [32.0, 32.0, 448.0, 320.0];
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+
+    // Two distinct bitmap glyph masks occupying the exact same UV `(4, 4)` on page 0, simulating an
+    // atlas eviction/reset that reassigns UV `(4, 4)` from a left-half bar to a right-half bar.
+    let side = crate::text::ATLAS_SIZE as usize;
+    let mut page_gen0 = vec![0u8; side * 32];
+    let mut page_gen1 = vec![0u8; side * 32];
+    for y in 4..16usize {
+        for x in 4..10usize {
+            page_gen0[y * side + x] = 255;
+        }
+        for x in 10..16usize {
+            page_gen1[y * side + x] = 255;
+        }
+    }
+
+    let build = |shift_x: f32| -> Vec<Instance> {
+        let mut out = vec![box_inst([0.0, 0.0, size.0 as f32, size.1 as f32], CLEAR_2D, NO_CLIP)];
+        for col in 0..20u32 {
+            let x = clip[0] + 6.0 + col as f32 * 40.0 + shift_x;
+            for row in 0..5u32 {
+                let fill = [
+                    0.20 + ((col * 29) % 70) as f32 / 100.0,
+                    0.25 + ((row * 43 + col * 17) % 65) as f32 / 100.0,
+                    0.30 + ((col * 61) % 60) as f32 / 100.0,
+                    1.0,
+                ];
+                out.push(Instance {
+                    rect: [x + 4.0, clip[1] + 12.0 + row as f32 * 48.0, 12.0, 12.0],
+                    radii: [0.0; 4],
+                    fill,
+                    params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                    uv: [4.0, 4.0, 0.0, 0.0],
+                    clip,
+                    ..Instance::zeroed()
+                });
+            }
+        }
+        out
+    };
+
+    let ref_paint = |insts: &[Instance], page: &[u8], resets: u64| -> Vec<u8> {
+        let scene = glyph_scene(insts, &atlas, &images, page, size, resets);
+        let mut out = vec![0u8; stride * size.1 as usize];
+        paint(&scene, &mut Target::new(&mut out, size.0, size.1), 1).expect("glyph reference paint");
+        out
+    };
+
+    // Direct `scroll::plan` check: a shifted `Kind::Glyph` tile MUST NOT be marked clean when
+    // `prev.atlas_resets != scene.atlas_resets`.
+    let old_insts = build(-200.0);
+    let old_bins = Bins::of(&glyph_scene(&old_insts, &atlas, &images, &page_gen0, size, 0));
+    let prev = Prev {
+        bins: old_bins,
+        instances: old_insts,
+        image_hashes: Vec::new(),
+        atlas_resets: 0,
+    };
+    let next_insts = build(-184.0);
+    let reset_scene = glyph_scene(&next_insts, &atlas, &images, &page_gen1, size, 1);
+    let reset_bins = Bins::of(&reset_scene);
+    let mut scratch = ScrollScratch::default();
+    if let Some(shift) = plan(&prev, &reset_scene, &reset_bins, &ImageStamps::default(), &Spawn(1), &mut scratch) {
+        for (t, &is_clean) in shift.clean.iter().enumerate() {
+            let has_glyph = reset_bins
+                .tile(t)
+                .iter()
+                .any(|&idx| next_insts[idx as usize].params[1] == KIND_GLYPH);
+            assert!(!(is_clean && has_glyph), "tile {t} with shifted glyph must not be clean across atlas reset");
+        }
+    }
+
+    let mut painter = CpuPainter::new(2);
+    let mut cpu_buf = vec![0u8; stride * size.1 as usize];
+    let mut blit_surface = vec![0u8; stride * size.1 as usize];
+
+    let frames = [
+        (-200.0f32, page_gen0.as_slice(), 0u64, false), // initial frame
+        (-184.0, page_gen0.as_slice(), 0, true),        // same atlas gen -> horizontal ScrollBlit fires
+        (-168.0, page_gen1.as_slice(), 1, false),       // atlas reset + reassigned UV -> ScrollBlit MUST be disabled
+        (-152.0, page_gen1.as_slice(), 1, true),        // steady gen 1 -> horizontal ScrollBlit resumes
+    ];
+    for (idx, &(sx, page, resets, expect_blit)) in frames.iter().enumerate() {
+        let insts = build(sx);
+        let scene = glyph_scene(&insts, &atlas, &images, page, size, resets);
+        let p = painter
+            .paint(&scene, &mut Target::new(&mut cpu_buf, size.0, size.1))
+            .expect("glyph scroll paint");
+        let plan = painter.upload_plan_for(&p, size, stride);
+        assert_eq!(plan.blit.is_some(), expect_blit, "frame {idx} (resets={resets}) blit mismatch");
+        if !expect_blit && idx == 2 {
+            assert!(p.scrolled.is_none(), "frame 2 atlas reset must not report a scroll shift");
+        }
+        apply_scroll_plan(&mut blit_surface, &cpu_buf, size, stride, &plan);
+        let expected = ref_paint(&insts, page, resets);
+        assert_eq!(cpu_buf, expected, "frame {idx}: cpu_buf kept stale glyph pixels across atlas reset");
+        assert_eq!(blit_surface, expected, "frame {idx}: blit_surface kept stale glyph pixels across atlas reset");
+    }
+    assert_ne!(ref_paint(&build(-168.0), &page_gen0, 0), ref_paint(&build(-168.0), &page_gen1, 1));
 }
