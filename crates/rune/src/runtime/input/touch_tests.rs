@@ -95,7 +95,7 @@ fn a_finger_past_the_slop_picks_one_mode_with_only_its_own_data() {
     rt.touch(1, TouchPhase::Started, 100.0, 200.0, 0.0);
     assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { scroll: Some(list), edge: [None; 4], tap_focus: true }), "pending, it holds the viewport under it");
     rt.touch(1, TouchPhase::Moved, 100.0, 150.0, 0.01);
-    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pan { scroll: list, horizontal: false }));
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pan { scroll: list, horizontal: false, origin: PanOrigin::Pressed }));
     rt.touch(1, TouchPhase::Ended, 100.0, 150.0, 0.02);
     rt.touch(2, TouchPhase::Started, 20.0, 20.0, 1.0);
     rt.touch(2, TouchPhase::Moved, 60.0, 20.0, 1.01);

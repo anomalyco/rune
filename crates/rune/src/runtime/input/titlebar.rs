@@ -150,10 +150,16 @@ impl Titlebar {
         self.act(Event::Resize { edge });
     }
 
+    /// Whether window y-coordinate `y` lies inside the native titlebar drag/zoom band.
+    #[inline]
+    pub(in crate::runtime) fn in_native_band(&self, y: f32) -> bool {
+        y < self.native_band
+    }
+
     /// A press that hit nothing. In the native band AppKit moves the window itself but doesn't
     /// see the double click over the content view, so the second press asks for it here.
     pub(in crate::runtime) fn press_empty(&mut self, now: f64, x: f32, y: f32, interval: f64, touch: bool) {
-        let band = y < self.native_band;
+        let band = self.in_native_band(y);
         self.act(Event::Empty { now, point: (x, y), interval, band, touch });
     }
 

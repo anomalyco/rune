@@ -201,7 +201,6 @@ impl capture::PointerState {
     }
 
     /// Whether middle-click autoscroll is currently active (held or latched).
-    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn autoscroll_active(&self) -> bool {
         matches!(self.autoscroll.state, State::Active { .. })
