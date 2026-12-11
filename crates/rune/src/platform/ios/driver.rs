@@ -83,6 +83,9 @@ pub(super) trait IosApp {
     fn pointer_leave(&mut self) -> bool;
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget;
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget;
+    fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget>;
+    fn invoke_system_context_menu_action(&mut self, path: &str, action_id: &str) -> bool;
+    fn cancel_pointer(&mut self);
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool);
     fn modifiers_changed(&mut self, mods: Mods, modifier_state: KeyModifierState);
     fn keys_lost(&mut self);
@@ -501,31 +504,28 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry) -> bool {
-        self.host
-            .as_mut()
-            .is_some_and(|host| host.runtime_mut().dispatch_window_hover(x, y, telemetry))
+        self.host.as_mut().is_some_and(|h| h.runtime_mut().dispatch_window_hover(x, y, telemetry))
     }
-
     fn pointer_leave(&mut self) -> bool {
-        self.host
-            .as_mut()
-            .is_some_and(|host| host.runtime_mut().core_mut().observe_pointer_leave())
+        self.host.as_mut().is_some_and(|h| h.runtime_mut().core_mut().observe_pointer_leave())
     }
-
     fn pointer_target_at(&self, x: f32, y: f32) -> crate::runtime::PointerTarget {
-        self.host
-            .as_ref()
-            .map_or_else(crate::runtime::PointerTarget::default, |host| {
-                host.runtime().pointer_target_at_window(x, y)
-            })
+        self.host.as_ref().map_or_else(Default::default, |h| h.runtime().pointer_target_at_window(x, y))
     }
-
     fn current_pointer_target(&self) -> crate::runtime::PointerTarget {
-        self.host
-            .as_ref()
-            .map_or_else(crate::runtime::PointerTarget::default, |host| {
-                host.runtime().core().current_pointer_target()
-            })
+        self.host.as_ref().map_or_else(Default::default, |h| h.runtime().core().current_pointer_target())
+    }
+    fn system_context_menu_at(&self, x: f32, y: f32) -> Option<crate::SystemContextMenuTarget> {
+        self.host.as_ref()?.runtime().system_context_menu_at_window(x, y)
+    }
+    fn invoke_system_context_menu_action(&mut self, path: &str, action_id: &str) -> bool {
+        let Some(host) = self.host.as_mut() else { return false };
+        let handled = host.runtime_mut().invoke_system_context_menu_action(path, action_id);
+        if handled { host.flush_clipboard(); }
+        handled
+    }
+    fn cancel_pointer(&mut self) {
+        if let Some(host) = self.host.as_mut() { host.runtime_mut().cancel_pointer(); }
     }
 
     fn key(&mut self, key: MappedKey, pressed: bool, repeat: bool) {
@@ -599,17 +599,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
-        self.host
-            .as_ref()?
-            .runtime()
-            .core()
-            .touch_selection_snapshot()
+        self.host.as_ref()?.runtime().core().touch_selection_snapshot()
     }
-
     fn touch_handle_grab(&mut self, handle: Handle, x: f32, y: f32) -> bool {
-        self.host
-            .as_mut()
-            .is_some_and(|h| h.runtime_mut().core_mut().touch_handle_grab(handle, x, y))
+        self.host.as_mut().is_some_and(|h| h.runtime_mut().core_mut().touch_handle_grab(handle, x, y))
     }
 
     fn touch_handle_drag(&mut self, x: f32, y: f32) -> bool {
@@ -652,17 +645,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn queue_keyboard_edit(&mut self, target: KeyboardTarget, edit: KeyboardEdit) {
-        if let Some(host) = self.host.as_mut() {
-            host.runtime_mut()
-                .core_mut()
-                .queue_keyboard_edit(target, edit);
-        }
+        if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_edit(target, edit); }
     }
-
     fn queue_keyboard_closed(&mut self, target: KeyboardTarget) {
-        if let Some(host) = self.host.as_mut() {
-            host.runtime_mut().core_mut().queue_keyboard_closed(target);
-        }
+        if let Some(h) = self.host.as_mut() { h.runtime_mut().core_mut().queue_keyboard_closed(target); }
     }
 
     fn frame_at(&mut self, at: Instant) -> Option<EmbedFrame> {

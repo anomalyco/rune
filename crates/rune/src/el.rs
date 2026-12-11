@@ -100,9 +100,10 @@ pub use handlers::{
     PayloadDropHandler, PayloadHoverHandler, Phase, PhysicalInputHandler, PillPressHandler,
     PointerEvent, PointerHandler, PointerKind, PointerMetrics, PointerPress, RotateHandler, ScrollBoolHandler, ScrollSnapHandler,
     SelectionChangeHandler, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler, SwipeEdge,
-    TouchHandler, TxHandler, ValueHandler, VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
+    SystemContextMenuActionHandler, SystemContextMenuBuildHandler, TouchHandler, TxHandler, ValueHandler,
+    VisibleRowsDetailHandler, VisibleRowsHandler, WheelHandler,
 };
-pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, WindowDrag, merge_chain_flags, take_chain_flags};
+pub(crate) use handlers::{A11yActionFn, AnimCompleteFn, AnyPressFn, BackGestureFn, DragEndFn, DragFn, DragOutFn, InputKeyFn, MagicTapFn, PointerFn, PointerMotionFn, PointerTelemetry, PressFn, SetValueFn, StepFn, StepLimitFn, SystemContextMenuActionFn, SystemContextMenuBuildFn, WindowDrag, merge_chain_flags, take_chain_flags};
 #[cfg(any(test, target_os = "ios"))]
 pub(crate) use handlers::altitude_azimuth_to_tilt;
 #[cfg(any(test, target_os = "android"))]

@@ -28,7 +28,7 @@ use crate::platform::ios::text::input as text_input_host;
 use crate::platform::ios::text::session::SessionEffect;
 
 use super::{
-    ViewCell, ViewInner, cell_ptr, lifecycle, pointer, retain_live_view, selection, share, uiview,
+    ViewCell, ViewInner, cell_ptr, context_menu, lifecycle, pointer, retain_live_view, selection, share, uiview,
 };
 
 pub(super) enum ActiveModalPicker {
@@ -261,11 +261,19 @@ unsafe fn step_view_inner(
         }
         true
     });
+    let teardown_context_menu = pending_pointer.teardown;
     if !pending_pointer.is_empty() {
         // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
         // `UIPointerInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
         unsafe {
             pointer::flush_ui(&cell.pointer_host, view, pending_pointer, cell.slot.is_alive());
+        }
+    }
+    if teardown_context_menu {
+        // SAFETY: main thread, and `cell.inner` borrow & event pump have ended so UIKit
+        // `UIContextMenuInteractionDelegate` callbacks cannot double-borrow `ViewCell`.
+        unsafe {
+            context_menu::teardown(&cell.context_menu_host, view);
         }
     }
     if !pending_selection_ui.is_empty() {

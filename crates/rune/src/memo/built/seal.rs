@@ -184,6 +184,10 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             bytes = bytes.saturating_add(std::mem::size_of_val(lp));
             closures += usize::from(lp.on_press.is_some()) + usize::from(lp.on_drag.is_some());
         }
+        if let Some(scm) = r.system_context_menu.as_deref() {
+            bytes = bytes.saturating_add(std::mem::size_of_val(scm));
+            closures += 2;
+        }
         if let Some(io) = r.on_intersection.as_deref() {
             bytes = bytes.saturating_add(std::mem::size_of_val(io));
             closures += 1;

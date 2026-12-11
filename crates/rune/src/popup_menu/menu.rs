@@ -10,6 +10,7 @@ pub struct PopupItem {
     pub(crate) title: String,
     pub(crate) enabled: bool,
     pub(crate) checked: bool,
+    pub(crate) destructive: bool,
     pub(crate) key_equivalent: Option<Shortcut>,
     pub(crate) symbol: Option<String>,
     pub(crate) access_key: Option<char>,
@@ -17,11 +18,14 @@ pub struct PopupItem {
 
 impl PopupItem {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
-        Self { id: id.into(), title: title.into(), enabled: true, checked: false, key_equivalent: None, symbol: None, access_key: None }
+        Self { id: id.into(), title: title.into(), enabled: true, checked: false, destructive: false, key_equivalent: None, symbol: None, access_key: None }
     }
     pub fn enabled(mut self, enabled: bool) -> Self { self.enabled = enabled; self }
     /// A checkmark beside the title, as a picker shows its current value.
     pub fn checked(mut self, checked: bool) -> Self { self.checked = checked; self }
+    /// Marks this action as destructive (rendered in red via `UIMenuElementAttributesDestructive`
+    /// on iOS native context menus).
+    pub fn destructive(mut self, destructive: bool) -> Self { self.destructive = destructive; self }
     /// The shortcut shown beside the title. It is a hint: the menu doesn't register it.
     pub fn key_equivalent(mut self, shortcut: Shortcut) -> Self { self.key_equivalent = Some(shortcut); self }
     /// An SF Symbol shown before the title on macOS 11 and later, e.g. `"moon"`. Windows shows
@@ -39,6 +43,8 @@ impl PopupItem {
     pub fn title(&self) -> &str { &self.title }
     pub fn is_enabled(&self) -> bool { self.enabled }
     pub fn is_checked(&self) -> bool { self.checked }
+    /// Whether this item was marked destructive with [`PopupItem::destructive`].
+    pub fn is_destructive(&self) -> bool { self.destructive }
     /// The explicit mnemonic access key set with [`PopupItem::access_key`], if any.
     pub fn access_key_char(&self) -> Option<char> { self.access_key }
 
@@ -195,7 +201,7 @@ impl PopupMenu {
         self.entries.iter().any(|e| matches!(e, PopupEntry::Item(item) if item.id == selected)).then_some(selected)
     }
 
-    pub(super) fn validate(&self, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
+    pub(crate) fn validate(&self, ids: &mut std::collections::HashSet<String>) -> Result<(), String> {
         for entry in &self.entries {
             match entry {
                 PopupEntry::Item(item) => {
@@ -221,6 +227,7 @@ impl PopupMenu {
         let entries: Vec<Value> = self.entries.iter().map(|entry| match entry {
             PopupEntry::Item(item) => {
                 let mut v = json!({ "id": item.id, "title": item.title, "enabled": item.enabled, "checked": item.checked });
+                if item.destructive { v["destructive"] = true.into(); }
                 if let Some(shortcut) = &item.key_equivalent { v["keyEquivalent"] = shortcut.to_string().into(); }
                 if let Some(symbol) = &item.symbol { v["symbol"] = symbol.clone().into(); }
                 if let Some(key) = item.access_key { v["accessKey"] = key.to_string().into(); }

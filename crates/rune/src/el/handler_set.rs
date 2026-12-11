@@ -10,7 +10,7 @@ use crate::cold::{Cold, Empty};
 use crate::el::{
     A11yActionFn, AnimCompleteFn, AnyPressFn, AtBottomFn, BackGestureFn, Cursor, DragEndFn, DragFn, DragOutFn, DropSpec, InputKeyFn, LanguagesFn,
     LayoutTxFn, MagicTapFn, ModalSpec, PasteFn, PointerFn, PointerMotionFn, PressFn, ScrollOffsetFn, ScrollSnapFn, SelectionChangeFn,
-    SelectionCopy, VirtualDocumentCopy, VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
+    SelectionCopy, SystemContextMenuActionFn, SystemContextMenuBuildFn, VirtualDocumentCopy, VisibleRowsDetailFn, VisibleRowsFn, WindowFocusFn,
 };
 
 /// One custom accessibility action registered via [`crate::El::a11y_action`].
@@ -193,6 +193,8 @@ pub(crate) struct HandlersRare {
     pub edge_drags: Option<Box<EdgeDrags>>,
     /// `El::on_long_press` / `El::on_long_press_drag` / `El::long_press_delay` (boxed so elements without one pay 8 bytes).
     pub long_press: Option<Box<LongPressSpec>>,
+    /// `El::system_context_menu` (boxed so elements without one pay 8 bytes).
+    pub system_context_menu: Option<Box<SystemContextMenuSpec>>,
     /// `El::key_context*` / `El::on_action*` (boxed so elements without keymap data pay 8 bytes).
     pub keymap: Option<Box<crate::el::handlers::keymap::KeymapElSpec>>,
     /// `El::control_click_presses`: on macOS, keep Ctrl + primary click a primary press.
@@ -292,6 +294,21 @@ pub(crate) struct LongPressSpec {
     pub delay: Option<f64>,
 }
 
+/// Opt-in native system context menu configuration (`El::system_context_menu`), boxed inside
+/// `Cold<HandlersRare>` so elements without one pay one pointer.
+#[derive(Clone)]
+pub(crate) struct SystemContextMenuSpec {
+    pub build: SystemContextMenuBuildFn,
+    pub on_action: SystemContextMenuActionFn,
+}
+
+impl SystemContextMenuSpec {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        std::rc::Rc::ptr_eq(&self.build, &other.build)
+            && std::rc::Rc::ptr_eq(&self.on_action, &other.on_action)
+    }
+}
+
 impl LongPressSpec {
     #[inline]
     pub(crate) fn has_handler(&self) -> bool {
@@ -385,6 +402,7 @@ impl Handlers {
                     || r.drag_out.is_some()
                     || r.app_drag.is_some()
                     || r.long_press.as_deref().is_some_and(LongPressSpec::has_handler)
+                    || r.system_context_menu.is_some()
                     || r.modal.is_some()
                     || r.control_click_presses
                     || r.gestures.as_ref().is_some_and(|g| g.takes_gestures())
@@ -444,6 +462,7 @@ impl Empty for HandlersRare {
         claims_drag_axis: None,
         edge_drags: None,
         long_press: None,
+        system_context_menu: None,
         keymap: None,
         control_click_presses: false,
         on_drag_start: None,

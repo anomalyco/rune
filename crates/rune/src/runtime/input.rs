@@ -42,6 +42,7 @@ pub(super) mod press_run;
 pub(super) mod primary_selection;
 pub(super) mod secondary;
 pub(super) mod share;
+pub(super) mod system_context_menu;
 pub(super) mod titlebar;
 pub(super) mod touch;
 pub(super) mod touch_machine;
