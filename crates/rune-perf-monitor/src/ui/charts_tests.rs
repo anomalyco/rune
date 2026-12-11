@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use rune::{Cx, El, Env, Runtime, Shape, el};
 
-use super::{ChartOpts, PerfChartKind, build_live_shape, build_shape};
+use super::{ChartOpts, PerfChartKind, budget_dash_count, build_live_shape, build_shape};
 use crate::ui::ring::{LiveBar, LiveRing, PLOT_CAPACITY, PixelGrid};
 use crate::ui::snapshot::{BinMetrics, FramePoint, PanelSnapshot};
 use crate::ui::theme::PerfTheme;
@@ -100,7 +100,11 @@ fn live_bar_charts_emit_constant_arity_across_calm_breach_ceil_p995_and_alloc_tr
                 };
                 let slots = PixelGrid::for_span(span, scale).visible.min(PLOT_CAPACITY);
                 match kind {
-                    PerfChartKind::Histogram => 1 + 3 * slots + 1 + slots.saturating_sub(1),
+                    PerfChartKind::Histogram => {
+                        1 + 3 * slots
+                            + budget_dash_count(size[0], 1.0 / scale)
+                            + slots.saturating_sub(1)
+                    }
                     PerfChartKind::Alloc => slots,
                     PerfChartKind::TapeH | PerfChartKind::TapeV => 1 + 3 * slots + 1,
                     _ => unreachable!(),

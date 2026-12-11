@@ -4,18 +4,22 @@ use std::time::Duration;
 
 use procwatch::alloc::ThreadTraffic;
 use rune::time::Instant;
-use rune::{
-    FrameCacheCounts, FrameGate, FrameObservation, FrameOutcome, FrameStage, SurfaceCounts,
-};
-use rune_perf::live::{BinRange, BudgetVerdict, CacheCounts, LatencyHistogram, Quantile};
+mod snapshot;
 
-use crate::activity::{Activity, ActivityTracker};
+pub use snapshot::WindowSnapshot;
+
+#[cfg(test)]
+use rune::FrameStage;
+use rune::{FrameCacheCounts, FrameGate, FrameObservation, FrameOutcome, SurfaceCounts};
+use rune_perf::live::{BinRange, CacheCounts, LatencyHistogram, Quantile};
+
+use crate::activity::ActivityTracker;
 use crate::config::{ConfigError, MonitorConfig};
 use crate::export::{CaptureExport, ExportMeta, build_export, gauge_breakdown};
 use crate::export_ring::{AttemptRecord, ExportFrame, ExportRing, ExportRingState, RingEvent};
 use crate::fast_paths::{FastPathObserver, FastPathsReport};
 use crate::process::ProcessHistory;
-use crate::spans::{HostAttribution, HostSpanHandle, HostSpanTable};
+use crate::spans::{HostAttribution, HostSpanHandle, HostSpanSummary, HostSpanTable};
 use crate::stages::{AttemptReducer, StageTimes};
 use crate::stats_window::{Ring, StatsWindow};
 
@@ -103,6 +107,7 @@ impl CaptureState {
 #[derive(Clone, Copy, Debug)]
 struct HeldPeak {
     sample: FrameSample,
+    host_spans: Option<HostSpanSummary>,
     export_frame: Option<(ExportFrame, Option<&'static str>)>,
     expires_at: Instant,
 }
@@ -116,6 +121,9 @@ pub struct WindowMonitor {
     attempt: AttemptReducer,
     spans: HostSpanHandle,
     last_host_attribution: Option<HostAttribution>,
+    last_drawn_host_attribution: Option<HostAttribution>,
+    frame_host_spans: Ring<(u64, Option<HostSpanSummary>)>,
+    last_refresh_hz: Option<f64>,
     fast_paths: Option<Box<FastPathObserver>>,
     export_ring: ExportRingState,
     epoch: Option<Instant>,
@@ -150,6 +158,9 @@ impl WindowMonitor {
             attempt: AttemptReducer::default(),
             spans,
             last_host_attribution: None,
+            last_drawn_host_attribution: None,
+            frame_host_spans: Ring::new(PLOT_CAPACITY),
+            last_refresh_hz: None,
             fast_paths: None,
             export_ring: ExportRingState::Inactive,
             epoch: None,
@@ -170,7 +181,10 @@ impl WindowMonitor {
     /// rings, rolling stats window, opt-in export ring, and frozen gauge snapshot).
     pub fn retained_bytes(&self) -> usize {
         use std::mem::size_of;
-        let export_bytes = self.export_ring.readable().map_or(0, ExportRing::retained_bytes);
+        let export_bytes = self
+            .export_ring
+            .readable()
+            .map_or(0, ExportRing::retained_bytes);
         let frozen_bytes = self.frozen_gauges().map_or(0, |g| {
             g.len().saturating_mul(size_of::<(&'static str, u64)>())
         });
@@ -180,6 +194,7 @@ impl WindowMonitor {
             .map_or(0, |_| size_of::<FastPathObserver>());
         size_of::<LatencyHistogram>()
             .saturating_add(self.frames.retained_bytes())
+            .saturating_add(self.frame_host_spans.retained_bytes())
             .saturating_add(self.recent_breaches.retained_bytes())
             .saturating_add(self.stats_window.retained_bytes())
             .saturating_add(export_bytes)
@@ -189,6 +204,9 @@ impl WindowMonitor {
 
     fn reserve_rings(&mut self) {
         self.frames.reserve_full();
+        if !self.spans.table().is_empty() {
+            self.frame_host_spans.reserve_full();
+        }
         self.recent_breaches.reserve_full();
         self.stats_window.reserve_full();
     }
@@ -211,9 +229,16 @@ impl WindowMonitor {
     pub fn set_host_span_table(&mut self, table: HostSpanTable) {
         if self.spans.set_table(table) {
             self.last_host_attribution = None;
-            self.export_ring
-                .step(RingEvent::Clear { visible: self.visibility == Visibility::Visible });
+            self.last_drawn_host_attribution = None;
+            self.frame_host_spans = Ring::new(PLOT_CAPACITY);
+            if !table.is_empty() && self.visibility == Visibility::Visible {
+                self.frame_host_spans.reserve_full();
+            }
+            self.export_ring.step(RingEvent::Clear {
+                visible: self.visibility == Visibility::Visible,
+            });
             if let Some(peak) = &mut self.held_peak {
+                peak.host_spans = None;
                 peak.export_frame = None;
             }
             self.sync_gauge();
@@ -231,6 +256,43 @@ impl WindowMonitor {
     /// Returns the most recently drained [`HostAttribution`].
     pub fn last_host_attribution(&self) -> Option<HostAttribution> {
         self.last_host_attribution
+    }
+    /// Returns the most recently drained `Drawn` frame's [`HostAttribution`] (never overwritten
+    /// by `Unchanged` or `Skipped` attempts).
+    pub fn last_drawn_host_attribution(&self) -> Option<HostAttribution> {
+        self.last_drawn_host_attribution
+    }
+    /// Returns the host sub-span summary pinned alongside the active held peak at `at`.
+    pub fn held_peak_host_spans(&self, at: Instant) -> Option<HostSpanSummary> {
+        let eval_at = self.frozen_at().unwrap_or(at);
+        self.held_peak
+            .as_ref()
+            .filter(|p| eval_at < p.expires_at)
+            .and_then(|p| p.host_spans)
+    }
+    /// Returns the retained host sub-span summary for exact frame sequence `seq`, if any.
+    pub fn host_spans_for_seq(&self, seq: u64) -> Option<HostSpanSummary> {
+        if let Some(peak) = &self.held_peak
+            && peak.sample.seq == seq
+        {
+            return peak.host_spans;
+        }
+        self.frame_host_spans
+            .iter()
+            .fold(
+                None,
+                |acc, &(s, sum)| if s == seq { Some(sum) } else { acc },
+            )
+            .flatten()
+    }
+    /// Returns the host sub-span summary matching the current worst frame in the rolling ring.
+    pub fn worst_host_spans(&self) -> Option<HostSpanSummary> {
+        let seq = self.worst_sample()?.seq;
+        self.host_spans_for_seq(seq)
+    }
+    /// Most recently reported display refresh rate (Hz) from `FrameEncoded::refresh_hz`.
+    pub fn display_hz(&self) -> Option<f64> {
+        self.last_refresh_hz
     }
     /// Returns the most recently recorded `Drawn` [`FrameSample`] in the live plot ring in O(1).
     pub fn latest_frame(&self) -> Option<&FrameSample> {
@@ -368,15 +430,20 @@ impl WindowMonitor {
                 self.spans.on_interrupted();
             }
             FrameObservation::FastPaths(fp) => self.observe_fast_paths(fp),
-            FrameObservation::Encoded(enc) => self.observe_encoded_parts(
-                enc.at(),
-                enc.seq(),
-                enc.outcome(),
-                enc.update_ms(),
-                enc.encode_ms(),
-                enc.input_to_frame(),
-                enc.cache_counts(),
-            ),
+            FrameObservation::Encoded(enc) => {
+                if let Some(hz) = enc.refresh_hz().filter(|hz| hz.is_finite() && *hz > 0.0) {
+                    self.last_refresh_hz = Some(hz);
+                }
+                self.observe_encoded_parts(
+                    enc.at(),
+                    enc.seq(),
+                    enc.outcome(),
+                    enc.update_ms(),
+                    enc.encode_ms(),
+                    enc.input_to_frame(),
+                    enc.cache_counts(),
+                );
+            }
             _ => {}
         }
     }
@@ -407,6 +474,8 @@ impl WindowMonitor {
             Control::Clear => {
                 self.reset_live_trackers();
                 self.last_host_attribution = None;
+                self.last_drawn_host_attribution = None;
+                self.frame_host_spans.clear();
                 self.export_ring.step(RingEvent::Clear { visible });
                 self.epoch = None;
                 self.latency.clear();
@@ -497,6 +566,16 @@ impl WindowMonitor {
     pub(crate) fn input_to_frame_p95(&self) -> Option<Duration> {
         self.stats_window.input_to_frame_p95()
     }
+    fn worst_sample(&self) -> Option<&FrameSample> {
+        self.frames
+            .iter()
+            .fold(None, |best, s| match (best, s.work) {
+                (Some(b), Some(w)) if b.work.is_some_and(|bw| bw >= w) => Some(b),
+                (_, Some(_)) => Some(s),
+                _ => best,
+            })
+    }
+
     pub(crate) fn total_app_cache(&self) -> CacheCounts {
         self.app_caches
             .iter()
@@ -570,22 +649,25 @@ impl WindowMonitor {
         let breached = is_drawn && work.is_some_and(|w| w >= self.config.work_budget);
         let trigger_hit = self.capture == CaptureState::ArmedTrigger && breached;
 
-        let recorded_export = self.export_ring.active_or_materialize_mut().and_then(|ring| {
-            ring.record_attempt(AttemptRecord {
-                seq,
-                epoch,
-                at,
-                outcome,
-                work,
-                stages,
-                host_attr,
-                input_to_frame,
-                ui_alloc,
-                breached,
-                trigger_hit,
-                quiet_threshold_us: self.config.quiet_attempt_threshold_us,
-            })
-        });
+        let recorded_export = self
+            .export_ring
+            .active_or_materialize_mut()
+            .and_then(|ring| {
+                ring.record_attempt(AttemptRecord {
+                    seq,
+                    epoch,
+                    at,
+                    outcome,
+                    work,
+                    stages,
+                    host_attr,
+                    input_to_frame,
+                    ui_alloc,
+                    breached,
+                    trigger_hit,
+                    quiet_threshold_us: self.config.quiet_attempt_threshold_us,
+                })
+            });
 
         if !is_drawn {
             if recorded_export.is_some() {
@@ -617,7 +699,16 @@ impl WindowMonitor {
             rolling_p995,
         };
 
+        self.last_drawn_host_attribution = Some(host_attr);
+        let drawn_spans = match host_attr {
+            HostAttribution::Available(sum) => Some(sum),
+            HostAttribution::Unavailable(_) => None,
+        };
+
         self.frames.push(sample);
+        if !self.spans.table().is_empty() || drawn_spans.is_some() {
+            self.frame_host_spans.push((seq, drawn_spans));
+        }
 
         if breached {
             self.recent_breaches.push(sample);
@@ -631,6 +722,7 @@ impl WindowMonitor {
         {
             self.held_peak = Some(HeldPeak {
                 sample,
+                host_spans: drawn_spans,
                 export_frame: recorded_export,
                 expires_at: at + self.config.peak_hold,
             });
@@ -651,102 +743,4 @@ fn frame_work_parts(update_ms: Option<f64>, encode_ms: Option<f64>) -> Option<Du
         return None;
     }
     Duration::try_from_secs_f64(total_ms / 1000.0).ok()
-}
-
-/// Borrowed, zero-clone snapshot of a [`WindowMonitor`].
-pub struct WindowSnapshot<'a> {
-    monitor: &'a WindowMonitor,
-    eval_at: Instant,
-}
-
-impl<'a> WindowSnapshot<'a> {
-    pub fn capture(&self) -> Capture {
-        self.monitor.capture.public()
-    }
-
-    pub fn readiness(&self) -> Readiness {
-        let seen = self.monitor.latency.len().min(usize::from(u16::MAX)) as u16;
-        let needed = self.monitor.config.minimum_samples;
-        if seen >= needed {
-            Readiness::Ready
-        } else {
-            Readiness::Warming { seen, needed }
-        }
-    }
-
-    /// Exact P99.5 budget compliance verdict against `MonitorConfig::minimum_samples`.
-    pub fn verdict(&self) -> BudgetVerdict {
-        self.monitor
-            .latency
-            .verdict(usize::from(self.monitor.config.minimum_samples))
-    }
-
-    pub fn activity(&self) -> Activity {
-        self.monitor
-            .activity
-            .classify(self.eval_at, &self.monitor.config)
-    }
-
-    pub fn latency(&self) -> &'a LatencyHistogram {
-        &self.monitor.latency
-    }
-
-    pub fn frames(&self) -> impl Iterator<Item = &'a FrameSample> + 'a {
-        self.monitor.frames.iter()
-    }
-
-    pub fn recent_breaches(&self) -> impl Iterator<Item = &'a FrameSample> + 'a {
-        self.monitor.recent_breaches.iter()
-    }
-
-    pub fn held_peak(&self) -> Option<&'a FrameSample> {
-        self.monitor
-            .held_peak
-            .as_ref()
-            .filter(|p| self.eval_at < p.expires_at)
-            .map(|p| &p.sample)
-    }
-
-    pub fn worst(&self) -> Option<&'a FrameSample> {
-        self.monitor
-            .frames
-            .iter()
-            .fold(None, |best, s| match (best, s.work) {
-                (Some(b), Some(w)) if b.work.is_some_and(|bw| bw >= w) => Some(b),
-                (_, Some(_)) => Some(s),
-                _ => best,
-            })
-    }
-
-    pub fn mean_stages(&self) -> Option<StageTimes> {
-        self.monitor.stats_window.mean_stages()
-    }
-
-    pub fn dominant_breach_stage(&self) -> Option<FrameStage> {
-        self.monitor.stats_window.dominant_breach_stage()
-    }
-
-    pub fn eligible_stage_frames(&self) -> usize {
-        self.monitor.stats_window.eligible_count
-    }
-
-    /// Rolling memo and paint-keep cache hit/miss totals across the 1,000-frame stats window.
-    pub fn cache_summary(&self) -> FrameCacheSummary {
-        self.monitor.stats_window.cache_summary
-    }
-
-    /// Accumulated app-defined cache hit/miss counts for `slot` (`0..APP_CACHE_SLOTS`).
-    pub fn app_cache(&self, slot: usize) -> CacheCounts {
-        self.monitor
-            .app_caches
-            .get(slot)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Observed interval aggregate for cumulative remount and GPU upload fast-path counters,
-    /// pinned strictly to the freeze instant while [`Capture::Frozen`].
-    pub fn fast_paths(&self) -> Option<FastPathsReport> {
-        self.monitor.fast_paths_report()
-    }
 }

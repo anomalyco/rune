@@ -13,7 +13,9 @@ use rune_perf::live::CacheCounts;
 use crate::ui::charts::StageMode;
 use crate::ui::dock::PerfLayout;
 use crate::ui::lifecycle::{CaptureLease, PanelEvent, PanelLifecycle};
-use crate::ui::observer::{PerfObserverHandle, PerfProcessFeed, WakeSlot, WindowMonitorSnapshot};
+use crate::ui::observer::{
+    PerfObserverHandle, PerfProcessFeed, PublishedHostSpans, WakeSlot, WindowMonitorSnapshot,
+};
 use crate::ui::ring::LiveBar;
 use crate::ui::snapshot::{PanelSnapshot, ProcessStatus};
 use crate::ui::{PerfAction, PerfSpanEntry};
@@ -57,6 +59,7 @@ pub struct PerfPanelState {
     observer: PerfObserverHandle,
     lifecycle: PanelLifecycle,
     fast_paths: Option<Rc<FastPathsReport>>,
+    host_spans: Option<Rc<PublishedHostSpans>>,
     lease: Option<SamplingLease>,
     wake_slot: WakeSlot,
     layout: PerfLayout,
@@ -88,6 +91,7 @@ impl PerfPanelState {
             observer: PerfObserverHandle::from_monitor(config, monitor),
             lifecycle: PanelLifecycle::default(),
             fast_paths: None,
+            host_spans: None,
             lease: None,
             wake_slot: WakeSlot::Synced,
             layout: PerfLayout::default(),
@@ -275,13 +279,18 @@ impl PerfPanelState {
             .unwrap_or_default()
     }
 
+    /// Most recently reported display refresh rate (Hz) (`None` when seeded or unknown).
+    pub fn display_hz(&self) -> Option<f64> {
+        self.if_live(|| self.observer.display_hz())
+    }
+
+    pub(crate) fn published_host_spans(&self) -> Option<&PublishedHostSpans> {
+        self.host_spans.as_deref()
+    }
+
     /// Most recently published fast-path counter aggregate on this panel's publication cadence.
     pub fn fast_paths(&self) -> Option<FastPathsReport> {
         self.fast_paths.as_deref().copied()
-    }
-
-    pub(crate) fn fast_paths_rc(&self) -> Option<Rc<FastPathsReport>> {
-        self.fast_paths.clone()
     }
 
     /// Most recently published immutable [`PanelSnapshot`], if any.
@@ -356,6 +365,7 @@ impl PerfPanelState {
     /// process history.
     pub fn close(&mut self) {
         self.fast_paths = None;
+        self.host_spans = None;
         self.step_non_publish(PanelEvent::Close, None);
     }
 
@@ -434,6 +444,7 @@ impl PerfPanelState {
         fast_paths: Option<FastPathsReport>,
     ) {
         self.fast_paths = fast_paths.map(Rc::new);
+        self.host_spans = None;
         self.step_non_publish(PanelEvent::InstallSeeded(snapshot), None);
     }
 

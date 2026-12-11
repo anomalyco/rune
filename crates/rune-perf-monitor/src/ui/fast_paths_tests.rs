@@ -222,14 +222,28 @@ fn panel_publishes_fast_paths_on_cadence_pins_freeze_and_keeps_summary_schema_un
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        if matches!(layout, PerfLayout::BottomFull | PerfLayout::RightFull) {
-            let prefix = if layout == PerfLayout::BottomFull {
-                "bf"
-            } else {
-                "rf"
-            };
-            assert!(rt.find(&format!("{prefix}-fpu")).is_some());
+        for removed in [
+            "bf-fast-paths",
+            "rf-fast-paths",
+            "bf-fpu",
+            "rf-fpu",
+            "bf-fpr",
+            "rf-fpr",
+        ] {
+            assert!(
+                rt.find(removed).is_none(),
+                "live UI must not render cryptic Paths strip ({removed}) in {layout:?}"
+            );
         }
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|e| e.text.clone())
+            .collect();
+        assert!(
+            !texts.iter().any(|t| t == "Paths"),
+            "live UI must not render Paths label in {layout:?}: {texts:?}"
+        );
         rt.state.1 = Some(cpu_only);
         rt.invalidate();
         rt.frame(0.0);

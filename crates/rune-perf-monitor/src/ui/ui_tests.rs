@@ -684,17 +684,23 @@ fn defensive_math_formatting_ceil_bypass_and_phantom_wake_edge() {
 
 #[test]
 fn responsive_auto_tape_collapse_and_bottom_full_height_cap() {
-    // Unspecified / invalid heights preserve the 224 pt default.
-    for h in [None, Some(0.0), Some(-10.0), Some(f32::NAN), Some(f32::INFINITY)] {
+    // Unspecified / invalid heights preserve the 166 pt default.
+    for h in [
+        None,
+        Some(0.0),
+        Some(-10.0),
+        Some(f32::NAN),
+        Some(f32::INFINITY),
+    ] {
         assert_eq!(bottom_full_height(h), BOTTOM_FULL_HEIGHT);
     }
-    // 48% cap clamped to [156, 224] pt.
+    // 48% cap clamped to [156, 166] pt.
     assert_eq!(bottom_full_height(Some(300.0)), BOTTOM_FULL_MIN_HEIGHT);
     assert_eq!(bottom_full_height(Some(325.0)), 156.0);
     assert_eq!(bottom_full_height(Some(340.0)), 163.0);
-    assert_eq!(bottom_full_height(Some(360.0)), 172.0);
-    assert_eq!(bottom_full_height(Some(466.0)), 223.0);
-    assert_eq!(bottom_full_height(Some(467.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(345.0)), 165.0);
+    assert_eq!(bottom_full_height(Some(346.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(360.0)), BOTTOM_FULL_HEIGHT);
     assert_eq!(bottom_full_height(Some(680.0)), BOTTOM_FULL_HEIGHT);
 
     // Bottom edge auto-collapses strictly below 340 pt height.
@@ -734,9 +740,24 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     use crate::{HostSpanId, HostSpanTable};
     use rune::{FrameStage, StageBoundary};
 
-    let stage_span = |obs: &PerfObserverHandle, base: Instant, start_us: u64, end_us: u64, st: FrameStage, seq: u64| {
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(start_us), st, StageBoundary::Begin, Some(seq));
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(end_us), st, StageBoundary::End, Some(seq));
+    let stage_span = |obs: &PerfObserverHandle,
+                      base: Instant,
+                      start_us: u64,
+                      end_us: u64,
+                      st: FrameStage,
+                      seq: u64| {
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(start_us),
+            st,
+            StageBoundary::Begin,
+            Some(seq),
+        );
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(end_us),
+            st,
+            StageBoundary::End,
+            Some(seq),
+        );
     };
 
     let origin = launch_origin();
@@ -764,19 +785,47 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     let f1 = at_ms(origin, 500);
     stage_span(&obs, f1, 0, 1_500, FrameStage::Layout, 1);
     stage_span(&obs, f1, 1_500, 2_000, FrameStage::Paint, 1);
-    obs.observe_encoded_parts_for_test(f1 + Duration::from_micros(2_000), 1, FrameOutcome::Drawn, Some(1.4), Some(0.6), None, None);
+    obs.observe_encoded_parts_for_test(
+        f1 + Duration::from_micros(2_000),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.4),
+        Some(0.6),
+        None,
+        None,
+    );
 
     // Frame 2 (breach, origin + 1_200 ms): Redraw wraps Runtime 1.0 ms (600 us host span) + Text 4.2 ms + Paint 1.8 ms.
     let f2 = at_ms(origin, 1_200);
     obs.observe_stage_parts_for_test(f2, FrameStage::Redraw, StageBoundary::Begin, Some(2));
     obs.observe_stage_parts_for_test(f2, FrameStage::Runtime, StageBoundary::Begin, Some(2));
-    let tok = spans.enter_span_at(span_id, f2 + Duration::from_micros(100)).expect("gate enabled");
+    let tok = spans
+        .enter_span_at(span_id, f2 + Duration::from_micros(100))
+        .expect("gate enabled");
     spans.exit_span_at(tok, f2 + Duration::from_micros(700));
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(1_000), FrameStage::Runtime, StageBoundary::End, Some(2));
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(1_000),
+        FrameStage::Runtime,
+        StageBoundary::End,
+        Some(2),
+    );
     stage_span(&obs, f2, 1_000, 5_200, FrameStage::Text, 2);
     stage_span(&obs, f2, 5_200, 7_000, FrameStage::Paint, 2);
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(7_000), FrameStage::Redraw, StageBoundary::End, Some(2));
-    obs.observe_encoded_parts_for_test(f2 + Duration::from_micros(7_000), 2, FrameOutcome::Drawn, Some(5.2), Some(1.8), None, None);
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        FrameStage::Redraw,
+        StageBoundary::End,
+        Some(2),
+    );
+    obs.observe_encoded_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        2,
+        FrameOutcome::Drawn,
+        Some(5.2),
+        Some(1.8),
+        None,
+        None,
+    );
 
     assert!(feed.push_sample(mem_sample(at_ms(origin, 1_500), 128, 64)));
     feed.record_rest_reclaim(at_ms(origin, 2_000), 128 * 1024 * 1024, 120 * 1024 * 1024);
@@ -797,7 +846,10 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         assert_eq!(br.seq, 2);
         assert!((guard.at_ms(br.at) - 1_207.0).abs() < 1e-3);
         let stages = br.stages.expect("breach retains raw StageTimes");
-        assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+        assert_eq!(
+            stages.get(FrameStage::Runtime),
+            Duration::from_micros(1_000)
+        );
         assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(4_200));
         assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_800));
         assert_eq!(stages.largest_non_pacing_stage(), Some(FrameStage::Text));
@@ -832,4 +884,79 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     assert!(panel.with_window_snapshot(now, |_, _| ()).is_none());
     assert!(panel.last_host_attribution().is_none());
     assert!(panel.recent_host_spans().is_empty());
+}
+
+#[test]
+fn live_chart_pace_throttles_165hz_bumps_to_30hz_and_flushes_immediately() {
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    let obs = panel.observer();
+    let gen_cell = obs.drawn_gen();
+    let start_gen = gen_cell.get();
+
+    // 18 frames at 4 ms intervals (~250 Hz over 68 ms): paced at 7 ms (bumps every 8 ms -> 9 total),
+    // while 60 Hz (16.7 ms) and 120 Hz ProMotion (8.33 ms) advance 1:1 without beat judder.
+    for i in 0..18u64 {
+        obs.observe_encoded_parts_for_test(
+            at_ms(base, i * 4),
+            i + 1,
+            FrameOutcome::Drawn,
+            Some(2.0),
+            Some(0.5),
+            None,
+            None,
+        );
+    }
+    assert_eq!(panel.live_ring_bars().len(), 18);
+    assert_eq!(
+        gen_cell.get() - start_gen,
+        9,
+        "250 Hz burst must coalesce to 7 ms pacing"
+    );
+
+    // Ceiling step-up bumps drawn_gen immediately even inside the 7 ms pacing window (2 ms after t=64 ms).
+    let before_spike = gen_cell.get();
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 66),
+        19,
+        FrameOutcome::Drawn,
+        Some(24.0),
+        Some(2.0),
+        None,
+        None,
+    );
+    assert!(panel.ceil_ms() > 8.0);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 1,
+        "ceiling step-up must bypass pacing"
+    );
+
+    // Trailing frame inside the 7 ms window buffers in Pending, then flushes on Publish.
+    obs.observe_encoded_parts_for_test(
+        at_ms(base, 68),
+        20,
+        FrameOutcome::Drawn,
+        Some(2.0),
+        Some(0.5),
+        None,
+        None,
+    );
+    assert_eq!(gen_cell.get(), before_spike + 1);
+    let pub_out = panel.poll_with_clock(&mut feed, at_ms(base, 400), 0.4, true);
+    assert!(pub_out.changed);
+    assert_eq!(
+        gen_cell.get(),
+        before_spike + 2,
+        "snapshot publish must flush buffered trailing bars"
+    );
+
+    // Control::Clear resets pacing and bumps drawn_gen immediately.
+    panel.control(Control::Clear, at_ms(base, 410), &feed);
+    assert_eq!(gen_cell.get(), before_spike + 3);
+    panel.close();
 }

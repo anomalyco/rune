@@ -1,10 +1,11 @@
-//! Linux shared-memory rows, tooltips and text summaries for the memory panel.
+//! Memory vitals, platform-aware footers, GPU/CPU atlas gauge resolver, tooltips and summaries.
 
 use super::*;
 
 #[test]
-fn windows_heap_live_row_present_with_rss_shared_commit_and_custom_gauges() {
-    use crate::ui::memory_section::build_memory_rows;
+fn domain_pure_memory_footer_and_gfx_gauge_resolver() {
+    use crate::ui::memory_section::{build_memory_footer, resolve_gfx_gauge};
+    use rune::RendererKind;
 
     let win = MemoryPoint {
         resident_bytes: Some(160 * 1024 * 1024),
@@ -14,120 +15,131 @@ fn windows_heap_live_row_present_with_rss_shared_commit_and_custom_gauges() {
         heap_live_bytes: Some(60 * 1024 * 1024),
         ..MemoryPoint::default()
     };
+    // Windows Private WS: RSS left, Rest right once observed, Commit before first rest.
     let pm_win = primary_memory(&win, true);
-    let bd_win = memory_breakdown(&pm_win);
-    assert_eq!(pm_win.kind, PrimaryMemoryKind::PrivateWs);
-
-    // Tier 4 (BottomFull default spark_h = 115 pt): all 4 rows stay visible even with custom
-    // gauges.
-    for has_gauges in [false, true] {
-        let rows = build_memory_rows(&pm_win, bd_win.as_ref(), 115.0, true, has_gauges);
-        let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
-        assert_eq!(labels, vec!["RSS", "Shared WS", "Commit", "Heap live"]);
-        assert_eq!(rows[1].value, "≈ 40 MB");
-        assert_eq!(rows[3].value, "60 MB (50%)");
-    }
-
-    // Tier 3 (eff_spark_h = 60 pt): drops Shared WS first, keeps RSS, Commit, and Heap live.
-    let rows_t3 = build_memory_rows(&pm_win, bd_win.as_ref(), 66.0, true, true);
+    let f_win_rest = build_memory_footer(&pm_win, Some(14));
     assert_eq!(
-        rows_t3.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["RSS", "Commit", "Heap live"]
+        (
+            f_win_rest.left_label,
+            f_win_rest.left_value.as_str(),
+            f_win_rest.right_label,
+            f_win_rest.right_value.as_str()
+        ),
+        ("RSS", "160 MB", "Rest", "-14 MB")
     );
-
-    // Tier 2 (tight height cap): drops Shared WS and Commit, never drops Heap live.
-    let rows_t2 = build_memory_rows(&pm_win, bd_win.as_ref(), 46.0, false, true);
+    let f_win_pre = build_memory_footer(&pm_win, None);
     assert_eq!(
-        rows_t2.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["RSS", "Heap live"]
-    );
-    assert!(
-        rows_t2[0]
-            .help
-            .as_deref()
-            .is_some_and(|h| h.contains("RSS peak 200 MB"))
+        (
+            f_win_pre.left_label,
+            f_win_pre.left_value.as_str(),
+            f_win_pre.right_label,
+            f_win_pre.right_value.as_str()
+        ),
+        ("RSS", "160 MB", "Commit", "140 MB")
     );
 
-    // Trimmed heap (heap > primary) marks value with "*" and keeps Heap live visible.
-    let trimmed = MemoryPoint {
-        heap_live_bytes: Some(140 * 1024 * 1024),
-        ..win
+    // macOS Footprint: Peak left, Rest right once observed, RSS before first rest.
+    let mac = MemoryPoint {
+        footprint_bytes: Some(150 * 1024 * 1024),
+        footprint_peak_bytes: Some(180 * 1024 * 1024),
+        resident_bytes: Some(210 * 1024 * 1024),
+        heap_live_bytes: Some(75 * 1024 * 1024),
+        ..MemoryPoint::default()
     };
-    let pm_trimmed = primary_memory(&trimmed, true);
-    let rows_trim = build_memory_rows(&pm_trimmed, None, 115.0, true, true);
-    let heap_row = rows_trim.iter().find(|r| r.label == "Heap live").unwrap();
-    assert_eq!(heap_row.value, "140 MB*");
-    assert!(
-        heap_row
-            .help
-            .as_deref()
-            .is_some_and(|h| h.contains("trimmed/paged out"))
+    let pm_mac = primary_memory(&mac, false);
+    let f_mac_rest = build_memory_footer(&pm_mac, Some(6));
+    assert_eq!(
+        (
+            f_mac_rest.left_label,
+            f_mac_rest.left_value.as_str(),
+            f_mac_rest.right_label,
+            f_mac_rest.right_value.as_str()
+        ),
+        ("Peak", "180 MB", "Rest", "-6 MB")
+    );
+    let f_mac_pre = build_memory_footer(&pm_mac, None);
+    assert_eq!(
+        (
+            f_mac_pre.left_label,
+            f_mac_pre.left_value.as_str(),
+            f_mac_pre.right_label,
+            f_mac_pre.right_value.as_str()
+        ),
+        ("Peak", "180 MB", "RSS", "210 MB")
     );
 
-    // Non-Windows (Footprint & RSS): Heap live always kept even with custom gauges, and Linux
-    // RSS adds its approximate shared resident row (tier 4 only, like Windows Shared WS) after
-    // the secondary metric.
-    let pm_linux = primary_memory(&win, false);
-    let bd_linux = memory_breakdown(&pm_linux);
-    let rows_linux = build_memory_rows(&pm_linux, bd_linux.as_ref(), 115.0, true, false);
-    assert_eq!(
-        rows_linux.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["Commit", "Shared", "Heap live", "Overhead"]
-    );
-    assert_eq!(rows_linux[1].value, "≈ 40 MB");
-    assert!(
-        rows_linux[1]
-            .help
-            .as_deref()
-            .is_some_and(|h| h.contains("RSS − RssAnon"))
-    );
-    // Tier 3 (eff_spark_h = 60 pt) drops Shared first, like Windows dropping Shared WS, and
-    // stays at exactly 3 rows: Commit, Heap live and Overhead.
-    assert_eq!(
-        build_memory_rows(&pm_linux, bd_linux.as_ref(), 66.0, true, false)
-            .iter()
-            .map(|r| r.label)
-            .collect::<Vec<_>>(),
-        vec!["Commit", "Heap live", "Overhead"]
-    );
-    assert_eq!(
-        build_memory_rows(&pm_linux, bd_linux.as_ref(), 115.0, true, true)
-            .iter()
-            .map(|r| r.label)
-            .collect::<Vec<_>>(),
-        vec!["Commit", "Shared", "Heap live"]
-    );
-
-    // Tier 2 (spark_h = 40 pt) omits both Shared and Overhead, never dropping Heap live.
-    assert_eq!(
-        build_memory_rows(&pm_linux, bd_linux.as_ref(), 40.0, false, false)
-            .iter()
-            .map(|r| r.label)
-            .collect::<Vec<_>>(),
-        vec!["Commit", "Heap live"]
-    );
-
-    // Real Linux /proc/self/status has no private commit, so the secondary row is Anon RSS.
-    let linux_status = MemoryPoint {
+    // Linux RSS without private commit: Peak left, Anon right before first rest.
+    let linux = MemoryPoint {
         private_commit_bytes: None,
         ..win
     };
-    let pm_status = primary_memory(&linux_status, false);
-    assert_eq!(pm_status.kind, PrimaryMemoryKind::Rss);
-    assert_eq!(pm_status.secondary_label, "Anon RSS");
-    assert_eq!(pm_status.shared_bytes, Some(40 * 1024 * 1024));
-    let rows_status = build_memory_rows(
-        &pm_status,
-        memory_breakdown(&pm_status).as_ref(),
-        115.0,
-        true,
-        true,
-    );
+    let pm_linux = primary_memory(&linux, false);
+    let f_linux = build_memory_footer(&pm_linux, None);
     assert_eq!(
-        rows_status.iter().map(|r| r.label).collect::<Vec<_>>(),
-        vec!["Anon RSS", "Shared", "Heap live"]
+        (
+            f_linux.left_label,
+            f_linux.left_value.as_str(),
+            f_linux.right_label,
+            f_linux.right_value.as_str()
+        ),
+        ("Peak", "200 MB", "Anon", "120 MB")
     );
-    assert_eq!(rows_status[1].value, "≈ 40 MB");
+
+    // GPU mode humanizes gpu.logical and folds gpu.evictable + extra gauges into the GPU tooltip.
+    let gauges = [
+        PerfByteGauge::new("gpu.logical", 18_600_000),
+        PerfByteGauge::new("gpu.evictable", 15_200_000),
+        PerfByteGauge::new("rune.cpu_atlas", 520 * 1024),
+        PerfByteGauge::new("app.extra", 2 * 1024 * 1024),
+    ];
+    let gpu = resolve_gfx_gauge(RendererKind::Gpu, &gauges);
+    assert_eq!(gpu.label, "GPU");
+    assert!(gpu.has_value);
+    assert!(
+        gpu.value.contains("MB"),
+        "expected MB readout: {}",
+        gpu.value
+    );
+    assert!(
+        gpu.tooltip.contains("evictable"),
+        "gpu.evictable must fold into GPU tooltip: {}",
+        gpu.tooltip
+    );
+    assert!(
+        gpu.tooltip.contains("app.extra"),
+        "extra host gauges must remain in tooltip: {}",
+        gpu.tooltip
+    );
+
+    // CPU mode switches to "CPU atlas" from rune.cpu_atlas (ignoring GPU gauges).
+    let cpu = resolve_gfx_gauge(RendererKind::Cpu, &gauges);
+    assert_eq!(cpu.label, "CPU atlas");
+    assert_eq!(cpu.value, "520 KB");
+    assert!(!cpu.tooltip.contains("evictable"));
+
+    // GPU mode with zero GPU bytes falls back to CPU atlas when present.
+    let cpu_only_gauges = [PerfByteGauge::new("rune.cpu_atlas", 640 * 1024)];
+    let fallback = resolve_gfx_gauge(RendererKind::Gpu, &cpu_only_gauges);
+    assert_eq!(fallback.label, "CPU atlas");
+    assert_eq!(fallback.value, "640 KB");
+
+    // Fallback "*gpu*" gauge appearing BEFORE exact "gpu.logical" is preserved in tooltip extras.
+    let reordered = [
+        PerfByteGauge::new("custom.gpu_cache", 3 * 1024 * 1024),
+        PerfByteGauge::new("gpu.logical", 18_600_000),
+    ];
+    let exact_wins = resolve_gfx_gauge(RendererKind::Gpu, &reordered);
+    assert_eq!(exact_wins.label, "GPU");
+    assert!(
+        exact_wins.value.contains("17.7 MB"),
+        "got {}",
+        exact_wins.value
+    );
+    assert!(
+        exact_wins.tooltip.contains("custom.gpu_cache"),
+        "displaced fallback gauge must be kept in tooltip: {}",
+        exact_wins.tooltip
+    );
 }
 
 #[test]
@@ -153,7 +165,10 @@ fn tape_memory_tooltip_includes_heap_rss_peak_commit_slope_and_rest_delta() {
         "RSS slope +0.5 MB/s",
         "RSS rest -4 MB",
     ] {
-        assert!(tip_win.contains(needle), "missing {needle:?} in {tip_win:?}");
+        assert!(
+            tip_win.contains(needle),
+            "missing {needle:?} in {tip_win:?}"
+        );
     }
 
     // Zero rest delta is omitted to avoid noisy "Rest 0 MB" hints.
@@ -202,7 +217,10 @@ fn linux_shared_memory_surfaces_in_tooltip_and_summary_without_touching_other_pl
     };
     let tip = format_memory_tooltip(&primary_memory(&linux, false), None, None);
     assert!(tip.contains("RSS 160 MB"), "missing RSS in {tip:?}");
-    assert!(tip.contains("Anon RSS 120 MB"), "missing Anon RSS in {tip:?}");
+    assert!(
+        tip.contains("Anon RSS 120 MB"),
+        "missing Anon RSS in {tip:?}"
+    );
     assert!(tip.contains("Shared 40 MB"), "missing Shared in {tip:?}");
 
     let snap = PanelSnapshot {
@@ -216,8 +234,14 @@ fn linux_shared_memory_surfaces_in_tooltip_and_summary_without_touching_other_pl
     };
     let text =
         super::export::format_summary_text_for_os(None, &snap, PerfAttribution::default(), false);
-    assert!(text.contains("anon rss 120 MB"), "missing anon rss in {text:?}");
-    assert!(text.contains("| shared ~40 MB"), "missing shared in {text:?}");
+    assert!(
+        text.contains("anon rss 120 MB"),
+        "missing anon rss in {text:?}"
+    );
+    assert!(
+        text.contains("| shared ~40 MB"),
+        "missing shared in {text:?}"
+    );
 
     // macOS keeps its footprint pairing and never shows a shared figure.
     let mac = MemoryPoint {

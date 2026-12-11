@@ -182,7 +182,7 @@ pub enum PrimaryMemoryKind {
 }
 
 /// Apples-to-apples primary and secondary memory pairing derived from one [`MemoryPoint`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PrimaryMemory {
     pub kind: PrimaryMemoryKind,
     pub label: &'static str,
@@ -243,9 +243,12 @@ pub fn primary_memory(sample: &MemoryPoint, is_windows: bool) -> PrimaryMemory {
     } else {
         ("Commit", None)
     };
-    let shared_bytes = sample
-        .anonymous_resident_bytes
-        .and_then(|anon| sample.resident_bytes.filter(|&r| r >= anon).map(|r| r - anon));
+    let shared_bytes = sample.anonymous_resident_bytes.and_then(|anon| {
+        sample
+            .resident_bytes
+            .filter(|&r| r >= anon)
+            .map(|r| r - anon)
+    });
     PrimaryMemory {
         kind: PrimaryMemoryKind::Rss,
         label: "RSS",

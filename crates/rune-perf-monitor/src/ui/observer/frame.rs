@@ -6,11 +6,14 @@ use std::time::Duration;
 use rune::time::Instant;
 use rune::{FrameObservation, FrameOutcome, Shape, Waker};
 
-use super::{LiveChartEvent, MonitorCore, PerfObserverHandle, SelfDraw, step_live_chart_pace};
+use super::{
+    LiveChartEvent, MonitorCore, PerfObserverHandle, SelfDraw, active_budget_ms,
+    step_live_chart_pace,
+};
 use crate::Capture;
 use crate::ui::charts::{ChartOpts, PerfChartKind, build_live_shape};
 use crate::ui::ring::{CeilEvent, LiveBar, step_ceil};
-use crate::ui::snapshot::dur_ms;
+
 use crate::ui::theme::PerfTheme;
 
 impl PerfObserverHandle {
@@ -57,8 +60,10 @@ impl PerfObserverHandle {
             core.self_draw == SelfDraw::IgnoreNextUnprompted && !has_input && !just_froze;
         if is_drawn && let Some(sample) = core.monitor.latest_frame().copied() {
             let bar = LiveBar::from_sample(&sample);
-            let budget_ms = dur_ms(core.config.work_budget) as f32;
-            let breaches_or_spikes = bar.work_ms_pos().is_some_and(|ms| ms > budget_ms || ms > prev_ceil);
+            let budget_ms = active_budget_ms(core);
+            let breaches_or_spikes = bar
+                .work_ms_pos()
+                .is_some_and(|ms| ms > budget_ms || ms > prev_ceil);
             if !is_unprompted_self_draw || breaches_or_spikes {
                 core.live_ring.push(bar);
                 let latest_p995 = bar.p995_ms_opt();
