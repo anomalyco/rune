@@ -79,7 +79,9 @@ pub(super) struct Shelf {
     pub(super) full: bool,
     pub(super) evicted: bool,
     pub(super) age: u64,
+    // Unique slots plus bounded estimates for runs without slot identities.
     pub(super) live_texels: u32,
+    packed_texels: u32,
 }
 
 impl Shelf {
@@ -94,6 +96,7 @@ impl Shelf {
             evicted: false,
             age,
             live_texels: 0,
+            packed_texels: 0,
         }
     }
 
@@ -125,6 +128,7 @@ impl Shelf {
         if self.x == 1 {
             self.touched.start_row(self.y);
         }
+        self.packed_texels += w * h;
         self.touch(self.x as u16, self.y as u16, w * h);
         self.x += w + 1;
         self.h = self.h.max(h);
@@ -137,16 +141,26 @@ impl Shelf {
         let (word, bit) = self.touched.bit(x, y);
         if *word & bit == 0 {
             *word |= bit;
-            self.live_texels += texels;
+            self.count_texels(texels);
         }
+    }
+
+    fn count_texels(&mut self, texels: u32) {
+        self.live_texels = self
+            .live_texels
+            .saturating_add(texels)
+            .min(self.packed_texels);
     }
 
     /// An overwritten GPU mask may be cold; don't subtract another slot's area.
     pub(super) fn forget(&mut self, glyph: AtlasGlyph) {
+        self.packed_texels -= glyph.texels();
         let (word, bit) = self.touched.bit(glyph.x, glyph.y);
         if *word & bit != 0 {
             *word &= !bit;
             self.live_texels -= glyph.texels();
+        } else {
+            self.live_texels = self.live_texels.min(self.packed_texels);
         }
     }
 
@@ -180,26 +194,27 @@ impl Atlas {
     }
 
     #[inline]
-    pub(super) fn touch_mask(&mut self, glyph: AtlasGlyph) {
+    pub(crate) fn touch_mask(&mut self, glyph: AtlasGlyph) {
         self.shelf_mut(usize::from(glyph.page))
             .touch(glyph.x, glyph.y, glyph.texels());
     }
 
-    // Page pins and pre-aggregated quad runs carry no slot coordinates. Keep
-    // the page safe from reuse, but never treat instance area as unique area.
-    pub(crate) fn touch(&mut self, page: u16, _texels: u32) {
-        if usize::from(page) < self.page_count() {
-            self.shelf_mut(usize::from(page)).used = Use::ThisFrame;
+    // Cached quad runs have only page totals, not slot identities. Their sum
+    // bounds the additional live area, but can never exceed all packed masks.
+    pub(crate) fn touch(&mut self, page: u16, texels: u32) {
+        let page = usize::from(page);
+        if page < self.page_count() {
+            let shelf = self.shelf_mut(page);
+            shelf.used = Use::ThisFrame;
+            shelf.count_texels(texels);
         }
     }
 
-    /// Overflow pages are temporary even if used this frame. Without a CPU
-    /// atlas snapshot, only the steady pair is presumed pinned.
+    /// `begin_frame_with_pins` marks explicitly pinned pages `ThisFrame`.
+    /// Keep recent pages and unknown snapshots conservatively pinned too.
     #[doc(hidden)]
-    pub fn gpu_page_evictable(atlas: Option<&Self>, page: usize) -> bool {
-        page >= MAX_STEADY_PAGES
-            || (page != 0
-                && atlas.is_some_and(|a| page >= a.page_count() || a.shelf(page).used == Use::Idle))
+    pub fn gpu_page_evictable(&self, page: usize) -> bool {
+        page != 0 && (page >= self.page_count() || self.shelf(page).used == Use::Idle)
     }
 
     pub(super) fn alloc_page_gen(&mut self) -> u64 {
@@ -272,7 +287,9 @@ impl Atlas {
         self.missed_this_frame = false;
         self.begin_outline_frame(pin_outlines);
         let total = self.page_count();
-        let total_live: u64 = (0..total).map(|p| self.shelf(p).live_texels as u64).sum();
+        let total_live: u64 = (0..total)
+            .map(|p| u64::from(self.shelf(p).live_texels))
+            .sum();
         let half_page = (ATLAS_SIZE * ATLAS_SIZE / 2) as u64;
         let needed = ((total_live / half_page) as usize + MAX_STEADY_PAGES)
             .clamp(MAX_STEADY_PAGES, MAX_OVERFLOW_PAGES);

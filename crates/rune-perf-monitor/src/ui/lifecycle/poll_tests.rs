@@ -4,7 +4,7 @@ use crate::ui::{IdleTimer, PanelLifecycle, PerfPanelState, PerfProcessFeed};
 use crate::{MemorySample, Usage};
 
 #[test]
-fn quiet_samples_accumulate_until_app_window_or_rest_activity() {
+fn quiet_panel_defers_shared_feed_updates_until_app_window_or_rest_activity() {
     for resume in ["app", "window", "rest"] {
         let base = rune::time::now();
         let at = |ms| base + Duration::from_millis(ms);
@@ -45,12 +45,15 @@ fn quiet_samples_accumulate_until_app_window_or_rest_activity() {
         ));
         draw(2505, 2); // consume the settle frame's self-draw suppression
         let rev = panel.pub_rev();
-        for sec in 3..=14 {
+        // Simulate another window advancing the shared feed. The settled panel
+        // has no timer: it only sees samples when its host happens to poll.
+        for sec in 3..=5 {
             assert!(feed.push_sample(sample(sec * 1000)));
             let poll = panel.poll_with_clock(&mut feed, at(sec * 1000), sec as f64, false);
             assert!(!poll.changed && poll.wake_at.is_none());
         }
-        assert_eq!(feed.history().samples().count(), 13);
+        // No host polls for nine seconds. No samples should be synthesized on resume.
+        assert_eq!(feed.history().samples().count(), 4);
         assert_eq!(panel.pub_rev(), rev);
         assert_eq!(panel.snapshot().unwrap().process.samples.len(), 1);
 
@@ -63,6 +66,7 @@ fn quiet_samples_accumulate_until_app_window_or_rest_activity() {
         assert!(poll.changed, "{resume} must flush pending history");
         let snap = panel.snapshot().unwrap();
         assert_eq!(snap.process.revision, feed.revision());
-        assert_eq!(snap.process.samples.len(), 13);
+        assert_eq!(snap.process.samples.len(), 4);
+        assert_eq!(snap.process.latest().unwrap().heap_live_bytes, Some(5000));
     }
 }

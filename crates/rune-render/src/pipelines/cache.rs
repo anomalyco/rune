@@ -181,6 +181,23 @@ impl ShaderCachePurge {
     }
 }
 
+/// DX12 writes shader blobs *during* create_render_pipeline, before the caller
+/// can publish its pipeline. Share the build gate until the cooldown is reset.
+#[inline]
+pub(crate) fn create_render_pipeline(
+    device: &wgpu::Device,
+    desc: &wgpu::RenderPipelineDescriptor<'_>,
+) -> wgpu::RenderPipeline {
+    #[cfg(target_os = "windows")]
+    if let Some(cache) = for_device(device) {
+        let _build = cache.shader_builds.read().unwrap_or_else(|e| e.into_inner());
+        let pipeline = device.create_render_pipeline(desc);
+        cache.write(Store::note_compiled);
+        return pipeline;
+    }
+    device.create_render_pipeline(desc)
+}
+
 /// Includes pipelines compiled outside the built-in families, e.g. layer effects.
 pub fn note_pipeline_compiled(device: &wgpu::Device) {
     disk::note_pipeline_compiled(device);
@@ -352,6 +369,8 @@ pub struct DevicePipelineCache {
     owners: AtomicUsize,
     evicted: AtomicBool,
     store: Mutex<Store>,
+    #[cfg(target_os = "windows")]
+    shader_builds: std::sync::RwLock<()>,
     pinned_coordinator: Arc<crate::variant::coord::PinnedCoordinator<Vec<Option<wgpu::RenderPipeline>>>>,
     #[cfg(any(target_os = "android", target_os = "linux"))]
     save_coordinator: std::sync::OnceLock<Arc<super::vulkan_cache::SaveCoordinator>>,
@@ -398,6 +417,8 @@ impl DevicePipelineCache {
                 owners: AtomicUsize::new(1),
                 evicted: AtomicBool::new(id.is_none()),
                 store: Mutex::new(Store::default()),
+                #[cfg(target_os = "windows")]
+                shader_builds: std::sync::RwLock::new(()),
                 pinned_coordinator,
                 #[cfg(any(target_os = "android", target_os = "linux"))]
                 save_coordinator: std::sync::OnceLock::new(),
@@ -532,8 +553,12 @@ impl DevicePipelineCache {
         self.purge_shader_modules(ShaderEvent::Release);
     }
 
-    pub(crate) fn trim_shader_modules(&self, now: Instant) -> ShaderEffect {
-        self.purge_shader_modules(ShaderEvent::ActiveTrim(now))
+    pub(crate) fn trim_shader_modules(&self, now: Instant, apply: impl FnOnce(ShaderEffect)) {
+        // Try once, never wait on a worker. Hold the gate across both the cooldown
+        // decision and the HAL clear, but release the Store lock before dropping handles.
+        #[cfg(target_os = "windows")]
+        let Ok(_exclusive) = self.shader_builds.try_write() else { return };
+        apply(self.purge_shader_modules(ShaderEvent::ActiveTrim(now)));
     }
 
     fn purge_shader_modules(&self, event: ShaderEvent) -> ShaderEffect {

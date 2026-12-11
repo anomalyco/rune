@@ -26,7 +26,6 @@ fn repeated_masks_do_not_keep_an_overflow_page_alive() {
     for _ in 0..4600 {
         atlas.touch_mask(small);
     }
-    atlas.touch(0, 4600 * small.texels()); // replay of a page-only cached run
     assert_eq!(atlas.shelf(0).live_texels, small.texels());
     assert!(atlas.shelf(0).used == Use::ThisFrame);
     atlas.begin_frame(0);
@@ -62,21 +61,63 @@ fn equal_size_slots_count_separately_and_only_live_evictions_reduce_area() {
 }
 
 #[test]
-fn only_overflow_and_idle_secondary_pages_are_evictable() {
+fn dense_quad_replay_keeps_three_pages_without_counting_duplicates_past_capacity() {
+    let mut ts = TextSystem::default();
+    let side = 1500;
+    for id in 1..=3 {
+        reserve(&mut ts.atlas, id, side);
+    }
+    let resets = ts.atlas.resets();
+    for _ in 0..6 {
+        ts.begin_frame();
+        assert_eq!(ts.atlas.page_count(), 3);
+        assert_eq!(ts.atlas.resets(), resets);
+        for page in 0..3 {
+            // Cached text, grids and retained paint replay page totals without slot IDs.
+            ts.touch_quad(page, side * side);
+            ts.touch_quad(page, side * side);
+            assert_eq!(ts.atlas.shelf(usize::from(page)).live_texels, side * side);
+        }
+    }
+    ts.begin_frame();
+    ts.begin_frame();
+    assert_eq!(ts.atlas.page_count(), MAX_STEADY_PAGES);
+}
+
+#[test]
+fn replayed_instances_on_a_sparse_page_cannot_inflate_its_budget() {
+    let mut atlas = Atlas::new();
+    let glyph = reserve(&mut atlas, 1, 24);
+    atlas.begin_frame(0);
+    atlas.touch(0, u32::MAX);
+    atlas.touch(0, glyph.texels());
+    atlas.touch_mask(glyph);
+    assert_eq!(atlas.shelf(0).live_texels, glyph.texels());
+}
+
+#[test]
+fn only_idle_unpinned_secondary_pages_are_evictable() {
     let mut atlas = Atlas::new();
     for id in 1..=3 {
         reserve(&mut atlas, id, 1500);
     }
-    assert!(!Atlas::gpu_page_evictable(None, 1));
-    assert!(Atlas::gpu_page_evictable(None, 2));
-    assert!(Atlas::gpu_page_evictable(Some(&atlas), 2));
+    assert!(!atlas.gpu_page_evictable(2)); // active overflow
     atlas.begin_frame(0);
-    assert!(!Atlas::gpu_page_evictable(Some(&atlas), 1)); // last frame
+    assert!(!atlas.gpu_page_evictable(1)); // last frame
+    atlas.touch(0, 1500 * 1500);
     atlas.begin_frame(0);
-    assert!(!Atlas::gpu_page_evictable(Some(&atlas), 0));
-    assert!(Atlas::gpu_page_evictable(Some(&atlas), 1));
-    atlas.begin_frame(1 << 1);
-    assert!(!Atlas::gpu_page_evictable(Some(&atlas), 1));
+    assert!(atlas.gpu_page_evictable(1));
+    assert!(atlas.gpu_page_evictable(2));
+    atlas.touch(2, 1500 * 1500);
+    assert!(!atlas.gpu_page_evictable(2));
+    atlas.begin_frame_with_pins(1 << 2, false);
+    assert!(!atlas.gpu_page_evictable(2));
+    atlas.begin_frame_with_pins(1 << 2, false);
+    assert!(!atlas.gpu_page_evictable(2)); // pinned without a draw
+    assert!(!atlas.gpu_page_evictable(0));
+    atlas.begin_frame(0);
+    assert_eq!(atlas.page_count(), MAX_STEADY_PAGES);
+    assert!(atlas.gpu_page_evictable(2)); // stale GPU page
 }
 
 #[test]

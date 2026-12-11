@@ -330,7 +330,7 @@ impl Renderer {
                     .saturating_mul(u64::from(tex.width()))
                     .min(alloc)
             });
-            if used == 0 || Atlas::gpu_page_evictable(atlas, page_idx) {
+            if atlas.is_some_and(|a| a.gpu_page_evictable(page_idx)) {
                 gpu.add_evictable(alloc, used, 1);
             } else {
                 gpu.add_pinned(alloc, used, 1);

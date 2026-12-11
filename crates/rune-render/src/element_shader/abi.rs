@@ -69,8 +69,7 @@ impl ShaderSpec {
 impl PartialEq for ShaderSpec {
     fn eq(&self, other: &Self) -> bool {
         self.hash == other.hash
-            && (std::sync::Arc::ptr_eq(&self.entry_point, &other.entry_point)
-                || self.entry_point == other.entry_point)
+            && (std::sync::Arc::ptr_eq(&self.entry_point, &other.entry_point) || self.entry_point == other.entry_point)
             && (std::sync::Arc::ptr_eq(&self.source, &other.source) || self.source == other.source)
     }
 }
@@ -570,12 +569,7 @@ impl ElementShaderDraw {
         self.uniform_block_with_bound(layer_rect, srgb_blend, (1u8 << MAX_SHADER_TEXTURES) - 1)
     }
 
-    pub fn uniform_block_with_bound(
-        &self,
-        layer_rect: [f32; 4],
-        srgb_blend: bool,
-        bound_mask: u8,
-    ) -> UniformBlock {
+    pub fn uniform_block_with_bound(&self, layer_rect: [f32; 4], srgb_blend: bool, bound_mask: u8) -> UniformBlock {
         let tex = std::array::from_fn(|i| {
             let slot = self.textures[i];
             if slot.page.is_some() && (bound_mask & (1u8 << i)) != 0 {
@@ -593,10 +587,7 @@ impl ElementShaderDraw {
         UniformBlock {
             size: self.logical_size,
             pixel_size: [self.element_rect[2].max(1.0), self.element_rect[3].max(1.0)],
-            layer_offset: [
-                layer_rect[0] - self.element_rect[0],
-                layer_rect[1] - self.element_rect[1],
-            ],
+            layer_offset: [layer_rect[0] - self.element_rect[0], layer_rect[1] - self.element_rect[1]],
             layer_size: [layer_rect[2].max(1.0), layer_rect[3].max(1.0)],
             scale: self.scale,
             time: self.time,
@@ -623,8 +614,12 @@ fn hash_draw_state(
     use std::hash::Hasher;
     let mut h = rune_motion::Fx::default();
     h.write_u64(spec_hash);
-    for v in logical_size { h.write_u32(v.to_bits()); }
-    for v in element_rect { h.write_u32(v.to_bits()); }
+    for v in logical_size {
+        h.write_u32(v.to_bits());
+    }
+    for v in element_rect {
+        h.write_u32(v.to_bits());
+    }
     h.write_u32(scale.to_bits());
     h.write_u32(time.to_bits());
     h.write_u32(param_count);
@@ -638,9 +633,15 @@ fn hash_draw_state(
     for t in textures {
         h.write_u32(t.page.unwrap_or(u32::MAX));
         if t.page.is_some() {
-            for v in t.atlas_uv { h.write_u32(v.to_bits()); }
-            for v in t.place_rect { h.write_u32(v.to_bits()); }
-            for v in t.size { h.write_u32(v.to_bits()); }
+            for v in t.atlas_uv {
+                h.write_u32(v.to_bits());
+            }
+            for v in t.place_rect {
+                h.write_u32(v.to_bits());
+            }
+            for v in t.size {
+                h.write_u32(v.to_bits());
+            }
             h.write_u32(t.flags);
             h.write_u64(t.content_tag.0);
             h.write_u64(t.content_tag.1);
@@ -711,12 +712,7 @@ pub fn build_base(device: &wgpu::Device) -> super::super::pipelines::cache::Elem
         view_formats: &[],
     });
     let empty_view = empty_texture.create_view(&Default::default());
-    super::super::pipelines::cache::ElementShaderBase {
-        bind_layout,
-        pipeline_layout,
-        sampler,
-        empty_view,
-    }
+    super::super::pipelines::cache::ElementShaderBase { bind_layout, pipeline_layout, sampler, empty_view }
 }
 
 pub fn build_pipeline(
@@ -735,31 +731,34 @@ pub fn build_pipeline(
             source: wgpu::ShaderSource::Wgsl(full.into()),
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("element shader"),
-            layout: Some(pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("rune_vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[],
+        crate::pipelines::cache::create_render_pipeline(
+            device,
+            &wgpu::RenderPipelineDescriptor {
+                label: Some("element shader"),
+                layout: Some(pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("rune_vs_main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some(spec.entry_point()),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: pipeline_cache.as_deref(),
             },
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some(spec.entry_point()),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        })
+        )
     });
     super::super::pipelines::cache::note_pipeline_compiled(device);
     pipeline

@@ -85,9 +85,10 @@ pub(super) fn poll_visible(
         || control_dirty
         || trigger_fired
         || ceil_rose;
-    // The feed already ingested this sample. Keep its revision pending until real
-    // activity returns; a self-only draw every second would keep postponing on_rest.
-    // Controls, rest and capture changes still flush on the next poll.
+    // poll_displayed ingests completed samples and requests new ones on host polls.
+    // The 1 Hz limit is a ceiling, not a timer: a sleeping host takes no new samples.
+    // Keep revisions from other windows or incidental polls pending without a redraw
+    // or wake. Activity, rest and controls flush them on the next poll.
     let quiet = *timer == IdleTimer::Quiet;
     if quiet && !has_new_win && !app_changed && !immediate && !activity_dirty {
         return;

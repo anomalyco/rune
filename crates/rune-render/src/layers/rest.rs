@@ -643,7 +643,7 @@ impl Renderer {
         self.uploads.trim_oversized();
         let now = rune_core::time::now();
         if let Some(cache) = self.shader_cache_for_trim() {
-            self.apply_shader_purge(cache.trim_shader_modules(now));
+            cache.trim_shader_modules(now, |effect| self.apply_shader_purge(effect));
         }
         let demoted = self.uploads.trim_unused_shadow(now);
         #[cfg(not(target_arch = "wasm32"))]

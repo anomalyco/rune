@@ -139,7 +139,7 @@ pub(super) fn trim_slots<S: std::hash::BuildHasher>(
 pub(super) fn touch_entry_slots(atlas: &mut Atlas, slots: &[Option<(AtlasGlyph, u64)>; 2]) {
     for &(slot, epoch) in slots.iter().flatten() {
         if atlas.page_gen(u16::from(slot.page)) == epoch {
-            atlas.touch(u16::from(slot.page), slot.texels());
+            atlas.touch_mask(slot);
         }
     }
 }

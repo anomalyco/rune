@@ -68,11 +68,7 @@ pub use passes::*;
 /// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
 pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
 
-#[cfg(all(
-    not(target_vendor = "apple"),
-    not(target_arch = "wasm32"),
-    not(target_os = "windows")
-))]
+#[cfg(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows")))]
 mod vulkan_ir {
     use super::IrReleaser;
 
@@ -98,11 +94,7 @@ mod vulkan_ir {
     }
 }
 
-#[cfg(not(all(
-    not(target_vendor = "apple"),
-    not(target_arch = "wasm32"),
-    not(target_os = "windows")
-)))]
+#[cfg(not(all(not(target_vendor = "apple"), not(target_arch = "wasm32"), not(target_os = "windows"))))]
 mod vulkan_ir {
     use super::IrReleaser;
 
@@ -166,14 +158,8 @@ impl<T: SealedIrFreeOutput, const N: usize> SealedIrFreeOutput for [T; N] {}
 impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> private::Sealed for (A, B) {}
 impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput> SealedIrFreeOutput for (A, B) {}
 
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> private::Sealed
-    for (A, B, C)
-{
-}
-impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> SealedIrFreeOutput
-    for (A, B, C)
-{
-}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> private::Sealed for (A, B, C) {}
+impl<A: SealedIrFreeOutput, B: SealedIrFreeOutput, C: SealedIrFreeOutput> SealedIrFreeOutput for (A, B, C) {}
 
 /// Runs a one-shot WGSL shader + pipeline build and immediately releases any captured Vulkan
 /// `NagaShader` IR once `f` returns. The [`SealedIrFreeOutput`] bound prevents returning a raw
@@ -212,30 +198,33 @@ pub(crate) fn create_render_pipeline_pair(
     fragment: &TrackedShader,
     spec: &RenderPipelineSpec<'_>,
 ) -> wgpu::RenderPipeline {
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: spec.label,
-        layout: spec.layout,
-        vertex: wgpu::VertexState {
-            module: &vertex.module,
-            entry_point: spec.vertex_entry,
-            compilation_options: Default::default(),
-            buffers: spec.vertex_buffers,
-        },
-        primitive: spec.primitive,
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &fragment.module,
-            entry_point: spec.fragment_entry,
-            compilation_options: wgpu::PipelineCompilationOptions {
-                constants: spec.fragment_constants,
-                ..Default::default()
+    crate::pipelines::cache::create_render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: spec.label,
+            layout: spec.layout,
+            vertex: wgpu::VertexState {
+                module: &vertex.module,
+                entry_point: spec.vertex_entry,
+                compilation_options: Default::default(),
+                buffers: spec.vertex_buffers,
             },
-            targets: spec.targets,
-        }),
-        multiview_mask: None,
-        cache: spec.cache,
-    })
+            primitive: spec.primitive,
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &fragment.module,
+                entry_point: spec.fragment_entry,
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    constants: spec.fragment_constants,
+                    ..Default::default()
+                },
+                targets: spec.targets,
+            }),
+            multiview_mask: None,
+            cache: spec.cache,
+        },
+    )
 }
 
 /// Single `wgpu::ShaderModule` paired with an optional Vulkan Naga IR release guard.
@@ -280,10 +269,7 @@ impl TrackedShader {
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
-    pub(crate) fn with_test_guard(
-        module: wgpu::ShaderModule,
-        ir_guard: Option<std::sync::Arc<ShaderIrGuard>>,
-    ) -> Self {
+    pub(crate) fn with_test_guard(module: wgpu::ShaderModule, ir_guard: Option<std::sync::Arc<ShaderIrGuard>>) -> Self {
         Self { module, ir_guard }
     }
 
@@ -379,8 +365,10 @@ impl Layout<true> {
 #[cfg(target_os = "windows")]
 #[allow(dead_code)]
 impl Layout<false> {
-    #[deprecated(note = "the precompiled DX12 uber shader was compiled for another pipeline layout, so it isn't used: \
-        run `cargo run -p rune --example regen_dxbc` on Windows")]
+    #[deprecated(
+        note = "the precompiled DX12 uber shader was compiled for another pipeline layout, so it isn't used: \
+        run `cargo run -p rune --example regen_dxbc` on Windows"
+    )]
     const fn check() {}
 }
 
@@ -409,11 +397,22 @@ pub fn pinned_spec_index(slot: usize) -> Option<usize> {
 /// gives now (`pinned_fresh`). Keyed by runtime slot (never raw kind discriminant). A cold or stale
 /// fragment isn't used: the general shader draws that kind.
 #[cfg(target_os = "windows")]
-pub fn uber_pinned_slot<T>(device: &wgpu::Device, slot: usize, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
+pub fn uber_pinned_slot<T>(
+    device: &wgpu::Device,
+    slot: usize,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
     let at = pinned_spec_index(slot)?;
     let spec = super::variant::DXBC_PINNED[at];
     let fragment = Some(FRAGMENT_PINNED[at]).filter(|f| !f.is_empty())?;
-    load(device, (VERTEX, fragment), "pinned uber", || uber_fresh() && pinned_fresh(at, spec), "the general shader draws that kind", make_pipeline)
+    load(
+        device,
+        (VERTEX, fragment),
+        "pinned uber",
+        || uber_fresh() && pinned_fresh(at, spec),
+        "the general shader draws that kind",
+        make_pipeline,
+    )
 }
 
 /// Pure freshness predicate for pinned fragment slot `at`: requires a non-empty fragment hash,
@@ -433,10 +432,7 @@ pub const fn pinned_fresh_at(
     if at >= wgsl_now.len() || at >= fs_now.len() || at >= wgsl_rec.len() || at >= fs_rec.len() {
         return false;
     }
-    !fs_now[at].is_empty()
-        && same(wgsl_now[at], wgsl_rec[at])
-        && same(fs_now[at], fs_rec[at])
-        && same(vs_now, vs_rec)
+    !fs_now[at].is_empty() && same(wgsl_now[at], wgsl_rec[at]) && same(fs_now[at], fs_rec[at]) && same(vs_now, vs_rec)
 }
 
 /// Whether each pinned fragment (`DXBC_PINNED` order) is the one `regen_dxbc` compiled from this build's WGSL beside
@@ -491,7 +487,9 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
         };
         if first {
             let tag = spec.tag;
-            let msg = format!("the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            let msg = format!(
+                "the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows"
+            );
             eprintln!("rune: {msg}");
             emit_precompiled_fallback(&msg);
         }
@@ -499,8 +497,14 @@ fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
     PINNED_FRESH[at]
 }
 #[cfg(target_os = "windows")]
-pub(super) fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8], &'static [u8]), what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
+pub(super) fn load<T>(
+    device: &wgpu::Device,
+    (vertex, fragment): (&'static [u8], &'static [u8]),
+    what: &str,
+    fresh: impl FnOnce() -> bool,
+    otherwise: &str,
+    make_pipeline: impl FnOnce(&Shaders) -> T,
+) -> Option<(Shaders, T)> {
     load_modules(device, &[(vertex, "vs"), (fragment, "fs")], what, fresh, otherwise, |modules| {
         let shaders = Shaders {
             vertex: TrackedShader::untracked(modules[0].clone()),
@@ -516,19 +520,33 @@ pub(super) fn load<T>(device: &wgpu::Device, (vertex, fragment): (&'static [u8],
 /// build's; `None` (so the caller does `otherwise`, which a refusal names) when not, or when the driver refuses it.
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
-pub(super) fn load_modules<T>(device: &wgpu::Device, blobs: &[(&'static [u8], &'static str)], what: &str, fresh: impl FnOnce() -> bool, otherwise: &str,
-    make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T) -> Option<T> {
-    if device.adapter_info().backend != wgpu::Backend::Dx12 || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS) || !enabled() {
+pub(super) fn load_modules<T>(
+    device: &wgpu::Device,
+    blobs: &[(&'static [u8], &'static str)],
+    what: &str,
+    fresh: impl FnOnce() -> bool,
+    otherwise: &str,
+    make_pipelines: impl FnOnce(&[wgpu::ShaderModule]) -> T,
+) -> Option<T> {
+    if device.adapter_info().backend != wgpu::Backend::Dx12
+        || !device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS)
+        || !enabled()
+    {
         return None;
     }
-    if !fresh() { return None; }
+    if !fresh() {
+        return None;
+    }
     let module = |blob: &'static [u8], entry: &'static str| {
         // SAFETY: the bytecode is FXC's compile of the HLSL wgpu generates for this pass's WGSL with
         // its layout (regen_dxbc; `fresh` checked it's that WGSL), so it binds what the layout declares.
         unsafe {
             device.create_shader_module_passthrough(wgpu::ShaderModuleDescriptorPassthrough {
                 label: Some(what),
-                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint { name: entry.into(), workgroup_size: (0, 0, 0) }]),
+                entry_points: std::borrow::Cow::Owned(vec![wgpu::PassthroughShaderEntryPoint {
+                    name: entry.into(),
+                    workgroup_size: (0, 0, 0),
+                }]),
                 dxil: Some(std::borrow::Cow::Borrowed(blob)),
                 ..Default::default()
             })
@@ -559,7 +577,9 @@ pub fn checked<T>(device: &wgpu::Device, what: &str, otherwise: &str, make: impl
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 #[cfg(target_os = "windows")]
 fn uber_fresh() -> bool {
-    if !WGSL_MATCHES || !ABI_MATCHES { stale(); }
+    if !WGSL_MATCHES || !ABI_MATCHES {
+        stale();
+    }
     WGSL_MATCHES && ABI_MATCHES
 }
 
@@ -613,7 +633,9 @@ pub(crate) fn forced_override() -> Option<bool> {
 pub fn with_dxbc_enabled<R>(enabled: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(Option<bool>);
     impl Drop for Restore {
-        fn drop(&mut self) { FORCE.with(|c| c.set(self.0)); }
+        fn drop(&mut self) {
+            FORCE.with(|c| c.set(self.0));
+        }
     }
     let _restore = Restore(FORCE.with(|c| c.replace(Some(enabled))));
     f()
