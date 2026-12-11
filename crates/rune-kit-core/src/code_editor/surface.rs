@@ -2,7 +2,7 @@ use std::panic::Location;
 
 use rune::{Color, LineFill, SelectionStyle, Span, TextStyle};
 
-use super::fold::FoldToggleFn;
+use super::fold::{FoldLabelsFn, FoldToggleFn};
 use super::gutter::resolve_gutter_width_with_folds;
 use super::highlight::{HighlightSource, resolve_spans};
 use super::{CodeLayoutHandle, FoldRange};
@@ -39,6 +39,7 @@ pub(crate) struct CodeSurfaceOpts {
     pub(crate) selection_style: Option<SelectionStyle>,
     pub(crate) folds: Vec<FoldRange>,
     pub(crate) on_fold_toggle: Option<FoldToggleFn>,
+    pub(crate) fold_labels: Option<FoldLabelsFn>,
     pub(crate) layout_handle: Option<CodeLayoutHandle>,
 }
 
@@ -65,6 +66,7 @@ impl CodeSurfaceOpts {
             selection_style: None,
             folds: Vec::new(),
             on_fold_toggle: None,
+            fold_labels: None,
             layout_handle: None,
         }
     }
@@ -167,7 +169,7 @@ impl CodeSurfaceOpts {
     }
 }
 
-/// Generates the 32 shared surface builder methods on [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
+/// Generates the 33 shared surface builder methods on [`CodeEditor`](super::CodeEditor) and [`CodeView`](super::CodeView).
 macro_rules! impl_code_surface_builders {
     () => {
         /// Sets the language name or alias for syntax highlighting (e.g. `"rust"`, `"sql"`, `"ts"`).
@@ -385,6 +387,19 @@ macro_rules! impl_code_surface_builders {
         /// pressed.
         pub fn on_fold_toggle<S: 'static>(mut self, f: impl Fn(&mut S, usize, &mut rune::Tx) + 'static) -> Self {
             self.surface.on_fold_toggle = Some(crate::code_editor::fold::erase_fold_toggle(f));
+            self
+        }
+
+        /// Customizes accessible labels for gutter fold disclosure buttons.
+        ///
+        /// Returning `None` or a blank string falls back to [`rune::labels::label`]
+        /// ([`rune::Label::ExpandFold`] / [`rune::Label::CollapseFold`]) and then English
+        /// (`"Expand fold at line {line}"` / `"Collapse fold at line {line}"`).
+        pub fn fold_labels(
+            mut self,
+            f: impl Fn(crate::code_editor::FoldLabel) -> Option<String> + 'static,
+        ) -> Self {
+            self.surface.fold_labels = Some(std::rc::Rc::new(f));
             self
         }
 

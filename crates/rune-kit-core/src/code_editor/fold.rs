@@ -4,26 +4,14 @@
 //! [`CodeView`](super::CodeView), [`CodeEditor`](super::CodeEditor), and
 //! [`LineNumberGutter`](super::LineNumberGutter).
 
+mod controls;
+
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::ops::Range;
-use std::rc::Rc;
 
-use rune::{Cursor, El, StateAccess, TextStyle, Tx, TxHandler, el, icon};
-
-use crate::Kit;
-
-/// Width in points reserved on the right edge of the line-number gutter for fold disclosure
-/// controls whenever at least one valid [`FoldRange`] is supplied without an explicit
-/// `gutter_width` override.
-///
-/// Chunked virtualized views that share one explicit `gutter_width` across chunks can add this
-/// constant to [`gutter_width_for_lines`](super::gutter_width_for_lines) or
-/// [`gutter_width_for_digits`](super::gutter_width_for_digits).
-pub const FOLD_LANE_WIDTH: f32 = 16.0;
-
-/// Type-erased callback invoked with the 0-based source `start_line` of a toggled fold header.
-pub(super) type FoldToggleFn = Rc<dyn Fn(StateAccess<'_>, usize, &mut Tx)>;
+pub use self::controls::{FOLD_LANE_WIDTH, FoldLabel};
+pub(super) use self::controls::{FoldLabelsFn, FoldMarker, FoldToggleFn, build_fold_controls, erase_fold_toggle};
 
 /// Computes 0-based starting byte offsets for each logical line in `source` (splitting on `'\n'`).
 ///
@@ -701,64 +689,4 @@ pub fn map_display_to_source_byte(concealed: &[Range<usize>], display_byte: usiz
         hidden += c.end - c.start;
     }
     display_byte.saturating_add(hidden).min(source_len)
-}
-
-/// One visible fold header positioned in the line-number gutter.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct FoldMarker {
-    pub(super) start_line: usize,
-    pub(super) line_number: usize,
-    pub(super) collapsed: bool,
-    pub(super) y: f32,
-}
-
-/// Builds accessible pinned fold disclosure controls aligned to each visible fold header's
-/// settled visual row `y` coordinate.
-pub(super) fn build_fold_controls(
-    k: &Kit,
-    markers: &[FoldMarker],
-    style: TextStyle,
-    pad_y: f32,
-    on_toggle: Option<&FoldToggleFn>,
-    disabled: bool,
-) -> Vec<El> {
-    let line_px = style.line_px();
-    let glyph_size = (style.size * 0.65).clamp(8.0, 12.0);
-    let mut out = Vec::with_capacity(markers.len());
-    for &m in markers {
-        let (glyph, tint, verb) = if m.collapsed {
-            (k.glyph.triangle_right, k.c.text_base, "Expand")
-        } else {
-            (k.glyph.triangle_down, k.c.icon_weaker, "Collapse")
-        };
-        let mut btn = el()
-            .key(format!("fold-{}", m.start_line))
-            .role("button")
-            .label(format!("{verb} fold at line {}", m.line_number))
-            .expanded(!m.collapsed)
-            .pin(None, Some(pad_y + m.y), Some(4.0), None)
-            .size(FOLD_LANE_WIDTH, line_px)
-            .center()
-            .radius(k.radius_xs().min(2.0))
-            .child(icon(glyph, glyph_size).color(tint));
-        if !disabled && let Some(cb) = on_toggle {
-            let cb = cb.clone();
-            let start_line = m.start_line;
-            btn = btn
-                .cursor(Cursor::Pointer)
-                .hover_fill(k.c.hover)
-                .on_press(TxHandler::from_erased(move |s, tx| cb(s, start_line, tx)));
-        }
-        out.push(btn);
-    }
-    out
-}
-
-/// Wraps a typed fold toggle handler into a type-erased [`FoldToggleFn`].
-pub(super) fn erase_fold_toggle<S: 'static>(f: impl Fn(&mut S, usize, &mut Tx) + 'static) -> FoldToggleFn {
-    Rc::new(move |s: StateAccess<'_>, line, tx| {
-        if let Some(state) = s.cast::<S>() {
-            f(state, line, tx);
-        }
-    })
 }

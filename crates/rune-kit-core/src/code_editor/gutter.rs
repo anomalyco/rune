@@ -20,7 +20,7 @@ pub(super) use self::plan::{GutterOptions, GutterPlan};
 pub(super) use self::wrap_rows::visual_rows_per_logical_line;
 use self::wrap_rows::{WRAP_ROWS_BUDGET, WrapRowsBucket};
 use super::fold::{
-    FOLD_LANE_WIDTH, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
+    FOLD_LANE_WIDTH, FoldLabel, FoldLabelsFn, FoldMap, FoldRange, FoldToggleFn, build_fold_controls, erase_fold_toggle,
 };
 use crate::Kit;
 use crate::budget::Budget;
@@ -165,6 +165,7 @@ pub(super) fn build_gutter(
     min_inner_h: f32,
     active_bg: Option<Color>,
     on_fold_toggle: Option<&FoldToggleFn>,
+    fold_labels: Option<&FoldLabelsFn>,
     disabled: bool,
 ) -> El {
     let mut numbers = text(plan.gutter_text.clone())
@@ -222,7 +223,7 @@ pub(super) fn build_gutter(
 
     gutter = gutter.child(numbers);
     if !plan.fold_markers.is_empty() {
-        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, disabled) {
+        for btn in build_fold_controls(k, &plan.fold_markers, style, pad_y, on_fold_toggle, fold_labels, disabled) {
             gutter = gutter.child(btn);
         }
     }
@@ -259,6 +260,7 @@ pub struct LineNumberGutter<'a> {
     min_inner_height: f32,
     folds: Vec<FoldRange>,
     on_fold_toggle: Option<FoldToggleFn>,
+    fold_labels: Option<FoldLabelsFn>,
 }
 
 impl<'a> LineNumberGutter<'a> {
@@ -278,6 +280,7 @@ impl<'a> LineNumberGutter<'a> {
             min_inner_height: 0.0,
             folds: Vec::new(),
             on_fold_toggle: None,
+            fold_labels: None,
         }
     }
 
@@ -364,6 +367,16 @@ impl<'a> LineNumberGutter<'a> {
         self
     }
 
+    /// Customizes accessible labels for gutter fold disclosure buttons.
+    ///
+    /// Returning `None` or a blank string falls back to [`rune::labels::label`]
+    /// ([`rune::Label::ExpandFold`] / [`rune::Label::CollapseFold`]) and then English
+    /// (`"Expand fold at line {line}"` / `"Collapse fold at line {line}"`).
+    pub fn fold_labels(mut self, f: impl Fn(FoldLabel) -> Option<String> + 'static) -> Self {
+        self.fold_labels = Some(Rc::new(f));
+        self
+    }
+
     /// Builds the gutter element using tokens from `k`.
     pub fn build(self, k: &Kit) -> El {
         let style = self.style.unwrap_or(k.ty.mono);
@@ -396,6 +409,16 @@ impl<'a> LineNumberGutter<'a> {
             byte_map.as_ref(),
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
-        build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg, self.on_fold_toggle.as_ref(), false)
+        build_gutter(
+            k,
+            &plan,
+            style,
+            self.pad_y,
+            self.min_inner_height,
+            active_bg,
+            self.on_fold_toggle.as_ref(),
+            self.fold_labels.as_ref(),
+            false,
+        )
     }
 }

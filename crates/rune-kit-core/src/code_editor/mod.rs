@@ -22,6 +22,8 @@ mod brackets;
 mod edit;
 mod fold;
 #[cfg(test)]
+mod fold_a11y_tests;
+#[cfg(test)]
 mod fold_anchor_tests;
 #[cfg(test)]
 mod fold_byte_map_tests;
@@ -56,8 +58,8 @@ pub use self::anchor::{
 pub use self::brackets::find_matching_bracket as match_bracket;
 pub use self::edit::{IndentStyle, auto_indent_enter, indent_selection, outdent_selection};
 pub use self::fold::{
-    FOLD_LANE_WIDTH, FoldByteMap, FoldMap, FoldRange, map_display_to_source_byte, map_source_to_display_byte,
-    source_line_starts, toggle_fold,
+    FOLD_LANE_WIDTH, FoldByteMap, FoldLabel, FoldMap, FoldRange, map_display_to_source_byte,
+    map_source_to_display_byte, source_line_starts, toggle_fold,
 };
 #[cfg(test)]
 pub(crate) use self::gutter::{GutterCaches, gutter_caches_slot};

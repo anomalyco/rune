@@ -402,6 +402,7 @@ pub(super) fn build_surface_content(k: &Kit, surface: &CodeSurfaceOpts, b: Surfa
             b.min_inner,
             b.active_bg,
             surface.on_fold_toggle.as_ref(),
+            surface.fold_labels.as_ref(),
             b.disabled,
         ));
     }
