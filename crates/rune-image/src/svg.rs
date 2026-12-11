@@ -17,6 +17,8 @@ mod color;
 mod css;
 #[cfg(feature = "svg")]
 mod depth;
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg"))))]
+pub(crate) mod header;
 pub(crate) mod sanitize;
 
 #[cfg(feature = "svg")]
@@ -492,7 +494,15 @@ pub(crate) fn svg_preflight_dimensions(
     imp::svg_preflight_dimensions(bytes, limits)
 }
 
-#[cfg(not(feature = "svg"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+pub(crate) fn svg_preflight_dimensions(
+    bytes: &[u8],
+    limits: crate::ImageLimits,
+) -> Result<(u32, u32), ImageError> {
+    header::probe_dimensions(bytes, limits)
+}
+
+#[cfg(all(not(feature = "svg"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 pub(crate) fn svg_preflight_dimensions(
     _: &[u8],
     _: crate::ImageLimits,

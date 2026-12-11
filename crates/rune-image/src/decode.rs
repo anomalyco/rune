@@ -200,13 +200,21 @@ fn decode_jobs() {
 
 /// Encoded bytes a web build hands to the browser's codecs. With the default `png` feature,
 /// PNG and ICNS decode in Rust (for exact alpha, APNG and ICC); without `png` on `wasm32`,
-/// every non-SVG format (including PNG and ICNS's embedded PNG) decodes in the browser.
+/// raster formats (including PNG and ICNS's embedded PNG) decode in the browser. Without `svg`
+/// on browser `wasm32`, SVG and SVGZ bytes also route to native browser `<img>` + Canvas 2D
+/// rasterization.
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"))), allow(dead_code))]
 pub(crate) fn browser_decodes(bytes: &[u8]) -> bool {
-    #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
-    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png")))]
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png", feature = "svg"))]
+    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png"), feature = "svg"))]
     { !is_svg(bytes) && !crate::ktx2::is_ktx2(bytes) }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "png", not(feature = "svg")))]
+    { !bytes.starts_with(b"\x89PNG\r\n\x1a\n") && !bytes.starts_with(b"icns") && !crate::ktx2::is_ktx2(bytes) }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "png"), not(feature = "svg")))]
+    { !crate::ktx2::is_ktx2(bytes) }
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -217,6 +225,17 @@ pub(crate) async fn decode_encoded_in_browser(
     allow_animation: bool,
     keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
+    #[cfg(not(feature = "svg"))]
+    if is_svg(bytes) {
+        return from_url::decode_svg_in_browser(
+            "image",
+            bytes,
+            max_raster_px.unwrap_or(0),
+            limits,
+            keep_going,
+        )
+        .await;
+    }
     let bytes = if bytes.starts_with(b"icns") {
         match icns_png_with_limits(bytes, limits) {
             Ok(b) => b,

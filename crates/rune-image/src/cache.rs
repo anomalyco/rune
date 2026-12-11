@@ -471,6 +471,12 @@ pub(crate) async fn decode_input_web(
                 .await
                 .map(|res| res.map_err(DecodeFailure::from))
         }
+        #[cfg(not(feature = "svg"))]
+        Input::Svg(bytes, px) => {
+            from_url::decode_svg_in_browser("svg", &bytes, px, ImageLimits::new(), alive)
+                .await
+                .map(|res| res.map_err(DecodeFailure::from))
+        }
         input => input.decode(alive),
     }
 }

@@ -52,7 +52,7 @@ impl BBox {
             && self.max_y > self.min_y
     }
 
-    pub(super) fn to_transform(self) -> Option<Transform> {
+    pub(in crate::icon) fn to_transform(self) -> Option<Transform> {
         self.is_non_empty()
             .then(|| Transform::new(self.max_x - self.min_x, 0.0, 0.0, self.max_y - self.min_y, self.min_x, self.min_y))
     }

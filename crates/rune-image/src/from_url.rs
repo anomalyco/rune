@@ -14,7 +14,7 @@ use crate::mips::mip_chain;
 use crate::mips::mip_chain_with_intrinsic;
 #[cfg(all(test, feature = "svg"))]
 use crate::svg::svg_rgba_with_size;
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "svg"))]
 use crate::svg::svg_rgba_with_size_and_limits;
 #[cfg(test)]
 use super::MAX_SIDE;
@@ -158,16 +158,15 @@ pub(super) fn land_scaled(url: &str, fetched: Fetched, px: u32, max_raster_px: O
     .map_err(|e| ImageError(format!("{url}: {e}")))
 }
 
-/// `land_scaled` on the browser's main thread, where frames draw too: the mips are built a
-/// slice at a time with a task between slices, so no slice holds a frame or input up for long.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-pub(super) async fn land_in_slices(
+async fn build_mips_in_slices(
     url: &str,
-    fetched: Fetched,
-    px: u32,
-    max_raster_px: Option<u32>,
+    w: u32,
+    h: u32,
+    intrinsic: Option<[f32; 2]>,
+    bytes: &[u8],
     limits: ImageLimits,
-    keep_going: impl Fn() -> bool,
+    keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     /// About a few milliseconds of mip work on a phone.
     const SLICE: usize = 1 << 15;
@@ -175,27 +174,8 @@ pub(super) async fn land_in_slices(
         return None;
     }
     let named = |e: ImageError| ImageError(format!("{url}: {e}"));
-    let (w, h, intrinsic, bytes) = match fetched {
-        Fetched::Rgba(w, h, bytes) => {
-            let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(named(e))),
-            };
-            (w, h, None, bytes)
-        }
-        Fetched::Svg(bytes) => {
-            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
-                Ok(v) => v,
-                Err(e) => return Some(Err(named(e))),
-            };
-            (w, h, Some(intrinsic), bytes)
-        }
-    };
-    if !keep_going() {
-        return None;
-    }
     if !limits.mips() {
-        let (mip0, _) = match super::mips::build_mip0(w, h, &bytes) {
+        let (mip0, _) = match super::mips::build_mip0(w, h, bytes) {
             Ok(v) => v,
             Err(e) => return Some(Err(named(e))),
         };
@@ -207,7 +187,7 @@ pub(super) async fn land_in_slices(
             gamut: crate::ColorGamut::Srgb,
         }));
     }
-    let mut steps = match super::mips::MipSteps::new(w, h, &bytes) {
+    let mut steps = match super::mips::MipSteps::new(w, h, bytes) {
         Ok(steps) => steps,
         Err(e) => return Some(Err(named(e))),
     };
@@ -220,6 +200,65 @@ pub(super) async fn land_in_slices(
     let mut decoded = steps.finish();
     decoded.intrinsic = intrinsic;
     Some(Ok(decoded))
+}
+
+/// Rasterizes SVG or SVGZ bytes natively through the browser's isolated `<img>` + Canvas 2D path
+/// and builds linear-light mips in main-thread slices when `rune-image`'s `svg` feature is off.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+pub(super) async fn decode_svg_in_browser(
+    label: &str,
+    bytes: &[u8],
+    px: u32,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !keep_going() {
+        return None;
+    }
+    let (w, h, intrinsic, rgba) = match crate::svg::header::rasterize_in_browser(label, bytes, px, limits).await {
+        Ok(v) => v,
+        Err(e) => return Some(Err(e)),
+    };
+    build_mips_in_slices(label, w, h, Some(intrinsic), &rgba, limits, keep_going).await
+}
+
+/// `land_scaled` on the browser's main thread, where frames draw too: the mips are built a
+/// slice at a time with a task between slices, so no slice holds a frame or input up for long.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) async fn land_in_slices(
+    url: &str,
+    fetched: Fetched,
+    px: u32,
+    max_raster_px: Option<u32>,
+    limits: ImageLimits,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<Decoded, ImageError>> {
+    if !keep_going() {
+        return None;
+    }
+    let (w, h, intrinsic, bytes) = match fetched {
+        Fetched::Rgba(w, h, bytes) => {
+            let (w, h, bytes) = match maybe_downsample_rgba(w, h, bytes, max_raster_px) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(ImageError(format!("{url}: {e}")))),
+            };
+            (w, h, None, bytes)
+        }
+        Fetched::Svg(bytes) => {
+            #[cfg(feature = "svg")]
+            let (w, h, intrinsic, bytes) = match svg_rgba_with_size_and_limits(&bytes, px, limits) {
+                Ok(v) => v,
+                Err(e) => return Some(Err(ImageError(format!("{url}: {e}")))),
+            };
+            #[cfg(not(feature = "svg"))]
+            let (w, h, intrinsic, bytes) = match crate::svg::header::rasterize_in_browser(url, &bytes, px, limits).await {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            (w, h, Some(intrinsic), bytes)
+        }
+    };
+    build_mips_in_slices(url, w, h, intrinsic, &bytes, limits, keep_going).await
 }
 
 /// Builds linear-light mips for straight-alpha `bytes` in main-thread slices, stopping early and
@@ -588,7 +627,7 @@ async fn decode_one_animated_frame(
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
+pub(crate) async fn js_await(url: &str, promise: js_sys::Promise) -> Result<wasm_bindgen::JsValue, ImageError> {
     use wasm_bindgen::JsCast;
     wasm_bindgen_futures::JsFuture::from(promise).await.map_err(|e| {
         let why = e.dyn_ref::<js_sys::Error>().map_or_else(|| format!("{e:?}"), |e| String::from(e.message()));

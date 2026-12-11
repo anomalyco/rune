@@ -25,7 +25,7 @@ mod from_url;
 mod gpu_only;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 mod gpu_only_tests;
-#[cfg(feature = "svg")]
+#[cfg(any(test, feature = "svg", all(target_arch = "wasm32", target_os = "unknown")))]
 mod gzip;
 #[cfg_attr(not(any(test, all(target_arch = "wasm32", target_os = "unknown"), feature = "svg")), allow(dead_code))]
 mod header;

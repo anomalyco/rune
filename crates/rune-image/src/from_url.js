@@ -265,8 +265,62 @@ export async function decodeImage(
     resizeWidth = 0,
     resizeHeight = 0,
 ) {
+    if (mime === 'image/svg+xml') {
+        const w = resizeWidth > 0 ? resizeWidth : maxRasterPx;
+        const h = resizeHeight > 0 ? resizeHeight : maxRasterPx;
+        return decodeSvg(bytes, w, h, maxSide);
+    }
     const blob = mime ? new Blob([bytes], { type: mime }) : new Blob([bytes]);
     const reply = await blobRgba(blob, maxSide, maxSourceSide, maxRasterPx, resizeWidth, resizeHeight);
+    await nextTask();
+    return reply;
+}
+
+// Rasterizes validated SVG bytes natively through an isolated browser `<img>` + offscreen 2D
+// canvas at `(targetWidth, targetHeight)`, returning `[width, height, rgba]` (straight-alpha sRGB
+// RGBA8). Loading through `<img>` enforces strict SVG-as-image isolation (zero script execution
+// and zero external subresource fetches) while rasterizing vectors natively at the requested DPI.
+export async function decodeSvg(bytes, targetWidth, targetHeight, maxSide) {
+    // Copy synchronously out of wasm linear memory before any `await`, since wasm memory growth
+    // or returning from the extern call invalidates the borrowed `Uint8Array` view.
+    const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+    if (!Number.isFinite(targetWidth) || !Number.isFinite(targetHeight) || targetWidth <= 0 || targetHeight <= 0) {
+        throw new Error('invalid SVG target dimensions');
+    }
+    const outW = Math.trunc(targetWidth);
+    const outH = Math.trunc(targetHeight);
+    if (outW > maxSide || outH > maxSide) {
+        throw new Error(`${outW}×${outH} is over ${maxSide} pixels a side`);
+    }
+    if (typeof globalThis.Image !== 'function') {
+        throw new Error('SVG Image decoding is unavailable in this environment');
+    }
+    const blob = new Blob([copy], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    let reply;
+    try {
+        const img = new globalThis.Image();
+        img.decoding = 'async';
+        try {
+            await new Promise((resolve, reject) => {
+                img.onload = () => resolve();
+                img.onerror = () => reject(new Error('SVG failed to decode'));
+                img.src = url;
+            });
+            const canvas = createCanvas(outW, outH);
+            const context = canvas.getContext('2d', { willReadFrequently: true });
+            if (!context) throw new Error('2d canvas context unavailable');
+            context.clearRect(0, 0, outW, outH);
+            context.drawImage(img, 0, 0, outW, outH);
+            const data = context.getImageData(0, 0, outW, outH).data;
+            reply = [outW, outH, new Uint8Array(data.buffer, data.byteOffset, data.byteLength)];
+        } finally {
+            img.onload = null;
+            img.onerror = null;
+        }
+    } finally {
+        URL.revokeObjectURL(url);
+    }
     await nextTask();
     return reply;
 }
