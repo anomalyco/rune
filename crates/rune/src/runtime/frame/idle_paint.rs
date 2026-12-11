@@ -103,13 +103,23 @@ impl RuntimeCore {
             && !self.edit.app_ime_composing()
             && !self.scroll.requests.has_keeps()
             && (!interaction_active || !self.pointer.hover_dirty)
-            && !self.pointer.captured()
+            && !self.pointer.hover_held()
+            && !self.pointer.any_button_down()
+            && !self.pointer_captured()
             && !self.pointer.hover_delays.waiting()
             && !self.tooltip_waiting()
+            && !self.pointer.help_wait_due(self.clock)
+            && !self.pointer.help_leaving()
             && !self.pointer.press_repeat_waiting()
             && !self.drag_ends_pending()
             && !self.pointer.autoscroll_armed()
             && !self.edit.selectable.edge.running()
+            && !self.scroll.drag_edge.running()
+            && self.pointer.app_drag.is_idle()
+            && !self.pointer.app_drag.has_hover()
+            && !self.dragging_files()
+            && self.pointer.drag_out_request.is_none()
+            && self.host.titlebar.action.is_none()
             && crate::app_drag::peek_global().is_none()
     }
 
@@ -161,15 +171,16 @@ impl RuntimeCore {
         }
         self.commit.defaults.marks.hash(&mut h);
         self.pointer.left().hash(&mut h);
-        if let Some((x, y)) = self.pointer.pos {
+        self.pointer.hover_held().hash(&mut h);
+        self.pointer.hover_hold_released().hash(&mut h);
+        if let Some((id, link)) = self.hovered_link() {
             h.write_u8(1);
-            h.write_u32(x.to_bits());
-            h.write_u32(y.to_bits());
+            h.write_u64(id.0);
+            link.hash(&mut h);
         } else {
             h.write_u8(0);
         }
-        self.pointer.hovered.hash(&mut h);
-        self.pointer.hover_within.hash(&mut h);
+        self.pointer.hash_help_paint_state(&mut h);
         self.edit.link_focus().hash(&mut h);
         matches!(self.edit.selectable.affinity, parley::Affinity::Upstream).hash(&mut h);
         if let Some(sel) = self.edit.selectable.phase.selection() {
@@ -290,15 +301,21 @@ impl RuntimeCore {
         let Some(prev) = self.paint.fast.idle_stamp else {
             return false;
         };
-        if !self.idle_paint_eligible() || self.text.has_pending_smoothing_change() {
+        if !self.idle_paint_eligible()
+            || self.text.has_pending_smoothing_change()
+            || self.help_changes()
+        {
             return false;
         }
         let all_images_current = self.images.all_shown_current();
         let dirty_active_shape = self.has_dirty_active_shape();
-        let idle_quiet = self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
-            && self.paint.fast.frame_quiet
-            && !dirty_active_shape
-            && all_images_current;
+        let idle_quiet = self.paint.fast.frame_quiet
+            && all_images_current
+            && ((self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Hold
+                && !dirty_active_shape)
+                || (self.paint.passive_shape_mode == crate::el::PassiveShapeMode::Live
+                    && self.pointer.moved_for_frame
+                    && !self.has_dirty_shape_for_mode()));
         let pixels_in_place = !all_images_current
             && self.paint.fast.frame_pixels_candidate
             && !self.has_dirty_shape_for_mode();
@@ -412,3 +429,6 @@ mod tests;
 #[cfg(test)]
 #[path = "pixels_fast_tests.rs"]
 mod pixels_fast_tests;
+#[cfg(test)]
+#[path = "idle_paint_hover_tests.rs"]
+mod hover_tests;

@@ -602,11 +602,12 @@ impl RuntimeCore {
         // What the commit or a `Tx::select_text` changed is heard next frame.
         let changes = self.selection_changes(app);
         self.frame.queue.extend(changes);
-        if self.needs_frame_interaction() {
-            self.update_interaction(None);
+        let interaction_changed = if self.needs_frame_interaction() {
+            self.update_interaction(None)
         } else {
             self.land_carried_interaction();
-        }
+            false
+        };
         #[cfg(test)]
         if let Some(publish) = tests::MID_FRAME.with(|hook| hook.borrow_mut().take()) { publish(); }
         // Poll and input can publish after the initial wake read without committing. When no
@@ -630,7 +631,7 @@ impl RuntimeCore {
         self.sync_app_drag_preview(app, self.commit.commits != commits0);
         let dt = if self.fit_frame_holds() { 0.0 } else { dt };
         let instant_scroll = tx.commit.snaps() || self.settled;
-        let frame_no_commit = !ran && !handler_ran && !pointer_hover && !drag_cancelled
+        let frame_no_commit = !ran && !handler_ran && !interaction_changed && !drag_cancelled
             && !ran_layout && !read_moved && !spell_marked
             && !live_animating && !live_size.relaid_out && !live_size.layout_reads_moved
             && !self.settled && self.commit.commits == commits0;
@@ -644,7 +645,7 @@ impl RuntimeCore {
             && !self.text.async_fallbacks_ready();
         let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
-        self.paint.fast.frame_quiet = false;
+        self.paint.fast.frame_quiet = false; self.pointer.moved_for_frame = false;
         self.paint.fast.frame_pixels_candidate = false;
         self.paint.fast.frame_active_shape_candidate = false;
         if self.deliver_popup_menu_fallback_after_paint(app, &mut tx, Some(&mut end_of_frame)) {

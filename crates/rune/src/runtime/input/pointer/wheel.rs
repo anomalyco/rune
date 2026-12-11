@@ -180,6 +180,11 @@ impl RuntimeCore {
     /// [`Self::wheel`], with where its chain starts when the caller already found it.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::runtime) fn wheel_from(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
+        self.wheel_from_inner(x, y, dy, mods, phased, momentum, start, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn wheel_from_inner(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, momentum: bool, start: crate::runtime::gesture_dispatch::WheelStart, snap_rigid: bool) {
         self.wheel_input_begins();
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {
             if let Some(id) = self.scroll_at_axis_from(x, y, false, start) { self.cancel_and_halt_glide_reveal_for(id); }
@@ -203,6 +208,9 @@ impl RuntimeCore {
             self.note_hand_scroll_step(id, now);
         }
         self.note_wheel_direct_snap(id, false, before, -f64::from(dy), phased);
+        if snap_rigid {
+            self.paint.pixel_snap.snap_rigid(id);
+        }
         log_event!(self, "wheel {dy:.1}");
         let new_offset = self
             .scroll
@@ -308,7 +316,7 @@ impl RuntimeCore {
     /// to the viewport it began on, as `Self::wheel`'s deltas do. With reduced motion, it jumps.
     pub(in crate::runtime) fn wheel_notch(&mut self, x: f32, y: f32, dy: f32, mods: crate::Mods, phased: bool, start: crate::runtime::gesture_dispatch::WheelStart) {
         if !self.wheel_glides() {
-            self.wheel_from(x, y, dy, mods, phased, false, start);
+            self.wheel_from_inner(x, y, dy, mods, phased, false, start, true);
             return;
         }
         let Some(WheelPick { now, id, held, stick }) = self.wheel_run(x, y, dy, mods, phased, start) else {

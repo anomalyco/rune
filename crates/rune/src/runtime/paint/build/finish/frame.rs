@@ -96,20 +96,23 @@ impl RuntimeCore {
         self.paint.seen.clear_and_resize(n_nodes);
         self.scroll.stuck.clear();
         self.scroll.sticky_bands.clear();
-        self.scroll.sticky_frame.clear();
         if self.tree.has_sticky {
             self.scroll.stuck.resize(n_nodes, [0.0; 2]);
-            self.scroll.sticky_frame.prepare(n_nodes);
             let has_holds = self.scroll.requests.has_keeps();
-            for idx in (0..n_nodes).rev() {
-                let is_sticky = self.tree.nodes[idx].sticky.is_some()
-                    || (has_holds && self.scroll.hold_of(&self.tree.nodes[idx].path).is_some());
-                if (is_sticky || self.scroll.sticky_frame.is_ancestor(idx))
-                    && let Some(pr) = self.tree.nodes[idx].parent()
-                {
-                    self.scroll.sticky_frame.mark_ancestor(pr);
+            let sticky_nodes_gen = (!has_holds).then_some(self.tree.nodes_gen());
+            if self.scroll.sticky_frame.prepare_reusing_ancestors(n_nodes, sticky_nodes_gen) {
+                for idx in (0..n_nodes).rev() {
+                    let is_sticky = self.tree.nodes[idx].sticky.is_some()
+                        || (has_holds && self.scroll.hold_of(&self.tree.nodes[idx].path).is_some());
+                    if (is_sticky || self.scroll.sticky_frame.is_ancestor(idx))
+                        && let Some(pr) = self.tree.nodes[idx].parent()
+                    {
+                        self.scroll.sticky_frame.mark_ancestor(pr);
+                    }
                 }
             }
+        } else {
+            self.scroll.sticky_frame.clear();
         }
         let sel_ranges = self.painted_selection_ranges();
         let mark_ranges = self.mark_ranges();
@@ -298,6 +301,7 @@ pub(in crate::runtime) struct StickyFrameTable {
     idx: Vec<u16>,
     overflow: Vec<(u32, u32)>,
     ancestors: paint_state::BitVec,
+    ancestors_gen: Option<u64>,
 }
 
 /// Iterator yielding `&[f32; 8]` per node in a [`StickyFrameTable`].
@@ -389,6 +393,12 @@ impl StickyFrameTable {
         self.idx.clear();
         self.overflow.clear();
         self.ancestors.clear();
+        self.ancestors_gen = None;
+    }
+
+    #[inline(always)]
+    pub(in crate::runtime) fn raw_idx(&self, i: usize) -> u16 {
+        self.idx[i]
     }
 
     #[inline(always)]
@@ -437,12 +447,25 @@ impl StickyFrameTable {
     /// Resets the table for `n` nodes, sizing `idx` with `1.125×` headroom to avoid 2× doubling.
     #[inline]
     pub(in crate::runtime) fn prepare(&mut self, n: usize) {
+        self.prepare_reusing_ancestors(n, None);
+    }
+
+    /// Resets per-frame bands for `n` nodes while reusing the cached `ancestors` bitmap when
+    /// `nodes_gen` matches the previous pass on this twin. Returns `true` if `ancestors` must be
+    /// populated by the caller.
+    #[inline]
+    pub(in crate::runtime) fn prepare_reusing_ancestors(&mut self, n: usize, nodes_gen: Option<u64>) -> bool {
         self.frames.clear();
         self.overflow.clear();
         self.idx.clear();
         paint_keep::reserve_twin_headroom(&mut self.idx, n, 64);
         self.idx.resize(n, 0);
+        if let Some(expected_gen) = nodes_gen && self.ancestors_gen == Some(expected_gen) && self.ancestors.len() == n {
+            return false;
+        }
         self.ancestors.clear_and_resize(n);
+        self.ancestors_gen = nodes_gen;
+        true
     }
 
     /// Interns `frame` and records it for node `i`.
@@ -536,6 +559,19 @@ impl StickyFrameTable {
         len: usize,
         prev: &Self,
     ) {
+        self.copy_range_from_cached(dst, src, len, prev, &mut []);
+    }
+
+    /// Like [`Self::copy_range_from`], reusing per-frame `prev -> cur` band handle remaps in
+    /// `remap` across sibling kept subtrees so each distinct band interns once per frame.
+    pub(in crate::runtime) fn copy_range_from_cached(
+        &mut self,
+        dst: usize,
+        src: usize,
+        len: usize,
+        prev: &Self,
+        remap: &mut [u16],
+    ) {
         let mut last = (0u16, 0u16);
         for d in 0..len {
             let old_id = prev.idx[src + d];
@@ -543,11 +579,20 @@ impl StickyFrameTable {
                 self.idx[dst + d] = 0;
             } else if old_id != u16::MAX && old_id == last.0 {
                 self.idx[dst + d] = last.1;
+            } else if old_id != u16::MAX
+                && let Some(&mapped) = remap.get((old_id - 1) as usize)
+                && mapped != 0
+            {
+                self.idx[dst + d] = mapped;
+                last = (old_id, mapped);
             } else {
                 let frame = prev[src + d];
                 self.set(dst + d, frame);
                 let new_id = self.idx[dst + d];
                 if old_id != u16::MAX && new_id != u16::MAX {
+                    if let Some(slot) = remap.get_mut((old_id - 1) as usize) {
+                        *slot = new_id;
+                    }
                     last = (old_id, new_id);
                 }
             }
@@ -580,6 +625,7 @@ impl StickyFrameTable {
         paint_keep::shrink_tight_clear(&mut self.idx, node_floor);
         paint_keep::shrink_tight_clear(&mut self.overflow, 0);
         self.ancestors.shrink_tight_clear(node_floor);
+        self.ancestors_gen = None;
     }
 
     /// O(1) retained heap bytes of all backing buffers in this table.

@@ -115,8 +115,10 @@ impl RuntimeCore {
             k.recs.clear();
             k.rec_extras.clear();
             k.cur_max_id = 0;
+            k.cur_nodes_gen = None;
             return;
         }
+        k.cur_nodes_gen = Some(self.tree.nodes_gen());
         debug_assert!(k.open.is_empty() && k.open_starts.is_empty(), "paint closed every subtree");
         // Subtree ends: reuse `k.end` computed in `keep_begin` when `k.on`, else derive once.
         if k.on {

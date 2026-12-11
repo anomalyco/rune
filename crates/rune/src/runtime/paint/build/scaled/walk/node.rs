@@ -208,10 +208,14 @@ impl RuntimeCore {
         }
         let radii = p.radius.0.map(|v| v * sc * s);
         let mut unused_growth = None;
-        let mixed_mask_fade = self.apply_node_mask_and_row_fade(
-            i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
-            (&mut clip, &mut fade, &mut fade_origin),
-        );
+        let mixed_mask_fade = if !p.mask.is_none() {
+            self.apply_node_mask_and_row_fade(
+                i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
+                (&mut clip, &mut fade, &mut fade_origin),
+            )
+        } else {
+            None
+        };
         let m = filter_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
@@ -248,7 +252,7 @@ impl RuntimeCore {
             fade_origin: &mut fade_origin,
             rounded: &mut rounded,
             isolate: &mut isolate,
-            mixed_mask_fade,
+            mixed_mask_fade: mixed_mask_fade.as_ref(),
             layers: &mut pass.layers,
             active_cache: &mut pass.active_cache,
         });

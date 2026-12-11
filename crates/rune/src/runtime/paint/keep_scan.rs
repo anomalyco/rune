@@ -53,7 +53,8 @@ pub(in crate::runtime::paint) fn inh_keys_for(nodes: &[Node], has_sticky: bool, 
     (shift::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, clips.0, clips.1, c.fade_origin, c.paint_fade_origin), base)
 }
 
-/// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold` and non-scroll `Inh` fields.
+/// Single-entry memo key for `inh_keys` across sibling rows sharing `pinh.cold`, sticky band,
+/// and non-scroll `Inh` fields.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) struct InhBaseKey {
     cold: u32,
@@ -64,13 +65,14 @@ pub(in crate::runtime) struct InhBaseKey {
     group: u32,
     mark: u32,
     turn: u32,
+    sticky_id: u16,
     scale_motion: u8,
     flags: u8,
 }
 
 impl InhBaseKey {
     #[inline(always)]
-    fn of(p: &Inh, cold: u32) -> Self {
+    fn of(p: &Inh, cold: u32, sticky_id: u16) -> Self {
         Self {
             cold,
             opacity: p.opacity.to_bits(),
@@ -80,6 +82,7 @@ impl InhBaseKey {
             group: p.group.to_bits(),
             mark: p.mark,
             turn: p.turn,
+            sticky_id,
             scale_motion: p.scale_motion as u8,
             flags: p.flags,
         }
@@ -103,25 +106,16 @@ pub(super) fn cached_inh_keys(
     let (pcold, from_table, is_default) = match pcold_buf {
         Some(c) => (c, false, c.is_default_sans_clip_spill()),
         None => match p.cold.checked_sub(1).and_then(|k| inh_cold.get(k as usize)) {
-            Some(c) => (c, true, c.is_default_sans_clip_spill()),
+            Some(c) => (c, true, c.clip_spill.is_some() && c.is_default_sans_clip_spill()),
             None => (&InhCold::DEFAULT, true, true),
         },
     };
-    let raw_base = if from_table {
-        let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold });
-        match *cache {
-            Some((k, base)) if k == key => base,
-            _ => {
-                let (_, base) = inh_keys(p, pcold, is_default, clips);
-                let base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
-                *cache = Some((key, base));
-                base
-            }
-        }
+    let sticky_id = if has_sticky {
+        nodes[i].parent().map_or(0, |pr| sticky_frame.raw_idx(pr))
     } else {
-        fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer)
+        0
     };
-    let inh_base = if has_sticky {
+    let fold_sticky = |raw_base: u64| {
         let band = nodes[i].parent().map_or(
             [f32::NEG_INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY],
             |pr| {
@@ -133,8 +127,22 @@ pub(super) fn cached_inh_keys(
         h.write_u64(raw_base);
         bits(&mut h, &band);
         h.finish()
+    };
+    let inh_base = if from_table && (!has_sticky || sticky_id != u16::MAX) {
+        let key = InhBaseKey::of(p, if is_default { 0 } else { p.cold }, sticky_id);
+        match *cache {
+            Some((k, base)) if k == key => base,
+            _ => {
+                let (_, base) = inh_keys(p, pcold, is_default, clips);
+                let raw_base = fold_layer_snap(base, pixel_snap, pcold.snap_layer);
+                let base = if has_sticky { fold_sticky(raw_base) } else { raw_base };
+                *cache = Some((key, base));
+                base
+            }
+        }
     } else {
-        raw_base
+        let raw_base = fold_layer_snap(inh_keys(p, pcold, is_default, clips).1, pixel_snap, pcold.snap_layer);
+        if has_sticky { fold_sticky(raw_base) } else { raw_base }
     };
     let full = shift::inh_key_from_base(inh_base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [pcold.scroll_dy_err, pcold.scroll_rigid_err], pcold.group_rect, clips.0, clips.1, pcold.fade_origin, pcold.paint_fade_origin);
     #[cfg(test)]

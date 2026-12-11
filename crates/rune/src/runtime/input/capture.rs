@@ -256,6 +256,8 @@ pub(in crate::runtime) struct PointerState {
     pub(in crate::runtime) hover_hit: Option<String>,
     /// Marked when pointer/capture/hover state mutates before `update_interaction` runs.
     pub(in crate::runtime) hover_dirty: bool,
+    /// Set by non-touch `move_pointer` so a no-op move can take the `idle_paint` skip path.
+    pub(in crate::runtime) moved_for_frame: bool,
     /// Inputs observed at the last completed `update_interaction` pass.
     pub(in crate::runtime) last_interaction: Option<InteractionStamp>,
     /// Cached `Tx::hovered` / `Tx::is_hovered` snapshot keyed by pointer, capture, modal and build.
@@ -319,6 +321,7 @@ impl PointerState {
             gesture_arena: super::arena::GestureArenaState::default(),
             hover_hit: None,
             hover_dirty: true,
+            moved_for_frame: false,
             last_interaction: None,
             hover_cache: std::cell::RefCell::new(HoverCache::default()),
             cursor_override: None,
@@ -343,6 +346,10 @@ impl PointerState {
     #[inline]
     pub(in crate::runtime) fn hover_held(&self) -> bool {
         self.hover_hold.held()
+    }
+
+    pub(in crate::runtime) fn hover_hold_released(&self) -> bool {
+        self.hover_hold.released()
     }
 
     const BTN_PRIMARY: u8 = 1 << 0;
