@@ -176,6 +176,7 @@ fn arboard_ownership_clears_on_external_selection_and_foreign_reads() {
     assert!(after.generation > before.generation);
 }
 
+#[derive(Default)]
 struct MockEnv {
     window_device_ready: Arc<AtomicBool>,
     window_device_write_fails: Arc<AtomicBool>,
@@ -191,18 +192,7 @@ struct MockEnv {
 
 impl MockEnv {
     fn new(x11_available: bool) -> Arc<Self> {
-        Arc::new(Self {
-            window_device_ready: Arc::new(AtomicBool::new(false)),
-            window_device_write_fails: Arc::new(AtomicBool::new(false)),
-            x11_available,
-            x11_holds_selection: Arc::new(AtomicBool::new(false)),
-            arboard_clear_fails: Arc::new(AtomicBool::new(false)),
-            arboard_text: Arc::new(Mutex::new(None)),
-            external_selection: Arc::new(AtomicU64::new(0)),
-            fallback_dropped: Arc::new(AtomicBool::new(false)),
-            opens: Arc::new(AtomicUsize::new(0)),
-            x11_primary_text: None,
-        })
+        Arc::new(Self { x11_available, ..Self::default() })
     }
 
     fn load_external(&self) -> ExternalSelection {
@@ -254,12 +244,7 @@ impl Drop for MockLinuxBoard {
 
 impl MockLinuxBoard {
     fn read_arboard_text(&self) -> Option<Zeroizing<String>> {
-        self.env
-            .arboard_text
-            .lock()
-            .unwrap()
-            .clone()
-            .map(Zeroizing::new)
+        self.env.arboard_text.lock().unwrap().clone().map(Zeroizing::new)
     }
 
     fn try_handoff(
@@ -452,6 +437,21 @@ fn read_slot_primary_format(slot: &WorkerSlot, mime: &str) -> Option<Vec<u8>> {
     rx.recv_timeout(Duration::from_secs(2)).expect("primary format reply")
 }
 
+fn tracked_offer(text: &str) -> (ClipboardOffer, Arc<AtomicBool>) {
+    let lost = Arc::new(AtomicBool::new(false));
+    let cb = Arc::clone(&lost);
+    let offer = ClipboardOffer::new().text(text).on_lost(move || {
+        cb.store(true, Ordering::Release);
+    });
+    (offer, lost)
+}
+
+fn write_slot_direct(slot: &WorkerSlot, offer: ClipboardOffer) -> Result<(), String> {
+    let (reply, rx) = mpsc::channel();
+    assert!(slot.send_write_direct(offer, reply));
+    rx.recv_timeout(Duration::from_secs(2)).expect("write reply")
+}
+
 #[test]
 fn worker_upgrades_from_x11_fallback_to_wayland_window_device_and_recovers_on_release() {
     let mut env = MockEnv::new(true);
@@ -546,14 +546,8 @@ fn worker_keeps_arboard_when_clear_fails_and_upgrades_on_overwrite() {
     assert_eq!(env.opens.load(Ordering::SeqCst), 1);
     assert!(!env.fallback_dropped.load(Ordering::Acquire));
 
-    let lost_fired = Arc::new(AtomicBool::new(false));
-    let lost_cb = Arc::clone(&lost_fired);
-    let offer = ClipboardOffer::new().text("replacement").on_lost(move || {
-        lost_cb.store(true, Ordering::Release);
-    });
-    let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(offer, reply));
-    rx.recv_timeout(Duration::from_secs(2)).expect("write reply").expect("write ok");
+    let (offer, lost_fired) = tracked_offer("replacement");
+    write_slot_direct(&slot, offer).expect("write ok");
     assert!(env.fallback_dropped.load(Ordering::Acquire));
     assert!(lost_fired.load(Ordering::Acquire));
     assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
@@ -603,28 +597,16 @@ fn worker_failed_wayland_handoff_preserves_arboard_selection_and_ownership() {
     let slot = env.slot();
 
     // 1. Early offer write opens Arboard and tracks prior selection + on_lost notice.
-    let prior_lost = Arc::new(AtomicBool::new(false));
-    let prior_cb = Arc::clone(&prior_lost);
-    let prior = ClipboardOffer::new().text("prior-arboard").on_lost(move || {
-        prior_cb.store(true, Ordering::Release);
-    });
-    let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(prior, reply));
-    rx.recv_timeout(Duration::from_secs(2)).expect("prior write").expect("prior ok");
+    let (prior, prior_lost) = tracked_offer("prior-arboard");
+    write_slot_direct(&slot, prior).expect("prior ok");
     assert_eq!(read_slot_text(&slot).as_deref(), Some("prior-arboard"));
 
     // 2. Window device is ready, but its write fails (e.g. no Wayland input serial yet).
     env.window_device_ready.store(true, Ordering::Release);
     env.window_device_write_fails.store(true, Ordering::Release);
 
-    let failed_lost = Arc::new(AtomicBool::new(false));
-    let failed_cb = Arc::clone(&failed_lost);
-    let replacement = ClipboardOffer::new().text("replacement-offer").on_lost(move || {
-        failed_cb.store(true, Ordering::Release);
-    });
-    let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(replacement, reply));
-    assert!(rx.recv_timeout(Duration::from_secs(2)).expect("failed reply").is_err());
+    let (replacement, failed_lost) = tracked_offer("replacement-offer");
+    assert!(write_slot_direct(&slot, replacement).is_err());
 
     // Failed handoff fires only the replacement offer's on_lost and preserves Arboard ownership.
     assert!(failed_lost.load(Ordering::Acquire));
@@ -640,14 +622,8 @@ fn worker_failed_wayland_handoff_preserves_arboard_selection_and_ownership() {
 
     // 3. Once wl_data_device write succeeds, Arboard drops strictly after replacement succeeds.
     env.window_device_write_fails.store(false, Ordering::Release);
-    let good_lost = Arc::new(AtomicBool::new(false));
-    let good_cb = Arc::clone(&good_lost);
-    let good = ClipboardOffer::new().text("good-replacement").on_lost(move || {
-        good_cb.store(true, Ordering::Release);
-    });
-    let (reply, rx) = mpsc::channel();
-    assert!(slot.send_write_direct(good, reply));
-    rx.recv_timeout(Duration::from_secs(2)).expect("good reply").expect("good ok");
+    let (good, good_lost) = tracked_offer("good-replacement");
+    write_slot_direct(&slot, good).expect("good ok");
     assert!(prior_lost.load(Ordering::Acquire));
     assert!(good_lost.load(Ordering::Acquire));
     assert!(env.fallback_dropped.load(Ordering::Acquire));
@@ -745,11 +721,7 @@ fn arboard_ownership_hashes_image_pixels_to_detect_same_size_takeover() {
 #[test]
 fn wayland_window_device_write_cancels_queued_cmd_on_timeout() {
     let (tx, rx) = mpsc::channel();
-    let lost = Arc::new(AtomicBool::new(false));
-    let lost_cb = Arc::clone(&lost);
-    let offer = ClipboardOffer::new().text("timed-out").on_lost(move || {
-        lost_cb.store(true, Ordering::Release);
-    });
+    let (offer, lost) = tracked_offer("timed-out");
 
     let res = DataControlBoard::write_window_device(
         &offer,
@@ -786,4 +758,41 @@ fn wayland_window_device_write_cancels_queued_cmd_on_timeout() {
     );
     assert!(ok.is_ok());
     consumer.join().unwrap();
+}
+
+#[test]
+fn wayland_window_device_write_awaits_claimed_reply_after_timeout() {
+    let run_claimed = |label: &str, finish: fn(mpsc::Sender<Result<(), String>>)| {
+        let (offer, lost) = tracked_offer(label);
+        let mut handle = None;
+        let res = DataControlBoard::write_window_device(
+            &offer,
+            false,
+            |cmd| {
+                let WaylandClipboardCmd::Write { cancelled, reply, .. } = cmd else {
+                    panic!("expected WaylandClipboardCmd::Write");
+                };
+                assert!(!cancelled.swap(true, Ordering::AcqRel));
+                handle = Some(std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(25));
+                    finish(reply);
+                }));
+                true
+            },
+            Duration::ZERO,
+        );
+        handle.unwrap().join().unwrap();
+        (res, lost.load(Ordering::Acquire))
+    };
+
+    // Consumer claims the write before the initial wait times out, then finishes applying the
+    // selection later: write must wait for and return the consumer's definitive Ok(()).
+    let (res, lost) = run_claimed("claimed", |reply| reply.send(Ok(())).unwrap());
+    assert_eq!(res, Ok(()));
+    assert!(!lost);
+
+    // If a claimed consumer drops `reply` without answering, report an error and fire `on_lost`.
+    let (err, closed_lost) = run_claimed("closed", drop);
+    assert!(err.is_err());
+    assert!(closed_lost);
 }

@@ -196,11 +196,12 @@ impl DataControlBoard {
             Ok(res) => res,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Atomically claim cancellation: if the consumer already claimed the command,
-                // wait briefly for its imminent reply instead of reporting a spurious timeout.
-                if cancelled.swap(true, Ordering::AcqRel)
-                    && let Ok(res) = rx.recv_timeout(READ_TIMEOUT)
-                {
-                    return res;
+                // await its definitive reply instead of reporting a spurious timeout.
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return rx.recv().unwrap_or_else(|_| {
+                        offer.fire_lost();
+                        Err("Wayland clipboard write channel closed".into())
+                    });
                 }
                 offer.fire_lost();
                 Err("Wayland clipboard write timed out".into())
@@ -208,7 +209,7 @@ impl DataControlBoard {
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 cancelled.store(true, Ordering::Release);
                 offer.fire_lost();
-                Err("Wayland clipboard write timed out".into())
+                Err("Wayland clipboard write channel closed".into())
             }
         }
     }
