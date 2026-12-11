@@ -757,7 +757,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
             }
         }
         #[cfg(target_os = "windows")]
-        self.rt.set_has_native_menubar(menus.has_native_menubar());
+        self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());
     }
 
     fn drain_window(&mut self, shortcuts: &crate::shortcuts::Guard, menus: &mut crate::native_menu::MenuGuard) -> (WindowRequests, bool, bool) {
@@ -773,7 +773,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         #[cfg(target_os = "windows")]
         {
             let before = self.rt.core().needs_commit();
-            self.rt.set_has_native_menubar(menus.has_native_menubar());
+            self.rt.core_mut().set_has_native_menubar(menus.has_native_menubar());
             if !before && self.rt.core().needs_commit() {
                 updated = true;
             }
