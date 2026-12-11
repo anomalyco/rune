@@ -38,6 +38,8 @@ mod logcat;
 pub(crate) mod machine;
 #[cfg(test)]
 mod machine_tests;
+#[cfg(all(target_os = "android", feature = "media"))]
+mod media_jni;
 pub(crate) mod memory;
 #[cfg(test)]
 mod memory_tests;

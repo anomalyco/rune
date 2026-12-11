@@ -187,6 +187,11 @@ pub(super) struct Host {
 
 impl Host {
     fn new(bridge: ViewBridge) -> Self {
+        #[cfg(feature = "media")]
+        {
+            crate::video::enable_playback();
+            super::media_jni::install();
+        }
         let bridge = Arc::new(Mutex::new(Some(bridge)));
         let wake_bridge = Arc::clone(&bridge);
         let waker: Waker = Arc::new(move || post_wake_from_any_thread(&wake_bridge));
@@ -366,6 +371,8 @@ impl Host {
 
 impl Drop for Host {
     fn drop(&mut self) {
+        #[cfg(feature = "media")]
+        crate::video::android_bridge::release_all_android_players();
         self.perf_hint.on_suspend();
         if let Some(surface) = &mut self.surface { surface.detach_surface(); }
         self.stack.shutdown();
