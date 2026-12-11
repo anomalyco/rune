@@ -31,6 +31,12 @@
 //!   out. A click comes back while the process that posted runs, with the activation token
 //!   (`Click::activation_token`) when provided. `register` names the app, its optional themed or
 //!   local `app_icon`, and its desktop entry for `org.freedesktop.Notifications`.
+//! - **Web (`wasm32-unknown-unknown`):** browser `Notification` API in secure `Window`
+//!   contexts (returns `false` / `Permission::Unavailable` in workers, restricted iframes, and
+//!   insecure contexts). `permission` reads `Notification.permission`, `request_permission` calls
+//!   `Notification.requestPermission()`, `post` constructs `new Notification(title, options)` when
+//!   permission is `"granted"` with `body`, `tag` (`Notification::id`), and `silent`, `onclick`
+//!   focuses the window and dispatches to `on_click`, and `remove` closes tracked notifications.
 //! - **Elsewhere:** `available` is false and every call does nothing.
 //!
 //! Notifications are silent by default; call `Notification::sound(true)` to opt into the
@@ -52,6 +58,10 @@ mod linux_format;
 #[cfg(target_os = "macos")]
 mod mac;
 mod model;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod web;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+mod web_format;
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(any(target_os = "windows", test))]
@@ -67,7 +77,7 @@ pub use permission::{Permission, on_permission_change, permission, request_permi
 pub(crate) use permission::permission_from_un_authorization_status;
 
 use dispatch::{Handler, handler};
-#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(unused_imports))]
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(unused_imports))]
 use dispatch::{caught, deliver};
 #[cfg(any(target_os = "ios", test))]
 use dispatch::{deliver_or_buffer, pending};
@@ -137,7 +147,7 @@ fn permission_handler() -> &'static Mutex<Option<PermissionHandler>> {
     HANDLER.get_or_init(|| Mutex::new(None))
 }
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", all(target_arch = "wasm32", target_os = "unknown"), test))]
 fn deliver_permission(permission: Permission) {
     let handler = permission_handler().lock().unwrap_or_else(|e| e.into_inner()).clone();
     let Some(f) = handler else { return };
@@ -146,7 +156,8 @@ fn deliver_permission(permission: Permission) {
 
 /// Whether this process can post: on macOS and iOS it runs from a `.app` bundle with a bundle
 /// identifier; on Windows `register` gave it an identity; on Linux a notification server answers
-/// on the session bus.
+/// on the session bus; on web (`wasm32-unknown-unknown`) the page runs in a secure `Window`
+/// context exposing `Notification`.
 pub fn available() -> bool {
     #[cfg(target_os = "android")]
     {
@@ -160,11 +171,15 @@ pub fn available() -> bool {
     {
         linux::available()
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        web::available()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::registered()
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         false
     }
@@ -173,8 +188,9 @@ pub fn available() -> bool {
 /// Posts `n` now (on macOS and iOS, asking for permission first if the person hasn't been asked).
 /// Returns false when the app can't post at all (not `available`), when Windows notifications are
 /// disabled or unavailable per `ToastNotifier::Setting()` (treating `ERROR_NOT_FOUND` for a newly
-/// registered `AppUserModelID` as allowed), or when Windows refused the toast.
-#[cfg_attr(not(any(target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")), allow(unused_variables))]
+/// registered `AppUserModelID` as allowed), when Windows refused the toast, or on web when
+/// `Notification.permission` is not `"granted"` or `new Notification(...)` throws.
+#[cfg_attr(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))), allow(unused_variables))]
 pub fn post(n: &Notification) -> bool {
     if !available() {
         return false;
@@ -192,11 +208,15 @@ pub fn post(n: &Notification) -> bool {
     {
         linux::post(n)
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        web::post(n)
+    }
     #[cfg(target_os = "windows")]
     {
         windows::post(n)
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "linux", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         false
     }
@@ -204,7 +224,8 @@ pub fn post(n: &Notification) -> bool {
 
 /// Takes the app's delivered notifications with these ids out of Notification Center (on
 /// Windows, removes them from toast history and detaches their in-process `Activated` handlers;
-/// on Linux, removes them from the notification server).
+/// on Linux, removes them from the notification server; on web, closes and detaches tracked
+/// `Notification` instances matching `ids`).
 pub fn remove(ids: &[&str]) {
     if ids.is_empty() || !available() {
         return;
@@ -215,6 +236,8 @@ pub fn remove(ids: &[&str]) {
     apple::remove(ids);
     #[cfg(target_os = "linux")]
     linux::remove(ids);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::remove(ids);
     #[cfg(target_os = "windows")]
     windows::remove(ids);
 }
@@ -402,21 +425,28 @@ pub fn app_focused() -> bool {
     {
         apple::app_focused()
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        web::app_focused()
+    }
     #[cfg(target_os = "windows")]
     {
         windows::app_focused()
     }
-    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows")))]
+    #[cfg(not(any(target_os = "android", target_os = "ios", target_os = "macos", target_os = "windows", all(target_arch = "wasm32", target_os = "unknown"))))]
     {
         false
     }
 }
 
 /// Brings the app's main window forward and focuses it, restoring it if minimized (on macOS,
-/// out of the Dock). Call it on the main thread (from `poll`), say after a click.
+/// out of the Dock; on web, calls `window.focus()`). Call it on the main thread (from `poll`),
+/// say after a click.
 pub fn bring_to_front() {
     #[cfg(target_os = "macos")]
     mac::bring_to_front();
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    web::bring_to_front();
     #[cfg(target_os = "windows")]
     windows::bring_to_front();
 }
@@ -427,3 +457,5 @@ mod android_tests;
 mod ios_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod web_tests;

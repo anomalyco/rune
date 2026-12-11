@@ -498,6 +498,10 @@ in-canvas windows and overlays over the main canvas (on both CPU 2D and WebGPU/W
 click-to-focus, draggable title bars, edge resize handles, close buttons, and `WindowHandle`
 placement/close support. It has no native menus, drag-out, low-level `AudioOutput`, `Recorder`, `Thumbnails`,
 built-in HTTP client (see [HTTP requests (fetch)](#http-requests-fetch)) or hot patching.
+Browser notifications (`rune-notify`) use the `Notification` API in secure `Window` contexts
+(`permission`, `request_permission`, `post`, `remove`, and `on_click` focusing the window), and
+`rune::taskbar::set_app_badge` calls `navigator.setAppBadge` / `clearAppBadge` where supported
+(returning `AppBadgeError::Unsupported` otherwise).
 Native configuration types remain source-compatible, but their desktop host paths are not
 used on wasm. Unsupported window requests warn in the console; Show/Open are ignored.
 Full-window apps start on the CPU 2D canvas and hand over to WebGPU/WebGL2 by default (`CpuFirst::Auto`); `App::cpu_first(CpuFirst::Only)` keeps a full-window page on the CPU canvas without requesting WebGPU or WebGL2, `App::cpu_first(CpuFirst::Off)` starts directly on the GPU, and `globalThis.RUNE_CPU_FIRST` (`"0"`/`"off"`, `"only"`, `"auto"`) overrides `App::cpu_first` without a rebuild (`App::web_document` and inline `App::canvas_id` pages always start on the GPU; see [Two canvases while starting](#two-canvases-while-starting) for the page's DOM meanwhile).

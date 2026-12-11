@@ -33,6 +33,8 @@ pub(crate) mod linux;
 pub(crate) mod macos;
 #[cfg(any(test, all(target_os = "linux", feature = "dbus")))]
 mod peer;
+#[cfg(any(test, target_arch = "wasm32"))]
+pub(crate) mod web;
 
 /// The bar under a window's taskbar button.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -114,7 +116,7 @@ pub fn set_linux_multiprocess_aggregation(enabled: bool) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AppBadgeError {
-    /// The current platform does not support an app-wide Dock badge override.
+    /// The current platform or browser does not support an app-wide badge.
     Unsupported,
     /// [`set_app_badge`] was called off the macOS main thread.
     NotMainThread,
@@ -125,7 +127,7 @@ pub enum AppBadgeError {
 impl std::fmt::Display for AppBadgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unsupported => f.write_str("app-wide Dock badge is unsupported on this platform"),
+            Self::Unsupported => f.write_str("app-wide badge is unsupported on this platform"),
             Self::NotMainThread => f.write_str("set_app_badge must be called on the main thread"),
             Self::NoApplication => f.write_str("NSApplication has not been initialized yet"),
         }
@@ -134,26 +136,32 @@ impl std::fmt::Display for AppBadgeError {
 
 impl std::error::Error for AppBadgeError {}
 
-/// Sets or clears a macOS app-wide Dock badge override on the main thread without requiring a
-/// window handle.
+/// Sets or clears an app-wide icon badge without requiring a window handle.
 ///
-/// - `Some(n)` with `n > 0` displays `n` on the Dock icon and overrides per-window counts from
-///   [`crate::WindowHandle::set_taskbar`], persisting as windows open or close (including after the
-///   last window closes while the app keeps running).
-/// - `Some(0)` hides the Dock badge even while windows report non-zero taskbar counts.
-/// - `None` clears the app-wide override and immediately restores the live per-window aggregate.
-///
-/// On macOS this requires the main thread ([`AppBadgeError::NotMainThread`]) and an already
-/// initialized `NSApplication` ([`AppBadgeError::NoApplication`]); it never creates a plain
-/// `NSApplication` ahead of Rune's event loop. Returns [`AppBadgeError::Unsupported`] on
-/// non-macOS platforms.
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+/// - **macOS:** sets or clears an app-wide Dock badge override on the main thread:
+///   - `Some(n)` with `n > 0` displays `n` on the Dock icon and overrides per-window counts from
+///     [`crate::WindowHandle::set_taskbar`], persisting as windows open or close (including after
+///     the last window closes while the app keeps running).
+///   - `Some(0)` hides the Dock badge even while windows report non-zero taskbar counts.
+///   - `None` clears the app-wide override and immediately restores the live per-window aggregate.
+///   Requires the main thread ([`AppBadgeError::NotMainThread`]) and an already initialized
+///   `NSApplication` ([`AppBadgeError::NoApplication`]); it never creates a plain `NSApplication`
+///   ahead of Rune's event loop.
+/// - **Web (`wasm32`):** calls the browser Badging API (`navigator.setAppBadge(n)` for `Some(n)`
+///   with `n > 0`, `navigator.clearAppBadge()` for `None` and `Some(0)`), returning
+///   [`AppBadgeError::Unsupported`] when the browser does not expose the Badging API.
+/// - **Elsewhere:** returns [`AppBadgeError::Unsupported`].
+#[cfg_attr(not(any(target_os = "macos", target_arch = "wasm32")), allow(unused_variables))]
 pub fn set_app_badge(count: Option<u32>) -> Result<(), AppBadgeError> {
     #[cfg(target_os = "macos")]
     {
         macos::set_app_badge(count)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_arch = "wasm32")]
+    {
+        web::set_app_badge(count)
+    }
+    #[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
     {
         Err(AppBadgeError::Unsupported)
     }

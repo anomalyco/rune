@@ -3,7 +3,7 @@ name = "rune-notify"
 version = "0.0.1"
 edition.workspace = true
 license.workspace = true
-description = "System notifications for Rune apps: UNUserNotificationCenter on macOS and iOS, toast notifications on Windows, org.freedesktop.Notifications on Linux."
+description = "System notifications for Rune apps: UNUserNotificationCenter on macOS and iOS, toast notifications on Windows, org.freedesktop.Notifications on Linux, browser Notification API on web."
 
 [target.'cfg(target_os = "android")'.dependencies]
 # Raw JNI bindings matching `rune`'s `platform::android` backend (already in the workspace lockfile).
@@ -30,6 +30,11 @@ async-channel = "2"
 async-io = "2"
 futures-lite = { version = "2", default-features = false, features = ["std"] }
 zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+js-sys = { workspace = true }
+wasm-bindgen = { workspace = true }
+wasm-bindgen-futures = { workspace = true }
 
 [lints]
 workspace = true

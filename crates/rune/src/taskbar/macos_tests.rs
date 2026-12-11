@@ -169,9 +169,9 @@ fn app_badge_error_implements_display_and_error() {
     assert_ne!(messages[0], messages[2]);
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_arch = "wasm32")))]
 #[test]
-fn set_app_badge_returns_unsupported_off_macos() {
+fn set_app_badge_returns_unsupported_off_macos_and_web() {
     assert_eq!(set_app_badge(Some(5)), Err(AppBadgeError::Unsupported));
     assert_eq!(set_app_badge(Some(0)), Err(AppBadgeError::Unsupported));
     assert_eq!(set_app_badge(None), Err(AppBadgeError::Unsupported));
