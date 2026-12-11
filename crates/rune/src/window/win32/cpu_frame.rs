@@ -143,11 +143,8 @@ impl Shown {
             (Self::PendingFull(size), _) | (Self::Copied(size), true) => size,
             (Self::Copied(_), false) | (Self::Waiting | Self::Nothing, _) => return (self, PresentOutcome::Empty),
         };
-        match present(size) {
-            PresentOutcome::Blitted => (Self::Copied(size), PresentOutcome::Blitted),
-            PresentOutcome::Empty => (Self::Copied(size), PresentOutcome::Empty),
-            PresentOutcome::Failed => (Self::PendingFull(size), PresentOutcome::Failed),
-        }
+        let out = present(size);
+        (if out == PresentOutcome::Failed { Self::PendingFull(size) } else { Self::Copied(size) }, out)
     }
 }
 
@@ -220,16 +217,10 @@ impl Cpu {
 }
 
 /// Whether a presented Win32 CPU frame counts as a visible draw for `RestEvent::Drew`.
-/// Excludes hidden launcher ticks, hidden/unopened/finished life states, occluded (`Covered`)
-/// windows (such as `CoveredDraw` or covered handover frames), minimized windows, DWM-concealed
-/// (`concealed`) windows, and windows whose first-frame or fullscreen-transition `Cloak` is still
-/// held (`cloak_held`).
+/// Excludes hidden launcher ticks, hidden/unopened/finished/occluded life states, minimized
+/// windows, DWM-concealed windows, and windows with a held first-frame or transition `Cloak`.
 pub(super) fn win32_cpu_rest_visible(
-    life: Life,
-    minimized: bool,
-    hidden: bool,
-    concealed: bool,
-    cloak_held: bool,
+    life: Life, minimized: bool, hidden: bool, concealed: bool, cloak_held: bool,
 ) -> bool {
     !hidden && !minimized && !concealed && !cloak_held && life.uncovered()
 }
@@ -238,14 +229,8 @@ pub(super) fn win32_cpu_rest_visible(
 /// window before `Win32CpuFrame::gate` short-circuits with `Gate::Skip`.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn note_copy_last_rest(
-    rest_state: &mut Rest,
-    life: Life,
-    minimized: bool,
-    concealed: bool,
-    cloak_held: bool,
-    blitted: bool,
-    now: Instant,
-    low: bool,
+    rest_state: &mut Rest, life: Life, minimized: bool, concealed: bool, cloak_held: bool,
+    blitted: bool, now: Instant, low: bool,
 ) -> bool {
     let visible = win32_cpu_rest_visible(life, minimized, false, concealed, cloak_held);
     note_cpu_frame_rest(rest_state, !visible, blitted, now, low)
@@ -301,56 +286,34 @@ fn schedule_present_retry(host: &mut Host) {
 }
 
 fn unpause_handover(win: Option<&mut Win>) {
-    if let Some(l) = win
-        && let SurfaceMode::HandingOver { paused, since, .. } = &mut l.native.mode
-        && *paused
-    {
+    if let Some(l) = win && let SurfaceMode::HandingOver { paused, since, .. } = &mut l.native.mode && *paused {
         (*paused, *since) = (false, crate::time::now());
     }
 }
 
+fn emit_surface_unavailable(key: &str, msg: &str) {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, emit};
+    emit(DiagnosticSubsystem::Surface, DiagnosticSeverity::Error, DiagnosticCode::SurfaceUnavailable, Some(key), msg);
+}
+
 /// Startup spans: the first frame both renderers draw, on the GPU's side.
-const HANDOVER_FRAME: (&str, &str) = (
-    "startup.gpu.handover_frame.begin",
-    "startup.gpu.handover_frame.end",
-);
+const HANDOVER_FRAME: (&str, &str) = ("startup.gpu.handover_frame.begin", "startup.gpu.handover_frame.end");
 /// Startup spans: a `NeedsGpu` frame starting or escalating the GPU.
-const URGENT_START: (&str, &str) = (
-    "startup.gpu.urgent_start.begin",
-    "startup.gpu.urgent_start.end",
-);
+const URGENT_START: (&str, &str) = ("startup.gpu.urgent_start.begin", "startup.gpu.urgent_start.end");
 
 /// Whether the hand-over still waits for its first frame both renderers draw.
 fn handover_frame_owed(win: Option<&Win>) -> bool {
-    win.is_some_and(|l| {
-        matches!(
-            l.native.mode,
-            SurfaceMode::HandingOver {
-                paused: false,
-                done: None,
-                ..
-            }
-        )
-    })
+    win.is_some_and(|l| matches!(l.native.mode, SurfaceMode::HandingOver { paused: false, done: None, .. }))
 }
 
 /// Whether the hand-over's frame both renderers draw is presented, waiting for the GPU.
 fn handover_frame_drawn(win: Option<&Win>) -> bool {
-    win.is_some_and(|l| {
-        matches!(
-            l.native.mode,
-            SurfaceMode::HandingOver { done: Some(_), .. }
-        )
-    })
+    win.is_some_and(|l| matches!(l.native.mode, SurfaceMode::HandingOver { done: Some(_), .. }))
 }
 
 fn log_needs_gpu_once(
-    host: &mut Host,
-    why: NeedsGpu,
-    cause_idx: Option<usize>,
-    first_frame_ready: bool,
-    waits_for_gpu: bool,
-    escalation: NeedsGpuEscalation,
+    host: &mut Host, why: NeedsGpu, cause_idx: Option<usize>,
+    first_frame_ready: bool, waits_for_gpu: bool, escalation: NeedsGpuEscalation,
 ) {
     if let Some(l) = host.win.as_mut()
         && let SurfaceMode::Cpu { cpu, .. } | SurfaceMode::HandingOver { cpu, .. } = &mut l.native.mode
@@ -502,14 +465,8 @@ impl CpuFrameBackend for Win32CpuFrame {
                 match copy_last(cpu, &w.window, owed) {
                     PresentOutcome::Blitted => {
                         note_copy_last_rest(
-                            &mut host.rest,
-                            host.life,
-                            minimized,
-                            host.native_handle.is_concealed(),
-                            w.native.cloak.held(),
-                            true,
-                            crate::time::now(),
-                            rest::low_memory(),
+                            &mut host.rest, host.life, minimized, host.native_handle.is_concealed(),
+                            w.native.cloak.held(), true, crate::time::now(), rest::low_memory(),
                         );
                         return Gate::Skip;
                     }
@@ -609,16 +566,8 @@ impl CpuFrameBackend for Win32CpuFrame {
                     let first_log = !LOGGED.swap(true, Ordering::Relaxed);
                     if first_log || rune_core::diagnostic::has_listeners() {
                         let msg = format!("{width} x {height} window exceeds CPU DIB cap with no usable GPU");
-                        if first_log {
-                            eprintln!("rune: {msg}");
-                        }
-                        rune_core::diagnostic::emit(
-                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                            rune_core::diagnostic::DiagnosticSeverity::Error,
-                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
-                            Some(host.native_handle.key()),
-                            &msg,
-                        );
+                        if first_log { eprintln!("rune: {msg}"); }
+                        emit_surface_unavailable(host.native_handle.key(), &msg);
                     }
                     return RenderPrep::Abort;
                 }
@@ -628,13 +577,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             }
             let msg = format!("no memory for a {width} x {height} frame buffer");
             eprintln!("rune: {msg}");
-            rune_core::diagnostic::emit(
-                rune_core::diagnostic::DiagnosticSubsystem::Surface,
-                rune_core::diagnostic::DiagnosticSeverity::Error,
-                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
-                Some(host.native_handle.key()),
-                &msg,
-            );
+            emit_surface_unavailable(host.native_handle.key(), &msg);
             l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
             return RenderPrep::Abort;
         };
@@ -644,14 +587,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         let outcome = paint_cpu_buffer(
             painter, rt, &host.frame_capture, (dib.bytes(), stride), opts,
             |why| {
-                let d = win32_needs_gpu_decision(
-                    mode,
-                    policy,
-                    gpu_state,
-                    first_frame_ready,
-                    why,
-                    crate::gpu::pick::dxgi_has_hardware_adapter,
-                );
+                let d = win32_needs_gpu_decision(mode, policy, gpu_state, first_frame_ready, why, crate::gpu::pick::dxgi_has_hardware_adapter);
                 decision = Some(d);
                 d.policy.paint == NeedsGpuPaint::PaintDegraded
             },
@@ -665,14 +601,7 @@ impl CpuFrameBackend for Win32CpuFrame {
             CpuPaintOutcome::Degraded { plan, why, cause_idx } => {
                 cpu.last_frame = CpuLastFrame::Degraded;
                 let d = decision.unwrap_or_else(|| {
-                    win32_needs_gpu_decision(
-                        mode,
-                        policy,
-                        gpu_state,
-                        first_frame_ready,
-                        why,
-                        crate::gpu::pick::dxgi_has_hardware_adapter,
-                    )
+                    win32_needs_gpu_decision(mode, policy, gpu_state, first_frame_ready, why, crate::gpu::pick::dxgi_has_hardware_adapter)
                 });
                 if d.defer_software_now
                     && let Some(w) = host.win.as_mut()
@@ -807,14 +736,9 @@ impl CpuFrameBackend for Win32CpuFrame {
             }
         }
         self.present_failed = present_failed;
-        state.presented = sent
-            && win32_cpu_rest_visible(
-                host.life,
-                minimized,
-                state.hidden,
-                host.native_handle.is_concealed(),
-                l.native.cloak.held(),
-            );
+        state.presented = sent && win32_cpu_rest_visible(
+            host.life, minimized, state.hidden, host.native_handle.is_concealed(), l.native.cloak.held(),
+        );
         false
     }
 
