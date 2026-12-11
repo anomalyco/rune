@@ -89,6 +89,7 @@ const RESERVED_TEST_ID_ATTRS: &[&str] = &[
     "autocorrect",
     "autocapitalize",
     "inputmode",
+    "enterkeyhint",
     "spellcheck",
     "dir",
     "lang",

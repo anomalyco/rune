@@ -516,7 +516,9 @@ fn diff_input(a: &Option<Box<InputSpec>>, b: &Option<Box<InputSpec>>, secure: bo
         || ia.select_all_on_focus != ib.select_all_on_focus
         || ia.drag_selection != ib.drag_selection || ia.read_only != ib.read_only
         || ia.local_only != ib.local_only || ia.selection_style != ib.selection_style
-        || ia.input_mode != ib.input_mode || ia.autofill != ib.autofill
+        || ia.input_mode != ib.input_mode
+        || ia.enter_key_hint != ib.enter_key_hint
+        || ia.autofill != ib.autofill
     {
         return Some(diff(path, "input", None));
     }
