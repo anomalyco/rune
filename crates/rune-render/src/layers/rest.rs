@@ -367,6 +367,7 @@ impl Renderer {
         } else {
             false
         };
+        self.release_gpu_timer();
         if all {
             for slot in &mut self.layers.targets {
                 if slot.as_ref().is_some_and(|t| t.cache.is_none()) {

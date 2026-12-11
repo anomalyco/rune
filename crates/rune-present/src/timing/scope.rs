@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::timing::encoded::{FrameEncoded, SavedAttempt};
 use crate::timing::fast_paths::FrameFastPaths;
+use crate::timing::gpu::{CompletedGpuTime, GpuMeta};
 use crate::timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, ObservationRegistration,
     OnFrameObservation, OnFrameStage, OnWindowFocus, OnWindowKey, StageBoundary, WindowFocusEvent,
@@ -54,6 +55,10 @@ impl ObservationSlot {
     }
 
     fn deliver(&self, event: FrameObservation<'_>) {
+        self.deliver_with(event, false);
+    }
+
+    fn deliver_with(&self, event: FrameObservation<'_>, allow_active_frame: bool) {
         let hook = self.hook.borrow_mut().take();
         if let Some(hook) = hook {
             struct Restore<'a>(
@@ -75,7 +80,9 @@ impl ObservationSlot {
         }
         let outer = SINK.with_borrow_mut(|cur| {
             cur.take_if(|s| {
-                s.instance_id == self.instance_id && s.seq.is_none() && s.obs_hook.is_some()
+                s.instance_id == self.instance_id
+                    && (allow_active_frame || s.seq.is_none())
+                    && s.obs_hook.is_some()
             })
         });
         if let Some(sink) = outer {
@@ -100,6 +107,18 @@ impl ObservationSlot {
     /// `seq == None` scope where the closure is temporarily held in TLS `SINK`.
     pub fn deliver_encoded(&self, frame: &FrameEncoded) {
         self.deliver(FrameObservation::Encoded(frame));
+    }
+
+    /// Delivers `FrameObservation::GpuTime(completed)` outside any `RefCell` borrow, including
+    /// when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_gpu_time(&self, completed: CompletedGpuTime) {
+        self.deliver_with(FrameObservation::GpuTime(completed), true);
+    }
+
+    /// Delivers `FrameObservation::GpuMeta(meta)` outside any `RefCell` borrow, including
+    /// when invoked while this window's own `FrameStageScope` is open.
+    pub fn deliver_gpu_meta(&self, meta: &GpuMeta) {
+        self.deliver_with(FrameObservation::GpuMeta(meta), true);
     }
 }
 

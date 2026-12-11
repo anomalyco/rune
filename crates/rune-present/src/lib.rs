@@ -155,6 +155,10 @@ pub use timing::fast_paths::{
     FrameFastPaths, RemountBlockerCounts, RemountFastPathSnapshot, UploadFastPathSnapshot,
     UploadRejectCounts,
 };
+pub use timing::gpu::{
+    CompletedGpuTime, DamageFastPathSnapshot, DamageWholeReasons, FrameGpuStats, GpuMeta,
+    damage_area_pct,
+};
 pub use timing::presented::{FramePresented, PresentedOutcome};
 pub use timing::stage::{
     FrameGate, FrameObservation, FrameStage, FrameStageEvent, StageBoundary, WindowFocusEvent,

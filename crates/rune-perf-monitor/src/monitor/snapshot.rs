@@ -120,3 +120,45 @@ impl<'a> WindowSnapshot<'a> {
         self.monitor.fast_paths_report()
     }
 }
+
+impl WindowMonitor {
+    #[inline]
+    pub(crate) fn gpu_meta(&self) -> Option<&rune::GpuMeta> {
+        self.gpu_meta.as_deref()
+    }
+
+    pub(crate) fn observe_gpu_meta(&mut self, meta: &rune::GpuMeta) {
+        if self.capture.is_frozen() {
+            return;
+        }
+        self.gpu_meta = Some(Box::new(meta.clone()));
+        self.sync_gauge();
+    }
+
+    pub(crate) fn observe_gpu_time(&mut self, completed: rune::CompletedGpuTime) {
+        if self.capture.is_frozen() {
+            return;
+        }
+        if let Some(ring) = self.export_ring.active_mut() {
+            let _ = ring.backfill_gpu_us(completed.seq, completed.gpu_us);
+        }
+        if let Some(peak) = self.held_peak.as_mut()
+            && peak.sample.seq == completed.seq
+            && let Some((frame, _)) = peak.export_frame.as_mut()
+        {
+            frame.set_gpu_us(completed.gpu_us);
+        }
+    }
+}
+
+pub(super) fn frame_work_parts(
+    update_ms: Option<f64>,
+    encode_ms: Option<f64>,
+) -> Option<std::time::Duration> {
+    let (u, e) = update_ms.zip(encode_ms)?;
+    let total_ms = u + e;
+    if !u.is_finite() || !e.is_finite() || u < 0.0 || e < 0.0 || !total_ms.is_finite() {
+        return None;
+    }
+    std::time::Duration::try_from_secs_f64(total_ms / 1000.0).ok()
+}

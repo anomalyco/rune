@@ -71,6 +71,11 @@ impl Renderer {
         let load = wgpu::LoadOp::Clear(clear_color);
         let prefix = self.cleared_range(view, &load, self.format, 0..plan.prefix_end);
         {
+            let ts = self.claim_active_gpu_timestamp_writes();
+            if ts.is_some() {
+                self.frame_draw_counters.mark_timestamps_written();
+            }
+            self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame-pose-only"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -83,7 +88,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -346,6 +351,7 @@ impl Renderer {
                         pass.set_pipeline(pipeline);
                         bound = Some(pipeline);
                     }
+                    self.frame_draw_counters.add_draws(1);
                     pass.draw(0..4, run);
                 },
             );

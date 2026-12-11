@@ -6,7 +6,17 @@ impl Renderer {
     /// `draw`'s part, when armed: redraws the armed rectangles into the kept frame (all of it
     /// when it's behind) and copies or blits it to `dst_view`. False when `draw` should draw whole.
     pub fn draw_armed(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView) -> bool {
-        self.draw_armed_with(encoder, dst_view, None)
+        self.draw_armed_timed(encoder, dst_view, None)
+    }
+
+    /// `draw_armed` with optional render-pass GPU timestamp writes.
+    pub fn draw_armed_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) -> bool {
+        self.draw_armed_with_timed(encoder, dst_view, None, timestamps, false)
     }
 
     /// `draw_armed` for `draw_with` (`hook`, cleared to `clear`): an opted-in compositor's
@@ -14,6 +24,17 @@ impl Renderer {
     /// reach an armed rectangle, and left as kept elsewhere. The damage state isn't locked while
     /// anything is drawn: `hook` may use the renderer.
     pub fn draw_armed_with(&self, encoder: &mut wgpu::CommandEncoder, dst_view: &wgpu::TextureView, hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>) -> bool {
+        self.draw_armed_with_timed(encoder, dst_view, hook, None, false)
+    }
+
+    pub(crate) fn draw_armed_with_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        dst_view: &wgpu::TextureView,
+        hook: Option<(&mut EffectBackdropHook<'_>, [f32; 4])>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        owns_ring: bool,
+    ) -> bool {
         let (hook, asked) = match hook { Some((hook, clear)) => (Some(hook), Some(clear)), None => (None, None) };
         let mut none = |_: EffectPhase<'_, '_>, _: &EffectSite<'_>| {};
         let slots = hook.is_some();
@@ -60,11 +81,16 @@ impl Renderer {
             }
             drop(guard);
             if slots {
-                self.encode_layers_with_backdrop(encoder, hook);
+                let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), hook);
+                let pass_ts = timestamps.and_then(|mut t| {
+                    if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
+                    (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
+                });
                 let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                self.draw_target_range_with_timed(encoder, dst_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook, pass_ts, owns_ring);
             } else {
-                self.draw_timed(encoder, dst_view, clear, None);
+                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+                self.draw_load_inner(encoder, dst_view, wgpu::LoadOp::Clear(clear), timestamps, owns_ring);
             }
             let mut d = lock(&self.damage);
             d.retained.step(RetainedEvent::FinishDraw { partial: false });
@@ -115,16 +141,52 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let mut pixel = if looped && partial { d.pixel.take() } else { None };
         drop(guard);
+        let begin_only = timestamps.as_ref().and_then(|t| {
+            t.beginning_of_pass_write_index
+                .map(|b| wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: Some(b),
+                    end_of_pass_write_index: None,
+                })
+        });
+        let end_only = timestamps.as_ref().and_then(|t| {
+            t.end_of_pass_write_index
+                .map(|e| wgpu::RenderPassTimestampWrites {
+                    query_set: t.query_set,
+                    beginning_of_pass_write_index: None,
+                    end_of_pass_write_index: Some(e),
+                })
+        });
         if partial {
             // No layer reaches the rectangles: their targets aren't drawn from, nor made again.
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            if runs.as_ref().is_none_or(|r| r.is_empty()) || layers_reached || self.layers.has_pending_cache_renders() {
-                self.encode_layers_timed(encoder, None, hook);
+            let layers_wrote_begin = if runs.as_ref().is_none_or(|r| r.is_empty())
+                || layers_reached
+                || self.layers.has_pending_cache_renders()
+            {
+                self.encode_layers_timed_inner(encoder, begin_only.as_ref(), hook)
             } else {
                 self.flush_uploads(encoder);
+                false
+            };
+            let pass_ts = timestamps.as_ref().and_then(|t| {
+                let beginning_of_pass_write_index =
+                    if layers_wrote_begin { None } else { t.beginning_of_pass_write_index };
+                let end_of_pass_write_index = if can_copy { t.end_of_pass_write_index } else { None };
+                (beginning_of_pass_write_index.is_some() || end_of_pass_write_index.is_some()).then_some(
+                    wgpu::RenderPassTimestampWrites {
+                        query_set: t.query_set,
+                        beginning_of_pass_write_index,
+                        end_of_pass_write_index,
+                    },
+                )
+            });
+            if owns_ring {
+                self.frame_draw_counters.mark_timestamps_written();
             }
+            self.frame_draw_counters.add_pass();
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("frame (damage)"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -134,7 +196,7 @@ impl Renderer {
                     ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: pass_ts,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
@@ -149,6 +211,7 @@ impl Renderer {
             for (n, &rect) in rects.iter().enumerate().filter(|_| !spoil) {
                 let [x, y, w, h] = rect;
                 pass.set_scissor_rect(x, y, w, h);
+                self.frame_draw_counters.add_draws(1);
                 if let Some(clear_pipeline) = &clear_pipeline {
                     pass.set_pipeline(clear_pipeline);
                     pass.draw(0..3, 0..1);
@@ -170,12 +233,17 @@ impl Renderer {
             }
         } else {
             // Behind: this frame draws whole, into the kept frame (a compositor's as its `draw_with` would).
+            let draw_ts = if can_copy { timestamps.clone() } else { begin_only.clone() };
+            let clear_color = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
             if slots {
-                self.encode_layers_with_backdrop(encoder, hook);
-                let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-                self.draw_target_range_with(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+                let layers_wrote_begin = self.encode_layers_timed_inner(encoder, draw_ts.as_ref(), hook);
+                let pass_ts = draw_ts.and_then(|mut t| {
+                    if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
+                    (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
+                });
+                self.draw_target_range_with_timed(encoder, &kept_view, self.format, wgpu::LoadOp::Clear(clear_color), 0..self.count, hook, pass_ts, owns_ring);
             } else {
-                self.draw_timed(encoder, &kept_view, clear, None);
+                self.draw_load_inner(encoder, &kept_view, wgpu::LoadOp::Clear(clear_color), draw_ts, owns_ring);
             }
         }
         // `RUNE_LOOP_CHECK=2`: this loop-only frame's picture, and the whole frame's beside it.
@@ -187,6 +255,8 @@ impl Renderer {
         } else {
             let pipeline = blit_pipeline.as_ref().expect("checked");
             let bind = blit_bind.as_ref().expect("checked");
+            self.frame_draw_counters.add_pass();
+            self.frame_draw_counters.add_draws(1);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("damage blit"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -199,7 +269,7 @@ impl Renderer {
                     },
                 })],
                 depth_stencil_attachment: None,
-                timestamp_writes: None,
+                timestamp_writes: end_only,
                 occlusion_query_set: None,
                 multiview_mask: None,
             });

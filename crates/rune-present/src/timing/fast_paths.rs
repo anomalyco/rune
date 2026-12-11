@@ -350,6 +350,7 @@ pub struct FrameFastPaths {
     seq: u64,
     remount: RemountFastPathSnapshot,
     upload: Option<UploadFastPathSnapshot>,
+    damage: Option<super::gpu::DamageFastPathSnapshot>,
 }
 
 impl FrameFastPaths {
@@ -366,7 +367,18 @@ impl FrameFastPaths {
             seq,
             remount,
             upload,
+            damage: None,
         }
+    }
+
+    /// Attaches cumulative GPU partial-damage vs whole-frame fallback totals for this window.
+    #[inline]
+    pub const fn with_damage(
+        mut self,
+        damage: Option<super::gpu::DamageFastPathSnapshot>,
+    ) -> Self {
+        self.damage = damage;
+        self
     }
 
     /// Monotonic [`super::stage::FrameGate`] toggle epoch latched at redraw entry for this frame.
@@ -393,5 +405,12 @@ impl FrameFastPaths {
     #[inline]
     pub const fn upload(&self) -> Option<&UploadFastPathSnapshot> {
         self.upload.as_ref()
+    }
+
+    /// Cumulative GPU partial-damage and whole-frame fallback totals when a live GPU surface drew
+    /// this frame; `None` on CPU-only or synthetic frames without damage telemetry.
+    #[inline]
+    pub const fn damage(&self) -> Option<&super::gpu::DamageFastPathSnapshot> {
+        self.damage.as_ref()
     }
 }

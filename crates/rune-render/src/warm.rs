@@ -213,6 +213,8 @@ impl Renderer {
             damage,
             pose: None,
             layer_encode_passes: std::sync::atomic::AtomicU64::new(0),
+            gpu_timer: None,
+            frame_draw_counters: gpu_timer::FrameDrawCounters::new(),
         }
     }
 
@@ -240,6 +242,8 @@ impl Renderer {
         self.ground = None;
         self.effects.clear();
         self.disarm_pose();
+        self.release_gpu_timer();
+        self.frame_draw_counters.reset();
         self.release_damage_retained();
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
@@ -322,6 +326,8 @@ impl Renderer {
             damage,
             pose: _,
             layer_encode_passes: _,
+            gpu_timer: _,
+            frame_draw_counters: _,
         } = self;
         Some(WarmRenderer {
             effect_warm,

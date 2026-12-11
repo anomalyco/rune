@@ -32,11 +32,13 @@ pub use export::ExportMeta;
 pub use export::gauge_breakdown;
 pub use export_ring::EXPORT_FLAG_BREACH;
 pub use export_ring::EXPORT_FLAG_HAS_ALLOC;
+pub use export_ring::EXPORT_FLAG_HAS_GPU_STATS;
 pub use export_ring::EXPORT_FLAG_HOST_VALID;
 pub use export_ring::EXPORT_FLAG_SATURATED;
 pub use export_ring::EXPORT_FLAG_STAGE_VALID;
 pub use export_ring::EXPORT_FLAG_TRIGGER_HIT;
 pub use export_ring::ExportFrame;
+pub use fast_paths::DamageFastPathsReport;
 pub use fast_paths::FastPathsReport;
 pub use fast_paths::RemountFastPathsReport;
 pub use fast_paths::UploadFastPathsReport;
@@ -56,7 +58,12 @@ pub use process::RestReclaim;
 pub use process::SamplingLease;
 pub use procwatch::Usage;
 pub use procwatch::alloc::ThreadTraffic;
+pub use rune::CompletedGpuTime;
+pub use rune::DamageFastPathSnapshot;
+pub use rune::DamageWholeReasons;
 pub use rune::FrameFastPaths;
+pub use rune::FrameGpuStats;
+pub use rune::GpuMeta;
 pub use rune::RemountBlockerCounts;
 pub use rune::RemountFastPathSnapshot;
 pub use rune::UploadFastPathSnapshot;
@@ -88,6 +95,8 @@ pub use stages::default_stage_group;
 mod export_tests;
 #[cfg(test)]
 mod fast_paths_tests;
+#[cfg(test)]
+mod gpu_export_tests;
 #[cfg(test)]
 mod layer_pools_tests;
 #[cfg(test)]

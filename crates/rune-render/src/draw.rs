@@ -74,12 +74,35 @@ impl Renderer {
         clear: [f32; 4],
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        let ts = self.claim_active_gpu_timestamp_writes();
+        let owns_ring = ts.is_some();
         // An opted-in compositor's partial frame (`Compositor::partial_frames`): only the armed
         // rectangles, as `draw` does.
-        if self.armed() && self.armed_for_compositor() && self.draw_armed_with(encoder, view, Some((hook, clear))) { return; }
-        self.encode_layers_with_backdrop(encoder, hook);
+        if self.armed()
+            && self.armed_for_compositor()
+            && self.draw_armed_with_timed(encoder, view, Some((hook, clear)), ts.clone(), owns_ring)
+        {
+            return;
+        }
+        let layers_wrote_begin = self.encode_layers_timed_inner(encoder, ts.as_ref(), hook);
+        let pass_ts = ts.and_then(|mut t| {
+            if layers_wrote_begin {
+                t.beginning_of_pass_write_index = None;
+            }
+            (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some())
+                .then_some(t)
+        });
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        self.draw_target_range_with(encoder, view, self.format, wgpu::LoadOp::Clear(clear), 0..self.count, hook);
+        self.draw_target_range_with_timed(
+            encoder,
+            view,
+            self.format,
+            wgpu::LoadOp::Clear(clear),
+            0..self.count,
+            hook,
+            pass_ts,
+            owns_ring,
+        );
     }
 
     /// Draws `range` into `view` (opening the pass with `load`), splitting the pass on `encoder`
@@ -99,10 +122,29 @@ impl Renderer {
         range: std::ops::Range<u32>,
         hook: &mut EffectBackdropHook<'_>,
     ) {
+        self.draw_target_range_with_timed(encoder, view, format, load, range, hook, None, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_target_range_with_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        format: wgpu::TextureFormat,
+        load: wgpu::LoadOp<wgpu::Color>,
+        range: std::ops::Range<u32>,
+        hook: &mut EffectBackdropHook<'_>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        owns_ring: bool,
+    ) {
         if range.is_empty() && range.end != self.count { return; }
         self.validate_layer_range(&range);
         self.flush_uploads(encoder);
         let range = self.cleared_range(view, &load, format, range);
+        if owns_ring {
+            self.frame_draw_counters.mark_timestamps_written();
+        }
+        self.frame_draw_counters.add_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -112,12 +154,13 @@ impl Renderer {
                 ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
             })],
             depth_stencil_attachment: None,
-            timestamp_writes: None,
+            timestamp_writes: timestamps.clone(),
             occlusion_query_set: None,
             multiview_mask: None,
         }).forget_lifetime();
         pass::apply_subrect_viewport(&mut pass, view, self.target_frame(None).1);
-        let mut active = ActivePass::owned(pass, encoder, view).with_opaque(load_is_opaque(&load));
+        let mut active = ActivePass::owned_timed(pass, encoder, view, timestamps)
+            .with_opaque(load_is_opaque(&load));
         self.draw_layer_range(&mut active, format, range, None, hook);
     }
 
@@ -241,6 +284,7 @@ impl Renderer {
         let mut bound_group: Option<BatchBind> = None;
         let mut bound_vertex = BoundVertex::None;
         let mut bound_style_block: Option<u32> = None;
+        let mut local_draws: u32 = 0;
         let start = self.image_batches.partition_point(|(batch, _)| batch.end <= range.start);
         for (batch, bind_kind) in self.image_batches[start..].iter().take_while(|(batch, _)| batch.start < range.end) {
             let span = batch.start.max(range.start)..batch.end.min(range.end);
@@ -326,6 +370,7 @@ impl Renderer {
                                     stats.record_shadow_absent_draw(&self.kinds, run.clone());
                                 }
                             }
+                                local_draws = local_draws.saturating_add(1);
                                 pass.draw(0..4, run);
                             });
                             is_split |= wide_split;
@@ -371,6 +416,7 @@ impl Renderer {
                                 stats.record_shadow_absent_draw(&self.kinds, wide);
                             }
                         }
+                        local_draws = local_draws.saturating_add(1);
                         pass.draw(0..4, compact);
                     }
                 });
@@ -392,6 +438,7 @@ impl Renderer {
                 draw_vis(span);
             }
         }
+        self.frame_draw_counters.add_draws(local_draws);
         if let Some(stats) = local_glyph_pack
             && stats.emitted_draws > 0
         {
@@ -470,30 +517,46 @@ impl Renderer {
     }
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {
-        if self.armed() && self.draw_armed(encoder, view) { return; }
-        self.draw_timed(encoder, view, clear, None);
+        let ts = self.claim_active_gpu_timestamp_writes();
+        let owns_ring = ts.is_some();
+        if self.armed() && self.draw_armed_with_timed(encoder, view, None, ts.clone(), owns_ring) {
+            return;
+        }
+        let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
+        self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), ts, owns_ring);
     }
 
     /// Draws over what `view` already holds instead of clearing it (headless overlays).
     pub fn draw_over(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
-        self.draw_load(encoder, view, wgpu::LoadOp::Load, None);
+        self.draw_load_inner(encoder, view, wgpu::LoadOp::Load, None, false);
     }
 
     pub fn draw_timed(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4], timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
         let clear = wgpu::Color { r: clear[0] as f64, g: clear[1] as f64, b: clear[2] as f64, a: clear[3] as f64 };
-        self.draw_load(encoder, view, wgpu::LoadOp::Clear(clear), timestamps);
+        self.draw_load_inner(encoder, view, wgpu::LoadOp::Clear(clear), timestamps, false);
     }
 
-    fn draw_load(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>) {
+    pub(crate) fn draw_load_inner(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+        timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        owns_ring: bool,
+    ) {
         #[cfg(feature = "media")]
         let timestamps = timestamps.or_else(|| self.surfaces.as_ref().and_then(|s| s.timestamp_writes()));
-        self.encode_layers_timed(encoder, timestamps.as_ref(), &mut |_, _| {});
-        let timestamps = timestamps.map(|mut t| {
-            if self.layer_stats().extra_passes > 0 { t.beginning_of_pass_write_index = None; }
-            t
+        let layers_wrote_begin = self.encode_layers_timed_inner(encoder, timestamps.as_ref(), &mut |_, _| {});
+        let timestamps = timestamps.and_then(|mut t| {
+            if layers_wrote_begin { t.beginning_of_pass_write_index = None; }
+            (t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some()).then_some(t)
         });
+        if owns_ring {
+            self.frame_draw_counters.mark_timestamps_written();
+        }
         let blurs = self.has_backdrop_blur();
         let range = self.cleared_range(view, &load, self.format, 0..self.count);
+        self.frame_draw_counters.add_pass();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

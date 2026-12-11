@@ -85,17 +85,29 @@ pub(in crate::window) fn prepare(
 
 /// Clears outside a window's rounded bottom corners, after everything else that drew into
 /// `target`.
+#[cfg(test)]
 pub(in crate::window) fn draw(
     pass: Option<&crate::render::csd_corners::CsdCorners>,
     encoder: &mut wgpu::CommandEncoder,
     target: &wgpu::TextureView,
     radius: f32,
 ) {
+    draw_timed(pass, encoder, target, radius, None);
+}
+
+/// Clears outside a window's rounded bottom corners with optional GPU render-pass timestamps.
+pub(in crate::window) fn draw_timed(
+    pass: Option<&crate::render::csd_corners::CsdCorners>,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    radius: f32,
+    timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+) {
     if radius <= 0. {
         return;
     }
     if let Some(pass) = pass {
-        pass.draw(encoder, target);
+        pass.draw_timed(encoder, target, timestamp_writes);
     }
 }
 

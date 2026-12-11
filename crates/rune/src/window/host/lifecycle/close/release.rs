@@ -34,6 +34,9 @@ impl Host {
             let native = &mut w.native;
             native.materials.teardown(native.mode.handover_mut());
         }
+        if let Some(t) = self.gpu_telemetry.as_deref_mut() {
+            t.invalidate_gpu_meta();
+        }
         self.reset_frame_presented();
         self.shutdown_retained_present();
         #[cfg(target_os = "windows")]

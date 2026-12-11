@@ -172,12 +172,21 @@ impl AlphaSurface {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn texture(&self) -> &wgpu::Texture { &self.texture }
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView) {
+        self.draw_timed(encoder, target, None);
+    }
+
+    pub fn draw_timed(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        timestamp_writes: Option<wgpu::RenderPassTimestampWrites<'_>>,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("straight alpha"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: target, depth_slice: None, resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
-            })], depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None,
+            })], depth_stencil_attachment: None, timestamp_writes, occlusion_query_set: None,
             multiview_mask: None,
         });
         pass.set_pipeline(&self.pipeline);

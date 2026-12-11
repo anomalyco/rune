@@ -62,6 +62,7 @@ pub struct FrameEncoded {
     encode_ms: Option<f64>,
     input_to_frame: Option<Duration>,
     cache_counts: Option<FrameCacheCounts>,
+    gpu_stats: Option<super::gpu::FrameGpuStats>,
     urgent_admitted: bool,
 }
 
@@ -149,6 +150,10 @@ impl FrameEncoded {
         /// Per-frame memo and paint-keep cache hit/miss counts for `Drawn` frames when supplied by
         /// the host; `None` for `Unchanged`, `Skipped`, or synthetic reports without runtime stats.
         cache_counts: Option<FrameCacheCounts>;
+        /// Per-frame GPU draw-call, render-pass, damage-ratio, and optional GPU duration counts
+        /// for GPU `Drawn` frames when supplied by the host; `None` for CPU-only, `Unchanged`,
+        /// `Skipped`, or synthetic reports without GPU telemetry.
+        gpu_stats: Option<super::gpu::FrameGpuStats>;
         /// For `Drawn` on a live window, when the CPU present call returned (right after
         /// `wgpu::Queue::present` or CPU surface present completed, before post-present bookkeeping).
         /// `>= at()`, and distinct from actual display scanout time (see
