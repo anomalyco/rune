@@ -11,7 +11,7 @@
 use crate::machine::{Attempt, Effects, Seq};
 
 #[cfg(test)]
-use super::touch_machine::Finger;
+use super::touch_machine::{Finger, PanOrigin};
 use super::touch_machine::{
     Mode, SlopResolution, TouchEffect, TouchInput, TouchState, TwoFingerTargets, step_touch,
 };
@@ -176,6 +176,12 @@ impl RuntimeCore {
     #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn touch_in_menu(&self) -> bool { self.pointer.touch.state.in_menu() }
 
+    /// Whether lifting the active touch must suppress web DOM focus activation (a long-press menu
+    /// or a touch that caught a coasting/rebounding viewport without pressing content).
+    #[inline]
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn touch_suppresses_activation(&self) -> bool { self.pointer.touch.state.suppresses_activation() }
+
     fn apply_hold_effects(&mut self, effects: Effects<HoldEffect>) -> bool {
         let mut fire = false;
         for effect in effects {
@@ -283,8 +289,8 @@ impl RuntimeCore {
                     self.pointer.note_button_up(crate::PointerButton::Primary);
                     self.pointer_leave();
                 }
-                TouchEffect::ClaimDrag { node, horizontal } => {
-                    if self.claim_press_drag(node, horizontal) && let Some((x, y)) = self.pointer.pos {
+                TouchEffect::ClaimDrag { node, horizontal, origin } => {
+                    if self.claim_press_drag_at(node, horizontal, Some(origin)) && let Some((x, y)) = self.pointer.pos {
                         self.refresh_hover(x, y);
                     }
                 }
@@ -335,12 +341,24 @@ impl RuntimeCore {
         }
         let now = self.now_clock();
         let policy = self.pointer.touch.policy;
-        let bypass_catch = self.pointer.autoscroll_held()
-            || self.pointer.press.is_held()
+        let target = self.primary_target(x, y);
+        let bypass_catch = self.pointer.autoscroll_active()
+            || self.pointer.captured()
+            || self.pointer.any_button_down()
+            || self.edit.selectable.phase.drag_active()
+            || self.edit.input_click.captured()
             || self.modal_blocking_point(x, y).is_some()
-            || self.primary_target(x, y).is_some_and(|ti| {
-                self.bare_resize_edge(ti).is_some() || self.bare_drag_region(ti)
-            });
+            || match (target, start.caught) {
+                (None, _) => self.host.titlebar.in_native_band(y),
+                (Some(ti), Some(caught)) => {
+                    self.bare_resize_edge(ti).is_some()
+                        || self.bare_drag_region(ti)
+                        || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
+                            !self.node_holds(ci, ti) || self.has_direct_drag_in_subtree(ti, ci)
+                        })
+                }
+                (Some(_), None) => false,
+            };
         let (mode, start_hold) = if let Some(caught) = start.caught && !bypass_catch {
             // Landed on an actively coasting or rebounding viewport: skip `press_down` so flying
             // content neither flashes pressed highlight nor steals/blurs focus, and never arm a hold.
@@ -352,6 +370,7 @@ impl RuntimeCore {
             (
                 Mode::Caught {
                     scroll,
+                    edge,
                     caught_id: caught.id,
                     caught_horizontal: caught.horizontal,
                     caught_vel,
@@ -405,16 +424,24 @@ impl RuntimeCore {
                     held.vel.record(Some(time), runtime_now, x - held.at.0, y - held.at.1);
                 }
             }
-            let is_pending = rt.pointer.touch.state.single().is_some_and(|f| matches!(f.mode, Mode::Pending { .. }));
+            let caught_axis = match rt.pointer.touch.state.single().map(|f| f.mode) {
+                Some(Mode::Caught { caught_horizontal, .. }) => Some(caught_horizontal),
+                _ => None,
+            };
             let slop = rt.pointer.touch.state.single_slop_query(id, (x, y)).map(|(origin, horizontal_bias, scroll)| {
                 let (press_drags, drag_axis) = (rt.press_drags(), rt.press_drag_axis());
                 let across = horizontal_bias.then(|| rt.scroll_at_axis(origin.0, origin.1, true)).flatten();
                 let same_axis_scroll = if horizontal_bias { across } else { scroll };
-                let can_claim = is_pending && (!press_drags || drag_axis == Some(!horizontal_bias));
-                SlopResolution {
-                    press_drags, drag_axis, across,
-                    claim: can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten(),
-                }
+                let claim = match caught_axis {
+                    Some(caught_h) => (horizontal_bias != caught_h)
+                        .then(|| rt.touch_drag_claim_at(origin, horizontal_bias, same_axis_scroll))
+                        .flatten(),
+                    None => {
+                        let can_claim = !press_drags || drag_axis == Some(!horizontal_bias);
+                        can_claim.then(|| rt.touch_drag_claim(horizontal_bias, same_axis_scroll)).flatten()
+                    }
+                };
+                SlopResolution { press_drags, drag_axis, across, claim }
             });
             let effects = step_touch(&mut rt.pointer.touch.state, TouchInput::Move { id, pos: (x, y), time, slop });
             if rt.pointer.touch.active_edge.is_none()
@@ -513,6 +540,20 @@ impl RuntimeCore {
         if !self.try_start_app_drag(app, &path, at) { return false; }
         self.host.haptics.push_at([crate::Haptic::Impact(crate::ImpactStrength::Medium)], self.now_clock());
         true
+    }
+
+    /// Whether `ti` (or an enclosing control strictly inside `caught_idx`) is a direct
+    /// `on_drag` or `El::touch_drags_at_once` control that should bypass `Mode::Caught`.
+    fn has_direct_drag_in_subtree(&self, ti: usize, caught_idx: usize) -> bool {
+        focus::ancestor_indices(&self.tree.nodes, Some(ti))
+            .take_while(|&p| p != caught_idx)
+            .any(|p| {
+                let n = &self.tree.nodes[p];
+                let h = &*n.handlers;
+                let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
+                let has_drag = !self.drags_out(n) && h.on_drag.is_some();
+                has_drag || (h.touch_at_once && has_payload)
+            })
     }
 
     /// Returns the held drag/payload source's handlers and whether it is an in-app payload source
@@ -629,3 +670,7 @@ mod hold_tests;
 #[cfg(test)]
 #[path = "touch_catch_tests.rs"]
 mod catch_tests;
+
+#[cfg(test)]
+#[path = "touch_fling_boost_tests.rs"]
+mod fling_boost_tests;

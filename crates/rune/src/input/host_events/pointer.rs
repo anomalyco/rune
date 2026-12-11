@@ -168,11 +168,11 @@ pub(crate) fn web_mouse_activate(action: ButtonAction) -> WebActivate {
 }
 
 /// Returns how a web touch release (`TouchPhase::Ended`) should activate DOM focus after its
-/// immediate frame. Lifting a finger after a long press (`ended_in_menu`) or while a pop-up menu
-/// is open leaves DOM focus alone so `[data-rune-menu]` keeps focus.
+/// immediate frame. Lifting a finger after a long press or tap-to-catch (`suppress_activate`), or
+/// while a pop-up menu is open, leaves DOM focus alone so menus and coast-catches never steal focus.
 #[cfg(any(target_arch = "wasm32", test))]
-pub(crate) fn web_touch_end_activate(rt: &RuntimeCore, document: bool, ended_in_menu: bool) -> WebActivate {
-    if ended_in_menu || rt.popup_menu().is_some() {
+pub(crate) fn web_touch_end_activate(rt: &RuntimeCore, document: bool, suppress_activate: bool) -> WebActivate {
+    if suppress_activate || rt.popup_menu().is_some() {
         return WebActivate::Never;
     }
     if !document || rt.has_focus() {

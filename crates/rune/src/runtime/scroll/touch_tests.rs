@@ -34,13 +34,13 @@ fn a_touch_pan_moves_the_axis_its_first_direction_picks() {
     rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = -20.0;
     *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting { id: strip, horizontal: true });
     let vertical = rt.touch_scroll_start(150.0, 50.0);
-    assert_eq!(held(&rt), Some((strip, true, true, Some(-20.0))), "caught, not handed to the page");
+    assert_eq!(held(&rt), Some((strip, true, true, Some(inv_rubber_band(-20.0, 700.0)))), "caught, not handed to the page");
     rt.touch_scroll_end(vertical, 0.0);
     assert_eq!(held(&rt), Some((strip, true, false, None)), "a tap lets it go back");
     let vertical = rt.touch_scroll_start(150.0, 50.0);
     assert_eq!(rt.touch_scroll_pan(150.0, 50.0, true, vertical), (Some(strip), true));
     rt.touch_scroll_move(strip, 10.0);
-    assert!(rt.scroll.scrolls[&strip].x.offset < -20.0 * 0.55, "still rubber-banding: {}", rt.scroll.scrolls[&strip].x.offset);
+    assert!(rt.scroll.scrolls[&strip].x.offset < -20.0, "pulling further outward continues without backward snap: {}", rt.scroll.scrolls[&strip].x.offset);
     rt.touch_scroll_end(Some(strip), 0.0);
 
     // Caught there, a vertical pan lets the strip go and moves the page.

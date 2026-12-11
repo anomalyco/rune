@@ -276,13 +276,23 @@ impl RuntimeCore {
         }
     }
 
+    /// Unbanded pan origin for viewport `id` on axis `horizontal`, inverting `rubber_band` when
+    /// overscrolled so resuming a caught rebound continues monotonically with zero backward snap.
+    fn touch_pan_origin(&self, id: NodeId, horizontal: bool) -> Option<f64> {
+        let rubber = self.allows_rubber_band(id, horizontal);
+        self.scroll.scrolls.get(&id).map(|st| {
+            let (offset, max) = if horizontal { (st.x.offset, st.x.max) } else { (st.offset, st.max) };
+            if rubber { inv_rubber_band(offset, max) } else { offset }
+        })
+    }
+
     /// A touch went down: it stops the momentum of the viewports under it and holds the
     /// vertical one until the pan picks its axis (`touch_scroll_pan`). A horizontal one still
     /// settling from an earlier touch (momentum or its edge return) holds where the finger
     /// caught it instead. Returns both the vertical viewport and any viewport caught mid-coast
     /// or mid-rebound before its motion is halted.
     pub(in crate::runtime) fn touch_scroll_start(&mut self, x: f32, y: f32) -> TouchScrollStart {
-        let across = self.scroll_at_axis(x, y, true).and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
+        let across = self.scroll_at_axis(x, y, true).and_then(|id| self.touch_pan_origin(id, true).map(|o| (id, o)));
         let vertical = self.scroll_at(x, y);
         if let Some(id) = vertical && let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.fold_slack();
@@ -298,7 +308,7 @@ impl RuntimeCore {
         } else {
             vertical_caught.or(across_caught)
         };
-        let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
+        let held = vertical.and_then(|id| self.touch_pan_origin(id, false).map(|o| (id, o)));
         self.step_touch(TouchEvent::Down { across, vertical: held });
         TouchScrollStart { vertical, caught }
     }
@@ -310,8 +320,8 @@ impl RuntimeCore {
         let across = horizontal
             .then(|| self.scroll_at_axis(x, y, true))
             .flatten()
-            .and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.x.offset)));
-        let held = vertical.and_then(|id| self.scroll.scrolls.get(&id).map(|st| (id, st.offset)));
+            .and_then(|id| self.touch_pan_origin(id, true).map(|o| (id, o)));
+        let held = vertical.and_then(|id| self.touch_pan_origin(id, false).map(|o| (id, o)));
         self.step_touch(TouchEvent::Pan { horizontal, across, vertical: held });
         match across {
             Some((id, _)) => (Some(id), true),

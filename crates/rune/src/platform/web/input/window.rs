@@ -133,17 +133,18 @@ impl Running {
             WindowEvent::Touch(touch) => {
                 let (ts_ms, telemetry) = pointer_telemetry::take_touch(&self.input.handle, touch.id as f64, self.app.rt().zoom());
                 let event_time = web_math::web_touch_event_time(self.app.rt().now_clock(), ts_ms, performance_now());
-                let ended_in_menu = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_in_menu();
+                let suppress_activate = matches!(touch.phase, TouchPhase::Ended) && self.app.rt().touch_suppresses_activation();
                 self.app.touch_at_with(touch, event_time, telemetry);
                 self.sync_touch_hold();
                 // A tap is a user activation: links, the clipboard and focus act before the handler
-                // returns. Lifting the finger after a long press opened a menu leaves DOM focus in
-                // the menu; in a page only a tap that left something focused needs activation.
+                // returns. Lifting the finger after a long press opened a menu or after catching a
+                // coasting scroll leaves DOM focus alone; in a page only a tap that left something
+                // focused needs activation.
                 if matches!(touch.phase, TouchPhase::Ended) {
                     activate = crate::input::host_events::web_touch_end_activate(
                         self.app.rt(),
                         self.input.document,
-                        ended_in_menu,
+                        suppress_activate,
                     );
                     immediate = true;
                 }

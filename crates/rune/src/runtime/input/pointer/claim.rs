@@ -180,6 +180,30 @@ impl RuntimeCore {
         candidates
     }
 
+    fn claiming_ancestor(
+        &self,
+        start: usize,
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let mut p = self.tree.nodes[start].parent();
+        while let Some(a) = p {
+            if !self.subtree_exiting(a)
+                && !self.subtree_unmounted(a)
+                && self.allowed(a)
+                && self.drags_with(a, crate::PointerButton::Primary)
+                && self.tree.nodes[a].handlers.claims_drag_axis == Some(horizontal)
+            {
+                let inner_scroll_wins = same_axis_scroll
+                    .and_then(|sid| self.tree.node_index.get(&sid).copied())
+                    .is_some_and(|si| si != a && self.node_holds(a, si));
+                return (!inner_scroll_wins).then_some(self.tree.nodes[a].id);
+            }
+            p = self.tree.nodes[a].parent();
+        }
+        None
+    }
+
     /// Resolves the innermost live, allowed [`El::claims_drag_axis`] ancestor for `horizontal`
     /// when a touch finger leaves `TOUCH_SLOP`, yielding to `same_axis_scroll` if that scroll
     /// viewport sits strictly inside the claiming ancestor. A draggable descendant with an
@@ -207,22 +231,25 @@ impl RuntimeCore {
         {
             return None;
         }
-        let mut p = n.parent();
-        while let Some(a) = p {
-            if !self.subtree_exiting(a)
-                && !self.subtree_unmounted(a)
-                && self.allowed(a)
-                && self.drags_with(a, crate::PointerButton::Primary)
-                && self.tree.nodes[a].handlers.claims_drag_axis == Some(horizontal)
-            {
-                let inner_scroll_wins = same_axis_scroll
-                    .and_then(|sid| self.tree.node_index.get(&sid).copied())
-                    .is_some_and(|si| si != a && self.node_holds(a, si));
-                return (!inner_scroll_wins).then_some(self.tree.nodes[a].id);
-            }
-            p = self.tree.nodes[a].parent();
+        self.claiming_ancestor(i, horizontal, same_axis_scroll)
+    }
+
+    /// Like [`Self::touch_drag_claim`] for a `Mode::Caught` touch where `press_down` was skipped:
+    /// resolves a perpendicular [`El::claims_drag_axis`] ancestor from `origin` without requiring
+    /// a pre-existing held press on the child.
+    pub(in crate::runtime) fn touch_drag_claim_at(
+        &self,
+        origin: (f32, f32),
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<NodeId> {
+        let start = self.primary_target(origin.0, origin.1)
+            .or_else(|| self.chain_start(origin.0, origin.1))?;
+        let n = &self.tree.nodes[start];
+        if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
+            return None;
         }
-        None
+        self.claiming_ancestor(start, horizontal, same_axis_scroll)
     }
 
     /// Queues one cancelled `Phase::Up` for an active descendant `on_drag` without dropping the
@@ -253,6 +280,18 @@ impl RuntimeCore {
     /// focus, clears its pressed visual state, and queues `Phase::Down` at the original press
     /// origin.
     pub(in crate::runtime) fn claim_press_drag(&mut self, node: NodeId, horizontal: bool) -> bool {
+        self.claim_press_drag_at(node, horizontal, None)
+    }
+
+    /// Like [`Self::claim_press_drag`], also supporting a perpendicular `Mode::Caught` claim when
+    /// no child `Held` press exists yet (starting a paired primary touch drag on `node` at
+    /// `origin`).
+    pub(in crate::runtime) fn claim_press_drag_at(
+        &mut self,
+        node: NodeId,
+        horizontal: bool,
+        origin: Option<(f32, f32)>,
+    ) -> bool {
         let Some(&ai) = self.tree.node_index.get(&node) else { return false };
         if self.subtree_exiting(ai)
             || self.subtree_unmounted(ai)
@@ -262,28 +301,53 @@ impl RuntimeCore {
         {
             return false;
         }
-        let Some((at, touch, activation, press_mods, down_time)) = self.pointer.press.held().map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time)) else { return false };
         let Some(handler) = self.tree.nodes[ai].handlers.on_drag.clone() else { return false };
-        if self.pointer.app_drag.is_pending() {
-            self.cancel_app_drag_with(false);
+        if let Some((at, touch, activation, press_mods, down_time)) = self
+            .pointer
+            .press
+            .held()
+            .map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time))
+        {
+            if self.pointer.app_drag.is_pending() {
+                self.cancel_app_drag_with(false);
+            }
+            self.queue_cancelled_held_drag();
+            let path = self.tree.nodes[ai].path.clone();
+            let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
+            let Some(held) = self.pointer.press.held_mut() else { return false };
+            held.path = path.to_string();
+            held.drag = down;
+            held.hit = capture::Hit::down(false);
+            held.moved = true;
+            held.drag_out = None;
+            held.link = None;
+            held.pressed_on_down = false;
+            held.drag_handler = Some(handler);
+            held.claim = DragClaim::Settled;
+            self.pointer.hover_dirty = true;
+            self.pointer.end_press_repeat();
+            self.begin_pressing_observer();
+            self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
+            return true;
         }
-        self.queue_cancelled_held_drag();
+        let Some(at) = origin else { return false };
+        let now = self.now_clock();
+        let press_mods = self.pointer.touch.down_mods;
+        let down_time = self.pointer.touch.down_time;
         let path = self.tree.nodes[ai].path.clone();
-        let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, touch) };
-        let Some(held) = self.pointer.press.held_mut() else { return false };
-        held.path = path.to_string();
-        held.drag = down;
-        held.hit = capture::Hit::down(false);
+        let down = Drag { press_mods, time: down_time, ..self.down_drag(ai, at.0, at.1, 1, true) };
+        self.pointer.note_button_down(crate::PointerButton::Primary);
+        let mut held = capture::Held::new(path.to_string(), down, crate::PointerButton::Primary, at, now, false, None)
+            .drag_handler(Some(handler))
+            .velocity(self.start_drag_velocity(true));
+        held.touch = true;
         held.moved = true;
-        held.drag_out = None;
-        held.link = None;
-        held.pressed_on_down = false;
-        held.drag_handler = Some(handler);
         held.claim = DragClaim::Settled;
+        self.pointer.hold_press(held);
         self.pointer.hover_dirty = true;
         self.pointer.end_press_repeat();
         self.begin_pressing_observer();
-        self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), activation);
+        self.frame.queue.push_press(Action::Drag(path.to_string(), down, crate::PointerButton::Primary), None);
         true
     }
 }
