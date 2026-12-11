@@ -12,7 +12,7 @@
 
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 
-use wayland_backend::client::{Backend, ObjectId};
+use wayland_backend::client::{Backend, ObjectId, WaylandError};
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_registry::WlRegistry;
@@ -184,6 +184,36 @@ pub(super) fn pool_layout(size: (u32, u32)) -> Option<PoolLayout> {
     Some(PoolLayout { size: (width, height), stride, len, pool_size })
 }
 
+/// Returns `true` when `err` indicates a fatal Wayland socket or protocol failure (anything other
+/// than transient `WouldBlock` / `Interrupted` socket backpressure).
+fn is_fatal_wayland_error(err: &WaylandError) -> bool {
+    match err {
+        WaylandError::Io(io) => !matches!(
+            io.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+        ),
+        WaylandError::Protocol(_) => true,
+    }
+}
+
+/// Finalizes slot tracking after `wl_surface.commit()` and `conn.flush()`. Returns `false` when
+/// flushing or the display backend hit a fatal error so failed presents neither mark the buffer
+/// slot busy nor emit `RestEvent::Drew`.
+pub(super) fn finish_present(
+    slots: &mut Slots,
+    at: usize,
+    put: Put<'_>,
+    flush_err: Option<&WaylandError>,
+    last_err: Option<&WaylandError>,
+) -> bool {
+    if flush_err.is_some_and(is_fatal_wayland_error) || last_err.is_some_and(is_fatal_wayland_error) {
+        slots.painted(at);
+        return false;
+    }
+    slots.committed(at, put);
+    true
+}
+
 impl Frames {
     pub(super) fn has_alpha(&self) -> bool { self.format == wl_shm::Format::Argb8888 }
 
@@ -301,9 +331,9 @@ impl Frames {
             if self.surface.version() >= 4 { self.surface.damage_buffer(x, y, w, h); } else { self.surface.damage(0, 0, i32::MAX, i32::MAX); }
         }
         self.surface.commit();
-        self.conn.flush().ok();
-        pool.slots.committed(at, put);
-        true
+        let flush_err = self.conn.flush().err();
+        let last_err = self.conn.backend().last_error();
+        finish_present(&mut pool.slots, at, put, flush_err.as_ref(), last_err.as_ref())
     }
 
     pub(super) fn commit(&self) {

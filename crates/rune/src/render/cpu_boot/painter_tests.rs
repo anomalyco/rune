@@ -515,3 +515,80 @@ fn cpu_painter_reading_released_gpu_only_image_triggers_reload_and_repaints() {
         .expect("frame 3 paint");
     assert_eq!(p3.dirty_tiles, 0, "unchanged reconstructed page must stay clean");
 }
+
+#[test]
+fn cpu_painter_give_back_releases_prev_and_scratch_without_thrashing_active_frames() {
+    use std::collections::HashMap;
+
+    let size = (256u32, 128u32);
+    let tiles = (size.0.div_ceil(TILE_W) * size.1.div_ceil(TILE_H)) as usize;
+    let (atlas, images) = (Atlas::new(), ImageAtlas::default());
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    let mut resident = HashMap::new();
+
+    let make_scene = |dx: f32, first_fill: [f32; 4]| -> Vec<Instance> {
+        let mut out = Vec::with_capacity(64);
+        out.push(rect([4.0 + dx, 4.0, 20.0, 20.0], first_fill));
+        for i in 1..64usize {
+            let x = ((i * 19) % 220) as f32 + dx;
+            let y = ((i * 13) % 100) as f32;
+            out.push(rect([x, y, 16.0, 12.0], [0.2, 0.4, 0.7, 1.0]));
+        }
+        out
+    };
+
+    // Frame 1 + shifted Frame 2 + recoloured Frame 3 populate `prev` and all scratch vectors.
+    let f1 = make_scene(0.0, [0.8, 0.2, 0.2, 1.0]);
+    let f2 = make_scene(2.0, [0.8, 0.2, 0.2, 1.0]);
+    let f3 = make_scene(2.0, [0.2, 0.8, 0.2, 1.0]);
+    for insts in [&f1, &f2, &f3] {
+        let scene = Scene::new(insts, &atlas, &images, size, CLEAR).srgb_blend(true);
+        painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+    }
+    // Active soft trim keeps `prev` and scratch warm so active frames never reallocate.
+    painter.trim_unused(&mut resident);
+    assert!(painter.prev.is_some());
+    assert_eq!(painter.hashes.len(), tiles);
+    assert!(painter.next.capacity() > 0);
+    assert!(painter.each.capacity() > 0);
+    assert!(painter.changed.capacity() > 0);
+    assert!(painter.marked.capacity() > 0);
+    assert!(painter.spare_bins.bounds.capacity() > 0);
+    assert!(painter.redo.capacity() > 0);
+
+    // Visible idle rest (`give_back(false)`) frees `prev` and scratch while keeping tile `hashes`.
+    assert!(!painter.give_back(false, &mut resident));
+    assert!(painter.prev.is_none());
+    assert_eq!(painter.next.capacity(), 0);
+    assert_eq!(painter.each.capacity(), 0);
+    assert_eq!(painter.dirty.capacity(), 0);
+    assert_eq!(painter.dirty_rects.capacity(), 0);
+    assert_eq!(painter.changed.capacity(), 0);
+    assert_eq!(painter.marked.capacity(), 0);
+    assert_eq!(painter.spare_bins.bounds.capacity(), 0);
+    assert_eq!(painter.flats.capacity(), 0);
+    assert_eq!(painter.redo.capacity(), 0);
+    assert_eq!(painter.hashes.len(), tiles, "tile hashes stay intact for incremental wake");
+
+    // Waking on the unchanged scene skips every tile and rebuilds `prev` cleanly.
+    let scene3 = Scene::new(&f3, &atlas, &images, size, CLEAR).srgb_blend(true);
+    let wake = painter.paint(&scene3, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+    assert_eq!(wake.dirty_tiles, 0);
+    assert!(wake.rects.is_empty());
+    assert!(painter.prev.is_some());
+    assert_eq!(buf, full_frame(&f3, size));
+
+    // Hidden rest (`give_back(true)`) releases tile hashes too and repaints whole cleanly on wake.
+    assert!(!painter.give_back(true, &mut resident));
+    assert!(painter.prev.is_none());
+    assert_eq!(painter.hashes.capacity(), 0);
+    assert!(painter.flags.is_none());
+    assert_eq!(painter.size, (0, 0));
+    assert_eq!(painter.stride, 0);
+
+    buf.fill(0);
+    let restored = painter.paint(&scene3, &mut Target::new(&mut buf, size.0, size.1)).unwrap();
+    assert_eq!(restored.dirty_tiles, tiles);
+    assert_eq!(buf, full_frame(&f3, size));
+}
