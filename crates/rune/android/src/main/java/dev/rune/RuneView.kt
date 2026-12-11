@@ -112,6 +112,7 @@ open class RuneView @JvmOverloads constructor(
     }
     private var a11yWakeRunnable: Runnable? = null
     private val clipboard: RuneClipboard
+    private val credentials: RuneCredentials
     private val selectionOverlay: RuneSelectionOverlay
     private val accessibilityManager: AccessibilityManager? =
         context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
@@ -213,6 +214,7 @@ open class RuneView @JvmOverloads constructor(
     init {
         System.loadLibrary(libName)
         clipboard = RuneClipboard.getOrCreate(context)
+        credentials = RuneCredentials.getOrCreate(context)
         selectionOverlay = RuneSelectionOverlay(
             hostView = this,
             onHandleGrab = { kind, xPx, yPx -> if (!detached) nativeSelectionHandleGrab(kind, xPx, yPx) },
@@ -1437,6 +1439,9 @@ open class RuneView @JvmOverloads constructor(
 
     /** Called by Rust during [nativeInit] to bind the process-wide clipboard wrapper. */
     fun getClipboard(): RuneClipboard = clipboard
+
+    /** Called by Rust during [nativeInit] to bind the process-wide Keystore credential store. */
+    fun getCredentials(): RuneCredentials = credentials
 
     /**
      * Called by Rust (UI thread) when the active window requests a translucent surface

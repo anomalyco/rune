@@ -2,10 +2,11 @@
 //! a refresh token.
 //!
 //! [`Credentials::system`] is the store the platform keeps for the person: the Keychain on macOS
-//! and iOS (generic passwords), Credential Manager on Windows (generic credentials) and the
+//! and iOS (generic passwords), Credential Manager on Windows (generic credentials), Android
+//! Keystore (AES-256-GCM key with app-private `SharedPreferences` blobs) on Android, and the
 //! Secret Service over D-Bus on Linux (GNOME Keyring, KWallet; needs Rune's `dbus` feature).
-//! The web and Android have no store and return [`CredentialError::Unsupported`], so an app can
-//! fall back to asking each launch.
+//! The web has no store and returns [`CredentialError::Unsupported`], so an app can fall back to
+//! asking each launch.
 //!
 //! A credential is keyed by a service name (a URL or a reverse-DNS name such as
 //! `com.example.notes.api`) and holds an account name and a secret as bytes. The service-only
@@ -47,9 +48,9 @@
 //! own API or the D-Bus connection make are outside Rune's reach.
 //!
 //! Verification status: the Windows backend has been exercised against the real Credential
-//! Manager through an opt-in ignored test. The macOS/iOS Keychain and Linux Secret Service
-//! backends have been compiled and unit-tested behind internal seams, without live calls to a
-//! real Keychain or Secret Service daemon.
+//! Manager through an opt-in ignored test. The macOS/iOS Keychain, Android Keystore, and Linux
+//! Secret Service backends have been compiled and unit-tested behind internal seams, without live
+//! calls to a real Keychain, Android Keystore, or Secret Service daemon.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -62,6 +63,10 @@ use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod account_tests;
+#[cfg(any(test, target_os = "android"))]
+pub(crate) mod android;
+#[cfg(test)]
+mod android_tests;
 #[cfg(any(test, target_vendor = "apple"))]
 mod apple;
 #[cfg(test)]
@@ -86,8 +91,7 @@ pub enum CredentialError {
     /// store's length limit), or the secret is larger than the store keeps (Credential Manager
     /// keeps 2,560 bytes).
     Invalid,
-    /// This platform has no credential store (the web, Android, Linux without the `dbus`
-    /// feature).
+    /// This platform has no credential store (the web, Linux without the `dbus` feature).
     Unsupported,
     /// The person declined a prompt, or the store stayed locked.
     Denied,
@@ -232,8 +236,8 @@ impl Credentials {
     /// [`delete_account`](Self::delete_account) consistently for a multi-account service rather
     /// than mixing them with service-only [`read`](Self::read) / [`write`](Self::write) /
     /// [`delete`](Self::delete): Windows Credential Manager stores exact-account entries under
-    /// a separate composite `TargetName`, whereas Apple Keychain, Linux Secret Service and
-    /// in-memory stores share the underlying `(service, account)` items.
+    /// a separate composite `TargetName`, whereas Apple Keychain, Android Keystore, Linux Secret
+    /// Service and in-memory stores share the underlying `(service, account)` items.
     pub fn write_account(
         &self,
         service: &str,
@@ -398,6 +402,8 @@ fn lock(map: &Memory) -> std::sync::MutexGuard<'_, BTreeMap<String, BTreeMap<Str
     map.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+#[cfg(target_os = "android")]
+use android as system;
 #[cfg(target_vendor = "apple")]
 use apple as system;
 #[cfg(all(target_os = "linux", feature = "dbus"))]
@@ -405,7 +411,12 @@ use secret_service as system;
 #[cfg(target_os = "windows")]
 use windows as system;
 
-#[cfg(not(any(target_vendor = "apple", target_os = "windows", all(target_os = "linux", feature = "dbus"))))]
+#[cfg(not(any(
+    target_os = "android",
+    target_vendor = "apple",
+    target_os = "windows",
+    all(target_os = "linux", feature = "dbus"),
+)))]
 mod system {
     use super::{Credential, CredentialError};
 

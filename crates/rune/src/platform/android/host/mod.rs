@@ -124,6 +124,7 @@ impl ViewBridge {
             }
             let open_url = get_method(c"openUrl", c"(Ljava/lang/String;)Ljava/lang/String;");
             let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
+            let get_credentials = get_method(c"getCredentials", c"()Ldev/rune/RuneCredentials;");
             let update_selection_ui =
                 get_method(c"updateSelectionUi", super::selection_jni::UPDATE_SELECTION_UI_SIG);
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
@@ -135,6 +136,7 @@ impl ViewBridge {
             if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
             if !open_url.is_null() { bridge::set_link_target(env, view, open_url); }
             if !get_clipboard.is_null() { bridge::init_clipboard(env, view, get_clipboard); }
+            if !get_credentials.is_null() { super::credentials_jni::init_credentials(env, view, get_credentials); }
             super::pipeline_cache::capture_cache_dir_from_view(env, view);
             let global = new_global(env, view);
             if global.is_null() {

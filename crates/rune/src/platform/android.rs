@@ -14,6 +14,8 @@ mod a11y;
 mod accessibility_prefs_tests;
 #[cfg(target_os = "android")]
 pub(crate) mod bridge;
+#[cfg(target_os = "android")]
+pub(crate) mod credentials_jni;
 #[cfg(test)]
 mod capture_exclusion_tests;
 #[cfg(target_os = "android")]
