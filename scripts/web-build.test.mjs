@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const SCRIPT = resolve(fileURLToPath(new URL('./web-build.sh', import.meta.url)));
 
-function makeStubWorkspace() {
+function makeStubWorkspace({ packageFeatures } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'rune-web-build-test-'));
     const bin = join(dir, 'bin');
     const target = join(dir, 'target');
@@ -33,6 +33,7 @@ function makeStubWorkspace() {
                 name: 'demo',
                 manifest_path: join(dir, 'Cargo.toml'),
                 dependencies: [],
+                ...(packageFeatures ? { features: packageFeatures } : {}),
                 targets: [
                     {
                         name: 'demo',
@@ -57,6 +58,7 @@ JSON
 fi
 if [[ "\${1:-}" == "build" ]]; then
     printf '%s\\n' "$@" >> "${join(dir, 'cargo-args')}"
+    printf -- '---\\n' >> "${join(dir, 'cargo-args')}"
     profile=release
     for ((i = 1; i <= $#; i++)); do
         if [[ "\${!i}" == "--profile" ]]; then
@@ -96,7 +98,11 @@ while (($#)); do
 done
 mkdir -p "$out_dir"
 printf 'export default async function init() {}\\n' > "$out_dir/\${out_name}.js"
-printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+if [[ "$out_name" == "app-webgl" ]]; then
+    printf '\\0asm\\1\\0\\0\\0webgl-extra-bytes' > "$out_dir/\${out_name}_bg.wasm"
+else
+    printf '\\0asm\\1\\0\\0\\0' > "$out_dir/\${out_name}_bg.wasm"
+fi
 `,
     );
     chmodSync(bindgenPath, 0o755);
@@ -197,11 +203,102 @@ test('generated index.html starts wasm without navigator.gpu so WebGL2 and CPU-f
         assert.equal(failed.statusText, 'Error: wasm init failed');
         assert.equal(failed.errors.length, 1);
 
+        // Default single-binary builds must not emit dual-GPU artifacts.
+        assert.equal(existsSync(join(ws.out, 'app-webgl.js')), false);
+        assert.equal(existsSync(join(ws.out, 'app-webgl_bg.wasm')), false);
+        assert.equal(existsSync(join(ws.out, 'loader.js')), false);
+
         // Existing custom index.html without the generated-by marker is preserved.
         const custom = '<!doctype html><title>Custom</title>';
         writeFileSync(join(ws.out, 'index.html'), custom);
         execFileSync('bash', [SCRIPT, 'demo', '--out', ws.out], { cwd: ws.dir, env: ws.env });
         assert.equal(readFileSync(join(ws.out, 'index.html'), 'utf8'), custom);
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--dual-gpu builds slim WebGPU and WebGL2 fallback variants with loader.js and reports both sizes', () => {
+    const ws = makeStubWorkspace();
+    try {
+        const stdout = execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+            encoding: 'utf8',
+        });
+        assert.ok(existsSync(join(ws.out, 'app.js')));
+        assert.ok(existsSync(join(ws.out, 'app_bg.wasm')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl.js')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm')));
+        assert.ok(existsSync(join(ws.out, 'loader.js')));
+
+        const invocations = readFileSync(join(ws.dir, 'cargo-args'), 'utf8')
+            .trim()
+            .split('---')
+            .map((chunk) => chunk.trim().split('\n').filter(Boolean))
+            .filter((args) => args.length > 0);
+        assert.equal(invocations.length, 2, 'dual-gpu must run cargo build twice');
+        assert.ok(!invocations[0].includes('--features'), 'primary WebGPU build must omit webgl feature');
+        const featIdx = invocations[1].indexOf('--features');
+        assert.ok(featIdx >= 0 && invocations[1][featIdx + 1] === 'rune/webgl');
+
+        assert.match(stdout, /webgpu\s+.*app_bg\.wasm:.*bytes raw,.*bytes gzip/);
+        assert.match(stdout, /webgl\s+.*app-webgl_bg\.wasm:.*bytes raw,.*bytes gzip \(\+/);
+
+        const html = readFileSync(join(ws.out, 'index.html'), 'utf8');
+        assert.ok(html.includes("import { bootRune } from './loader.js';"));
+        assert.ok(html.includes('await bootRune();'));
+        assert.ok(html.includes('touch-action:pinch-zoom'));
+        assert.ok(html.includes(':focus-visible'));
+
+        // Passing the WebGL feature in --features alongside --dual-gpu fails fast so WebGPU stays slim.
+        assert.throws(
+            () => execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--features', 'rune/webgl', '--out', ws.out], {
+                cwd: ws.dir,
+                env: ws.env,
+                stdio: 'pipe',
+            }),
+            /omit 'rune/webgl' from --features/,
+        );
+    } finally {
+        rmSync(ws.dir, { recursive: true, force: true });
+    }
+});
+
+test('--dual-gpu prefers package webgl feature and supports --split-webgl, --webgl-feature, and --no-html', () => {
+    const ws = makeStubWorkspace({ packageFeatures: { webgl: ['rune/webgl'] } });
+    try {
+        execFileSync('bash', [SCRIPT, 'demo', '--split-webgl', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        assert.equal(existsSync(join(ws.out, 'index.html')), false);
+        assert.ok(existsSync(join(ws.out, 'loader.js')));
+        assert.ok(existsSync(join(ws.out, 'app-webgl_bg.wasm')));
+
+        const invocations = readFileSync(join(ws.dir, 'cargo-args'), 'utf8')
+            .trim()
+            .split('---')
+            .map((chunk) => chunk.trim().split('\n').filter(Boolean))
+            .filter((args) => args.length > 0);
+        assert.equal(invocations.length, 2);
+        const featIdx = invocations[1].indexOf('--features');
+        assert.ok(featIdx >= 0 && invocations[1][featIdx + 1] === 'webgl');
+
+        // Explicit --webgl-feature overrides auto-detection.
+        rmSync(join(ws.dir, 'cargo-args'));
+        execFileSync('bash', [SCRIPT, 'demo', '--dual-gpu', '--webgl-feature', 'custom-gl', '--no-html', '--out', ws.out], {
+            cwd: ws.dir,
+            env: ws.env,
+        });
+        const customInvocations = readFileSync(join(ws.dir, 'cargo-args'), 'utf8')
+            .trim()
+            .split('---')
+            .map((chunk) => chunk.trim().split('\n').filter(Boolean))
+            .filter((args) => args.length > 0);
+        assert.equal(customInvocations.length, 2);
+        const customIdx = customInvocations[1].indexOf('--features');
+        assert.ok(customIdx >= 0 && customInvocations[1][customIdx + 1] === 'custom-gl');
     } finally {
         rmSync(ws.dir, { recursive: true, force: true });
     }
