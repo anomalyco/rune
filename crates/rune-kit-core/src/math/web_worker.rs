@@ -11,7 +11,7 @@
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
 //!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
 //!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
-//!   wire validation + `skrifa`/`tiny-skia` rasterisation with `<= 4096 × 4096` WebGL2 texture
+//!   wire validation + `skrifa`/Canvas 2D rasterisation with `<= 4096 × 4096` WebGL2 texture
 //!   caps.
 //! - The lifecycles are [`super::web_assets`] and [`super::worker_machine`]; this file carries
 //!   their effects out.

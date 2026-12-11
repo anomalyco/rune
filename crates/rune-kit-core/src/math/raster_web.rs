@@ -349,42 +349,62 @@ fn render_display_list(
                 if commands.is_empty() {
                     continue;
                 }
-                let ox = f64::from(margin_px + x * em_px);
-                let oy = f64::from(top + y * em_px);
-                let em = f64::from(em_px);
+                let ox = margin_px + x * em_px;
+                let oy = top + y * em_px;
                 let path = web_sys::Path2d::new().ok()?;
                 let mut has_ops = false;
+                let mut has_subpath = false;
+                let mut last_move = (0.0_f64, 0.0_f64);
                 for &cmd in commands {
                     match cmd {
                         PathCmd::MoveTo(px, py) => {
+                            let mx = f64::from(ox + px * em_px);
+                            let my = f64::from(oy + py * em_px);
                             has_ops = true;
-                            path.move_to(ox + f64::from(px) * em, oy + f64::from(py) * em);
+                            has_subpath = true;
+                            last_move = (mx, my);
+                            path.move_to(mx, my);
                         }
                         PathCmd::LineTo(px, py) => {
+                            if !has_subpath {
+                                path.move_to(last_move.0, last_move.1);
+                                has_subpath = true;
+                            }
                             has_ops = true;
-                            path.line_to(ox + f64::from(px) * em, oy + f64::from(py) * em);
+                            path.line_to(f64::from(ox + px * em_px), f64::from(oy + py * em_px));
                         }
                         PathCmd::QuadTo(x1, y1, px, py) => {
+                            if !has_subpath {
+                                path.move_to(last_move.0, last_move.1);
+                                has_subpath = true;
+                            }
                             has_ops = true;
                             path.quadratic_curve_to(
-                                ox + f64::from(x1) * em,
-                                oy + f64::from(y1) * em,
-                                ox + f64::from(px) * em,
-                                oy + f64::from(py) * em,
+                                f64::from(ox + x1 * em_px),
+                                f64::from(oy + y1 * em_px),
+                                f64::from(ox + px * em_px),
+                                f64::from(oy + py * em_px),
                             );
                         }
                         PathCmd::CubicTo(x1, y1, x2, y2, px, py) => {
+                            if !has_subpath {
+                                path.move_to(last_move.0, last_move.1);
+                                has_subpath = true;
+                            }
                             has_ops = true;
                             path.bezier_curve_to(
-                                ox + f64::from(x1) * em,
-                                oy + f64::from(y1) * em,
-                                ox + f64::from(x2) * em,
-                                oy + f64::from(y2) * em,
-                                ox + f64::from(px) * em,
-                                oy + f64::from(py) * em,
+                                f64::from(ox + x1 * em_px),
+                                f64::from(oy + y1 * em_px),
+                                f64::from(ox + x2 * em_px),
+                                f64::from(oy + y2 * em_px),
+                                f64::from(ox + px * em_px),
+                                f64::from(oy + py * em_px),
                             );
                         }
-                        PathCmd::Close => path.close_path(),
+                        PathCmd::Close => {
+                            path.close_path();
+                            has_subpath = false;
+                        }
                     }
                 }
                 if has_ops {
