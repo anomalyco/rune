@@ -311,7 +311,8 @@ impl RuntimeCore {
         }
         if let Some((edge, inset, tail)) = sticky_y {
             let (frame, viewport) = self.sticky_frame_of(i, edge);
-            let dy = sticky::shift(edge, if tail { inset - h } else { inset }, rect, frame);
+            let eff_inset = if tail { inset - h } else { inset };
+            let dy = sticky::shift(edge, eff_inset, rect, frame);
             stuck_xy[1] = dy;
             if edge == crate::el::StickyEdge::Top {
                 kids_fade = self.stuck_fade(i, top + dy, pinh.dy);
@@ -320,7 +321,23 @@ impl RuntimeCore {
             pinh.scroll_rigid(1, dy);
             // A header stuck vertically cancels the viewport scroll offset and pins to the
             // viewport edge; drop any inherited content-reflow phase so it stays flush with it.
-            let clear_snap = dy != 0.0 && {
+            // Also clear when already flush at the sticky edge (`dy == 0.0` at `scroll == 0.0`)
+            // so scrolling slightly never flips `in_scroll` / `snap_phase` on a stationary header.
+            let edge_eps = 1.0 / (64.0 * self.env.scale.max(1.0)) + 1e-4;
+            let at_sticky_edge = match edge {
+                crate::el::StickyEdge::Top => {
+                    frame[0].is_finite()
+                        && (top - (frame[0] + eff_inset)).abs() <= edge_eps
+                        && frame[3] > rect[1]
+                }
+                crate::el::StickyEdge::Bottom => {
+                    frame[1].is_finite()
+                        && (rect[1] - (frame[1] - eff_inset)).abs() <= edge_eps
+                        && frame[2] < rect[0]
+                }
+                crate::el::StickyEdge::Left | crate::el::StickyEdge::Right => false,
+            };
+            let clear_snap = (dy != 0.0 || at_sticky_edge) && {
                 let c = pcold_buf
                     .as_ref()
                     .unwrap_or_else(|| self.paint.inh_cold_of(pinh));
@@ -328,6 +345,10 @@ impl RuntimeCore {
                     || c.snap_phase != 0.0
                     || c.snap_phase_err != 0.0
                     || c.snap_phase_exact != 0.0
+                    || c.snap_shift_int != 0
+                    || c.scroll_dy_err != 0.0
+                    || c.scroll_rigid_err != 0.0
+                    || c.has_exact_anchor
             };
             if clear_snap {
                 let pc = pcold_buf.get_or_insert_with(|| *self.paint.inh_cold_of(pinh));

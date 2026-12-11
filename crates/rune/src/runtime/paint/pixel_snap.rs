@@ -633,3 +633,7 @@ pub(in crate::runtime) fn quantize_px(v: f32) -> f32 {
 #[cfg(test)]
 #[path = "pixel_snap_layer_tests.rs"]
 mod layer_tests;
+
+#[cfg(test)]
+#[path = "pixel_snap/thin_sticky_tests.rs"]
+mod thin_sticky_tests;

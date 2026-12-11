@@ -59,13 +59,18 @@ pub(in crate::runtime) fn snap(r: [f32; 4], motion: [f32; 4], rigid: [f32; 2], p
         let (rest_a, rest_b) = (grid(r[a] - motion[a] - rigid[axis]), grid(r[b] - motion[b] - rigid[axis]));
         (rest.exact[a], rest.exact[b]) = (rest_a, rest_b);
         (rest.at[a], rest.at[b]) = (rest_a, rest_b);
-        if rest_b - rest_a < 0.5 {
+        let extent = rest_b - rest_a;
+        if extent < 0.5 {
             continue;
         }
         let shift = round(rigid[axis]);
         let (lo, hi) = parent.and_then(|p| resting(p, axis, (rest_a, rest_b))).unwrap_or_else(|| {
             let lo = round(rest_a);
-            (lo, round(rest_b).max(lo + 1.0))
+            // Keep thin rules/underlines (`0.5 <= extent <= 1.5` px, matching `line_width` for
+            // 1 pt strokes at 1x–1.5x) at a uniform 1 px thickness instead of doubling to 2 px
+            // when `rest_a` and `rest_b` straddle opposite sides of a half-pixel.
+            let hi = if extent <= 1.5 { lo + 1.0 } else { round(rest_b).max(lo + 1.0) };
+            (lo, hi)
         });
         (rest.at[a], rest.at[b]) = (lo, hi);
         for (k, rest, at) in [(a, rest_a, lo), (b, rest_b, hi)] {
