@@ -344,6 +344,14 @@ impl WindowFrame<'_> {
         let defer_win32_ime = !self.host.ime_waits && !self.host.app.rt().has_secure_focus();
         #[cfg(not(target_os = "windows"))]
         let defer_win32_ime = false;
+        #[cfg(target_os = "windows")]
+        {
+            self.state.win32_ime = if defer_win32_ime {
+                reacquire::DeferredIme::Pending
+            } else {
+                reacquire::DeferredIme::None
+            };
+        }
         let Some(l) = self.host.win.as_mut() else { return };
         sync_platform_core(
             l,
@@ -432,16 +440,7 @@ impl WindowFrame<'_> {
         self.state.frame_scope.end();
         self.host.frame_reports.unchanged(self.state.target);
         #[cfg(target_os = "windows")]
-        if defer_win32_ime
-            && let Some(l) = self.host.win.as_ref()
-        {
-            crate::input::host_events::sync_ime(
-                &l.window,
-                self.host.app.rt_mut(),
-                &mut self.host.ime,
-                l.window.has_focus(),
-            );
-        }
+        self.flush_deferred_win32_ime();
     }
 
     pub(super) fn prepare_quiet_draw(&mut self) {

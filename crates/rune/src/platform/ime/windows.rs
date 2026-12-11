@@ -23,11 +23,11 @@ use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::Ime::{
     ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
-    GCS_COMPSTR, GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE,
-    IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION,
-    IMR_RECONVERTSTRING, ISC_SHOWUIALLCANDIDATEWINDOW, ISC_SHOWUICOMPOSITIONWINDOW,
-    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR,
-    RECONVERTSTRING,
+    GCS_COMPSTR, GCS_CURSORPOS, IACE_CHILDREN, IMECHARPOSITION, IMN_CHANGECANDIDATE,
+    IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED,
+    IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING, ISC_SHOWUIALLCANDIDATEWINDOW,
+    ISC_SHOWUICOMPOSITIONWINDOW, ImmAssociateContextEx, ImmGetCompositionStringW, ImmGetContext,
+    ImmIsIME, ImmNotifyIME, ImmReleaseContext, NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
@@ -262,8 +262,20 @@ unsafe extern "system" fn procedure(
             })
             .unwrap_or(false);
             if wake {
-                // Queue a lightweight paint so an idle `Parked` window detaches `HIMC` when
-                // switching to a CJK/IME layout before the next shortcut key arrives.
+                let hkl = std::ptr::without_provenance_mut(lparam as usize);
+                // SAFETY: `hkl` is the Win32 `HKL` delivered in `WM_INPUTLANGCHANGE`'s `lParam`.
+                let is_ime = unsafe { ImmIsIME(hkl) } != 0
+                    || crate::input::host_events::windows_hkl_is_cjk(lparam as usize);
+                if is_ime {
+                    // Detach `HIMC` immediately before `TranslateMessage` sees any queued shortcut
+                    // key; `layout_changed` + `InvalidateRect` below reconcile `ImeSync` and winit.
+                    // SAFETY: `hwnd` is this live window; null `HIMC` + `IACE_CHILDREN` detaches.
+                    unsafe {
+                        ImmAssociateContextEx(hwnd, std::ptr::null_mut(), IACE_CHILDREN);
+                    }
+                }
+                // Queue a lightweight paint so an idle `Parked` window reconciles `ImeSync` and
+                // winit's `ime_allowed` state before the next shortcut key arrives.
                 // SAFETY: `hwnd` is this live window; a null rect invalidates without erasing.
                 unsafe { InvalidateRect(hwnd, std::ptr::null(), 0) };
             }
@@ -282,19 +294,19 @@ unsafe extern "system" fn procedure(
                 return 0;
             }
         }
-        WM_IME_COMPOSITION => {
-            if should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) {
-                return 0;
-            }
-            if super::windows_composition_has_preedit_update(lparam) {
-                // SAFETY: this window's own input context, released at once.
-                let clauses = unsafe { read_clauses(hwnd) };
-                let _ = with_windows_mut(|all| {
-                    if let Some(w) = all.get_mut(&hwnd.addr()) {
-                        w.clauses = clauses;
-                    }
-                });
-            }
+        WM_IME_COMPOSITION
+            if should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) =>
+        {
+            return 0;
+        }
+        WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
+            // SAFETY: this window's own input context, released at once.
+            let clauses = unsafe { read_clauses(hwnd) };
+            let _ = with_windows_mut(|all| {
+                if let Some(w) = all.get_mut(&hwnd.addr()) {
+                    w.clauses = clauses;
+                }
+            });
         }
         WM_IME_NOTIFY
             if matches!(wparam as u32, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE)

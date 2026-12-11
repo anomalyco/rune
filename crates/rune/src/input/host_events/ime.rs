@@ -678,6 +678,7 @@ pub(crate) fn sync_ime(
         && focused
         && rt.ime_area.is_none()
         && !rt.has_secure_focus()
+        && crate::platform::ime::install(window)
         && !windows_active_layout_uses_ime();
     #[cfg(not(target_os = "windows"))]
     let keep_warm = false;
