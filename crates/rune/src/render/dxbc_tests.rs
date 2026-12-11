@@ -130,14 +130,23 @@ fn uber_dxbc_is_fresh() {
     assert_eq!(hlsl, super::UBER_DXBC_HLSL_BLAKE3, "{STALE}");
     assert_eq!(dual, super::UBER_DXBC_DUAL_HLSL_BLAKE3, "{STALE}");
     assert!(vs == super::VERTEX && fs == super::FRAGMENT && vs_dual == super::VERTEX_DUAL && fs_dual == super::FRAGMENT_DUAL, "{STALE}");
-    assert_eq!(super::PINNED_FRESH, [true; super::FRAGMENT_PINNED.len()], "{STALE}");
     assert_eq!(blake3::hash(&vs).to_hex().as_str(), super::UBER_DXBC_PINNED_VS_BLAKE3, "{STALE}");
     for (at, &(spec, from, to)) in pinned_spans.iter().enumerate() {
         let fs_pinned = fxc(&stage(&logged[from..to], "fs"), "fs", "ps_5_1");
         let tag = spec.tag;
-        assert_eq!(crate::render::pinned_spec_wgsl_blake3(spec).as_deref(), super::UBER_DXBC_PINNED_WGSL_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-        assert_eq!(Some(blake3::hash(&fs_pinned).to_hex().as_str()), super::UBER_DXBC_PINNED_FS_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
-        assert!(fs_pinned == super::FRAGMENT_PINNED[at], "uber.fs-{tag}.dxbc: {STALE}");
+        assert!(!fs_pinned.is_empty(), "FXC produced empty bytecode for pinned {tag}");
+        if super::FRAGMENT_PINNED[at].is_empty() {
+            assert!(!super::PINNED_FRESH[at], "absent uber.fs-{tag}.dxbc must not be marked fresh");
+            assert!(
+                super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
+                "absent uber.fs-{tag}.dxbc must fall back cleanly",
+            );
+        } else {
+            assert!(super::PINNED_FRESH[at], "pinned {tag}: {STALE}");
+            assert_eq!(crate::render::pinned_spec_wgsl_blake3(spec).as_deref(), super::UBER_DXBC_PINNED_WGSL_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
+            assert_eq!(Some(blake3::hash(&fs_pinned).to_hex().as_str()), super::UBER_DXBC_PINNED_FS_BLAKE3.get(at).copied(), "pinned {tag}: {STALE}");
+            assert!(fs_pinned == super::FRAGMENT_PINNED[at], "uber.fs-{tag}.dxbc: {STALE}");
+        }
     }
 }
 
@@ -181,7 +190,6 @@ fn pass_dxbc_is_fresh() {
         assert!(fxc(hlsl, "fs", "ps_5_1") == super::BACKDROP_COMPOSITE[1], "backdrop_composite.fs.dxbc: {STALE}");
     }
 
-    assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_compact()), super::GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "glyph_compact: {STALE}");
     let start = logged_here().len();
     super::with_dxbc_enabled(false, || renderer.make_compact_glyph(&gpu.device));
     let logged = logged_here();
@@ -189,8 +197,22 @@ fn pass_dxbc_is_fresh() {
         fxc(&stage(&logged[start..], "vs_glyph_compact"), "vs_glyph_compact", "vs_5_1"),
         fxc(&stage(&logged[start..], "fs_glyph_compact"), "fs_glyph_compact", "ps_5_1"),
     );
-    assert!(compact_vs == super::GLYPH_COMPACT[0], "glyph_compact.vs.dxbc: {STALE}");
-    assert!(compact_fs == super::GLYPH_COMPACT[1], "glyph_compact.fs.dxbc: {STALE}");
+    assert!(!compact_vs.is_empty() && !compact_fs.is_empty(), "FXC produced empty bytecode for glyph_compact");
+    if super::GLYPH_COMPACT[0].is_empty() && super::GLYPH_COMPACT[1].is_empty() {
+        assert!(!super::GLYPH_COMPACT_FRESH, "absent glyph_compact DXBC must not be marked fresh");
+        assert!(
+            super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_none(),
+            "absent glyph_compact DXBC must fall back cleanly",
+        );
+    } else {
+        assert!(super::GLYPH_COMPACT_FRESH, "glyph_compact: {STALE}");
+        assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_compact()), super::GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "glyph_compact WGSL: {STALE}");
+        assert_eq!(crate::render::glyph_compact_abi_hash(), super::GLYPH_COMPACT_DXBC_ABI_FNV64, "glyph_compact ABI: {STALE}");
+        assert_eq!(blake3::hash(&compact_vs).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_VS_BLAKE3, "glyph_compact.vs.dxbc hash: {STALE}");
+        assert_eq!(blake3::hash(&compact_fs).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_FS_BLAKE3, "glyph_compact.fs.dxbc hash: {STALE}");
+        assert!(compact_vs == super::GLYPH_COMPACT[0], "glyph_compact.vs.dxbc: {STALE}");
+        assert!(compact_fs == super::GLYPH_COMPACT[1], "glyph_compact.fs.dxbc: {STALE}");
+    }
 }
 
 /// rune-media's video pass (native surfaces): its two stages and the hash of the WGSL they came
@@ -218,19 +240,41 @@ fn video_dxbc_is_fresh() {
 fn renderers_load_the_precompiled_uber_shader() {
     let Some(gpu) = crate::render::Gpu::test_headless() else { return };
     assert!(super::uber(&gpu.device, |_| ()).is_some(), "a DX12 device takes the uber bytecode");
-    for spec in &crate::render::variant::DXBC_PINNED {
-        assert!(
-            super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_some(),
-            "pinned slot {} (kind {}) loads",
-            spec.slot,
-            spec.kind,
-        );
+    for (at, spec) in crate::render::variant::DXBC_PINNED.iter().enumerate() {
+        if super::FRAGMENT_PINNED[at].is_empty() {
+            assert!(!super::PINNED_FRESH[at], "absent pinned {} must not be fresh", spec.tag);
+            assert!(
+                super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_none(),
+                "absent pinned slot {} ({}) falls back cleanly",
+                spec.slot,
+                spec.tag,
+            );
+        } else {
+            assert!(
+                super::uber_pinned_slot(&gpu.device, spec.slot, |_| ()).is_some(),
+                "pinned slot {} (kind {}) loads",
+                spec.slot,
+                spec.kind,
+            );
+        }
     }
     assert!(super::surface_alpha(&gpu.device, crate::render::surface_alpha::WGSL, |_| ()).is_some(), "straight alpha loads");
     assert!(super::layer_blur(&gpu.device, crate::render::layer_blur::WGSL, |_| ()).is_some(), "layer blur loads");
     assert!(super::backdrop_blur(&gpu.device, crate::render::backdrop_blur::BLUR_WGSL, |_| ()).is_some(), "backdrop blur loads");
     assert!(super::backdrop_composite(&gpu.device, &crate::render::backdrop_blur::composite_wgsl()).is_some(), "backdrop composite loads");
-    assert!(super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_some(), "compact glyph loads");
+    if super::GLYPH_COMPACT[0].is_empty() && super::GLYPH_COMPACT[1].is_empty() {
+        assert!(!super::GLYPH_COMPACT_FRESH, "absent glyph_compact must not be fresh");
+        assert!(
+            super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_none(),
+            "absent compact glyph falls back cleanly",
+        );
+    } else {
+        assert!(super::GLYPH_COMPACT_FRESH, "present glyph_compact must be fresh");
+        assert!(
+            super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_some(),
+            "compact glyph loads",
+        );
+    }
     assert!(super::with_dxbc_enabled(false, || super::uber(&gpu.device, |_| ())).is_none());
     assert!(
         super::with_dxbc_enabled(false, || {
@@ -321,8 +365,99 @@ fn pinned_fresh_at_rejects_cold_missing_or_stale_hashes() {
 
 #[test]
 fn glyph_compact_ready_degrades_cleanly_when_absent_or_unrecorded() {
-    assert!(!super::glyph_compact_ready(b"", b"fs", "hash"));
-    assert!(!super::glyph_compact_ready(b"vs", b"", "hash"));
-    assert!(!super::glyph_compact_ready(b"vs", b"fs", ""));
-    assert!(super::glyph_compact_ready(b"vs", b"fs", "hash"));
+    assert!(!super::glyph_compact_ready(b"", b"fs", "w", "v", "f", 1));
+    assert!(!super::glyph_compact_ready(b"vs", b"", "w", "v", "f", 1));
+    assert!(!super::glyph_compact_ready(b"vs", b"fs", "", "v", "f", 1));
+    assert!(!super::glyph_compact_ready(b"vs", b"fs", "w", "", "f", 1));
+    assert!(!super::glyph_compact_ready(b"vs", b"fs", "w", "v", "", 1));
+    assert!(!super::glyph_compact_ready(b"vs", b"fs", "w", "v", "f", 0));
+    assert!(super::glyph_compact_ready(b"vs", b"fs", "w", "v", "f", 1));
+}
+
+#[test]
+fn glyph_compact_fresh_for_verifies_stage_blobs_wgsl_and_compact_abi() {
+    let vs = b"compact_vs_blob";
+    let fs = b"compact_fs_blob";
+    let wgsl = "line1\nline2\n";
+    let wgsl_crlf = "line1\r\nline2\r\n";
+    let wgsl_h = blake3::hash(wgsl.as_bytes()).to_hex().to_string();
+    let vs_h = blake3::hash(vs).to_hex().to_string();
+    let fs_h = blake3::hash(fs).to_hex().to_string();
+    let compact_abi = crate::render::glyph_compact_abi_hash();
+    let uber_abi = crate::render::variant::windfoil_abi_hash();
+
+    assert_ne!(compact_abi, 0);
+    assert_ne!(compact_abi, uber_abi, "compact-glyph ABI must be distinct from uber ABI");
+    assert!(super::glyph_compact_fresh_for(vs, fs, wgsl, compact_abi, &wgsl_h, &vs_h, &fs_h, compact_abi));
+    assert!(super::glyph_compact_fresh_for(vs, fs, wgsl_crlf, compact_abi, &wgsl_h, &vs_h, &fs_h, compact_abi));
+    assert!(!super::glyph_compact_fresh_for(b"stale_vs", fs, wgsl, compact_abi, &wgsl_h, &vs_h, &fs_h, compact_abi));
+    assert!(!super::glyph_compact_fresh_for(vs, b"stale_fs", wgsl, compact_abi, &wgsl_h, &vs_h, &fs_h, compact_abi));
+    assert!(!super::glyph_compact_fresh_for(vs, fs, "changed\n", compact_abi, &wgsl_h, &vs_h, &fs_h, compact_abi));
+    assert!(!super::glyph_compact_fresh_for(vs, fs, wgsl, compact_abi, &wgsl_h, &vs_h, &fs_h, uber_abi));
+
+    // Mutating group 1 dynamic-offset binding or 24 B vertex stride must change the compact ABI hash.
+    let g0 = crate::render::variant::windfoil_bind_entries();
+    let mut g1_changed = crate::render::draw::compact_glyph::compact_glyph_style_bind_entries();
+    g1_changed[0].ty = wgpu::BindingType::Buffer {
+        ty: wgpu::BufferBindingType::Uniform,
+        has_dynamic_offset: false,
+        min_binding_size: std::num::NonZeroU64::new(crate::render::COMPACT_STYLE_BLOCK_BYTES),
+    };
+    let vtx = crate::render::draw::compact_glyph::compact_glyph_vertex_layout();
+    let mut vtx_changed = crate::render::draw::compact_glyph::compact_glyph_vertex_layout();
+    vtx_changed.array_stride = 32;
+    let g1 = crate::render::draw::compact_glyph::compact_glyph_style_bind_entries();
+    assert_ne!(
+        crate::render::metallib::multi_group_descriptor_hash(&[g0.as_slice(), g1_changed.as_slice()], &vtx, crate::render::metallib::uber_primitive(), 0),
+        compact_abi,
+    );
+    assert_ne!(
+        crate::render::metallib::multi_group_descriptor_hash(&[g0.as_slice(), g1.as_slice()], &vtx_changed, crate::render::metallib::uber_primitive(), 0),
+        compact_abi,
+    );
+}
+
+#[test]
+fn compact_glyph_second_format_retries_wgsl_when_precompiled_fails() {
+    let Some(gpu) = crate::render::Gpu::test_headless() else { return };
+    let uber_bgl = gpu.device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("windfoil test bgl"),
+        entries: &crate::render::variant::windfoil_bind_entries(),
+    });
+    let bad_shaders = super::Shaders::from_wgsl(
+        &gpu.device,
+        Some("bad precompiled compact glyph"),
+        "@vertex fn wrong_vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }",
+    );
+    let key = crate::render::pipelines::cache::UberKey::Windfoil { precompiled: true };
+    crate::render::pipelines::cache::without_cache(|| {
+        let mut precompiled_base = crate::render::draw::compact_glyph::pipeline::new_base_for_test(
+            &gpu.device,
+            &uber_bgl,
+            bad_shaders.clone(),
+            true,
+        );
+        let retried = crate::render::draw::compact_glyph::pipeline::build_pipeline_with_base_for_test(
+            &gpu.device,
+            key,
+            &mut precompiled_base,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        assert!(retried.is_some(), "second format must fall back and retry live WGSL when cached DXBC fails");
+        assert!(!precompiled_base.shaders_precompiled, "fallback must switch cached shaders to live WGSL");
+
+        let mut wgsl_base = crate::render::draw::compact_glyph::pipeline::new_base_for_test(
+            &gpu.device,
+            &uber_bgl,
+            bad_shaders,
+            false,
+        );
+        let rejected = crate::render::draw::compact_glyph::pipeline::build_pipeline_with_base_for_test(
+            &gpu.device,
+            key,
+            &mut wgsl_base,
+            wgpu::TextureFormat::Bgra8UnormSrgb,
+        );
+        assert!(rejected.is_none(), "non-precompiled WGSL failure must still return None");
+    });
 }

@@ -137,6 +137,35 @@ pub const fn compact_glyph_vertex_layout() -> wgpu::VertexBufferLayout<'static> 
     }
 }
 
+/// Group 1 bind-group layout entry for `glyph_compact.wgsl`'s dynamic `4 KiB` style uniform block.
+pub const fn compact_glyph_style_bind_entries() -> [wgpu::BindGroupLayoutEntry; 1] {
+    [wgpu::BindGroupLayoutEntry {
+        binding: 0,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: true,
+            min_binding_size: std::num::NonZeroU64::new(COMPACT_STYLE_BLOCK_BYTES),
+        },
+        count: None,
+    }]
+}
+
+/// Pipeline ABI hash for the `24 B` compact gray-glyph pass (`glyph_compact.wgsl`) under
+/// Windfoil: group 0 Windfoil bindings + group 1 dynamic style-block binding + `24 B`
+/// `CompactGlyphInstance` vertex layout + `uber_primitive()`.
+#[cfg(any(any(test, feature = "test-hooks"), target_os = "windows"))]
+pub const fn glyph_compact_abi_hash() -> u64 {
+    let group0 = crate::variant::windfoil_bind_entries();
+    let group1 = compact_glyph_style_bind_entries();
+    crate::metallib::multi_group_descriptor_hash(
+        &[group0.as_slice(), group1.as_slice()],
+        &compact_glyph_vertex_layout(),
+        crate::metallib::uber_primitive(),
+        0,
+    )
+}
+
 const _: () = {
     assert!(std::mem::size_of::<CompactGlyphInstance>() == COMPACT_GLYPH_BYTES as usize);
     assert!(std::mem::align_of::<CompactGlyphInstance>() == 4);

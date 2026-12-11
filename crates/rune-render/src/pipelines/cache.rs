@@ -457,7 +457,7 @@ impl DevicePipelineCache {
             for (_, sh) in s.lcd_shaders.entries.drain(..) { dropped_shaders.push(sh); }
             for (_, b) in &mut s.backdrop_composite_base.entries { if let Some(sh) = b.composite.take() { dropped_shaders.push(sh); } }
             for (_, b) in &mut s.surface_alpha_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
-            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } }
+            for (_, b) in &mut s.compact_glyph_base.entries { if let Some(sh) = b.shaders.take() { dropped_shaders.push(sh); } b.shaders_precompiled = false; }
             if let Some(b) = &mut s.backdrop_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_blit_base && let Some(m) = b.module.take() { dropped_modules.push(m); }
             if let Some(b) = &mut s.damage_clear_base && let Some(m) = b.module.take() { dropped_modules.push(m); }

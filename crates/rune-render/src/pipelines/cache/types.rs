@@ -289,4 +289,5 @@ pub struct CompactGlyphBase {
     pub style_bgl: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shaders: Option<dxbc::Shaders>,
+    pub shaders_precompiled: bool,
 }

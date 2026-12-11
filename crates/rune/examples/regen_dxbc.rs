@@ -158,7 +158,10 @@ fn main() {
     std::fs::write(format!("{dxbc_dir}/glyph_compact.vs.dxbc"), &compact_vs).unwrap();
     std::fs::write(format!("{dxbc_dir}/glyph_compact.fs.dxbc"), &compact_fs).unwrap();
     let glyph_compact_wgsl = blake3::hash(read("glyph_compact.wgsl").as_bytes()).to_hex();
-    println!("glyph_compact.vs.dxbc {} bytes, glyph_compact.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}", compact_vs.len(), compact_fs.len());
+    let glyph_compact_vs = blake3::hash(&compact_vs).to_hex();
+    let glyph_compact_fs = blake3::hash(&compact_fs).to_hex();
+    let glyph_compact_abi = rune::render::glyph_compact_abi_hash();
+    println!("glyph_compact.vs.dxbc {} bytes, glyph_compact.fs.dxbc {} bytes, WGSL {glyph_compact_wgsl}, ABI {glyph_compact_abi:#018x}", compact_vs.len(), compact_fs.len());
 
     drop(logged);
 
@@ -183,7 +186,10 @@ fn main() {
          pub const LAYER_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl}\";\n\
          pub const BACKDROP_BLUR_DXBC_WGSL_BLAKE3: &str = \"{blur_wgsl_hash}\";\n\
          pub const BACKDROP_COMPOSITE_DXBC_WGSL_BLAKE3: &str = \"{composite_wgsl_hash}\";\n\
-         pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n")).unwrap();
+         pub const GLYPH_COMPACT_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl}\";\n\
+         pub const GLYPH_COMPACT_DXBC_VS_BLAKE3: &str = \"{glyph_compact_vs}\";\n\
+         pub const GLYPH_COMPACT_DXBC_FS_BLAKE3: &str = \"{glyph_compact_fs}\";\n\
+         pub const GLYPH_COMPACT_DXBC_ABI_FNV64: u64 = {glyph_compact_abi:#018x};\n")).unwrap();
 }
 
 #[cfg(not(target_os = "windows"))]

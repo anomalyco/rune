@@ -122,11 +122,15 @@ fn main() {
         let path = format!("shaders/dxbc/uber.fs-{tag}.dxbc");
         println!("cargo::rerun-if-changed={path}");
         match std::fs::read(&path) {
-            Ok(bytes) => {
+            Ok(bytes) if !bytes.is_empty() => {
                 pinned_fs.push(blake3::hash(&bytes).to_hex().to_string());
                 pinned_bytes.push(format!(
                     "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
                 ));
+            }
+            Ok(_) => {
+                pinned_fs.push(String::new());
+                pinned_bytes.push("b\"\"".to_owned());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 pinned_fs.push(String::new());
@@ -138,15 +142,22 @@ fn main() {
     let opt_dxbc = |path: &str| {
         println!("cargo::rerun-if-changed={path}");
         match std::fs::read(path) {
-            Ok(_) => format!(
-                "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
+            Ok(bytes) if !bytes.is_empty() => (
+                blake3::hash(&bytes).to_hex().to_string(),
+                format!(
+                    "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
+                ),
             ),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "b\"\"".to_owned(),
+            Ok(_) => (String::new(), "b\"\"".to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), "b\"\"".to_owned()),
             Err(e) => panic!("{path}: {e}"),
         }
     };
-    let glyph_compact_vs_bytes = opt_dxbc("shaders/dxbc/glyph_compact.vs.dxbc");
-    let glyph_compact_fs_bytes = opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
+    let (glyph_compact_vs_hash, glyph_compact_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact.vs.dxbc");
+    let (glyph_compact_fs_hash, glyph_compact_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
+    let glyph_compact_wgsl_hash = blake3::hash(glyph_compact_wgsl.as_bytes()).to_hex();
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
     let recorded_list = |name: &str| {
@@ -293,6 +304,13 @@ fn main() {
          /// Embedded DXBC bytes for `glyph_compact.wgsl` (`vs_glyph_compact`, `fs_glyph_compact`; empty slices if not yet generated).\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const GLYPH_COMPACT_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_vs_bytes}, {glyph_compact_fs_bytes}];\n\
+         /// BLAKE3 of raw `glyph_compact.wgsl` and of the shipped `glyph_compact.{{vs,fs}}.dxbc` stages.\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_VS_BLAKE3: &str = \"{glyph_compact_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_FS_BLAKE3: &str = \"{glyph_compact_fs_hash}\";\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",

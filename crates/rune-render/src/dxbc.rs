@@ -632,42 +632,74 @@ pub fn layer_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl FnO
     load_modules(device, &blobs, "layer gaussian", || compiled_from(wgsl, LAYER_BLUR_DXBC_WGSL_BLAKE3, "layer gaussian"), WGSL, make_pipelines)
 }
 
-/// Pure presence predicate for precompiled `glyph_compact.wgsl` DXBC blobs and recorded hash:
-/// returns `false` cleanly before `regen_dxbc` emits `glyph_compact.{vs,fs}.dxbc`.
+/// Whether the shipped `glyph_compact` DXBC matches compact-glyph's own pipeline ABI
+/// (Windfoil group 0 + dynamic 4 KiB style group 1 + 24 B `CompactGlyphInstance` vertex layout).
 #[cfg(target_os = "windows")]
-pub const fn glyph_compact_ready(vs: &[u8], fs: &[u8], recorded_wgsl: &str) -> bool {
-    !vs.is_empty() && !fs.is_empty() && !recorded_wgsl.is_empty()
+pub const GLYPH_COMPACT_ABI_MATCHES: bool =
+    super::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_DXBC_ABI_FNV64;
+
+/// Compile-time freshness of `glyph_compact.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+#[cfg(target_os = "windows")]
+pub const GLYPH_COMPACT_FRESH: bool = {
+    use super::uber_wgsl::same;
+    glyph_compact_ready(GLYPH_COMPACT[0], GLYPH_COMPACT[1], GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64)
+        && GLYPH_COMPACT_ABI_MATCHES
+        && same(super::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_WGSL_BLAKE3)
+        && same(super::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3)
+        && same(super::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3)
+};
+
+/// Pure presence predicate for precompiled `glyph_compact.wgsl` DXBC blobs and recorded metadata.
+#[cfg(target_os = "windows")]
+pub const fn glyph_compact_ready(vs: &[u8], fs: &[u8], recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
+    !vs.is_empty() && !fs.is_empty() && !recorded_wgsl.is_empty() && !recorded_vs.is_empty() && !recorded_fs.is_empty() && recorded_abi != 0
 }
 
-/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`), which shares Windfoil's
-/// group 0 bind layout: from precompiled DXBC when present, compiled from `wgsl` for this
-/// build's Windfoil layout, and accepted by the driver; `None` when absent, stale, or refused.
+/// Pure freshness predicate verifying non-empty blobs/metadata, compact ABI, WGSL, and both stage hashes.
 #[cfg(target_os = "windows")]
-pub fn glyph_compact<T>(
-    device: &wgpu::Device,
-    wgsl: &str,
-    make_pipeline: impl FnOnce(&Shaders) -> T,
-) -> Option<(Shaders, T)> {
+#[allow(clippy::too_many_arguments)]
+pub fn glyph_compact_fresh_for(vs: &[u8], fs: &[u8], wgsl: &str, abi_now: u64, recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
+    if !glyph_compact_ready(vs, fs, recorded_wgsl, recorded_vs, recorded_fs, recorded_abi) || abi_now != recorded_abi { return false; }
+    let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
+    blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
+        && blake3::hash(vs).to_hex().as_str() == recorded_vs
+        && blake3::hash(fs).to_hex().as_str() == recorded_fs
+}
+
+#[cfg(target_os = "windows")]
+fn stage_matches(blob: &[u8], recorded: &str, what: &str) -> bool {
+    let now = blake3::hash(blob).to_hex();
+    if now.as_str() == recorded { return true; }
+    let msg = format!("the precompiled DX12 {what} bytecode doesn't match its recorded hash (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    eprintln!("rune: {msg}");
+    emit_precompiled_fallback(&msg);
+    false
+}
+
+/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): from precompiled DXBC when
+/// present, matching both stage hashes, `wgsl`, and compact-glyph's own ABI, and accepted by the driver.
+#[cfg(target_os = "windows")]
+pub fn glyph_compact<T>(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
     let [vs, fs] = GLYPH_COMPACT;
-    if !glyph_compact_ready(vs, fs, GLYPH_COMPACT_DXBC_WGSL_BLAKE3) {
+    if !glyph_compact_ready(vs, fs, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64) {
         return None;
     }
-    let fresh = || ABI_MATCHES && compiled_from(wgsl, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "compact glyph");
-    load_modules(
-        device,
-        &[(vs, "vs_glyph_compact"), (fs, "fs_glyph_compact")],
-        "compact glyph",
-        fresh,
-        WGSL,
-        |modules| {
-            let shaders = Shaders {
-                vertex: TrackedShader::untracked(modules[0].clone()),
-                fragment: TrackedShader::untracked(modules[1].clone()),
-            };
-            let pipeline = make_pipeline(&shaders);
-            (shaders, pipeline)
-        },
-    )
+    let fresh = || {
+        if !GLYPH_COMPACT_ABI_MATCHES {
+            let msg = format!("the precompiled DX12 compact glyph shader was built for another pipeline layout (abi {GLYPH_COMPACT_DXBC_ABI_FNV64:#018x}, now {:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows", super::draw::compact_glyph::glyph_compact_abi_hash());
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
+            return false;
+        }
+        compiled_from(wgsl, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "compact glyph")
+            && stage_matches(vs, GLYPH_COMPACT_DXBC_VS_BLAKE3, "compact glyph vertex")
+            && stage_matches(fs, GLYPH_COMPACT_DXBC_FS_BLAKE3, "compact glyph fragment")
+    };
+    load_modules(device, &[(vs, "vs_glyph_compact"), (fs, "fs_glyph_compact")], "compact glyph", fresh, WGSL, |m| {
+        let shaders = Shaders { vertex: TrackedShader::untracked(m[0].clone()), fragment: TrackedShader::untracked(m[1].clone()) };
+        let pipeline = make_pipeline(&shaders);
+        (shaders, pipeline)
+    })
 }
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 #[cfg(target_os = "windows")]
