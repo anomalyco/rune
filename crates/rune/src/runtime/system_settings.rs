@@ -225,6 +225,7 @@ impl window_requests::HostState {
     /// Applies a live OS hour-cycle change event (such as browser `languagechange`) without
     /// marking an explicit override and without trusting a shared platform cache when this
     /// runtime has not yet recorded its own hour cycle.
+    #[cfg(any(target_arch = "wasm32", test))]
     pub(super) fn set_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
         if self.system_hour_cycle_override { return false; }
         if self.system_hour_cycle == Some(cycle) { return false; }
@@ -697,6 +698,7 @@ impl RuntimeCore {
     /// overridden via [`Self::set_system_hour_cycle`]. Unlike [`Self::sync_os_hour_cycle`], an
     /// unseeded runtime always treats the first delivered event as a transition so updating a
     /// process-wide cache can never swallow it.
+    #[cfg(any(target_arch = "wasm32", test))]
     #[inline]
     pub(crate) fn apply_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
         if self.host.system_hour_cycle_override { return false; }
