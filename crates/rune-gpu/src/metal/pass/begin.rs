@@ -135,6 +135,21 @@ impl MetalPass {
         });
         let valid_ds = desc.depth_stencil_attachment.as_ref().is_none_or(|ds| view(ds.view).raw.raw.is_some());
         if !(valid_colors && valid_ds) { return Self::invalid(rec) }
+        for (i, attachment) in desc.color_attachments.iter().enumerate() {
+            let Some(attachment) = attachment else { continue };
+            let Some(resolve) = attachment.resolve_target else { continue };
+            let target_mtl = view(attachment.view).raw.mtl_format;
+            let resolve_mtl = view(resolve).raw.mtl_format;
+            if target_mtl != resolve_mtl {
+                shared.report(
+                    wgpu::ErrorFilter::Validation,
+                    format!(
+                        "RenderPass: color attachment {i} pixel format ({target_mtl:?}) does not match resolve_target pixel format ({resolve_mtl:?})"
+                    ),
+                );
+                return Self::invalid(rec);
+            }
+        }
         let d = MTLRenderPassDescriptor::new();
         let mut keep = shared.keep_list();
         let mut drawable = false;
@@ -160,14 +175,14 @@ impl MetalPass {
             return Self::invalid(rec);
         }
         let mut color_formats = [None; MAX_COLOR_ATTACHMENTS];
-        let mut compact_target = None;
+        let mut compact_xr = [None; MAX_COLOR_ATTACHMENTS];
         let mut sample_count = None;
         for (i, attachment) in desc.color_attachments.iter().enumerate() {
             let Some(attachment) = attachment else { continue };
             let target = view(attachment.view).raw.clone();
-            if i < MAX_COLOR_ATTACHMENTS { color_formats[i] = Some(target.format); }
-            if compact_target.is_none() {
-                compact_target = super::super::format::compact_format_of_mtl(target.mtl_format);
+            if i < MAX_COLOR_ATTACHMENTS {
+                color_formats[i] = Some(target.format);
+                compact_xr[i] = super::super::format::compact_format_of_mtl(target.mtl_format);
             }
             sample_count.get_or_insert(target.sample_count.max(1));
             let resolve = attachment.resolve_target.map(|r| view(r).raw.clone());
@@ -231,6 +246,6 @@ impl MetalPass {
         );
         #[cfg(debug_assertions)]
         raw.setLabel(Some(&NSString::from_str(desc.label.unwrap_or("rune metal render pass"))));
-        Self::new(rec, Some(raw), context, compact_target, keep, occlusion)
+        Self::new(rec, Some(raw), context, compact_xr, keep, occlusion)
     }
 }

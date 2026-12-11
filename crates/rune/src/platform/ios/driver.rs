@@ -307,6 +307,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
                 Some(pending.runtime_config),
                 self.wide_color,
                 self.wide_color_blend,
+                self.wide_color_depth,
             )
         }?
         .with_system_clipboard();

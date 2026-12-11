@@ -103,6 +103,7 @@ impl LayerHostCore {
         requested_srgb_blend: bool,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
         transparent: bool,
         unsupported_msg: &'static str,
     ) -> Result<(wgpu::SurfaceConfiguration, embed_frame::EmbedViewport, bool), EmbedError> {
@@ -121,6 +122,7 @@ impl LayerHostCore {
             let caps = surface.get_capabilities(&gpu.adapter);
             config.alpha_mode = select_embed_alpha_mode(true, &caps.alpha_modes)?;
         }
+        crate::window::apply_wide_color_depth(surface, wide_color_depth);
         crate::window::configure(surface, gpu, &config).map_err(EmbedError::Surface)?;
         let srgb_blend = crate::window::effective_srgb_blend_for_config(&config, requested_srgb_blend);
         Ok((config, vp, srgb_blend))
@@ -135,6 +137,7 @@ impl LayerHostCore {
         srgb_blend: bool,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
         transparent: bool,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let target_format = crate::window::blend_target(config.format, srgb_blend);
@@ -158,7 +161,7 @@ impl LayerHostCore {
             transparent,
             wide_color,
             wide_color_blend,
-            wide_color_depth: crate::WideColorDepth::Float16,
+            wide_color_depth,
             surface_health: EmbedSurfaceHealth::default(),
             #[cfg(target_os = "android")]
             has_presented: false,
@@ -169,6 +172,7 @@ impl LayerHostCore {
     }
 
     #[cfg(not(target_os = "android"))]
+    #[allow(clippy::too_many_arguments)]
     fn from_gpu_and_surface(
         gpu: Arc<Gpu>,
         surface: wgpu::Surface<'static>,
@@ -176,6 +180,7 @@ impl LayerHostCore {
         scale: f32,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
         transparent: bool,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         let (config, vp, srgb_blend) = Self::configure_embed_surface(
@@ -186,10 +191,13 @@ impl LayerHostCore {
             true,
             wide_color,
             wide_color_blend,
+            wide_color_depth,
             transparent,
             "embedded native surface has no supported wgpu surface configuration",
         )?;
-        Self::finish_from_configured(gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, transparent)
+        Self::finish_from_configured(
+            gpu, surface, config, vp, srgb_blend, wide_color, wide_color_blend, wide_color_depth, transparent,
+        )
     }
 
     /// Readies `rt` for this host. Its blend mode is the runtime's own (sRGB unless the app asked
@@ -221,7 +229,12 @@ impl LayerHostCore {
         }
     }
 
-    fn detach_surface(&mut self) { self.surface = None; self.suspended = true; self.damage.reset(); }
+    fn detach_surface(&mut self) {
+        self.surface = None;
+        self.suspended = true;
+        self.damage.reset();
+        self.wide_color_depth = crate::WideColorDepth::Float16;
+    }
 
     #[cfg(not(target_os = "android"))]
     fn attach_surface(
@@ -233,6 +246,7 @@ impl LayerHostCore {
         unsupported_msg: &'static str,
     ) -> Result<(), String> {
         let srgb_blend = rt.srgb_blend();
+        let wide_color_depth = rt.wide_color_depth();
         let (config, vp, effective_srgb_blend) = Self::configure_embed_surface(
             &self.gpu,
             &surface,
@@ -241,6 +255,7 @@ impl LayerHostCore {
             srgb_blend,
             self.wide_color,
             self.wide_color_blend,
+            wide_color_depth,
             self.transparent,
             unsupported_msg,
         )
@@ -252,6 +267,7 @@ impl LayerHostCore {
         }
         let target_format = crate::window::blend_target(config.format, effective_srgb_blend);
         crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
+        self.wide_color_depth = wide_color_depth;
         self.surface = Some(AttachedSurface { surface, config, #[cfg(target_vendor = "apple")] copy_src: Default::default() });
         self.damage.reset();
         self.surface_health.step(EmbedSurfaceEvent::Resized);

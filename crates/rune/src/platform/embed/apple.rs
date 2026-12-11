@@ -45,16 +45,28 @@ impl LayerHostCore {
         scale: f32,
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         // SAFETY: caller upholds `from_core_animation_layer_with`'s safety contract.
-        unsafe { Self::from_core_animation_layer_with(layer, viewport, scale, false, crate::WideColorBlend::Linear, false) }
-            .map_err(String::from)
+        unsafe {
+            Self::from_core_animation_layer_with(
+                layer,
+                viewport,
+                scale,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                false,
+            )
+        }
+        .map_err(String::from)
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn from_core_animation_layer_with(
         layer: *mut c_void,
         viewport: (f32, f32),
         scale: f32,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
         transparent: bool,
     ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         if layer.is_null() {
@@ -67,7 +79,9 @@ impl LayerHostCore {
                 .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::CoreAnimationLayer(layer))
                 .map_err(|e| EmbedError::Surface(format!("create_surface_unsafe: {e}")))?
         };
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, wide_color, wide_color_blend, transparent)
+        Self::from_gpu_and_surface(
+            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+        )
     }
 
     unsafe fn attach_core_animation_layer(
@@ -143,7 +157,18 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller upholds `from_core_animation_layer_with_options`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_inner(
-                layer, spec, state, viewport, scale, dark, wake, None, false, crate::WideColorBlend::Linear, options,
+                layer,
+                spec,
+                state,
+                viewport,
+                scale,
+                dark,
+                wake,
+                None,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                options,
             )
         }
     }
@@ -163,13 +188,24 @@ impl<S: 'static> LayerHost<S> {
         // SAFETY: caller upholds `from_core_animation_layer_inner`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_inner(
-                layer, spec, state, viewport, scale, dark, wake, config, false, crate::WideColorBlend::Linear, LayerHostOptions::default(),
+                layer,
+                spec,
+                state,
+                viewport,
+                scale,
+                dark,
+                wake,
+                config,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                LayerHostOptions::default(),
             )
         }
         .map_err(String::from)
     }
 
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", all(test, target_os = "macos")))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn from_core_animation_layer_configured_with(
         layer: *mut c_void,
@@ -182,11 +218,23 @@ impl<S: 'static> LayerHost<S> {
         config: Option<crate::app::RuntimeConfig<S>>,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_core_animation_layer_inner`'s safety contract.
         unsafe {
             Self::from_core_animation_layer_inner(
-                layer, spec, state, viewport, scale, dark, wake, config, wide_color, wide_color_blend, LayerHostOptions::default(),
+                layer,
+                spec,
+                state,
+                viewport,
+                scale,
+                dark,
+                wake,
+                config,
+                wide_color,
+                wide_color_blend,
+                wide_color_depth,
+                LayerHostOptions::default(),
             )
         }
         .map_err(String::from)
@@ -204,12 +252,13 @@ impl<S: 'static> LayerHost<S> {
         config: Option<crate::app::RuntimeConfig<S>>,
         wide_color: bool,
         wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
         options: LayerHostOptions,
     ) -> Result<Self, EmbedError> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
         let (mut core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
-                layer, viewport, scale, wide_color, wide_color_blend, options.is_transparent(),
+                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, options.is_transparent(),
             )
         }?;
         let host_wake = wake.clone();
@@ -233,6 +282,7 @@ impl<S: 'static> LayerHost<S> {
             rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
         }
+        rt.set_wide_color_depth(wide_color_depth);
         core.configure_runtime(rt.core_mut(), now);
         Ok(Self { core, compositor: None, clipboard: None, wake: host_wake, rt })
     }

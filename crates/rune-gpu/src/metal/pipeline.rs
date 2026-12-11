@@ -37,15 +37,42 @@ pub(crate) struct RenderPipeline {
     pub(super) raw: Arc<PipelineRaw>,
 }
 
-/// Lazily compiles and caches 4-byte `BGR10_XR` and `BGR10_XR_sRGB` Metal pipeline states for
-/// pipelines that target `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
+/// Per-color-attachment-slot compact wide-color pixel format overrides for a Metal render pass.
+pub(super) type CompactColorTargets =
+    [Option<crate::CompactWideColorFormat>; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+
+/// Borrowed or retained handle to a compiled `MTLRenderPipelineState`, avoiding retain/release
+/// traffic on the common non-XR and single-slot-0 XR paths while supporting arbitrary MRT caching.
+pub(super) enum PipelineStateRef<'a> {
+    Borrowed(&'a ProtocolObject<dyn MTLRenderPipelineState>),
+    Owned(Obj<dyn MTLRenderPipelineState>),
+}
+
+impl std::ops::Deref for PipelineStateRef<'_> {
+    type Target = ProtocolObject<dyn MTLRenderPipelineState>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(state) => state,
+            Self::Owned(state) => state,
+        }
+    }
+}
+
+/// Lazily compiles and caches per-slot 4-byte `BGR10_XR` / `BGR10_XR_sRGB` Metal pipeline states
+/// for pipelines that target `wgpu::TextureFormat::Rgba16Float` on `Apple3+` devices.
 #[derive(Debug)]
 struct XrSpecializer {
     descriptor: Mutex<Retained<MTLRenderPipelineDescriptor>>,
     /// Bit `i` is set when color attachment `i` targeted `wgpu::TextureFormat::Rgba16Float`.
     rgba16f_mask: u8,
-    bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
-    bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10Xr), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Fast lock-free cache for `[Some(Bgr10XrSrgb), None, ...]` (only slot 0 is XR).
+    slot0_bgr10_xr_srgb: OnceLock<Option<Obj<dyn MTLRenderPipelineState>>>,
+    /// Cache for arbitrary per-slot MRT combinations (e.g. slot 1 XR or multiple XR slots).
+    other: Mutex<Vec<(CompactColorTargets, Option<Obj<dyn MTLRenderPipelineState>>)>>,
 }
 
 impl XrSpecializer {
@@ -53,9 +80,33 @@ impl XrSpecializer {
         Self {
             descriptor: Mutex::new(descriptor),
             rgba16f_mask,
-            bgr10_xr: OnceLock::new(),
-            bgr10_xr_srgb: OnceLock::new(),
+            slot0_bgr10_xr: OnceLock::new(),
+            slot0_bgr10_xr_srgb: OnceLock::new(),
+            other: Mutex::new(Vec::new()),
         }
+    }
+
+    fn compile(&self, shared: &Shared, key: CompactColorTargets) -> Option<Obj<dyn MTLRenderPipelineState>> {
+        let desc = self.descriptor.lock();
+        for (i, slot_xr) in key.iter().enumerate() {
+            if (self.rgba16f_mask & (1u8 << i)) != 0 {
+                // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
+                let attachment = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
+                let mtl_fmt = match slot_xr {
+                    Some(compact) => compact_pixel_format(*compact),
+                    None => MTLPixelFormat::RGBA16Float,
+                };
+                attachment.setPixelFormat(mtl_fmt);
+            }
+        }
+        shared
+            .device
+            .newRenderPipelineStateWithDescriptor_options_reflection_error(
+                &desc,
+                MTLPipelineOption::empty(),
+                None,
+            )
+            .ok()
     }
 }
 
@@ -83,48 +134,59 @@ pub(crate) struct PipelineRaw {
 send_sync!(PipelineRaw);
 
 impl PipelineRaw {
-    /// Returns the `MTLRenderPipelineState` matching `compact_target`: the base `state` for
-    /// standard render passes, or a lazily compiled and cached `BGR10_XR` / `BGR10_XR_sRGB`
-    /// specialization for compact wide-color passes.
+    /// Returns the `MTLRenderPipelineState` matching per-slot `compact_targets`: the base `state`
+    /// when no `Rgba16Float` target slot binds a compact XR attachment, or a lazily compiled and
+    /// cached per-slot `BGR10_XR` / `BGR10_XR_sRGB` specialization that rewrites only the exact
+    /// `Rgba16Float` slots bound to XR targets while keeping FP16 offscreen slots as `RGBA16Float`.
     pub(super) fn state_for_target<'a>(
         &'a self,
         shared: impl FnOnce() -> Arc<Shared>,
-        compact_target: Option<crate::CompactWideColorFormat>,
-    ) -> Option<&'a Obj<dyn MTLRenderPipelineState>> {
-        let Some(compact) = compact_target else {
-            return self.state.as_ref();
-        };
+        compact_targets: CompactColorTargets,
+    ) -> Option<PipelineStateRef<'a>> {
+        if compact_targets == [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS] {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
         let Some(xr) = self.xr.as_deref() else {
-            return self.state.as_ref();
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
         };
-        let slot = match compact {
-            crate::CompactWideColorFormat::Bgr10Xr => &xr.bgr10_xr,
-            crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.bgr10_xr_srgb,
-        };
-        if let Some(cached) = slot.get() {
-            return cached.as_ref();
+        let mut key = [None; crate::bundle_check::MAX_COLOR_ATTACHMENTS];
+        let mut any = false;
+        for (i, slot_xr) in compact_targets.iter().copied().enumerate() {
+            if (xr.rgba16f_mask & (1u8 << i)) != 0 && slot_xr.is_some() {
+                key[i] = slot_xr;
+                any = true;
+            }
+        }
+        if !any {
+            return self.state.as_deref().map(PipelineStateRef::Borrowed);
+        }
+        if key[1..].iter().all(Option::is_none)
+            && let Some(compact) = key[0]
+        {
+            let slot = match compact {
+                crate::CompactWideColorFormat::Bgr10Xr => &xr.slot0_bgr10_xr,
+                crate::CompactWideColorFormat::Bgr10XrSrgb => &xr.slot0_bgr10_xr_srgb,
+            };
+            if let Some(cached) = slot.get() {
+                return cached.as_deref().map(PipelineStateRef::Borrowed);
+            }
+            let shared = shared();
+            return slot
+                .get_or_init(|| xr.compile(&shared, key))
+                .as_deref()
+                .map(PipelineStateRef::Borrowed);
+        }
+        if let Some((_, cached)) = xr.other.lock().iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
         }
         let shared = shared();
-        slot.get_or_init(|| {
-            let mtl_fmt = compact_pixel_format(compact);
-            let desc = xr.descriptor.lock();
-            for i in 0..8usize {
-                if (xr.rgba16f_mask & (1u8 << i)) != 0 {
-                    // SAFETY: `i` was validated `< fragment.targets.len() <= max_targets <= 8` at creation.
-                    let attachment = unsafe { desc.colorAttachments().objectAtIndexedSubscript(i) };
-                    attachment.setPixelFormat(mtl_fmt);
-                }
-            }
-            shared
-                .device
-                .newRenderPipelineStateWithDescriptor_options_reflection_error(
-                    &desc,
-                    MTLPipelineOption::empty(),
-                    None,
-                )
-                .ok()
-        })
-        .as_ref()
+        let compiled = xr.compile(&shared, key);
+        let mut other = xr.other.lock();
+        if let Some((_, cached)) = other.iter().find(|(k, _)| *k == key) {
+            return cached.clone().map(PipelineStateRef::Owned);
+        }
+        other.push((key, compiled.clone()));
+        compiled.map(PipelineStateRef::Owned)
     }
 }
 

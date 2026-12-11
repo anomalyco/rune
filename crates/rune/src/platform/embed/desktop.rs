@@ -258,7 +258,7 @@ impl LayerHostCore {
     ) -> Result<(Self, (f32, f32), f32, Instant), String> {
         // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
         let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }?;
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false, crate::WideColorBlend::Linear, false)
+        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false, crate::WideColorBlend::Linear, crate::WideColorDepth::Float16, false)
             .map_err(String::from)
     }
 

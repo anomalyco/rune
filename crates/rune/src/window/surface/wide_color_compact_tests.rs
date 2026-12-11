@@ -295,7 +295,12 @@ mod metal_gpu_tests {
             let f16_px =
                 render_and_capture_linear(&gpu, &mut renderer, &mut rt_f16, w, h, None);
 
-            let tol = 2.0 / 1023.0;
+            // `BGR10_XR*` quantizes extended sRGB at `1 / 510` (`(u10 - 384) / 510`). Two-pass
+            // destination-read + write blending (background fill quantized to the XR10 grid, then
+            // read back and blended with translucent overlays, shadows, or AA text and quantized
+            // again, plus half-float rounding on the Float16 reference) can exceed 1 XR10 LSB;
+            // allow up to 2 XR10 quantization steps (`2 / 510 ≈ 0.00392`).
+            let tol = 2.0 / 510.0;
             let mut max_err = 0.0f32;
             for (c_px, f_px) in compact_px.rgba.iter().zip(f16_px.rgba.iter()) {
                 for ch in 0..3 {
