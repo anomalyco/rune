@@ -42,6 +42,7 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 }
 
 #[test]
+#[cfg(target_pointer_width = "64")]
 fn el_and_node_sizes_remain_pinned() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
@@ -394,4 +395,96 @@ fn live_conic_angle_and_live_dash_phase_support_smooth_reduced_motion_and_tween(
     assert_eq!((rt.state.views.get(), rt.stats.commits), (views_rm, commits_rm));
     assert!(conic_angles(&rt)[0].abs() < 1e-3, "reduced motion lands smoothed conic angle immediately");
     assert!(dash_phases(&rt)[0].abs() < 1e-3, "reduced motion lands smoothed dash phase immediately");
+}
+
+#[test]
+fn cached_layer_invalidates_when_live_conic_angle_or_dash_phase_changes() {
+    use crate::render::KIND_LAYER;
+    use crate::runtime::paint::cache_layer::RasterPhase;
+
+    struct State {
+        angle: Live<f32>,
+        phase: Live<f32>,
+        views: Cell<u32>,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        s.views.set(s.views.get() + 1);
+        col().size(200.0, 200.0).child(
+            col()
+                .key("cached")
+                .size(120.0, 120.0)
+                .cache()
+                .child(
+                    el().key("halo")
+                        .size(60.0, 60.0)
+                        .conic_gradient([0.5, 0.5], 0.0, halo_stops())
+                        .live_conic_angle(&s.angle),
+                )
+                .child(
+                    el().key("ants")
+                        .size(60.0, 60.0)
+                        .border(2.0, WHITE)
+                        .border_dash(8.0, 4.0)
+                        .live_dash_phase(&s.phase),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { angle: Live::new(0.5), phase: Live::new(2.0), views: Cell::new(0) },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    let (views, commits) = (rt.state.views.get(), rt.stats.commits);
+
+    let cache_id = rt
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.key.as_deref() == Some("cached"))
+        .expect("missing cached node")
+        .id;
+    let cache_state = |rt: &Runtime<State>| -> (u64, u64, [u32; 4]) {
+        let entry = rt.paint.node_caches.get(&cache_id).expect("cached layer entry");
+        let paint_hash = match entry.phase {
+            RasterPhase::Raster { paint_hash } => paint_hash,
+            RasterPhase::Live => panic!("expected RasterPhase::Raster, found Live"),
+        };
+        let marker_uv = rt
+            .instances
+            .iter()
+            .find(|i| i.params[1] == KIND_LAYER && i.params[3] == 1.0)
+            .expect("cached layer marker")
+            .uv
+            .map(f32::to_bits);
+        (entry.signature, paint_hash, marker_uv)
+    };
+
+    let (sig0, hash0, marker0) = cache_state(&rt);
+    assert!((conic_angle_of(&rt) - 0.5).abs() < 1e-5);
+    assert!((dash_phase_of(&rt) - 2.0).abs() < 1e-5);
+
+    // Mark frame 0's raster resident, then mutate live_conic_angle via Live::set.
+    rt.text.atlas.resident_caches.insert(cache_id.0, sig0);
+    rt.state.angle.set(1.75);
+    rt.frame(1.0 / 120.0);
+    assert_eq!((rt.state.views.get(), rt.stats.commits), (views, commits));
+    let (sig1, hash1, marker1) = cache_state(&rt);
+    assert_ne!(sig1, sig0, ".cache() signature must change when live_conic_angle updates");
+    assert_ne!(hash1, hash0, ".cache() paint_hash must change when live_conic_angle updates");
+    assert_ne!(marker1, marker0, ".cache() marker signature must update on live_conic_angle");
+    assert!((conic_angle_of(&rt) - 1.75).abs() < 1e-4);
+
+    // Mark the updated raster resident, then mutate live_dash_phase via Live::set.
+    rt.text.atlas.resident_caches.insert(cache_id.0, sig1);
+    rt.state.phase.set(7.5);
+    rt.frame(1.0 / 120.0);
+    assert_eq!((rt.state.views.get(), rt.stats.commits), (views, commits));
+    let (sig2, hash2, marker2) = cache_state(&rt);
+    assert_ne!(sig2, sig1, ".cache() signature must change when live_dash_phase updates");
+    assert_ne!(hash2, hash1, ".cache() paint_hash must change when live_dash_phase updates");
+    assert_ne!(marker2, marker1, ".cache() marker signature must update on live_dash_phase");
+    assert!((dash_phase_of(&rt) - 7.5).abs() < 1e-4);
 }
