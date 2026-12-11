@@ -135,8 +135,48 @@ fn clamp_max_height(style: &mut rune_taffy::CompactStyle, max_h: f32) {
     }
 }
 
+/// Computes the usable window bounds `[x0, y0, x1, y1]` in view points for non-backdrop anchored
+/// overlays, inset by `safe_area` (`[top, right, bottom, left]`) and any active `keyboard_inset`
+/// or `visible` viewport band (using `safe_area[2].max(keyboard_inset)` so bottom safe-area and
+/// keyboard occlusion never double-subtract).
+///
+/// When `safe_area == [0.0; 4]`, `keyboard_inset == 0.0`, and `visible` matches `window_size`,
+/// returns `[0.0, 0.0, vp.0, vp.1]` unchanged.
+pub(super) fn inset_window_bounds(
+    vp: (f32, f32),
+    window_size: (f32, f32),
+    visible: [f32; 4],
+    safe_area: [f32; 4],
+    keyboard_inset: f32,
+    zoom: f32,
+) -> [f32; 4] {
+    let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
+    let (w, h) = (clean(vp.0), clean(vp.1));
+    let k = if zoom.is_finite() && zoom > 1e-3 { zoom } else { 1.0 };
+    let top = clean(safe_area[0]) / k;
+    let right = clean(safe_area[1]) / k;
+    let effective_bottom = clean(safe_area[2]).max(clean(keyboard_inset)) / k;
+    let left = clean(safe_area[3]) / k;
+    let mut x0 = left.min(w);
+    let mut x1 = (w - right).clamp(x0, w);
+    let mut y0 = top.min(h);
+    let mut y1 = (h - effective_bottom).clamp(y0, h);
+    let full_window = [0.0, 0.0, clean(window_size.0), clean(window_size.1)];
+    if visible != full_window {
+        let vx0 = clean(visible[0]).min(w);
+        let vy0 = clean(visible[1]).min(h);
+        let vx1 = (vx0 + clean(visible[2])).clamp(vx0, w);
+        let vy1 = (vy0 + clean(visible[3])).clamp(vy0, h);
+        x0 = x0.max(vx0);
+        x1 = x1.min(vx1).max(x0);
+        y0 = y0.max(vy0);
+        y1 = y1.min(vy1).max(y0);
+    }
+    [x0, y0, x1, y1]
+}
+
 /// Resolved `(Side, Align)` of anchored overlay `i` against anchor `j` and optional boundary `b`,
-/// accounting for inherited zoom when present.
+/// accounting for inherited zoom and safe-area / keyboard window bounds `win` when present.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn resolved_placement(
     nodes: &[Node],
@@ -149,22 +189,38 @@ pub(in crate::runtime) fn resolved_placement(
     a: &Anchor,
     size: (f32, f32),
     vp: (f32, f32),
+    inset_win: [f32; 4],
 ) -> (Side, Align) {
-    let target = sticky::anchored_target(nodes, tables, scrolls, virtuals, j, vp);
+    let win = if a.backdrop { [0.0, 0.0, vp.0, vp.1] } else { inset_win };
+    let target = sticky::anchored_target(nodes, tables, scrolls, virtuals, j, vp, inset_win);
     let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
     if (k - 1.0).abs() <= 1e-5 {
-        let bounds = anchor_bounds(nodes, tables, scrolls, virtuals, b, vp);
+        let bounds = anchor_bounds(nodes, tables, scrolls, virtuals, b, vp, win);
         let (_, _, side, align) = anchor_position(a, target, size, bounds);
         return (side, align);
     }
-    let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp);
-    let bounds = anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp);
+    let target = zoomed_rect(nodes, tables, scrolls, virtuals, j, target, vp, inset_win);
+    let bounds = anchor_bounds_zoomed(nodes, tables, scrolls, virtuals, b, vp, win);
     let zoomed = zoomed_gap(a, k);
     let (_, _, side, align) = anchor_position(&zoomed, target, (size.0 * k, size.1 * k), bounds);
     (side, align)
 }
 
 impl Measurement<'_> {
+    fn anchor_window_bounds(&self, backdrop: bool) -> [f32; 4] {
+        if backdrop {
+            return [0.0, 0.0, self.viewport.0, self.viewport.1];
+        }
+        inset_window_bounds(
+            self.viewport,
+            self.window_size,
+            self.viewport_metrics.visible,
+            self.safe_area,
+            self.keyboard_inset,
+            self.zoom,
+        )
+    }
+
     /// Places every node from `taffy`'s layout: ids, local and window rects, insets, and
     /// anchored overlays beside their anchors.
     pub(in crate::runtime) fn place(&mut self, taffy: &LayoutEngine, nodes: &mut [Node]) {
@@ -198,13 +254,15 @@ impl Measurement<'_> {
                     let b = boundary_index(nodes, i);
                     if j < i && b.is_none_or(|b| b < i) && deferred.is_empty() {
                         // Anchors inside scroll viewports sit where they are scrolled (and stuck) to.
-                        let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
-                        let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport);
+                        let inset_win = self.anchor_window_bounds(false);
+                        let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                        let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
+                        let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                         let (ax, ay, mut side, mut align) = anchor_position(a, target, (l.w, l.h), bounds);
                         let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                         if (k - 1.0).abs() > 1e-5 {
-                            let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport);
-                            let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport);
+                            let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
+                            let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                             let za = zoomed_gap(a, k);
                             (_, _, side, align) = anchor_position(&za, zt, (l.w * k, l.h * k), zb);
                         }
@@ -286,14 +344,16 @@ impl Measurement<'_> {
                     continue;
                 }
                 let a = nodes[i].above.as_ref().unwrap().clone();
-                let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
-                let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport);
+                let inset_win = self.anchor_window_bounds(false);
+                let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+                let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
+                let bounds = anchor_bounds(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                 let (w, h) = (nodes[i].local.w, nodes[i].local.h);
                 let (x, y, mut side, mut align) = anchor_position(&a, target, (w, h), bounds);
                 let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
                 if (k - 1.0).abs() > 1e-5 {
-                    let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport);
-                    let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport);
+                    let zt = zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win);
+                    let zb = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
                     let za = zoomed_gap(&a, k);
                     (_, _, side, align) = anchor_position(&za, zt, (w * k, h * k), zb);
                 }
@@ -340,11 +400,13 @@ impl Measurement<'_> {
             let Some(a) = n.above.as_ref().filter(|a| a.fit) else { continue };
             let Some(j) = anchor_index(nodes, i, a) else { continue };
             let b = boundary_index(nodes, i);
-            let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport);
+            let inset_win = self.anchor_window_bounds(false);
+            let win = if a.backdrop { [0.0, 0.0, self.viewport.0, self.viewport.1] } else { inset_win };
+            let target = sticky::anchored_target(nodes, self.tables, self.scrolls, self.virtuals, j, self.viewport, inset_win);
             // It draws `k` times its layout size beside where the anchor draws.
             let k = inherited_zoom(nodes, i, &|m: &Node| m.static_scale).max(MIN_ZOOM);
-            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport) };
-            let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport);
+            let target = if k == 1.0 { target } else { zoomed_rect(nodes, self.tables, self.scrolls, self.virtuals, j, target, self.viewport, inset_win) };
+            let bounds = anchor_bounds_zoomed(nodes, self.tables, self.scrolls, self.virtuals, b, self.viewport, win);
             let zoomed;
             let a = if k == 1.0 { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);

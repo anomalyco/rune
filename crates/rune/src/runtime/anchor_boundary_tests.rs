@@ -301,3 +301,140 @@ fn span_y_of_tracks_descendant_across_relayout_and_clip_in_scroll_stays_stationa
     let inst = rt.instances.iter().find(|i| i.params[1] == crate::render::KIND_RECT).unwrap();
     assert!((inst.clip[0] - bg1[0] * 1.5).abs() < 1.0 && (inst.clip[2] - (bg1[0] + bg1[2]) * 1.5).abs() < 1.0);
 }
+
+#[test]
+fn anchored_overlays_respect_safe_area_keyboard_inset_and_backdrop() {
+    struct S {
+        seen_top: Cell<Option<(Side, Align)>>,
+        seen_mid: Cell<Option<(Side, Align)>>,
+    }
+    fn portrait_view(s: &S, cx: &mut Cx<S>) -> El {
+        s.seen_top.set(cx.anchor_placement("top-pop"));
+        s.seen_mid.set(cx.anchor_placement("mid-pop"));
+        col()
+            .size(390.0, 844.0)
+            .child(el().key("top-trig").absolute(20.0, 70.0).size(80.0, 24.0))
+            .child(el().key("bot-trig").absolute(20.0, 740.0).size(80.0, 24.0))
+            .child(el().key("mid-trig").absolute(20.0, 440.0).size(80.0, 24.0))
+            .child(el().key("exact-trig").absolute(200.0, 400.0).size(80.0, 24.0))
+            .child(
+                col()
+                    .key("top-pop")
+                    .size(120.0, 60.0)
+                    .anchored("top-trig", Side::Top, Align::Start, 4.0),
+            )
+            .child(
+                col()
+                    .key("bot-pop")
+                    .size(120.0, 60.0)
+                    .anchored("bot-trig", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(
+                col()
+                    .key("mid-pop")
+                    .size(120.0, 80.0)
+                    .anchored("mid-trig", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(
+                col()
+                    .key("exact-pop")
+                    .size(120.0, 72.0)
+                    .anchored("exact-trig", Side::Bottom, Align::Start, 4.0),
+            )
+            .child(el().key("scrim").size(390.0, 844.0).anchored_backdrop("mid-trig"))
+    }
+
+    let mut rt = Runtime::new(
+        S { seen_top: Cell::new(None), seen_mid: Cell::new(None) },
+        portrait_view,
+        (390.0, 844.0),
+        Env::new(true, 1.0),
+    );
+    // Portrait iPhone safe area: Dynamic Island (59pt top) + Home Indicator (34pt bottom).
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.frame(0.0);
+
+    // Top popover flips below trigger to stay clear of the 59pt Dynamic Island (top_min = 67).
+    assert_eq!(rt.presented("top-pop").unwrap().0, [20.0, 98.0, 120.0, 60.0]);
+    assert_eq!(rt.state.seen_top.get(), Some((Side::Bottom, Align::Start)));
+    // Bottom popover flips above trigger to stay clear of the 34pt Home Indicator (bottom_max = 802).
+    assert_eq!(rt.presented("bot-pop").unwrap().0, [20.0, 676.0, 120.0, 60.0]);
+    // Mid popover fits below while keyboard is closed.
+    assert_eq!(rt.presented("mid-pop").unwrap().0, [20.0, 468.0, 120.0, 80.0]);
+    assert_eq!(rt.state.seen_mid.get(), Some((Side::Bottom, Align::Start)));
+    // Full-window backdrop scrim stays pinned at (0, 0) covering behind safe areas.
+    assert_eq!(rt.presented("scrim").unwrap().0, [0.0, 0.0, 390.0, 844.0]);
+
+    // Opening a 336pt virtual keyboard uses effective_bottom = max(34, 336) = 336 (bottom_max = 500),
+    // never double-subtracting safe_area[2] + keyboard_inset.
+    rt.set_keyboard_inset(336.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented("mid-pop").unwrap().0, [20.0, 356.0, 120.0, 80.0]);
+    assert_eq!(rt.state.seen_mid.get(), Some((Side::Top, Align::Start)));
+    // exact-pop ends at y = 428 + 72 = 500 == bottom_max, proving safe_area[2] was not double-subtracted.
+    assert_eq!(rt.presented("exact-pop").unwrap().0, [200.0, 428.0, 120.0, 72.0]);
+    assert_eq!(rt.presented("scrim").unwrap().0, [0.0, 0.0, 390.0, 844.0]);
+
+    // Landscape iPhone safe area: 59pt notches on left and right, 21pt bottom indicator.
+    fn landscape_view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .size(852.0, 393.0)
+            .child(el().key("r-trig").absolute(720.0, 100.0).size(40.0, 24.0))
+            .child(el().key("l-trig").absolute(60.0, 100.0).size(40.0, 24.0))
+            .child(
+                col()
+                    .key("r-pop")
+                    .size(120.0, 40.0)
+                    .anchored("r-trig", Side::Right, Align::Start, 4.0),
+            )
+            .child(
+                col()
+                    .key("l-pop")
+                    .size(120.0, 40.0)
+                    .anchored("l-trig", Side::Bottom, Align::Center, 4.0),
+            )
+    }
+    let mut rt_land = Runtime::new((), landscape_view, (852.0, 393.0), Env::new(true, 1.0));
+    rt_land.set_safe_area([0.0, 59.0, 21.0, 59.0]);
+    rt_land.frame(0.0);
+    // Right popover flips Left to clear the right notch (right_max = 852 - 59 - 8 = 785).
+    assert_eq!(rt_land.presented("r-pop").unwrap().0, [596.0, 100.0, 120.0, 40.0]);
+    // Centered popover near left notch shifts right to left_min = 59 + 8 = 67.
+    assert_eq!(rt_land.presented("l-pop").unwrap().0, [67.0, 128.0, 120.0, 40.0]);
+
+    // Chained submenu anchored to an item inside a parent menu that flipped above due to
+    // keyboard_inset stays attached to the flipped parent menu (never detaches behind keyboard).
+    struct Chained {
+        sub_rect: Cell<Option<[f32; 4]>>,
+    }
+    fn chained_view(s: &Chained, cx: &mut Cx<Chained>) -> El {
+        s.sub_rect.set(cx.layout("submenu"));
+        let parent_menu = col()
+            .key("parent-menu")
+            .size(120.0, 80.0)
+            .anchored("btn", Side::Bottom, Align::Start, 4.0)
+            .child(el().key("sub-item").size(120.0, 30.0));
+        let submenu = col()
+            .key("submenu")
+            .size(100.0, 50.0)
+            .anchored("sub-item", Side::Right, Align::Start, 4.0);
+        col()
+            .size(390.0, 844.0)
+            .child(el().key("btn").absolute(20.0, 440.0).size(80.0, 24.0))
+            .child(parent_menu)
+            .child(submenu)
+    }
+    let mut rt_chain = Runtime::new(
+        Chained { sub_rect: Cell::new(None) },
+        chained_view,
+        (390.0, 844.0),
+        Env::new(true, 1.0),
+    );
+    rt_chain.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt_chain.set_keyboard_inset(336.0);
+    rt_chain.frame(0.0);
+    // parent-menu flips above btn to [20, 356, 120, 80]; submenu attaches beside sub-item at [144, 356, 100, 50].
+    assert_eq!(rt_chain.presented("parent-menu").unwrap().0, [20.0, 356.0, 120.0, 80.0]);
+    assert_eq!(rt_chain.presented("submenu").unwrap().0, [144.0, 356.0, 100.0, 50.0]);
+    assert_eq!(rt_chain.state.sub_rect.get(), Some([144.0, 356.0, 100.0, 50.0]));
+}

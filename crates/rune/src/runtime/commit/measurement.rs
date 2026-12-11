@@ -22,6 +22,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) chrome: crate::ChromeInsets,
     pub(in crate::runtime) safe_area: [f32; 4],
     pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(in crate::runtime) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(in crate::runtime) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(in crate::runtime) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,

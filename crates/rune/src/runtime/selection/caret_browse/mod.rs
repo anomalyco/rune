@@ -305,7 +305,7 @@ impl RuntimeCore {
     ) -> Option<[f32; 4]> {
         let n = &nodes[i];
         let spec = n.text()?;
-        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport);
+        let t = sticky::anchored_target(nodes, &self.tree.tables, &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
         let y = t[1] + self.stack_row_dy(nodes, i);
         let style = spec.cold.caret_style;
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);

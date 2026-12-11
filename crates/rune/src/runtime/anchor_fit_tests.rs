@@ -467,3 +467,69 @@ fn anchored_margin_builder_edges_and_abi_invariants() {
     // Gap zooms 2 * 2.0 = 4.0 (< default 8.0 margin), margin 0 keeps overlay at (0.0, 4.0) with drawn size 100x40.
     assert_eq!(rtz.presented("m").unwrap().0, [0.0, 4.0, 100.0, 40.0]);
 }
+
+#[test]
+fn anchored_fit_clamps_to_safe_area_keyboard_inset_visible_viewport_and_zoom() {
+    fn fit_view(_: &(), _: &mut Cx<()>) -> El {
+        let rows = col().key("rows").children((0..40).map(|i| el().key(format!("r{i}")).w(100.0).h(20.0)));
+        let list = col().key("scroll").shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
+        let menu = col()
+            .key("menu")
+            .w(100.0)
+            .child(list)
+            .anchored_fit("target", Side::Bottom, Align::Start, 4.0);
+        col()
+            .size(390.0, 844.0)
+            .child(el().key("target").absolute(20.0, 100.0).size(80.0, 24.0))
+            .child(menu)
+    }
+
+    let mut rt = Runtime::new((), fit_view, (390.0, 844.0), Env::new(true, 1.0));
+    rt.set_safe_area([59.0, 0.0, 34.0, 0.0]);
+    rt.set_keyboard_inset(336.0);
+    rt.frame(0.0);
+    // Usable vertical span: [59, 508] (effective_bottom = max(34, 336) = 336).
+    // Below trigger (y=124, gap=4, margin=8): room = (508 - 8) - 128 = 372 -> fitted height = 371.
+    let r = rt.presented("menu").unwrap().0;
+    assert_eq!((r[1], r[3]), (128.0, 371.0));
+
+    // Updating visible_viewport relayouts anchored_fit even when the view never read window_size.
+    // Visible span [80, 400] -> bottom_max = 392, room below = 392 - 128 = 264 -> fitted height = 263.
+    rt.set_visible_viewport(Some([0.0, 80.0, 390.0, 320.0]));
+    rt.frame(1.0 / 60.0);
+    let r = rt.presented("menu").unwrap().0;
+    assert_eq!((r[1], r[3]), (128.0, 263.0));
+
+    // Clearing explicit override and setting visual_viewport_y directly also relayouts anchored_fit.
+    // Band [70, 440] -> bottom_max = 432, room below = 432 - 128 = 304 -> fitted height = 303.
+    rt.set_visible_viewport(None);
+    rt.core_mut().set_visual_viewport_y(Some((70.0, 440.0)));
+    rt.frame(2.0 / 60.0);
+    let r = rt.presented("menu").unwrap().0;
+    assert_eq!((r[1], r[3]), (128.0, 303.0));
+
+    // Cx::zoom(2.0) divides safe_area and keyboard_inset once into view points.
+    fn zoomed_fit_view(_: &(), cx: &mut Cx<()>) -> El {
+        cx.zoom(2.0);
+        let rows = col().key("rows").children((0..40).map(|i| el().key(format!("r{i}")).w(100.0).h(20.0)));
+        let list = col().key("scroll").shrink().min_h(0.0).scroll(ScrollSpec { stick_bottom: false }).child(rows);
+        let menu = col()
+            .key("menu")
+            .w(100.0)
+            .child(list)
+            .anchored_fit("target", Side::Bottom, Align::Start, 4.0);
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("target").absolute(20.0, 40.0).size(60.0, 20.0))
+            .child(menu)
+    }
+    let mut rtz = Runtime::new((), zoomed_fit_view, (600.0, 800.0), Env::new(true, 1.0));
+    rtz.set_safe_area([48.0, 0.0, 32.0, 0.0]);
+    rtz.set_keyboard_inset(300.0);
+    rtz.frame(0.0);
+    // View viewport: 300x400; inset bounds: [0, 24, 300, 250] (bottom_max = 242).
+    // Room below trigger (y=60, gap=4): 242 - 64 = 178 -> fitted height = 177.
+    let rz = rtz.presented("menu").unwrap().0;
+    assert_eq!((rz[1], rz[3]), (64.0, 177.0));
+}

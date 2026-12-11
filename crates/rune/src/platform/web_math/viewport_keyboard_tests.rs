@@ -392,9 +392,102 @@ fn pinch_zoom_during_resizes_content_keeps_pre_keyboard_baseline_and_zero_inset(
     let mut kb = WebViewportKeyboard::default();
     kb.step(sample(390.0, 780.0, 844.0, Some([0.0, 780.0, 780.0]), true, false));
     kb.step(sample(390.0, 460.0, 460.0, Some([0.0, 460.0, 460.0]), true, true));
-    let zoomed = kb.step(sample(390.0, 460.0, 460.0, None, true, true));
+    let pure_zoom = parse_web_visual_viewport(&serde_json::json!([0.0, 230.0, 460.0, 2.0]));
+    assert_eq!(pure_zoom, None);
+    let zoomed = kb.step(sample(390.0, 460.0, 460.0, pure_zoom.map(|v| v.band), true, true));
     assert!(zoomed.keyboard_resizes_viewport);
     assert_eq!(zoomed.unoccluded_size, Some((390.0, 780.0)));
     assert_eq!(zoomed.keyboard_inset, 0.0);
     assert_eq!(zoomed.visual_viewport_y, None);
+}
+
+#[test]
+fn accessibility_pinch_zoom_detects_open_keyboard_and_ignores_pure_zoom() {
+    let (mut rt, snap, _) = mobile_runtime((390.0, 699.0));
+    let mut kb = WebViewportKeyboard::default();
+    rt.frame(0.0);
+
+    // Pure 2x pinch-zoom (no keyboard), including bottom rubber-band overscroll (offsetTop = 400,
+    // unclamped bottom = 749.5): vh * scale = 349.5 * 2 = 699 >= layout_h - EPS -> None.
+    for offset_top in [0.0, 100.0, 400.0] {
+        assert_eq!(
+            parse_web_visual_viewport(&serde_json::json!([offset_top, offset_top + 349.5, 699.0, 2.0])),
+            None,
+            "pure 2x pinch-zoom at offsetTop={offset_top} must not report a keyboard",
+        );
+    }
+
+    // 2x accessibility pinch-zoom with a 337 pt virtual keyboard open (vh = 362 / 2 = 181):
+    // exact keyboard_inset = 337 across offsetTop = 0, 200, and 350, with zoomed = true so
+    // legacy canvas keyboardShift stays suppressed while zoomed.
+    for offset_top in [0.0_f32, 200.0, 350.0] {
+        let zoomed_kb = parse_web_visual_viewport(&serde_json::json!([
+            offset_top,
+            offset_top + 181.0,
+            699.0,
+            2.0
+        ]));
+        assert_eq!(
+            zoomed_kb,
+            Some(WebVisualViewport { band: [0.0, 362.0, 699.0], zoomed: true }),
+            "2x zoom + keyboard at offsetTop={offset_top} must resolve to [0, 362, 699]",
+        );
+        let applied = apply_web_viewport(
+            rt.core_mut(),
+            &mut kb,
+            sample(390.0, 699.0, 844.0, zoomed_kb.map(|v| v.band), true, true),
+        );
+        assert!(applied.has_visual_band);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(snap.get().keyboard_inset, 337.0);
+        assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 362.0]);
+        assert!(!snap.get().keyboard_resizes);
+    }
+
+    // Slight pinch-zoom (scale = 1.02) with vh = 362 at offsetTop = 24 reports unscaled_h = 369.24
+    // (keyboard_inset = 329.76, pan-invariant).
+    let slight_zoom =
+        parse_web_visual_viewport(&serde_json::json!([24.0, 386.0, 699.0, 1.02])).unwrap();
+    assert!(slight_zoom.zoomed);
+    assert_eq!(slight_zoom.band[0], 0.0);
+    assert!((slight_zoom.band[1] - 369.24).abs() < 0.01);
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, Some(slight_zoom.band), true, true),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert!((snap.get().keyboard_inset - 329.76).abs() < 0.02);
+
+    // Dismissing the keyboard while still 2x pinch-zoomed clears keyboard_inset back to 0.
+    let pure_zoom = parse_web_visual_viewport(&serde_json::json!([0.0, 349.5, 699.0, 2.0]));
+    assert_eq!(pure_zoom, None);
+    let applied = apply_web_viewport(
+        rt.core_mut(),
+        &mut kb,
+        sample(390.0, 699.0, 844.0, pure_zoom.map(|v| v.band), true, false),
+    );
+    assert!(applied.needs_frame);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(snap.get().keyboard_inset, 0.0);
+    assert_eq!(snap.get().visible, [0.0, 0.0, 390.0, 699.0]);
+
+    // Unzoomed 3-element payload still parses with zoomed = false; invalid/overflow scales reject.
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([24.0, 386.0, 699.0])),
+        Some(WebVisualViewport { band: [24.0, 386.0, 699.0], zoomed: false })
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, 1e300])),
+        None
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, 0.0])),
+        None
+    );
+    assert_eq!(
+        parse_web_visual_viewport(&serde_json::json!([0.0, 100.0, 699.0, -2.0])),
+        None
+    );
 }

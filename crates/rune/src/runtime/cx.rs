@@ -130,6 +130,7 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
@@ -258,7 +259,6 @@ impl CxCore {
         renderer_kind -> crate::RendererKind => renderer_kind;
         render_tier -> Option<crate::RenderTier> => render_tier;
         safe_area -> [f32; 4] => safe_area;
-        keyboard_inset -> f32 => keyboard_inset;
         system_contrast -> Option<crate::SystemContrast> => system_contrast;
         system_increased_contrast -> bool => system_increased_contrast;
         system_reduced_transparency -> bool => system_reduced_transparency;
@@ -582,7 +582,7 @@ impl<S> Cx<S> {
         /// Overlay bottom overlap of an on-screen software keyboard in logical points (`0.0` when
         /// closed, on desktop/headless, or when the host already shrank [`Self::window_size`] under
         /// `resizes-content` — see [`Self::keyboard_resizes_viewport`]). Populated on Android, iOS,
-        /// and Web (from unzoomed `visualViewport`, ignoring pinch-zoom `scale > 1.01`), or via
+        /// and Web (from `visualViewport`, preserving keyboard overlap under pinch-zoom), or via
         /// [`Runtime::set_keyboard_inset`](crate::Runtime::set_keyboard_inset). Kept separate from
         /// [`Self::safe_area`] so [`El::on_edge_drag`](crate::El::on_edge_drag) bands stay fixed;
         /// combine with `cx.safe_area()[2].max(cx.keyboard_inset())`. Changes re-run the view/memos.

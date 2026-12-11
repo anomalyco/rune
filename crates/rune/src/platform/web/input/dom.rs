@@ -13,22 +13,30 @@ impl Running {
     fn apply_viewport(&mut self, event: &serde_json::Value, window: &Arc<Window>) -> bool {
         let insets = std::array::from_fn(|i| event["insets"][i].as_f64().unwrap_or(0.0).max(0.0) as f32);
         let h = event["h"].as_f64().unwrap_or(0.0).max(0.0) as f32;
-        let visual = web_math::platform_events::parse_visual_viewport(&event["visual"]);
-        let visual_moved = self.input.visual_viewport != visual;
-        self.input.visual_viewport = visual;
+        let parsed = web_math::viewport_keyboard::parse_web_visual_viewport(&event["visual"]);
+        let visual_moved = self.input.visual_viewport != parsed;
+        self.input.visual_viewport = parsed;
         let (phys, scale) = (window.inner_size(), (window.scale_factor() as f32).max(1e-3));
         let text_focused = self.app.rt().web_has_text_proxy_focus();
         let applied = web_math::viewport_keyboard::apply_web_viewport(self.app.rt_mut(), &mut self.input.viewport_kb, web_math::viewport_keyboard::WebViewportSample {
             layout_w: phys.width as f32 / scale, layout_h: phys.height as f32 / scale, large_h: h,
-            visual, embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
+            visual: parsed.map(|v| v.band), embedded: self.input.embedded_viewport, hover_none: hover_none(), text_focused,
         });
         let (moved, insets_moved) = (LARGE_VIEWPORT.replace(h) != h, INSETS.replace(insets) != insets);
         if !insets_moved && !moved {
             if !visual_moved && !applied.needs_frame { return false; }
             if text_focused && visual_moved && applied.has_visual_band { self.app.rt_mut().request_caret_follow(); }
             if applied.needs_frame || text_focused { return true; }
-            self.input.visual_viewport_sent = visual;
-            let [top, bottom, layout_h] = visual.unwrap_or([0.0; 3]); sync_visual_viewport(&self.input.handle, top, bottom, layout_h);
+            let bridge_band = parsed.filter(|v| !v.zoomed).map(|v| v.band);
+            let app_handles_keyboard = self.app.rt().keyboard_inset_read();
+            if bridge_band != self.input.visual_viewport_sent
+                || self.input.app_handles_keyboard_sent != app_handles_keyboard
+            {
+                self.input.visual_viewport_sent = bridge_band;
+                self.input.app_handles_keyboard_sent = app_handles_keyboard;
+                let [top, bottom, layout_h] = bridge_band.unwrap_or([0.0; 3]);
+                sync_visual_viewport(&self.input.handle, top, bottom, layout_h, app_handles_keyboard);
+            }
             return false;
         }
         if moved { self.resize_surface(window, phys, scale); }

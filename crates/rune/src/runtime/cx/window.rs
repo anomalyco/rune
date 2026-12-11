@@ -59,8 +59,8 @@ impl<S> Cx<S> {
     ///   [`Self::window_size`].
     /// - **Overlay keyboards on Android, iOS, and Web** (mobile Safari, Chrome Android
     ///   `resizes-visual`): tracks the unoccluded region inside [`Self::window_size`], including
-    ///   any vertical `visualViewport.offsetTop` pan on Web while ignoring pinch-zoom
-    ///   (`scale > 1.01`).
+    ///   any vertical `visualViewport.offsetTop` pan on Web and preserving keyboard overlap under
+    ///   accessibility pinch-zoom while ignoring pure pinch-zoom.
     /// - **Layout-resizing mobile browsers** (Firefox Android, Chrome Android
     ///   `interactive-widget=resizes-content`): `[0.0, 0.0, w, h]` matching the already-shrunken
     ///   [`Self::window_size`]. Pair with [`Self::unoccluded_viewport_size`] for the stable

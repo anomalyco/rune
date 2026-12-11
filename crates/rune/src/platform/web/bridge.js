@@ -444,7 +444,7 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         hoverLink: null, hoverLinkLeave: null, hoverLinkBefore: null, hoverClientX: NaN, hoverClientY: NaN,
         forwarding: false, pendingLinkDrag: null, suppressLinkClickUntil: 0,
         lastScrollAt: 0, staticTimer: 0, scrollEls: new Map(), band, mediaKeys: false, keyUsed: false,
-        visualViewport: null, keyboardShiftY: 0, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
+        visualViewport: null, appHandlesKeyboard: false, keyboardShiftY: 0, resettingScroll: false, pendingFieldBlur: false, domFocused: false, focusGen: 0, reconcileRaf: 0, reconcileTimer: 0, reconcileFollowUp: false,
         pressedPointers: new Map(), pointerEndTimers: new Map(), pointerGen: 0, gestureUsed: false, gestureActive: false,
         autoscroll: false, middleDownInAutoscroll: false, suppressMiddlePaste: false, middlePasteTimer: 0, autoscrollSwallowPointerId: null,
         fileDragActive: false, dropEffect: '', dropClaimed: false,
@@ -1450,6 +1450,11 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
             h.canvasObserver.observe(canvas);
         }
         syncEmbeddedMirrorBox(h);
+    }
+    if (!embedded && !page) {
+        listen(window, 'scroll', () => {
+            if (!h.disposed) resetAppScrollDrift(h);
+        }, { passive: true });
     }
     if (page) {
         const scrolled = () => {
@@ -2841,9 +2846,10 @@ export function syncDropClaimed(h, claimed) {
 
 // Vertical CSS shift (px, >= 0) to lift a focused field into the visible part of `visualViewport`
 // when the on-screen keyboard shrinks only the visual viewport (iOS Safari, Android Chrome default
-// `resizes-visual`) and no enclosing Rune scroll container could bring the caret above it.
+// `resizes-visual`) and the app does not manage keyboard layout itself via `Cx::keyboard_inset`
+// or `Cx::visible_viewport`.
 function keyboardShift(h) {
-    if (h.embedded || h.page || (!h.key && !h.appIme) || !h.caret || !h.visualViewport) return 0;
+    if (h.embedded || h.page || h.appHandlesKeyboard || (!h.key && !h.appIme) || !h.caret || !h.visualViewport) return 0;
     const { top: visTop, bottom: visBottom, layoutH } = h.visualViewport;
     const coveredBottom = Math.max(0, layoutH - visBottom);
     if (coveredBottom <= 1) return 0;
@@ -2856,8 +2862,26 @@ function keyboardShift(h) {
     return Math.min(need, maxKeepTop, coveredBottom);
 }
 
+// Corrects iOS Safari document `window.scrollY` drift when a full-window app manages its own
+// keyboard layout (`appHandlesKeyboard`), guarded by a sub-pixel deadband and re-entrancy lock.
+function resetAppScrollDrift(h) {
+    if (!h.appHandlesKeyboard || h.embedded || h.page || h.disposed || h.resettingScroll) return;
+    if (h.pressedPointers.size > 0) return;
+    const win = globalThis.window;
+    if (!win || typeof win.scrollTo !== 'function') return;
+    const sy = win.scrollY;
+    if (!Number.isFinite(sy) || Math.abs(sy) <= 0.5) return;
+    h.resettingScroll = true;
+    try {
+        win.scrollTo(0, 0);
+    } finally {
+        h.resettingScroll = false;
+    }
+}
+
 function applyKeyboardShift(h) {
     if (h.pressedPointers.size > 0) return;
+    resetAppScrollDrift(h);
     const shift = keyboardShift(h);
     const prev = h.keyboardShiftY || 0;
     if (Math.abs(shift - prev) < 0.5) return;
@@ -2890,9 +2914,13 @@ function visualViewportBox() {
 }
 
 // Updates the unzoomed visual viewport vertical band `[top, bottom]` within `layoutH` (CSS px)
-// so a focused field covered by the on-screen keyboard is shifted into view without resizing the
-// canvas. Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
-export function syncVisualViewport(h, top, bottom, layoutH) {
+// and whether the app consumes `Cx::keyboard_inset` / `Cx::visible_viewport`. Legacy apps without
+// `appHandlesKeyboard` shift covered fields upward; apps handling keyboard layout keep
+// `keyboardShiftY = 0` (matching `Cx::visible_viewport` / `Cx::keyboard_inset` / `El::anchored`
+// in one 1:1 coordinate frame) while resetting iOS `window.scrollY` drift.
+// Passing `layoutH <= 0` or `bottom <= top` clears any active shift.
+export function syncVisualViewport(h, top, bottom, layoutH, appHandlesKeyboard = false) {
+    h.appHandlesKeyboard = !!appHandlesKeyboard;
     h.visualViewport = layoutH > 0 && bottom > top ? { top, bottom, layoutH } : null;
     applyKeyboardShift(h);
     if (h.key && h.domFocused && !isFieldFocused(h)) h.scheduleReconcile?.();
@@ -4164,12 +4192,12 @@ export function cancelTouchHoldConfirm(h) {
     if (pending.timer) clearTimeout(pending.timer);
 }
 
-// Waits two animation frames and a trailing low-priority macrotask (re-yielding up to 2 turns if
+// Waits two animation frames and a trailing user-visible macrotask (re-yielding up to 2 turns if
 // input is pending) before confirming a due touch hold. After a main-thread stall, the first rAF
 // commits any overdue frame from the stall (flushing compositor/browser acks), the second rAF
 // runs on a fresh post-stall BeginMainFrame after rAF-aligned touchmove and discrete pointerup
-// delivery, and the trailing task lets any remaining input drain (~33 ms on 60 Hz, ~17 ms on
-// 120 Hz for an unstalled hold).
+// delivery so stalled taps never mis-fire as long presses on Chromium, and `user-visible` priority
+// avoids `background` scheduler throttling once both frames have cleared.
 export function scheduleTouchHoldConfirm(h, attempt) {
     cancelTouchHoldConfirm(h);
     if (h.disposed) return;
@@ -4193,7 +4221,7 @@ export function scheduleTouchHoldConfirm(h, attempt) {
         if (typeof globalThis.scheduler?.postTask === 'function') {
             const controller = typeof AbortController === 'function' ? new AbortController() : null;
             token.controller = controller;
-            const opts = controller ? { priority: 'background', signal: controller.signal } : { priority: 'background' };
+            const opts = controller ? { priority: 'user-visible', signal: controller.signal } : { priority: 'user-visible' };
             Promise.resolve(globalThis.scheduler.postTask(run, opts)).catch(() => {});
         } else {
             token.timer = setTimeout(run, 0);
