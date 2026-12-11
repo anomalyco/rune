@@ -63,6 +63,7 @@ impl Measurement<'_> {
             }
         }
 
+        let capture_loc = self.panic.enabled() && self.panic.capture_location();
         let emptied = self.panic.enabled().then(|| self.memo.emptied());
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
@@ -84,8 +85,10 @@ impl Measurement<'_> {
         let state = self.app.states_ref();
         let mut nested_virtual = false;
         let mut retained_blocker: Option<String> = None;
+        let active_plan_idx = std::cell::Cell::new(None::<usize>);
         let mut build_rows = || {
-            for plan in &mut plans {
+            for (plan_idx, plan) in plans.iter_mut().enumerate() {
+                active_plan_idx.set(Some(plan_idx));
                 match plan {
                     Plan::List(plan) => {
                         let v = self.virtuals.get_mut(&plan.path).unwrap();
@@ -193,9 +196,11 @@ impl Measurement<'_> {
             }
         };
         if let Some(emptied) = emptied {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(capture_loc);
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
                 drop((memo, view_time));
-                self.note_remount_panic(emptied, payload);
+                let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
                 return RemountOutcome::Fallback;
             }
         } else { build_rows(); }

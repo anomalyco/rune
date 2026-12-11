@@ -31,6 +31,7 @@ pub(crate) struct SharedWindowDefaults {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) gpu_loss_latch: Option<std::sync::Arc<crate::render::loss_latch::GpuLossLatch>>,
     pub(crate) recover_panics: bool,
+    pub(crate) capture_panic_location: bool,
 }
 
 impl Default for SharedWindowDefaults {
@@ -58,6 +59,7 @@ impl Default for SharedWindowDefaults {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: None,
             recover_panics: false,
+            capture_panic_location: false,
         }
     }
 }
@@ -87,6 +89,7 @@ impl SharedWindowDefaults {
             #[cfg(not(target_arch = "wasm32"))]
             gpu_loss_latch: app.gpu_loss_latch.clone(),
             recover_panics: app.runtime.recover_panics,
+            capture_panic_location: app.runtime.capture_panic_location,
         }
     }
 }

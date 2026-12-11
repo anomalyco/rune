@@ -95,6 +95,7 @@ impl RuntimeCore {
         if app.has_on_network_change() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     app.on_network_change(clean, &mut one);
                 })) {

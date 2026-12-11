@@ -143,6 +143,7 @@ impl RuntimeCore {
             if app.has_on_focus() {
                 let (mut one, stall) = self.begin_update(app);
                 if self.panic_recovery_enabled() {
+                    let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| app.on_focus(focused, &mut one))) {
                         Ok(()) => { self.finish_update(app, stall, one, true, false); }
                         Err(payload) => {
@@ -205,6 +206,7 @@ impl RuntimeCore {
         if app.has_on_url_change() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     app.on_url_change(url, &mut one);
                 })) {
@@ -431,6 +433,7 @@ impl RuntimeCore {
         if app.has_on_clock_change() && !self.is_panicked() {
             let (mut one, stall) = self.begin_update(app);
             if self.panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
                 match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     app.on_clock_change(kind, &mut one);
                 })) {

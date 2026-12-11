@@ -238,6 +238,7 @@ impl Host {
     pub(in crate::window) fn announce_created(&mut self, check_gpu_loss: bool) -> bool {
         crate::marks::mark("window.created");
         if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.hooks.announce(&self.native_handle))) {
                 let mut caught = Some(payload);
                 self.app.with_driver(&mut |core, driver| {
@@ -272,6 +273,7 @@ impl Host {
     /// `announce_created`.
     pub(in crate::window) fn notify_window_released(&mut self) {
         if self.app.rt().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.app.rt().panic_location_capture_enabled());
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.hooks.release(&self.native_handle, self.win.is_some());
             })) {

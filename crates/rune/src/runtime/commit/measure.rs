@@ -324,10 +324,17 @@ impl Measurement<'_> {
     }
 
     /// Cleans up partial virtual remount state after a row builder panicked during remount.
-    pub(super) fn note_remount_panic(&mut self, emptied: crate::memo::MemoCache, payload: Box<dyn std::any::Any + Send>) {
+    pub(super) fn note_remount_panic(
+        &mut self,
+        emptied: crate::memo::MemoCache,
+        element_context: Option<&str>,
+        payload: Box<dyn std::any::Any + Send>,
+    ) {
         *self.memo = emptied;
         self.abandon_build_staging();
-        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+        let location = panic_recovery::take_captured_location();
+        let context = panic_recovery::format_panic_context(self.window_key.as_deref(), element_context);
+        self.panic.note_view_panic(panic_recovery::panic_message(&*payload), location, context, self.clock);
     }
 
     /// Drops what a pass staged for memo-kept windows and culled rows before it measures again:
@@ -376,15 +383,27 @@ impl Measurement<'_> {
         fresh_cx: impl Fn(&Self) -> cx::CxCore,
         run: impl FnOnce(&mut Self, &mut TextSystem) -> (El, cx::CxCore),
     ) -> (El, cx::CxCore, crate::memo::Guard) {
+        let loc_guard = panic_recovery::LocationScopeGuard::enter(
+            self.panic.enabled() && self.panic.capture_location(),
+        );
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut *self, &mut *text))) {
             Ok((root, cx)) => {
+                drop(loc_guard);
                 self.panic.note_healthy_build(self.clock);
                 (root, cx, memo)
             }
             Err(payload) => {
+                let location = panic_recovery::take_captured_location();
+                drop(loc_guard);
                 drop(memo);
                 self.abandon_build_staging();
-                let report = self.panic.note_view_panic(panic_recovery::panic_message(&*payload), self.clock);
+                let context = panic_recovery::format_panic_context(self.window_key.as_deref(), None);
+                let report = self.panic.note_view_panic(
+                    panic_recovery::panic_message(&*payload),
+                    location,
+                    context,
+                    self.clock,
+                );
                 self.build_fallback_view(&report, text, tx, force_all, keep_windows, fallback_cache, fresh_cx)
             }
         }

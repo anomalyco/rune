@@ -154,6 +154,9 @@ pub enum DiagnosticCode {
     /// A native Windows system material (Mica/Acrylic) was unavailable or failed and fell back to
     /// a flat fill or tint.
     SurfaceMaterialFallback,
+    /// A display-link watchdog expired without receiving a native tick (on cold start or after
+    /// foreground/reattach) and fell back to 60 Hz main-queue timer pacing.
+    DisplayLinkWatchdogTripped,
     /// An optional GPU rendering pipeline (isolation, plus-lighter, or layer blur) was refused and
     /// fell back to a simpler path.
     ShaderPipelineFallback,
@@ -217,6 +220,7 @@ impl DiagnosticCode {
             Self::SurfaceUnavailable => "surface_unavailable",
             Self::SurfaceSpinDetected => "surface_spin_detected",
             Self::SurfaceMaterialFallback => "surface_material_fallback",
+            Self::DisplayLinkWatchdogTripped => "display_link_watchdog_tripped",
             Self::ShaderPipelineFallback => "shader_pipeline_fallback",
             Self::ShaderElementFailed => "shader_element_failed",
             Self::ShaderTextFallback => "shader_text_fallback",
@@ -257,7 +261,8 @@ impl DiagnosticCode {
             | Self::SurfaceCpuFallback
             | Self::SurfaceUnavailable
             | Self::SurfaceSpinDetected
-            | Self::SurfaceMaterialFallback => Some(DiagnosticSubsystem::Surface),
+            | Self::SurfaceMaterialFallback
+            | Self::DisplayLinkWatchdogTripped => Some(DiagnosticSubsystem::Surface),
             Self::ShaderPipelineFallback
             | Self::ShaderElementFailed
             | Self::ShaderTextFallback
@@ -280,7 +285,7 @@ impl DiagnosticCode {
     /// rather than a repeatable per-frame error: repeated occurrences with identical text are
     /// still delivered up to [`MAX_DISTINCT_PER_CODE`] and reset on recovery.
     const fn is_discrete(self) -> bool {
-        matches!(self, Self::GpuDeviceLost)
+        matches!(self, Self::GpuDeviceLost | Self::DisplayLinkWatchdogTripped)
     }
 }
 

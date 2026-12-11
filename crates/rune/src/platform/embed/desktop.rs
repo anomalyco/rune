@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::raw_window_handle::{RawDisplayHandle, RawWindowHandle};
 use crate::render::Gpu;
-use crate::runtime::{RuntimeCore, Waker};
+use crate::runtime::{Env, RuntimeCore, Waker};
 use crate::time::Instant;
+use crate::tooling::{AppSpec, runtime_for, runtime_for_configured};
 
-use super::{AppSpec, Env, LayerHost, LayerHostCore, runtime_for};
+use super::{EmbedError, LayerHost, LayerHostCore, LayerHostOptions};
 
 /// Target desktop windowing family used to validate raw display/window handle pairs.
 #[cfg_attr(not(test), allow(dead_code))]
@@ -250,16 +251,22 @@ unsafe fn desktop_gpu_and_surface(
 }
 
 impl LayerHostCore {
-    unsafe fn from_window_handle(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn from_window_handle_with(
         display: RawDisplayHandle,
         window: RawWindowHandle,
         viewport: (f32, f32),
         scale: f32,
-    ) -> Result<(Self, (f32, f32), f32, Instant), String> {
+        wide_color: bool,
+        wide_color_blend: crate::WideColorBlend,
+        wide_color_depth: crate::WideColorDepth,
+        transparent: bool,
+    ) -> Result<(Self, (f32, f32), f32, Instant), EmbedError> {
         // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
-        let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }?;
-        Self::from_gpu_and_surface(gpu, surface, viewport, scale, false, crate::WideColorBlend::Linear, crate::WideColorDepth::Float16, false)
-            .map_err(String::from)
+        let (gpu, surface) = unsafe { desktop_gpu_and_surface(display, window) }.map_err(EmbedError::Surface)?;
+        Self::from_gpu_and_surface(
+            gpu, surface, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+        )
     }
 
     unsafe fn attach_window_handle(
@@ -326,14 +333,126 @@ impl<S: 'static> LayerHost<S> {
         wake: Waker,
     ) -> Result<Self, String> {
         // SAFETY: caller upholds `from_window_handle`'s safety contract.
-        let (mut core, size, scale, now) =
-            unsafe { LayerHostCore::from_window_handle(display, window, viewport, scale) }?;
+        let (mut core, size, scale, now) = unsafe {
+            LayerHostCore::from_window_handle_with(
+                display,
+                window,
+                viewport,
+                scale,
+                false,
+                crate::WideColorBlend::Linear,
+                crate::WideColorDepth::Float16,
+                false,
+            )
+        }
+        .map_err(String::from)?;
         let host_wake = wake.clone();
         let mut rt = runtime_for(spec, state, size, Env::new(dark, scale), wake);
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
         Ok(Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt })
+    }
+
+    /// Attaches a configured [`App`](crate::App) and GPU surface to a desktop native window handle
+    /// (`HWND`, Xlib, Xcb, or Wayland), forwarding runtime settings and hooks (`recover_panics`,
+    /// `recover_panics_with`, `on_panic`, `capture_panic_location`, `srgb_blend`, input/visibility
+    /// hooks, etc.), wide-color settings, transparency (`App::transparent`), color scheme, and any
+    /// attached [`Compositor`](crate::compose::Compositor).
+    ///
+    /// Window-shell lifecycle hooks (`on_window`, `on_ready`, `on_close`, `on_quit`, etc.) stay
+    /// host-owned and are not invoked by `LayerHost`. Use [`App::new_with`](crate::App::new_with)
+    /// when passing prebuilt state.
+    ///
+    /// # Safety
+    /// `display` and `window` must name a live native window that outlives this `LayerHost` (call
+    /// [`Self::detach_surface`] or drop the host before destroying the window), and every call must
+    /// run on that window's UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_window_handle_app(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, EmbedError> {
+        // SAFETY: caller upholds `from_window_handle_app`'s safety contract.
+        unsafe {
+            Self::from_window_handle_app_with_options(
+                display,
+                window,
+                app,
+                viewport,
+                scale,
+                dark,
+                wake,
+                LayerHostOptions::default(),
+            )
+        }
+    }
+
+    /// Like [`Self::from_window_handle_app`], also applying [`LayerHostOptions`] (transparency is
+    /// enabled if either `options.transparent(true)` or `app.transparent(true)` was requested).
+    ///
+    /// # Safety
+    /// `display` and `window` must name a live native window that outlives this `LayerHost` (call
+    /// [`Self::detach_surface`] or drop the host before destroying the window), and every call must
+    /// run on that window's UI thread.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_window_handle_app_with_options(
+        display: RawDisplayHandle,
+        window: RawWindowHandle,
+        mut app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        options: LayerHostOptions,
+    ) -> Result<Self, EmbedError> {
+        let transparent = options.is_transparent() || app.window_options.transparent;
+        let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
+        let color_scheme = app.color_scheme;
+        let compositor = app.compositor.take();
+        // Validate handles and build the surface before running `App::init` so invalid handles or
+        // unsupported surface options fail fast without constructing app state.
+        // SAFETY: caller guarantees `(display, window)` name a live window outliving this surface.
+        let (mut core, size, scale, now) = unsafe {
+            LayerHostCore::from_window_handle_with(
+                display,
+                window,
+                viewport,
+                scale,
+                wide_color,
+                wide_color_blend,
+                wide_color_depth,
+                transparent,
+            )
+        }?;
+        let (spec, state, _shared, runtime_config) = app.into_parts(None);
+        let eff_dark = color_scheme.effective_dark(crate::ColorScheme::System, dark);
+        let host_wake = wake.clone();
+        let mut rt = *runtime_for_configured(
+            &spec,
+            state,
+            size,
+            Env::new(eff_dark, scale),
+            wake,
+            Some(runtime_config),
+        );
+        rt.core_mut().host.set_color_scheme(color_scheme);
+        rt.set_wide_color_depth(wide_color_depth);
+        core.configure_runtime(rt.core_mut(), now);
+        let mut frame_capture = crate::frame::capture::CaptureClient::default();
+        frame_capture.connect(host_wake.clone());
+        let mut host = Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt };
+        if let Some(compositor) = compositor {
+            host = host.with_boxed_compositor(compositor);
+        }
+        Ok(host)
     }
 
     /// Reattaches a fresh native window handle after [`Self::detach_surface`], keeping the existing

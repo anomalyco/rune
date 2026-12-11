@@ -240,6 +240,94 @@ impl<S: 'static> LayerHost<S> {
         .map_err(String::from)
     }
 
+    /// Attaches a configured [`App`](crate::App) and Metal surface to `layer` (`CAMetalLayer *`),
+    /// forwarding runtime settings and hooks (`recover_panics`, `recover_panics_with`, `on_panic`,
+    /// `capture_panic_location`, `srgb_blend`, input/visibility hooks, etc.), wide-color settings,
+    /// transparency (`App::transparent`), color scheme, and any attached [`Compositor`](crate::compose::Compositor).
+    ///
+    /// Window-shell lifecycle hooks (`on_window`, `on_ready`, `on_close`, `on_quit`, etc.) stay
+    /// host-owned and are not invoked by `LayerHost`. Use [`App::new_with`](crate::App::new_with)
+    /// when passing prebuilt state.
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives this `LayerHost` (until
+    /// [`Self::detach_surface`] or drop), and surface creation / presentation must run on a
+    /// thread allowed to touch that layer (the UI thread).
+    pub unsafe fn from_core_animation_layer_app(
+        layer: *mut c_void,
+        app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+    ) -> Result<Self, EmbedError> {
+        // SAFETY: caller upholds `from_core_animation_layer_app`'s safety contract.
+        unsafe {
+            Self::from_core_animation_layer_app_with_options(
+                layer,
+                app,
+                viewport,
+                scale,
+                dark,
+                wake,
+                LayerHostOptions::default(),
+            )
+        }
+    }
+
+    /// Like [`Self::from_core_animation_layer_app`], also applying [`LayerHostOptions`]
+    /// (transparency is enabled if either `options.transparent(true)` or `app.transparent(true)`
+    /// was requested).
+    ///
+    /// # Safety
+    /// `layer` must be a valid `CAMetalLayer` pointer that outlives this `LayerHost` (until
+    /// [`Self::detach_surface`] or drop), and surface creation / presentation must run on a
+    /// thread allowed to touch that layer (the UI thread).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_core_animation_layer_app_with_options(
+        layer: *mut c_void,
+        mut app: crate::App<S>,
+        viewport: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        options: LayerHostOptions,
+    ) -> Result<Self, EmbedError> {
+        let transparent = options.is_transparent() || app.window_options.transparent;
+        let wide_color = app.wide_color;
+        let wide_color_blend = app.wide_color_blend;
+        let wide_color_depth = app.wide_color_depth;
+        let color_scheme = app.color_scheme;
+        let compositor = app.compositor.take();
+        // Create the native surface before running `App::init` so invalid pointers or unsupported
+        // surface options fail fast without constructing app state.
+        // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
+        let (core, size, scale, now) = unsafe {
+            LayerHostCore::from_core_animation_layer_with(
+                layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, transparent,
+            )
+        }?;
+        let (spec, state, _shared, runtime_config) = app.into_parts(None);
+        let eff_dark = color_scheme.effective_dark(crate::ColorScheme::System, dark);
+        let mut host = Self::finish_apple_host(
+            core,
+            &spec,
+            *state,
+            size,
+            scale,
+            eff_dark,
+            wake,
+            Some(runtime_config),
+            wide_color_depth,
+            now,
+        );
+        host.rt.core_mut().host.set_color_scheme(color_scheme);
+        if let Some(compositor) = compositor {
+            host = host.with_boxed_compositor(compositor);
+        }
+        Ok(host)
+    }
+
     #[allow(clippy::too_many_arguments)]
     unsafe fn from_core_animation_layer_inner(
         layer: *mut c_void,
@@ -256,11 +344,29 @@ impl<S: 'static> LayerHost<S> {
         options: LayerHostOptions,
     ) -> Result<Self, EmbedError> {
         // SAFETY: caller guarantees `layer` is a valid `CAMetalLayer` pointer until detached.
-        let (mut core, size, scale, now) = unsafe {
+        let (core, size, scale, now) = unsafe {
             LayerHostCore::from_core_animation_layer_with(
                 layer, viewport, scale, wide_color, wide_color_blend, wide_color_depth, options.is_transparent(),
             )
         }?;
+        Ok(Self::finish_apple_host(
+            core, spec, state, size, scale, dark, wake, config, wide_color_depth, now,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_apple_host(
+        mut core: LayerHostCore,
+        spec: &AppSpec<S>,
+        state: S,
+        size: (f32, f32),
+        scale: f32,
+        dark: bool,
+        wake: Waker,
+        config: Option<crate::app::RuntimeConfig<S>>,
+        wide_color_depth: crate::WideColorDepth,
+        now: Instant,
+    ) -> Self {
         let host_wake = wake.clone();
         #[cfg(target_os = "ios")]
         let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake.clone());
@@ -294,7 +400,7 @@ impl<S: 'static> LayerHost<S> {
         core.configure_runtime(rt.core_mut(), now);
         let mut frame_capture = crate::frame::capture::CaptureClient::default();
         frame_capture.connect(host_wake.clone());
-        Ok(Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt })
+        Self { core, compositor: None, clipboard: None, frame_capture, wake: host_wake, rt }
     }
 
     /// Reattaches a fresh `CAMetalLayer *` after [`Self::detach_surface`], keeping the existing

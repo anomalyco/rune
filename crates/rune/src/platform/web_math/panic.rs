@@ -88,7 +88,7 @@ impl WebPanicInfo {
 
     /// Converts this web panic snapshot into a [`crate::PanicReport`] suitable for `App::on_panic`.
     pub(crate) fn into_report(&self, clock: f64) -> crate::PanicReport {
-        crate::PanicReport::new(self.phase, self.message.clone(), 1, false, clock)
+        crate::PanicReport::with_meta(self.phase, self.message.clone(), 1, false, clock, self.location.clone(), None)
     }
 }
 

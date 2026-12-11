@@ -369,6 +369,10 @@ unsafe fn run_event(
             inner.app.drop_hover_leave();
             selection::cancel_all(inner, selection_ui, false);
         }
+        if matches!(ev, Event::Foregrounded) {
+            // SAFETY: main-thread display-link watchdog re-arm on scene foreground.
+            unsafe { inner.display_link.on_foreground(slot) };
+        }
         if matches!(ev, Event::Destroy) {
             // Clear the wake gate and detach observers and sentinel BEFORE running touch-cancel,
             // surface-detach, or shutdown callbacks so none can re-enter a tearing-down view.
@@ -415,6 +419,8 @@ unsafe fn run_event(
                         );
                         queue.push_back(Event::WindowDetached);
                     } else {
+                        // SAFETY: main-thread display-link watchdog re-arm on layer attach/reattach.
+                        unsafe { inner.display_link.on_foreground(slot) };
                         inner.inspect.ensure_bound(&inner.waker);
                         #[cfg(feature = "accessibility")]
                         if accessibility::is_assistive_running() {

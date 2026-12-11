@@ -470,6 +470,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         self.turn_scope_key = key.clone();
         let key_ref = key.as_deref();
         if self.rt.core().panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.rt.core().panic_location_capture_enabled());
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 self.rt.with_state_mut(|state| scope.enter(state, key_ref));
             }));
@@ -492,6 +493,7 @@ impl<S: 'static> WindowApp for TypedWindowApp<S> {
         if let Some(scope) = self.turn_scope {
             let key_ref = key.as_deref();
             if self.rt.core().panic_recovery_enabled() {
+                let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.rt.core().panic_location_capture_enabled());
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     self.rt.with_state_mut(|state| scope.leave(state, key_ref));
                 }));

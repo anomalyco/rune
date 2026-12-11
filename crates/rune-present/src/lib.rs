@@ -42,7 +42,6 @@ pub mod virtual_window;
 #[cfg(not(target_arch = "wasm32"))]
 mod worker;
 
-#[doc(hidden)]
 pub mod pacing;
 #[doc(hidden)]
 pub mod timing;

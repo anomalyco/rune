@@ -57,6 +57,11 @@ pub struct Attempt(pub u32);
 pub struct Seq(u32);
 
 impl Seq {
+    /// Creates a new sequence starting at `0`.
+    pub const fn new() -> Self {
+        Self(0)
+    }
+
     /// A new attempt, different from every one this sequence issued before (until it wraps
     /// after 2³² attempts).
     ///
