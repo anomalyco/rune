@@ -67,6 +67,10 @@ const WIDEST_FIRST_CELL_GROW: f32 = 1_048_576.0;
 /// Horizontal layout spring shared by a streaming table's outer frame, body card, rules and cells.
 const COL_SPRING: rune::Spring = rune::Spring::new(0.20, 0.0);
 
+fn frame_ring(color: Color) -> rune::Shadow {
+    rune::Shadow { spread: 0.5, color, inset: true, ..rune::Shadow::default() }
+}
+
 fn col_motion(e: El, live_cols: bool) -> El {
     if live_cols { e.animate_layout().animated_changes().frame_motion(COL_SPRING) } else { e }
 }
@@ -329,11 +333,7 @@ impl Renderer<'_> {
         // an outline is a border, which snaps to whole device pixels.
         let framed = s.table_frame.is_some();
         let ringed = |e: El, c: Color| {
-            if framed {
-                e.box_shadow(rune::Shadow { spread: 0.5, color: c, inset: true, ..rune::Shadow::default() })
-            } else {
-                e.border(0.5, c)
-            }
+            if framed { e.box_shadow(frame_ring(c)) } else { e.border(0.5, c) }
         };
         let stationary_body = fixed.is_some() && s.table_body.is_some();
         let mut frame = col().role(if fixed.is_some() { "" } else { "table" }).w_full();

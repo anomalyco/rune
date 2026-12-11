@@ -180,3 +180,25 @@ fn an_unheld_min_content_probe_moves_to_its_display_width_in_the_same_commit() {
     let reference = TextSystem::default().layout_rich(CELL, &[], font, 1.0, Some(160.0));
     assert_geometry(&visible, &reference, CELL);
 }
+
+#[test]
+fn rest_drops_intrinsic_probes_even_when_the_display_map_does_not_shrink() {
+    let mut ts = TextSystem::default();
+    let font = TextStyle::new(14.0, 400.0);
+    let mounted = ts.layout_rich("Still visible", &[], font, 1.0, None);
+    let pair = ts.content_widths(CELL, &[], font);
+    let capacity = ts.layouts.capacity();
+    ts.end_commit();
+    ts.rest();
+    assert_eq!(ts.layouts.capacity(), capacity);
+    assert_eq!(ts.cached_layout_count(), 1);
+    assert!(Rc::ptr_eq(
+        &mounted,
+        &ts.layout_rich("Still visible", &[], font, 1.0, None)
+    ));
+    let before = ts.shaped;
+    let _display = ts.layout_rich(CELL, &[], font, 1.0, Some(160.0));
+    assert_eq!(ts.shaped, before + 1, "intrinsic layout was retained");
+    assert_eq!(ts.content_widths(CELL, &[], font), pair);
+    assert_eq!(ts.shaped, before + 2, "intrinsic width pair was retained");
+}

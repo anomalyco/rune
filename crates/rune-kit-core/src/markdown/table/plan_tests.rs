@@ -55,9 +55,9 @@ fn pieces_keep_whole_table_columns_rules_and_header_roles() {
                 .table_shrink(shrink)
                 .text_width(360.0);
             let mut rt = Runtime::new(
-                style,
-                move |s: &MarkdownStyle, _| {
-                    let make = || Markdown::new(TABLE).scroll_wide(wide);
+                (style, wide),
+                |(s, wide): &(MarkdownStyle, bool), _| {
+                    let make = || Markdown::new(TABLE).scroll_wide(*wide);
                     let plan = make().table_plan(0, s).unwrap();
                     col().w(360.0).child(make().render(s).key("whole")).child(stack(&plan).key("pieces"))
                 },
@@ -144,12 +144,12 @@ fn shared_viewport_can_window_a_wide_table_without_building_distant_rows() {
 fn table_selection_copies_drawn_cells_or_original_source_and_link_stays_live() {
     for raw in [false, true] {
         let mut rt = Runtime::new(
-            String::new(),
-            move |_: &String, _| {
+            (String::new(), raw),
+            |(_, raw): &(String, bool), _| {
                 let plan = Markdown::new(TABLE)
                     .selectable(true)
-                    .copy_source(raw)
-                    .on_link(|s: &mut String, url| url.clone_into(s))
+                    .copy_source(*raw)
+                    .on_link(|s: &mut (String, bool), url| url.clone_into(&mut s.0))
                     .table_plan(0, &MarkdownStyle::neutral(false))
                     .unwrap();
                 col().w(700.0).child(stack(&plan).key("table"))
@@ -164,7 +164,7 @@ fn table_selection_copies_drawn_cells_or_original_source_and_link_stays_live() {
         rt.frame(0.016);
         rt.key(KeyEvent { key: Key::Enter, mods: Mods::default() });
         rt.frame(0.032);
-        assert_eq!(rt.state, "https://example.com");
+        assert_eq!(rt.state.0, "https://example.com");
         rt.update(|_, tx| tx.select_all_text("table"));
         rt.frame(0.048);
         rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
@@ -200,4 +200,155 @@ fn card_uses_one_rule_per_interior_boundary_and_closes_the_last_frame() {
     assert!(by_key("b0/th").inset[1] > 0.0);
     assert!(by_key("b0/r1").inset[3] > 0.0);
     assert!(!elements.iter().any(|e| matches!(e.key.as_deref(), Some("s0" | "s1" | "s-end"))));
+}
+
+const BODY_ROWS: usize = 100;
+
+fn virtual_table() -> Runtime<TablePlan> {
+    let src = format!("| Name | Value |\n| --- | --- |\n{}", "| left | right |\n".repeat(BODY_ROWS));
+    let plan = Markdown::new(src)
+        .selectable(true)
+        .copy_source(true)
+        .table_plan(0, &MarkdownStyle::neutral(false).table_full_width(true))
+        .unwrap();
+    let mut rt = Runtime::new(
+        plan,
+        |p: &TablePlan, _| {
+            let list = col().key("rows").growth(GrowthSpec::default()).virtual_rows(
+                p.body_row_count() + 1,
+                32.0,
+                |p: &TablePlan, i| p.row_key(i).into(),
+                |p: &TablePlan, i| if i == 0 { p.render_header() } else { p.render_body_row(i - 1) },
+            );
+            col()
+                .key("scroll")
+                .size(400.0, 160.0)
+                .scroll(rune::ScrollSpec { stick_bottom: false })
+                .child(p.wrap_rows(list).key("table"))
+        },
+        (400.0, 160.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("r60")));
+    rt
+}
+
+fn copy(rt: &mut Runtime<TablePlan>) -> String {
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.key(KeyEvent { key: Key::Command('c'), mods: Mods { cmd: true, ..Mods::default() } });
+    rt.frame(0.032);
+    clipboard.text().expect("clipboard text").to_string()
+}
+
+#[test]
+fn selecting_only_whole_interior_cells_across_unmounted_rows_copies_drawn_text() {
+    let mut rt = virtual_table();
+    let endpoint = |i: usize, column, byte| {
+        rune::VirtualSelectionEndpoint::new(
+            "scroll/table/rows",
+            rt.state.row_key(i + 1),
+            format!("r{i}/c{column}/#0"),
+            byte,
+        )
+    };
+    let start = endpoint(1, 0, 0);
+    let end = endpoint(60, 1, "right".len());
+    assert!(rt.set_virtual_selection(start, end));
+    let expected = vec!["left\tright"; 60].join("\n");
+    assert_eq!(copy(&mut rt), expected);
+}
+
+#[test]
+fn selecting_both_boundaries_across_unmounted_rows_copies_full_source() {
+    let mut rt = virtual_table();
+    rt.update(|_, tx| tx.select_all_text("table"));
+    rt.frame(0.016);
+    let copied = copy(&mut rt);
+    assert_eq!(copied, rt.state.source());
+    assert!(!rt.elements().iter().any(|e| e.key.as_deref() == Some("r60")));
+}
+
+#[test]
+fn accessibility_uses_logical_indices_even_when_the_header_is_unmounted() {
+    fn find<'a>(node: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+        if node["key"] == key {
+            return Some(node);
+        }
+        node["children"].as_array()?.iter().find_map(|child| find(child, key))
+    }
+    let mut rt = virtual_table();
+    let tree = rt.accessibility_json();
+    assert_eq!(find(&tree, "table").unwrap()["rowCount"], BODY_ROWS + 1);
+    assert_eq!(find(&tree, "th").unwrap()["rowIndex"], 1);
+    assert_eq!(find(&tree, "r0").unwrap()["rowIndex"], 2);
+    rt.update(|_, tx| tx.scroll_to_bottom_instant("scroll"));
+    for _ in 0..20 {
+        if !rt.frame(1.0 / 60.0) {
+            break;
+        }
+    }
+    let tree = rt.accessibility_json();
+    assert!(find(&tree, "th").is_none());
+    assert_eq!(find(&tree, "table").unwrap()["rowCount"], BODY_ROWS + 1);
+    assert_eq!(find(&tree, "r99").unwrap()["rowIndex"], BODY_ROWS + 1);
+}
+
+#[test]
+fn narrow_pieces_clip_overflow_and_only_frames_use_fractional_inset_rings() {
+    let style = MarkdownStyle::neutral(false).table_full_width(true);
+    let framed = style.clone().table_frame(Color::WHITE, Color::BLACK, 2.0);
+    for (style, inset) in
+        [(style.clone().table_outline(None), false), (style.table_outline(Some(Color::BLACK)), false), (framed, true)]
+    {
+        let mut rt = Runtime::new(
+            style,
+            |s: &MarkdownStyle, _| {
+                let plan = Markdown::new(TABLE).scroll_wide(false).table_plan(0, s).unwrap();
+                col().w(80.0).child(stack(&plan))
+            },
+            (320.0, 1600.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let elements = rt.elements();
+        for key in ["b0/th", "b0/r0", "b0/r1"] {
+            let piece = elements.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
+            assert!(piece.clips, "unclipped {key}");
+            if inset {
+                assert!(piece.border_color.is_none());
+            }
+        }
+        if inset {
+            let rings: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == rune::render::KIND_INSET).collect();
+            assert_eq!(rings.len(), 3);
+            assert!(rings.iter().all(|i| i.params[0] == 0.5));
+        }
+    }
+}
+
+#[test]
+fn numeric_table_inherits_the_last_strong_paragraph_direction() {
+    const SRC: &str = "English\n\nمرحبا\n\n| 1 | 2 |\n| --- | --- |\n| 3 | 4 |\n";
+    let mut rt = Runtime::new(
+        MarkdownStyle::neutral(false).table_full_width(true),
+        |s: &MarkdownStyle, _| {
+            let plan = Markdown::new(SRC).table_plan(2, s).unwrap();
+            col().w(400.0).child(Markdown::new(SRC).render(s).key("whole")).child(stack(&plan).key("pieces"))
+        },
+        (400.0, 600.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    let elements = rt.elements();
+    for group in ["whole", "pieces"] {
+        for key in ["th", "r0"] {
+            let x = |j| {
+                let suffix = format!("/{key}/c{j}");
+                elements.iter().find(|e| e.path.contains(group) && e.path.ends_with(&suffix)).unwrap().rect[0]
+            };
+            assert!(x(0) > x(1), "{group}/{key} should read right-to-left");
+        }
+    }
 }

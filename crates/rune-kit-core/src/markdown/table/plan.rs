@@ -34,6 +34,7 @@ struct Plan {
     index: usize,
     key: Rc<str>,
     geom: Geometry,
+    direction: Option<rune::Direction>,
     estimate: Option<Box<[f32]>>,
 }
 
@@ -63,6 +64,13 @@ impl Markdown {
         };
         let r = self.renderer(src, style, doc.1.clone(), doc.2.clone());
         let geom = r.table_geometry(data, true);
+        // As in render/blocks/stack.rs, a neutral block inherits the last
+        // strong block, then the tentative direction or the document root.
+        let direction = geom
+            .dir
+            .or_else(|| meta[..block_index].iter().rev().find_map(|block| block.dir))
+            .or(self.tentative)
+            .or_else(|| meta.iter().find_map(|block| block.dir));
         // Flex tables use the same cheap estimate across all unmounted rows
         // at the known width. The mounted cells still use the original flex rules.
         let estimate = style.text_width.filter(|_| !self.scroll_wide).map(|width| {
@@ -77,6 +85,7 @@ impl Markdown {
         });
         Some(TablePlan(Rc::new(Plan {
             estimate,
+            direction,
             cfg: self,
             style: style.clone(),
             doc,
@@ -171,13 +180,32 @@ impl TablePlan {
             frame = frame.fill(fill);
         }
         if let Some(ring) = g.ring {
-            let [t, _, b, _] = corners(0.5);
-            frame = frame.corners(corners(6.0)).border_sides([t, 0.5, b, 0.5], ring);
+            let radii = corners(6.0);
+            frame = frame.corners(radii);
+            if p.style.table_frame.is_some() {
+                // Extend the inset shadow beyond each open end. The piece's
+                // clip cuts those two edges away, leaving no horizontal seam.
+                let edge = |closed| Some(if closed { 0.0 } else { -2.0 });
+                let outline = el()
+                    .pin(Some(0.0), edge(top), Some(0.0), edge(last))
+                    .corners(radii)
+                    .box_shadow(frame_ring(ring))
+                    .a11y_hidden();
+                frame = frame.clip_corners(radii).child(outline);
+            } else {
+                let [t, _, b, _] = corners(0.5);
+                frame = frame.border_sides([t, 0.5, b, 0.5], ring);
+                if !p.cfg.scroll_wide {
+                    frame = frame.clip_corners(radii);
+                }
+            }
+        } else if !p.cfg.scroll_wide {
+            frame = frame.clip_soft(0.0);
         }
         let row = match index {
-            None => data.head(&r, g),
+            None => data.head(&r, g).row_index(1),
             Some(i) => {
-                let row = data.body(&r, g, i);
+                let row = data.body(&r, g, i).row_index(ordinal + 1);
                 if let Some(card) = &p.style.table_body {
                     let top = if i == 0 { card.radius } else { 0.0 };
                     let bottom = if last { card.radius } else { 0.0 };
@@ -225,7 +253,7 @@ impl TablePlan {
         if g.center {
             frame = frame.self_center();
         }
-        let frame = bidi::directed(frame, g.dir.or(p.cfg.tentative));
+        let frame = bidi::directed(frame, p.direction);
         table_root_motion(frame, r.has_streaming_motion())
     }
 
@@ -236,7 +264,13 @@ impl TablePlan {
         let p = &self.0;
         let g = &p.geom;
         let width = self.content_width();
-        let mut root = col().role("table").key(&p.key).selection_group(p.cfg.selectable).w_full();
+        let mut root = col()
+            .role("table")
+            .row_count(self.body_row_count() + 1)
+            .column_count(self.column_widths().len())
+            .key(&p.key)
+            .selection_group(p.cfg.selectable)
+            .w_full();
         if p.cfg.scroll_wide {
             root = root.w(width);
         } else if !p.style.table_full_width {
@@ -248,14 +282,50 @@ impl TablePlan {
         root = root.child(stack.w_full());
         if p.cfg.selectable && p.cfg.copy_source {
             let plan = self.clone();
-            root = root.selection_copy(move |sel| {
-                (!sel.truncated()
-                    && sel.texts().iter().any(|t| t.is_selected())
-                    && sel.texts().iter().all(|t| t.is_whole() || t.is_empty()))
-                .then(|| plan.source().to_owned())
-            });
+            root = root.selection_copy(move |sel| plan.covers_table(sel).then(|| plan.source().to_owned()));
         }
-        bidi::directed(root, g.dir.or(p.cfg.tentative))
+        bidi::directed(root, p.direction)
+    }
+
+    /// Virtual copy collection omits unselected and empty cells. Match the
+    /// complete sequence of nonempty cells, including both endpoints, rather
+    /// than treating every whole-cell selection as a whole table.
+    fn covers_table(&self, selection: &rune::TextSelection) -> bool {
+        if selection.truncated() {
+            return false;
+        }
+        let table = self.0.rows().t;
+        let columns = self.column_widths().len();
+        let mut actual = selection.texts().iter().filter(|t| !t.is_empty()).peekable();
+        if actual.peek().is_none() {
+            return false;
+        }
+        for (ordinal, cells) in std::iter::once(&table.head).chain(&table.rows).enumerate() {
+            for (column, cell) in cells.iter().take(columns).enumerate() {
+                if cell.text.is_empty() {
+                    continue;
+                }
+                let Some(text) = actual.next() else { return false };
+                // Row and cell keys belong to the shared row builder. Ignore
+                // the host's stack path, virtual key and optional card wrappers.
+                let mut path = text.path().rsplit('/');
+                let (Some(_), Some(cell_key), Some(row_key)) = (path.next(), path.next(), path.next()) else {
+                    return false;
+                };
+                let matches_row = if ordinal == 0 {
+                    row_key == "th"
+                } else {
+                    row_key.strip_prefix('r').and_then(|i| i.parse::<usize>().ok()) == Some(ordinal - 1)
+                };
+                if !text.is_whole()
+                    || !matches_row
+                    || cell_key.strip_prefix('c').and_then(|i| i.parse::<usize>().ok()) != Some(column)
+                {
+                    return false;
+                }
+            }
+        }
+        actual.next().is_none()
     }
 
     /// Estimated outer height in points at the given viewport width. Does no

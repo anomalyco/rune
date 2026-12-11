@@ -150,10 +150,6 @@ impl<T> Cache<T> {
                 false
             }
         });
-        // A trim can also visit a cache holding only intrinsic probes.
-        if self.map.is_empty() {
-            self.hints = None;
-        }
         self.sync_gauge();
     }
 
@@ -167,7 +163,6 @@ impl<T> Cache<T> {
 
     #[inline]
     pub(crate) fn shrink_to(&mut self, min_capacity: usize) {
-        self.hints = None;
         self.map.shrink_to(min_capacity);
         self.sync_gauge();
     }
@@ -271,6 +266,10 @@ impl LayoutHints {
 }
 
 impl Cache<Rc<Layout<Ink>>> {
+    fn clear_hints(&mut self) {
+        self.hints = None;
+    }
+
     pub(super) fn remember_width(&mut self, shape: u64, key: u64) {
         let hints = self.hints.get_or_insert_with(Box::default);
         if hints.alternate.is_empty() {
