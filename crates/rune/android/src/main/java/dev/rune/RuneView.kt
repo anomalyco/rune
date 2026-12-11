@@ -21,8 +21,10 @@ import android.text.InputType
 import android.util.SparseArray
 import android.view.Choreographer
 import android.view.Display
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.Surface
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -69,6 +71,7 @@ open class RuneView @JvmOverloads constructor(
     private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
+    private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -978,6 +981,56 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
+    override fun onGenericMotionEvent(event: MotionEvent): Boolean {
+        if (detached) return super.onGenericMotionEvent(event)
+        if (!event.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) {
+            return super.onGenericMotionEvent(event)
+        }
+        if (event.pointerCount <= 0) return super.onGenericMotionEvent(event)
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_SCROLL -> {
+                val hScroll = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+                val vScroll = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+                if (hScroll == 0f && vScroll == 0f) {
+                    return super.onGenericMotionEvent(event)
+                }
+                val vc = ViewConfiguration.get(context)
+                val hFactorPx = if (Build.VERSION.SDK_INT >= 26) vc.scaledHorizontalScrollFactor else 0f
+                val vFactorPx = if (Build.VERSION.SDK_INT >= 26) vc.scaledVerticalScrollFactor else 0f
+                nativeScroll(
+                    event.getX(0),
+                    event.getY(0),
+                    hScroll,
+                    vScroll,
+                    hFactorPx,
+                    vFactorPx,
+                    event.metaState,
+                )
+                true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                if (Build.VERSION.SDK_INT < 23 || event.getToolType(0) != MotionEvent.TOOL_TYPE_MOUSE) {
+                    return super.onGenericMotionEvent(event)
+                }
+                val button = event.actionButton
+                if (button == 0) return super.onGenericMotionEvent(event)
+                nativeMouseButton(
+                    event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS,
+                    event.getPointerId(0),
+                    button,
+                    event.getX(0),
+                    event.getY(0),
+                )
+                true
+            }
+            MotionEvent.ACTION_HOVER_ENTER,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_HOVER_EXIT -> onHoverEvent(event)
+            else -> super.onGenericMotionEvent(event)
+        }
+    }
+
     private fun activeDisplay(): Display? {
         val viewDisplay = display
         if (viewDisplay != null) return viewDisplay
@@ -1220,6 +1273,16 @@ open class RuneView @JvmOverloads constructor(
                 }
             }
         }
+    }
+
+    /**
+     * Called by Rust (UI thread) when Rune's active hover/drag cursor changes, updating the
+     * system mouse [PointerIcon] on Android API 24+ (tablets, ChromeOS, Samsung DeX).
+     */
+    fun setPointerIconType(iconType: Int) {
+        if (detached || Build.VERSION.SDK_INT < 24 || currentPointerIconType == iconType) return
+        currentPointerIconType = iconType
+        setPointerIcon(PointerIcon.getSystemIcon(context, iconType))
     }
 
     /**
@@ -1680,6 +1743,22 @@ open class RuneView @JvmOverloads constructor(
         touchMinorPx: Float,
         timeMs: Long,
     )
+    private external fun nativeScroll(
+        xPx: Float,
+        yPx: Float,
+        hScroll: Float,
+        vScroll: Float,
+        hFactorPx: Float,
+        vFactorPx: Float,
+        metaState: Int,
+    )
+    private external fun nativeMouseButton(
+        pressed: Boolean,
+        pointerId: Int,
+        buttonBit: Int,
+        xPx: Float,
+        yPx: Float,
+    )
     private external fun nativeTouchControls(touch: Boolean)
     private external fun nativeLongPressTimeout(timeoutMs: Int)
     private external fun nativeWake()
@@ -1831,6 +1910,8 @@ open class RuneView @JvmOverloads constructor(
         private const val TRIM_MEMORY_COMPLETE_LEVEL: Int = 80
         /** API 33+ MotionEvent.FLAG_CANCELED, safe to mask on API 26+. */
         private const val FLAG_CANCELED: Int = 0x20
+        /** API 24+ PointerIcon.TYPE_ARROW constant (avoids loading PointerIcon below API 24). */
+        private const val POINTER_ICON_ARROW: Int = 1000
         private const val FLAG_SCREEN_READER_FOCUSABLE = 1 shl 0
         private const val FLAG_HEADING = 1 shl 1
         private const val USER_PRESENCE_OK = 0

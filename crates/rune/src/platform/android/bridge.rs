@@ -296,6 +296,12 @@ pub(super) unsafe fn call_void_long(env: *mut JNIEnv, obj: jobject, method: jmet
     }
 }
 
+pub(super) unsafe fn call_void_int(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: jint) {
+    let arg = jvalue { i: value };
+    // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(I)V` method.
+    unsafe { call_void_a(env, obj, method, &arg) };
+}
+
 pub(super) unsafe fn call_void_bool(env: *mut JNIEnv, obj: jobject, method: jmethodID, value: bool) {
     let arg = jvalue { z: jni_bool(value) };
     // SAFETY: `env`, `obj`, and `method` are valid JNI handles for a `(Z)V` method.

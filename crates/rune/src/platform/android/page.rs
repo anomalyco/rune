@@ -100,7 +100,27 @@ pub(super) trait AndroidPage {
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_hover(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker);
+    #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+        env: StackEnv,
+        wake: &Waker,
+    );
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn cancel_pointer(&mut self);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
     fn pointer_leave(&mut self);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker);
+    #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+    fn cursor(&self) -> crate::el::Cursor;
     #[cfg(target_os = "android")]
     fn take_haptics(&mut self) -> Vec<Haptic>;
     #[cfg(target_os = "android")]
@@ -377,10 +397,56 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
         }
     }
 
+    fn pointer_move(&mut self, x: f32, y: f32, telemetry: crate::el::PointerTelemetry, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                core.with_pointer_telemetry(telemetry, |rt| rt.pointer_move(app, x, y));
+            });
+        }
+    }
+
+    fn mouse_button(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+        env: StackEnv,
+        wake: &Waker,
+    ) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                super::touch::apply_android_mouse_button(core, app, x, y, button, pressed, telemetry);
+            });
+        }
+    }
+
+    fn cancel_pointer(&mut self) {
+        if let Some(rt) = &mut self.rt {
+            rt.core_mut().cancel_pointer();
+        }
+    }
+
     fn pointer_leave(&mut self) {
         if let Some(rt) = &mut self.rt {
             rt.core_mut().pointer_leave();
         }
+    }
+
+    fn wheel(&mut self, wheel: super::touch::AndroidWheel, env: StackEnv, wake: &Waker) {
+        self.ensure_runtime(env, wake);
+        if let Some(rt) = &mut self.rt {
+            rt.with_driver(&mut |core, app| {
+                super::touch::apply_android_wheel(core, app, wheel);
+            });
+        }
+    }
+
+    fn cursor(&self) -> crate::el::Cursor {
+        self.rt.as_ref().map_or(crate::el::Cursor::Default, |rt| rt.core().cursor())
     }
 
     #[cfg(target_os = "android")]

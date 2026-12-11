@@ -67,6 +67,8 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeStop", c"()V", native_stop as *const () as *mut c_void),
             jni_method(c"nativeBack", c"()Z", native_back as *const () as *mut c_void),
             jni_method(c"nativeTouch", c"(IIIIIFFFFFFFJ)V", native_touch as *const () as *mut c_void),
+            jni_method(c"nativeScroll", c"(FFFFFFI)V", native_scroll as *const () as *mut c_void),
+            jni_method(c"nativeMouseButton", c"(ZIIFF)V", native_mouse_button as *const () as *mut c_void),
             jni_method(c"nativeTouchControls", c"(Z)V", native_touch_controls as *const () as *mut c_void),
             jni_method(c"nativeLongPressTimeout", c"(I)V", native_long_press_timeout as *const () as *mut c_void),
             jni_method(c"nativeWake", c"()V", native_wake as *const () as *mut c_void),
@@ -142,6 +144,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
         let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
+        let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
         let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
@@ -172,6 +175,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             update_selection_ui,
             set_surface_translucent,
             set_exclude_from_capture,
+            set_pointer_icon,
             target_refresh_hz,
         })
     }
@@ -558,6 +562,43 @@ unsafe extern "system" fn native_touch(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn native_scroll(
+    env: *mut JNIEnv,
+    this: jobject,
+    x_px: jfloat,
+    y_px: jfloat,
+    h_scroll: jfloat,
+    v_scroll: jfloat,
+    h_factor_px: jfloat,
+    v_factor_px: jfloat,
+    meta_state: jint,
+) {
+    jni_guard((), || {
+        let raw = crate::platform::android::touch::RawAndroidScroll {
+            x_px, y_px, h_scroll, v_scroll, h_factor_px, v_factor_px, meta_state,
+        };
+        dispatch(env, this, Event::Scroll(raw), ptr::null_mut());
+    })
+}
+
+unsafe extern "system" fn native_mouse_button(
+    env: *mut JNIEnv,
+    this: jobject,
+    pressed: jboolean,
+    pointer_id: jint,
+    button_bit: jint,
+    x_px: jfloat,
+    y_px: jfloat,
+) {
+    jni_guard((), || {
+        let raw = crate::platform::android::touch::RawAndroidMouseButton {
+            pressed: pressed != JNI_FALSE, pointer_id, button_bit, x_px, y_px,
+        };
+        dispatch(env, this, Event::MouseButton(raw), ptr::null_mut());
+    })
+}
+
 unsafe extern "system" fn native_touch_controls(env: *mut JNIEnv, this: jobject, touch: jboolean) {
     jni_guard((), || {
         let _ = dispatch(env, this, Event::TouchControlsChanged(touch != JNI_FALSE), ptr::null_mut());
@@ -678,6 +719,7 @@ unsafe extern "system" fn native_reattach(
             };
             host.surface_translucent = false;
             host.exclude_from_capture = false;
+            host.pointer_icon = crate::platform::android::touch::POINTER_ICON_ARROW;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);

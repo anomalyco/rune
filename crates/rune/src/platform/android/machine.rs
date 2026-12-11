@@ -72,6 +72,8 @@ pub(crate) struct State {
     pub(crate) detached: bool,
     /// Non-zero token identifying a parked host awaiting `ReattachActivity` or `DestroyParked`.
     pub(crate) retain_token: u64,
+    /// Bitmask of currently pressed Android mouse buttons (`MotionEvent.BUTTON_*`).
+    pub(crate) mouse_buttons: i32,
     pub(crate) destroyed: bool,
 }
 
@@ -95,6 +97,7 @@ impl Default for State {
             ime_editor: None,
             detached: false,
             retain_token: 0,
+            mouse_buttons: 0,
             destroyed: false,
         }
     }
@@ -190,6 +193,10 @@ pub(crate) enum Event {
         time_ms: i64,
         telemetry: touch::RawAndroidTouchTelemetry,
     },
+    /// One Android `MotionEvent.ACTION_SCROLL` sample from `RuneView.onGenericMotionEvent`.
+    Scroll(touch::RawAndroidScroll),
+    /// One Android `MotionEvent.ACTION_BUTTON_PRESS` / `ACTION_BUTTON_RELEASE` mouse button event.
+    MouseButton(touch::RawAndroidMouseButton),
     /// Activity destroyed for a configuration change (`isChangingConfigurations == true`):
     /// release the old `Activity`/`RuneView` and surface while keeping the Rust runtime parked.
     DetachForConfigChange,
@@ -249,6 +256,20 @@ pub(crate) enum Effect {
     },
     /// Deliver a stylus/mouse hover exit (`ACTION_HOVER_EXIT`).
     PointerLeave,
+    /// Deliver a mouse pointer move (`ACTION_MOVE` with `TOOL_TYPE_MOUSE`) in logical dp.
+    PointerMove { x: f32, y: f32, telemetry: crate::el::PointerTelemetry },
+    /// Deliver a mouse button press or release (`Primary`, `Secondary`, `Middle`, `Back`, `Forward`).
+    PointerButton {
+        x: f32,
+        y: f32,
+        button: crate::PointerButton,
+        pressed: bool,
+        telemetry: crate::el::PointerTelemetry,
+    },
+    /// Cancel an active mouse pointer capture (`ACTION_CANCEL` or `FLAG_CANCELED`).
+    PointerCancel,
+    /// Deliver a decoded mouse-wheel or touchpad scroll in logical dp.
+    Wheel(touch::AndroidWheel),
     /// Queue `Key::Escape`, run one synchronous zero-dt frame to route it, and feed
     /// [`Event::BackDone`] with whether Rune consumed the key (`Runtime::take_key_consumed`).
     DispatchBack,
@@ -360,6 +381,7 @@ fn request_frame(state: &mut State, effects: &mut Effects<Effect>) {
 fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
     let was_resumed = state.resumed;
     state.resumed = false;
+    state.mouse_buttons = 0;
     if let Surface::Attached { frame_scheduled, .. } = &mut state.surface
         && *frame_scheduled
     {
@@ -380,7 +402,7 @@ fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
 }
 
 fn shutdown_parked(state: &mut State, effects: &mut Effects<Effect>) {
-    (state.detached, state.retain_token, state.destroyed, state.started, state.resumed) = (false, 0, true, false, false);
+    (state.detached, state.retain_token, state.mouse_buttons, state.destroyed, state.started, state.resumed) = (false, 0, 0, true, false, false);
     effects.push(Effect::Shutdown);
 }
 
@@ -484,6 +506,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::SurfaceDestroyed => {
+            state.mouse_buttons = 0;
             if let Surface::Attached { frame_scheduled, .. } = state.surface {
                 if frame_scheduled {
                     effects.push(Effect::CancelFrame);
@@ -680,42 +703,22 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Touch { action, flags, pointer_id, x_px, y_px, time_ms, telemetry } => {
-            let Surface::Attached { scale, .. } = state.surface else {
-                return effects;
-            };
-            let id = touch::pointer_id_to_u64(pointer_id);
-            let telemetry = touch::raw_telemetry_to_pointer(id, telemetry, scale);
-            if let Some(hover) = touch::action_to_hover(action) {
-                if telemetry.kind == crate::PointerKind::Touch {
-                    return effects;
-                }
-                match hover {
-                    touch::HoverAction::Move => {
-                        let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
-                            return effects;
-                        };
-                        effects.push(Effect::PointerHover { x, y, telemetry });
-                    }
-                    touch::HoverAction::Exit => effects.push(Effect::PointerLeave),
-                }
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_touch(&mut state.mouse_buttons, scale, action, flags, pointer_id, x_px, y_px, time_ms, telemetry, &mut effects) {
                 request_frame(state, &mut effects);
-                return effects;
             }
-            let Some(phase) = touch::action_to_phase(action, flags) else {
-                return effects;
-            };
-            let Some((x, y)) = touch::px_to_dp_point(x_px, y_px, scale) else {
-                return effects;
-            };
-            effects.push(Effect::Touch {
-                id,
-                phase,
-                x,
-                y,
-                time_secs: touch::event_time_ms_to_secs(time_ms),
-                telemetry,
-            });
-            request_frame(state, &mut effects);
+        }
+        Event::Scroll(raw) => {
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_scroll(scale, raw, &mut effects) {
+                request_frame(state, &mut effects);
+            }
+        }
+        Event::MouseButton(raw) => {
+            let Surface::Attached { scale, .. } = state.surface else { return effects };
+            if touch::step_mouse_button(&mut state.mouse_buttons, scale, raw, &mut effects) {
+                request_frame(state, &mut effects);
+            }
         }
         Event::DetachForConfigChange => {
             pause_activity(state, &mut effects);
@@ -742,7 +745,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             }
         }
         Event::Destroy => {
-            (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
+            (state.destroyed, state.detached, state.retain_token, state.mouse_buttons, state.started, state.resumed) = (true, false, 0, 0, false, false);
             if state.ime_editor.take().is_some() {
                 effects.push(Effect::SetIme {
                     editor: None,

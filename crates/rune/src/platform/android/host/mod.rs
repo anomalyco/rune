@@ -68,6 +68,7 @@ pub(super) struct ViewBridge {
     pub(super) update_selection_ui: jmethodID,
     pub(super) set_surface_translucent: jmethodID,
     pub(super) set_exclude_from_capture: jmethodID,
+    pub(super) set_pointer_icon: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
 }
 
@@ -87,6 +88,7 @@ pub(super) struct Host {
     perf_hint: super::perf_hint::AndroidPerfHint,
     surface_translucent: bool,
     exclude_from_capture: bool,
+    pointer_icon: i32,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -112,6 +114,7 @@ impl Host {
             perf_hint: super::perf_hint::AndroidPerfHint::default(),
             surface_translucent: false,
             exclude_from_capture: false,
+            pointer_icon: super::touch::POINTER_ICON_ARROW,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -176,6 +179,27 @@ impl Host {
         Some((obj, view.set_surface_translucent, want))
     }
 
+    /// Returns a pending `RuneView.setPointerIconType(int)` call when the top page's cursor maps
+    /// to a different Android `PointerIcon` type than what was last pushed to `RuneView`.
+    pub(super) fn take_pointer_icon_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, i32)> {
+        let want = super::touch::cursor_to_android_pointer_icon(self.stack.top_cursor());
+        if want == self.pointer_icon {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_pointer_icon.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.pointer_icon = want;
+        Some((obj, view.set_pointer_icon, want))
+    }
+
     /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
     /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
     /// configuration change.
@@ -189,6 +213,7 @@ impl Host {
         self.release_native_window();
         self.surface_translucent = false;
         self.exclude_from_capture = false;
+        self.pointer_icon = super::touch::POINTER_ICON_ARROW;
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
         unsafe { bridge::clear_link_target(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
