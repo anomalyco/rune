@@ -235,7 +235,8 @@ impl GpuResidentSlot {
         found
     }
 
-    /// Whether this image currently has a live published GPU texture on `device_key`.
+    /// Whether this image currently has a live published GPU texture on `device_key` and no
+    /// in-flight upload is still finalizing residency registration or CPU-RAM release for it.
     pub(crate) fn is_resident_on(&self, device_key: u64) -> bool {
         if !self.has_resident.load(Ordering::Acquire) {
             return false;
@@ -243,7 +244,8 @@ impl GpuResidentSlot {
         let (ok, dead) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let dead = Self::prune_dead(&mut inner, &self.has_resident);
-            let ok = inner.entries.iter().any(|e| e.device_key == device_key);
+            let ok = inner.entries.iter().any(|e| e.device_key == device_key)
+                && !inner.in_flight.iter().any(|&(k, _)| k == device_key);
             (ok, dead)
         };
         drop(dead);

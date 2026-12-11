@@ -112,8 +112,9 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
 
     // Draw each of images 0..19 until uploaded and rendered.
     for img in &imgs {
-        rt.update(|cur, _| {
+        rt.update(|cur, tx| {
             *cur = Some(img.clone());
+            tx.instant();
         });
         rt.frame(0.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -122,6 +123,9 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
                 wait_until(Duration::from_secs(5), || img.is_resident_on(dev_key)),
                 "off-thread upload must complete"
             );
+            rt.update(|_, tx| {
+                tx.instant();
+            });
             rt.frame(0.0);
             renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
         }
@@ -130,9 +134,10 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     }
     assert_eq!(ImageCache::gpu_stats().resident_bytes, BUDGET);
 
-    // Draw nothing for 600 frames.
-    rt.update(|cur, _| {
+    // Draw nothing for 600 frames (instant unmount so no default exit fade keeps image 19 painted).
+    rt.update(|cur, tx| {
         *cur = None;
+        tx.instant();
     });
     for _ in 0..600 {
         rt.frame(0.0);
@@ -142,8 +147,9 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
 
     // Re-show image 0 -> exact pixels on first frame with 0 writes and 0 reloads!
     let _reset = rune_render::take_image_upload_thread_counters();
-    rt.update(|cur, _| {
+    rt.update(|cur, tx| {
         *cur = Some(imgs[0].clone());
+        tx.instant();
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -210,9 +216,11 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     assert_eq!(ImageCache::gpu_stats().resident_bytes, (COUNT as u64) * HEAD_BYTES);
 
-    // Frame 2: draw nothing -> all transition to Volatile (`MTLPurgeableState.volatile`).
-    rt.update(|(_, mode), _| {
+    // Frame 2: draw nothing (instant unmount so no default opacity exit fade keeps heads painted
+    // at dt = 0.0) -> all transition to Volatile (`MTLPurgeableState.volatile`).
+    rt.update(|(_, mode), tx| {
         *mode = 1;
+        tx.instant();
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -223,8 +231,9 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
     assert_eq!(rune_image::purge_all_volatile_for_test(), COUNT);
 
     // Re-show image 0 on the SAME runtime: first frame sees Empty -> triggers reload, never draws stale pixels.
-    rt.update(|(_, mode), _| {
+    rt.update(|(_, mode), tx| {
         *mode = 2;
+        tx.instant();
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -234,6 +243,9 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
         wait_until(Duration::from_secs(5), || imgs[0].is_resident_on(dev_key)),
         "emptied volatile gpu_only image must reload and re-upload"
     );
+    rt.update(|_, tx| {
+        tx.instant();
+    });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
     let out = target.read(&gpu.device);
