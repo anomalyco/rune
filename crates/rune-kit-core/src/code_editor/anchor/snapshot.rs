@@ -1,10 +1,7 @@
 //! Build the fold-projected layout and map between source bytes, visual rows, and scroll offsets.
 
 use super::{CodeLayoutOptions, CodeLayoutSnapshot, SourceAnchor, VisibleLineMetrics, VisualRow};
-use crate::code_editor::fold::{
-    FoldMap, FoldRange, line_content_end, map_display_to_source_byte, map_source_to_display_byte,
-    resolve_line_starts, strip_byte_ranges,
-};
+use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldRange, line_content_end, resolve_line_starts};
 use rune::text::RichLayoutOptions;
 use std::ops::Range;
 
@@ -14,13 +11,14 @@ impl CodeLayoutSnapshot {
         let starts = resolve_line_starts(source, opts.line_starts);
         let line_count = starts.len().max(1);
         let fold_map = FoldMap::new(line_count, folds);
-        Self::build_with_folds(source, starts, fold_map, opts)
+        Self::build_with_folds(source, starts, fold_map, None, opts)
     }
 
     pub(in crate::code_editor) fn build_with_folds(
         source: &str,
         starts: Vec<usize>,
         folds: FoldMap,
+        byte_map: Option<FoldByteMap>,
         opts: CodeLayoutOptions<'_>,
     ) -> Self {
         let first_line = opts.first_line.max(1);
@@ -34,7 +32,7 @@ impl CodeLayoutSnapshot {
         let line_ends: Box<[usize]> =
             (0..line_count).map(|i| line_content_end(source, &starts, i)).collect();
 
-        let concealed = folds.concealed_byte_ranges_with_starts(source, &starts);
+        let byte_map = byte_map.unwrap_or_else(|| folds.byte_map_with_starts(source, &starts));
         let vis_sources = folds.visible_source_lines();
         let vis_count = vis_sources.len();
 
@@ -42,11 +40,11 @@ impl CodeLayoutSnapshot {
         let mut visual_rows = Vec::with_capacity(vis_count);
 
         if let Some(w) = wrap_width {
-            let display = strip_byte_ranges(source, &concealed);
+            let display = byte_map.display_text(source);
             let disp_bytes = display.as_bytes();
             let disp_starts: Vec<usize> = vis_sources
                 .iter()
-                .map(|&src_line| map_source_to_display_byte(&concealed, starts[src_line]))
+                .map(|&src_line| byte_map.source_to_display_byte(starts[src_line]))
                 .collect();
 
             let layout_opts = if opts.wrap_anywhere {
@@ -78,17 +76,9 @@ impl CodeLayoutSnapshot {
                     while vis_idx + 1 < disp_starts.len() && disp_starts[vis_idx + 1] <= start {
                         vis_idx += 1;
                     }
-                    let src_start = source.floor_char_boundary(map_display_to_source_byte(
-                        &concealed,
-                        start,
-                        source.len(),
-                    ));
+                    let src_start = source.floor_char_boundary(byte_map.display_to_source_byte(start));
                     let src_end = source
-                        .floor_char_boundary(map_display_to_source_byte(
-                            &concealed,
-                            end,
-                            source.len(),
-                        ))
+                        .floor_char_boundary(byte_map.display_to_source_byte(end))
                         .max(src_start);
                     per_line_ranges[vis_idx].push(src_start..src_end);
                 }
@@ -161,7 +151,6 @@ impl CodeLayoutSnapshot {
 
         let total_height = visual_rows.len() as f32 * line_height;
         Self {
-            source_len: source.len(),
             first_line,
             pad_y,
             line_height,
@@ -170,7 +159,7 @@ impl CodeLayoutSnapshot {
             line_starts: starts.into_boxed_slice(),
             line_ends,
             folds,
-            concealed: concealed.into_boxed_slice(),
+            byte_map,
             visible_lines: visible_lines.into_boxed_slice(),
             visual_rows: visual_rows.into_boxed_slice(),
             total_height,
@@ -179,7 +168,7 @@ impl CodeLayoutSnapshot {
 
     /// Authored source length in UTF-8 bytes.
     pub const fn source_len(&self) -> usize {
-        self.source_len
+        self.byte_map.source_len()
     }
 
     /// 1-based line number of logical line `0`.
@@ -242,6 +231,11 @@ impl CodeLayoutSnapshot {
         &self.folds
     }
 
+    /// Precomputed `O(log F)` [`FoldByteMap`] used for display/source byte projection.
+    pub const fn byte_map(&self) -> &FoldByteMap {
+        &self.byte_map
+    }
+
     /// Metrics for the `visible_idx`-th visible logical line.
     pub fn visible_line(&self, visible_idx: usize) -> Option<VisibleLineMetrics> {
         self.visible_lines.get(visible_idx).copied()
@@ -262,7 +256,7 @@ impl CodeLayoutSnapshot {
         if self.line_starts.is_empty() {
             return (0, 0);
         }
-        let clamped = byte.min(self.source_len);
+        let clamped = byte.min(self.source_len());
         let next = self.line_starts.partition_point(|&s| s <= clamped);
         let line = next.saturating_sub(1);
         (line, clamped.saturating_sub(self.line_starts[line]))
@@ -278,14 +272,16 @@ impl CodeLayoutSnapshot {
         self.line_starts[idx].saturating_add(col).min(self.line_ends[idx])
     }
 
-    /// Maps an authored byte offset to a displayed byte offset across collapsed folds.
+    /// Maps an authored byte offset to a displayed byte offset across collapsed folds in
+    /// `O(log F)` without heap allocation.
     pub fn source_byte_to_display(&self, source_byte: usize) -> usize {
-        map_source_to_display_byte(&self.concealed, source_byte.min(self.source_len))
+        self.byte_map.source_to_display_byte(source_byte)
     }
 
-    /// Maps a displayed byte offset back to an authored byte offset across collapsed folds.
+    /// Maps a displayed byte offset back to an authored byte offset across collapsed folds in
+    /// `O(log F)` without heap allocation.
     pub fn display_byte_to_source(&self, display_byte: usize) -> usize {
-        map_display_to_source_byte(&self.concealed, display_byte, self.source_len)
+        self.byte_map.display_to_source_byte(display_byte)
     }
 
     /// Returns the rendered [`VisualRow`] at text-local vertical coordinate `text_y` (clamped to
@@ -307,7 +303,7 @@ impl CodeLayoutSnapshot {
         if self.visual_rows.is_empty() {
             return None;
         }
-        let clamped = byte.min(self.source_len);
+        let clamped = byte.min(self.source_len());
         let (src_line, _) = self.byte_to_line_col(clamped);
         let metrics = self.visible_line_for_source(src_line)?;
         if self.folds.is_line_hidden(src_line) {
@@ -343,7 +339,7 @@ impl CodeLayoutSnapshot {
 
     /// Builds a [`SourceAnchor`] for authored UTF-8 `byte` with `pixel_offset`.
     pub fn anchor_for_byte(&self, byte: usize, pixel_offset: f32) -> SourceAnchor {
-        let clamped = byte.min(self.source_len);
+        let clamped = byte.min(self.source_len());
         let (line, col) = self.byte_to_line_col(clamped);
         let offset = if pixel_offset.is_finite() { pixel_offset } else { 0.0 };
         SourceAnchor { line, col, byte: clamped, pixel_offset: offset }
