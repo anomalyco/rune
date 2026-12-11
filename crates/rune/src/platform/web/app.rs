@@ -114,6 +114,7 @@ pub(super) trait WebApp {
     fn with_driver(&mut self, f: &mut dyn FnMut(&mut RuntimeCore, &mut dyn AppDriver));
 
     fn drain_updates(&mut self) -> bool;
+    fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool;
     fn has_compositor(&self) -> bool;
     fn compositor_features(&self) -> wgpu::Features;
     fn compositor_animating(&self) -> bool;
@@ -503,6 +504,15 @@ impl<S: 'static> WebApp for TypedWebApp<S> {
         had_updates
     }
 
+    fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool {
+        let (core, mut driver) = self.rt.split_mut();
+        if !driver.has_on_panic() {
+            return false;
+        }
+        core.invoke_on_panic(&mut driver, report);
+        true
+    }
+
     fn has_compositor(&self) -> bool { self.compositor.is_some() }
 
     fn compositor_features(&self) -> wgpu::Features {
@@ -558,6 +568,7 @@ impl<S: 'static> WebApp for SharedWebApp<S> {
         self.rt.with_driver(f);
     }
     fn drain_updates(&mut self) -> bool { self.rt.drain_updates() }
+    fn try_invoke_on_panic(&mut self, report: &crate::PanicReport) -> bool { self.rt.try_invoke_on_panic(report) }
     fn has_compositor(&self) -> bool { false }
     fn compositor_features(&self) -> wgpu::Features { wgpu::Features::empty() }
     fn compositor_animating(&self) -> bool { false }

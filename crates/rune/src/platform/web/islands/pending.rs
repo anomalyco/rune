@@ -215,7 +215,7 @@ pub fn mount_island<S: 'static>(
     canvas_id: impl Into<String>,
     mut app: App<S>,
 ) -> Result<(crate::AppHandle<S>, IslandHandle), String> {
-    console_error_panic_hook::set_once();
+    super::super::panic_hook::install();
     super::super::segmenter::install();
     let canvas_id = canvas_id.into();
     IslandRegistry::validate_canvas_id(&canvas_id)?;

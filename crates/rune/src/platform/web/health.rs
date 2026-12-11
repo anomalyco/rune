@@ -18,6 +18,8 @@ extern "C" {
     fn is_software_device_js(device: &JsValue) -> bool;
     #[wasm_bindgen(js_name = dispatchGpuFallback)]
     fn dispatch_gpu_fallback_js(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool;
+    #[wasm_bindgen(js_name = dispatchPanic)]
+    fn dispatch_panic_js(canvas: &JsValue, message: &str, location: &JsValue, phase: &str) -> bool;
     #[wasm_bindgen(js_name = canvasHiddenOrDetached)]
     fn canvas_hidden_or_detached_js(canvas: &web_sys::HtmlCanvasElement) -> bool;
     #[wasm_bindgen(js_name = watchGpu)]
@@ -61,6 +63,22 @@ pub(super) fn is_software_device(device: &wgpu::Device) -> bool {
 /// Returns `true` when a listener called `event.preventDefault()`.
 pub(super) fn dispatch_gpu_fallback(canvas: &web_sys::HtmlCanvasElement, stage: &str, reason: &str) -> bool {
     dispatch_gpu_fallback_js(canvas, stage, reason)
+}
+
+/// Marks `canvas` (or `document.documentElement` before a canvas exists) with
+/// `data-rune-panicked="true"` and dispatches a bubbling, cancelable `runepanic` DOM
+/// `CustomEvent` with `detail: { message, location, phase }` on `canvas` (or `window`).
+/// Returns `true` when a listener called `event.preventDefault()`.
+pub(super) fn dispatch_panic(
+    canvas: Option<&web_sys::HtmlCanvasElement>,
+    message: &str,
+    location: Option<&str>,
+    phase: &str,
+) -> bool {
+    let null = JsValue::NULL;
+    let canvas_js: &JsValue = canvas.map_or(&null, AsRef::as_ref);
+    let location_js = location.map_or(JsValue::NULL, JsValue::from_str);
+    dispatch_panic_js(canvas_js, message, &location_js, phase)
 }
 
 /// Whether `canvas` is detached from the document or has no CSS layout box (`display: none` / `hidden`).

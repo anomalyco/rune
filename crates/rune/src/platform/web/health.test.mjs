@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canvasHiddenOrDetached, dispatchGpuFallback, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
+import { canvasHiddenOrDetached, dispatchGpuFallback, dispatchPanic, isSoftwareDevice, restoreGpu, watchGpu } from './health.js';
 
 test('restoreGpu clears foreign onuncapturederror without duplicating watchGpu listeners', async () => {
     let resolveLost;
@@ -102,4 +102,78 @@ test('canvasHiddenOrDetached detects removed and display:none canvases while pre
     assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [{ width: 0, height: 0 }] }), false);
     assert.equal(canvasHiddenOrDetached({ isConnected: false, getClientRects: () => [{ width: 320, height: 240 }] }), true);
     assert.equal(canvasHiddenOrDetached({ isConnected: true, getClientRects: () => [] }), true);
+});
+
+test('dispatchPanic marks canvas with data-rune-panicked and emits bubbling cancelable runepanic CustomEvent', () => {
+    const attrs = new Map();
+    const dispatched = [];
+    const canvas = {
+        setAttribute(k, v) { attrs.set(k, v); },
+        dispatchEvent(ev) { dispatched.push(ev); return true; },
+    };
+
+    const prevented = dispatchPanic(canvas, 'index out of bounds', 'src/view.rs:42:9', 'view');
+    assert.equal(prevented, false);
+    assert.equal(attrs.get('data-rune-panicked'), 'true');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].type, 'runepanic');
+    assert.equal(dispatched[0].bubbles, true);
+    assert.equal(dispatched[0].cancelable, true);
+    assert.deepEqual(dispatched[0].detail, {
+        message: 'index out of bounds',
+        location: 'src/view.rs:42:9',
+        phase: 'view',
+    });
+
+    const canceledCanvas = {
+        setAttribute() {},
+        dispatchEvent(ev) {
+            ev.preventDefault();
+            return false;
+        },
+    };
+    assert.equal(dispatchPanic(canceledCanvas, 'boom', null, 'handler'), true);
+
+    const throwingCanvas = {
+        setAttribute(k, v) { attrs.set(k, v); },
+        dispatchEvent() { throw new Error('listener failed'); },
+    };
+    assert.doesNotThrow(() => {
+        assert.equal(dispatchPanic(throwingCanvas, 'boom', null, 'update'), false);
+    });
+});
+
+test('dispatchPanic falls back to window and documentElement when no canvas exists yet', () => {
+    const origWindow = globalThis.window;
+    const origDocument = globalThis.document;
+    const docAttrs = new Map();
+    const dispatched = [];
+    globalThis.document = {
+        documentElement: {
+            setAttribute(k, v) { docAttrs.set(k, v); },
+        },
+    };
+    globalThis.window = {
+        dispatchEvent(ev) {
+            dispatched.push(ev);
+            return true;
+        },
+    };
+    try {
+        const prevented = dispatchPanic(null, 'startup boom', null, 'update');
+        assert.equal(prevented, false);
+        assert.equal(docAttrs.get('data-rune-panicked'), 'true');
+        assert.equal(dispatched.length, 1);
+        assert.equal(dispatched[0].type, 'runepanic');
+        assert.deepEqual(dispatched[0].detail, {
+            message: 'startup boom',
+            location: null,
+            phase: 'update',
+        });
+    } finally {
+        if (origWindow === undefined) delete globalThis.window;
+        else globalThis.window = origWindow;
+        if (origDocument === undefined) delete globalThis.document;
+        else globalThis.document = origDocument;
+    }
 });

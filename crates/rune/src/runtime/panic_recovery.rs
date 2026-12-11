@@ -480,7 +480,7 @@ impl RuntimeCore {
 
     /// Invokes the app's `on_panic` callback (if registered) inside `catch_unwind`, dropping
     /// its `Tx` if the hook itself panics.
-    pub(in crate::runtime) fn invoke_on_panic(&mut self, app: &mut dyn AppDriver, report: &PanicReport) {
+    pub(crate) fn invoke_on_panic(&mut self, app: &mut dyn AppDriver, report: &PanicReport) {
         if !app.has_on_panic() || self.commit.panic.in_hook() {
             return;
         }

@@ -12,11 +12,12 @@ use winit::{
 use crate::time::Instant;
 use super::{
     Browser, INSETS, LARGE_VIEWPORT, PRIMARY_POINTER, PrimaryPointer, Start, Wake,
-    cpu_first_asked, error, gpu, page, platform, warn_native_window, web_math,
+    cpu_first_asked, error, gpu, page, panic_hook, platform, warn_native_window, web_math,
 };
 
 impl ApplicationHandler<Wake> for Browser {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.app.is_none() {
             self.islands.drain_queued(event_loop, &self.proxy, &mut self.shared_webgpu);
             if self.islands.should_exit_loop() { event_loop.exit(); }
@@ -69,7 +70,11 @@ impl ApplicationHandler<Wake> for Browser {
         crate::window::displays::track(&window);
         let canvas = window.canvas().expect("winit web canvas");
         // The app's own canvas, for pages and tests to find beside the CPU-first one (`data-rune-cpu`).
+        canvas.remove_attribute(web_math::panic::PANIC_DOM_ATTR).ok();
         canvas.set_attribute("data-rune-canvas", "").ok();
+        if let Some(target) = &self.panic_target {
+            panic_hook::set_target_canvas(target, Some(canvas.clone()));
+        }
         if !canvas.has_attribute("tabindex") {
             canvas.set_attribute("tabindex", "0").ok();
         }
@@ -170,6 +175,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: Wake) {
+        if panic_hook::is_panicked() { event_loop.exit(); return; }
         if matches!(event, Wake::App) {
             self.app_woken.clear();
         }
@@ -308,6 +314,7 @@ impl ApplicationHandler<Wake> for Browser {
                     warn_native_window(&requests);
                     let (in_canvas_changed, in_canvas_quit) = r.drain_in_canvas();
                     let had_updates = {
+                        let _phase = panic_hook::enter_phase(crate::PanicPhase::Update);
                         let _receiving = r.shortcuts.receiving();
                         r.app.drain_updates()
                     };
@@ -336,6 +343,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
+        if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.islands.has_window(window_id) {
             self.islands.drain_lost_devices(&mut self.shared_webgpu);
             self.islands.window_event(window_id, event, &self.proxy);
@@ -350,7 +358,10 @@ impl ApplicationHandler<Wake> for Browser {
         let (Some(window), Some(r)) = (&self.window, &mut *running) else { return };
         let _input = crate::input::time::arrived(&event);
         if _input.is_some() { r.frame_reports.note_input_now(); }
-        if r.window_input(&event, window) { window.request_redraw(); return; }
+        {
+            let _phase = panic_hook::enter_phase(crate::PanicPhase::Handler);
+            if r.window_input(&event, window) { window.request_redraw(); return; }
+        }
         match event {
             // Reconfiguring the surface clears the canvas. These arrive from winit's
             // ResizeObserver, after this frame's rAF and before it paints, so a requested redraw
@@ -373,6 +384,14 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if panic_hook::is_panicked() {
+            if self.waiting.is_some() || !matches!(event_loop.control_flow(), ControlFlow::Wait) {
+                self.waiting = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            event_loop.exit();
+            return;
+        }
         if self.terminal.failed() {
             if self.waiting.is_some() || !matches!(event_loop.control_flow(), ControlFlow::Wait) {
                 self.waiting = None;
@@ -423,6 +442,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: winit::event::StartCause) {
+        if panic_hook::is_panicked() { event_loop.exit(); return; }
         if self.terminal.failed() { return; }
         if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. }) {
             let covered = self.running.borrow().as_ref().is_some_and(|r| {
@@ -439,6 +459,7 @@ impl ApplicationHandler<Wake> for Browser {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
+        self.panic_target = None;
         self.shared.quitting.store(true, Ordering::Release);
         self.cancel_webgpu_recovery();
         self.webgl_watch = None;

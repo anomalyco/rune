@@ -44,6 +44,36 @@ export function dispatchGpuFallback(canvas, stage, reason) {
     return canvas.dispatchEvent(event) === false || !!event.defaultPrevented;
 }
 
+// Marks `canvas` (or `document.documentElement` before any canvas exists) with
+// `data-rune-panicked="true"` and dispatches a bubbling, cancelable `runepanic` CustomEvent
+// with `detail: { message, location, phase }` on `canvas` (falling back to `window`),
+// mirroring `runegpufallback` and `runepresent`. Catches listener exceptions so the Rust panic
+// hook can still invoke `App::on_panic` and chain any previous panic hook before wasm aborts.
+export function dispatchPanic(canvas, message, location, phase) {
+    if (canvas && typeof canvas.setAttribute === 'function') {
+        canvas.setAttribute('data-rune-panicked', 'true');
+    } else if (!canvas && typeof globalThis.document?.documentElement?.setAttribute === 'function') {
+        globalThis.document.documentElement.setAttribute('data-rune-panicked', 'true');
+    }
+    const target = canvas ?? (typeof globalThis.window !== 'undefined' ? globalThis.window : null);
+    if (!target || typeof target.dispatchEvent !== 'function' || typeof CustomEvent !== 'function') return false;
+    const event = new CustomEvent('runepanic', {
+        bubbles: true,
+        cancelable: true,
+        detail: {
+            message: typeof message === 'string' ? message : '',
+            location: typeof location === 'string' ? location : null,
+            phase: typeof phase === 'string' ? phase : 'update',
+        },
+    });
+    try {
+        return target.dispatchEvent(event) === false || !!event.defaultPrevented;
+    } catch (err) {
+        globalThis.console?.error?.(err);
+        return false;
+    }
+}
+
 // Whether `canvas` is detached from the document or has no CSS layout box (removed or hidden with
 // `display: none` / `hidden`, either on the canvas itself or an ancestor container).
 export function canvasHiddenOrDetached(canvas) {

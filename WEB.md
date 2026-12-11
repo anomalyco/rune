@@ -179,6 +179,27 @@ const canvas = page.locator('canvas[data-rune-canvas]'); // not `canvas`: strict
 await canvas.click();
 ```
 
+## Panics on `wasm32` (`runepanic`)
+
+On `wasm32-unknown-unknown` (`panic = "abort"`), `std::panic::catch_unwind` cannot resume
+execution or render an in-canvas fallback UI after a panic traps the WebAssembly instance. During
+startup (`App::run`, `App::try_run`, and `rune::web::mount_island`), Rune installs a
+re-entrancy-guarded panic hook that chains any previously installed `std::panic::set_hook`
+handler, logs the panic and stack trace to `console.error`, latches the web host dead so no
+further frames are scheduled, invokes any registered `App::on_panic` callback when app state is
+not already borrowed on the panicking call stack, marks active canvases with
+`data-rune-panicked="true"` (or `document.documentElement` if no canvas exists yet), and
+dispatches a bubbling, cancelable `runepanic` DOM `CustomEvent` on `canvas[data-rune-canvas]`
+(falling back to `window` before a canvas exists) with `detail: { message, location, phase }`:
+
+```js
+window.addEventListener('runepanic', (event) => {
+  const { message, location, phase } = event.detail;
+  console.error(`Rune panicked in ${phase}${location ? ` at ${location}` : ''}: ${message}`);
+  document.getElementById('reload-banner').hidden = false;
+});
+```
+
 ## A whole web page
 
 `App::web_document()` makes the app the page itself, for a marketing site, docs or an article.
