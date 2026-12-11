@@ -511,33 +511,24 @@ impl ScrollFadeBlurPipelines {
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur pass1"), &pass1_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
-        let pipeline = pass1_shader.with_module(|pass1_shader| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = pass1_shader.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
                 label: Some("scroll fade blur pass1"),
                 layout: Some(&self.pass1_layout),
-                vertex: wgpu::VertexState {
-                    module: pass1_shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[],
                 primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: pass1_shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: None,
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 cache: pipeline_cache.as_ref(),
-            })
-        });
+            },
+        );
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.pass1_entries.push((format, pipeline));
     }
@@ -551,33 +542,24 @@ impl ScrollFadeBlurPipelines {
             crate::dxbc::TrackedShader::from_wgsl(device, Some("scroll fade blur composite"), &pass2_wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::wgpu_pipeline_cache(device);
-        let pipeline = pass2_shader.with_module(|pass2_shader| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = pass2_shader.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
                 label: Some("scroll fade blur composite"),
                 layout: Some(&self.pass2_layout),
-                vertex: wgpu::VertexState {
-                    module: pass2_shader,
-                    entry_point: Some("vs"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-                },
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
                 primitive: super::super::metallib::uber_primitive(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: pass2_shader,
-                    entry_point: Some("fs"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(super::super::blend_mode_state(blend)),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(super::super::blend_mode_state(blend)),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 cache: pipeline_cache.as_ref(),
-            })
-        });
+            },
+        );
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.pass2_entries.push((format, blend, pipeline));
     }

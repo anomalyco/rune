@@ -85,54 +85,45 @@ struct Vertex {
                         shader
                     });
                 let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
-                let pipeline = shader.with_module(|module| {
-                    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                let pipeline = shader.create_render_pipeline(
+                    device,
+                    &crate::dxbc::RenderPipelineSpec {
                         label: Some("rounded corners"),
                         layout: None,
-                        vertex: wgpu::VertexState {
-                            module,
-                            entry_point: Some("vs"),
-                            compilation_options: Default::default(),
-                            buffers: &[Some(wgpu::VertexBufferLayout {
-                                array_stride: stride,
-                                step_mode: wgpu::VertexStepMode::Vertex,
-                                attributes: &[
-                                    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
-                                    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
-                                    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
-                                ],
-                            })],
-                        },
+                        vertex_entry: Some("vs"),
+                        vertex_buffers: &[Some(wgpu::VertexBufferLayout {
+                            array_stride: stride,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &[
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 0, shader_location: 0 },
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 2 * vertex, shader_location: 1 },
+                                wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
+                            ],
+                        })],
                         primitive: Default::default(),
-                        depth_stencil: None,
-                        multisample: Default::default(),
-                        fragment: Some(wgpu::FragmentState {
-                            module,
-                            entry_point: Some("fs"),
-                            compilation_options: Default::default(),
-                            targets: &[Some(wgpu::ColorTargetState {
-                                format,
-                                // The target's colour and alpha both times the arc's coverage: what the
-                                // fragment keeps, and nothing where it is outside the arc.
-                                blend: Some(wgpu::BlendState {
-                                    color: wgpu::BlendComponent {
-                                        src_factor: wgpu::BlendFactor::Zero,
-                                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                        operation: wgpu::BlendOperation::Add,
-                                    },
-                                    alpha: wgpu::BlendComponent {
-                                        src_factor: wgpu::BlendFactor::Zero,
-                                        dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
-                                        operation: wgpu::BlendOperation::Add,
-                                    },
-                                }),
-                                write_mask: wgpu::ColorWrites::ALL,
-                            })],
-                        }),
-                        multiview_mask: None,
+                        fragment_entry: Some("fs"),
+                        fragment_constants: &[],
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            // The target's colour and alpha both times the arc's coverage: what the
+                            // fragment keeps, and nothing where it is outside the arc.
+                            blend: Some(wgpu::BlendState {
+                                color: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                                alpha: wgpu::BlendComponent {
+                                    src_factor: wgpu::BlendFactor::Zero,
+                                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                                    operation: wgpu::BlendOperation::Add,
+                                },
+                            }),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
                         cache: pipeline_cache.as_deref(),
-                    })
-                });
+                    },
+                );
                 super::pipelines::cache::note_pipeline_compiled(device);
                 if let Some(c) = &cache {
                     c.put_csd_corners(format, pipeline.clone());

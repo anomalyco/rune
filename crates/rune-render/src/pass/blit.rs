@@ -328,18 +328,15 @@ impl BackdropBlit {
                 }
                 m
             });
-            let p = module.with_module(|module| {
-                super::super::pipelines::fullscreen::fullscreen_pipeline(
-                    device,
-                    super::super::pipelines::fullscreen::FullscreenPipeline::new(
-                        "backdrop blit",
-                        &base.pipeline_layout,
-                        module,
-                        module,
-                        format,
-                    ),
-                )
-            });
+            let p = super::super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::super::pipelines::fullscreen::FullscreenPipeline::tracked(
+                    "backdrop blit",
+                    &base.pipeline_layout,
+                    module,
+                    format,
+                ),
+            );
             if let Some(c) = &cache {
                 c.put_backdrop_blit(format, p.clone());
             }

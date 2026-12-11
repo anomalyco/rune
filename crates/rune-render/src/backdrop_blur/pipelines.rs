@@ -254,16 +254,14 @@ impl WarmedBackdropBlur {
         self.ensure_composite_shaders(device, device_cache.as_ref(), precompiled_flag);
         let composite_layout = &self.composite_layout;
         let make_one = |shaders: &crate::dxbc::Shaders, label: &'static str, blend: wgpu::BlendState| {
-            shaders.with_modules(|vertex, fragment| {
-                crate::pipelines::fullscreen::fullscreen_pipeline(
-                    device,
-                    crate::pipelines::fullscreen::FullscreenPipeline::new(
-                        label, composite_layout, vertex, fragment, format,
-                    )
-                    .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
-                    .blend(blend),
+            crate::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                crate::pipelines::fullscreen::FullscreenPipeline::shaders(
+                    label, composite_layout, shaders, format,
                 )
-            })
+                .uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive())
+                .blend(blend),
+            )
         };
         let make = |shaders: &crate::dxbc::Shaders| crate::pipelines::cache::BackdropCompositePipelines {
             source_over: make_one(shaders, "backdrop blur composite", crate::blend_state(Blend::SourceOver)),

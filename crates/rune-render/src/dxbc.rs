@@ -164,11 +164,64 @@ pub(crate) fn release_vulkan_ir_after<R>(f: impl FnOnce() -> R) -> R {
     out
 }
 
+/// Shader-free render pipeline descriptor for [`TrackedShader::create_render_pipeline`],
+/// [`Shaders::create_render_pipeline`], and [`create_render_pipeline_pair`].
+///
+/// Taking concrete descriptor data instead of passing `&wgpu::ShaderModule` to a caller closure
+/// guarantees no caller can clone or smuggle a detached `wgpu::ShaderModule` without its
+/// `Arc<ShaderIrGuard>`.
+pub(crate) struct RenderPipelineSpec<'a> {
+    pub label: Option<&'a str>,
+    pub layout: Option<&'a wgpu::PipelineLayout>,
+    pub vertex_entry: Option<&'a str>,
+    pub vertex_buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
+    pub primitive: wgpu::PrimitiveState,
+    pub fragment_entry: Option<&'a str>,
+    pub fragment_constants: &'a [(&'a str, f64)],
+    pub targets: &'a [Option<wgpu::ColorTargetState>],
+    pub cache: Option<&'a wgpu::PipelineCache>,
+}
+
+/// Builds a render pipeline from a tracked vertex/fragment shader pair without exposing either
+/// underlying `wgpu::ShaderModule` outside this module.
+pub(crate) fn create_render_pipeline_pair(
+    device: &wgpu::Device,
+    vertex: &TrackedShader,
+    fragment: &TrackedShader,
+    spec: &RenderPipelineSpec<'_>,
+) -> wgpu::RenderPipeline {
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: spec.label,
+        layout: spec.layout,
+        vertex: wgpu::VertexState {
+            module: &vertex.module,
+            entry_point: spec.vertex_entry,
+            compilation_options: Default::default(),
+            buffers: spec.vertex_buffers,
+        },
+        primitive: spec.primitive,
+        depth_stencil: None,
+        multisample: Default::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: &fragment.module,
+            entry_point: spec.fragment_entry,
+            compilation_options: wgpu::PipelineCompilationOptions {
+                constants: spec.fragment_constants,
+                ..Default::default()
+            },
+            targets: spec.targets,
+        }),
+        multiview_mask: None,
+        cache: spec.cache,
+    })
+}
+
 /// Single `wgpu::ShaderModule` paired with an optional Vulkan Naga IR release guard.
 ///
 /// Cloning keeps the shared `Arc<ShaderIrGuard>` alive so no surviving handle can outlive its
 /// Vulkan Naga IR and fail a later pipeline build. The inner `wgpu::ShaderModule` stays private
-/// (no `Deref` or raw getter) so callers cannot detach and clone a bare `wgpu::ShaderModule`.
+/// (no `Deref`, raw getter, or borrowing closure) so callers can only build pipelines directly
+/// and never detach or clone a bare `wgpu::ShaderModule`.
 #[derive(Clone)]
 pub struct TrackedShader {
     module: wgpu::ShaderModule,
@@ -194,10 +247,14 @@ impl TrackedShader {
         Self { module, ir_guard: ShaderIrGuard::new(releaser) }
     }
 
-    /// Borrows the underlying `wgpu::ShaderModule` strictly inside `f` for pipeline creation
-    /// without exposing a cloneable raw module handle outside this wrapper.
-    pub(crate) fn with_module<R>(&self, f: impl FnOnce(&wgpu::ShaderModule) -> R) -> R {
-        f(&self.module)
+    /// Builds a render pipeline using this shader for both vertex and fragment stages without
+    /// exposing the underlying `wgpu::ShaderModule`.
+    pub(crate) fn create_render_pipeline(
+        &self,
+        device: &wgpu::Device,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> wgpu::RenderPipeline {
+        create_render_pipeline_pair(device, self, self, spec)
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -256,13 +313,14 @@ impl Shaders {
         Self { vertex: tracked.clone(), fragment: tracked }
     }
 
-    /// Borrows the vertex and fragment `wgpu::ShaderModule`s strictly inside `f` for pipeline
-    /// creation without exposing detached raw module handles.
-    pub(crate) fn with_modules<R>(
+    /// Builds a render pipeline using `self.vertex` and `self.fragment` without exposing
+    /// detached raw `wgpu::ShaderModule` handles.
+    pub(crate) fn create_render_pipeline(
         &self,
-        f: impl FnOnce(&wgpu::ShaderModule, &wgpu::ShaderModule) -> R,
-    ) -> R {
-        f(&self.vertex.module, &self.fragment.module)
+        device: &wgpu::Device,
+        spec: &RenderPipelineSpec<'_>,
+    ) -> wgpu::RenderPipeline {
+        create_render_pipeline_pair(device, &self.vertex, &self.fragment, spec)
     }
 
     #[cfg(all(test, any(target_os = "android", target_os = "linux")))]

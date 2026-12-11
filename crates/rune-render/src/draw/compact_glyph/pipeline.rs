@@ -89,33 +89,24 @@ pub(super) fn get_or_build_pipeline(
             )),
         };
         let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = module.with_module(|module| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = module.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
                 label: Some("compact glyph"),
                 layout: Some(&base.pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module,
-                    entry_point: Some("vs_glyph_compact"),
-                    compilation_options: Default::default(),
-                    buffers: &[Some(compact_glyph_vertex_layout())],
-                },
+                vertex_entry: Some("vs_glyph_compact"),
+                vertex_buffers: &[Some(compact_glyph_vertex_layout())],
                 primitive: metallib::uber_primitive(),
-                depth_stencil: None,
-                multisample: Default::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module,
-                    entry_point: Some("fs_glyph_compact"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend_state(Blend::SourceOver)),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
+                fragment_entry: Some("fs_glyph_compact"),
+                fragment_constants: &[],
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(blend_state(Blend::SourceOver)),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
                 cache: pipeline_cache.as_deref(),
-            })
-        });
+            },
+        );
         cache::note_pipeline_compiled(device);
         pipeline
     })

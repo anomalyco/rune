@@ -434,32 +434,47 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
         bind_group_layouts: &[],
         immediate_size: 0,
     });
-    let make_pipeline = |vs: &wgpu::ShaderModule, fs: &wgpu::ShaderModule, format: wgpu::TextureFormat| {
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ir test"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: vs,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[],
+    let make_shaders_pipeline = |shaders: &crate::dxbc::Shaders, format: wgpu::TextureFormat| {
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        shaders.create_render_pipeline(
+            &device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("ir test"),
+                layout: Some(&layout),
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[],
+                primitive: wgpu::PrimitiveState::default(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
+                targets: &targets,
+                cache: None,
             },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: fs,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
+        )
+    };
+    let make_tracked_pipeline = |shader: &crate::dxbc::TrackedShader, format: wgpu::TextureFormat| {
+        let targets = [Some(wgpu::ColorTargetState {
+            format,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
+        shader.create_render_pipeline(
+            &device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("ir test"),
+                layout: Some(&layout),
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[],
+                primitive: wgpu::PrimitiveState::default(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
+                targets: &targets,
+                cache: None,
+            },
+        )
     };
 
     // 1. Direct capture check: while `pipeline1` still retains `Arc<ShaderModule>` inside
@@ -470,8 +485,9 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
             source: wgpu::ShaderSource::Wgsl(MINIMAL_TEST_WGSL.into()),
         })
     });
-    let pipeline1 = make_pipeline(&module, &module, wgpu::TextureFormat::Rgba8Unorm);
-    drop(module);
+    let raw = crate::dxbc::TrackedShader::untracked(module);
+    let pipeline1 = make_tracked_pipeline(&raw, wgpu::TextureFormat::Rgba8Unorm);
+    drop(raw);
     let freed = releaser.expect("Vulkan Intermediate shader must be captured")();
     assert_eq!(freed, 1, "pinned pipeline ShaderModule Naga IR must be freed while pipeline stays alive");
 
@@ -479,11 +495,11 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
     // cleanly for a second unpinned/uncached format after the first `Shaders` dropped.
     let shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test lazy"), MINIMAL_TEST_WGSL);
     assert!(shaders.has_ir_guard(), "Vulkan Shaders::from_wgsl must attach IR release guard");
-    let pipeline2 = shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Bgra8Unorm));
+    let pipeline2 = make_shaders_pipeline(&shaders, wgpu::TextureFormat::Bgra8Unorm);
     drop(shaders);
 
     let lazy_shaders = crate::dxbc::Shaders::from_wgsl(&device, Some("ir test unpinned"), MINIMAL_TEST_WGSL);
-    let pipeline3 = lazy_shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Rgba16Float));
+    let pipeline3 = make_shaders_pipeline(&lazy_shaders, wgpu::TextureFormat::Rgba16Float);
     drop(lazy_shaders);
 
     // 3. Cloned `TrackedShader` stage handles must keep Vulkan Naga IR live after the original
@@ -498,9 +514,9 @@ fn vulkan_capture_shader_ir_releases_intermediate_ir_and_lazy_rebuild_succeeds()
 
     let validation = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(wgpu::ErrorFilter::Internal);
-    let pipeline4 = cloned_shaders.with_modules(|vs, fs| make_pipeline(vs, fs, wgpu::TextureFormat::Bgra8Unorm));
+    let pipeline4 = make_shaders_pipeline(&cloned_shaders, wgpu::TextureFormat::Bgra8Unorm);
     drop(cloned_shaders);
-    let pipeline5 = cloned_vertex.with_module(|m| make_pipeline(m, m, wgpu::TextureFormat::Rgba8Unorm));
+    let pipeline5 = make_tracked_pipeline(&cloned_vertex, wgpu::TextureFormat::Rgba8Unorm);
     assert!(
         pollster::block_on(internal.pop()).is_none(),
         "cloned shader handle must keep Vulkan Naga IR live after original wrapper drops",

@@ -51,7 +51,7 @@ impl Blit {
                 if let Some(c) = &cache { c.put_damage_blit_base(pipelines::cache::DamageBlitBase { layout: base.layout.clone(), pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });
-            let p = m.with_module(|m| pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::new("damage blit", &base.pipeline_layout, m, m, format)));
+            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::tracked("damage blit", &base.pipeline_layout, m, format));
             if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
             p
         });
@@ -98,7 +98,7 @@ impl Clear {
                 if let Some(c) = &cache { c.put_damage_clear_base(pipelines::cache::DamageClearBase { pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });
-            let p = m.with_module(|m| pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::new("damage clear transparent", &base.pipeline_layout, m, m, format)));
+            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::tracked("damage clear transparent", &base.pipeline_layout, m, format));
             if let Some(c) = &cache { c.put_damage_clear(format, p.clone()); }
             p
         });

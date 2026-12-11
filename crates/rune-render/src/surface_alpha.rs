@@ -99,14 +99,12 @@ impl AlphaSurface {
             .and_then(|c| c.get_surface_alpha(format, precompiled_flag))
             .unwrap_or_else(|| {
                 let make = |shaders: &super::dxbc::Shaders| {
-                    shaders.with_modules(|vertex, fragment| {
-                        super::pipelines::fullscreen::fullscreen_pipeline(
-                            device,
-                            super::pipelines::fullscreen::FullscreenPipeline::new(
-                                "straight alpha", &base.pipeline_layout, vertex, fragment, format,
-                            ),
-                        )
-                    })
+                    super::pipelines::fullscreen::fullscreen_pipeline(
+                        device,
+                        super::pipelines::fullscreen::FullscreenPipeline::shaders(
+                            "straight alpha", &base.pipeline_layout, shaders, format,
+                        ),
+                    )
                 };
                 let (shaders, pipeline) = if let Some(shaders) = &base.shaders {
                     (shaders.clone(), make(shaders))
