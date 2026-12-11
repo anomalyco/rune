@@ -24,6 +24,10 @@ fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
 }
 
+fn focused_path<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).map(|e| e.path)
+}
+
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
     rt.elements()
         .into_iter()
@@ -482,4 +486,149 @@ fn sortable_item_new_keeps_full_row_drag_and_slot_focus_alongside_with_handle() 
     drag_between(&mut rt, [rf[0] + 120.0, rf[1] + 20.0], [rf[0] + 120.0, rh[1] + 35.0]);
     assert_eq!(rt.state.ids(), ["h", "f"], "SortableItem::new must keep full-row drag");
     assert_eq!(rt.state.drag_starts, 1);
+}
+
+#[test]
+fn with_handle_shared_custom_handle_key_across_rows_restores_focus_to_moved_row() {
+    for use_virtual in [false, true] {
+        let mut rows = vec![
+            SectionRow::handled("a", "Alpha"),
+            SectionRow::handled("b", "Beta"),
+            SectionRow::handled("c", "Gamma"),
+        ];
+        for r in &mut rows {
+            r.custom_handle_key = Some("grip".into());
+        }
+        // Keep row "c"'s outer slot focusable too so focus return must target row "c"'s handle,
+        // neither row "a"'s colliding "grip" nor row "c"'s outer slot.
+        rows[2].pressable = true;
+
+        let mut app = HandleApp::new(rows);
+        app.use_virtual = use_virtual;
+
+        let mut rt = Runtime::new(app, handle_view, (260.0, 220.0), Env::new(true, 1.0));
+        rt.set_tab_visits_controls(true);
+        step_frames(&mut rt, 2);
+
+        let slot_a = item_key("hlist", "a");
+        let slot_c = item_key("hlist", "c");
+
+        // Tab to row "c"'s handle: a-grip -> b-grip -> c-slot -> c-grip.
+        for _ in 0..4 {
+            rt.key(KeyEvent::from(Key::Tab));
+            step_frames(&mut rt, 1);
+        }
+        assert_eq!(focused_key(&rt).as_deref(), Some("grip"));
+        assert!(
+            focused_path(&rt).as_deref().is_some_and(|p| p.contains(&slot_c)),
+            "initial focus must sit on row c's grip, got {:?} (virtual={use_virtual})",
+            focused_path(&rt)
+        );
+
+        // 1. Lift-move-drop (Space -> Up -> Enter) moves row "c" to index 1 and restores focus to row "c"'s grip.
+        rt.key(KeyEvent::from(Key::Text(" ".into())));
+        step_frames(&mut rt, 1);
+        assert_eq!(rt.state.sortable.keyboard_lifted_id(), Some("c"));
+
+        rt.key(KeyEvent::from(Key::Up));
+        step_frames(&mut rt, 1);
+        rt.key(KeyEvent::from(Key::Enter));
+        step_frames(&mut rt, 3);
+
+        assert_eq!(rt.state.ids(), ["a", "c", "b"]);
+        assert_eq!(focused_key(&rt).as_deref(), Some("grip"));
+        let after_drop = focused_path(&rt).unwrap_or_default();
+        assert!(
+            after_drop.contains(&slot_c) && !after_drop.contains(&slot_a),
+            "focus after lift-drop must stay on row c's grip, got {after_drop:?} (virtual={use_virtual})"
+        );
+
+        // 2. Direct Alt+Down moves row "c" back to index 2 and keeps focus on row "c"'s grip.
+        rt.key(KeyEvent { key: Key::Down, mods: Mods { alt: true, ..Mods::default() } });
+        step_frames(&mut rt, 3);
+        assert_eq!(rt.state.ids(), ["a", "b", "c"]);
+        assert_eq!(focused_key(&rt).as_deref(), Some("grip"));
+        let after_alt = focused_path(&rt).unwrap_or_default();
+        assert!(
+            after_alt.contains(&slot_c) && !after_alt.contains(&slot_a),
+            "focus after Alt+Arrow must stay on row c's grip, got {after_alt:?} (virtual={use_virtual})"
+        );
+
+        // 3. Space then Escape cancels lift and keeps focus on row "c"'s grip.
+        rt.key(KeyEvent::from(Key::Text(" ".into())));
+        step_frames(&mut rt, 1);
+        rt.key(KeyEvent::from(Key::Escape));
+        step_frames(&mut rt, 3);
+        assert_eq!(rt.state.sortable.phase(), &SortablePhase::Idle);
+        assert_eq!(focused_key(&rt).as_deref(), Some("grip"));
+        let after_cancel = focused_path(&rt).unwrap_or_default();
+        assert!(
+            after_cancel.contains(&slot_c) && !after_cancel.contains(&slot_a),
+            "focus after cancel must stay on row c's grip, got {after_cancel:?} (virtual={use_virtual})"
+        );
+    }
+}
+
+#[test]
+fn with_handle_virtual_lift_focus_state_is_isolated_across_runtimes() {
+    let mut rows1 = vec![
+        SectionRow::handled("a", "Alpha"),
+        SectionRow::handled("b", "Beta"),
+        SectionRow::handled("c", "Gamma"),
+    ];
+    for r in &mut rows1 {
+        r.custom_handle_key = Some("grip".into());
+    }
+    let mut app1 = HandleApp::new(rows1);
+    app1.use_virtual = true;
+
+    let mut app2 = HandleApp::new(vec![
+        SectionRow::full_row("a", "Alpha"),
+        SectionRow::full_row("b", "Beta"),
+        SectionRow::full_row("c", "Gamma"),
+    ]);
+    app2.use_virtual = true;
+
+    let mut rt1 = Runtime::new(app1, handle_view, (260.0, 220.0), Env::new(true, 1.0));
+    let mut rt2 = Runtime::new(app2, handle_view, (260.0, 220.0), Env::new(true, 1.0));
+    rt1.set_tab_visits_controls(true);
+    rt2.set_tab_visits_controls(true);
+    step_frames(&mut rt1, 2);
+    step_frames(&mut rt2, 2);
+
+    // Lift row "c" by its handle in runtime 1.
+    for _ in 0..3 {
+        rt1.key(KeyEvent::from(Key::Tab));
+        step_frames(&mut rt1, 1);
+    }
+    rt1.key(KeyEvent::from(Key::Text(" ".into())));
+    step_frames(&mut rt1, 1);
+    assert_eq!(rt1.state.sortable.keyboard_lifted_id(), Some("c"));
+
+    // Meanwhile in runtime 2 (same list_key "hlist"), lift and cancel row "c".
+    for _ in 0..3 {
+        rt2.key(KeyEvent::from(Key::Tab));
+        step_frames(&mut rt2, 1);
+    }
+    rt2.key(KeyEvent::from(Key::Text(" ".into())));
+    step_frames(&mut rt2, 1);
+    assert_eq!(rt2.state.sortable.keyboard_lifted_id(), Some("c"));
+    rt2.key(KeyEvent::from(Key::Escape));
+    step_frames(&mut rt2, 2);
+    assert_eq!(rt2.state.sortable.phase(), &SortablePhase::Idle);
+
+    // Committing runtime 1's lift must still restore focus to row "c"'s "grip" handle.
+    rt1.key(KeyEvent::from(Key::Up));
+    step_frames(&mut rt1, 1);
+    rt1.key(KeyEvent::from(Key::Enter));
+    step_frames(&mut rt1, 3);
+
+    let slot_c = item_key("hlist", "c");
+    assert_eq!(rt1.state.ids(), ["a", "c", "b"]);
+    assert_eq!(focused_key(&rt1).as_deref(), Some("grip"));
+    assert!(
+        focused_path(&rt1).as_deref().is_some_and(|p| p.contains(&slot_c)),
+        "runtime 2 must not clobber runtime 1's virtual lifted handle focus target, got {:?}",
+        focused_path(&rt1)
+    );
 }

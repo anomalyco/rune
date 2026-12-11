@@ -2,7 +2,7 @@
 //! restoration, and AccessKit custom-action wiring for virtualized
 //! [`SortableList`](super::super::SortableList) rows.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::machine::Effects;
@@ -110,34 +110,13 @@ fn collect_virtual_selected<S>(
     (ids.len() > 1).then_some((indices, ids))
 }
 
-#[derive(Default)]
-struct VirtualLiftedFocusKeys(HashMap<String, (String, String)>);
-
-fn set_virtual_lifted_focus_key(list_key: &str, item_id: &str, focus_key: Option<&str>) {
-    let slot = rune::runtime_slot(VirtualLiftedFocusKeys::default, None);
-    let mut map = slot.borrow_mut();
-    match focus_key {
-        Some(fk) => {
-            map.0.insert(list_key.to_owned(), (item_id.to_owned(), fk.to_owned()));
-        }
-        None => {
-            map.0.remove(list_key);
-        }
-    }
-}
-
-fn take_virtual_lifted_focus_key(list_key: &str, item_id: &str) -> Option<String> {
-    let slot = rune::runtime_slot(VirtualLiftedFocusKeys::default, None);
-    let mut map = slot.borrow_mut();
-    let matches = map.0.get(list_key).is_some_and(|(id, _)| id == item_id);
-    if matches { map.0.remove(list_key).map(|(_, fk)| fk) } else { None }
-}
-
 fn reveal_and_focus_item(list_key: &str, item_id: &str, focus_key: Option<&str>, tx: &mut Tx) {
-    let reveal_key = item_key(list_key, item_id);
-    let target_focus = focus_key.map_or_else(|| reveal_key.clone(), str::to_owned);
-    tx.scroll_into_view(reveal_key);
-    tx.focus_when_shown(target_focus, true);
+    let slot_key = item_key(list_key, item_id);
+    tx.scroll_into_view(slot_key.clone());
+    match focus_key {
+        Some(fk) => tx.focus_when_shown_in(slot_key, fk, true),
+        None => tx.focus_when_shown(slot_key, true),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -191,7 +170,7 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
         }
         Some(LiftedKey::Cancel) => {
             if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                let fk = take_virtual_lifted_focus_key(&ctx.core.list_key, &item_id);
+                let fk = vm.take_lifted_focus_key(&item_id);
                 reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
                 tx.announce(msg, LiveRegion::Polite);
             }
@@ -204,7 +183,7 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
                 if let Some(mv) = maybe_mv {
                     ctx.core.emit_move(s, mv, tx);
                 }
-                let fk = take_virtual_lifted_focus_key(&ctx.core.list_key, &item_id);
+                let fk = vm.take_lifted_focus_key(&item_id);
                 reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
                 tx.announce(msg, LiveRegion::Polite);
             }
@@ -275,8 +254,8 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
             if focused || ctx.access(s).keyboard_lifted_id().is_none() {
                 return;
             }
-            if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                set_virtual_lifted_focus_key(&ctx.core.list_key, &item_id, None);
+            if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
+                ctx.core.measure.virtual_measure().clear_lifted_focus_key();
                 tx.announce(msg, LiveRegion::Polite);
             }
         });
@@ -362,7 +341,7 @@ fn attach_virtual_keyboard_and_a11y<S: 'static>(
                     count,
                     ctx.core.labels.as_ref(),
                 );
-                set_virtual_lifted_focus_key(&ctx.core.list_key, &item.item_id, focus_key.as_deref());
+                ctx.core.measure.virtual_measure().set_lifted_focus_key(&item.item_id, focus_key.as_deref());
                 tx.focus(ctx.core.list_key.clone(), true);
                 tx.announce(msg, LiveRegion::Polite);
                 return true;

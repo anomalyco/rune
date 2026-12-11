@@ -46,7 +46,14 @@ impl Tx {
     /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
     /// in the same change wins over it. Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
-        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Focus));
+        self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
+    }
+
+    /// [`Tx::focus`] scoped to elements inside an ancestor keyed `scope` (matching
+    /// [`Tx::scroll_into_view_in`]), so repeated controls sharing a local key (such as a drag
+    /// handle keyed `"grip"` inside each row of a list) never collide across rows.
+    pub fn focus_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::Focus));
     }
 
     /// [`Tx::focus`] for an element that may not be shown yet: content still loading, a card that
@@ -56,7 +63,13 @@ impl Tx {
     /// the prompt). It's dropped when the user presses a key or a pointer button, or when another
     /// focus is asked for.
     pub fn focus_when_shown(&mut self, key: impl Into<String>, ring: bool) {
-        self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::WhenShown));
+        self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::WhenShown));
+    }
+
+    /// [`Tx::focus_when_shown`] scoped to elements inside an ancestor keyed `scope` (matching
+    /// [`Tx::focus_in`] and [`Tx::scroll_into_view_in`]).
+    pub fn focus_when_shown_in(&mut self, scope: impl Into<String>, key: impl Into<String>, ring: bool) {
+        self.cold_mut().focus_to = Some((Some(scope.into()), key.into(), ring, FocusAsk::WhenShown));
     }
 
     /// [`Tx::focus`] for focus a closing menu or popover hands back to its trigger, as a web
@@ -74,7 +87,7 @@ impl Tx {
         if !self.blur
             && self.cold().and_then(|cold| cold.focus_to.as_ref()).is_none_or(|(.., ask)| *ask == FocusAsk::Return)
         {
-            self.cold_mut().focus_to = Some((key.into(), ring, FocusAsk::Return));
+            self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Return));
         }
     }
 

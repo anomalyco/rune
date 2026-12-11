@@ -150,7 +150,19 @@ fn focus_kind_precedence_and_blur() {
     assert!(tx.requested().blur());
     assert_eq!(
         tx.requested().focus(),
-        Some(FocusRequest { key: "modal-input", ring: true, kind: FocusKind::Focus }),
+        Some(FocusRequest { scope: None, key: "modal-input", ring: true, kind: FocusKind::Focus }),
+    );
+
+    tx.focus_in("row-2", "grip", true);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("row-2"), key: "grip", ring: true, kind: FocusKind::Focus }),
+    );
+
+    tx.focus_when_shown_in("row-3", "grip", false);
+    assert_eq!(
+        tx.requested().focus(),
+        Some(FocusRequest { scope: Some("row-3"), key: "grip", ring: false, kind: FocusKind::WhenShown }),
     );
 }
 

@@ -265,8 +265,12 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     let count = spec.count;
     let est_h = if spec.estimated_row_height.is_finite() { spec.estimated_row_height.max(1.0) } else { 32.0 };
     let held = snapshot.is_held();
+    let is_kbd_lifted_any = snapshot.keyboard_lifted_id().is_some();
     let vm = measure.virtual_measure();
     let build_gen = vm.begin_view_build(count, est_h, gap, held);
+    if !is_kbd_lifted_any {
+        vm.clear_lifted_focus_key();
+    }
 
     let pointer_drag_info = match snapshot.phase() {
         SortablePhase::PointerDragging { item_id, from_index, .. } => Some((item_id.clone(), *from_index)),
@@ -320,7 +324,6 @@ pub(crate) fn build_virtual_list<S: 'static>(args: VirtualBuildArgs<S>, k: &Kit)
     });
 
     let kit = Rc::new(k.clone());
-    let is_kbd_lifted_any = snapshot.keyboard_lifted_id().is_some();
     let container_ctx = ctx.clone();
     let container_kit = kit.clone();
     let wire_container: Box<dyn FnOnce(El) -> El> = Box::new(move |list| match container_ctx {

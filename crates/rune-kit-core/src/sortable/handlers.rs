@@ -276,14 +276,22 @@ impl<S: 'static> DragHandlers<S> {
                     tx.scroll_into_view(target_key);
                 }
                 SortableEffect::Focus(id) => {
-                    let key = match focus_key_override {
-                        Some((item_id, focus_key)) if item_id == id => focus_key.to_owned(),
-                        _ => item_key(&self.list_key, &id),
-                    };
-                    if focus_when_shown {
-                        tx.focus_when_shown(key, true);
-                    } else {
-                        tx.focus(key, true);
+                    let slot_key = item_key(&self.list_key, &id);
+                    match focus_key_override {
+                        Some((item_id, focus_key)) if item_id == id => {
+                            if focus_when_shown {
+                                tx.focus_when_shown_in(slot_key, focus_key, true);
+                            } else {
+                                tx.focus_in(slot_key, focus_key, true);
+                            }
+                        }
+                        _ => {
+                            if focus_when_shown {
+                                tx.focus_when_shown(slot_key, true);
+                            } else {
+                                tx.focus(slot_key, true);
+                            }
+                        }
                     }
                 }
                 SortableEffect::Announce(text) => tx.announce(text, LiveRegion::Polite),

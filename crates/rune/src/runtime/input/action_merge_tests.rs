@@ -90,7 +90,7 @@ fn merging_keeps_each_cold_request_rule() {
     assert_eq!(cold.title.as_deref(), Some("first"), "an unset title keeps the earlier one");
     assert_eq!(cold.shell, Some(Shell::Quit), "the later shell variant wins");
     assert_eq!(cold.keys.iter().map(|k| k.key.clone()).collect::<Vec<_>>(), [crate::Key::Tab, crate::Key::Escape]);
-    assert_eq!(cold.focus_to, Some(("b".into(), true, FocusAsk::Return)), "a later focus ask replaces the earlier one");
+    assert_eq!(cold.focus_to, Some((None, "b".into(), true, FocusAsk::Return)), "a later focus ask replaces the earlier one");
     assert!(cold.copy.is_none(), "a later secret clear drops the earlier secret copy");
     assert!(cold.clear_secret);
 

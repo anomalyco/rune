@@ -59,6 +59,11 @@ pub(crate) struct VirtualMeasure {
     /// Cached content `El` of the actively pressed/dragged row so `Ghost` and offscreen `Lift`
     /// floating copies stay rendered after the original row scrolls out of the mounted window.
     drag_content: RefCell<Option<(String, El)>>,
+    /// Focus target `(item_id, handle_key)` captured when lifting a `SortableItem::with_handle`
+    /// row via keyboard so commit or cancel restores focus to that row's handle instead of the
+    /// outer slot. Stored per-list on `VirtualMeasure` rather than via TLS `runtime_slot` inside
+    /// event handlers.
+    lifted_focus_key: RefCell<Option<(String, String)>>,
 }
 
 impl Default for VirtualMeasure {
@@ -81,6 +86,7 @@ impl VirtualMeasure {
             seed_rects: RefCell::new(HashMap::new()),
             drag_indices: RefCell::new(Vec::new()),
             drag_content: RefCell::new(None),
+            lifted_focus_key: RefCell::new(None),
         }
     }
 
@@ -305,6 +311,24 @@ impl VirtualMeasure {
 
     pub(crate) fn clear_drag_content(&self) {
         self.drag_content.borrow_mut().take();
+    }
+
+    pub(crate) fn set_lifted_focus_key(&self, item_id: &str, focus_key: Option<&str>) {
+        *self.lifted_focus_key.borrow_mut() =
+            focus_key.map(|fk| (item_id.to_owned(), fk.to_owned()));
+    }
+
+    pub(crate) fn take_lifted_focus_key(&self, item_id: &str) -> Option<String> {
+        let mut slot = self.lifted_focus_key.borrow_mut();
+        if slot.as_ref().is_some_and(|(id, _)| id == item_id) {
+            slot.take().map(|(_, fk)| fk)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn clear_lifted_focus_key(&self) {
+        self.lifted_focus_key.borrow_mut().take();
     }
 
     /// Resolves drop-onto or gap target from only the currently visible (or measured mounted) rows.

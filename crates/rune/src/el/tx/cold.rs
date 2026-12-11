@@ -287,8 +287,8 @@ tx_cold_fields! {
             emoji_family: Option<Option<String>>,
             /// `Tx::record_rewind`.
             rewind: Option<Option<crate::rewind::Rewind>>,
-            /// `Tx::focus` and `Tx::return_focus`: the key, whether its ring shows, and which asked.
-            focus_to: Option<(String, bool, FocusAsk)>,
+            /// `Tx::focus*` and `Tx::return_focus`: optional ancestor scope key, target key, whether its ring shows, and which asked.
+            focus_to: Option<(Option<String>, String, bool, FocusAsk)>,
             /// `Tx::set_keyboard_cues`: latch or clear menu access-key underline cues.
             keyboard_cues: Option<bool>,
             /// `Tx::save_menu_return_focus` / `restore_menu_return_focus` / `clear_menu_return_focus`.

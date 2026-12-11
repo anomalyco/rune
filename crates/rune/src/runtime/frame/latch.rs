@@ -165,12 +165,12 @@ impl RuntimeCore {
             self.kbd.focus.step(focus_machine::FocusEvent::Dropped);
             self.kbd.focus.step(focus_machine::FocusEvent::Settled);
         }
-        if let Some((key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
-            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(key, ring, ask));
+        if let Some((scope, key, ring, ask)) = tx.take_cold(|cold| &mut cold.focus_to) {
+            self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask));
             self.commit.dirty = true;
         } else if !had_explicit && matches!(return_op, Some(crate::el::MenuReturnFocusOp::Restore)) {
             if let Some(saved) = self.kbd.access_keys.take_saved_focus() {
-                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(saved, true, crate::el::FocusAsk::Return));
+                self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(None, saved, true, crate::el::FocusAsk::Return));
                 self.commit.dirty = true;
             } else if self.kbd.focus.path().is_some() {
                 self.kbd.focus_request = Some(focus_machine::FocusRequest::Blur);
