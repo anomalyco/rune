@@ -217,7 +217,7 @@ fn main() {
     let staged = env("OVERLAY_STAGED", 0) != 0;
     let immediates = env("OVERLAY_IMMEDIATES", 0) != 0;
     let show_hz = env("OVERLAY_SHOW_HZ", 0.0);
-    rune::run_windows_with_args(RunOptions { accessory: true }, [], move |_| {
+    rune::run_windows_with_args(RunOptions::new().accessory(true), [], move |_| {
         let spec = AppSpec::new("Overlay HUD cost", (360.0, 80.0), || (), view);
         let mut app = App::new(spec).windowless();
         let hud = Hud { start: rune::time::now(), seconds, frames: 0, from: None, in_callback: 0.0, writes, staged, immediates, uniforms: None, pipeline: None };

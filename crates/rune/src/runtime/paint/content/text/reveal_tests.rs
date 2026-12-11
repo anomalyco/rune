@@ -925,3 +925,69 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
         );
     }
 }
+
+/// Painting a plain `text_input` (`TextFlags::INPUT_PLAIN_CONTENT`) — both default single-line
+/// fields (where `piece.end == usize::MAX`) and `.reveal(...)` fields — reads its bytes through
+/// `TextSpec::display_str` rather than `TextSpec::content_str`, so debug builds never hit the
+/// `INPUT_PLAIN_CONTENT` assertion and glyph quads emit normally.
+#[test]
+fn plain_text_input_paints_without_input_plain_content_panic() {
+    #[derive(Clone)]
+    struct InputDoc {
+        plain: TextEdit,
+        revealed: TextEdit,
+    }
+    fn view(s: &InputDoc, _: &mut Cx<InputDoc>) -> El {
+        col()
+            .w(300.0)
+            .h(160.0)
+            .child(
+                text_input(&s.plain, TextStyle::new(14.0, 400.0))
+                    .key("plain")
+                    .w_full()
+                    .single_line(),
+            )
+            .child(
+                text_input(&s.revealed, TextStyle::new(14.0, 400.0))
+                    .key("revealed")
+                    .w_full()
+                    .single_line()
+                    .reveal(0.20),
+            )
+    }
+
+    let init = InputDoc {
+        plain: TextEdit::new("Search settings"),
+        revealed: TextEdit::new("Appearance"),
+    };
+    let mut rt = Runtime::new(init, view, (320.0, 180.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+
+    for key in ["plain", "revealed"] {
+        let node = rt
+            .tree
+            .nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing node `{key}`"));
+        let spec = node.text().expect("text_input must carry TextSpec");
+        assert!(
+            spec.is_input_plain_content(),
+            "`{key}` must use INPUT_PLAIN_CONTENT"
+        );
+        assert!(
+            matches!(node.text_layout(), Some(crate::text::TextLayout::Single(_))),
+            "`{key}` single-line field must lay out as a whole piece (`piece.end == usize::MAX`)"
+        );
+    }
+    assert!(
+        rt.stats.glyphs > 0,
+        "plain text_input fields must emit glyphs"
+    );
+
+    // Appending text to the `.reveal(...)` field drives the active reveal fade path too.
+    rt.update(|s, _| s.revealed.text.push_str(" theme"));
+    rt.paint.keep.off_once = true;
+    rt.frame(1.0 / 120.0);
+    assert!(rt.stats.glyphs > 0);
+}

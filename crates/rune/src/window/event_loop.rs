@@ -31,7 +31,7 @@ struct LaunchConfig {
     prewarm: bool,
     #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     opens_at_launch: bool,
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     cpu_first: crate::CpuFirst,
     #[cfg(not(target_arch = "wasm32"))]
     service_messages: Vec<String>,
@@ -62,7 +62,7 @@ impl LaunchConfig {
             single_instance_dbus: true,
             prewarm: opens_at_launch,
             opens_at_launch,
-            cpu_first: crate::CpuFirst::Auto,
+            cpu_first: options.cpu_first,
             #[cfg(not(target_arch = "wasm32"))]
             service_messages: Vec::new(),
         }

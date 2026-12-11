@@ -173,10 +173,40 @@ impl ResizeAnchor {
 }
 
 /// Process-level settings applied once, before constructing the native event loop.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RunOptions {
     /// macOS: no Dock icon/default menu and no activation at launch. Ignored elsewhere.
     pub accessory: bool,
+    /// Process-level CPU-first launch mode applied before constructing the event loop.
+    ///
+    /// On macOS, [`CpuFirst::Only`](crate::CpuFirst::Only) skips background Metal `prewarm_gpu()`
+    /// when every window in `run_windows*` opens on the CPU renderer. `RUNE_CPU_FIRST` overrides
+    /// this setting at runtime.
+    pub cpu_first: crate::CpuFirst,
+}
+
+impl RunOptions {
+    /// Default process-level run options (`accessory: false`, `cpu_first: CpuFirst::Auto`).
+    pub const fn new() -> Self {
+        Self {
+            accessory: false,
+            cpu_first: crate::CpuFirst::Auto,
+        }
+    }
+
+    /// Sets [`Self::accessory`]: on macOS, launch with no Dock icon, no default menu, and no
+    /// activation. Ignored elsewhere.
+    pub const fn accessory(mut self, accessory: bool) -> Self {
+        self.accessory = accessory;
+        self
+    }
+
+    /// Sets [`Self::cpu_first`]: process-level CPU-first launch mode applied before the event loop
+    /// starts (`RUNE_CPU_FIRST` overrides it at runtime).
+    pub const fn cpu_first(mut self, mode: crate::CpuFirst) -> Self {
+        self.cpu_first = mode;
+        self
+    }
 }
 
 /// A display in desktop physical-pixel coordinates (origins may be negative).

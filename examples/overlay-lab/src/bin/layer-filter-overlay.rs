@@ -26,7 +26,7 @@ fn main() {
     let spec = AppSpec { title: "Layer filter overlay", size: (620.0, 176.0), min_size: None,
         init: || (), view, scenes: &[], fonts: &[], families: ("sans-serif", "monospace"),
         setup: None, poll: None, on_key: None };
-    rune::run_windows_with(RunOptions { accessory: true }, |_| {
+    rune::run_windows_with(RunOptions::new().accessory(true), |_| {
         let mut app = App::new(spec).windowless();
         let pill = app.overlay(OverlaySpec::new("Layer filter capsule proof", (620.0, 176.0), view)
             .options(OverlayOptions { display: DisplayTarget::Primary, input: OverlayInput::None,

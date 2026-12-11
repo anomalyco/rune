@@ -52,7 +52,7 @@ fn default_window_options_remain_inferable_at_existing_call_sites() {
 
 #[test]
 fn explicit_empty_args_never_read_the_host_cli() {
-    let options = RunOptions { accessory: true };
+    let options = RunOptions::new().accessory(true);
     let copied = options;
     assert!(options.accessory && copied.accessory);
     let args = crate::tooling::window_args(Some(vec![]), || panic!("must not inspect host --trace/--snap flags"));

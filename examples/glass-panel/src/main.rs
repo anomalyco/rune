@@ -212,7 +212,7 @@ fn main() {
     let at = rune::env::var("GLASS_PANEL_AT")
         .and_then(|v| v.split_once(',').and_then(|(x, y)| Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))))
         .unwrap_or((360.0, 0.0));
-    rune::run_windows_with(RunOptions { accessory: true }, move |_| {
+    rune::run_windows_with(RunOptions::new().accessory(true), move |_| {
         let mut app = App::new(AppSpec::new("Glass panel", (1.0, 1.0), || panel(Role::Backdrop), view)).windowless();
         let rect = |x: f32, y: f32, (width, height): (f32, f32)| Some(OverlayPlacement::Rect { x, y, width, height });
         let options = |placement| OverlayOptions {

@@ -17,6 +17,7 @@ impl RuntimeCore {
         } = leaf;
         let n = &self.tree.nodes[i];
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
+        let text_str = spec.display_str(n.input.as_deref());
         let flow = laid.view();
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let has_fx = spec.has_glyph_effects();
@@ -80,7 +81,7 @@ impl RuntimeCore {
                 continue;
             }
             let piece_reveal = if settled_reveal_fade.is_some_and(|fade_rev| {
-                is_settled_reveal_piece(&piece, spec.content_str(), fade_rev)
+                is_settled_reveal_piece(&piece, text_str, fade_rev)
             }) {
                 None
             } else {
@@ -108,7 +109,7 @@ impl RuntimeCore {
                 None
             };
             let piece_bytes = if piece.end == usize::MAX {
-                spec.content_str().len()
+                text_str.len()
             } else {
                 piece.end.saturating_sub(piece.start)
             };

@@ -378,7 +378,7 @@ mod mac {
 
     fn case_two_hosts_order_and_short_circuit() {
         rune::orderly_exit();
-        let res = rune::try_run_windows_with_args(RunOptions { accessory: true }, std::iter::empty::<String>(), |_| {
+        let res = rune::try_run_windows_with_args(RunOptions::new().accessory(true), std::iter::empty::<String>(), |_| {
             let h1 = App::new(AppSpec::new("h1", (120.0, 80.0), || (), |_, _| el()))
                 .windowless()
                 .on_quit_request(|_, _| {

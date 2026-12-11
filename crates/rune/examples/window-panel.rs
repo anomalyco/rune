@@ -59,7 +59,7 @@ fn inspect(s: &State) -> serde_json::Value {
 fn inspect(s: &State) -> serde_json::Value { serde_json::json!({"name":s.name,"polls":s.polls,"focus":s.focus}) }
 
 fn main() {
-    run_windows_with(RunOptions { accessory: true }, |_| {
+    run_windows_with(RunOptions::new().accessory(true), |_| {
         let main = app("main");
         let quick = app("quick").windowless();
         let (main_handle, quick_handle) = (main.handle(), quick.handle());
