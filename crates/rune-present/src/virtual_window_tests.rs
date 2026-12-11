@@ -53,6 +53,10 @@ fn sample_cert() -> VirtualWindowCertificate {
         visible_offset_max_excl_pt: f64::INFINITY,
         visible_bottom_min_excl_pt: f64::NEG_INFINITY,
         visible_bottom_max_incl_pt: f64::INFINITY,
+        offset_min_pt: f64::NEG_INFINITY,
+        offset_max_pt: f64::INFINITY,
+        offset_min_inclusive: true,
+        offset_max_inclusive: true,
     }
 }
 
@@ -329,4 +333,26 @@ fn begin_pose_and_bridge_rearm_gate_virtual_window_certificate_cleanly() {
         !bridge.wants_lazy_pose_arm(),
         "must expire cleanly to Idle after POSE_MAX_REARM_COMMITS commits"
     );
+}
+
+#[test]
+fn certificate_enforces_scroll_threshold_interval_open_and_closed_bounds() {
+    let vp_size = Vec2::new(200.0, 150.0);
+
+    // Open upper bound (`y < 3_010.0`, e.g. `on_near_top(3_010.0)` true or detached `stick_bottom`).
+    let mut cert_open_hi = sample_cert();
+    cert_open_hi.offset_max_pt = 3_010.0;
+    cert_open_hi.offset_max_inclusive = false;
+    assert!(cert_open_hi.admits_scroll_offset(0.0, 3_009.999, vp_size));
+    assert!(!cert_open_hi.admits_scroll_offset(0.0, 3_010.0, vp_size));
+    // Whole-pixel snapped companion at `3_010.0` stays geometrically valid while raw `3_009.6` is `< 3_010.0`.
+    assert!(cert_open_hi.admits_scroll_offset(0.0, 3_009.6, vp_size));
+    assert!(cert_open_hi.admits_visual_scroll_offset(0.0, 3_010.0, vp_size));
+
+    // Closed lower bound (`y >= 2_990.0`, e.g. `on_near_top(2_990.0)` false).
+    let mut cert_closed_lo = sample_cert();
+    cert_closed_lo.offset_min_pt = 2_990.0;
+    cert_closed_lo.offset_min_inclusive = true;
+    assert!(cert_closed_lo.admits_scroll_offset(0.0, 2_990.0, vp_size));
+    assert!(!cert_closed_lo.admits_scroll_offset(0.0, 2_989.999, vp_size));
 }

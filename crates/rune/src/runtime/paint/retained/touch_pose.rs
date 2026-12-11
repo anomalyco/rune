@@ -262,6 +262,23 @@ impl RuntimeCore {
         binding_epoch: u64,
     ) -> Result<PosePlan, PoseRejectReason> {
         let touch_coasting = self.touch_coast_animating();
+        let wheel_easing = self
+            .paint
+            .present
+            .as_deref()
+            .is_some_and(|b| !b.has_pending_pose_wheel())
+            && self.any_wheel_ease_active();
+        if wheel_easing {
+            if touch_coasting {
+                return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+            }
+            return self.step_retained_pose_only_with_dt(
+                Some(dt_s),
+                target_size_px,
+                atlas_epoch,
+                binding_epoch,
+            );
+        }
         let already_ready = self
             .paint
             .present

@@ -46,9 +46,10 @@ define_erased_handler! {
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, bool) -> bool`.
     ///
     /// Fits [`El::on_at_bottom_handler`], [`El::on_far_from_bottom_handler`],
-    /// [`El::on_far_from_bottom_under_handler`], [`El::on_far_from_bottom_if_handler`], and
-    /// [`El::on_scroll_tail_gap_handler`]. Return `true` when the report changed state the view
-    /// reads, or `false` to skip rebuilding the view (matching the `*_if` typed setters).
+    /// [`El::on_far_from_bottom_under_handler`], [`El::on_far_from_bottom_if_handler`],
+    /// [`El::on_scroll_tail_gap_handler`], and [`El::on_near_top_handler`]. Return `true` when the
+    /// report changed state the view reads, or `false` to skip rebuilding the view (matching the
+    /// `*_if` typed setters).
     "a" ScrollBoolHandler(AtBottomFn): fn(value: bool) -> bool;
 
     /// Opaque, cheaply cloneable single-`Rc` handler with signature `(&mut S, Option<&str>) -> bool`.
@@ -243,6 +244,23 @@ impl El {
         self.handlers.on_far_from_bottom =
             Some((margin.max(0.0), FarFromBottomBasis::Fixed, handler.0));
         self
+    }
+
+    /// [`El::on_near_top`] / [`El::on_near_top_if`] accepting a pre-erased [`ScrollBoolHandler`]
+    /// without an extra `Rc` allocation.
+    ///
+    /// Negative and `NaN` thresholds clamp to `0.0`. Return `true` from `handler` to rebuild the
+    /// view, or `false` to skip rebuilding (matching [`El::on_near_top_if`]).
+    #[inline]
+    pub fn on_near_top_handler(mut self, threshold: f32, handler: ScrollBoolHandler) -> Self {
+        self.handlers.on_near_top = Some((threshold.max(0.0), handler.0));
+        self
+    }
+
+    /// Alias of [`Self::on_near_top_handler`] matching [`Self::on_far_from_bottom_if_handler`].
+    #[inline]
+    pub fn on_near_top_if_handler(self, threshold: f32, handler: ScrollBoolHandler) -> Self {
+        self.on_near_top_handler(threshold, handler)
     }
 
     /// Passively observes any mouse button going down anywhere in the window without consuming

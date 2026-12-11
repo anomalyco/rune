@@ -4,12 +4,11 @@
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 mod fresh_paint;
+mod traits;
 pub(in crate::runtime::paint) use fresh_paint::BakedRetainedFallback;
 #[cfg(test)]
 pub(in crate::runtime::paint) use fresh_paint::repack_fade_for_clip;
 
-use super::RetainedOpenArgs;
-use super::virtual_window::has_non_visible_rows_observer;
 use crate::present::{
     CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS, OpenRetainedCapture,
     PresentRect, intersect_instance_clip,
@@ -18,184 +17,62 @@ use crate::runtime::RuntimeCore;
 use crate::runtime::paint::pixel_snap;
 
 impl RuntimeCore {
-    /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
-    /// exclusion traits and pose-only-blocking descendants (observers, focused text inputs/carets,
-    /// and external anchored overlays/popovers targeting a node inside this subtree).
-    pub(super) fn detect_subtree_traits(
-        &self,
-        root_idx: usize,
-        args: RetainedOpenArgs,
-    ) -> (LayerTraits, bool) {
-        let mut traits = LayerTraits::SUPPORTED_2D;
-        let mut pose_blocked = self.has_anchored_overlay_in_subtree(root_idx);
-        if args.blur > 0.0 {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
+    /// Populates `overlay_occluders` topmost-first (fail-closed past 512), commits all captured
+    /// retained layers to the presenter, and composites the active `PresentedFrame` into
+    /// `self.instances` and live `.hit()` `self.hit.overlay_hits`.
+    pub(in crate::runtime::paint) fn finish_retained_paint(&mut self) {
+        if self.paint.present.is_none() || self.paint.is_snapshot() {
+            return;
         }
-        if args.has_rounded_clip || args.fade != [0.0; 4] {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-        }
-        if args.is_turned {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-        }
-        if args.in_cache || args.lifted {
-            traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-        }
-        let allowed_vlist_idx = match self.eligible_virtual_list_for_viewport(root_idx) {
-            Ok(Some((idx, _))) => Some(idx),
-            Ok(None) => None,
-            Err(()) => {
-                pose_blocked = true;
-                None
-            }
-        };
-        let mut seen_vlists = 0usize;
-        let app_ime = self.edit.app_ime_composing();
-        let n_nodes = self.tree.nodes.len();
-        for j in root_idx..n_nodes {
-            if j > root_idx && !self.is_descendant_of(j, root_idx) {
-                break;
-            }
-            let node = &self.tree.nodes[j];
-            if node.vis.has_surface() {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-            }
-            if node.vis.slant != 0.0 || crate::runtime::has_presented_3d(&self.scene, node) {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-            }
-            if node.vis.clip_radius.is_some()
-                || node.vis.clip_corners.is_some()
-                || !node.vis.cutouts.is_empty()
-                || node.scroll_edges.fade != 0.0
-                || node.vis.clip.is_some_and(|f| f != [0.0; 4])
-                || self
-                    .scene
-                    .presented(node.id)
-                    .is_some_and(|p| !p.mask.is_none() && p.mask.feather.0 != [0.0; 4])
-            {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-            }
-            if (j > root_idx && node.vis_flags.raise()) || (j == root_idx && node.vis_flags.cache())
-            {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-            }
-            if node.virtual_list() {
-                seen_vlists += 1;
-                if j == root_idx || allowed_vlist_idx != Some(j) || seen_vlists > 1 {
-                    pose_blocked = true;
-                }
-            }
-            if node.virtual_items() || node.vis_flags.cache() {
-                pose_blocked = true;
-            }
-            if allowed_vlist_idx.is_some()
-                && j > root_idx
-                && (node.scroll.is_some() || self.is_exiting(node.id))
-            {
-                pose_blocked = true;
-            }
-            if node.ime_cursor() && app_ime {
-                traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-            }
-            if node.ime_cursor() && self.kbd.focus.is(&node.path) {
-                pose_blocked = true;
-            }
-            if let Some(h) = node.handlers.get()
-                && (has_non_visible_rows_observer(h)
-                    || (allowed_vlist_idx != Some(j) && h.on_visible_rows.is_some()))
-            {
-                pose_blocked = true;
-            }
-            if let Some(vc) = node.vis.cold.get() {
-                if vc.backdrop_blur > 0.0 {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if vc.effect.is_some() || vc.web_image.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-                }
-                if vc.affine.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_projective_3d());
-                }
-                if vc.mask.is_some() || vc.shader.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_non_rectangular_clip());
-                }
-            }
-            if let Some(c) = node.cold.get() {
-                if c.native_view.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_external_surface());
-                }
-                if c.material.is_some() {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_backdrop_blur());
-                }
-                if j > root_idx && c.scroll_chrome.is_some() {
-                    pose_blocked = true;
-                }
-                if c.sticky.is_some()
-                    || (j > root_idx && (c.above.is_some() || c.retained_layer.is_some()))
-                    || node.is_portal_surface()
-                {
-                    traits = traits.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
-                }
-                if let Some(inp) = c.input.as_deref() {
-                    if inp.edit.preedit().is_some() {
-                        traits = traits.union(LayerTraits::SUPPORTED_2D.with_composing_ime());
-                    }
-                    if inp.edit.focused {
-                        pose_blocked = true;
-                    }
-                }
-            }
-        }
-        if allowed_vlist_idx.is_some() && seen_vlists != 1 {
-            pose_blocked = true;
-        }
-        (traits, pose_blocked)
-    }
+        self.populate_overlay_occluders();
+        self.certify_captured_scroll_chrome();
 
-    /// Returns `true` when any external `El::above` / `El::anchored` overlay or backdrop tracked
-    /// in `last_anchor_targets` depends on an anchor target or boundary inside `root_idx`'s subtree.
-    fn has_anchored_overlay_in_subtree(&self, root_idx: usize) -> bool {
-        if self.paint.last_anchor_targets.is_empty() && !self.tree.has_above {
-            return false;
-        }
-        let nodes = &self.tree.nodes;
-        let key_index = self.tree.key_index_for(nodes, self.commit.commit_gen());
-        let exiting = |idx: usize| self.subtree_exiting(idx);
-        let in_subtree = |idx: usize| idx == root_idx || self.is_descendant_of(idx, root_idx);
-        let overlay_hits = |ov: usize| -> bool {
-            let Some(a) = nodes[ov].above.as_ref() else {
-                return false;
-            };
-            if !a.backdrop
-                && let Some(j) =
-                    crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting)
-                && in_subtree(j)
-            {
-                return true;
-            }
-            if nodes[ov].above_boundary.is_some()
-                && let Some(b) =
-                    crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting)
-                && in_subtree(b)
-            {
-                return true;
-            }
-            false
+        let vp = PresentRect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+        let scale = self.env.scale;
+        let now_s = self.present_clock_s();
+        let track_marks = self.track_marks;
+        let Some(mut bridge) = self.paint.present.take() else {
+            return;
         };
-        for id in self.paint.last_anchor_targets.keys() {
-            if let Some(&ov) = self.tree.node_index.get(id)
-                && overlay_hits(ov)
-            {
-                return true;
+        let frame = bridge.commit_captures(vp, scale, now_s);
+        if bridge.contents.is_empty() {
+            bridge.clear_base_stream();
+        } else if let Some(mut frame) = frame {
+            self.sync_viewport_scroll_offsets_after_commit(&mut bridge, &mut frame, now_s);
+            bridge.save_base_and_composite(
+                &frame,
+                &mut self.instances,
+                &mut self.marks,
+                &mut self.hit.overlay_hits,
+                track_marks,
+                {
+                    #[cfg(feature = "media")]
+                    {
+                        self.surfaces.iter().map(|s| s.before_instance)
+                    }
+                    #[cfg(not(feature = "media"))]
+                    {
+                        std::iter::empty::<u32>()
+                    }
+                },
+                self.paint.element_shaders.iter().map(|e| e.layer_instance),
+                self.paint.layer_masks.iter().map(|m| m.layer_instance),
+            );
+            apply_composite_shifts(
+                &bridge,
+                &mut self.surfaces,
+                &mut self.paint.element_shaders,
+                &mut self.paint.layer_masks,
+            );
+            for ds in &mut self.paint.layer_drop_shadows {
+                ds.layer_instance = bridge.shifts.offset_for(ds.layer_instance);
             }
-        }
-        if let Some(indices) = self.tree.fresh_input_indices() {
-            for &ov in &indices.above_overlays {
-                if overlay_hits(ov) {
-                    return true;
-                }
+            for bf in &mut self.paint.backdrop_filters {
+                bf.instance = bridge.shifts.offset_for(bf.instance);
             }
+            self.paint.keep.cycles.apply_retained_shifts(&bridge.shifts);
         }
-        false
+        self.paint.present = Some(bridge);
     }
 
     /// Applies the layer's live fallback translation, scroll offset, outer rectangular clip, and
@@ -329,7 +206,10 @@ impl RuntimeCore {
                         || has_unshiftable_shape
                         || needs_retry_for_rigid)))
                 && let Some(bridge) = self.paint.present.as_deref_mut()
-                && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)
+                && !bridge
+                    .fallback_fresh_ids
+                    .iter()
+                    .any(|&(id, _)| id == cap.spec.id)
             {
                 bridge.fallback_fresh_ids.push((cap.spec.id, reason));
                 bridge.retry_fallback_build = true;
@@ -354,7 +234,8 @@ impl RuntimeCore {
                         .as_deref()
                         .and_then(|b| b.latest_frame())
                         .is_some_and(|f| f.layer(cap.spec.id).is_some_and(|l| l.has_active_motion));
-                    if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(cap.root_node) {
+                    if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(cap.root_node)
+                    {
                         self.paint.pixel_snap.seed_moving_rigid(cap.root_node, raw);
                     }
                     let moving = [
@@ -443,7 +324,9 @@ impl RuntimeCore {
             self.paint
                 .layer_drop_shadows
                 .retain(|ds| (ds.layer_instance as usize) < inst_start);
-            self.paint.backdrop_filters.retain(|bf| (bf.instance as usize) < inst_start);
+            self.paint
+                .backdrop_filters
+                .retain(|bf| (bf.instance as usize) < inst_start);
             self.paint
                 .materials
                 .truncate(cap.material_start.min(self.paint.materials.len()));
@@ -481,7 +364,10 @@ impl RuntimeCore {
                             outer_fade,
                             outer_fade_origin,
                         ) && let Some(bridge) = self.paint.present.as_deref_mut()
-                            && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)
+                            && !bridge
+                                .fallback_fresh_ids
+                                .iter()
+                                .any(|&(id, _)| id == cap.spec.id)
                         {
                             bridge.fallback_fresh_ids.push((cap.spec.id, reason));
                             bridge.retry_fallback_build = true;
@@ -569,7 +455,9 @@ impl RuntimeCore {
                     ds.shift_instances_from(inst_start as u32, 1);
                 }
                 for bf in &mut self.paint.backdrop_filters {
-                    if bf.instance as usize >= inst_start { bf.instance = bf.instance.saturating_add(1); }
+                    if bf.instance as usize >= inst_start {
+                        bf.instance = bf.instance.saturating_add(1);
+                    }
                 }
             }
             // Shift & re-clip all standard hit lists inside the fallback subtree.

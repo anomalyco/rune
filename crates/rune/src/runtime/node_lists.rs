@@ -42,13 +42,69 @@ impl NodeLists {
     }
 
     fn lists(&self) -> [&Vec<usize>; 13] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, hover_group_members } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret, hover_group_members]
+        let Self {
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            drawn_rect,
+            reveal_caret,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            hover_group_members,
+        } = self;
+        [
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            drawn_rect,
+            reveal_caret,
+            hover_group_members,
+        ]
     }
 
     fn lists_mut(&mut self) -> [&mut Vec<usize>; 13] {
-        let Self { scrolls, on_layout, on_screen_layout, on_drawn_layout, drawn_rect, reveal_caret, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, hover_group_members } = self;
-        [scrolls, on_layout, on_screen_layout, on_drawn_layout, on_visible, on_visible_rows, on_scroll_offset, at_bottom, live, scroll_snaps, drawn_rect, reveal_caret, hover_group_members]
+        let Self {
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            drawn_rect,
+            reveal_caret,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            hover_group_members,
+        } = self;
+        [
+            scrolls,
+            on_layout,
+            on_screen_layout,
+            on_drawn_layout,
+            on_visible,
+            on_visible_rows,
+            on_scroll_offset,
+            at_bottom,
+            live,
+            scroll_snaps,
+            drawn_rect,
+            reveal_caret,
+            hover_group_members,
+        ]
     }
 
     /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
@@ -59,7 +115,10 @@ impl NodeLists {
         if let Some(c) = n.cold.get() {
             if c.scroll.is_some() {
                 put(0, i);
-                if c.rare.get().and_then(|r| r.scroll_snap.as_deref()).is_some_and(|s| s.snap_type.is_active())
+                if c.rare
+                    .get()
+                    .and_then(|r| r.scroll_snap.as_deref())
+                    .is_some_and(|s| s.snap_type.is_active())
                     || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
                 {
                     put(9, i);
@@ -72,20 +131,38 @@ impl NodeLists {
         }
         let mut put_scroll_offset = false;
         if let Some(h) = n.handlers.get() {
-            if h.on_layout.is_some() { put(1, i); }
-            if h.on_screen_layout.is_some() { put(2, i); }
-            if h.on_drawn_layout.is_some() { put(3, i); }
-            if h.drawn_rect.is_some() { put(10, i); }
-            if h.reveal_caret.is_some() { put(11, i); }
-            if h.on_visible.is_some() || h.on_intersection.is_some() { put(4, i); }
+            if h.on_layout.is_some() {
+                put(1, i);
+            }
+            if h.on_screen_layout.is_some() {
+                put(2, i);
+            }
+            if h.on_drawn_layout.is_some() {
+                put(3, i);
+            }
+            if h.drawn_rect.is_some() {
+                put(10, i);
+            }
+            if h.reveal_caret.is_some() {
+                put(11, i);
+            }
+            if h.on_visible.is_some() || h.on_intersection.is_some() {
+                put(4, i);
+            }
             if h.on_visible_rows.is_some()
                 || h.on_fully_visible_rows.is_some()
                 || h.on_visible_rows_detail.is_some()
             {
                 put(5, i);
             }
-            if h.on_scroll_offset.is_some() { put(6, i); put_scroll_offset = true; }
-            if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() { put(7, i); }
+            if h.on_scroll_offset.is_some() {
+                put(6, i);
+                put_scroll_offset = true;
+            }
+            if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()
+            {
+                put(7, i);
+            }
         }
         if has_scroll_chrome && !put_scroll_offset {
             put(6, i);
@@ -127,7 +204,13 @@ impl NodeLists {
     /// Carries every sparse list's indices within `old_start..old_end` from `prev` into `self`,
     /// shifted to `new_start..new_start + (old_end - old_start)`.
     #[inline]
-    pub(in crate::runtime) fn carry_range(&mut self, prev: &Self, old_start: usize, old_end: usize, new_start: usize) {
+    pub(in crate::runtime) fn carry_range(
+        &mut self,
+        prev: &Self,
+        old_start: usize,
+        old_end: usize,
+        new_start: usize,
+    ) {
         for (src, dst) in prev.lists().into_iter().zip(self.lists_mut()) {
             if src.is_empty() {
                 continue;
@@ -162,7 +245,10 @@ impl NodeLists {
     }
 
     pub(in crate::runtime) fn estimated_bytes(&self) -> usize {
-        self.lists().into_iter().map(|v| v.capacity() * size_of::<usize>()).sum()
+        self.lists()
+            .into_iter()
+            .map(|v| v.capacity() * size_of::<usize>())
+            .sum()
     }
 
     fn fill(&mut self, nodes: &[Node]) {
@@ -221,13 +307,25 @@ impl types::TreeState {
     /// Returns the cached `NodeLists` in O(1) when they already match `self.nodes` as of `commit`.
     #[inline]
     pub(in crate::runtime) fn fresh_node_lists(&self, commit: u64) -> Option<&NodeLists> {
-        let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };
-        (self.lists.made == Some(made)).then_some(self.lists.lists.as_deref()).flatten()
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
+        (self.lists.made == Some(made))
+            .then_some(self.lists.lists.as_deref())
+            .flatten()
     }
 
     /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.
     pub(in crate::runtime) fn node_lists(&mut self, commit: u64) -> Rc<NodeLists> {
-        let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
         let kept = &mut self.lists;
         let fresh = kept.made == Some(made);
         let lists = kept.lists.get_or_insert_with(Rc::default);
@@ -239,15 +337,28 @@ impl types::TreeState {
             kept.made = Some(made);
         }
         #[cfg(test)]
-        assert!(lists.describe(&self.nodes), "the kept node lists are out of step with the nodes");
+        assert!(
+            lists.describe(&self.nodes),
+            "the kept node lists are out of step with the nodes"
+        );
         Rc::clone(lists)
     }
 
     /// Installs `NodeLists` for `self.nodes` as of `commit` from a pre-scanned `present` summary
     /// covering `0..present_len`, scanning only any exiting tail nodes in `present_len..nodes.len()`
     /// and stamping the cache so `node_lists(commit)` hits in O(1).
-    pub(in crate::runtime) fn install_node_lists(&mut self, commit: u64, present: &NodeLists, present_len: usize) {
-        let made = MadeFrom { commit, nodes_gen: self.nodes_gen(), len: self.nodes.len(), at: self.nodes.as_ptr() };
+    pub(in crate::runtime) fn install_node_lists(
+        &mut self,
+        commit: u64,
+        present: &NodeLists,
+        present_len: usize,
+    ) {
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.nodes.len(),
+            at: self.nodes.as_ptr(),
+        };
         let lists = self.lists.lists.get_or_insert_with(Rc::default);
         let tail = &self.nodes[present_len..];
         let populate = |out: &mut NodeLists| {
@@ -266,7 +377,10 @@ impl types::TreeState {
         }
         self.lists.made = Some(made);
         #[cfg(test)]
-        assert!(lists.describe(&self.nodes), "the incrementally installed node lists are out of step with the nodes");
+        assert!(
+            lists.describe(&self.nodes),
+            "the incrementally installed node lists are out of step with the nodes"
+        );
     }
 
     /// The first node at `path` that `keep` takes, as a scan from the first node finds it, but
@@ -274,15 +388,30 @@ impl types::TreeState {
     /// doesn't hold has no node: every node's id comes from it, and it forgets a path only once
     /// no node has its id. An index that misses (mid-commit, when it already describes the next
     /// tree) falls back to the scan.
-    pub(in crate::runtime) fn find_path(&self, path: &str, keep: impl Fn(usize) -> bool) -> Option<usize> {
-        let scan = || self.nodes.iter().enumerate().position(|(i, n)| n.path == path && keep(i));
+    pub(in crate::runtime) fn find_path(
+        &self,
+        path: &str,
+        keep: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let scan = || {
+            self.nodes
+                .iter()
+                .enumerate()
+                .position(|(i, n)| n.path == path && keep(i))
+        };
         let found = self.path_ids.get(path).and_then(|id| {
-            self.node_index.get(id).copied()
+            self.node_index
+                .get(id)
+                .copied()
                 .filter(|&i| self.nodes.get(i).is_some_and(|n| n.path == path) && keep(i))
                 .or_else(scan)
         });
         #[cfg(test)]
-        assert_eq!(found, scan(), "finding {path:?} through its id differs from a scan");
+        assert_eq!(
+            found,
+            scan(),
+            "finding {path:?} through its id differs from a scan"
+        );
         found
     }
 }

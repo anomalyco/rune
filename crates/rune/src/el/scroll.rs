@@ -377,6 +377,35 @@ impl El {
         self
     }
 
+    /// On a scroll viewport, called with whether its vertical scroll offset stands strictly below
+    /// `threshold` points from the top (`offset_y < threshold.max(0.0)`): once after its first
+    /// layout, then only when that boolean changes, never per frame.
+    pub fn on_near_top<S: 'static>(
+        self,
+        threshold: f32,
+        f: impl Fn(&mut S, bool) + 'static,
+    ) -> Self {
+        self.on_near_top_if(threshold, move |s, near| {
+            f(s, near);
+            true
+        })
+    }
+
+    /// Like [`Self::on_near_top`], but the callback returns whether its report changed the view.
+    /// Returning `false` triggers zero view rebuilds (including on the initial report after mount).
+    /// Negative and `NaN` thresholds clamp to `0.0`.
+    pub fn on_near_top_if<S: 'static>(
+        mut self,
+        threshold: f32,
+        f: impl Fn(&mut S, bool) -> bool + 'static,
+    ) -> Self {
+        self.handlers.on_near_top = Some((
+            threshold.max(0.0),
+            Rc::new(move |s, near| f(downcast::<S>(s), near)),
+        ));
+        self
+    }
+
     /// On a scroll viewport, fade its top and bottom edges over `width` points (16–32 reads well),
     /// each only while content is hidden under it: the fade's strength is the hidden extent / 15
     /// points, so a viewport at its top (or bottom, or stuck to it) shows that edge hard. Replaces
@@ -649,7 +678,11 @@ impl ScrollEdges {
     /// Configured [`OverscrollBehavior`] on `horizontal` (`true` = X, `false` = Y).
     #[inline]
     pub(crate) const fn overscroll(&self, horizontal: bool) -> OverscrollBehavior {
-        if horizontal { self.overscroll_x } else { self.overscroll_y }
+        if horizontal {
+            self.overscroll_x
+        } else {
+            self.overscroll_y
+        }
     }
 }
 
@@ -704,15 +737,17 @@ pub struct VisibleRows {
 impl Default for VisibleRows {
     #[inline]
     fn default() -> Self {
-        Self { overlapping: 0..0, fully_visible: 0..0 }
+        Self {
+            overlapping: 0..0,
+            fully_visible: 0..0,
+        }
     }
 }
 
 pub(crate) type AtBottomFn = Rc<dyn Fn(crate::states::States<'_>, bool) -> bool>;
 pub(crate) type VisibleRowsFn =
     Rc<dyn Fn(crate::states::States<'_>, std::ops::Range<usize>) -> bool>;
-pub(crate) type VisibleRowsDetailFn =
-    Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
+pub(crate) type VisibleRowsDetailFn = Rc<dyn Fn(crate::states::States<'_>, VisibleRows) -> bool>;
 
 #[cfg(test)]
 #[path = "scroll_tests.rs"]

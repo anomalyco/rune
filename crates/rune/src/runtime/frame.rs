@@ -102,6 +102,7 @@ impl RuntimeCore {
                         | Action::GrowthSettled(..)
                         | Action::AnimComplete { .. }
                         | Action::FarFromBottom(..)
+                        | Action::NearTop(..)
                 )
             })
     }
@@ -236,6 +237,7 @@ impl RuntimeCore {
                         | Action::AtBottom(..)
                         | Action::ScrollSnap(..)
                         | Action::FarFromBottom(..)
+                        | Action::NearTop(..)
                         | Action::SelectionChange(..)
                         | Action::AnimComplete { .. }
                 ) || (!q.input && matches!(q.action, Action::Hover(..)))

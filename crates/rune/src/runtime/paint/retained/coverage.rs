@@ -234,7 +234,12 @@ impl RuntimeCore {
         };
         self.paint.keep.cycles.begin_retained_capture();
         if open_child_clip && let Some(mut inh) = self.paint.inh_scratch.get(node_index).copied() {
-            self.paint.set_inh_clips(&mut inh, crate::runtime::paint::inh::CLIP_DEFAULT, NO_CLIP, NO_CLIP);
+            self.paint.set_inh_clips(
+                &mut inh,
+                crate::runtime::paint::inh::CLIP_DEFAULT,
+                NO_CLIP,
+                NO_CLIP,
+            );
             self.paint.inh_scratch[node_index] = inh;
         }
     }
@@ -261,7 +266,7 @@ impl RuntimeCore {
             if matches!(inst.kind(), Some(Kind::LayerEnd)) {
                 continue;
             }
-            if inst.fade != [0; 4] {
+            if !cap.children_active && inst.fade != [0; 4] {
                 clip_provenance = ClipProvenance::AmbiguousOuterClip;
             }
             let x0 = inst.rect[0] / s - cap.base_bounds.x + base_scroll_offset.x;

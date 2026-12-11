@@ -61,7 +61,7 @@ impl PresentBridge {
                 f64::from(sample.scroll_offset.x),
                 f64::from(sample.scroll_offset.y),
                 vp_size,
-            ) || !cert.admits_scroll_offset(
+            ) || !cert.admits_visual_scroll_offset(
                 f64::from(sample.snapped_scroll_offset.x),
                 f64::from(sample.snapped_scroll_offset.y),
                 vp_size,
