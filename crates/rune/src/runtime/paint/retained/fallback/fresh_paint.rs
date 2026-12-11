@@ -30,7 +30,7 @@ impl RuntimeCore {
                 break;
             }
             let node = &self.tree.nodes[j];
-            if node.vis.surface.is_some()
+            if node.vis.has_surface()
                 || node.vis.slant != 0.0
                 || node.vis.clip_radius.is_some()
                 || node.vis.clip_corners.is_some()

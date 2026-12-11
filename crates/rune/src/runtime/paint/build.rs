@@ -767,7 +767,7 @@ impl RuntimeCore {
             });
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
         }
-        if !retry && self.tree.has_retained_layer {
+        if !retry && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer {
             self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
             self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
             if self.take_retained_fallback_retry(&mut layers) { retry = true; continue; }
