@@ -424,6 +424,12 @@ impl Glides {
         }
     }
 
+    /// Whether `id` currently owns an active per-node pixel-snap glide in `self.glides`.
+    #[inline]
+    pub(in crate::runtime) fn node_gliding(&self, id: NodeId) -> bool {
+        self.gliding & glide_bit(id) != 0 && self.glides.contains_key(&id)
+    }
+
     /// Hashes every field of `layer`'s [`LayerSnap`] into `h` for `PaintKeep`'s inherited key.
     #[inline]
     pub(in crate::runtime) fn hash_layer_snap(&self, layer: u32, h: &mut impl std::hash::Hasher) {

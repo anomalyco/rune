@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, col, el, oklch, row, text};
+use crate::{Color, Cx, El, Env, GROWTH, GrowthSpec, Live, Runtime, ScrollSpec, StreamEdge, col, edge, el, oklch, row, text};
 
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
@@ -455,4 +455,309 @@ fn nested_scaled_layers_sibling_layers_scroll_and_rotate_exclusion() {
     fresh.frame(dt);
     assert!(!rt.core().paint.keep.recs[idx_of(&rt, "nested-child")].keep, "outer scale change must invalidate nested children");
     assert_parity(&rt, &fresh, "outer scale changed");
+}
+
+#[test]
+fn settled_scaled_growth_card_updates_border_as_growth_bottom_moves() {
+    // Unit check: `inh_keys` must distinguish `None` vs distinct finite `growth_bottom` values
+    // (both `full` and `inh_base`) so a moving growth clamp never reuses stale border paint.
+    let inh = Inh::default();
+    let k_none = inh_keys(&inh, &InhCold::DEFAULT, true);
+    let mut a = InhCold::DEFAULT;
+    a.growth_bottom = Some(128.0);
+    let mut b = InhCold::DEFAULT;
+    b.growth_bottom = Some(160.0);
+    let ka = inh_keys(&inh, &a, false);
+    let kb = inh_keys(&inh, &b, false);
+    assert_ne!(k_none.0, ka.0);
+    assert_ne!(k_none.1, ka.1);
+    assert_ne!(ka.0, kb.0);
+    assert_ne!(ka.1, kb.1);
+
+    struct State {
+        tick: u32,
+        tail_h: f32,
+        streaming: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spec = GrowthSpec {
+            spring: GROWTH,
+            edge: StreamEdge { mask_max: 0.0, ..edge::FEATHER },
+        };
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("ticker").size(20.0, 8.0).fill(oklch(0.6, 0.1, (s.tick * 13 % 360) as f32)))
+            .child(
+                col()
+                    .key("scaled-growth-wrap")
+                    .absolute(16.0, 20.0)
+                    .size(220.0, 160.0)
+                    .origin(0.0, 0.0)
+                    .scale(0.8)
+                    .scale_motion(rune_motion::Curve::Instant)
+                    .child(el().key("steady-sibling").size(40.0, 12.0).fill(Color::WHITE))
+                    .child(
+                        col()
+                            .key("clip-box")
+                            .size(200.0, 90.0)
+                            .clip_soft(0.0)
+                            .child(
+                                col()
+                                    .key("growth-stack")
+                                    .w_full()
+                                    .growth(spec)
+                                    .child(
+                                        col()
+                                            .key("grow-row")
+                                            .w_full()
+                                            .streaming(s.streaming)
+                                            .child(
+                                                el().key("growth-card")
+                                                    .w_full()
+                                                    .h(100.0)
+                                                    .radius(8.0)
+                                                    .border(1.0, Color::WHITE)
+                                                    .fill(oklch(0.3, 0.02, 240.0))
+                                                    .growth_card(50.0, 20.0),
+                                            )
+                                            .child(el().key("grow-tail").w_full().h(s.tail_h)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    let make = || {
+        let mut rt = Runtime::new(
+            State { tick: 0, tail_h: 0.0, streaming: true },
+            view,
+            (320.0, 240.0),
+            Env::new(false, 2.0),
+        );
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(true);
+        rt
+    };
+    let mut rt = make();
+    let mut fresh = make();
+    rt.frame(0.0);
+    fresh.frame(0.0);
+
+    for f in 0..2 {
+        rt.update(|s, _| s.tick += 1);
+        fresh.update(|s, _| s.tick += 1);
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(dt);
+        fresh.frame(dt);
+        assert_parity(&rt, &fresh, &format!("growth-card initial settled f={f}"));
+    }
+    let card_idx = idx_of(&rt, "growth-card");
+    let full_h = rt.core().paint.drawn[card_idx][3];
+    assert!(rt.core().paint.keep.recs[card_idx].keep);
+
+    // Grow the streaming row below `clip-box`'s bottom so `clip` and `fade` stay constant
+    // while `growth_bottom` moves upward across frames and updates the clamped card border.
+    let mut min_clamped_h = f32::INFINITY;
+    let mut max_clamped_h = 0.0_f32;
+    let mut clamped_steps = 0_u32;
+    for f in 0..70 {
+        let start_grow = f == 0;
+        rt.update(move |s, _| {
+            s.tick += 1;
+            if start_grow {
+                s.tail_h = 60.0;
+            }
+        });
+        fresh.update(move |s, _| {
+            s.tick += 1;
+            if start_grow {
+                s.tail_h = 60.0;
+            }
+        });
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(dt);
+        fresh.frame(dt);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "growth-card climbing f={f}: strict keep mismatch");
+        assert_parity(&rt, &fresh, &format!("growth-card climbing f={f}"));
+
+        let row_idx = idx_of(&rt, "grow-row");
+        let card_idx = idx_of(&rt, "growth-card");
+        let gb = rt.core().paint.inh_cold_of(&rt.core().paint.inh_scratch[row_idx]).growth_bottom;
+        let h = rt.core().paint.drawn[card_idx][3];
+        if gb.is_some() && h < full_h - 1.0 {
+            min_clamped_h = min_clamped_h.min(h);
+            max_clamped_h = max_clamped_h.max(h);
+            clamped_steps += 1;
+        }
+        assert!(rt.core().paint.keep.recs[idx_of(&rt, "steady-sibling")].keep);
+    }
+    assert!(
+        clamped_steps >= 4 && max_clamped_h - min_clamped_h > 10.0,
+        "expected growth_card border to clamp and climb with growth_bottom (steps={clamped_steps}, range={min_clamped_h}..{max_clamped_h}, full={full_h})",
+    );
+
+    // Finish streaming and settle: `growth_bottom` clears and the card returns to full height.
+    for f in 0..40 {
+        let stop = f == 0;
+        rt.update(move |s, _| {
+            s.tick += 1;
+            if stop {
+                s.streaming = false;
+            }
+        });
+        fresh.update(move |s, _| {
+            s.tick += 1;
+            if stop {
+                s.streaming = false;
+            }
+        });
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(dt);
+        fresh.frame(dt);
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+        assert_parity(&rt, &fresh, &format!("growth-card settle f={f}"));
+    }
+    let card_idx = idx_of(&rt, "growth-card");
+    assert!((rt.core().paint.drawn[card_idx][3] - full_h).abs() < 0.5);
+    assert!(rt.core().paint.keep.recs[card_idx].keep);
+}
+
+#[test]
+fn settled_scaled_motion_snaps_press_offset_glide_never_keeps_stale_glide() {
+    struct State {
+        tick: u32,
+        presses: u32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col()
+            .w_full()
+            .h_full()
+            .child(el().key("ticker").size(20.0, 8.0).fill(oklch(0.6, 0.1, (s.tick * 17 % 360) as f32)))
+            .child(
+                col()
+                    .key("scaled-press-wrap")
+                    .absolute(16.0, 20.0)
+                    .size(220.0, 140.0)
+                    .origin(0.0, 0.0)
+                    .scale(0.84)
+                    .scale_motion(rune_motion::Curve::Instant)
+                    .gap(8.0)
+                    .child(
+                        col()
+                            .key("press-btn")
+                            .size(120.0, 44.0)
+                            .motion_snaps()
+                            .press_offset(1.5, 6.0)
+                            .press_motion(rune_motion::Curve::linear(0.2), rune_motion::Curve::linear(0.2))
+                            .fill(oklch(0.95, 0.01, 90.0))
+                            .on_press(|s: &mut State| s.presses += 1)
+                            .child(el().key("press-child").size(48.0, 16.0).fill(Color::WHITE))
+                            .child(text("Tap").key("press-lbl").color(Color::BLACK)),
+                    )
+                    .child(el().key("steady-peer").size(40.0, 16.0).fill(Color::WHITE)),
+            )
+    }
+
+    let dt = 1.0 / 60.0;
+    let make = || {
+        let mut rt = Runtime::new(State { tick: 0, presses: 0 }, view, (320.0, 240.0), Env::new(false, 2.0));
+        rt.set_paint_keep_strict(true);
+        rt.set_paint_keep_copies(true);
+        rt
+    };
+    let mut rt = make();
+    let mut fresh = make();
+    rt.frame(0.0);
+    fresh.frame(0.0);
+
+    for f in 0..2 {
+        rt.update(|s, _| s.tick += 1);
+        fresh.update(|s, _| s.tick += 1);
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(dt);
+        fresh.frame(dt);
+        assert_parity(&rt, &fresh, &format!("press-offset initial settled f={f}"));
+    }
+    let btn_idx = idx_of(&rt, "press-btn");
+    let child_idx = idx_of(&rt, "press-child");
+    let peer_idx = idx_of(&rt, "steady-peer");
+    assert!(rt.core().paint.keep.recs[btn_idx].keep);
+    assert!(rt.core().paint.keep.recs[child_idx].keep);
+    assert!(rt.core().paint.keep.recs[peer_idx].keep);
+
+    let btn_rect = rt.core().paint.drawn[btn_idx];
+    let (px, py) = (btn_rect[0] + btn_rect[2] * 0.5, btn_rect[1] + btn_rect[3] * 0.5);
+
+    // Press down: `.motion_snaps()` clears `pos_gliding`, yet `press_offset` still builds
+    // offset motion and glides inside the settled scaled layer. Include `dt == 0.0` mid-glide
+    // ticker frames so a stale keep-copy would otherwise skip `pixel_snap.snapped` and diverge.
+    rt.pointer_move(px, py);
+    rt.pointer_down(px, py);
+    fresh.pointer_move(px, py);
+    fresh.pointer_down(px, py);
+
+    let mut saw_down_glide = false;
+    for step in 0..20 {
+        let step_dt = if step == 0 || step == 4 { 0.0 } else { dt };
+        rt.update(|s, _| s.tick += 1);
+        fresh.update(|s, _| s.tick += 1);
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(step_dt);
+        fresh.frame(step_dt);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "press-down step={step}: strict keep mismatch");
+        assert_parity(&rt, &fresh, &format!("press-down step={step}"));
+
+        let btn_idx = idx_of(&rt, "press-btn");
+        let child_idx = idx_of(&rt, "press-child");
+        let peer_idx = idx_of(&rt, "steady-peer");
+        let child_id = rt.core().tree.nodes[child_idx].id;
+        if rt.core().paint.pixel_snap.node_gliding(child_id) {
+            assert!(!rt.core().paint.keep.recs[btn_idx].keep, "press-down step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.recs[child_idx].keep, "press-down step={step}: gliding child must not keep");
+            assert!(rt.core().paint.keep.recs[peer_idx].keep, "press-down step={step}: steady sibling must keep");
+            saw_down_glide = true;
+        }
+    }
+    assert!(saw_down_glide, "expected active press_offset glide under motion_snaps inside scaled layer");
+    let btn_idx = idx_of(&rt, "press-btn");
+    let child_idx = idx_of(&rt, "press-child");
+    let child_id = rt.core().tree.nodes[child_idx].id;
+    assert!(!rt.core().paint.pixel_snap.node_gliding(child_id));
+    assert!(rt.core().paint.keep.recs[btn_idx].keep);
+    assert!(rt.core().paint.keep.recs[child_idx].keep);
+
+    // Release and verify the return glide also stays unkept while gliding and resumes keeping at rest.
+    rt.pointer_up(px, py);
+    fresh.pointer_up(px, py);
+    let mut saw_up_glide = false;
+    for step in 0..20 {
+        let step_dt = if step == 0 || step == 4 { 0.0 } else { dt };
+        rt.update(|s, _| s.tick += 1);
+        fresh.update(|s, _| s.tick += 1);
+        fresh.core_mut().paint.keep.off_once = true;
+        rt.frame(step_dt);
+        fresh.frame(step_dt);
+        assert_eq!(rt.paint_keep_mismatches(), 0, "press-up step={step}: strict keep mismatch");
+        assert_parity(&rt, &fresh, &format!("press-up step={step}"));
+
+        let btn_idx = idx_of(&rt, "press-btn");
+        let child_idx = idx_of(&rt, "press-child");
+        let child_id = rt.core().tree.nodes[child_idx].id;
+        if rt.core().paint.pixel_snap.node_gliding(child_id) {
+            assert!(!rt.core().paint.keep.recs[btn_idx].keep, "press-up step={step}: gliding button must not keep");
+            assert!(!rt.core().paint.keep.recs[child_idx].keep, "press-up step={step}: gliding child must not keep");
+            saw_up_glide = true;
+        }
+    }
+    assert!(saw_up_glide, "expected active press_offset release glide under motion_snaps inside scaled layer");
+    assert_eq!(rt.state.presses, 1);
+    let btn_idx = idx_of(&rt, "press-btn");
+    let child_idx = idx_of(&rt, "press-child");
+    assert!(!rt.core().paint.pixel_snap.node_gliding(rt.core().tree.nodes[child_idx].id));
+    assert!(rt.core().paint.keep.recs[btn_idx].keep);
+    assert!(rt.core().paint.keep.recs[child_idx].keep);
 }

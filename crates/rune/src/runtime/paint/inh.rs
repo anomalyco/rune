@@ -495,6 +495,11 @@ pub(in crate::runtime) fn inh_keys(p: &Inh, c: &InhCold, is_default_cold: bool) 
             Some(sp) => { h.write_u8(1); sp.hash_bits(&mut h); }
             None => h.write_u8(0),
         }
+        match c.growth_bottom {
+            Some(gb) if gb.is_finite() => { h.write_u8(1); hash_f32s(&mut h, &[gb]); }
+            Some(gb) => { h.write_u8(2); hash_f32s(&mut h, &[gb]); }
+            None => h.write_u8(0),
+        }
     }
     let base = h.finish();
     let full = keep::inh_key_from_base(base, [p.dx, p.dy, p.rigid[0], p.rigid[1]], [c.scroll_dy_err, c.scroll_rigid_err], c.group_rect, p.clip, p.paint_clip, c.fade_origin, c.paint_fade_origin);

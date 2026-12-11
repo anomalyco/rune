@@ -397,10 +397,14 @@ impl RuntimeCore {
                 // `unturned_drawn`. Inside a scaled layer that has come to rest on the grid
                 // (`to == 1.0`, no fading rest correction, `ScaleMotion::Still`, no active glide), a
                 // box snaps purely from its own rect and layer state, so it can be kept and copied in
-                // place while that layer holds steady (`keep_or_paint`).
+                // place while that layer holds steady (`keep_or_paint`). Guard `press_off_by` and
+                // `pixel_snap.node_gliding` alongside `pos_gliding` because `.motion_snaps()` clears
+                // `pos_gliding` while `build.rs` still feeds offset motion into `pixel_snap.snapped`.
                 let snap_kept = snap_layer == 0
                     || (scale_motion == ScaleMotion::Still
                         && !pos_gliding
+                        && press_off_by == [0.0; 2]
+                        && !self.paint.pixel_snap.node_gliding(self.tree.nodes[i].id)
                         && pcold.snap_parent.is_none_or(|sp| !sp.left_moving())
                         && self.paint.pixel_snap.layer_settled(snap_layer));
                 self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
