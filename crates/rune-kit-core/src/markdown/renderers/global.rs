@@ -19,6 +19,7 @@ struct GlobalRenderers {
     fences: HashMap<String, SharedFenceRenderer>,
     placeholders: HashMap<String, SharedFenceRenderer>,
     lang_generations: HashMap<String, u64>,
+    generation: u64,
 }
 
 impl GlobalRenderers {
@@ -30,8 +31,21 @@ impl GlobalRenderers {
             + self.placeholders.len()
     }
 
-    fn bump_lang(&mut self, key: &str, gen_value: u64) {
-        self.lang_generations.insert(key.to_owned(), gen_value);
+    /// Publishes an already-applied registry update while the write lock is still held:
+    /// records `lang_generations` and `ACTIVE_COUNT` first, then publishes `DIAGRAM_GENERATION`
+    /// (when applicable) and `GENERATION` with `Ordering::Release`, so no concurrent reader can
+    /// observe a bumped generation while the previous hook is still visible.
+    fn publish(&mut self, langs: &[&str], diagram: bool) {
+        self.generation = self.generation.wrapping_add(1);
+        let gen_value = self.generation;
+        for &lang in langs {
+            self.lang_generations.insert(lang.to_owned(), gen_value);
+        }
+        ACTIVE_COUNT.store(self.active_len(), Ordering::Release);
+        if diagram {
+            DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
+        }
+        GENERATION.store(gen_value, Ordering::Release);
     }
 }
 
@@ -87,10 +101,6 @@ impl RendererClient {
     }
 }
 
-fn next_generation() -> u64 {
-    GENERATION.fetch_add(1, Ordering::AcqRel) + 1
-}
-
 fn wake_clients() {
     let clients: Vec<Arc<ClientState>> = CLIENTS
         .lock()
@@ -140,31 +150,26 @@ pub fn install_fence(
     renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + Send + Sync + 'static,
 ) {
     let key = lang.into().to_ascii_lowercase();
-    let gen_value = next_generation();
-    if key == "mermaid" {
-        DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
+    let is_diagram = key == "mermaid";
+    let updated = global().write().ok().is_some_and(|mut guard| {
+        guard.fences.insert(key.clone(), Arc::new(renderer));
+        guard.publish(&[key.as_str()], is_diagram);
+        true
+    });
+    if updated {
+        wake_clients();
     }
-    if let Ok(mut guard) = global().write() {
-        guard.bump_lang(&key, gen_value);
-        guard.fences.insert(key, Arc::new(renderer));
-        ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
-    }
-    wake_clients();
 }
 
 /// Removes the process-wide runtime fence renderer for `lang`, returning `true` if one was
 /// installed.
 pub fn uninstall_fence(lang: &str) -> bool {
     let key = lang.to_ascii_lowercase();
+    let is_diagram = key == "mermaid";
     let removed = global().write().ok().is_some_and(|mut guard| {
         let had = guard.fences.remove(&key).is_some();
         if had {
-            let gen_value = next_generation();
-            if key == "mermaid" {
-                DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
-            }
-            guard.bump_lang(&key, gen_value);
-            ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+            guard.publish(&[key.as_str()], is_diagram);
         }
         had
     });
@@ -181,30 +186,25 @@ pub fn install_fence_placeholder(
     placeholder: impl Fn(&str, &FenceContext<'_>) -> Option<El> + Send + Sync + 'static,
 ) {
     let key = lang.into().to_ascii_lowercase();
-    let gen_value = next_generation();
-    if key == "mermaid" {
-        DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
+    let is_diagram = key == "mermaid";
+    let updated = global().write().ok().is_some_and(|mut guard| {
+        guard.placeholders.insert(key.clone(), Arc::new(placeholder));
+        guard.publish(&[key.as_str()], is_diagram);
+        true
+    });
+    if updated {
+        wake_clients();
     }
-    if let Ok(mut guard) = global().write() {
-        guard.bump_lang(&key, gen_value);
-        guard.placeholders.insert(key, Arc::new(placeholder));
-        ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
-    }
-    wake_clients();
 }
 
 /// Removes the process-wide placeholder for `lang`, returning `true` if one was installed.
 pub fn uninstall_fence_placeholder(lang: &str) -> bool {
     let key = lang.to_ascii_lowercase();
+    let is_diagram = key == "mermaid";
     let removed = global().write().ok().is_some_and(|mut guard| {
         let had = guard.placeholders.remove(&key).is_some();
         if had {
-            let gen_value = next_generation();
-            if key == "mermaid" {
-                DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
-            }
-            guard.bump_lang(&key, gen_value);
-            ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+            guard.publish(&[key.as_str()], is_diagram);
         }
         had
     });
@@ -219,14 +219,14 @@ pub fn uninstall_fence_placeholder(lang: &str) -> bool {
 pub fn install_diagram_renderer(
     renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + Send + Sync + 'static,
 ) {
-    let gen_value = next_generation();
-    DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
-    if let Ok(mut guard) = global().write() {
-        guard.bump_lang("mermaid", gen_value);
+    let updated = global().write().ok().is_some_and(|mut guard| {
         guard.diagram = Some(Arc::new(renderer));
-        ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+        guard.publish(&["mermaid"], true);
+        true
+    });
+    if updated {
+        wake_clients();
     }
-    wake_clients();
 }
 
 /// Removes the process-wide runtime diagram renderer, returning `true` if one was installed.
@@ -234,10 +234,7 @@ pub fn uninstall_diagram_renderer() -> bool {
     let removed = global().write().ok().is_some_and(|mut guard| {
         let had = guard.diagram.take().is_some();
         if had {
-            let gen_value = next_generation();
-            DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
-            guard.bump_lang("mermaid", gen_value);
-            ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+            guard.publish(&["mermaid"], true);
         }
         had
     });
@@ -253,14 +250,14 @@ pub fn uninstall_diagram_renderer() -> bool {
 pub fn install_math_renderer(
     renderer: impl Fn(&str, &FenceContext<'_>) -> Option<El> + Send + Sync + 'static,
 ) {
-    let gen_value = next_generation();
-    if let Ok(mut guard) = global().write() {
-        guard.bump_lang("math", gen_value);
-        guard.bump_lang("latex", gen_value);
+    let updated = global().write().ok().is_some_and(|mut guard| {
         guard.math = Some(Arc::new(renderer));
-        ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+        guard.publish(&["math", "latex"], false);
+        true
+    });
+    if updated {
+        wake_clients();
     }
-    wake_clients();
 }
 
 /// Removes the process-wide runtime display-math renderer, returning `true` if one was installed.
@@ -268,10 +265,7 @@ pub fn uninstall_math_renderer() -> bool {
     let removed = global().write().ok().is_some_and(|mut guard| {
         let had = guard.math.take().is_some();
         if had {
-            let gen_value = next_generation();
-            guard.bump_lang("math", gen_value);
-            guard.bump_lang("latex", gen_value);
-            ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+            guard.publish(&["math", "latex"], false);
         }
         had
     });
@@ -286,12 +280,14 @@ pub fn uninstall_math_renderer() -> bool {
 pub fn install_inline_math_renderer(
     renderer: impl Fn(&str, &InlineMathContext<'_>) -> Option<InlineImage> + Send + Sync + 'static,
 ) {
-    next_generation();
-    if let Ok(mut guard) = global().write() {
+    let updated = global().write().ok().is_some_and(|mut guard| {
         guard.inline_math = Some(Arc::new(renderer));
-        ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+        guard.publish(&[], false);
+        true
+    });
+    if updated {
+        wake_clients();
     }
-    wake_clients();
 }
 
 /// Removes the process-wide runtime inline-math renderer, returning `true` if one was installed.
@@ -299,8 +295,7 @@ pub fn uninstall_inline_math_renderer() -> bool {
     let removed = global().write().ok().is_some_and(|mut guard| {
         let had = guard.inline_math.take().is_some();
         if had {
-            next_generation();
-            ACTIVE_COUNT.store(guard.active_len(), Ordering::Release);
+            guard.publish(&[], false);
         }
         had
     });

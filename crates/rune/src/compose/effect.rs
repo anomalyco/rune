@@ -139,7 +139,7 @@ impl PaintFrame<'_> {
     /// Whether the active view environment is dark mode.
     #[inline]
     pub fn dark(&self) -> bool {
-        self.core.env.dark
+        self.core.env.system_dark
     }
 
     /// Current pointer position in logical view points, if inside the viewport.
@@ -321,7 +321,7 @@ impl PaintFrame<'_> {
     ) -> Result<Option<crate::native_surface::ImportedSurface>, String> {
         let imported = self.ui.surface_texture(self.device, self.queue, surface)?;
         if let Some(s) = &imported {
-            s.encode_wait(self.encoder);
+            let _ = s.encode_wait(self.encoder);
         }
         Ok(imported)
     }
