@@ -101,18 +101,16 @@ impl ExternalSelection {
 /// selection. Advances the external-selection generation and wakes the clipboard worker only if it
 /// is already running (never spawning a thread).
 #[doc(hidden)]
-pub fn notify_external_selection(has_offer: bool) {
+pub fn notify_external_selection(_has_offer: bool) {
     #[cfg(any(x11, test))]
     {
-        let _ = EXTERNAL_SELECTION.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            let next_gen = (cur >> 1).wrapping_add(1);
-            Some((next_gen << 1) | u64::from(has_offer))
-        });
+        EXTERNAL_SELECTION
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next_gen = (cur >> 1).wrapping_add(1);
+                Some((next_gen << 1) | u64::from(_has_offer))
+            })
+            .ok();
         super::native::send_if_running(super::Request::Wake);
-    }
-    #[cfg(not(any(x11, test)))]
-    {
-        let _ = has_offer;
     }
 }
 
@@ -195,7 +193,7 @@ impl DataControlBoard {
             })
             .ok()?;
         if ready_rx.recv_timeout(Duration::from_secs(2)).ok() != Some(true) {
-            let _ = join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
+            join_bounded(thread, &done_wait, THREAD_JOIN_BOUND);
             return None;
         }
         Some(Self {
@@ -241,11 +239,11 @@ impl DataControlBoard {
 
 impl Drop for DataControlBoard {
     fn drop(&mut self) {
-        let _ = self.send(Cmd::Shutdown);
+        self.send(Cmd::Shutdown);
         if let Some(worker) = &mut self.worker
             && let Some(thread) = worker.thread.take()
         {
-            let _ = join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
+            join_bounded(thread, &worker.done, THREAD_JOIN_BOUND);
         }
     }
 }

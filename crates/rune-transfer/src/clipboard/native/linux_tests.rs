@@ -279,10 +279,11 @@ impl MockEnv {
     }
 
     fn bump_external(&self, has_offer: bool) {
-        let _ = self.external_selection.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        let updated = self.external_selection.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
             let next_gen = (cur >> 1).wrapping_add(1);
             Some((next_gen << 1) | u64::from(has_offer))
         });
+        assert!(updated.is_ok());
     }
 
     fn slot(self: &Arc<Self>) -> WorkerSlot {

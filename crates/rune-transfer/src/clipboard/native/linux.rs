@@ -202,7 +202,7 @@ impl WrittenKind {
 /// `clear()` succeeds, a focused Wayland write supersedes it, a read observes foreign content, or
 /// a Wayland `wl_data_device.selection` event reports an external takeover or clear.
 #[cfg(any(x11, test))]
-struct ArboardOwnership {
+pub(super) struct ArboardOwnership {
     keys: RandomState,
     owns_selection: bool,
     written: Option<WrittenKind>,
