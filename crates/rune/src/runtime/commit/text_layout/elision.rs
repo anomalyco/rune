@@ -74,6 +74,26 @@ impl Elision {
     /// The drawn string's length for content `len` bytes long.
     pub(crate) fn drawn_len(self, len: usize) -> usize { self.drawn(len, true) }
 
+    /// Reconstructs the drawn string (`content[..head] + ellipsis + content[tail..]`) for `spec`.
+    pub(in crate::runtime) fn drawn_text(self, spec: &TextSpec, content: &str) -> String {
+        let ellipsis = if self.ellipsis_len == 0 {
+            ""
+        } else if self.ascii_ellipsis {
+            Self::ASCII_ELLIPSIS
+        } else if let Some(mt) = spec_middle_options(spec) {
+            mt.ellipsis_str()
+        } else {
+            Self::ELLIPSIS
+        };
+        let head = content.floor_char_boundary(self.head.min(content.len()));
+        let tail = content.ceil_char_boundary(self.tail.min(content.len())).max(head);
+        let mut out = String::with_capacity(head + ellipsis.len() + (content.len() - tail));
+        out.push_str(&content[..head]);
+        out.push_str(ellipsis);
+        out.push_str(&content[tail..]);
+        out
+    }
+
     /// `spans` moved onto the drawn string.
     pub(in crate::runtime) fn spans(self, spans: &[crate::text::Span]) -> Vec<crate::text::Span> {
         let mut out = Vec::with_capacity(spans.len());

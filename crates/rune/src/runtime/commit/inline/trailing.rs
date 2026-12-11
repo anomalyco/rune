@@ -1,5 +1,5 @@
 //! Measure trailing children and decide whether each fits on its text's last visible line.
-use super::{AvailableSpace, Flow, Ink, Layout, LayoutEngine, Node, Size, TextSpec, TextSystem, TrailingPlacement, types};
+use super::{AvailableSpace, Flow, Ink, Layout, LayoutEngine, Node, Size, TextFlow, TextSpec, TextSystem, TrailingPlacement, types};
 use crate::runtime::commit::text_layout::{self, clamped_height};
 
 fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content: Option<&str>) -> bool {
@@ -26,21 +26,13 @@ fn last_line_is_rtl(layout: &Layout<Ink>, line: &parley::Line<'_, Ink>, content:
     saw_run && all_rtl
 }
 
-/// Computes whether a trailing child of size `(child_w, child_h)` fits on the last visible line
-/// of `layout` with at least `gap` points between them, and its exact coordinates and resulting
-/// container dimensions in logical points.
-#[allow(clippy::too_many_arguments)]
-pub(in crate::runtime) fn trailing_layout(
+fn parley_last_line_metrics(
     layout: &Layout<Ink>,
     spec: &TextSpec,
     node_flow: Flow,
     content: Option<&str>,
-    gap: f32,
-    child_w: f32,
-    child_h: f32,
-    container_w: Option<f32>,
     scale: f32,
-) -> TrailingPlacement {
+) -> (f32, f32, f32, f32, bool) {
     let text_h = clamped_height(layout, spec, scale) / scale;
     let shown_lines = if spec.max_lines > 0 {
         layout.len().min(spec.max_lines as usize)
@@ -63,6 +55,70 @@ pub(in crate::runtime) fn trailing_layout(
             (top, bot, end_px / scale, rtl)
         }
         None => (0.0, text_h, 0.0, layout.is_rtl() || node_flow == Flow::Rtl),
+    };
+    (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl)
+}
+
+fn custom_last_line_metrics(
+    custom: &crate::text::CustomTextLayout,
+    spec: &TextSpec,
+    node_flow: Flow,
+    content: Option<&str>,
+    scale: f32,
+) -> (f32, f32, f32, f32, bool) {
+    let text_h = custom.clamped_height(
+        spec.max_lines as usize,
+        spec.style,
+        scale,
+        spec.exact_lines,
+        spec.cold.line_height_mode,
+    ) / scale;
+    let shown_lines = if spec.max_lines > 0 {
+        custom.measured.lines.len().min(spec.max_lines as usize)
+    } else {
+        custom.measured.lines.len()
+    };
+    let last_line = shown_lines.checked_sub(1).and_then(|idx| custom.measured.lines.get(idx));
+    let (last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match last_line {
+        Some(line) => {
+            let top = if line.top.is_finite() { line.top } else { 0.0 };
+            let h = if line.height.is_finite() { line.height.max(0.0) } else { 0.0 };
+            let bot = top + h;
+            let ink_w = if line.advance.is_finite() { line.advance.max(0.0) } else { 0.0 };
+            let rtl = node_flow == Flow::Rtl
+                || content
+                    .and_then(|text| text.get(line.bytes.clone()))
+                    .is_some_and(|slice| crate::Direction::of(slice) == Some(crate::Direction::Rtl));
+            (top, bot, ink_w, rtl)
+        }
+        None => (0.0, text_h, 0.0, node_flow == Flow::Rtl),
+    };
+    (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl)
+}
+
+/// Computes whether a trailing child of size `(child_w, child_h)` fits on the last visible line
+/// of `flow` with at least `gap` points between them, and its exact coordinates and resulting
+/// container dimensions in logical points.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn trailing_layout(
+    flow: TextFlow<'_>,
+    spec: &TextSpec,
+    node_flow: Flow,
+    content: Option<&str>,
+    gap: f32,
+    child_w: f32,
+    child_h: f32,
+    container_w: Option<f32>,
+    scale: f32,
+) -> TrailingPlacement {
+    let (text_h, last_line_top, last_line_bottom, last_line_w, last_line_rtl) = match flow {
+        TextFlow::Single(layout) => parley_last_line_metrics(layout, spec, node_flow, content, scale),
+        TextFlow::Columns(cols) => parley_last_line_metrics(&cols.layout, spec, node_flow, content, scale),
+        TextFlow::Custom(custom) => custom_last_line_metrics(custom, spec, node_flow, content, scale),
+        TextFlow::Paragraphs(_) => {
+            let text_h = text_layout::text_height(spec, flow, scale) / scale;
+            (text_h, 0.0, text_h, 0.0, flow.flow() == Flow::Rtl || node_flow == Flow::Rtl)
+        }
     };
 
     let slack = text_layout::FIT_SLACK / scale + 1e-3;

@@ -258,14 +258,15 @@ impl RuntimeCore {
             {
                 let comp_c = scale_color_alpha(color, o);
                 let pa = e.display_preedit_start();
+                let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
                     let thick = if clause.is_target() { 2.0 } else { 1.0 };
                     for (bb, _, line_idx) in flow.range_boxes_with_lines(pa + clause.range().start, pa + clause.range().end, false) {
                         let (lx0, lx1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                        let inset = if lx1 - lx0 > 4.0 * s { s } else { 0.0 };
+                        let inset = if !is_custom && lx1 - lx0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
                         let rect = [lx0 + inset, origin[1] + bb.y1 as f32 * tk - h, (lx1 - lx0 - 2.0 * inset).max(0.0), h];
-                        if rect[2] > 0.0 && comp_c.a > 0.0005 {
+                        if rect[2] > 0.0 && comp_c.a > 0.0005 && selection::visibility::rect_in_clip(rect, clip) {
                             rec.push(PaintCommand::Fill {
                                 element_index: Some(i),
                                 key: key.clone(),

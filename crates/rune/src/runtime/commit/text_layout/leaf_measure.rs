@@ -225,7 +225,7 @@ fn compute_layout_inner(
             }
             let mut lh = text_h;
             if let Some(trailing) = spec.cold.trailing_last_line
-                && let Some(single) = laid.single()
+                && matches!(l, TextFlow::Single(_) | TextFlow::Custom(_))
                 && let Some([child_w, child_h]) = inline::trailing_size(trailing_sizes, i)
             {
                 let cw = match avail.width {
@@ -234,7 +234,7 @@ fn compute_layout_inner(
                     AvailableSpace::MaxContent => None,
                 };
                 let tp = inline::trailing_layout(
-                    single,
+                    l,
                     spec,
                     nodes[i].flow(),
                     Some(spec.display_str(nodes[i].input.as_deref())),

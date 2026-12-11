@@ -138,6 +138,12 @@ pub struct ElementInfo {
     /// On the focused text field, unless secure: its selection's anchor and focus, UTF-8 bytes
     /// of its text (equal for a caret).
     pub edit_range: Option<[usize; 2]>,
+    /// On the focused text field, unless secure: active IME composition byte range `[start, end]`
+    /// inside the field's display text (`None` when not composing).
+    pub preedit_range: Option<[usize; 2]>,
+    /// Horizontal scroll offset in logical points of a focused single-line text field (`0.0`
+    /// when un-scrolled, blurred, secure, or not a single-line field).
+    pub single_line_scroll: f32,
     /// Dragging it starts an OS drag ([`El::drag_out`]).
     pub drag_out: bool,
     /// Its tooltip and accessibility help ([`El::help`]).
@@ -539,6 +545,12 @@ impl RuntimeCore {
                     live_intent,
                     caret: self.caret_rect(&self.tree.nodes, i),
                     edit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).map(|inp| [inp.edit.anchor, inp.edit.focus]),
+                    preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
+                        let (p, _) = inp.edit.preedit()?;
+                        let start = inp.edit.display_preedit_start();
+                        Some([start, start + p.len()])
+                    }),
+                    single_line_scroll: n.input.as_ref().filter(|inp| !secure && inp.single_line && inp.edit.focused && !inp.edit.is_secure()).map_or(0.0, |_| self.edit.single_line_scroll(&n.path)),
                     drag_out: n.handlers.drag_out.is_some(),
                     help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                     description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
@@ -575,7 +587,7 @@ impl RuntimeCore {
                 hover: 0.0, press: 0.0, moving: true, parent: None,
                 visible: [r.x.max(c[0]), r.y.max(c[1]), (r.edges()[2].min(c[2]) - r.x.max(c[0])).max(0.0),
                     (r.edges()[3].min(c[3]) - r.y.max(c[1])).max(0.0)],
-                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, drag_out: false,
+                revealing: true, in_growing_row: false, scrolling: false, scrolled: [0.0; 2], virtual_extent: false, live_intent: 0, caret: None, edit_range: None, preedit_range: None, single_line_scroll: 0.0, drag_out: false,
                 help: None, description: None, selected: None, level: None, expanded: None, item_selected: false, busy: false, stuck: 0.0, stuck_xy: [0.0; 2], material_fallback: false,
             });
         }

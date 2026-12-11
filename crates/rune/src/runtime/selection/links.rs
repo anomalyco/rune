@@ -736,6 +736,8 @@ impl RuntimeCore {
                     press: if pressed == Some(k) { 1.0 } else { 0.0 },
                     parent: Some(i),
                     caret: None,
+                    preedit_range: None,
+                    single_line_scroll: 0.0,
                     selected: None,
                     level: None,
                     expanded: None,
