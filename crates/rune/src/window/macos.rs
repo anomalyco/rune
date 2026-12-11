@@ -326,7 +326,7 @@ mod live {
             let Some(cpu) = l.native.mode.cpu() else { return RenderPrep::Abort };
             cpu.frames.set_scale(scale);
             let Cpu { frames, painter } = cpu;
-            let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: false, report_degraded_blocker: true };
+            let opts = CpuPaintOpts { size, has_comp, sync_resident_caches: true, report_degraded_blocker: true };
             match paint_cpu_frames(
                 frames, painter, rt, &host.frame_capture, opts, CpuFirst::macos_degraded_paint, |_, _, _| {},
             ) {
@@ -385,7 +385,7 @@ mod live {
         }
 
         fn painter_of(win: &mut Win) -> Option<&mut CpuPainter> {
-            win.native.mode.cpu().map(|cpu| &mut cpu.painter)
+            win.native.mode.cpu_painter_mut()
         }
 
         fn settle_flags(&self, host: &Host, state: &CpuFrameState, info: &StepInfo) -> (bool, bool) {

@@ -26,8 +26,10 @@ use super::{Canvas, Put};
 /// Buffers a window's frames turn over at most: the one on screen, the one the compositor is
 /// about to take, and one to paint.
 const SLOTS: usize = 3;
-/// Rectangles a buffer is known to be missing, past which it takes the whole newest frame.
-const MISSED: usize = 32;
+/// Rectangles a buffer is known to be missing, past which it takes the whole newest frame
+/// (matches `damage::MAX_RECTS` so partial-damage rotations stay inline with zero heap
+/// allocation).
+pub(super) const MISSED: usize = 8;
 /// The global of a compositor with explicit synchronization: with it, a driver's swap chain puts
 /// an object on the surface beside which no `wl_shm` buffer may be committed (`super`).
 const SYNCOBJ: &str = "wp_linux_drm_syncobj_manager_v1";
@@ -80,21 +82,81 @@ struct Slot {
     stale: Stale,
 }
 
+/// Fixed-capacity inline list of missed damage rectangles for a Wayland [`Slot`].
+#[derive(Clone, Copy, Eq)]
+pub(super) struct StaleRects {
+    rects: [[u32; 4]; MISSED],
+    len: u8,
+}
+
+impl StaleRects {
+    pub(super) const EMPTY: Self = Self {
+        rects: [[0; 4]; MISSED],
+        len: 0,
+    };
+
+    #[cfg(test)]
+    pub(super) fn from_slice(src: &[[u32; 4]]) -> Self {
+        let mut out = Self::EMPTY;
+        assert!(
+            out.try_extend_from_slice(src),
+            "exceeded inline StaleRects capacity ({MISSED})",
+        );
+        out
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[[u32; 4]] {
+        &self.rects[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(super) fn try_extend_from_slice(&mut self, src: &[[u32; 4]]) -> bool {
+        let cur = usize::from(self.len);
+        let Some(next) = cur.checked_add(src.len()) else {
+            return false;
+        };
+        if next > MISSED {
+            return false;
+        }
+        self.rects[cur..next].copy_from_slice(src);
+        self.len = next as u8;
+        true
+    }
+}
+
+impl PartialEq for StaleRects {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl std::fmt::Debug for StaleRects {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.as_slice().fmt(f)
+    }
+}
+
 /// What a buffer lacks of the newest frame.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Stale {
     /// These rectangles (none: it is the newest frame).
-    Rects(Vec<[u32; 4]>),
+    Rects(StaleRects),
     All,
 }
 
 /// How a picked slot comes to hold the newest frame before the next one paints over it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Fill {
     /// It holds it.
     Kept,
     /// These rectangles from slot `from`.
-    Rects { from: usize, rects: Vec<[u32; 4]> },
+    Rects { from: usize, rects: StaleRects },
     /// Everything from slot `from`.
     All { from: usize },
     /// No slot holds a frame: the painter paints every pixel.
@@ -115,7 +177,10 @@ impl Slots {
             }
             None => return None,
         };
-        let fill = match (std::mem::replace(&mut self.slots[at].stale, Stale::Rects(Vec::new())), self.latest) {
+        let fill = match (
+            std::mem::replace(&mut self.slots[at].stale, Stale::Rects(StaleRects::EMPTY)),
+            self.latest,
+        ) {
             (_, None) => Fill::Unknown,
             (_, Some(from)) if from == at => Fill::Kept,
             (Stale::Rects(rects), Some(_)) if rects.is_empty() => Fill::Kept,
@@ -133,10 +198,16 @@ impl Slots {
                 slot.busy = true;
                 continue;
             }
-            slot.stale = match (std::mem::replace(&mut slot.stale, Stale::All), put.present_rects()) {
-                (Stale::Rects(mut missed), Some(rects)) if missed.len() + rects.len() <= MISSED => {
-                    missed.extend_from_slice(rects);
-                    Stale::Rects(missed)
+            slot.stale = match (
+                std::mem::replace(&mut slot.stale, Stale::All),
+                put.present_rects(),
+            ) {
+                (Stale::Rects(mut missed), Some(rects)) => {
+                    if missed.try_extend_from_slice(rects) {
+                        Stale::Rects(missed)
+                    } else {
+                        Stale::All
+                    }
                 }
                 _ => Stale::All,
             };
@@ -301,7 +372,7 @@ impl Frames {
         };
         let kept = match &fill {
             Fill::Kept => true,
-            Fill::Rects { from, rects } => { rects.iter().for_each(|r| copy(*from, r)); true }
+            Fill::Rects { from, rects } => { rects.as_slice().iter().for_each(|r| copy(*from, r)); true }
             Fill::All { from } => { copy(*from, &[0, 0, pool.size.0, pool.size.1]); true }
             Fill::Unknown => false,
         };

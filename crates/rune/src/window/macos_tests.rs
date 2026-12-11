@@ -88,3 +88,11 @@ fn macos_cpu_only_never_probes_metal_device() {
     assert!(CpuFirst::Auto.macos_opens_on_cpu_lazy(Policy::Automatic, false, probe(false)));
     assert_eq!(probes.get(), 2);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_gpu_surface_mode_exposes_no_cpu_painter() {
+    let mut mode = super::SurfaceMode::Gpu;
+    assert!(!mode.cpu_draws());
+    assert!(mode.cpu_painter_mut().is_none());
+}
