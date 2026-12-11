@@ -38,6 +38,7 @@ mod present;
 mod readback;
 mod recovery;
 mod surface;
+pub mod wasm_worker;
 mod web_images;
 mod windows;
 pub(crate) use rune_text::segmenter;
@@ -45,6 +46,7 @@ pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub use islands::mount_island;
+pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 
 thread_local! {

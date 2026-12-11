@@ -19,6 +19,7 @@ pub(crate) mod pointer_telemetry;
 pub(crate) mod present;
 pub(crate) mod startup;
 pub(crate) mod viewport_keyboard;
+pub(crate) mod wasm_worker;
 
 #[allow(unused_imports)]
 pub(crate) use startup::{

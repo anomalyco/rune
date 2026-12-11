@@ -1,0 +1,443 @@
+//! Pure-Rust wire protocol, limit validation, and lifecycle state machine for
+//! `rune::web::WasmWorker`: a reusable browser Web Worker host for separately built `.wasm`
+//! modules.
+//!
+//! Kept under `platform/web_math` so every wire framing invariant, byte cap, monotonic request-ID
+//! check, stale-reply guard, deadline timeout, backoff, and teardown transition compiles and runs
+//! in native unit tests off `wasm32`.
+
+use std::fmt;
+
+mod state;
+#[allow(unused_imports)]
+pub(crate) use state::{
+    WorkerEffect, WorkerEvent, WorkerMachine, WorkerState, backoff_ms, drive_machine,
+};
+
+/// Four-byte wire framing magic (`RW01` = Rune Worker v1).
+pub const WIRE_MAGIC: [u8; 4] = *b"RW01";
+/// Wire protocol version understood by this host and its Worker script.
+pub const WIRE_VERSION: u8 = 1;
+/// Fixed little-endian header size in bytes:
+/// `[magic:4][version:1][kind:1][reserved:2][request_id:4][payload_len:4]`.
+pub const WIRE_HEADER_BYTES: usize = 16;
+
+/// WebAssembly binary magic prefix (`\0asm`).
+pub const WASM_MAGIC: [u8; 4] = *b"\0asm";
+/// Minimum valid WebAssembly binary size (`\0asm` magic + 4-byte version).
+pub const MIN_WASM_BYTES: usize = 8;
+
+/// Default maximum `.wasm` module size accepted by fetch or raw-bytes init (4 MiB).
+pub const DEFAULT_MAX_WASM_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum input payload bytes per request (64 KiB).
+pub const DEFAULT_MAX_INPUT_BYTES: usize = 64 * 1024;
+/// Default maximum output payload bytes per reply (1 MiB).
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 1024 * 1024;
+/// Default maximum requests buffered while a worker starts or executes.
+pub const DEFAULT_MAX_QUEUED: usize = 64;
+/// Default browser `fetch()` timeout for a remote `.wasm` module (30 s).
+pub const DEFAULT_FETCH_TIMEOUT_MS: u32 = 30_000;
+/// Default deadline for Worker startup and `WebAssembly.instantiate` (5 s).
+pub const DEFAULT_INIT_DEADLINE_MS: u32 = 5_000;
+/// Default per-request execution deadline before `worker.terminate()` (250 ms).
+pub const DEFAULT_REQUEST_DEADLINE_MS: u32 = 250;
+/// Default maximum crash-restart backoff wait (8 s).
+pub const DEFAULT_MAX_BACKOFF_MS: u32 = 8_000;
+
+const MAX_EXPORT_NAME_LEN: usize = 128;
+const MAX_MODULE_URL_LEN: usize = 4096;
+
+/// Wire message kind encoded in header byte 5.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum WireKind {
+    /// Host -> Worker request payload.
+    Request = 1,
+    /// Worker -> Host successful reply payload.
+    ReplyOk = 2,
+    /// Worker -> Host guest error reply.
+    ReplyErr = 3,
+}
+
+impl WireKind {
+    const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Request),
+            2 => Some(Self::ReplyOk),
+            3 => Some(Self::ReplyErr),
+            _ => None,
+        }
+    }
+}
+
+/// A validated binary wire frame exchanged between the host and the Web Worker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WireFrame {
+    pub kind: WireKind,
+    pub request_id: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Errors produced when encoding or validating a binary `RW01` wire frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WireError {
+    TooShort,
+    BadMagic,
+    UnsupportedVersion(u8),
+    InvalidKind(u8),
+    NonZeroReserved(u16),
+    ZeroRequestId,
+    LengthMismatch { declared: usize, actual: usize },
+    InputTooLarge { len: usize, max: usize },
+    OutputTooLarge { len: usize, max: usize },
+}
+
+impl fmt::Display for WireError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooShort => f.write_str("wire frame shorter than 16-byte header"),
+            Self::BadMagic => f.write_str("wire frame magic mismatch"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported wire version {v}"),
+            Self::InvalidKind(k) => write!(f, "invalid wire message kind {k}"),
+            Self::NonZeroReserved(r) => write!(f, "non-zero reserved wire flags 0x{r:04x}"),
+            Self::ZeroRequestId => f.write_str("wire request id must be non-zero"),
+            Self::LengthMismatch { declared, actual } => {
+                write!(f, "wire payload length mismatch: declared {declared}, actual {actual}")
+            }
+            Self::InputTooLarge { len, max } => {
+                write!(f, "request payload {len} B exceeds max input cap {max} B")
+            }
+            Self::OutputTooLarge { len, max } => {
+                write!(f, "reply payload {len} B exceeds max output cap {max} B")
+            }
+        }
+    }
+}
+
+impl std::error::Error for WireError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WireHeader {
+    pub(crate) kind: WireKind,
+    pub(crate) request_id: u32,
+    pub(crate) payload_len: usize,
+}
+
+fn encode_frame(kind: WireKind, request_id: u32, payload: &[u8]) -> Result<Vec<u8>, WireError> {
+    if request_id == 0 {
+        return Err(WireError::ZeroRequestId);
+    }
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| WireError::LengthMismatch { declared: payload.len(), actual: payload.len() })?;
+    let mut out = Vec::with_capacity(WIRE_HEADER_BYTES + payload.len());
+    out.extend_from_slice(&WIRE_MAGIC);
+    out.push(WIRE_VERSION);
+    out.push(kind as u8);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&request_id.to_le_bytes());
+    out.extend_from_slice(&payload_len.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+pub(crate) fn parse_header(frame: &[u8]) -> Result<WireHeader, WireError> {
+    if frame.len() < WIRE_HEADER_BYTES {
+        return Err(WireError::TooShort);
+    }
+    if frame[0..4] != WIRE_MAGIC {
+        return Err(WireError::BadMagic);
+    }
+    if frame[4] != WIRE_VERSION {
+        return Err(WireError::UnsupportedVersion(frame[4]));
+    }
+    let kind = WireKind::from_byte(frame[5]).ok_or(WireError::InvalidKind(frame[5]))?;
+    let reserved = u16::from_le_bytes([frame[6], frame[7]]);
+    if reserved != 0 {
+        return Err(WireError::NonZeroReserved(reserved));
+    }
+    let request_id = u32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+    if request_id == 0 {
+        return Err(WireError::ZeroRequestId);
+    }
+    let payload_len = u32::from_le_bytes([frame[12], frame[13], frame[14], frame[15]]) as usize;
+    Ok(WireHeader { kind, request_id, payload_len })
+}
+
+/// Encodes a host -> Worker binary request frame, enforcing `max_input_bytes`.
+pub fn encode_request_frame(
+    request_id: u32,
+    payload: &[u8],
+    max_input_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
+    if payload.len() > max_input_bytes {
+        return Err(WireError::InputTooLarge { len: payload.len(), max: max_input_bytes });
+    }
+    encode_frame(WireKind::Request, request_id, payload)
+}
+
+/// Encodes a Worker -> host binary reply frame, enforcing `max_output_bytes`.
+pub fn encode_reply_frame(
+    request_id: u32,
+    ok: bool,
+    payload: &[u8],
+    max_output_bytes: usize,
+) -> Result<Vec<u8>, WireError> {
+    if payload.len() > max_output_bytes {
+        return Err(WireError::OutputTooLarge { len: payload.len(), max: max_output_bytes });
+    }
+    let kind = if ok { WireKind::ReplyOk } else { WireKind::ReplyErr };
+    encode_frame(kind, request_id, payload)
+}
+
+/// Validates and decodes a host -> Worker binary request frame against `max_input_bytes`.
+pub fn decode_request_frame(frame: &[u8], max_input_bytes: usize) -> Result<WireFrame, WireError> {
+    let header = parse_header(frame)?;
+    if header.kind != WireKind::Request {
+        return Err(WireError::InvalidKind(header.kind as u8));
+    }
+    if header.payload_len > max_input_bytes {
+        return Err(WireError::InputTooLarge { len: header.payload_len, max: max_input_bytes });
+    }
+    let actual = frame.len() - WIRE_HEADER_BYTES;
+    if actual != header.payload_len {
+        return Err(WireError::LengthMismatch { declared: header.payload_len, actual });
+    }
+    Ok(WireFrame {
+        kind: header.kind,
+        request_id: header.request_id,
+        payload: frame[WIRE_HEADER_BYTES..].to_vec(),
+    })
+}
+
+/// Validates and decodes a Worker -> host binary reply frame against `max_output_bytes`.
+pub fn decode_reply_frame(frame: &[u8], max_output_bytes: usize) -> Result<WireFrame, WireError> {
+    let header = parse_header(frame)?;
+    if !matches!(header.kind, WireKind::ReplyOk | WireKind::ReplyErr) {
+        return Err(WireError::InvalidKind(header.kind as u8));
+    }
+    if header.payload_len > max_output_bytes {
+        return Err(WireError::OutputTooLarge { len: header.payload_len, max: max_output_bytes });
+    }
+    let actual = frame.len() - WIRE_HEADER_BYTES;
+    if actual != header.payload_len {
+        return Err(WireError::LengthMismatch { declared: header.payload_len, actual });
+    }
+    Ok(WireFrame {
+        kind: header.kind,
+        request_id: header.request_id,
+        payload: frame[WIRE_HEADER_BYTES..].to_vec(),
+    })
+}
+
+/// Export names for a zero-import raw-byte guest `.wasm` module:
+/// `alloc(len) -> ptr`, `call(len) -> out_len`, `out_ptr() -> ptr`, and `memory`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmWorkerExports {
+    pub alloc: String,
+    pub call: String,
+    pub out_ptr: String,
+    pub memory: String,
+}
+
+impl Default for WasmWorkerExports {
+    fn default() -> Self {
+        Self {
+            alloc: "alloc_input".into(),
+            call: "run".into(),
+            out_ptr: "out_ptr".into(),
+            memory: "memory".into(),
+        }
+    }
+}
+
+impl WasmWorkerExports {
+    /// Export layout matching Rune's `ratex-math.wasm` guest (`alloc_input`, `render_tex`,
+    /// `out_ptr`, `memory`).
+    pub fn math_compat() -> Self {
+        Self {
+            alloc: "alloc_input".into(),
+            call: "render_tex".into(),
+            out_ptr: "out_ptr".into(),
+            memory: "memory".into(),
+        }
+    }
+
+    /// Validates that every configured export name is a safe ASCII identifier.
+    pub fn validate(&self) -> Result<(), WasmWorkerError> {
+        for name in [&self.alloc, &self.call, &self.out_ptr, &self.memory] {
+            if !is_valid_export_name(name) {
+                return Err(WasmWorkerError::InvalidConfig("invalid wasm export identifier"));
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn is_valid_export_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_EXPORT_NAME_LEN {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
+        return false;
+    }
+    bytes[1..].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Limits, deadlines, and guest ABI export names for a `rune::web::WasmWorker`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WasmWorkerConfig {
+    pub max_wasm_bytes: usize,
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_queued: usize,
+    pub fetch_timeout_ms: u32,
+    pub init_deadline_ms: u32,
+    pub request_deadline_ms: u32,
+    pub max_backoff_ms: u32,
+    pub exports: WasmWorkerExports,
+}
+
+impl Default for WasmWorkerConfig {
+    fn default() -> Self {
+        Self {
+            max_wasm_bytes: DEFAULT_MAX_WASM_BYTES,
+            max_input_bytes: DEFAULT_MAX_INPUT_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            max_queued: DEFAULT_MAX_QUEUED,
+            fetch_timeout_ms: DEFAULT_FETCH_TIMEOUT_MS,
+            init_deadline_ms: DEFAULT_INIT_DEADLINE_MS,
+            request_deadline_ms: DEFAULT_REQUEST_DEADLINE_MS,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            exports: WasmWorkerExports::default(),
+        }
+    }
+}
+
+impl WasmWorkerConfig {
+    pub fn with_max_wasm_bytes(mut self, bytes: usize) -> Self { self.max_wasm_bytes = bytes; self }
+    pub fn with_max_input_bytes(mut self, bytes: usize) -> Self { self.max_input_bytes = bytes; self }
+    pub fn with_max_output_bytes(mut self, bytes: usize) -> Self { self.max_output_bytes = bytes; self }
+    pub fn with_max_queued(mut self, count: usize) -> Self { self.max_queued = count; self }
+    pub fn with_fetch_timeout_ms(mut self, ms: u32) -> Self { self.fetch_timeout_ms = ms; self }
+    pub fn with_init_deadline_ms(mut self, ms: u32) -> Self { self.init_deadline_ms = ms; self }
+    pub fn with_request_deadline_ms(mut self, ms: u32) -> Self { self.request_deadline_ms = ms; self }
+    pub fn with_max_backoff_ms(mut self, ms: u32) -> Self { self.max_backoff_ms = ms; self }
+    pub fn with_exports(mut self, exports: WasmWorkerExports) -> Self { self.exports = exports; self }
+
+    /// Validates all caps, deadlines, and export identifiers.
+    pub fn validate(&self) -> Result<(), WasmWorkerError> {
+        if self.max_wasm_bytes < MIN_WASM_BYTES || self.max_wasm_bytes > u32::MAX as usize {
+            return Err(WasmWorkerError::InvalidConfig("max_wasm_bytes out of valid range"));
+        }
+        if self.max_input_bytes == 0 || self.max_input_bytes > u32::MAX as usize {
+            return Err(WasmWorkerError::InvalidConfig("max_input_bytes out of valid range"));
+        }
+        if self.max_output_bytes == 0 || self.max_output_bytes > u32::MAX as usize {
+            return Err(WasmWorkerError::InvalidConfig("max_output_bytes out of valid range"));
+        }
+        if self.max_queued == 0 {
+            return Err(WasmWorkerError::InvalidConfig("max_queued must be at least 1"));
+        }
+        if self.fetch_timeout_ms == 0 {
+            return Err(WasmWorkerError::InvalidConfig("fetch_timeout_ms must be non-zero"));
+        }
+        if self.init_deadline_ms == 0 {
+            return Err(WasmWorkerError::InvalidConfig("init_deadline_ms must be non-zero"));
+        }
+        if self.request_deadline_ms == 0 {
+            return Err(WasmWorkerError::InvalidConfig("request_deadline_ms must be non-zero"));
+        }
+        self.exports.validate()
+    }
+}
+
+/// Errors reported by `rune::web::WasmWorker` operations and lifecycle transitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmWorkerError {
+    InvalidConfig(&'static str),
+    InvalidModule(&'static str),
+    FetchFailed,
+    InputTooLarge { len: usize, max: usize },
+    OutputTooLarge { len: usize, max: usize },
+    QueueFull { capacity: usize },
+    InitFailed,
+    InitTimedOut,
+    RequestTimedOut,
+    WorkerCrashed,
+    GuestFailed,
+    Wire(WireError),
+    Disposed,
+}
+
+impl fmt::Display for WasmWorkerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) => write!(f, "invalid wasm worker config: {msg}"),
+            Self::InvalidModule(msg) => write!(f, "invalid wasm module: {msg}"),
+            Self::FetchFailed => f.write_str("failed to fetch wasm module"),
+            Self::InputTooLarge { len, max } => write!(f, "request input {len} B exceeds max cap {max} B"),
+            Self::OutputTooLarge { len, max } => write!(f, "worker output {len} B exceeds max cap {max} B"),
+            Self::QueueFull { capacity } => write!(f, "wasm worker request queue is full (capacity {capacity})"),
+            Self::InitFailed => f.write_str("wasm worker failed to initialize module"),
+            Self::InitTimedOut => f.write_str("wasm worker timed out during initialization"),
+            Self::RequestTimedOut => f.write_str("wasm worker request timed out"),
+            Self::WorkerCrashed => f.write_str("wasm worker crashed"),
+            Self::GuestFailed => f.write_str("wasm guest reported an error"),
+            Self::Wire(err) => write!(f, "wasm worker wire error: {err}"),
+            Self::Disposed => f.write_str("wasm worker has been terminated"),
+        }
+    }
+}
+
+impl std::error::Error for WasmWorkerError {}
+
+/// High-level observable status of a `rune::web::WasmWorker`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmWorkerStatus {
+    Unloaded,
+    Loading,
+    Idle,
+    Starting,
+    Ready,
+    Busy,
+    Backoff,
+    Failed,
+    Disposed,
+}
+
+/// Validates a `.wasm` binary payload's magic header (`\0asm`) and byte bounds.
+pub fn validate_wasm_bytes(bytes: &[u8], max_wasm_bytes: usize) -> Result<(), WasmWorkerError> {
+    if bytes.len() < MIN_WASM_BYTES {
+        return Err(WasmWorkerError::InvalidModule("wasm payload shorter than 8-byte header"));
+    }
+    if bytes.len() > max_wasm_bytes {
+        return Err(WasmWorkerError::InvalidModule("wasm payload exceeds max_wasm_bytes"));
+    }
+    if bytes[..WASM_MAGIC.len()] != WASM_MAGIC {
+        return Err(WasmWorkerError::InvalidModule("wasm payload missing \\0asm magic"));
+    }
+    Ok(())
+}
+
+/// Normalizes and validates a `.wasm` module URL, rejecting empty strings, control characters,
+/// and disallowed script/data schemes.
+pub fn validate_module_url(raw: &str) -> Result<String, WasmWorkerError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MODULE_URL_LEN {
+        return Err(WasmWorkerError::InvalidConfig("module URL must be non-empty and <= 4096 bytes"));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WasmWorkerError::InvalidConfig("module URL contains control characters"));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("javascript:") || lower.starts_with("data:") || lower.starts_with("vbscript:") {
+        return Err(WasmWorkerError::InvalidConfig("disallowed module URL scheme"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+#[path = "wasm_worker_tests.rs"]
+mod tests;
