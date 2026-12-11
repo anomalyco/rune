@@ -413,7 +413,7 @@ impl RuntimeCore {
             }
             if self.cursor_node_visible_at(i, x, y) {
                 if let Some(ht) = hit_target && !order.is_empty() {
-                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == ht));
+                    let rank = *ht_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == ht));
                     if rank.is_some_and(|r| k <= r) {
                         break;
                     }
@@ -423,7 +423,7 @@ impl RuntimeCore {
                     && let Some(base) = base_hit
                     && !order.is_empty()
                 {
-                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx == base));
+                    let rank = *base_rank.get_or_insert_with(|| order.iter().rposition(|&idx| idx as usize == base));
                     if rank.is_some_and(|r| k <= r) {
                         continue;
                     }

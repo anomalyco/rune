@@ -203,9 +203,9 @@ pub(super) fn visible_inh_clips_differ(
         if (prev_shift[d].flags & SELF_LAYER) != 0 {
             layer_end = layer_end.max((prev_recs[d].end as usize).saturating_sub(o));
         }
-        let (mut exp_c, mut exp_pc) = inh::resolve_inh_clips(was, prev.1, prev.2);
+        let (mut exp_c, mut exp_pc) = crate::runtime::paint::inh::resolve_inh_clips(was, prev.1, prev.2);
         patch_visible_inh_clips(&mut exp_c, &mut exp_pc, plan, has_clip, d < layer_end);
-        let (cur_c, cur_pc) = inh::resolve_inh_clips(cur, now.1, now.2);
+        let (cur_c, cur_pc) = crate::runtime::paint::inh::resolve_inh_clips(cur, now.1, now.2);
         if exp_c.map(f32::to_bits) != cur_c.map(f32::to_bits)
             || exp_pc.map(f32::to_bits) != cur_pc.map(f32::to_bits)
         {

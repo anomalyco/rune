@@ -234,7 +234,7 @@ impl RuntimeCore {
         };
         self.paint.keep.cycles.begin_retained_capture();
         if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
-            inh.clip_id = inh::CLIP_DEFAULT;
+            inh.clip_id = crate::runtime::paint::inh::CLIP_DEFAULT;
         }
     }
 
