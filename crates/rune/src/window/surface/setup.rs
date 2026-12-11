@@ -50,6 +50,23 @@ pub(crate) fn configure_surface<T>(
     Ok((config, answer))
 }
 
+/// Resolves speculative effect prewarming for a window or overlay host attached to a GPU adapter.
+///
+/// Software GPU adapters (`wgpu::DeviceType::Cpu`: Windows WARP, Linux Mesa `lavapipe`/`llvmpipe`)
+/// skip speculative background effect compilation so they do not spend CPU and RAM compiling
+/// shaders that apps avoid on software renderers. Direct `Renderer::set_prewarm_effects` callers
+/// are unaffected.
+pub(crate) const fn host_prewarm_effects(
+    requested: crate::PrewarmEffects,
+    device_type: wgpu::DeviceType,
+) -> crate::PrewarmEffects {
+    if matches!(device_type, wgpu::DeviceType::Cpu) {
+        crate::PrewarmEffects::NONE
+    } else {
+        requested
+    }
+}
+
 /// The renderer that draws into a surface configured as `config`: `existing` (a prewarmed one,
 /// or the host's own on the same device) moved to its format, or a new one. `marks` records the
 /// launch marks a window's first surface reports.
@@ -77,7 +94,10 @@ pub(crate) fn build_renderer(
     }
     renderer.attach_gpu(gpu);
     renderer.set_srgb_blend(effective_srgb_blend);
-    renderer.set_prewarm_effects(params.prewarm_effects);
+    renderer.set_prewarm_effects(host_prewarm_effects(
+        params.prewarm_effects,
+        gpu.adapter.get_info().device_type,
+    ));
     renderer.set_prewarm_shaders(params.prewarm_shaders.iter().cloned());
     Ok(renderer)
 }
@@ -90,4 +110,58 @@ pub(crate) fn alpha_pass(gpu: &Gpu, transparent: bool, config: &wgpu::SurfaceCon
     (transparent && config.alpha_mode == wgpu::CompositeAlphaMode::PostMultiplied
         && gpu.adapter.get_info().backend != wgpu::Backend::Metal)
         .then(|| crate::render::surface_alpha::AlphaSurface::new(&gpu.device, format, (config.width, config.height)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::host_prewarm_effects;
+    use crate::PrewarmEffects;
+    use wgpu::DeviceType;
+
+    #[test]
+    fn host_prewarm_effects_skips_software_cpu_adapter() {
+        for requested in [
+            PrewarmEffects::NONE,
+            PrewarmEffects::ISOLATION,
+            PrewarmEffects::PLUS_LIGHTER,
+            PrewarmEffects::LAYER_BLUR,
+            PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ALL,
+        ] {
+            assert_eq!(
+                host_prewarm_effects(requested, DeviceType::Cpu),
+                PrewarmEffects::NONE,
+                "software adapter must skip speculative prewarm for {requested:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn host_prewarm_effects_preserves_non_cpu_adapters() {
+        let non_cpu = [
+            DeviceType::IntegratedGpu,
+            DeviceType::DiscreteGpu,
+            DeviceType::VirtualGpu,
+            DeviceType::Other,
+        ];
+        let cases = [
+            PrewarmEffects::NONE,
+            PrewarmEffects::ISOLATION,
+            PrewarmEffects::PLUS_LIGHTER,
+            PrewarmEffects::LAYER_BLUR,
+            PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ISOLATION | PrewarmEffects::BACKDROP_BLUR,
+            PrewarmEffects::ALL,
+        ];
+        for device_type in non_cpu {
+            for requested in cases {
+                assert_eq!(
+                    host_prewarm_effects(requested, device_type),
+                    requested,
+                    "{device_type:?} must preserve requested prewarm {requested:?}"
+                );
+            }
+        }
+    }
 }
