@@ -10,6 +10,10 @@ const SFNT_CFF: [u8; 4] = *b"OTTO";
 const SFNT_APPLE_TRUE: [u8; 4] = *b"true";
 const TTC_TAG: [u8; 4] = *b"ttcf";
 
+const OS2_MIN_SIZE: usize = 78;
+const HEAD_MIN_SIZE: usize = 54;
+const FVAR_MIN_SIZE: usize = 16;
+
 const NAME_ID_FAMILY: u16 = 1;
 const NAME_ID_TYPOGRAPHIC_FAMILY: u16 = 16;
 
@@ -69,8 +73,12 @@ pub(crate) fn write_weight_descriptor(
 pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
     let head_tag = sfnt.get(0..4)?;
     let dir_off = if head_tag == TTC_TAG {
-        let num_fonts = read_u32(sfnt, 8)?;
+        let num_fonts = read_u32(sfnt, 8)? as usize;
         if num_fonts == 0 {
+            return None;
+        }
+        let offsets_end = 12usize.checked_add(num_fonts.checked_mul(4)?)?;
+        if offsets_end > sfnt.len() {
             return None;
         }
         read_u32(sfnt, 12)? as usize
@@ -88,7 +96,7 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
     let records_len = num_tables.checked_mul(16)?;
     let records = sfnt.get(records_start..records_start.checked_add(records_len)?)?;
 
-    let mut has_cmap = false;
+    let mut cmap_table: Option<&[u8]> = None;
     let mut name_table: Option<&[u8]> = None;
     let mut os2_table: Option<&[u8]> = None;
     let mut head_table: Option<&[u8]> = None;
@@ -102,6 +110,9 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
         }
         let off = u32::from_be_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
         let len = u32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]) as usize;
+        if off == 0 {
+            continue;
+        }
         let Some(end) = off.checked_add(len) else {
             continue;
         };
@@ -109,7 +120,7 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
             continue;
         };
         match tag {
-            b"cmap" => has_cmap = slice.len() >= 4,
+            b"cmap" => cmap_table = Some(slice),
             b"name" => name_table = Some(slice),
             b"OS/2" => os2_table = Some(slice),
             b"head" => head_table = Some(slice),
@@ -118,12 +129,20 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
         }
     }
 
-    if !has_cmap {
+    if !cmap_table.is_some_and(has_usable_cmap) {
         return None;
     }
     let name_table = name_table?;
-    let family = pick_name(name_table, NAME_ID_TYPOGRAPHIC_FAMILY)
-        .or_else(|| pick_name(name_table, NAME_ID_FAMILY))?;
+    // Match fontique's register_scanned_font: when NameId(16) resolves to a record whose decoded
+    // string is empty or undecodable, do not fall back to NameId(1).
+    let family = match pick_name(name_table, NAME_ID_TYPOGRAPHIC_FAMILY) {
+        NameLookup::Found(s) => s,
+        NameLookup::EmptyOrInvalid => return None,
+        NameLookup::Absent => match pick_name(name_table, NAME_ID_FAMILY) {
+            NameLookup::Found(s) => s,
+            NameLookup::Absent | NameLookup::EmptyOrInvalid => return None,
+        },
+    };
 
     let (weight, style) = read_weight_and_style(os2_table, head_table);
     let wght_axis = fvar_table.and_then(read_wght_axis);
@@ -134,6 +153,91 @@ pub(crate) fn extract_face0_meta(sfnt: &[u8]) -> Option<PageFontMeta> {
         wght_axis,
         style,
     })
+}
+
+/// Checks that `cmap` holds at least one usable encoding record and in-bounds subtable matching
+/// `fontique::CharmapIndex::new` / `read_fonts::tables::cmap::Cmap::best_subtable`.
+fn has_usable_cmap(cmap: &[u8]) -> bool {
+    let Some(num_tables) = read_u16(cmap, 2).map(usize::from) else {
+        return false;
+    };
+    if num_tables == 0 {
+        return false;
+    }
+    let Some(records_end) = num_tables
+        .checked_mul(8)
+        .and_then(|bytes| 4usize.checked_add(bytes))
+    else {
+        return false;
+    };
+    let Some(records) = cmap.get(4..records_end) else {
+        return false;
+    };
+
+    for rec in records.chunks_exact(8) {
+        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+        let encoding_id = u16::from_be_bytes([rec[2], rec[3]]);
+        let supported = matches!(
+            (platform_id, encoding_id),
+            (3, 0 | 1 | 10) | (0, 0..=4 | 6) | (1, 0)
+        );
+        if !supported {
+            continue;
+        }
+        let sub_off = u32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]) as usize;
+        if sub_off == 0 || sub_off >= cmap.len() {
+            continue;
+        }
+        let Some(format) = read_u16(cmap, sub_off) else {
+            continue;
+        };
+        let valid_subtable = match format {
+            0 => sub_off
+                .checked_add(262)
+                .is_some_and(|end| end <= cmap.len()),
+            4 => sub_off
+                .checked_add(2)
+                .and_then(|o| read_u16(cmap, o))
+                .is_some_and(|len| {
+                    len >= 14
+                        && sub_off
+                            .checked_add(usize::from(len))
+                            .is_some_and(|end| end <= cmap.len())
+                }),
+            6 => sub_off
+                .checked_add(2)
+                .and_then(|o| read_u16(cmap, o))
+                .is_some_and(|len| {
+                    len >= 10
+                        && sub_off
+                            .checked_add(usize::from(len))
+                            .is_some_and(|end| end <= cmap.len())
+                }),
+            10 => sub_off
+                .checked_add(4)
+                .and_then(|o| read_u32(cmap, o))
+                .is_some_and(|len| {
+                    len >= 20
+                        && sub_off
+                            .checked_add(len as usize)
+                            .is_some_and(|end| end <= cmap.len())
+                }),
+            12 | 13 => sub_off
+                .checked_add(4)
+                .and_then(|o| read_u32(cmap, o))
+                .is_some_and(|len| {
+                    len >= 16
+                        && sub_off
+                            .checked_add(len as usize)
+                            .is_some_and(|end| end <= cmap.len())
+                }),
+            _ => false,
+        };
+        if valid_subtable {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -152,58 +256,78 @@ impl NameEncoding {
     }
 }
 
-/// Picks the best English (or first) non-empty string for `target_id` from an OpenType `name`
-/// table, mirroring `fontique::scan::english_or_first`.
-fn pick_name(name: &[u8], target_id: u16) -> Option<String> {
-    let count = usize::from(read_u16(name, 2)?);
-    let string_offset = usize::from(read_u16(name, 4)?);
-    let records_end = 6usize.checked_add(count.checked_mul(12)?)?;
+enum NameLookup {
+    /// No matching English-or-first record existed for `target_id`.
+    Absent,
+    /// A matching record existed for `target_id`, but its string was empty or undecodable.
+    EmptyOrInvalid,
+    /// Decoded non-empty string for `target_id`.
+    Found(String),
+}
+
+/// Picks the best English (or index-0 fallback) string for `target_id` from an OpenType `name`
+/// table, mirroring `fontique::scan::english_or_first` 1:1 (enumerating all records before
+/// filtering by `name_id`, skipping non-English records after index 0, and reporting matched
+/// empty/undecodable records distinctly from absence).
+fn pick_name(name: &[u8], target_id: u16) -> NameLookup {
+    let Some(count) = read_u16(name, 2).map(usize::from) else {
+        return NameLookup::Absent;
+    };
+    let Some(string_offset) = read_u16(name, 4).map(usize::from) else {
+        return NameLookup::Absent;
+    };
+    let Some(records_end) = count
+        .checked_mul(12)
+        .and_then(|bytes| 6usize.checked_add(bytes))
+    else {
+        return NameLookup::Absent;
+    };
     if records_end > name.len() || string_offset > name.len() {
-        return None;
+        return NameLookup::Absent;
     }
     let string_data = &name[string_offset..];
 
     let mut best_rank: i8 = -1;
-    let mut best: Option<(NameEncoding, &[u8])> = None;
-    let mut match_idx: usize = 0;
+    let mut best: Option<&[u8]> = None;
 
-    for rec in name[6..records_end].chunks_exact(12) {
+    for (i, rec) in name[6..records_end].chunks_exact(12).enumerate() {
         let name_id = u16::from_be_bytes([rec[6], rec[7]]);
         if name_id != target_id {
             continue;
         }
-        let idx = match_idx;
-        match_idx += 1;
-        let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
-        let encoding_id = u16::from_be_bytes([rec[2], rec[3]]);
         let language_id = u16::from_be_bytes([rec[4], rec[5]]);
-        let length = usize::from(u16::from_be_bytes([rec[8], rec[9]]));
-        let offset = usize::from(u16::from_be_bytes([rec[10], rec[11]]));
-        let Some(end) = offset.checked_add(length) else {
-            continue;
-        };
-        let Some(raw) = string_data.get(offset..end) else {
-            continue;
-        };
-        let Some(enc) = NameEncoding::from_ids(platform_id, encoding_id) else {
-            continue;
-        };
-        let rank = match (idx, language_id) {
+        let rank = match (i, language_id) {
             (_, 0x0409) => {
-                best = Some((enc, raw));
+                best = Some(rec);
                 break;
             }
             (_, 0) => 2,
             (0, _) => 1,
-            _ => 0,
+            _ => continue,
         };
         if rank > best_rank {
             best_rank = rank;
-            best = Some((enc, raw));
+            best = Some(rec);
         }
     }
 
-    let (enc, raw) = best?;
+    let Some(rec) = best else {
+        return NameLookup::Absent;
+    };
+    let platform_id = u16::from_be_bytes([rec[0], rec[1]]);
+    let encoding_id = u16::from_be_bytes([rec[2], rec[3]]);
+    let length = usize::from(u16::from_be_bytes([rec[8], rec[9]]));
+    let offset = usize::from(u16::from_be_bytes([rec[10], rec[11]]));
+    let Some(raw) = offset
+        .checked_add(length)
+        .and_then(|end| string_data.get(offset..end))
+    else {
+        return NameLookup::EmptyOrInvalid;
+    };
+    let Some(enc) = NameEncoding::from_ids(platform_id, encoding_id) else {
+        return NameLookup::EmptyOrInvalid;
+    };
+
     let mut out = String::new();
     match enc {
         NameEncoding::Utf16Be => {
@@ -227,11 +351,16 @@ fn pick_name(name: &[u8], target_id: u16) -> Option<String> {
             }
         }
     }
-    (!out.is_empty()).then_some(out)
+    if out.is_empty() {
+        NameLookup::EmptyOrInvalid
+    } else {
+        NameLookup::Found(out)
+    }
 }
 
 fn read_weight_and_style(os2: Option<&[u8]>, head: Option<&[u8]>) -> (f32, PageFontStyle) {
     if let Some(os2) = os2
+        && os2.len() >= OS2_MIN_SIZE
         && let (Some(weight_class), Some(fs_selection)) = (read_u16(os2, 4), read_u16(os2, 62))
     {
         let style = if (fs_selection & OS2_SELECTION_ITALIC) != 0 {
@@ -244,6 +373,7 @@ fn read_weight_and_style(os2: Option<&[u8]>, head: Option<&[u8]>) -> (f32, PageF
         return (f32::from(weight_class), style);
     }
     if let Some(head) = head
+        && head.len() >= HEAD_MIN_SIZE
         && let Some(mac_style) = read_u16(head, 44)
     {
         let weight = if (mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
@@ -262,10 +392,18 @@ fn read_weight_and_style(os2: Option<&[u8]>, head: Option<&[u8]>) -> (f32, PageF
 }
 
 fn read_wght_axis(fvar: &[u8]) -> Option<(f32, f32)> {
+    if fvar.len() < FVAR_MIN_SIZE {
+        return None;
+    }
     let axes_off = usize::from(read_u16(fvar, 4)?);
     let axis_count = usize::from(read_u16(fvar, 8)?);
     let axis_size = usize::from(read_u16(fvar, 10)?);
-    if axis_size < 20 {
+    if axes_off == 0 || axis_size < 20 {
+        return None;
+    }
+    let min_axes_end = axes_off.checked_add(axis_count.checked_mul(20)?)?;
+    let axes_end = axes_off.checked_add(axis_count.checked_mul(axis_size)?)?;
+    if min_axes_end > fvar.len() || axes_end > fvar.len() {
         return None;
     }
     for i in 0..axis_count {
@@ -277,8 +415,8 @@ fn read_wght_axis(fvar: &[u8]) -> Option<(f32, f32)> {
             let min_raw = i32::from_be_bytes([rec[4], rec[5], rec[6], rec[7]]);
             let max_raw = i32::from_be_bytes([rec[12], rec[13], rec[14], rec[15]]);
             return Some((
-                (f64::from(min_raw) / 65536.0) as f32,
-                (f64::from(max_raw) / 65536.0) as f32,
+                min_raw as f32 * (1.0f32 / 65536.0),
+                max_raw as f32 * (1.0f32 / 65536.0),
             ));
         }
     }

@@ -19,6 +19,7 @@ pub(crate) struct PendingIsland {
     pub(super) size: (f32, f32),
     pub(super) fit_height: bool,
     pub(super) transparent: bool,
+    pub(super) srgb_blend: bool,
     pub(super) click_through_empty: bool,
     pub(super) preserve_host_focus: bool,
     pub(super) keep_awake: bool,
@@ -81,6 +82,7 @@ pub(crate) fn pending_from_app<S: 'static>(
     let size = app.spec.size;
     let fit_height = app.fit_content_height;
     let transparent = app.window_options.transparent;
+    let srgb_blend = app.runtime.srgb_blend;
     let click_through_empty = app.click_through_empty;
     let preserve_host_focus = app.preserve_host_focus;
     let keep_awake = app.keep_awake;
@@ -115,6 +117,7 @@ pub(crate) fn pending_from_app<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
         click_through_empty,
         preserve_host_focus,
         keep_awake,
@@ -148,6 +151,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
     let size = island.size;
     let fit_height = island.fit_content_height;
     let transparent = island.transparent;
+    let srgb_blend = defaults.srgb_blend;
     let click_through_empty = island.click_through_empty;
     let preserve_host_focus = island.preserve_host_focus;
     let keep_awake = defaults.keep_awake;
@@ -179,6 +183,7 @@ pub(in crate::platform::web) fn pending_from_shared<S: 'static>(
         size,
         fit_height,
         transparent,
+        srgb_blend,
         click_through_empty,
         preserve_host_focus,
         keep_awake,

@@ -24,6 +24,8 @@ extern "C" {
     fn settle(diverted: &JsValue) -> js_sys::Promise;
     #[wasm_bindgen(js_name = beginReplay)]
     fn begin_replay(diverted: &JsValue, pipelines: &JsValue) -> bool;
+    #[wasm_bindgen(js_name = replayMissed)]
+    fn replay_missed(diverted: &JsValue) -> bool;
     #[wasm_bindgen(js_name = endReplay)]
     fn end_replay(diverted: &JsValue);
 }
@@ -96,7 +98,17 @@ pub(super) async fn warm(device: &wgpu::Device, format: wgpu::TextureFormat) -> 
     }
     let replay_guard = HookGuard { diverted: &diverted, active: true };
     let populated = Renderer::try_new(device, format);
+    let missed = replay_missed(&diverted);
     drop(replay_guard);
+    if missed {
+        drop(populated);
+        // Never leave a stand-in or unvalidated pipeline in `DevicePipelineCache`: evict so the
+        // real `Renderer::try_new` builds and validates pipelines through error scopes cleanly.
+        if let Some(cache) = crate::render::pipelines::cache::for_device(device) {
+            cache.evict();
+        }
+        return None;
+    }
     let populated = populated.ok()?;
     drop(populated);
     Some(Warmed)

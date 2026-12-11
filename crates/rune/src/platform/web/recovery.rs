@@ -277,8 +277,7 @@ impl Browser {
                 }
             };
             if shared.quitting.load(Ordering::Acquire) || proxy.send_event(Wake::WebGpuRecovered(probe)).is_err() {
-                let old_warmed = warmed.borrow_mut().take();
-                drop(old_warmed);
+                warmed.borrow_mut().take();
                 if let Ok(ready_gpu) = ready {
                     drop(ready_gpu.renderer);
                     ready_gpu.gpu.device.destroy();

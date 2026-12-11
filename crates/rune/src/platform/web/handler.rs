@@ -445,8 +445,7 @@ impl ApplicationHandler<Wake> for Browser {
         self.islands.close_all();
         let running = self.running.borrow_mut().take();
         if let Some(r) = running { r.close(); }
-        let warmed = self.warmed.borrow_mut().take();
-        drop(warmed);
+        self.warmed.borrow_mut().take();
         let pending = self.pending.borrow_mut().take();
         if let Some(Ok(ready)) = pending {
             drop(ready.renderer);
