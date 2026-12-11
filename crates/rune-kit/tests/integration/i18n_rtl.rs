@@ -1,5 +1,5 @@
 use rune::render::{Kind, unpack_fade};
-use rune::{Cx, Direction, El, Env, PointerPress, Runtime, col, el};
+use rune::{Cx, Direction, El, Env, PointerPress, Runtime, col, el, text};
 use rune_kit::shell::{TabItem, TabOrientation};
 use rune_kit::{Button, Keybind, Kit, Menu, MenuEntry, MenuItem, TabStrip, context_menu, root};
 
@@ -169,10 +169,17 @@ fn tab_strip_fades_titles_at_strip_trailing_edge_and_never_clips_vertically() {
     struct S { active: String, rtl: bool }
     fn view(s: &S, _: &mut Cx<S>) -> El {
         let k = Kit::neutral(true);
+        let badge = || {
+            el().size(16.0, 16.0)
+                .radius(3.0)
+                .fill(k.c.bg_accent)
+                .center()
+                .child(text("L").font(k.ty.small_medium).color(k.c.text_base))
+        };
         let items = vec![
-            TabItem::new("latin", "README-long-latin-title-that-reaches-the-fade.md"),
-            TabItem::new("arabic", "مرحبا بالعالم في شريط التبويبات الطويل جدا"),
-            TabItem::new("myanmar", "ကျွန်တော်မြန်မာဘာသာစကား ព្រះរាជាណាចក្រកម្ពុជា (Myanmar)"),
+            TabItem::new("latin", "README-long-latin-title-that-reaches-the-fade.md").avatar(badge()),
+            TabItem::new("arabic", "مرحبا بالعالم في شريط التبويبات الطويل جدا").avatar(badge()),
+            TabItem::new("myanmar", "ကျွန်တော်မြန်မာဘာသာစကား ព្រះរាជាណាចក្រកម្ពុជា (Myanmar)").avatar(badge()),
         ];
         let strip = TabStrip::new("tabs", TabOrientation::Horizontal)
             .tabs(items)
@@ -186,19 +193,35 @@ fn tab_strip_fades_titles_at_strip_trailing_edge_and_never_clips_vertically() {
 
     for rtl in [false, true] {
         // Active Latin and Arabic tabs fade on the strip's trailing edge (physical right in LTR,
-        // physical left in RTL) so titles never fade into the leading project avatar.
+        // physical left in RTL) so titles never fade into the leading [L] badge.
         for active in ["latin", "arabic"] {
             let mut rt = Runtime::new(S { active: active.into(), rtl }, view, (420.0, 40.0), Env::new(true, 1.0));
             settle(&mut rt);
             let tag = format!("t-{active}");
+            let avatar = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("avatar") && e.path.contains(&tag)).unwrap();
             let title = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("title") && e.path.contains(&tag)).unwrap();
+            let avatar_gs = glyph_clips_in(&rt, avatar.rect);
+            assert!(!avatar_gs.is_empty(), "{active} leading [L] badge should emit glyphs (rtl={rtl})");
+            assert_eq!(avatar_gs[0].2, [0.0; 4], "{active} leading [L] badge must not fade (rtl={rtl})");
             let gs = glyph_clips_in(&rt, title.rect);
             assert!(!gs.is_empty(), "{active} title should emit glyphs (rtl={rtl})");
             let (_, clip, fade) = gs[0];
             if rtl {
+                assert!(
+                    avatar.rect[0] >= title.rect[0] + title.rect[2] - 1.0,
+                    "RTL leading [L] badge sits on physical right of {active} title: avatar={:?} title={:?}",
+                    avatar.rect,
+                    title.rect
+                );
                 assert!(fade[0] < -1.0, "RTL active {active} title must fade linearly on left trailing edge: {fade:?}");
                 assert_eq!(fade[2], 0.0, "RTL active {active} title must NOT fade on right leading edge: {fade:?}");
             } else {
+                assert!(
+                    avatar.rect[0] + avatar.rect[2] <= title.rect[0] + 1.0,
+                    "LTR leading [L] badge sits on physical left of {active} title: avatar={:?} title={:?}",
+                    avatar.rect,
+                    title.rect
+                );
                 assert_eq!(fade[0], 0.0, "LTR active {active} title must NOT fade on left leading edge: {fade:?}");
                 assert!(fade[2] < -1.0, "LTR active {active} title must fade linearly on right trailing edge: {fade:?}");
             }

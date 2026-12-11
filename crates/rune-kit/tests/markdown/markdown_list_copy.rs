@@ -52,7 +52,7 @@ fn cmd_c(rt: &mut Runtime<Doc>, clip: &rune::clipboard::MemoryClipboard) -> (Str
     (plain, html)
 }
 
-fn elem(rt: &Runtime<Doc>, suffix: &str) -> rune::ElementInfo {
+fn elem<S: 'static>(rt: &Runtime<S>, suffix: &str) -> rune::ElementInfo {
     rt.elements()
         .into_iter()
         .find(|e| e.path.ends_with(suffix))
@@ -340,14 +340,19 @@ fn copying_an_in_progress_item_keeps_its_box() {
 
 #[test]
 fn mixed_direction_markdown_lists_place_each_item_marker_beside_its_own_text() {
-    fn run_dir(src: &str, rtl_ui: bool) -> Runtime<Doc> {
+    struct State {
+        src: String,
+        dir: rune::Direction,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let k = Kit::neutral(true);
+        col().w_full().padding(10.0).dir(s.dir).child(Markdown::new(&s.src).build(&k).key("note"))
+    }
+    fn run_dir(src: &str, rtl_ui: bool) -> Runtime<State> {
         let dir = if rtl_ui { rune::Direction::Rtl } else { rune::Direction::Ltr };
         let mut rt = Runtime::new(
-            Doc { src: src.to_owned(), copy_source: false, caret_browsing: false },
-            move |s: &Doc, _: &mut Cx<Doc>| {
-                let k = Kit::neutral(true);
-                col().w_full().padding(10.0).dir(dir).child(Markdown::new(&s.src).build(&k).key("note"))
-            },
+            State { src: src.to_owned(), dir },
+            view,
             (520.0, 400.0),
             Env::new(true, 1.0),
         );
