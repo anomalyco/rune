@@ -98,6 +98,21 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     pub(crate) fn export_nodes(&self) -> Vec<web_export::ExportNode> { self.core().export_nodes() }
 
+    /// Captures the current laid-out frame as a static `[data-rune-static]` HTML and CSS
+    /// first-frame snapshot matching CLI `--html` output, without mutating layout, scroll, or
+    /// animations.
+    ///
+    /// Safe to call from headless [`Runtime`] tests, [`App::on_frame_drawn`](crate::App::on_frame_drawn),
+    /// or after [`Runtime::frame`]; from handlers, `poll`, or [`App::on_quit`](crate::App::on_quit)
+    /// (web `pagehide`), use [`Tx::snapshot_static_html`](crate::Tx::snapshot_static_html).
+    #[inline(always)]
+    pub fn snapshot_static_html(
+        &self,
+        opts: crate::StaticHtmlOptions,
+    ) -> Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError> {
+        self.core().snapshot_static_html(opts)
+    }
+
     #[inline(always)]
     pub(crate) fn page_mode(&mut self) { self.core_mut().page_mode(); }
 

@@ -182,4 +182,35 @@ impl Tx {
     pub fn prewarm_shaders(&mut self, specs: impl IntoIterator<Item = crate::ShaderSpec>) {
         self.cold_mut().prewarm_shaders.extend(specs);
     }
+
+    /// Captures the last laid-out frame as a static `[data-rune-static]` HTML and CSS first-frame
+    /// snapshot matching [`Runtime::snapshot_static_html`](crate::Runtime::snapshot_static_html)
+    /// and CLI `--html` output, without mutating layout, scroll, or animations.
+    ///
+    /// Runs `f` synchronously right after this handler (including inside
+    /// [`App::on_quit`](crate::App::on_quit) / web `pagehide`), before its view commit. Call
+    /// [`Tx::live_only`] inside `f` when persisting the snapshot without changing view state so
+    /// no extra view rebuild is triggered.
+    pub fn snapshot_static_html<S: 'static>(
+        &mut self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(&mut S, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + 'static,
+    ) {
+        let f: crate::runtime::web_export::StaticHtmlReadFn = Box::new(move |s, snap, tx| {
+            if let Some(s) = s.cast::<S>() { f(s, snap, tx); }
+        });
+        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+    }
+
+    /// [`Self::snapshot_static_html`] delivering the active state via [`StateAccess`] so
+    /// non-generic handlers can capture a static HTML snapshot without naming `S`.
+    pub fn snapshot_static_html_erased(
+        &mut self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(StateAccess<'_>, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + 'static,
+    ) {
+        let f: crate::runtime::web_export::StaticHtmlReadFn =
+            Box::new(move |s, snap, tx| f(StateAccess::new(s), snap, tx));
+        self.cold_mut().pick_reads.push(PickRead::StaticHtml { opts, f: Rc::new(Cell::new(Some(f))) });
+    }
 }

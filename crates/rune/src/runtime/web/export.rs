@@ -16,7 +16,12 @@ use crate::runtime::web_a11y::anchor_id;
 mod css;
 mod deco;
 mod page;
-pub(crate) use page::{page, page_with_count};
+mod snapshot;
+pub(crate) use page::{page, page_with_count, page_with_limit};
+pub use snapshot::{
+    DEFAULT_STATIC_HTML_MAX_BYTES, StaticHtmlError, StaticHtmlOptions, StaticHtmlSnapshot,
+};
+pub(crate) use snapshot::{BODY_MARK, CSS_MARK, StaticHtmlReadFn, escape_style_text, fill_template};
 
 /// One element of the exported tree, in document order.
 #[derive(Debug, Clone, PartialEq)]
@@ -42,10 +47,11 @@ const HTML_ESCAPE_LUT: [u8; 256] = {
     lut[b'<' as usize] = 2;
     lut[b'>' as usize] = 3;
     lut[b'"' as usize] = 4;
+    lut[b'\'' as usize] = 5;
     lut
 };
 
-const HTML_ESCAPES: [&str; 5] = ["", "&amp;", "&lt;", "&gt;", "&quot;"];
+const HTML_ESCAPES: [&str; 6] = ["", "&amp;", "&lt;", "&gt;", "&quot;", "&#39;"];
 
 pub(crate) fn write_escaped(out: &mut String, s: &str) {
     let mut last = 0;
@@ -59,16 +65,6 @@ pub(crate) fn write_escaped(out: &mut String, s: &str) {
         last = i + 1;
     }
     out.push_str(&s[last..]);
-}
-
-pub(crate) fn escape_cow(s: &str) -> Cow<'_, str> {
-    let Some(first) = s.as_bytes().iter().position(|&b| HTML_ESCAPE_LUT[b as usize] != 0) else {
-        return Cow::Borrowed(s);
-    };
-    let mut out = String::with_capacity(s.len() + 8);
-    out.push_str(&s[..first]);
-    write_escaped(&mut out, &s[first..]);
-    Cow::Owned(out)
 }
 
 impl RuntimeCore {
@@ -104,13 +100,32 @@ impl RuntimeCore {
 
     /// The visible scene as `ExportNode`s: what `--html` writes for one width.
     pub(crate) fn export_nodes(&self) -> Vec<ExportNode> {
-        self.export_subtree(0)
+        self.export_subtree_with_options(0, true, None, 0)
+            .expect("unbounded export cannot exceed byte limit")
+            .0
+    }
+
+    /// The visible scene as `ExportNode`s together with the count of redacted visible
+    /// `El::secure` subtrees. Secure text, values, masks, labels, and descendants are
+    /// unconditionally redacted whether `exclude_secure` is `true` or `false`.
+    ///
+    /// When `max_bytes` is `Some(cap)`, aborts early with `Err(running_bytes)` as soon as
+    /// `base_bytes` plus the strict minimum serialized HTML length of emitted nodes exceeds `cap`.
+    pub(crate) fn export_nodes_with_limit(
+        &self,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize> {
+        self.export_subtree_with_options(0, exclude_secure, max_bytes, base_bytes)
     }
 
     /// The staged playground story's subtree as `ExportNode`s (omitting playground chrome),
     /// matching the root styling of [`Self::export_nodes`].
     pub(crate) fn export_stage_nodes(&self) -> Vec<ExportNode> {
-        self.export_subtree(self.app_root())
+        self.export_subtree_with_options(self.app_root(), true, None, 0)
+            .expect("unbounded export cannot exceed byte limit")
+            .0
     }
 
     fn export_root_box(&self, root: usize) -> css::RootBox {
@@ -206,9 +221,17 @@ impl RuntimeCore {
         }
     }
 
-    fn export_subtree(&self, root: usize) -> Vec<ExportNode> {
+    fn export_subtree_with_options(
+        &self,
+        root: usize,
+        exclude_secure: bool,
+        max_bytes: Option<usize>,
+        base_bytes: usize,
+    ) -> Result<(Vec<ExportNode>, usize), usize> {
         let mut out = Vec::new();
-        if root >= self.tree.nodes.len() { return out; }
+        let mut redacted_secure = 0usize;
+        let mut writer = page::BoundedWriter::new(base_bytes, max_bytes);
+        if root >= self.tree.nodes.len() { return Ok((out, redacted_secure)); }
         let limit = if root == 0 { self.tree.nodes.len() } else { self.subtree_end(root) };
         let root_box = self.export_root_box(root);
         // Ancestors' tags, to keep inline content inside links, headings and buttons.
@@ -220,12 +243,25 @@ impl RuntimeCore {
             let n = &self.tree.nodes[i];
             let end = self.subtree_end(i);
             while stack.last().is_some_and(|&(e, _)| i >= e) { stack.pop(); }
-            if !self.modal_member(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 || n.is_secure() {
+            if !self.modal_member(i) || n.hidden() || self.subtree_exiting(i) || n.vis.opacity <= 0.01 {
                 i = end;
                 continue;
             }
             let inline = stack.iter().any(|&(_, t)| matches!(t, "a" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "span" | "p"));
             let node_root = if i == root { root_box } else { css::RootBox::Child };
+            // Minimum UTF-8 bytes any emitted node adds (`<img>` = 5; root adds ` data-rune-static` = 17).
+            let min_node = if stack.is_empty() { 22 } else { 5 };
+            if n.is_secure() {
+                redacted_secure += 1;
+                if !exclude_secure {
+                    writer.would_fit(min_node)?;
+                    let node = self.export_input_placeholder(i, stack.len(), inline, node_root);
+                    writer.reserve(export_node_min_bytes(&node))?;
+                    out.push(node);
+                }
+                i = end;
+                continue;
+            }
             if n.inert() {
                 let ok = if i < inert_spacer_end {
                     self.inert_spacer_occupies_flow(i)
@@ -239,18 +275,24 @@ impl RuntimeCore {
                     i = end;
                     continue;
                 }
+                writer.would_fit(min_node)?;
                 let node = self.export_inert_spacer(i, stack.len(), inline, node_root);
+                writer.reserve(export_node_min_bytes(&node))?;
                 stack.push((end, node.tag));
                 out.push(node);
                 i += 1;
                 continue;
             }
             if n.input.is_some() {
-                out.push(self.export_input_placeholder(i, stack.len(), inline, node_root));
+                writer.would_fit(min_node)?;
+                let node = self.export_input_placeholder(i, stack.len(), inline, node_root);
+                writer.reserve(export_node_min_bytes(&node))?;
+                out.push(node);
                 i = end;
                 continue;
             }
-            let mut node = self.export_node(i, stack.len(), inline, node_root);
+            writer.would_fit(min_node)?;
+            let mut node = self.export_node(i, stack.len(), inline, node_root, &mut writer)?;
             // A page's text selects as the live mirror's will, once the wasm takes over: not
             // inside a control, unless it's `El::selectable`.
             if let Some(&on) = selects.get(i) {
@@ -272,7 +314,7 @@ impl RuntimeCore {
             if out.last().is_some_and(|e| e.tag == "img") { i = end; stack.pop(); continue; }
             i += 1;
         }
-        out
+        Ok((out, redacted_secure))
     }
 
     /// Exports a visible, non-secure text field as an inert, non-focusable, size/style-only
@@ -317,7 +359,14 @@ impl RuntimeCore {
         }
     }
 
-    fn export_node(&self, i: usize, depth: usize, inline: bool, root_box: css::RootBox) -> ExportNode {
+    fn export_node(
+        &self,
+        i: usize,
+        depth: usize,
+        inline: bool,
+        root_box: css::RootBox,
+        writer: &mut page::BoundedWriter,
+    ) -> Result<ExportNode, usize> {
         let n = &self.tree.nodes[i];
         let mut attrs = String::new();
         let mut inner = String::new();
@@ -325,7 +374,10 @@ impl RuntimeCore {
         let label = n.label.as_deref().filter(|s| !s.trim().is_empty());
         let pixels = n.vis.cold.pixels.as_ref().filter(|_| n.vis.cold.pixels_wrap.is_none() && i + 1 == self.subtree_end(i));
         let web_img = n.vis.cold.web_image.as_deref().filter(|_| i + 1 == self.subtree_end(i));
-        let pixels_url = pixels.and_then(|p| p.source_url()).or_else(|| web_img.map(|w| w.url.as_ref()));
+        let pixels_url: Option<Cow<'_, str>> = pixels
+            .and_then(|p| p.source_url())
+            .and_then(|u| crate::open_url::check_image_url(u).ok().map(Cow::Owned))
+            .or_else(|| web_img.map(|w| Cow::Borrowed(w.url.as_ref())));
         let list_start = (n.role() == "list")
             .then(|| n.a11y.more.as_deref().and_then(|m| m.list_start))
             .flatten();
@@ -377,7 +429,7 @@ impl RuntimeCore {
             let [x0, y0, x1, y1] = n.target;
             let alt = label.or(help_label.as_deref()).unwrap_or("");
             attrs.push_str(" src=\"");
-            write_escaped(&mut attrs, url);
+            write_escaped(&mut attrs, &url);
             attrs.push_str("\" alt=\"");
             write_escaped(&mut attrs, alt);
             write!(
@@ -388,9 +440,9 @@ impl RuntimeCore {
             )
             .ok();
             // `page` adds `sizes`, which needs every width.
-            if let Some(set) = pixels.and_then(|p| p.source_set()) {
+            if let Some(set) = pixels.and_then(|p| p.source_set()).and_then(sanitize_srcset) {
                 attrs.push_str(" srcset=\"");
-                write_escaped(&mut attrs, set);
+                write_escaped(&mut attrs, &set);
                 attrs.push('"');
             }
             // Images below the first screen wait until the reader scrolls near them.
@@ -473,14 +525,20 @@ impl RuntimeCore {
         } else {
             Cow::Owned(attrs)
         };
+        writer.reserve(export_shell_min_bytes(tag, depth, attrs.len()))?;
         let mut decls = css::layout(&self.export_style(i), root_box);
         let [x0, y0, x1, y1] = n.target;
         css::paint(&n.vis, (x1 - x0, y1 - y0), self.host.system_reduced_transparency, &mut decls);
         if let Some(spec) = n.text_spec().filter(|t| !t.redacted && !n.is_secure()) {
             css::text(spec, &mut decls);
-            inner = css::text_html(spec, n.input.as_deref());
-        } else if let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek) {
+            if tag != "img" {
+                inner = css::text_html_bounded(spec, n.input.as_deref(), writer)?;
+            }
+        } else if tag != "img"
+            && let Some(shape) = n.vis.resolve_shape([x1 - x0, y1 - y0], self.env.scale, crate::el::PassiveShapeMode::Peek)
+        {
             inner = css::svg(&shape, (x1 - x0, y1 - y0));
+            writer.reserve(inner.len())?;
         }
         if tag == "img" {
             let fit = if let Some(w) = web_img {
@@ -497,8 +555,56 @@ impl RuntimeCore {
                 decls.push(("image-rendering", Cow::Borrowed("pixelated")));
             }
         }
-        ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() }
+        Ok(ExportNode { path: n.path.to_string(), depth, tag, attrs, inner, decls, width: x1 - x0, text: n.text().is_some() })
     }
+}
+
+/// Strict lower bound on the UTF-8 byte length of `tag`'s opening/closing tags and attributes
+/// (excluding `inner`, classes, and CSS).
+fn export_shell_min_bytes(tag: &'static str, depth: usize, attrs_len: usize) -> usize {
+    let open = 2
+        + tag.len()
+        + if depth == 0 { " data-rune-static".len() } else { 0 }
+        + attrs_len;
+    if tag == "img" { open } else { open + 3 + tag.len() }
+}
+
+/// Strict lower bound on the UTF-8 byte length `node` contributes to single-width static HTML
+/// `body` (tags, root `data-rune-static`, attributes, and inner HTML; omits classes and CSS).
+fn export_node_min_bytes(node: &ExportNode) -> usize {
+    let shell = export_shell_min_bytes(node.tag, node.depth, node.attrs.len());
+    if node.tag == "img" { shell } else { shell + node.inner.len() }
+}
+
+fn sanitize_srcset(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut iter = trimmed.split_ascii_whitespace();
+        let Some(url) = iter.next() else { continue };
+        let Ok(safe_url) = crate::open_url::check_image_url(url) else { continue };
+        let desc = iter.next();
+        if iter.next().is_some() {
+            continue;
+        }
+        if let Some(d) = desc
+            && !d.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str(", ");
+        }
+        out.push_str(&safe_url);
+        if let Some(d) = desc {
+            out.push(' ');
+            out.push_str(d);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn positive_len(raw: CompactLength) -> bool {

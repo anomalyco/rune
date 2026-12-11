@@ -629,40 +629,21 @@ impl RuntimeCore {
             tx.live_only = false;
             tx.local_only = false;
             let mut ran_cb = false;
-            let ok = self.run_guarded_handler(app, tx, |this, app, out| match read {
-                crate::el::PickRead::Element { within, x, y, pick, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let picked = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
-                },
-                crate::el::PickRead::Stack { within, x, y, pick, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let picked = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), picked, out);
-                },
-                crate::el::PickRead::TextOffset { key, x, y, f } => if let Some(f) = f.take() {
-                    ran_cb = true;
-                    if !this.paint.text_rows.is_empty() { this.fill_text_near(); }
-                    let offset = this.text_offset_at(&key, x, y);
-                    f(app.states(), offset, out);
-                },
-                crate::el::PickRead::TextLine { key, byte, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let line = this.text_line(&key, byte); f(app.states(), line, out);
-                },
-                crate::el::PickRead::Elements { f } => if let Some(f) = f.take() {
-                    ran_cb = true; let list = elements.get_or_insert_with(|| this.elements()); f(app.states(), list, out);
-                },
-                crate::el::PickRead::FrameDamage { f } => if let Some(f) = f.take() {
-                    ran_cb = true; let dmg = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), dmg, out);
-                },
-                crate::el::PickRead::Layout { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let rect = this.window_layout_now(&key); f(app.states(), rect, out);
-                },
-                crate::el::PickRead::Presented { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let drawn = this.presented(&key); f(app.states(), drawn, out);
-                },
-                crate::el::PickRead::RevealCaret { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let rect = this.reveal_caret(&key); f(app.states(), rect, out);
-                },
-                crate::el::PickRead::Anchor { key, f } => if let Some(f) = f.take() {
-                    ran_cb = true; let anchor = this.virtual_anchor(&key); f(app.states(), anchor, out);
-                },
+            let ok = self.run_guarded_handler(app, tx, |this, app, out| {
+                use crate::el::PickRead as P;
+                match read {
+                    P::Element { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.element_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::Stack { within, x, y, pick, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.elements_at_within(within.as_deref(), x, y, pick); f(app.states(), v, out); },
+                    P::TextOffset { key, x, y, f } => if let Some(f) = f.take() { ran_cb = true; if !this.paint.text_rows.is_empty() { this.fill_text_near(); } let v = this.text_offset_at(&key, x, y); f(app.states(), v, out); },
+                    P::TextLine { key, byte, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.text_line(&key, byte); f(app.states(), v, out); },
+                    P::Elements { f } => if let Some(f) = f.take() { ran_cb = true; let v = elements.get_or_insert_with(|| this.elements()); f(app.states(), v, out); },
+                    P::FrameDamage { f } => if let Some(f) = f.take() { ran_cb = true; let v = frame_damage.get_or_insert_with(|| this.frame_damage()); f(app.states(), v, out); },
+                    P::Layout { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.window_layout_now(&key); f(app.states(), v, out); },
+                    P::Presented { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.presented(&key); f(app.states(), v, out); },
+                    P::RevealCaret { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.reveal_caret(&key); f(app.states(), v, out); },
+                    P::Anchor { key, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.virtual_anchor(&key); f(app.states(), v, out); },
+                    P::StaticHtml { opts, f } => if let Some(f) = f.take() { ran_cb = true; let v = this.snapshot_static_html(opts); f(app.states(), v, out); },
+                }
             });
             let (cb_live, stayed_local) = (tx.live_only, tx.stays_local());
             (tx.live_only, tx.local_only) = (outer.0, outer.1);

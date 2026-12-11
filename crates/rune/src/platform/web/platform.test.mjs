@@ -2672,3 +2672,47 @@ test('viewport emits clock_change on visibilitychange resume after timezone chan
         performance.now = origPerfNow;
     }
 });
+
+test('writeStaticSnapshot, readStaticSnapshot, and clearStaticSnapshot round-trip via localStorage and handle errors', () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+    const store = new Map();
+    const fakeStorage = {
+        getItem(k) { return store.has(k) ? store.get(k) : null; },
+        setItem(k, v) { store.set(k, String(v)); },
+        removeItem(k) { store.delete(k); },
+    };
+    try {
+        Object.defineProperty(globalThis, 'localStorage', { value: fakeStorage, configurable: true, writable: true });
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.writeStaticSnapshot('rune:snap', '<style data-rune-static></style><main data-rune-static></main>');
+        assert.equal(
+            platform.readStaticSnapshot('rune:snap'),
+            '<style data-rune-static></style><main data-rune-static></main>',
+        );
+        platform.clearStaticSnapshot('rune:snap');
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+
+        // Unavailable storage throws on write and degrades cleanly on read/clear.
+        Object.defineProperty(globalThis, 'localStorage', { value: undefined, configurable: true, writable: true });
+        assert.throws(() => platform.writeStaticSnapshot('rune:snap', 'x'), /unavailable/i);
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.clearStaticSnapshot('rune:snap');
+
+        // QuotaExceededError propagates from writeStaticSnapshot so Rust returns Err.
+        Object.defineProperty(globalThis, 'localStorage', {
+            value: {
+                getItem() { throw new Error('blocked'); },
+                setItem() { throw new DOMException('Quota exceeded', 'QuotaExceededError'); },
+                removeItem() { throw new Error('blocked'); },
+            },
+            configurable: true,
+            writable: true,
+        });
+        assert.throws(() => platform.writeStaticSnapshot('rune:snap', 'x'), /Quota/i);
+        assert.equal(platform.readStaticSnapshot('rune:snap'), undefined);
+        platform.clearStaticSnapshot('rune:snap');
+    } finally {
+        if (saved) Object.defineProperty(globalThis, 'localStorage', saved);
+        else delete globalThis.localStorage;
+    }
+});

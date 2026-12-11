@@ -160,6 +160,23 @@ impl<S: 'static> AppHandle<S> {
         self.shared.push_update(Box::new(f));
     }
 
+    /// Captures the running app's current laid-out frame as a static `[data-rune-static]` HTML
+    /// and CSS first-frame snapshot on the UI thread without mutating layout, scroll, or
+    /// animations.
+    ///
+    /// Call [`Tx::live_only`](crate::Tx::live_only) inside `f` when persisting the snapshot
+    /// without changing view state so no extra view rebuild is triggered.
+    pub fn snapshot_static_html(
+        &self,
+        opts: crate::StaticHtmlOptions,
+        f: impl FnOnce(&mut S, Result<crate::StaticHtmlSnapshot, crate::StaticHtmlError>, &mut Tx) + Send + 'static,
+    ) {
+        self.update_if(move |_, tx| {
+            tx.snapshot_static_html(opts, f);
+            false
+        });
+    }
+
     /// Requests a Wayland `ext_session_lock_v1` screen lock on this app's display session.
     ///
     /// Create one [`WaylandSurface::SessionLock`](crate::WaylandSurface::SessionLock) overlay per

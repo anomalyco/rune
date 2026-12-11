@@ -10,7 +10,7 @@ use taffy::style::{
     LengthPercentageAuto, Overflow, Position, RepetitionCount, Style, TrackSizingFunction,
 };
 
-use super::{escape_cow, write_escaped};
+use super::page::BoundedWriter;
 use crate::color::Color;
 use crate::el::{GradientGeometry, RadialGradient, TextSpec, Visual};
 
@@ -36,6 +36,7 @@ fn write_i64(out: &mut String, n: i64) {
 }
 
 pub(super) fn write_num(out: &mut String, v: f32) {
+    if !v.is_finite() { out.push('0'); return; }
     let r = (v * 100.0).round() / 100.0;
     if r == r.trunc() { write_i64(out, r as i64); } else { write!(out, "{r}").ok(); }
 }
@@ -361,14 +362,17 @@ pub(super) fn paint(v: &Visual, size: (f32, f32), reduced_transparency: bool, d:
     let mut wrapped_bg = false;
     if let Some(([rx, ry, rw, rh], wrap)) = v.cold.pixels_wrap
         && rw > 0.0 && rh > 0.0 && rx.is_finite() && ry.is_finite() && rw.is_finite() && rh.is_finite()
-        && let Some(url) = v.cold.pixels.as_ref().and_then(|p| p.source_url())
+        && let Some(url) = v.cold.pixels.as_ref()
+            .and_then(|p| p.source_url())
+            .and_then(|u| crate::open_url::check_image_url(u).ok())
     {
         const CSS_URL_LUT: [u8; 256] = {
             let mut t = [0u8; 256];
             t[b'\\' as usize] = 1; t[b'"' as usize] = 2; t[b'\n' as usize] = 3; t[b'\r' as usize] = 3;
+            t[b'\'' as usize] = 4; t[b'<' as usize] = 5; t[b'>' as usize] = 6;
             t
         };
-        const CSS_URL_ESC: [&str; 4] = ["", "\\\\", "\\\"", ""];
+        const CSS_URL_ESC: [&str; 7] = ["", "\\\\", "\\\"", "", "\\'", "\\3c ", "\\3e "];
         let repeat = if matches!(wrap, crate::PixelsWrap::Repeat) { "repeat" } else { "no-repeat" };
         bg.push_str("url(\"");
         let mut last = 0;
@@ -504,6 +508,18 @@ fn mask([l, t, r, b]: [f32; 4], axes: crate::el::ClipAxes, d: &mut Decls) {
     if count == 2 { push_b(d, "-webkit-mask-composite", "source-in"); push_b(d, "mask-composite", "intersect"); }
 }
 
+fn sanitize_span_family(list: &str) -> String {
+    let base = crate::runtime::web_a11y::sanitize_font_family(list);
+    let mut out = String::with_capacity(base.len());
+    for ch in base.chars() {
+        if !matches!(ch, '(' | ')' | ':' | '/') {
+            out.push(ch);
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.len() == out.len() { out } else { trimmed.to_owned() }
+}
+
 fn family(f: crate::tok::Family) -> Cow<'static, str> {
     match f {
         crate::tok::Family::Sans => Cow::Borrowed("var(--rune-sans)"),
@@ -585,13 +601,28 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 }
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
+#[cfg(test)]
 pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -> String {
+    let mut writer = BoundedWriter::new(0, None);
+    text_html_bounded(spec, input, &mut writer)
+        .expect("unbounded text_html cannot exceed byte limit")
+}
+
+/// Writes escaped inline HTML for a text node through `writer`, aborting immediately with
+/// `Err(running_bytes)` once exceeding the configured byte cap (even partway through a single
+/// large rich-text node).
+pub(super) fn text_html_bounded(
+    spec: &TextSpec,
+    input: Option<&crate::el::InputSpec>,
+    writer: &mut BoundedWriter,
+) -> Result<String, usize> {
     let content = spec.display_str(input);
     if content.is_empty() && spec.cold.source.is_some() {
-        return spec
-            .extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT)
-            .map(|t| match escape_cow(&t) { Cow::Borrowed(_) => t.into_owned(), Cow::Owned(s) => s })
-            .unwrap_or_default();
+        let mut out = String::new();
+        if let Some(t) = spec.extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT) {
+            writer.push_escaped(&mut out, &t)?;
+        }
+        return Ok(out);
     }
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
@@ -613,7 +644,8 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = String::with_capacity(content.len());
+    let cap = writer.remaining().map_or(content.len(), |rem| content.len().min(rem));
+    let mut out = String::with_capacity(cap);
     let mut style = String::new();
     let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
     let mut open_link: Option<usize> = None;
@@ -627,16 +659,18 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             .find(|&(_, &(s, e))| (s as usize) <= a && b <= e as usize)
             .map(|(k, _)| k);
         if link != open_link {
-            if open_nowrap.take().is_some() { out.push_str("</span>"); }
-            if open_link.is_some() { out.push_str("</a>"); }
+            if open_nowrap.take().is_some() { writer.push_str(&mut out, "</span>")?; }
+            if open_link.is_some() { writer.push_str(&mut out, "</a>")?; }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
-                out.push_str("<a href=\""); write_escaped(&mut out, href); out.push_str("\">");
+                writer.push_str(&mut out, "<a href=\"")?;
+                writer.push_escaped(&mut out, href)?;
+                writer.push_str(&mut out, "\">")?;
             }
             open_link = link;
         }
         if nowrap != open_nowrap {
-            if open_nowrap.is_some() { out.push_str("</span>"); }
-            if nowrap.is_some() { out.push_str("<span style=\"white-space:pre\">"); }
+            if open_nowrap.is_some() { writer.push_str(&mut out, "</span>")?; }
+            if nowrap.is_some() { writer.push_str(&mut out, "<span style=\"white-space:pre\">")?; }
             open_nowrap = nowrap;
         }
         // What a reader of the page sees: no uncopied bytes, an image by its label.
@@ -690,16 +724,32 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             Some(crate::text::SpanFamily::Sans) => style.push_str("font-family:var(--rune-sans);"),
             Some(crate::text::SpanFamily::Mono) => style.push_str("font-family:var(--rune-mono);"),
             Some(crate::text::SpanFamily::SystemMono) => style.push_str("font-family:ui-monospace,monospace;"),
-            Some(crate::text::SpanFamily::Named(list)) => { style.push_str("font-family:"); write_escaped(&mut style, list); style.push_str(",var(--rune-sans);"); }
+            Some(crate::text::SpanFamily::Named(list)) => {
+                let clean = sanitize_span_family(list);
+                if !clean.is_empty() {
+                    style.push_str("font-family:");
+                    style.push_str(&clean);
+                    style.push_str(",var(--rune-sans);");
+                }
+            }
             None => {}
         }
         if !span_feats.is_empty() {
-            style.push_str("font-feature-settings:");
-            for (idx, (tag, val)) in span_feats.iter().enumerate() {
-                if idx > 0 { style.push(','); }
-                if let Ok(t) = std::str::from_utf8(tag) { style.push('\''); style.push_str(t); style.push_str("' "); write_u64(&mut style, u64::from(*val)); }
+            let mut wrote = false;
+            for (tag, val) in &span_feats {
+                if tag.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
+                    && let Ok(t) = std::str::from_utf8(tag)
+                {
+                    if !wrote {
+                        style.push_str("font-feature-settings:");
+                        wrote = true;
+                    } else {
+                        style.push(',');
+                    }
+                    style.push('\''); style.push_str(t); style.push_str("' "); write_u64(&mut style, u64::from(*val));
+                }
             }
-            style.push(';');
+            if wrote { style.push(';'); }
         }
         if let Some(ls) = span_letter_spacing { push_css_px(&mut style, "letter-spacing:", ls); }
         if let Some(off) = span_baseline && off != 0.0 {
@@ -707,13 +757,16 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             if !span_expand_lh { style.push_str("line-height:0;"); }
         }
         if style.is_empty() {
-            write_escaped(&mut out, &text);
+            writer.push_escaped(&mut out, &text)?;
         } else {
-            out.push_str("<span style=\""); out.push_str(style.trim_end_matches(';')); out.push_str("\">");
-            write_escaped(&mut out, &text); out.push_str("</span>");
+            writer.push_str(&mut out, "<span style=\"")?;
+            writer.push_escaped(&mut out, style.trim_end_matches(';'))?;
+            writer.push_str(&mut out, "\">")?;
+            writer.push_escaped(&mut out, &text)?;
+            writer.push_str(&mut out, "</span>")?;
         }
     }
-    if open_nowrap.is_some() { out.push_str("</span>"); }
-    if open_link.is_some() { out.push_str("</a>"); }
-    out
+    if open_nowrap.is_some() { writer.push_str(&mut out, "</span>")?; }
+    if open_link.is_some() { writer.push_str(&mut out, "</a>")?; }
+    Ok(out)
 }

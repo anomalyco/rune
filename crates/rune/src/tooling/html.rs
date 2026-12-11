@@ -3,6 +3,8 @@
 
 use super::*;
 use crate::runtime::web_export::{ExportNode, page_with_count};
+#[cfg(test)]
+use crate::runtime::web_export::{BODY_MARK, CSS_MARK};
 
 /// How long the scene may animate before it is taken as it stands, in frames at 60 Hz.
 const SETTLE_FRAMES: usize = 240;
@@ -113,26 +115,8 @@ pub(crate) fn settle_core(core: &mut crate::runtime::RuntimeCore, app: &mut dyn 
 /// Puts the stylesheet and the body into `template` at `<!-- rune:css -->` and
 /// `<!-- rune:body -->`; without those markers, before `</head>` and after `<body…>`.
 pub(crate) fn fill(template: &str, css: &str, body: &str) -> String {
-    let style = ["<style data-rune-static>", css, "</style>"].concat();
-    let with_css = if let Some(at) = template.find(CSS_MARK) {
-        [&template[..at], style.as_str(), &template[at + CSS_MARK.len()..]].concat()
-    } else if let Some(at) = template.find("</head>") {
-        [&template[..at], style.as_str(), &template[at..]].concat()
-    } else {
-        [style.as_str(), template].concat()
-    };
-    if let Some(at) = with_css.find(BODY_MARK) {
-        return [&with_css[..at], body, &with_css[at + BODY_MARK.len()..]].concat();
-    }
-    let at = with_css.find("<body").and_then(|b| with_css[b..].find('>').map(|e| b + e + 1));
-    match at {
-        Some(at) => [&with_css[..at], body, &with_css[at..]].concat(),
-        None => [with_css.as_str(), body].concat(),
-    }
+    crate::runtime::web_export::fill_template(template, css, body)
 }
-
-const CSS_MARK: &str = "<!-- rune:css -->";
-const BODY_MARK: &str = "<!-- rune:body -->";
 
 const DEFAULT_TEMPLATE: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><style>:root{--rune-sans:system-ui,sans-serif;--rune-mono:ui-monospace,monospace}body{margin:0}</style><!-- rune:css --></head><body><!-- rune:body --></body></html>";
 

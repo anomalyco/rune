@@ -330,10 +330,128 @@ pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
     (body, css)
 }
 
+pub(super) struct BoundedWriter {
+    used: usize,
+    limit: Option<usize>,
+}
+
+impl BoundedWriter {
+    #[inline]
+    pub(super) fn new(base_bytes: usize, limit: Option<usize>) -> Self {
+        Self { used: base_bytes, limit }
+    }
+
+    #[inline]
+    pub(super) fn remaining(&self) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_sub(self.used))
+    }
+
+    #[inline]
+    pub(super) fn would_fit(&self, bytes: usize) -> Result<(), usize> {
+        let next = self.used.saturating_add(bytes);
+        if let Some(limit) = self.limit
+            && next > limit
+        {
+            return Err(next);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), usize> {
+        let next = self.used.saturating_add(bytes);
+        if let Some(limit) = self.limit
+            && next > limit
+        {
+            return Err(next);
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, out: &mut String, ch: char) -> Result<(), usize> {
+        self.reserve(ch.len_utf8())?;
+        out.push(ch);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn push_str(&mut self, out: &mut String, s: &str) -> Result<(), usize> {
+        self.reserve(s.len())?;
+        out.push_str(s);
+        Ok(())
+    }
+
+    pub(super) fn push_escaped(&mut self, out: &mut String, s: &str) -> Result<(), usize> {
+        // Escaping never shrinks `s` (`escaped_len(s) >= s.len()`), so abort in O(1) if even the
+        // raw UTF-8 length exceeds the remaining budget.
+        self.would_fit(s.len())?;
+        let mut last = 0;
+        for (i, &b) in s.as_bytes().iter().enumerate() {
+            let idx = super::HTML_ESCAPE_LUT[b as usize];
+            if idx == 0 {
+                continue;
+            }
+            if i > last {
+                self.push_str(out, &s[last..i])?;
+            }
+            self.push_str(out, super::HTML_ESCAPES[idx as usize])?;
+            last = i + 1;
+        }
+        if last < s.len() {
+            self.push_str(out, &s[last..])?;
+        }
+        Ok(())
+    }
+
+    fn push_css_str(&mut self, out: &mut String, s: &str, escape: bool) -> Result<(), usize> {
+        if !escape || s.bytes().all(|b| b != b'<' && b != 0 && b != b'\r' && b != b'\n') {
+            return self.push_str(out, s);
+        }
+        for ch in s.chars() {
+            match ch {
+                '<' => self.push_str(out, "\\3c ")?,
+                '\0' | '\r' | '\n' => {}
+                _ => self.push(out, ch)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn escaped_css_len(s: &str) -> usize {
+    let mut len = 0usize;
+    for b in s.bytes() {
+        match b {
+            b'<' => len += 4,
+            0 | b'\r' | b'\n' => {}
+            _ => len += 1,
+        }
+    }
+    len
+}
+
 /// Same as [`page`], plus the total number of elements emitted in the merged HTML body.
 pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, String, usize) {
+    match page_with_limit(widths, None, 0, None, false) {
+        Ok(res) => res,
+        Err(_) => unreachable!("unbounded page serialization cannot exceed limit"),
+    }
+}
+
+/// Bounded counterpart to [`page_with_count`]: when `max_bytes` is `Some(cap)`, aborts with
+/// `Err(running_bytes)` as soon as `base_bytes + css.len() + body.len()` would exceed `cap`,
+/// without allocating unbounded CSS or HTML strings first.
+pub(crate) fn page_with_limit(
+    widths: &[(f32, Vec<ExportNode>)],
+    max_bytes: Option<usize>,
+    base_bytes: usize,
+    root_extra_attr: Option<&str>,
+    escape_css: bool,
+) -> Result<(String, String, usize), usize> {
     if widths.is_empty() {
-        return (String::new(), String::new(), 0);
+        return Ok((String::new(), String::new(), 0));
     }
     let width_count = widths.len();
     let mut roots: Vec<MergedNode<'_>> = Vec::new();
@@ -347,6 +465,13 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
     }
     let flat = flatten_merged(roots);
     let count = flat.len();
+
+    let mut min_css_bytes = base_bytes.saturating_add(BASE_CSS.len());
+    if let Some(limit) = max_bytes
+        && min_css_bytes > limit
+    {
+        return Err(min_css_bytes);
+    }
 
     // Per range: declaration text to class name.
     let mut classes: Vec<FxHashMap<String, String>> = vec![FxHashMap::default(); width_count];
@@ -396,6 +521,17 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
                     existing.clone()
                 } else {
                     let name = class_name(k, classes[k].len());
+                    if let Some(limit) = max_bytes {
+                        let decl_len = if escape_css {
+                            escaped_css_len(text_str)
+                        } else {
+                            text_str.len()
+                        };
+                        min_css_bytes = min_css_bytes.saturating_add(3 + name.len() + decl_len);
+                        if min_css_bytes > limit {
+                            return Err(min_css_bytes);
+                        }
+                    }
                     classes[k].insert(text_str.to_owned(), name.clone());
                     name
                 };
@@ -408,7 +544,9 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
         node_classes.push(mine);
     }
 
-    let mut css = String::from(BASE_CSS);
+    let mut writer = BoundedWriter::new(base_bytes, max_bytes);
+    let mut css = String::new();
+    writer.push_str(&mut css, BASE_CSS)?;
     for (k, rules) in classes.iter().enumerate() {
         if rules.is_empty() {
             continue;
@@ -416,91 +554,111 @@ pub(crate) fn page_with_count(widths: &[(f32, Vec<ExportNode>)]) -> (String, Str
         let mut sorted: Vec<(&String, &String)> = rules.iter().collect();
         sorted.sort_unstable_by(|a, b| a.1.len().cmp(&b.1.len()).then(a.1.cmp(b.1)));
         if k > 0 {
-            write!(css, "@media (min-width:{}px){{", widths[k].0).ok();
+            decl_buf.clear();
+            write!(decl_buf, "@media (min-width:{}px){{", widths[k].0).ok();
+            writer.push_str(&mut css, &decl_buf)?;
         }
         for (decls, name) in sorted {
-            css.push('.');
-            css.push_str(name);
-            css.push('{');
-            css.push_str(decls);
-            css.push('}');
+            writer.push(&mut css, '.')?;
+            writer.push_str(&mut css, name)?;
+            writer.push(&mut css, '{')?;
+            writer.push_css_str(&mut css, decls, escape_css)?;
+            writer.push(&mut css, '}')?;
         }
         if k > 0 {
-            css.push('}');
+            writer.push(&mut css, '}')?;
         }
     }
 
     let mut body = String::new();
     let mut open: Vec<&'static str> = Vec::new();
     let mut seen_ids: Option<FxHashSet<String>> = (width_count > 1).then(FxHashSet::default);
+    let mut scroll_emitted = false;
     for (node, cls) in flat.iter().zip(&node_classes) {
         while open.len() > node.depth
             && let Some(tag) = open.pop()
         {
-            body.push_str("</");
-            body.push_str(tag);
-            body.push('>');
+            writer.push_str(&mut body, "</")?;
+            writer.push_str(&mut body, tag)?;
+            writer.push(&mut body, '>')?;
         }
-        body.push('<');
-        body.push_str(node.rep.tag);
+        writer.push(&mut body, '<')?;
+        writer.push_str(&mut body, node.rep.tag)?;
         if node.depth == 0 {
-            body.push_str(" data-rune-static");
+            writer.push_str(&mut body, " data-rune-static")?;
+            if !scroll_emitted
+                && let Some(extra) = root_extra_attr
+            {
+                writer.push_str(&mut body, extra)?;
+                scroll_emitted = true;
+            }
         }
         if node.rep.text || !cls.is_empty() {
-            body.push_str(" class=\"");
+            writer.push_str(&mut body, " class=\"")?;
             let mut sep = false;
             if node.rep.text {
-                body.push('t');
+                writer.push(&mut body, 't')?;
                 sep = true;
             }
             for c in cls {
                 if sep {
-                    body.push(' ');
+                    writer.push(&mut body, ' ')?;
                 }
-                body.push_str(c);
+                writer.push_str(&mut body, c)?;
                 sep = true;
             }
-            body.push('"');
+            writer.push(&mut body, '"')?;
         }
         let attrs = emit_attrs(node, seen_ids.as_mut());
-        body.push_str(&attrs);
+        writer.push_str(&mut body, &attrs)?;
         if find_attr(&attrs, "srcset").is_some() {
-            write_sizes(&mut body, &node.found, widths);
+            write_sizes(&mut writer, &mut body, &mut decl_buf, &node.found, widths)?;
         }
-        body.push('>');
+        writer.push(&mut body, '>')?;
         if node.rep.tag == "img" {
             continue;
         }
-        body.push_str(&node.rep.inner);
+        writer.push_str(&mut body, &node.rep.inner)?;
         open.push(node.rep.tag);
     }
     while let Some(tag) = open.pop() {
-        body.push_str("</");
-        body.push_str(tag);
-        body.push('>');
+        writer.push_str(&mut body, "</")?;
+        writer.push_str(&mut body, tag)?;
+        writer.push(&mut body, '>')?;
     }
-    (body, css, count)
+    Ok((body, css, count))
 }
 
 /// An image's `sizes`: the share of the viewport it took at each width, widest first, so the
 /// browser picks a `srcset` file for the width it shows at.
-fn write_sizes(out: &mut String, found: &[Option<&ExportNode>], widths: &[(f32, Vec<ExportNode>)]) {
+fn write_sizes(
+    writer: &mut BoundedWriter,
+    out: &mut String,
+    scratch: &mut String,
+    found: &[Option<&ExportNode>],
+    widths: &[(f32, Vec<ExportNode>)],
+) -> Result<(), usize> {
     let vw = |k: usize| found[k].map(|n| (n.width / widths[k].0 * 100.0).ceil());
-    out.push_str(" sizes=\"");
+    writer.push_str(out, " sizes=\"")?;
     let mut sep = false;
     for k in (1..widths.len()).rev() {
         if let Some(v) = vw(k) {
             if sep {
-                out.push(',');
+                writer.push(out, ',')?;
             }
-            write!(out, "(min-width:{}px) {v}vw", widths[k].0).ok();
+            scratch.clear();
+            write!(scratch, "(min-width:{}px) {v}vw", widths[k].0).ok();
+            writer.push_str(out, scratch)?;
             sep = true;
         }
     }
     if sep {
-        out.push(',');
+        writer.push(out, ',')?;
     }
-    write!(out, "{}vw\"", vw(0).unwrap_or(100.0)).ok();
+    scratch.clear();
+    write!(scratch, "{}vw\"", vw(0).unwrap_or(100.0)).ok();
+    writer.push_str(out, scratch)?;
+    Ok(())
 }
 
 fn write_base36(out: &mut String, mut n: usize) {
