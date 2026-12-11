@@ -84,7 +84,7 @@ impl Glides {
     ) -> ([f32; 2], [bool; 2]) {
         let (t, frame) = (self.t, self.frame);
         let rest_corr = [round(raw[0]) - raw[0], round(raw[1]) - raw[1]];
-        if self.settled || self.reduced_motion {
+        if self.settled || self.reduced_motion || self.cpu_integer_rigid {
             // Always record the previous painted `rigid` even at rest so starting motion across
             // a half-pixel boundary on frame 1 (e.g. 10.49 -> 10.51 px) never jumps 1 px.
             self.rigid_tracks
@@ -226,7 +226,7 @@ impl Glides {
         let t = self.t;
         for a in 0..2 {
             let rc = round(tr.last_raw[a]) - tr.last_raw[a];
-            if self.settled || self.reduced_motion {
+            if self.settled || self.reduced_motion || self.cpu_integer_rigid {
                 tr.phase[a] = RigidPhase::Rest;
                 tr.corr[a] = rc;
                 continue;
@@ -289,6 +289,9 @@ impl Glides {
     /// into fresh fallback paint so it continues at exact continuous coordinates without jumping.
     #[inline]
     pub(in crate::runtime) fn seed_moving_rigid(&mut self, id: NodeId, raw: [f32; 2]) {
+        if self.settled || self.reduced_motion || self.cpu_integer_rigid {
+            return;
+        }
         self.rigid_tracks.entry(id).or_insert(RigidTrack {
             last_raw: raw,
             corr: [0.0; 2],

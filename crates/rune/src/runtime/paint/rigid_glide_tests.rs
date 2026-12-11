@@ -1,8 +1,8 @@
 use crate::el::{GrowthSpec, ScrollSpec};
 use crate::render::{KIND_GLYPH, KIND_RECT};
 use crate::{
-    Color, Cx, El, Env, FontSmoothing, GesturePhase, Runtime, Spring, TextStyle, WheelCurve,
-    WheelEvent, col, el, text,
+    Color, Cx, El, Env, FontSmoothing, GesturePhase, RendererKind, Runtime, Spring, TextStyle,
+    WheelCurve, WheelEvent, col, el, text,
 };
 
 fn whole(v: f32) -> bool {
@@ -773,4 +773,166 @@ fn cpu_windfoil_scroll_keeps_cached_atlas_glyphs_and_fast_scroll_shift() {
             "{mode:?}: CPU Windfoil atlas mask growth must stay bounded ({added} added for {glyph_count} glyphs)"
         );
     }
+}
+
+#[test]
+fn cpu_renderer_rigid_glide_unit_snaps_to_whole_pixels_without_easing() {
+    let id = rune_motion::NodeId(201);
+    let mut g = super::Glides::default();
+    g.set_cpu_integer_rigid(true);
+
+    // Resting and moving frames on CPU always snap to whole physical pixels with zero glide/easing.
+    for (frame, y) in [10.35_f32, 10.75, 11.55, 12.15, 12.60].into_iter().enumerate() {
+        g.begin_frame(frame as f64 / 120.0, [800.0, 600.0]);
+        let (corr, gliding) = g.rigid_glide(id, [0.0, y], [false, frame > 0], [false, false], true);
+        assert_eq!(corr, [0.0, 0.0], "frame={frame}: CPU rigid_glide must emit zero subpixel corr");
+        assert_eq!(gliding, [false, false], "frame={frame}: CPU rigid_glide must disable gliding");
+        assert!(!g.easing(), "frame={frame}: CPU rigid_glide must not schedule easing frames");
+        assert!(!g.has_active_rigid(id), "frame={frame}: CPU rigid_glide must stay at Rest");
+        let shift = super::rigid_shift_px([0.0, y], corr, gliding);
+        assert!(whole(shift[0]) && whole(shift[1]), "frame={frame}: shift must be integer: {shift:?}");
+        assert_eq!(shift[1], (y + 0.5).floor(), "frame={frame}: expected round({y})");
+    }
+
+    // `settle_rigid` and `seed_moving_rigid` stay inert at Rest under CPU integer rigid mode.
+    g.settle_rigid(id);
+    let id2 = rune_motion::NodeId(202);
+    g.seed_moving_rigid(id2, [0.0, 5.25]);
+    assert!(!g.easing());
+    assert!(!g.has_active_rigid(id));
+    assert!(!g.has_active_rigid(id2));
+
+    // Handing over back to GPU resumes continuous subpixel RigidGlide smoothly from recorded raw.
+    g.set_cpu_integer_rigid(false);
+    g.begin_frame(5.0 / 120.0, [800.0, 600.0]);
+    let (corr_gpu, gl_gpu) = g.rigid_glide(id, [0.0, 13.05], [false, true], [false, false], true);
+    assert_eq!(gl_gpu, [false, true], "GPU handover must resume subpixel RigidGlide");
+    let shift_gpu = super::rigid_shift_px([0.0, 13.05], corr_gpu, gl_gpu)[1];
+    assert!(!whole(shift_gpu), "GPU handover must allow fractional position: {shift_gpu}");
+}
+
+#[test]
+fn cpu_renderer_scroll_emits_integer_shifts_zero_subpy_and_hits_cpu_scroll_blitter_while_gpu_glides() {
+    use crate::render::cpu_boot::{CpuPainter, Scene, Target, attach_text};
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(320.0, 256.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..32).map(|i| {
+                let alpha = if i == 2 { 0.85 } else { 0.45 };
+                let shade = 0.15 + (i as f32) * 0.02;
+                el().key(format!("r{i}"))
+                    .size(320.0, 28.0)
+                    .fill(Color { r: shade, g: 0.25, b: 0.35, a: alpha })
+                    .child(text("Scroll row").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
+            }))
+    }
+
+    let scale = 1.25_f32;
+    let (w, h) = (400_u32, 320_u32);
+
+    // 1. GPU keeps full continuous 1/64-px subpixel RigidGlide during wheel scroll.
+    let mut rt_gpu = Runtime::new((), view, (320.0, 256.0), Env::new(true, scale));
+    rt_gpu.set_system_reduced_motion(false);
+    rt_gpu.set_wheel_glide(true);
+    rt_gpu.set_wheel_curve(WheelCurve::FastStart);
+    rt_gpu.frame(0.0);
+    rt_gpu.pointer_move(100.0, 100.0);
+    rt_gpu.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
+    let mut gpu_frac_frames = 0usize;
+    for _ in 0..80 {
+        let moving = rt_gpu.frame(1.0 / 120.0);
+        if !whole(fill_y_by_alpha(&rt_gpu, 0.85)) {
+            gpu_frac_frames += 1;
+        }
+        if !moving {
+            break;
+        }
+    }
+    assert!(
+        gpu_frac_frames >= 3,
+        "RendererKind::Gpu must retain continuous subpixel RigidGlide, got {gpu_frac_frames} fractional frames"
+    );
+
+    // 2. CPU snaps rigid scroll to whole physical pixels (`dy.fract() == 0.0`, `glide == [0.0; 2]`),
+    //    keeps `subpy == 0` constant (zero new vertical glyph masks), hits `PaintKeep`, and unlocks
+    //    `CpuPainter`'s whole-pixel tile scroll blitter.
+    let mut rt_cpu = Runtime::new((), view, (320.0, 256.0), Env::new(true, scale));
+    rt_cpu.set_renderer_kind(RendererKind::Cpu);
+    rt_cpu.set_system_reduced_motion(false);
+    rt_cpu.set_wheel_glide(true);
+    rt_cpu.set_wheel_curve(WheelCurve::FastStart);
+    rt_cpu.set_font_smoothing(FontSmoothing::Windfoil);
+    attach_text(&mut rt_cpu.text.atlas);
+
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    rt_cpu.frame(0.0);
+    assert!(painter.fill_masks(&mut rt_cpu.text.atlas).masks > 0);
+    let masks0 = rt_cpu.text.atlas.glyph_entries();
+    let rest_scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+    assert_eq!(rest_scene.needs_gpu(), None);
+    painter.paint(&rest_scene, &mut Target::new(&mut buf, w, h)).expect("CPU resting scroll frame");
+
+    rt_cpu.pointer_move(100.0, 100.0);
+    rt_cpu.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
+
+    let mut prev_y = fill_y_by_alpha(&rt_cpu, 0.85);
+    assert!(whole(prev_y), "CPU resting frame starts on whole pixel: {prev_y}");
+    let mut moved_frames = 0usize;
+    let mut scroll_blits = 0usize;
+    let mut max_kept = 0usize;
+    for step in 1..=80 {
+        let moving = rt_cpu.frame(1.0 / 120.0);
+        let y = fill_y_by_alpha(&rt_cpu, 0.85);
+        let dy = y - prev_y;
+        assert!(whole(y), "step={step}: CPU scroll rect y must stay whole physical pixel: {y}");
+        assert!(whole(dy), "step={step}: CPU scroll dy must stay exact integer: {dy}");
+        assert!(
+            rt_cpu
+                .instances
+                .iter()
+                .filter(|i| i.params[1] == KIND_GLYPH)
+                .all(|g| whole(g.rect[1]) && g.radii[3] == 0.0),
+            "step={step}: CPU scroll glyphs must stay integer-positioned Emit::Atlas"
+        );
+        assert_eq!(
+            painter.fill_masks(&mut rt_cpu.text.atlas).masks,
+            0,
+            "step={step}: CPU scroll must keep subpy == 0 with zero extra vertical glyph mask fills"
+        );
+        assert_eq!(
+            rt_cpu.text.atlas.glyph_entries(),
+            masks0,
+            "step={step}: CPU scroll must not populate extra GLIDE_PHASES glyph masks"
+        );
+        let scene = Scene::new(&rt_cpu.instances, &rt_cpu.text.atlas, &rt_cpu.images, (w, h), rt_cpu.clear_color());
+        assert_eq!(scene.needs_gpu(), None);
+        let painted = painter.paint(&scene, &mut Target::new(&mut buf, w, h)).expect("CPU scroll frame");
+        if dy != 0.0 {
+            moved_frames += 1;
+            max_kept = max_kept.max(rt_cpu.paint_keep_last_kept());
+            if let Some((_, (bdx, bdy))) = painted.scrolled {
+                assert_eq!(bdx, 0);
+                assert_eq!(bdy, dy as i32);
+                assert!(
+                    painted.dirty_tiles < painted.tiles,
+                    "step={step}: scroll blit must repaint fewer than all {} tiles (got {})",
+                    painted.tiles,
+                    painted.dirty_tiles
+                );
+                scroll_blits += 1;
+            }
+        }
+        assert_eq!(rt_cpu.paint_keep_mismatches(), 0, "step={step}: PaintKeep mismatch");
+        prev_y = y;
+        if !moving {
+            break;
+        }
+    }
+    assert!(moved_frames >= 3, "expected multiple CPU scroll steps, got {moved_frames}");
+    assert!(scroll_blits >= 3, "expected CpuPainter scroll blits on CPU scroll, got {scroll_blits}/{moved_frames}");
+    assert!(max_kept > 0, "expected PaintKeep shift reuse on CPU scroll");
 }

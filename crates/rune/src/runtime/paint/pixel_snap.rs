@@ -279,6 +279,10 @@ pub(in crate::runtime) struct Glides {
     settled: bool,
     /// System/app Reduce Motion is enabled: rigid glides land immediately at rest.
     reduced_motion: bool,
+    /// CPU software renderer (`RendererKind::Cpu`): rigid translations snap to whole physical
+    /// pixels (`round(raw)`) with zero sub-pixel glide so `PaintKeep` and `CpuPainter`'s tile
+    /// scroll blitter stay active and vertical glyph phase `subpy` stays `0`.
+    cpu_integer_rigid: bool,
 }
 
 /// Frames a glide outlives its node's last paint (a cached subtree, a removed node).
@@ -487,6 +491,13 @@ impl Glides {
     #[inline]
     pub(in crate::runtime) fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
+    }
+
+    /// Marks whether `RendererKind::Cpu` is active so rigid scroll and growth translations snap
+    /// to whole physical pixels instead of gliding sub-pixel.
+    #[inline]
+    pub(in crate::runtime) fn set_cpu_integer_rigid(&mut self, cpu: bool) {
+        self.cpu_integer_rigid = cpu;
     }
 
     /// Whether a scaled layer's correction is still easing in or out: the last paint asks for

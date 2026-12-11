@@ -151,6 +151,7 @@ impl RuntimeCore {
         }
         self.paint.pixel_snap.set_settled(self.settled);
         self.paint.pixel_snap.set_reduced_motion(self.reduced_motion);
+        self.paint.pixel_snap.set_cpu_integer_rigid(self.host.renderer_kind.is_cpu());
         PaintFrameInit {
             video_clock,
             video_signature,

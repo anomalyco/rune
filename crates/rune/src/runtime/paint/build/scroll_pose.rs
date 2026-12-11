@@ -379,6 +379,22 @@ impl RuntimeCore {
                 s,
             ),
         ];
+        if self.host.renderer_kind.is_cpu() {
+            // CPU software rendering snaps rigid scroll and growth translations to whole physical
+            // pixels (`round(raw)`) so `PaintKeep` and `CpuPainter`'s tile scroll blitter hit and
+            // glyph `subpy` stays 0. Keep `rigid_tracks` synced at `Rest` so a later CPU->GPU
+            // handover starts smoothly across half-pixel boundaries.
+            let _ = self.paint.pixel_snap.rigid_glide(
+                id,
+                raw,
+                [false, false],
+                [false, false],
+                false,
+            );
+            next_cold.rigid_corr = [0.0; 2];
+            next_cold.rigid_gliding = [false; 2];
+            return;
+        }
         if is_scroll
             && let Some(st) = self.scroll.scrolls.get(&id)
         {
