@@ -177,6 +177,7 @@ pub(super) fn dispatch_with_target(
     let mut pending_exclude_from_capture: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_translucent: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_pointer_icon: Option<(LocalRef, jmethodID, i32)> = None;
+    let mut pending_back_intercept: Option<(LocalRef, jmethodID, bool)> = None;
     let mut pending_picks: Vec<(Arc<Mutex<Option<ViewBridge>>>, PickRequest)> = Vec::new();
     let mut pending_presences: Vec<(Arc<Mutex<Option<ViewBridge>>>, PresenceRequest)> = Vec::new();
     let mut shutdown_bridge = ShutdownBridgeGuard { env, bridge: None };
@@ -600,6 +601,7 @@ pub(super) fn dispatch_with_target(
             }
             pending_translucent = host.take_surface_translucent_sync(env);
             pending_pointer_icon = host.take_pointer_icon_sync(env);
+            pending_back_intercept = host.take_back_gesture_intercept_sync(env);
         }
         if shutdown {
             shutdown_bridge.bridge = host.take_bridge_for_shutdown(env);
@@ -623,6 +625,11 @@ pub(super) fn dispatch_with_target(
         // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
         // not borrowed.
         unsafe { call_void_int(env, obj.obj(), method, icon_type) };
+    }
+    if let Some((obj, method, enabled)) = pending_back_intercept {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST` is
+        // not borrowed (toggling `OnBackInvokedDispatcher` interacts with the Activity window).
+        unsafe { call_void_bool(env, obj.obj(), method, enabled) };
     }
 
     #[cfg(feature = "accessibility")]

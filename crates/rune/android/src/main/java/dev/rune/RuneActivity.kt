@@ -43,6 +43,7 @@ open class RuneActivity : Activity() {
     private var lastLocaleTags: String = ""
     private var retainedHostToken: Long = 0L
     private var backCallback: Any? = null
+    private var backGestureInterceptEnabled: Boolean = false
     private var pendingPickRequestId: Long? = null
     private lateinit var userPresence: RuneUserPresence
     private lateinit var displayFeatures: RuneDisplayFeatures
@@ -116,11 +117,42 @@ open class RuneActivity : Activity() {
             dispatchViewIntent(intent)
         }
 
-        registerBackCallback()
+        runeView.onBackGestureInterceptChanged = { enabled ->
+            setBackGestureInterceptEnabled(enabled)
+        }
+    }
+
+    /**
+     * Toggles interception of Android 13+ system Back / Android 14+ predictive back gestures on
+     * this activity's [OnBackInvokedDispatcher].
+     *
+     * Registers [OnBackAnimationCallback] (API 34+) / [OnBackInvokedCallback] (API 33) only while
+     * [enabled] is `true` and unregisters it cleanly when `false`, allowing Android to play its
+     * native predictive back-to-home animation whenever Rune has no active `on_back_gesture`
+     * handler, poppable overlay, or stacked page.
+     */
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (backGestureInterceptEnabled == enabled) {
+            if (enabled && backCallback == null) {
+                registerBackCallback()
+            }
+            return
+        }
+        backGestureInterceptEnabled = enabled
+        if (enabled) {
+            registerBackCallback()
+        } else {
+            unregisterBackCallback()
+        }
     }
 
     private fun registerBackCallback() {
-        if (Build.VERSION.SDK_INT < 33 || backCallback != null || isDestroyed || !::runeView.isInitialized) {
+        if (Build.VERSION.SDK_INT < 33 ||
+            !backGestureInterceptEnabled ||
+            backCallback != null ||
+            isDestroyed ||
+            !::runeView.isInitialized
+        ) {
             return
         }
         val cb: OnBackInvokedCallback = if (Build.VERSION.SDK_INT >= 34) {
@@ -133,10 +165,14 @@ open class RuneActivity : Activity() {
             }
         }
         backCallback = cb
-        onBackInvokedDispatcher.registerOnBackInvokedCallback(
-            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
-            cb,
-        )
+        try {
+            onBackInvokedDispatcher.registerOnBackInvokedCallback(
+                OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                cb,
+            )
+        } catch (_: Throwable) {
+            backCallback = null
+        }
     }
 
     private fun unregisterBackCallback() {
@@ -154,7 +190,9 @@ open class RuneActivity : Activity() {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        registerBackCallback()
+        if (backGestureInterceptEnabled) {
+            registerBackCallback()
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -346,6 +384,7 @@ open class RuneActivity : Activity() {
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
+                runeView.onBackGestureInterceptChanged = null
                 runeView.detachForConfigChange()
             }
         } else {
@@ -360,6 +399,7 @@ open class RuneActivity : Activity() {
             if (::runeView.isInitialized) {
                 runeView.onDocumentPick = null
                 runeView.onUserPresence = null
+                runeView.onBackGestureInterceptChanged = null
                 runeView.onDestroy()
             }
         }

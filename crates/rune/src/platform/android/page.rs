@@ -75,6 +75,7 @@ pub(super) trait AndroidPage {
     fn has_pending_shared_windows(&self) -> bool;
     fn take_pending_shared_windows(&mut self) -> Vec<crate::AnyWindowSpec>;
     fn take_shell_action(&mut self) -> PageShellAction;
+    fn has_back_gesture_handler(&self) -> bool;
     fn dispatch_back_gesture(&mut self, event: crate::BackGestureEvent, env: StackEnv, wake: &Waker) -> bool;
     fn dispatch_escape(&mut self, env: StackEnv, wake: &Waker) -> bool;
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
@@ -296,6 +297,8 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     fn take_shell_action(&mut self) -> PageShellAction {
         self.take_shell_action_inner()
     }
+
+    fn has_back_gesture_handler(&self) -> bool { self.has_back_gesture_handler_inner() }
 
     fn dispatch_back_gesture(
         &mut self,

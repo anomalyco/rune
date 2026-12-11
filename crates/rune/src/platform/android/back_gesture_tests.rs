@@ -4,8 +4,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::tok::type_;
 use crate::{
-    App, AppSpec, BackGestureEvent, BackSwipeEdge, Key, WindowSpec, col, el,
+    App, AppSpec, BackGestureEvent, BackSwipeEdge, Key, TextEdit, WindowSpec, col, el, text_input,
 };
 
 use super::machine::{Effect, Event, RawBackGesture, State, step};
@@ -352,4 +353,213 @@ fn page_stack_unconsumed_commit_pops_stacked_page_and_consumed_keeps_it() {
         BackOutcome::Consumed,
     );
     assert_eq!(stack.visible_keys(), ["main"]);
+}
+
+#[test]
+fn page_stack_back_gesture_intercept_tracks_handlers_overlays_inputs_and_pages() {
+    struct Root {
+        sheet_open: bool,
+        modal_open: bool,
+        popover_open: bool,
+        note: TextEdit,
+    }
+
+    let root_app = App::new(AppSpec::new(
+        "Root",
+        (360.0, 800.0),
+        || Root {
+            sheet_open: false,
+            modal_open: false,
+            popover_open: false,
+            note: TextEdit::new(""),
+        },
+        |s, _| {
+            let mut root = col()
+                .w_full()
+                .h_full()
+                .child(
+                    el().key("plain_btn")
+                        .size(120.0, 40.0)
+                        .focusable(true)
+                        .on_press(|_: &mut Root| {}),
+                )
+                .child(
+                    el().key("disabled_back")
+                        .size(120.0, 40.0)
+                        .disabled(true)
+                        .on_back_gesture(|_: &mut Root, _, _| true),
+                )
+                .child(
+                    el().key("toggle_sheet")
+                        .size(120.0, 40.0)
+                        .focusable(true)
+                        .on_press(|s: &mut Root| s.sheet_open = !s.sheet_open),
+                )
+                .child(
+                    el().key("open_modal")
+                        .size(120.0, 40.0)
+                        .focusable(true)
+                        .on_press(|s: &mut Root| s.modal_open = true),
+                )
+                .child(
+                    el().key("open_popover")
+                        .size(120.0, 40.0)
+                        .focusable(true)
+                        .on_press(|s: &mut Root| s.popover_open = true),
+                )
+                .child(
+                    text_input(&s.note, type_::BODY)
+                        .key("field")
+                        .size(200.0, 40.0)
+                        .on_edit(|s: &mut Root| &mut s.note),
+                );
+            if s.sheet_open {
+                root = root.child(
+                    el().key("sheet")
+                        .size(200.0, 80.0)
+                        .on_back_gesture(|s: &mut Root, ev, _| {
+                            if ev.is_commit() {
+                                s.sheet_open = false;
+                            }
+                            true
+                        }),
+                );
+            }
+            if s.modal_open {
+                root = root.child(
+                    el().key("dialog")
+                        .size(200.0, 80.0)
+                        .modal(false, |s: &mut Root| s.modal_open = false),
+                );
+            }
+            if s.popover_open {
+                root = root.child(
+                    el().key("popover")
+                        .size(200.0, 80.0)
+                        .on_escape(|s: &mut Root, _| s.popover_open = false),
+                );
+            }
+            root
+        },
+    ));
+
+    let mut stack = make_stack();
+    assert!(!stack.has_back_gesture_handler());
+    stack.set_initial(vec![WindowSpec::from_app("main", root_app).into()]);
+    assert!(!stack.has_back_gesture_handler());
+    stack.step_top_frame(0.0);
+
+    // Plain root (even with a disabled on_back_gesture or focused button) lets Android play
+    // its native predictive back-to-home animation.
+    assert!(!stack.has_back_gesture_handler());
+    assert!(stack.tap_top("plain_btn"));
+    stack.step_top_frame(0.0);
+    assert!(!stack.has_back_gesture_handler());
+
+    // Mounting/unmounting an enabled El::on_back_gesture toggles false -> true -> false.
+    assert!(stack.tap_top("toggle_sheet"));
+    stack.step_top_frame(0.0);
+    assert!(stack.has_back_gesture_handler());
+    assert_eq!(stack.handle_back_gesture(BackGestureEvent::Committed), BackOutcome::Consumed);
+    stack.step_top_frame(0.0);
+    assert!(!stack.has_back_gesture_handler());
+
+    // Active modal dialog toggles false -> true -> false.
+    assert!(stack.tap_top("open_modal"));
+    stack.step_top_frame(0.0);
+    assert!(stack.has_back_gesture_handler());
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(0.0);
+    assert!(!stack.has_back_gesture_handler());
+
+    // Live El::on_escape overlay toggles false -> true -> false.
+    assert!(stack.tap_top("open_popover"));
+    stack.step_top_frame(0.0);
+    assert!(stack.has_back_gesture_handler());
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(0.0);
+    assert!(!stack.has_back_gesture_handler());
+
+    // Focused text input toggles false -> true -> false.
+    assert!(stack.tap_top("field"));
+    stack.step_top_frame(0.0);
+    assert!(stack.has_back_gesture_handler());
+    assert_eq!(stack.handle_back(), BackOutcome::Consumed);
+    stack.step_top_frame(0.0);
+    assert!(!stack.has_back_gesture_handler());
+
+    // App::on_back_gesture enables interception even before the first frame (pending page).
+    let app_hook = App::new(AppSpec::new("Hook", (360.0, 800.0), || (), |_, _| el()))
+        .on_back_gesture(|_, _, _| true);
+    let mut hook_stack = make_stack();
+    hook_stack.set_initial(vec![WindowSpec::from_app("main", app_hook).into()]);
+    assert!(hook_stack.has_back_gesture_handler());
+    hook_stack.step_top_frame(0.0);
+    assert!(hook_stack.has_back_gesture_handler());
+
+    // A poppable stacked page enables interception until popped back to root.
+    let plain_root = WindowSpec::new("main", AppSpec::new("Main", (360.0, 800.0), || (), |_, _| el()));
+    let plain_detail = WindowSpec::new("detail", AppSpec::new("Detail", (360.0, 800.0), || (), |_, _| el()));
+    let mut paged_stack = make_stack();
+    paged_stack.set_initial(vec![plain_root.into(), plain_detail.into()]);
+    assert!(paged_stack.has_back_gesture_handler());
+    paged_stack.step_top_frame(0.0);
+    assert!(paged_stack.has_back_gesture_handler());
+    assert_eq!(paged_stack.handle_back(), BackOutcome::Consumed);
+    assert_eq!(paged_stack.visible_keys(), ["main"]);
+    assert!(!paged_stack.has_back_gesture_handler());
+}
+
+#[test]
+fn kotlin_and_jni_register_predictive_back_callback_dynamically() {
+    let activity_src = include_str!("../../../android/src/main/java/dev/rune/RuneActivity.kt");
+    let view_src = include_str!("../../../android/src/main/java/dev/rune/RuneView.kt");
+    let host_mod_src = include_str!("host/mod.rs");
+    let emit_src = include_str!("host/emit.rs");
+    let jni_src = include_str!("host/jni.rs");
+
+    // RuneActivity exposes setBackGestureInterceptEnabled(Boolean) and only registers its
+    // OnBackAnimationCallback / OnBackInvokedCallback when enabled == true.
+    assert!(activity_src.contains("fun setBackGestureInterceptEnabled(enabled: Boolean)"));
+    assert!(activity_src.contains("runeView.onBackGestureInterceptChanged = { enabled ->"));
+    assert!(activity_src.contains("!backGestureInterceptEnabled ||"));
+
+    let on_create_start = activity_src
+        .find("override fun onCreate(")
+        .expect("RuneActivity.onCreate");
+    let on_create_end = activity_src[on_create_start..]
+        .find("fun setBackGestureInterceptEnabled(")
+        .expect("setBackGestureInterceptEnabled after onCreate");
+    assert!(
+        !activity_src[on_create_start..on_create_start + on_create_end]
+            .contains("registerBackCallback()"),
+        "RuneActivity.onCreate must not unconditionally register OnBackAnimationCallback",
+    );
+
+    let attach_start = activity_src
+        .find("override fun onAttachedToWindow()")
+        .expect("RuneActivity.onAttachedToWindow");
+    let attach_end = activity_src[attach_start..]
+        .find("override fun onDetachedFromWindow()")
+        .expect("RuneActivity.onDetachedFromWindow");
+    assert!(
+        activity_src[attach_start..attach_start + attach_end]
+            .contains("if (backGestureInterceptEnabled)"),
+        "RuneActivity.onAttachedToWindow must guard registerBackCallback() on backGestureInterceptEnabled",
+    );
+
+    // RuneView exposes setBackGestureInterceptEnabled(Boolean) for JNI, marshals off-UI-thread
+    // calls to mainHandler, and resets on teardown.
+    assert!(view_src.contains("fun setBackGestureInterceptEnabled(enabled: Boolean)"));
+    assert!(view_src.contains("mainHandler.post { setBackGestureInterceptEnabled(enabled) }"));
+    assert!(view_src.contains("var onBackGestureInterceptChanged: ((enabled: Boolean) -> Unit)? = null"));
+    assert!(view_src.contains("onBackGestureInterceptChanged = null"));
+
+    // Rust JNI bridge binds setBackGestureInterceptEnabled(Z)V and syncs on init, reattach, and dispatch.
+    assert!(host_mod_src.contains(r#"get_method(c"setBackGestureInterceptEnabled", c"(Z)V")"#));
+    assert!(host_mod_src.contains("pub(super) fn take_back_gesture_intercept_sync"));
+    assert!(host_mod_src.contains("self.back_gesture_intercept = false;"));
+    assert!(emit_src.contains("host.take_back_gesture_intercept_sync(env)"));
+    assert!(jni_src.contains("host.take_back_gesture_intercept_sync(env)"));
+    assert!(jni_src.contains("host.back_gesture_intercept = false;"));
 }

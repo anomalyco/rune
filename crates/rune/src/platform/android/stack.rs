@@ -348,6 +348,18 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
+    /// gestures instead of letting Android run its native predictive back-to-home animation.
+    ///
+    /// Returns `true` when there is a poppable stacked page (`visible_stack.len() > 1`) or when
+    /// the top visible page has an active `on_back_gesture` handler, poppable overlay (active
+    /// modal or live `El::on_escape` surface), or focused text input.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_back_gesture_handler(&self) -> bool {
+        self.visible_stack.len() > 1
+            || self.top_page().is_some_and(AndroidPage::has_back_gesture_handler)
+    }
+
     /// Whether any currently visible page in the activity requests capture exclusion
     /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
     /// `WindowHandle::set_exclude_from_capture`).

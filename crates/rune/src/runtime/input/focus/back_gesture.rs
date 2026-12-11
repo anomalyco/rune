@@ -8,6 +8,51 @@
 use super::*;
 
 impl RuntimeCore {
+    /// Whether this runtime currently has an active back-gesture or Escape-dismissible overlay
+    /// target: an app-level `on_back_gesture` hook, any live enabled modal-allowed
+    /// [`El::on_back_gesture`] handler, an active modal, a live `El::on_escape` overlay surface,
+    /// or a focused text input.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_back_gesture_handler(&self, has_app_handler: bool) -> bool {
+        if self.is_panicked() {
+            return false;
+        }
+        if has_app_handler
+            || self.escape_modal().is_some()
+            || self.focused_input().is_some()
+            || self.has_live_escape_surface()
+        {
+            return true;
+        }
+        (0..self.tree.nodes.len()).any(|i| {
+            self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+                && !self.node_disabled(i)
+                && self.tree.nodes[i]
+                    .handlers
+                    .get()
+                    .is_some_and(|h| h.on_back_gesture.is_some())
+        })
+    }
+
+    #[cfg(any(target_os = "android", test))]
+    fn has_live_escape_surface(&self) -> bool {
+        let is_live = |i: usize| {
+            self.allowed(i)
+                && !self.subtree_exiting(i)
+                && !self.subtree_unmounted(i)
+                && self.tree.nodes[i]
+                    .handlers
+                    .get()
+                    .is_some_and(|h| h.on_escape.is_some())
+        };
+        match self.tree.fresh_input_indices() {
+            Some(indices) => indices.escape_nodes.iter().copied().any(is_live),
+            None => (0..self.tree.nodes.len()).any(is_live),
+        }
+    }
+
     /// Dispatches a predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
     /// `Committed`) through live, enabled, modal-allowed [`El::on_back_gesture`] handlers
     /// topmost-first, falling back to [`App::on_back_gesture`](crate::App::on_back_gesture).

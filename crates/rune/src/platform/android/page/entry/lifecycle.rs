@@ -48,6 +48,20 @@ impl<S: 'static> TypedPage<S> {
         }
     }
 
+    pub(in super::super) fn has_back_gesture_handler_inner(&self) -> bool {
+        if let Some(rt) = &self.rt {
+            return rt.core().has_back_gesture_handler(rt.has_on_back_gesture());
+        }
+        match &self.pending {
+            Some(
+                PendingPage::Owned { runtime_config, .. }
+                | PendingPage::PrimaryShared { runtime_config, .. },
+            ) => runtime_config.on_back_gesture.is_some(),
+            Some(PendingPage::SharedSecondary { spec, .. }) => spec.on_back_gesture.is_some(),
+            None => false,
+        }
+    }
+
     pub(in super::super) fn connect_shared_inner(&mut self, wake: Waker) {
         #[cfg(target_os = "android")]
         self.clipboard.connect(wake.clone());

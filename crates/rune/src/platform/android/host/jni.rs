@@ -209,15 +209,16 @@ unsafe extern "system" fn native_init(
             drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        let (pending_exclude_from_capture, pending_translucent, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, pending_back_intercept, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, None, false);
+                return (None, None, None, false);
             };
             host.stack.pump();
             (
                 host.take_exclude_from_capture_sync(env),
                 host.take_surface_translucent_sync(env),
+                host.take_back_gesture_intercept_sync(env),
                 host.has_initial,
             )
         });
@@ -225,14 +226,13 @@ unsafe extern "system" fn native_init(
             crate::open_url::incoming::settle();
         }
         if let Some(sync) = pending_exclude_from_capture {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
-            // `HOST` is not borrowed.
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and `HOST` is not borrowed.
             unsafe { apply_exclude_from_capture(env, sync) };
         }
-        if let Some((obj, method, translucent)) = pending_translucent {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
-            // is not borrowed.
-            unsafe { bridge::call_void_bool(env, obj.obj(), method, translucent) };
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `HOST` is not borrowed.
+        unsafe {
+            super::apply_bool_sync(env, pending_translucent);
+            super::apply_bool_sync(env, pending_back_intercept);
         }
     })
 }
@@ -658,6 +658,7 @@ unsafe extern "system" fn native_reattach(
         let mut stale_bridge: Option<ViewBridge> = None;
         let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
+        let mut pending_back_intercept = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
@@ -675,6 +676,7 @@ unsafe extern "system" fn native_reattach(
             host.surface_translucent = false;
             host.exclude_from_capture = false;
             host.pointer_icon = crate::platform::android::touch::POINTER_ICON_ARROW;
+            host.back_gesture_intercept = false;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);
@@ -688,6 +690,7 @@ unsafe extern "system" fn native_reattach(
             host.stack.pump();
             pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
+            pending_back_intercept = host.take_back_gesture_intercept_sync(env);
             true
         });
         if let Some(unused) = incoming {
@@ -703,14 +706,13 @@ unsafe extern "system" fn native_reattach(
             unsafe { bridge::jni_delete_global_ref(env, prev.obj) };
         }
         if let Some(sync) = pending_exclude_from_capture {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
-            // `HOST` is not borrowed.
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and `HOST` is not borrowed.
             unsafe { apply_exclude_from_capture(env, sync) };
         }
-        if let Some((obj, method, translucent)) = pending_translucent {
-            // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and
-            // `HOST` is not borrowed.
-            unsafe { bridge::call_void_bool(env, obj.obj(), method, translucent) };
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `HOST` is not borrowed.
+        unsafe {
+            super::apply_bool_sync(env, pending_translucent);
+            super::apply_bool_sync(env, pending_back_intercept);
         }
         if reattached { JNI_TRUE } else { JNI_FALSE }
     })

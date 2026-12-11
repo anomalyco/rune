@@ -72,6 +72,7 @@ pub(super) struct ViewBridge {
     pub(super) set_surface_translucent: jmethodID,
     pub(super) set_exclude_from_capture: jmethodID,
     pub(super) set_pointer_icon: jmethodID,
+    pub(super) set_back_gesture_intercept: jmethodID,
     pub(super) target_refresh_hz: jmethodID,
 }
 
@@ -131,6 +132,8 @@ impl ViewBridge {
             let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
             let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
             let set_pointer_icon = get_method(c"setPointerIconType", c"(I)V");
+            let set_back_gesture_intercept =
+                get_method(c"setBackGestureInterceptEnabled", c"(Z)V");
             let start_user_presence =
                 get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
             let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
@@ -163,6 +166,7 @@ impl ViewBridge {
                 set_surface_translucent,
                 set_exclude_from_capture,
                 set_pointer_icon,
+                set_back_gesture_intercept,
                 target_refresh_hz,
             })
         }
@@ -180,6 +184,7 @@ pub(super) struct Host {
     surface_translucent: bool,
     exclude_from_capture: bool,
     pointer_icon: i32,
+    back_gesture_intercept: bool,
     native_window: *mut ndk_sys::ANativeWindow,
     bridge: Arc<Mutex<Option<ViewBridge>>>,
     waker: Waker,
@@ -206,6 +211,7 @@ impl Host {
             surface_translucent: false,
             exclude_from_capture: false,
             pointer_icon: super::touch::POINTER_ICON_ARROW,
+            back_gesture_intercept: false,
             native_window: ptr::null_mut(),
             bridge,
             waker,
@@ -291,6 +297,28 @@ impl Host {
         Some((obj, view.set_pointer_icon, want))
     }
 
+    /// Returns a pending `RuneView.setBackGestureInterceptEnabled(boolean)` call whenever whether
+    /// Rune wants to intercept Android system Back / predictive back gestures differs from what
+    /// was last pushed to `RuneView`.
+    pub(super) fn take_back_gesture_intercept_sync(
+        &mut self,
+        env: *mut JNIEnv,
+    ) -> Option<(bridge::LocalRef, jmethodID, bool)> {
+        let want = self.stack.has_back_gesture_handler();
+        if want == self.back_gesture_intercept {
+            return None;
+        }
+        let guard = self.bridge.lock().unwrap_or_else(|e| e.into_inner());
+        let view = guard.as_ref()?;
+        if view.set_back_gesture_intercept.is_null() {
+            return None;
+        }
+        // SAFETY: `env` is the UI thread's `JNIEnv*` and `view.obj` is live under the lock.
+        let obj = unsafe { bridge::LocalRef::promote(env, view.obj) }?;
+        self.back_gesture_intercept = want;
+        Some((obj, view.set_back_gesture_intercept, want))
+    }
+
     /// Detaches the GPU swapchain, `ANativeWindow`, link target, and `ViewBridge` global ref
     /// while keeping `PageStack`, `Runtime`s, and the GPU device parked across an Activity
     /// configuration change.
@@ -305,6 +333,7 @@ impl Host {
         self.surface_translucent = false;
         self.exclude_from_capture = false;
         self.pointer_icon = super::touch::POINTER_ICON_ARROW;
+        self.back_gesture_intercept = false;
         // SAFETY: `env` is the UI thread's valid `JNIEnv*`.
         unsafe { bridge::clear_link_target(env) };
         self.bridge.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -379,6 +408,18 @@ impl Drop for Host {
 thread_local! {
     static HOST: RefCell<Option<Host>> = const { RefCell::new(None) };
     static PENDING_SPECS: RefCell<Option<Vec<AnyWindowSpec>>> = const { RefCell::new(None) };
+}
+
+/// Invokes a `(Z)V` `RuneView` toggle outside the `HOST` borrow when present.
+pub(super) unsafe fn apply_bool_sync(
+    env: *mut JNIEnv,
+    sync: Option<(bridge::LocalRef, jmethodID, bool)>,
+) {
+    if let Some((obj, method, value)) = sync {
+        // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, `method`
+        // matches `(Z)V`, and `HOST` is not borrowed.
+        unsafe { bridge::call_void_bool(env, obj.obj(), method, value) };
+    }
 }
 
 /// Invokes `RuneView.setExcludeFromCapture(boolean)` outside the `HOST` borrow and latches
