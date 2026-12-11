@@ -172,6 +172,12 @@ impl MenuGuard {
     pub(crate) fn attach_window(&mut self, window: &winit::window::Window) {
         self.win32 = None;
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return };
+        self.attach_hwnd(hwnd);
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) fn attach_hwnd(&mut self, hwnd: windows_sys::Win32::Foundation::HWND) {
+        self.win32 = None;
         match win32::Native::new(hwnd) {
             Ok(native) => {
                 self.win32 = Some(native);
@@ -192,6 +198,35 @@ impl MenuGuard {
     pub(crate) fn detach_window(&mut self) {
         self.win32 = None;
         self.placed = Placed::Fresh;
+    }
+
+    /// Whether an OS native menu bar is currently attached and visible for this window.
+    ///
+    /// - **macOS**: `true` for live (non-headless) windows, where AppKit owns the screen-top menu
+    ///   bar.
+    /// - **Windows**: `true` only when a non-empty Win32 `HMENU` bar is actually attached to the
+    ///   live window (not merely when the subclass controller exists, and `false` for
+    ///   custom-titlebar, borderless, empty-bar, or detached windows).
+    /// - **Other platforms**: `false`.
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn has_native_menubar(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.core.upgrade().is_some_and(|core| {
+                matches!(
+                    crate::sync::lock_unpoisoned(&core.state).presence,
+                    Presence::Running { headless: false }
+                )
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.win32.as_ref().is_some_and(win32::Native::has_attached_menubar)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            false
+        }
     }
 
     /// Matches a key press against the attached Win32 menu bar's enabled `key_equivalent` items.

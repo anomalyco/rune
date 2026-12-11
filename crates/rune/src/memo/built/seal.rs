@@ -111,6 +111,8 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.key_layer.is_some())
             + usize::from(r.key_layer_up.is_some())
             + usize::from(r.menu_bar_key.is_some())
+            + usize::from(r.menu_shortcut.is_some())
+            + usize::from(r.menu_shortcut_fallback.is_some())
             + usize::from(r.on_double_press.is_some())
             + usize::from(r.on_middle_press.is_some())
             + usize::from(r.on_any_press.is_some())

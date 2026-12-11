@@ -33,6 +33,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) display_features: Option<Rc<[crate::DisplayFeature]>>,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) has_native_menubar: bool,
     pub(in crate::runtime) keep_awake: bool,
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     pub(in crate::runtime) window_backdrop_supported: u8,

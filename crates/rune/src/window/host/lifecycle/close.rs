@@ -105,6 +105,7 @@ impl Host {
                 w.native.input_pane.clear();
                 w.native.native_views.detach_all();
                 self.menus.detach_window();
+                self.app.rt_mut().set_has_native_menubar(false);
                 crate::platform::win32::destroy_window_now(&w.window);
                 crate::marks::mark("window.destroyed");
             }

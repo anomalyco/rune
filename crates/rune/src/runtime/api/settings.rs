@@ -242,6 +242,27 @@ impl<S: 'static> Runtime<S> {
         /// rt.frame(0.0);
         /// ```
         pub fn set_full_screen(full_screen: bool);
+        /// Sets what [`Cx::has_native_menubar`] reports for headless tests, marking the view and
+        /// its memos dirty when it changes.
+        ///
+        /// Native hosts set this automatically (`true` on macOS desktop windows and standard
+        /// OS-decorated Windows windows with an attached Win32 menu bar; `false` on Linux, web,
+        /// mobile, overlays, and custom-titlebar or borderless Windows windows). Headless runs
+        /// default to `false`.
+        ///
+        /// ```
+        /// # use rune::{Cx, El, Env, Runtime, el};
+        /// fn view(_: &(), cx: &mut Cx<()>) -> El {
+        ///     el().key(if cx.has_native_menubar() { "native" } else { "fallback" }).size(40.0, 20.0)
+        /// }
+        /// let mut rt = Runtime::new((), view, (200.0, 100.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.find("fallback").is_some());
+        /// rt.set_has_native_menubar(true);
+        /// rt.frame(0.0);
+        /// assert!(rt.find("native").is_some());
+        /// ```
+        pub fn set_has_native_menubar(has_native_menubar: bool);
         /// Sets what [`Cx::window_backdrop`] reports for headless tests, marking the view and its
         /// memos dirty when it changes.
         ///

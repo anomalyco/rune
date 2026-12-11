@@ -16,6 +16,7 @@ pub(crate) struct HostState {
     pub(in crate::runtime) titlebar_inset: f32,
     pub(in crate::runtime) maximized: bool,
     pub(in crate::runtime) full_screen: bool,
+    pub(in crate::runtime) has_native_menubar: bool,
     /// Confirmed OS-active whole-window backdrop reported by [`Cx::window_backdrop`].
     pub(in crate::runtime) window_backdrop: crate::WindowBackdrop,
     /// Bitmask of non-`None` `WindowBackdrop` variants currently supported by the active host
@@ -301,6 +302,7 @@ impl HostState {
             titlebar_inset: 0.0,
             maximized: false,
             full_screen: false,
+            has_native_menubar: false,
             window_backdrop: crate::WindowBackdrop::None,
             window_backdrop_supported: 0,
             renderer_kind: crate::RendererKind::Gpu,

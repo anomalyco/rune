@@ -25,6 +25,7 @@ macro_rules! measurement {
             display_features: $core.host.display_features.clone(),
             maximized: $core.host.maximized,
             full_screen: $core.host.full_screen,
+            has_native_menubar: $core.host.has_native_menubar,
             keep_awake: $core.host.keep_awake,
             window_backdrop: $core.host.window_backdrop,
             window_backdrop_supported: $core.host.window_backdrop_supported,
