@@ -79,12 +79,14 @@ pub(crate) fn compose_help_with_shortcut(
 
 /// Shared sizing, state, ARIA, tooltip, shortcut, and press-handler fields for [`Button`] and
 /// [`IconButton`], delegating accessibility and activation to [`headless::Toggle`] (for plain
-/// toggle buttons) and [`headless::Button`]. Styled buttons leave `press_on_return(false)` so
-/// `Return` stays routed to `El::default_button` unless the window opts into `Cx::press_on_return`
-/// or the caller chains `.press_on_return()`.
+/// toggle buttons) and [`headless::Button`]. Styled buttons default `press_on_return(false)` so
+/// `Return` stays routed to `El::default_button` unless the window opts into `Cx::press_on_return`,
+/// the builder sets `.press_on_return(true)`, or the caller chains `.press_on_return()`.
 struct ActionCommon {
     size: Size,
     state: State,
+    aria_disabled: bool,
+    press_on_return: bool,
     expanded: Option<bool>,
     pressed: Option<bool>,
     help: Option<String>,
@@ -97,6 +99,8 @@ impl Default for ActionCommon {
         Self {
             size: Size::Control(ControlSize::Regular),
             state: State::Rest,
+            aria_disabled: false,
+            press_on_return: false,
             expanded: None,
             pressed: None,
             help: None,
@@ -123,21 +127,23 @@ impl ActionCommon {
         disabled_alpha: f32,
         formatted_shortcut: Option<String>,
     ) -> El {
-        let Self { state, expanded, pressed, help, shortcut, acts, .. } = self;
+        let Self { state, aria_disabled, press_on_return, expanded, pressed, help, shortcut, acts, .. } = self;
         if let Some(t) = compose_help_with_shortcut(help.as_deref(), label.as_deref(), formatted_shortcut) {
             e = e.help(t);
         }
-        e = k.disabled_dim_alpha(e, state == State::Disabled, disabled_alpha);
+        e = k.disabled_dim_alpha(e, state == State::Disabled || aria_disabled, disabled_alpha);
         // A help text that names an unlabelled icon button isn't read twice as its description.
         let (a11y_label, description) = match label {
             Some(lbl) => (Some(lbl), help),
             None => (help, None),
         };
-        if let (Some(on), None, None) = (pressed, expanded, shortcut.as_deref()) {
+        if !aria_disabled
+            && let (Some(on), None, None) = (pressed, expanded, shortcut.as_deref())
+        {
             let mut toggle = headless::Toggle::new(on, e)
                 .description(description.unwrap_or_default())
                 .disabled(!enabled)
-                .press_on_return(false)
+                .press_on_return(press_on_return)
                 .with_acts(acts);
             if let Some(label) = a11y_label {
                 toggle = toggle.label(label);
@@ -147,7 +153,8 @@ impl ActionCommon {
         let mut btn = headless::Button::new(e)
             .description(description.unwrap_or_default())
             .disabled(!enabled)
-            .press_on_return(false)
+            .aria_disabled(aria_disabled)
+            .press_on_return(press_on_return)
             .with_acts(acts);
         if let Some(label) = a11y_label { btn = btn.label(label); }
         if let Some(shortcut) = shortcut { btn = btn.shortcut(shortcut); }
@@ -167,6 +174,14 @@ macro_rules! action_button_setters {
         pub fn size(mut self, s: ButtonSize) -> Self { self.common.size = Size::Legacy(s); self }
         pub fn state(mut self, s: State) -> Self { self.common.state = s; self }
         pub fn disabled(mut self, d: bool) -> Self { if d { self.common.state = State::Disabled; } self }
+        /// Marks the button `aria-disabled` while keeping it keyboard-focusable and preserving
+        /// tooltip discovery (WAI-ARIA focusable disabled pattern). Applies disabled visual
+        /// styling and drops press handlers.
+        pub fn aria_disabled(mut self, d: bool) -> Self { self.common.aria_disabled = d; self }
+        /// Whether `Enter` activates this button while focused in addition to `Space` (default
+        /// `false`, so `Return` stays routed to `El::default_button` unless the window opts into
+        /// `Cx::press_on_return` or this is set to `true`).
+        pub fn press_on_return(mut self, enabled: bool) -> Self { self.common.press_on_return = enabled; self }
         /// The trigger of a menu or popover (`data-expanded`), open or not: ghost variants hold
         /// the pressed fill while open, and assistive technology reads it as expanded or collapsed.
         pub fn expanded(mut self, on: bool) -> Self { self.common.expanded = Some(on); self }
@@ -301,7 +316,11 @@ impl Button {
         };
         let mut s = ButtonSkin::for_variant(k, self.variant);
         let ghostly = matches!(self.variant, ButtonVariant::Ghost | ButtonVariant::GhostMuted | ButtonVariant::GhostFaint);
-        if self.common.is_active() && ghostly && self.common.state != State::Disabled {
+        if self.common.is_active()
+            && ghostly
+            && self.common.state != State::Disabled
+            && !self.common.aria_disabled
+        {
             s.fill = s.pressed;
             if self.variant == ButtonVariant::GhostMuted {
                 (s.ink, s.icon) = (k.c.text_base, k.c.icon_base);
@@ -318,7 +337,8 @@ impl Button {
         let (ink, icon_c, disabled_alpha) = (s.ink, s.icon, s.disabled_opacity);
         let interactive = self.variant != ButtonVariant::Loading;
         let enabled = self.common.state != State::Disabled && interactive;
-        let mut e = s.paint(k, row().h(h).px(px).gap(gap).center().radius(radius), self.common.state, interactive);
+        let paint_interactive = interactive && (!self.common.aria_disabled || self.common.state == State::Focus);
+        let mut e = s.paint(k, row().h(h).px(px).gap(gap).center().radius(radius), self.common.state, paint_interactive);
         // The label says what the icon and text inside show: they stay out of the tree.
         let rolling = matches!(self.look, Label::Rolling(_));
         if let Some(lead) = self.leading {
