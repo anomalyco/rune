@@ -256,6 +256,9 @@ pub(crate) use cx::CxCore;
 pub use cx::{Cx, Env, Waker, commit_generation};
 pub use cx::display_features::{DISPLAY_FEATURES_ENV, DisplayFeature, DisplayFeatureKind, DisplayFeatureOcclusion, DisplayFeatureOrientation, DisplayFeatureState};
 pub use cx::edr_headroom::EdrHeadroom;
+pub use cx::keyboard_inset::KeyboardCurve;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use cx::keyboard_inset::sanitize_duration as sanitize_keyboard_anim_duration;
 pub use cx::provided::{Provided, provided};
 pub(crate) use cx::provided::{ScopeNode, capture_provided, with_provided};
 pub(crate) use cx::caret_of;

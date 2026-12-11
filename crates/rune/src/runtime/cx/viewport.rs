@@ -185,6 +185,12 @@ impl CxCore {
     }
 
     #[inline]
+    pub(crate) fn keyboard_inset_target(&self) -> f32 {
+        self.keyboard_inset_read.set(true);
+        self.keyboard_inset_target
+    }
+
+    #[inline]
     pub(crate) fn visible_viewport(&self) -> [f32; 4] {
         self.window_size_read.set(true);
         self.keyboard_inset_read.set(true);

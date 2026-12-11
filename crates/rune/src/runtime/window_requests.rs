@@ -260,7 +260,7 @@ pub(crate) struct HostState {
     /// Bottom overlap of an on-screen software keyboard in logical points
     /// (`Runtime::set_keyboard_inset`), kept separate from `safe_area` so edge-drag bands stay
     /// bound to hardware bars and cutouts.
-    pub(in crate::runtime) keyboard_inset: f32,
+    pub(in crate::runtime) keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker,
     /// Latched `true` once the view reads `Cx::keyboard_inset` or `Cx::visible_viewport`, so the
     /// web shell suppresses whole-canvas `keyboardShift` when the app handles keyboard layout itself.
     pub(in crate::runtime) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
@@ -410,7 +410,7 @@ impl HostState {
             #[cfg(target_os = "windows")]
             tablet_setting_gen: 0,
             safe_area: None,
-            keyboard_inset: 0.0,
+            keyboard_inset: cx::keyboard_inset::KeyboardInsetTracker::default(),
             keyboard_inset_read: Rc::new(std::cell::Cell::new(false)),
             display_features: None,
             visual_viewport_y: None,

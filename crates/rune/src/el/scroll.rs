@@ -641,6 +641,8 @@ pub(crate) struct ScrollEdges {
     pub(crate) overscroll_x: OverscrollBehavior,
     /// Vertical overscroll behavior (`El::overscroll_behavior`, `El::overscroll_behavior_y`).
     pub(crate) overscroll_y: OverscrollBehavior,
+    /// Soft-keyboard dismissal policy on touch drags (`El::keyboard_dismiss_mode`).
+    pub(crate) keyboard_dismiss: KeyboardDismissMode,
 }
 
 impl ScrollEdges {
@@ -672,6 +674,9 @@ impl ScrollAxes {
         if horizontal { self.x() } else { self.y() }
     }
 }
+
+mod keyboard_dismiss;
+pub use keyboard_dismiss::KeyboardDismissMode;
 
 mod overscroll;
 pub use overscroll::OverscrollBehavior;

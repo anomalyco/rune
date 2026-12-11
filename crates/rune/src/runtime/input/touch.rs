@@ -261,18 +261,21 @@ impl RuntimeCore {
                 }
                 TouchEffect::ClearTitlebar => self.host.titlebar.clear(),
                 TouchEffect::BeginPan { origin, horizontal, vertical } => {
-                    if self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical).0.is_some()
-                        && self.pointer.app_drag.is_pending()
-                    {
+                    let pan_id = self.touch_scroll_pan(origin.0, origin.1, horizontal, vertical).0;
+                    if pan_id.is_some() && self.pointer.app_drag.is_pending() {
                         self.cancel_app_drag_with(false);
                         if let Some(held) = self.pointer.press.held_mut() {
                             held.hit = held.hit.step(capture::HitEvent::Cancel);
                         }
                         self.sync_pressing_observer(false);
                     }
+                    self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
                 TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
-                TouchEffect::EndScroll { scroll, velocity } => self.touch_scroll_end(scroll, velocity),
+                TouchEffect::EndScroll { scroll, velocity } => {
+                    self.finish_touch_keyboard_dismiss(true);
+                    self.touch_scroll_end(scroll, velocity);
+                }
                 TouchEffect::BeginTouchSelectionDrag { origin: (x, y) } => self.begin_touch_selection_drag(x, y),
                 TouchEffect::CommitTap((x, y)) => self.commit_touch_tap(app, x, y),
                 TouchEffect::CommitWindowDragTap { origin: (x, y) } => {
@@ -450,6 +453,9 @@ impl RuntimeCore {
                 rt.pointer.touch.pending_edge_vel = rt.pointer.press.held().filter(|h| h.touch).map(|h| Box::new(h.vel));
             }
             rt.apply_touch_effects(app, effects);
+            if rt.pointer.touch.state.single().is_some_and(|f| f.id == id) {
+                rt.update_touch_keyboard_dismiss(y, time);
+            }
             rt.pointer.touch.pending_edge_vel = None;
         });
     }
@@ -458,6 +464,12 @@ impl RuntimeCore {
         self.with_touch_scope(id, time, true, |rt| {
             if rt.pointer.gesture_arena.has_contact(id) && rt.arena_pointer_up(app, id, (x, y), time, true, cancelled) {
                 return;
+            }
+            if rt.pointer.touch.state.single().is_some_and(|f| f.id == id) {
+                if !cancelled {
+                    rt.update_touch_keyboard_dismiss(y, time);
+                }
+                rt.finish_touch_keyboard_dismiss(cancelled);
             }
             rt.dispatch_touch(app, TouchInput::End { id, pos: (x, y), time, cancelled });
             if !rt.pointer.touch.state.is_active() { rt.pointer.touch.down_telemetry = None; }

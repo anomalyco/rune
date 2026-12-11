@@ -569,7 +569,7 @@ impl RuntimeCore {
         #[cfg(feature = "hot")]
         if self.frame.has_hot() { return Some("live edit"); }
         if self.stale() { Some("a commit or input") }
-        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() { Some("a settle or window frame") }
+        else if self.commit.is_settling() || self.host.window_frame.is_some() || self.host.window_opacity.is_some() || self.host.keyboard_inset_animating() { Some("a settle or window frame") }
         else if self.pointer.hover_delays.waiting() || self.tooltip_waiting() || self.press_repeat_waiting() || self.drag_ends_pending() || self.pointer.drag_out_request.is_some() { Some("pointer work") }
         else if self.files_held() { Some("files") }
         else if self.live_pending() { Some("a live value") }

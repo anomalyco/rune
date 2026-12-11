@@ -66,6 +66,8 @@ pub(super) trait IosApp {
     fn set_text_scale(&mut self, scale: f32);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
+    fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);
+    fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
@@ -363,61 +365,54 @@ impl<S: 'static> IosApp for BoxedApp<S> {
 
     fn set_dark(&mut self, dark: bool) {
         self.system_dark = dark;
-        let eff_dark = effective_dark(self.color_scheme, dark);
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_dark(eff_dark);
-        }
+        let eff = effective_dark(self.color_scheme, dark);
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_dark(eff); }
     }
 
     fn set_accent(&mut self, accent: SystemAccent) {
         self.accent = accent;
         crate::platform::accent::set_ios_accent(accent);
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_accent(accent);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_accent(accent); }
     }
 
     fn set_reduced_motion(&mut self, reduced: bool) {
         self.reduced_motion = reduced;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_reduced_motion(reduced);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_motion(reduced); }
     }
 
     fn set_increased_contrast(&mut self, increased: bool) {
         self.increased_contrast = increased;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_increased_contrast(increased);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_increased_contrast(increased); }
     }
 
     fn set_reduced_transparency(&mut self, reduced: bool) {
         self.reduced_transparency = reduced;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_reduced_transparency(reduced);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_transparency(reduced); }
     }
 
     fn set_text_scale(&mut self, scale: f32) {
         let clean = lifecycle::sanitize_text_scale(scale);
         self.text_scale = clean;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_system_text_scale(clean);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_system_text_scale(clean); }
     }
 
     fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.safe_area = insets;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_safe_area(insets);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_safe_area(insets); }
     }
 
     fn set_keyboard_inset(&mut self, points: f32) {
         self.keyboard_inset = points;
-        if let Some(host) = &mut self.host {
-            host.runtime_mut().set_keyboard_inset(points);
-        }
+        if let Some(host) = &mut self.host { host.runtime_mut().set_keyboard_inset(points); }
+    }
+
+    fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) {
+        self.keyboard_inset = target;
+        if let Some(host) = &mut self.host { host.runtime_mut().animate_keyboard_inset(target, duration_secs, curve); }
+    }
+
+    fn take_keyboard_dismiss_request(&mut self) -> bool {
+        self.host.as_mut().is_some_and(|host| host.runtime_mut().take_keyboard_dismiss_request())
     }
 
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {

@@ -246,7 +246,36 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                         .map(|(_, obj)| Retained::clone(obj))
                 };
                 if let Some(responder) = responder {
-                    let _: Bool = unsafe { msg_send![&*responder, becomeFirstResponder] };
+                    let became: Bool = unsafe { msg_send![&*responder, becomeFirstResponder] };
+                    _ = became;
+                }
+            }
+            SessionEffect::DismissResponder { id } => {
+                let responder = {
+                    let Ok(host) = host_cell.try_borrow() else {
+                        continue;
+                    };
+                    host.current
+                        .as_ref()
+                        .filter(|(cur_id, _)| *cur_id == id)
+                        .map(|(_, obj)| Retained::clone(obj))
+                };
+                if let Some(responder) = responder {
+                    let was_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
+                    if was_first.as_bool() {
+                        let resigned: Bool = unsafe { msg_send![&*responder, resignFirstResponder] };
+                        _ = resigned;
+                        if allow_reclaim_view_responder {
+                            let window: *mut AnyObject = unsafe { msg_send![view, window] };
+                            if !window.is_null() {
+                                unsafe {
+                                    presses::ensure_first_responder(
+                                        view as *const AnyObject as *mut AnyObject,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             SessionEffect::ReloadTraits { id, traits } => {

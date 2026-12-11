@@ -106,6 +106,13 @@ impl<S> Cx<S> {
     /// ```
     #[inline(always)]
     pub fn visible_viewport(&self) -> [f32; 4] { self.core.visible_viewport() }
+    /// Settled target of [`Self::keyboard_inset`] in logical points while a software-keyboard
+    /// show or hide animation is in flight (equal to [`Self::keyboard_inset`] at rest). Views can
+    /// read this to lay out against the keyboard's end state while padding with the animated
+    /// [`Self::keyboard_inset`]. Latches keyboard-inset observation just like
+    /// [`Self::keyboard_inset`].
+    #[inline(always)]
+    pub fn keyboard_inset_target(&self) -> f32 { self.core.keyboard_inset_target() }
     /// The stable pre-keyboard layout viewport size `(width, height)` in view points (matching
     /// [`Self::window_size`], divided by [`Self::zoom`]).
     ///

@@ -3,6 +3,7 @@ use super::*;
 
 pub(super) mod display_features;
 pub(super) mod edr_headroom;
+pub(crate) mod keyboard_inset;
 mod keymap;
 pub(super) mod provided;
 pub(crate) mod shader_status;
@@ -132,6 +133,7 @@ pub(crate) struct CxCore {
     pub(super) app_drag_read: std::cell::Cell<u8>,
     pub(super) safe_area: [f32; 4],
     pub(super) keyboard_inset: f32,
+    pub(super) keyboard_inset_target: f32,
     pub(super) keyboard_inset_read: Rc<std::cell::Cell<bool>>,
     pub(super) popup_fallback_open: Rc<std::cell::Cell<bool>>,
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,

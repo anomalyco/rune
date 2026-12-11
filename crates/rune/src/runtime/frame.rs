@@ -320,6 +320,7 @@ impl RuntimeCore {
         // retargets them. Presenting waits for `step_motion`, so the frame is sampled and
         // built once.
         if catch_up > 0.0 { self.catch_up_motion(catch_up); }
+        self.step_keyboard_inset(catch_up + dt);
         self.motion.keep_loops_on_clock(&self.scene, self.t, self.clock, self.time_scale, dt);
         let (polled, due) = self.frame.begin_frame_poll(self.clock);
         let due_touch = self.pointer.touch_hold_deadline().is_some_and(|d| d <= self.clock) || self.pointer.mouse_long_press_deadline().is_some_and(|d| d <= self.clock);
@@ -645,7 +646,7 @@ impl RuntimeCore {
             && !self.needs_commit()
             && !self.commit.relayout
             && !self.text.async_fallbacks_ready();
-        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved;
+        let mut animating = self.step_motion(app, dt, instant_scroll) || live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
         if self.paint.has_presenter() { animating |= self.step_retained_present_after_motion(); }
         self.paint.fast.frame_quiet = false; self.pointer.moved_for_frame = false;
         self.paint.fast.frame_pixels_candidate = false;

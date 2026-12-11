@@ -241,6 +241,7 @@ impl Measurement<'_> {
             app_drag_read: std::cell::Cell::new(0),
             safe_area: self.safe_area,
             keyboard_inset: self.keyboard_inset,
+            keyboard_inset_target: self.keyboard_inset_target,
             keyboard_inset_read: self.keyboard_inset_read.clone(),
             popup_fallback_open: self.popup_fallback_open.clone(),
             keymap: self.keymap.clone(),
