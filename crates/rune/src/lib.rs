@@ -330,7 +330,8 @@ pub use rune_media::{
     AudioOutputState, AudioPosition, AudioPushError, AudioRenderCallback, AudioRenderInfo,
     AudioTrim, ByteStream, FakeMicrophone, Level, MediaInfo, MediaRequest, MediaSource,
     MediaStream, MicPermission, NativeSurface, Player, PlayerState, RecordFormat, Recorder,
-    RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision, ThumbnailRequest,
+    RecorderConfig, RecorderState, Recording, SampleFormat, Thumbnail, ThumbnailPrecision,
+    ThumbnailRequest,
     Thumbnails, Video, list_audio_input_devices, native_surface, probe_media,
 };
 pub use rune_motion::{

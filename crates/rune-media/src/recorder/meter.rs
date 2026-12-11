@@ -77,7 +77,7 @@ impl Meter {
     }
 
     /// Folds in a block measured in dBFS, as AVAudioRecorder reports it.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    #[cfg_attr(not(all(target_os = "macos", feature = "macos-media")), allow(dead_code))]
     pub fn push_db(&mut self, peak_db: f32, rms_db: f32, dt: f64) {
         let amplitude = |db: f32| if db.is_finite() && db > FLOOR_DB { 10f64.powf(db as f64 / 20.0) } else { 0.0 };
         let rms = amplitude(rms_db);

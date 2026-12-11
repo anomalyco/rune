@@ -1,0 +1,425 @@
+//! Pure-Rust audio container framing for WAV (16-bit PCM) and WebM/EBML (`A_OPUS` + RFC 7845
+//! `OpusHead`), plus the [`AudioSink`] trait shared by platform PCM recorder backends.
+
+#![cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+
+use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
+
+/// Standard Opus native clock rate (48 kHz) used for WebM/Opus streams.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) const OPUS_SAMPLE_RATE: u32 = 48_000;
+/// Opus 20 ms frame length at 48 kHz (960 samples per channel).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) const OPUS_FRAME_SAMPLES: usize = 960;
+/// Standard Opus encoder pre-skip (312 samples = 6.5 ms at 48 kHz).
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) const OPUS_DEFAULT_PRE_SKIP: u16 = 312;
+/// Standard Opus seek pre-roll (80 ms in nanoseconds, per the WebM Opus specification).
+const OPUS_SEEK_PREROLL_NS: u64 = 80_000_000;
+/// Maximum cluster span before starting a fresh WebM Cluster (5 seconds, well within the
+/// signed 16-bit relative SimpleBlock timestamp limit of 32 767 ms).
+const WEBM_CLUSTER_MAX_SPAN_MS: u64 = 5_000;
+/// EBML unknown-size sentinel encoded in 8 bytes.
+const EBML_UNKNOWN_SIZE_8: [u8; 8] = [0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+
+/// Streaming audio encoder/muxer sink driven by the cross-platform PCM recorder loop.
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+pub(crate) trait AudioSink {
+    /// Accepts a chunk of interleaved `f32` samples in `-1.0..=1.0`.
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String>;
+    /// Flushes remaining buffered audio and finalizes container headers/indices.
+    fn finish(self: Box<Self>) -> Result<(), String>;
+}
+
+/// Builds a 44-byte canonical RIFF/WAVE header for 16-bit signed little-endian PCM.
+pub(crate) fn wav_header(sample_rate: u32, channels: u16, data_bytes: u32) -> [u8; 44] {
+    let channels = channels.max(1);
+    let block_align = channels.saturating_mul(2);
+    let byte_rate = sample_rate.saturating_mul(u32::from(block_align));
+    let mut h = [0u8; 44];
+    let put = |h: &mut [u8; 44], at: usize, b: &[u8]| h[at..at + b.len()].copy_from_slice(b);
+    put(&mut h, 0, b"RIFF");
+    put(&mut h, 4, &36u32.saturating_add(data_bytes).to_le_bytes());
+    put(&mut h, 8, b"WAVEfmt ");
+    put(&mut h, 16, &16u32.to_le_bytes());
+    put(&mut h, 20, &1u16.to_le_bytes()); // PCM
+    put(&mut h, 22, &channels.to_le_bytes());
+    put(&mut h, 24, &sample_rate.to_le_bytes());
+    put(&mut h, 28, &byte_rate.to_le_bytes());
+    put(&mut h, 32, &block_align.to_le_bytes());
+    put(&mut h, 34, &16u16.to_le_bytes());
+    put(&mut h, 36, b"data");
+    put(&mut h, 40, &data_bytes.to_le_bytes());
+    h
+}
+
+/// Converts a single normalized `f32` audio sample (`-1.0..=1.0`) to 16-bit signed PCM.
+#[inline]
+pub(crate) fn f32_to_i16(sample: f32) -> i16 {
+    let clamped = if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+    (clamped * 32_767.0).round() as i16
+}
+
+/// Streaming 16-bit signed little-endian PCM WAV file writer that patches its RIFF/data sizes on
+/// [`AudioSink::finish`].
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+pub(crate) struct WavFileWriter {
+    writer: BufWriter<File>,
+    sample_rate: u32,
+    channels: u16,
+    data_bytes: u64,
+    scratch: Vec<u8>,
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+impl WavFileWriter {
+    /// Creates `path` and writes an initial 44-byte WAV header.
+    pub(crate) fn create(path: &Path, sample_rate: u32, channels: u16) -> Result<Self, String> {
+        let fail = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
+        let file = File::create(path).map_err(fail)?;
+        let mut writer = BufWriter::new(file);
+        writer.write_all(&wav_header(sample_rate, channels, 0)).map_err(fail)?;
+        writer.flush().map_err(fail)?;
+        Ok(Self {
+            writer,
+            sample_rate,
+            channels: channels.max(1),
+            data_bytes: 0,
+            scratch: Vec::new(),
+        })
+    }
+
+    /// Finalizes the RIFF and `data` chunk sizes in place.
+    pub(crate) fn finalize(mut self) -> Result<(), String> {
+        let fail = |e: std::io::Error| format!("couldn't finalize WAV recording: {e}");
+        self.writer.flush().map_err(fail)?;
+        let mut file = self.writer.into_inner().map_err(|e| format!("couldn't flush WAV recording: {}", e.error()))?;
+        let data_u32 = u32::try_from(self.data_bytes).unwrap_or(u32::MAX - 36);
+        file.seek(SeekFrom::Start(0)).map_err(fail)?;
+        file.write_all(&wav_header(self.sample_rate, self.channels, data_u32)).map_err(fail)?;
+        file.flush().map_err(fail)
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux", test)), allow(dead_code))]
+impl AudioSink for WavFileWriter {
+    fn write_pcm(&mut self, samples: &[f32]) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let added = (samples.len() as u64).saturating_mul(2);
+        if self.data_bytes.saturating_add(added) > u64::from(u32::MAX - 36) {
+            return Err("the recording is too long for a WAV file".into());
+        }
+        self.scratch.clear();
+        self.scratch.reserve(samples.len() * 2);
+        for &s in samples {
+            self.scratch.extend_from_slice(&f32_to_i16(s).to_le_bytes());
+        }
+        self.writer
+            .write_all(&self.scratch)
+            .map_err(|e| format!("couldn't write WAV audio data: {e}"))?;
+        self.data_bytes += added;
+        Ok(())
+    }
+
+    fn finish(self: Box<Self>) -> Result<(), String> {
+        (*self).finalize()
+    }
+}
+
+/// Builds a 19-byte RFC 7845 `OpusHead` identification header for WebM `CodecPrivate`.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn opus_head(channels: u8, input_sample_rate: u32, pre_skip: u16) -> [u8; 19] {
+    let mut head = [0u8; 19];
+    head[0..8].copy_from_slice(b"OpusHead");
+    head[8] = 1; // Version 1
+    head[9] = channels.clamp(1, 2);
+    head[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+    head[12..16].copy_from_slice(&input_sample_rate.to_le_bytes());
+    head[16..18].copy_from_slice(&0i16.to_le_bytes()); // Output gain (0 dB)
+    head[18] = 0; // Channel mapping family 0 (mono / stereo)
+    head
+}
+
+/// Encodes an EBML variable-length data size (`VINT`), avoiding the reserved all-ones
+/// unknown-size value at each width.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn encode_vint(value: u64) -> Vec<u8> {
+    for width in 1u32..=8 {
+        let data_bits = 7 * width;
+        let max_val = (1u64 << data_bits) - 2;
+        if value <= max_val {
+            let marker = 1u64 << data_bits;
+            let encoded = marker | value;
+            let bytes = encoded.to_be_bytes();
+            return bytes[(8 - width as usize)..].to_vec();
+        }
+    }
+    EBML_UNKNOWN_SIZE_8.to_vec()
+}
+
+/// Encodes `value` as a fixed 8-byte EBML VINT suitable for patching container sizes in place.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn encode_vint_fixed_8(value: u64) -> [u8; 8] {
+    const MAX_8: u64 = (1u64 << 56) - 2;
+    if value > MAX_8 {
+        EBML_UNKNOWN_SIZE_8
+    } else {
+        ((1u64 << 56) | value).to_be_bytes()
+    }
+}
+
+fn push_ebml_element(out: &mut Vec<u8>, id: &[u8], payload: &[u8]) {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&encode_vint(payload.len() as u64));
+    out.extend_from_slice(payload);
+}
+
+fn push_ebml_uint(out: &mut Vec<u8>, id: &[u8], value: u64) {
+    let bytes = value.to_be_bytes();
+    let first = bytes.iter().position(|&b| b != 0).unwrap_or(7);
+    push_ebml_element(out, id, &bytes[first..]);
+}
+
+fn push_ebml_f64(out: &mut Vec<u8>, id: &[u8], value: f64) {
+    push_ebml_element(out, id, &value.to_be_bytes());
+}
+
+fn build_ebml_header() -> Vec<u8> {
+    let mut body = Vec::with_capacity(48);
+    push_ebml_uint(&mut body, &[0x42, 0x86], 1); // EBMLVersion
+    push_ebml_uint(&mut body, &[0x42, 0xF7], 1); // EBMLReadVersion
+    push_ebml_uint(&mut body, &[0x42, 0xF2], 4); // EBMLMaxIDLength
+    push_ebml_uint(&mut body, &[0x42, 0xF3], 8); // EBMLMaxSizeLength
+    push_ebml_element(&mut body, &[0x42, 0x82], b"webm"); // DocType
+    push_ebml_uint(&mut body, &[0x42, 0x87], 4); // DocTypeVersion
+    push_ebml_uint(&mut body, &[0x42, 0x85], 2); // DocTypeReadVersion
+    let mut elem = Vec::with_capacity(body.len() + 8);
+    push_ebml_element(&mut elem, &[0x1A, 0x45, 0xDF, 0xA3], &body);
+    elem
+}
+
+fn build_tracks_element(channels: u16, sample_rate: u32, pre_skip: u16) -> Vec<u8> {
+    let channels_u8 = channels.clamp(1, 2) as u8;
+    let codec_delay_ns = u64::from(pre_skip) * 1_000_000_000 / u64::from(OPUS_SAMPLE_RATE);
+    let head = opus_head(channels_u8, sample_rate, pre_skip);
+
+    let mut audio = Vec::with_capacity(24);
+    push_ebml_f64(&mut audio, &[0xB5], f64::from(OPUS_SAMPLE_RATE)); // SamplingFrequency
+    push_ebml_uint(&mut audio, &[0x9F], u64::from(channels_u8)); // Channels
+
+    let mut entry = Vec::with_capacity(96);
+    push_ebml_uint(&mut entry, &[0xD7], 1); // TrackNumber
+    push_ebml_uint(&mut entry, &[0x73, 0xC5], 1); // TrackUID
+    push_ebml_uint(&mut entry, &[0x83], 2); // TrackType: Audio
+    push_ebml_element(&mut entry, &[0x86], b"A_OPUS"); // CodecID
+    push_ebml_element(&mut entry, &[0x63, 0xA2], &head); // CodecPrivate (OpusHead)
+    push_ebml_uint(&mut entry, &[0x56, 0xAA], codec_delay_ns); // CodecDelay
+    push_ebml_uint(&mut entry, &[0x56, 0xBB], OPUS_SEEK_PREROLL_NS); // SeekPreRoll
+    push_ebml_element(&mut entry, &[0xE1], &audio); // Audio
+
+    let mut tracks_body = Vec::with_capacity(entry.len() + 8);
+    push_ebml_element(&mut tracks_body, &[0xAE], &entry); // TrackEntry
+
+    let mut tracks = Vec::with_capacity(tracks_body.len() + 8);
+    push_ebml_element(&mut tracks, &[0x16, 0x54, 0xAE, 0x6B], &tracks_body); // Tracks
+    tracks
+}
+
+/// Pure-Rust WebM/EBML audio container writer for Opus packets (`A_OPUS`).
+///
+/// Writes a valid EBML header, `Segment`, `Info` (with patchable `Duration`), `Tracks`
+/// (`A_OPUS` + 19-byte `OpusHead`), and 5-second `Cluster`s of keyframe `SimpleBlock`s.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+pub(crate) struct WebmFileWriter {
+    writer: BufWriter<File>,
+    segment_size_pos: u64,
+    segment_data_start: u64,
+    duration_value_pos: u64,
+    cluster_size_pos: Option<u64>,
+    cluster_data_start: u64,
+    cluster_base_ms: u64,
+    bytes_written: u64,
+    packet_buf: Vec<u8>,
+}
+
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows", test)), allow(dead_code))]
+impl WebmFileWriter {
+    /// Creates `path` and writes the WebM EBML header, `Segment`, `Info`, and `Tracks`.
+    pub(crate) fn create(
+        path: &Path,
+        input_sample_rate: u32,
+        channels: u16,
+        pre_skip: u16,
+    ) -> Result<Self, String> {
+        let fail = |e: std::io::Error| format!("couldn't write {}: {e}", path.display());
+        let file = File::create(path).map_err(fail)?;
+        let mut writer = BufWriter::new(file);
+
+        let ebml = build_ebml_header();
+        writer.write_all(&ebml).map_err(fail)?;
+        let mut cursor = ebml.len() as u64;
+
+        // Segment header with patchable 8-byte VINT size.
+        writer.write_all(&[0x18, 0x53, 0x80, 0x67]).map_err(fail)?;
+        cursor += 4;
+        let segment_size_pos = cursor;
+        writer.write_all(&EBML_UNKNOWN_SIZE_8).map_err(fail)?;
+        cursor += 8;
+        let segment_data_start = cursor;
+
+        // Info element: TimestampScale = 1 ms, MuxingApp, WritingApp, patchable f64 Duration.
+        let mut info_body = Vec::with_capacity(64);
+        push_ebml_uint(&mut info_body, &[0x2A, 0xD7, 0xB1], 1_000_000);
+        push_ebml_element(&mut info_body, &[0x4D, 0x80], b"rune-media");
+        push_ebml_element(&mut info_body, &[0x57, 0x41], b"rune-media");
+        info_body.extend_from_slice(&[0x44, 0x89, 0x88]); // Duration ID (2B) + 8-byte VINT size
+        let duration_rel_offset = info_body.len() as u64;
+        info_body.extend_from_slice(&0.0f64.to_be_bytes());
+
+        let info_size = encode_vint(info_body.len() as u64);
+        let duration_value_pos = cursor + 4 + info_size.len() as u64 + duration_rel_offset;
+        writer.write_all(&[0x15, 0x49, 0xA9, 0x66]).map_err(fail)?;
+        writer.write_all(&info_size).map_err(fail)?;
+        writer.write_all(&info_body).map_err(fail)?;
+        cursor += 4 + info_size.len() as u64 + info_body.len() as u64;
+
+        let tracks = build_tracks_element(channels, input_sample_rate, pre_skip);
+        writer.write_all(&tracks).map_err(fail)?;
+        cursor += tracks.len() as u64;
+        writer.flush().map_err(fail)?;
+
+        Ok(Self {
+            writer,
+            segment_size_pos,
+            segment_data_start,
+            duration_value_pos,
+            cluster_size_pos: None,
+            cluster_data_start: 0,
+            cluster_base_ms: 0,
+            bytes_written: cursor,
+            packet_buf: Vec::new(),
+        })
+    }
+
+    /// Appends one encoded Opus packet at presentation timestamp `timestamp_ms` (in milliseconds).
+    pub(crate) fn write_packet(&mut self, timestamp_ms: u64, packet: &[u8]) -> Result<(), String> {
+        if packet.is_empty() {
+            return Ok(());
+        }
+        let need_new_cluster = match self.cluster_size_pos {
+            None => true,
+            Some(_) => timestamp_ms < self.cluster_base_ms
+                || timestamp_ms.saturating_sub(self.cluster_base_ms) >= WEBM_CLUSTER_MAX_SPAN_MS,
+        };
+        if need_new_cluster {
+            self.close_cluster()?;
+            self.open_cluster(timestamp_ms)?;
+        }
+        let rel_ms = i16::try_from(timestamp_ms.saturating_sub(self.cluster_base_ms)).unwrap_or(0);
+        let block_len = 4usize.saturating_add(packet.len());
+        self.packet_buf.clear();
+        self.packet_buf.reserve(block_len + 10);
+        self.packet_buf.push(0xA3); // SimpleBlock
+        self.packet_buf.extend_from_slice(&encode_vint(block_len as u64));
+        self.packet_buf.push(0x81); // Track 1 (VINT)
+        self.packet_buf.extend_from_slice(&rel_ms.to_be_bytes());
+        self.packet_buf.push(0x80); // Keyframe flag
+        self.packet_buf.extend_from_slice(packet);
+
+        self.writer
+            .write_all(&self.packet_buf)
+            .map_err(|e| format!("couldn't write WebM packet: {e}"))?;
+        self.bytes_written += self.packet_buf.len() as u64;
+        Ok(())
+    }
+
+    fn open_cluster(&mut self, base_ms: u64) -> Result<(), String> {
+        let fail = |e: std::io::Error| format!("couldn't write WebM cluster: {e}");
+        self.writer.write_all(&[0x1F, 0x43, 0xB6, 0x75]).map_err(fail)?;
+        self.bytes_written += 4;
+        let size_pos = self.bytes_written;
+        self.writer.write_all(&EBML_UNKNOWN_SIZE_8).map_err(fail)?;
+        self.bytes_written += 8;
+        let data_start = self.bytes_written;
+
+        let mut ts_elem = Vec::with_capacity(12);
+        push_ebml_uint(&mut ts_elem, &[0xE7], base_ms);
+        self.writer.write_all(&ts_elem).map_err(fail)?;
+        self.bytes_written += ts_elem.len() as u64;
+
+        self.cluster_size_pos = Some(size_pos);
+        self.cluster_data_start = data_start;
+        self.cluster_base_ms = base_ms;
+        Ok(())
+    }
+
+    fn close_cluster(&mut self) -> Result<(), String> {
+        let Some(size_pos) = self.cluster_size_pos.take() else {
+            return Ok(());
+        };
+        let fail = |e: std::io::Error| format!("couldn't patch WebM cluster size: {e}");
+        let cluster_bytes = self.bytes_written.saturating_sub(self.cluster_data_start);
+        self.writer.flush().map_err(fail)?;
+        let file = self.writer.get_mut();
+        file.seek(SeekFrom::Start(size_pos)).map_err(fail)?;
+        file.write_all(&encode_vint_fixed_8(cluster_bytes)).map_err(fail)?;
+        file.seek(SeekFrom::Start(self.bytes_written)).map_err(fail)?;
+        Ok(())
+    }
+
+    /// Closes the active cluster and patches the WebM `Duration` and `Segment` byte length.
+    pub(crate) fn finalize(mut self, duration_ms: f64) -> Result<(), String> {
+        self.close_cluster()?;
+        let fail = |e: std::io::Error| format!("couldn't finalize WebM recording: {e}");
+        self.writer.flush().map_err(fail)?;
+        let mut file = self.writer.into_inner().map_err(|e| format!("couldn't flush WebM recording: {}", e.error()))?;
+
+        let duration_ms = if duration_ms.is_finite() && duration_ms >= 0.0 { duration_ms } else { 0.0 };
+        file.seek(SeekFrom::Start(self.duration_value_pos)).map_err(fail)?;
+        file.write_all(&duration_ms.to_be_bytes()).map_err(fail)?;
+
+        let segment_bytes = self.bytes_written.saturating_sub(self.segment_data_start);
+        file.seek(SeekFrom::Start(self.segment_size_pos)).map_err(fail)?;
+        file.write_all(&encode_vint_fixed_8(segment_bytes)).map_err(fail)?;
+        file.flush().map_err(fail)
+    }
+}
+
+/// Linearly resamples interleaved `f32` PCM from `src_rate` to `dst_rate`.
+#[cfg(test)]
+pub(crate) fn resample_interleaved(
+    input: &[f32],
+    channels: usize,
+    src_rate: u32,
+    dst_rate: u32,
+) -> Vec<f32> {
+    if input.is_empty() || channels == 0 || src_rate == 0 || dst_rate == 0 {
+        return Vec::new();
+    }
+    let in_frames = input.len() / channels;
+    if in_frames == 0 {
+        return Vec::new();
+    }
+    if src_rate == dst_rate {
+        return input[..in_frames * channels].to_vec();
+    }
+    let out_frames = ((in_frames as u64).saturating_mul(u64::from(dst_rate)) / u64::from(src_rate)).max(1) as usize;
+    let ratio = f64::from(src_rate) / f64::from(dst_rate);
+    let mut out = Vec::with_capacity(out_frames * channels);
+    for out_idx in 0..out_frames {
+        let src_pos = out_idx as f64 * ratio;
+        let idx0 = (src_pos.floor() as usize).min(in_frames - 1);
+        let idx1 = (idx0 + 1).min(in_frames - 1);
+        let frac = (src_pos - idx0 as f64) as f32;
+        for ch in 0..channels {
+            let s0 = input[idx0 * channels + ch];
+            let s1 = input[idx1 * channels + ch];
+            out.push(s0 + (s1 - s0) * frac);
+        }
+    }
+    out
+}

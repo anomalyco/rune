@@ -5,8 +5,11 @@
 
 #![allow(unsafe_code)]
 
+use super::control::{StopOutcome, StoppedDevice};
 use super::meter::Meter;
 use super::{MicPermission, Options, RecordFormat, Recorder, Shared};
+
+pub(super) const IS_SUPPORTED: bool = true;
 use crate::lock::lock;
 use objc2::rc::{Allocated, Retained, autoreleasepool};
 use objc2::runtime::{AnyClass, AnyObject, Bool};
@@ -179,6 +182,9 @@ pub(super) fn make_recorder(path: &Path, opts: &Options) -> Result<Retained<AnyO
                 entries.push((AVLinearPCMIsBigEndianKey, number_bool(false)));
                 entries.push((AVLinearPCMIsNonInterleaved, number_bool(false)));
             }
+            RecordFormat::OpusWebM => {
+                return Err("Opus/WebM recording isn't supported by AVAudioRecorder on macOS yet; use RecordFormat::Aac or RecordFormat::Wav".into());
+            }
         }
     }
     let keys: Vec<&NSString> = entries.iter().map(|(k, _)| *k).collect();
@@ -225,10 +231,16 @@ pub(super) fn resume(session: &Session) {
     session.commands.send(Command::Resume).ok();
 }
 
-pub(super) fn stop(session: Session) -> Result<f64, String> {
+fn stop_blocking(session: Session) -> Result<StoppedDevice, String> {
     let (reply, done) = mpsc::channel();
     session.commands.send(Command::Stop(reply)).map_err(|_| "the recording already ended".to_string())?;
-    done.recv_timeout(REPLY_PATIENCE).unwrap_or_else(|_| Err("the recorder didn't stop".into()))
+    done.recv_timeout(REPLY_PATIENCE)
+        .unwrap_or_else(|_| Err("the recorder didn't stop".into()))
+        .map(StoppedDevice::from_duration)
+}
+
+pub(super) fn stop(_shared: &Arc<Shared>, _attempt: Attempt, session: Session) -> StopOutcome {
+    StopOutcome::Ready(stop_blocking(session))
 }
 
 /// The last handle dropped: stop and finalize the file (an m4a is unplayable until the
@@ -237,7 +249,7 @@ pub(super) fn stop(session: Session) -> Result<f64, String> {
 /// it instead, and the thread stops the recorder as soon as its report returns.
 pub(super) fn finish(session: Session) {
     if !ON_RECORDER_THREAD.try_with(|on| on.get()).unwrap_or(true) {
-        stop(session).ok();
+        stop_blocking(session).ok();
     }
 }
 

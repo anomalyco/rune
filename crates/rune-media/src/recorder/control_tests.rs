@@ -43,7 +43,7 @@ fn stale_reports_change_nothing() {
         Event::Failed { attempt: stale, error: "late".into() },
         Event::Permission { attempt: stale, granted: Err("late".into()) },
         Event::Interrupted { attempt: stale, reason: "late".into(), duration: 1.0 },
-        Event::Stopped { attempt: stale, result: Ok(1.0) },
+        Event::Stopped { attempt: stale, result: Ok(Box::new(StoppedDevice::from_duration(1.0))) },
         // Nothing has opened for this attempt yet, so it can't have begun.
         Event::Began { attempt },
     ] {
@@ -88,7 +88,7 @@ fn stopping_reads_as_the_phase_it_left() {
 }
 
 /// An input that opens for an attempt that's gone is cancelled rather than left recording.
-#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
 #[test]
 fn an_input_opened_for_a_gone_attempt_is_cancelled() {
     let mut c = control();
@@ -100,7 +100,7 @@ fn an_input_opened_for_a_gone_attempt_is_cancelled() {
     assert_eq!(c.status(), RecorderState::Idle);
 }
 
-#[cfg(all(target_os = "macos", feature = "macos-media"))]
+#[cfg(any(all(target_os = "macos", feature = "macos-media"), target_os = "windows", target_os = "linux"))]
 #[test]
 fn a_device_recording_pauses_resumes_and_hands_its_session_to_stop() {
     let mut c = control();
@@ -121,6 +121,32 @@ fn a_device_recording_pauses_resumes_and_hands_its_session_to_stop() {
     let stop: Vec<_> = c.step(Event::Stop, Some(11.0)).into_iter().collect();
     assert!(matches!(stop.as_slice(), [Effect::StopDevice { attempt: a, .. }] if *a == attempt));
     assert_eq!((c.status(), c.elapsed), (RecorderState::Recording, 4.0));
-    c.step(Event::Stopped { attempt, result: Ok(4.0) }, Some(11.5));
+    c.step(Event::Stopped { attempt, result: Ok(Box::new(StoppedDevice::from_duration(4.0))) }, Some(11.5));
     assert_eq!(c.status(), RecorderState::Stopped);
+}
+
+#[test]
+fn stopped_device_path_override_replaces_initial_path() {
+    let mut c = control();
+    let attempt = c.seq.next();
+    c.phase = Phase::Stopping { attempt, paused: false };
+    let blob_path = PathBuf::from("blob:https://example.test/1234");
+    let effects: Vec<_> = c
+        .step(
+            Event::Stopped {
+                attempt,
+                result: Ok(Box::new(StoppedDevice { duration: 1.25, path: Some(blob_path.clone()) })),
+            },
+            None,
+        )
+        .into_iter()
+        .collect();
+    assert!(matches!(
+        effects.as_slice(),
+        [Effect::Silence, Effect::Reply(Ok(rec))] if rec.path == blob_path && rec.duration == 1.25
+    ));
+    assert_eq!(c.status(), RecorderState::Stopped);
+    assert_eq!(c.last_recording, Some(Recording { path: blob_path, duration: 1.25 }));
+    c.step(Event::Start { path: PathBuf::from("next.webm"), virtual_clock: false }, None);
+    assert_eq!(c.last_recording, None);
 }
