@@ -164,7 +164,6 @@ impl CompanionStore {
         let _ = rune_render::element_shader::merge_prewarm_specs(&mut dst, specs);
     }
 
-    #[cfg(any(test, not(target_arch = "wasm32")))]
     #[inline]
     pub(in crate::runtime) fn take_prewarm_shaders(&self) -> Vec<crate::ShaderSpec> {
         std::mem::take(&mut *self.prewarm_shaders.borrow_mut())
