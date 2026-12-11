@@ -23,18 +23,49 @@ fn make_svgz(svg: &[u8]) -> Vec<u8> {
 #[test]
 fn probes_width_height_viewbox_units_and_svgz() {
     let basic = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="#2060a0"/></svg>"##;
+    // Exact 1:1 target borrows zero-copy.
+    let exact = prepare_for_browser(basic, 16, ImageLimits::new()).expect("exact svg");
+    assert_eq!(exact.intrinsic, [16.0, 8.0]);
+    assert_eq!((exact.target_width, exact.target_height), (16, 8));
+    assert!(
+        matches!(exact.svg_bytes, Cow::Borrowed(_)),
+        "exact-size SVG with xmlns borrows zero-copy"
+    );
+
+    // 2x default target rewrites root width/height and synthesizes viewBox so browsers rasterize
+    // crisp vectors at 32x16 instead of upscaling a 16x8 bitmap.
     let prep = prepare_for_browser(basic, 0, ImageLimits::new()).expect("valid svg");
     assert_eq!(prep.intrinsic, [16.0, 8.0]);
     assert_eq!((prep.target_width, prep.target_height), (32, 16));
-    assert!(
-        matches!(prep.svg_bytes, Cow::Borrowed(_)),
-        "already-complete SVG borrows zero-copy"
-    );
+    let prep_text = std::str::from_utf8(&prep.svg_bytes).unwrap();
+    assert!(prep_text.contains(r#"width="32""#), "{prep_text}");
+    assert!(prep_text.contains(r#"height="16""#), "{prep_text}");
+    assert!(prep_text.contains(r#"viewBox="0 0 16 8""#), "{prep_text}");
     assert_eq!(probe_dimensions(basic, ImageLimits::new()), Ok((32, 16)));
 
     let scaled = prepare_for_browser(basic, 64, ImageLimits::new()).expect("scaled svg");
     assert_eq!(scaled.intrinsic, [16.0, 8.0]);
     assert_eq!((scaled.target_width, scaled.target_height), (64, 32));
+    let scaled_text = std::str::from_utf8(&scaled.svg_bytes).unwrap();
+    assert!(scaled_text.contains(r#"width="64""#), "{scaled_text}");
+    assert!(scaled_text.contains(r#"height="32""#), "{scaled_text}");
+    assert!(
+        scaled_text.contains(r#"viewBox="0 0 16 8""#),
+        "{scaled_text}"
+    );
+
+    // Huge root dimensions clamp to target size with synthesized viewBox so browser <img> never OOMs.
+    let huge = br##"<svg xmlns="http://www.w3.org/2000/svg" width="50000" height="50000"><rect width="50000" height="50000" fill="#2060a0"/></svg>"##;
+    let prep_huge = prepare_for_browser(huge, 64, ImageLimits::new()).expect("huge svg");
+    assert_eq!(prep_huge.intrinsic, [50000.0, 50000.0]);
+    assert_eq!((prep_huge.target_width, prep_huge.target_height), (64, 64));
+    let huge_text = std::str::from_utf8(&prep_huge.svg_bytes).unwrap();
+    assert!(huge_text.contains(r#"width="64""#), "{huge_text}");
+    assert!(huge_text.contains(r#"height="64""#), "{huge_text}");
+    assert!(
+        huge_text.contains(r#"viewBox="0 0 50000 50000""#),
+        "{huge_text}"
+    );
 
     let wide = br##"<svg xmlns="http://www.w3.org/2000/svg" width="5000" height="1"><rect width="5000" height="1" fill="#2060a0"/></svg>"##;
     let prep_wide = prepare_for_browser(wide, 0, ImageLimits::new()).expect("wide svg");
@@ -65,9 +96,9 @@ fn probes_width_height_viewbox_units_and_svgz() {
     );
 
     let svgz = make_svgz(basic);
-    let prep_gz = prepare_for_browser(&svgz, 48, ImageLimits::new()).expect("svgz");
+    let prep_gz = prepare_for_browser(&svgz, 16, ImageLimits::new()).expect("svgz");
     assert_eq!(prep_gz.intrinsic, [16.0, 8.0]);
-    assert_eq!((prep_gz.target_width, prep_gz.target_height), (48, 24));
+    assert_eq!((prep_gz.target_width, prep_gz.target_height), (16, 8));
     assert_eq!(prep_gz.svg_bytes.as_ref(), basic);
     assert_eq!(probe_dimensions(&svgz, ImageLimits::new()), Ok((32, 16)));
 }
@@ -96,6 +127,19 @@ fn normalizes_missing_xmlns_percentage_sizes_and_single_axis_aspect() {
     assert!(pct_text.contains(r#"width="60""#), "{pct_text}");
     assert!(pct_text.contains(r#"height="30""#), "{pct_text}");
 
+    // Non-100% percentage scales viewBox dimensions proportionally (matching resvg).
+    let half_pct = br##"<svg xmlns="http://www.w3.org/2000/svg" width="50%" height="100%" viewBox="0 0 100 80"><rect width="100" height="80"/></svg>"##;
+    let prep_half = prepare_for_browser(half_pct, 0, ImageLimits::new()).expect("50% width svg");
+    assert_eq!(prep_half.intrinsic, [50.0, 80.0]);
+    assert_eq!(
+        (prep_half.target_width, prep_half.target_height),
+        (100, 160)
+    );
+    let half_text = std::str::from_utf8(&prep_half.svg_bytes).unwrap();
+    assert!(half_text.contains(r#"width="100""#), "{half_text}");
+    assert!(half_text.contains(r#"height="160""#), "{half_text}");
+    assert!(half_text.contains(r#"viewBox="0 0 100 80""#), "{half_text}");
+
     let single_axis = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" viewBox="0 0 16 8"><rect width="16" height="8"/></svg>"##;
     let prep_single = prepare_for_browser(single_axis, 0, ImageLimits::new()).expect("single axis");
     assert_eq!(prep_single.intrinsic, [16.0, 8.0]);
@@ -104,10 +148,8 @@ fn normalizes_missing_xmlns_percentage_sizes_and_single_axis_aspect() {
         (32, 16)
     );
     let single_text = std::str::from_utf8(&prep_single.svg_bytes).unwrap();
-    assert!(
-        single_text.contains(r#"height="8""#),
-        "must match explicit width scale: {single_text}"
-    );
+    assert!(single_text.contains(r#"width="32""#), "{single_text}");
+    assert!(single_text.contains(r#"height="16""#), "{single_text}");
 }
 
 #[test]

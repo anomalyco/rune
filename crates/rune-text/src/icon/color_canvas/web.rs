@@ -90,8 +90,33 @@ macro_rules! render_plan_on {
                 continue;
             };
             ctx.save();
+
+            // Apply inherited group and element <clipPath>/<mask> regions in device space first.
+            let mut clipped_ok = true;
+            if !op.clips.is_empty() {
+                if ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0).is_ok() {
+                    for clip_op in &op.clips {
+                        if let Ok(clip_path) = web_sys::Path2d::new_with_path_string(&clip_op.path)
+                        {
+                            match clip_op.rule {
+                                FillRule::NonZero => ctx.clip_with_path_2d(&clip_path),
+                                FillRule::EvenOdd => ctx.clip_with_path_2d_and_winding(
+                                    &clip_path,
+                                    web_sys::CanvasWindingRule::Evenodd,
+                                ),
+                            }
+                        } else {
+                            clipped_ok = false;
+                            break;
+                        }
+                    }
+                } else {
+                    clipped_ok = false;
+                }
+            }
+
             let [a, b, c, d, e, f] = op.ctm;
-            if ctx.set_transform(a, b, c, d, e, f).is_ok() {
+            if clipped_ok && ctx.set_transform(a, b, c, d, e, f).is_ok() {
                 if let Some(fill) = &op.fill {
                     ctx.set_global_alpha(fill.alpha);
                     let applied = match &fill.paint {
@@ -129,44 +154,56 @@ macro_rules! render_plan_on {
                 }
 
                 if let Some(stroke) = &op.stroke {
-                    ctx.set_global_alpha(stroke.alpha);
-                    let applied = match &stroke.paint {
-                        PaintStyle::Color(color) => {
-                            ctx.set_stroke_style_str(color);
-                            true
+                    let stroke_path = match &stroke.non_scaling_path {
+                        Some(ns_d) => {
+                            if ctx.set_transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0).is_ok() {
+                                web_sys::Path2d::new_with_path_string(ns_d).ok()
+                            } else {
+                                None
+                            }
                         }
-                        PaintStyle::LinearGradient(g) => {
-                            let grad = ctx.create_linear_gradient(g.x0, g.y0, g.x1, g.y1);
-                            add_stops(&grad, &g.stops);
-                            ctx.set_stroke_style_canvas_gradient(&grad);
-                            true
-                        }
-                        PaintStyle::RadialGradient(g) => {
-                            if let Ok(grad) =
-                                ctx.create_radial_gradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
-                            {
+                        None => Some(path.clone()),
+                    };
+                    if let Some(stroke_path) = stroke_path {
+                        ctx.set_global_alpha(stroke.alpha);
+                        let applied = match &stroke.paint {
+                            PaintStyle::Color(color) => {
+                                ctx.set_stroke_style_str(color);
+                                true
+                            }
+                            PaintStyle::LinearGradient(g) => {
+                                let grad = ctx.create_linear_gradient(g.x0, g.y0, g.x1, g.y1);
                                 add_stops(&grad, &g.stops);
                                 ctx.set_stroke_style_canvas_gradient(&grad);
                                 true
-                            } else {
-                                false
                             }
-                        }
-                    };
-                    if applied {
-                        ctx.set_line_width(stroke.width);
-                        ctx.set_line_cap(cap_str(stroke.cap));
-                        ctx.set_line_join(join_str(stroke.join));
-                        ctx.set_miter_limit(stroke.miter_limit);
-                        if !stroke.dash.is_empty() {
-                            let arr = js_sys::Array::new();
-                            for &seg in &stroke.dash {
-                                arr.push(&JsValue::from_f64(seg));
+                            PaintStyle::RadialGradient(g) => {
+                                if let Ok(grad) =
+                                    ctx.create_radial_gradient(g.x0, g.y0, g.r0, g.x1, g.y1, g.r1)
+                                {
+                                    add_stops(&grad, &g.stops);
+                                    ctx.set_stroke_style_canvas_gradient(&grad);
+                                    true
+                                } else {
+                                    false
+                                }
                             }
-                            ctx.set_line_dash(arr.as_ref()).ok();
-                            ctx.set_line_dash_offset(stroke.dash_offset);
+                        };
+                        if applied {
+                            ctx.set_line_width(stroke.width);
+                            ctx.set_line_cap(cap_str(stroke.cap));
+                            ctx.set_line_join(join_str(stroke.join));
+                            ctx.set_miter_limit(stroke.miter_limit);
+                            if !stroke.dash.is_empty() {
+                                let arr = js_sys::Array::new();
+                                for &seg in &stroke.dash {
+                                    arr.push(&JsValue::from_f64(seg));
+                                }
+                                ctx.set_line_dash(arr.as_ref()).ok();
+                                ctx.set_line_dash_offset(stroke.dash_offset);
+                            }
+                            ctx.stroke_with_path(&stroke_path);
                         }
-                        ctx.stroke_with_path(&path);
                     }
                 }
             }

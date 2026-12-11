@@ -32,17 +32,17 @@ pub(crate) struct PreparedBrowserSvg<'a> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum SvgLength {
     Absolute(f32),
+    Percent(f32),
     Relative,
     Invalid,
 }
 
 struct ParsedRootSvg {
     intrinsic: [f32; 2],
+    exact_root_dims: Option<(f32, f32)>,
     prefixed: bool,
     has_xmlns: bool,
     has_view_box: bool,
-    width_abs: bool,
-    height_abs: bool,
     width_span: Option<Range<usize>>,
     height_span: Option<Range<usize>>,
     close_start: usize,
@@ -103,10 +103,11 @@ pub(crate) fn prepare_for_browser<'a>(
     let (target_width, target_height) = raster_target(root.intrinsic, px, limits)?;
 
     let needs_xmlns = !root.has_xmlns;
-    let needs_width = !root.width_abs;
-    let needs_height = !root.height_abs;
+    let dims_match_target = root.exact_root_dims.is_some_and(|(w, h)| {
+        (w - target_width as f32).abs() < 1e-3 && (h - target_height as f32).abs() < 1e-3
+    });
 
-    if !needs_xmlns && !needs_width && !needs_height {
+    if !needs_xmlns && dims_match_target {
         return Ok(PreparedBrowserSvg {
             svg_bytes: raw,
             intrinsic: root.intrinsic,
@@ -114,12 +115,6 @@ pub(crate) fn prepare_for_browser<'a>(
             target_height,
         });
     }
-
-    let (w_str, h_str) = if needs_width && needs_height && root.has_view_box {
-        (target_width.to_string(), target_height.to_string())
-    } else {
-        (fmt_dim(root.intrinsic[0]), fmt_dim(root.intrinsic[1]))
-    };
 
     let mut edits: Vec<(Range<usize>, String)> = Vec::new();
     let mut append = String::new();
@@ -130,24 +125,31 @@ pub(crate) fn prepare_for_browser<'a>(
             r#" xmlns="http://www.w3.org/2000/svg""#
         });
     }
-    if needs_width {
-        let mut attr = String::with_capacity(w_str.len() + 9);
-        write!(attr, r#"width="{w_str}""#).ok();
+    if !dims_match_target {
+        let mut w_attr = String::with_capacity(20);
+        write!(w_attr, r#"width="{target_width}""#).ok();
         if let Some(span) = root.width_span {
-            edits.push((span, attr));
+            edits.push((span, w_attr));
         } else {
             append.push(' ');
-            append.push_str(&attr);
+            append.push_str(&w_attr);
         }
-    }
-    if needs_height {
-        let mut attr = String::with_capacity(h_str.len() + 10);
-        write!(attr, r#"height="{h_str}""#).ok();
+        let mut h_attr = String::with_capacity(21);
+        write!(h_attr, r#"height="{target_height}""#).ok();
         if let Some(span) = root.height_span {
-            edits.push((span, attr));
+            edits.push((span, h_attr));
         } else {
             append.push(' ');
-            append.push_str(&attr);
+            append.push_str(&h_attr);
+        }
+        if !root.has_view_box {
+            write!(
+                append,
+                r#" viewBox="0 0 {} {}""#,
+                fmt_dim(root.intrinsic[0]),
+                fmt_dim(root.intrinsic[1]),
+            )
+            .ok();
         }
     }
 
@@ -456,17 +458,27 @@ fn parse_root_svg(text: &str) -> Result<ParsedRootSvg, ImageError> {
         None => (None, None),
     };
 
-    let intrinsic = match (width_len, height_len) {
-        (Some(SvgLength::Absolute(w)), Some(SvgLength::Absolute(h))) => [w, h],
-        (Some(SvgLength::Absolute(w)), _) => {
+    let eff_w = match width_len {
+        Some(SvgLength::Absolute(w)) => Some(w),
+        Some(SvgLength::Percent(f)) => Some(view_box.map_or(300.0 * f, |[_, _, vw, _]| vw * f)),
+        _ => None,
+    };
+    let eff_h = match height_len {
+        Some(SvgLength::Absolute(h)) => Some(h),
+        Some(SvgLength::Percent(f)) => Some(view_box.map_or(150.0 * f, |[_, _, _, vh]| vh * f)),
+        _ => None,
+    };
+    let intrinsic = match (eff_w, eff_h) {
+        (Some(w), Some(h)) => [w, h],
+        (Some(w), None) => {
             let h = view_box.map_or(150.0, |[_, _, vw, vh]| w * (vh / vw));
             [w, h]
         }
-        (_, Some(SvgLength::Absolute(h))) => {
+        (None, Some(h)) => {
             let w = view_box.map_or(300.0, |[_, _, vw, vh]| h * (vw / vh));
             [w, h]
         }
-        _ => view_box.map_or([300.0, 150.0], |[_, _, vw, vh]| [vw, vh]),
+        (None, None) => view_box.map_or([300.0, 150.0], |[_, _, vw, vh]| [vw, vh]),
     };
 
     if !intrinsic[0].is_finite()
@@ -477,13 +489,17 @@ fn parse_root_svg(text: &str) -> Result<ParsedRootSvg, ImageError> {
         return Err(malformed_svg("invalid resolved dimensions"));
     }
 
+    let exact_root_dims = match (width_len, height_len) {
+        (Some(SvgLength::Absolute(w)), Some(SvgLength::Absolute(h))) => Some((w, h)),
+        _ => None,
+    };
+
     Ok(ParsedRootSvg {
         intrinsic,
+        exact_root_dims,
         prefixed,
         has_xmlns,
         has_view_box: view_box.is_some(),
-        width_abs: matches!(width_len, Some(SvgLength::Absolute(_))),
-        height_abs: matches!(height_len, Some(SvgLength::Absolute(_))),
         width_span,
         height_span,
         close_start,
@@ -538,7 +554,7 @@ fn parse_length(raw: &str) -> SvgLength {
     }
     if let Some(pct) = t.strip_suffix('%') {
         return match pct.parse::<f32>() {
-            Ok(v) if v.is_finite() && v > 0.0 => SvgLength::Relative,
+            Ok(v) if v.is_finite() && v > 0.0 => SvgLength::Percent(v / 100.0),
             _ => SvgLength::Invalid,
         };
     }

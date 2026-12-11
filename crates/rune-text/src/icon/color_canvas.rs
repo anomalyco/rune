@@ -3,22 +3,27 @@
 //! built on browser `wasm32` without the `svg` (`resvg`) feature.
 //!
 //! Splits compilation from execution so the pure-Rust SVG draw-op compiler (shapes, paths,
-//! groups, transforms, inline `style`, `currentColor`, `stroke_scale`, `fill-rule`, opacities,
-//! dashes, `<defs>` gradients, and non-recursive `<use>` references) is unit-tested natively
-//! while browser `wasm32` executes the compiled [`ColorIconPlan`] synchronously on a cached
-//! Canvas 2D (`OffscreenCanvas` with `HTMLCanvasElement` fallback) using native `Path2D`.
+//! groups, transforms, inline `style`, `currentColor`, `stroke_scale`, `non-scaling-stroke`,
+//! `fill-rule`, opacities, dashes, `<clipPath>` / silhouette `<mask>`, `<defs>` gradients, and
+//! acyclic `<use>` references) is unit-tested natively while browser `wasm32` executes the
+//! compiled [`ColorIconPlan`] synchronously on a cached Canvas 2D (`OffscreenCanvas` with
+//! `HTMLCanvasElement` fallback) using native `Path2D`.
 
+mod css_color;
 mod defs;
+mod geom;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
 mod web;
 
 use zeno::Transform;
 
-use self::defs::{Defs, collect_defs, resolve_paint};
+use self::defs::{Defs, collect_defs, resolve_paint, transform_paint_by};
+use self::geom::{ClipResolve, group_bbox_in_rest, resolve_clip_ref, shape_path, transform_path_d};
 use super::clip;
+use super::convex;
 use super::dash;
 use super::dynamic::IconData;
-use super::{NON_RENDERING, attr, ctm_is_safe, element_path, num, opacity, then, transform};
+use super::{NON_RENDERING, attr, ctm_is_safe, num, opacity, then, transform};
 
 /// Maximum device-pixel icon side accepted by the browser Canvas 2D colour icon path.
 const MAX_COLOR_ICON_PX: u32 = 4096;
@@ -28,6 +33,10 @@ const MAX_BODY_BYTES: usize = 256 * 1024;
 const MAX_ELEMENTS: usize = 1024;
 /// Maximum nested group depth.
 const MAX_DEPTH: usize = 64;
+/// Maximum nested `<use>` expansion depth (acyclic guard).
+const MAX_USE_DEPTH: usize = 4;
+/// Maximum nested clip/mask layers applied to a single draw op.
+const MAX_CLIP_DEPTH: usize = 8;
 /// Maximum SVG `d` path length accepted for a single shape.
 const MAX_PATH_BYTES: usize = 128 * 1024;
 
@@ -38,9 +47,16 @@ pub(super) struct ColorIconPlan {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub(super) struct ClipOp {
+    pub(super) path: String,
+    pub(super) rule: FillRule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct DrawOp {
     pub(super) path: String,
     pub(super) ctm: [f64; 6],
+    pub(super) clips: Vec<ClipOp>,
     pub(super) fill: Option<FillOp>,
     pub(super) stroke: Option<StrokeOp>,
 }
@@ -62,6 +78,9 @@ pub(super) struct StrokeOp {
     pub(super) dash: Vec<f64>,
     pub(super) dash_offset: f64,
     pub(super) alpha: f64,
+    /// When `vector-effect="non-scaling-stroke"` is active, holds the path pre-transformed into
+    /// device pixels so Canvas 2D strokes it under an identity transform at unscaled `width`.
+    pub(super) non_scaling_path: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +142,17 @@ struct Scope<'a> {
     visible: bool,
     opacity: f32,
     group: Option<&'a str>,
+    clips: Vec<ClipOp>,
+}
+
+struct WalkCtx<'a> {
+    defs: &'a Defs<'a>,
+    vb: [f32; 4],
+    vb_diag: f32,
+    current: &'a str,
+    stroke_scale: f32,
+    elements: usize,
+    ops: Vec<DrawOp>,
 }
 
 /// Compiles a restricted colour SVG icon into ordered Canvas 2D [`DrawOp`]s fitted into a square
@@ -146,7 +176,6 @@ pub(super) fn compile_color_icon(
     } else {
         1.0
     };
-    let vb_diag = dash::view_box_diagonal(vb);
     let defs = collect_defs(icon.body, current);
     let root = Scope {
         ctm: root_ctm,
@@ -154,27 +183,52 @@ pub(super) fn compile_color_icon(
         visible: true,
         opacity: 1.0,
         group: None,
+        clips: Vec::new(),
     };
     let mut scopes: Vec<Scope<'_>> = Vec::new();
-    let mut ops: Vec<DrawOp> = Vec::new();
-    let mut elements = 0usize;
-    let mut rest = icon.body;
+    let mut active_uses: Vec<&str> = Vec::new();
+    let mut ctx = WalkCtx {
+        defs: &defs,
+        vb,
+        vb_diag: dash::view_box_diagonal(vb),
+        current,
+        stroke_scale,
+        elements: 0,
+        ops: Vec::new(),
+    };
+
+    walk_markup(icon.body, &root, &mut scopes, &mut active_uses, 0, &mut ctx);
+    (!ctx.ops.is_empty()).then_some(ColorIconPlan { px, ops: ctx.ops })
+}
+
+fn walk_markup<'a>(
+    markup: &'a str,
+    root: &Scope<'a>,
+    scopes: &mut Vec<Scope<'a>>,
+    active_uses: &mut Vec<&'a str>,
+    use_depth: usize,
+    ctx: &mut WalkCtx<'a>,
+) {
+    let base_depth = scopes.len();
+    let mut rest = markup;
 
     while let Some(el) = clip::next_tag(&mut rest) {
         if el.starts_with("</") {
-            scopes.pop();
+            if scopes.len() > base_depth {
+                scopes.pop();
+            }
             continue;
         }
-        elements += 1;
-        if elements > MAX_ELEMENTS || scopes.len() >= MAX_DEPTH {
+        ctx.elements += 1;
+        if ctx.elements > MAX_ELEMENTS || scopes.len() >= MAX_DEPTH {
             break;
         }
         let tag = tag_name(el);
         let open = !el.ends_with('/');
-        let up = scopes.last().unwrap_or(&root);
+        let up = scopes.last().unwrap_or(root);
         let ctm = attr(el, "transform").map_or(up.ctm, |t| then(transform(t), up.ctm));
         let display_none = elem_prop(el, "display").is_some_and(|v| v.eq_ignore_ascii_case("none"));
-        let paints =
+        let mut paints =
             up.paints && ctm_is_safe(ctm) && !display_none && !NON_RENDERING.contains(&tag);
         let visible = match elem_prop(el, "visibility") {
             Some(v) if v.eq_ignore_ascii_case("hidden") || v.eq_ignore_ascii_case("collapse") => {
@@ -183,21 +237,75 @@ pub(super) fn compile_color_icon(
             Some(v) if v.eq_ignore_ascii_case("visible") => true,
             _ => up.visible,
         };
-        let alpha = up.opacity * opacity(elem_prop(el, "opacity"));
+        let alpha = up.opacity * safe_opacity(elem_prop(el, "opacity"));
 
         if tag == "g" || tag == "a" || tag == "svg" {
             if open {
+                let mut clips = up.clips.clone();
+                if paints {
+                    let bbox_fn = || group_bbox_in_rest(rest);
+                    if !append_element_clips(el, ctx.defs, ctm, &bbox_fn, &mut clips) {
+                        paints = false;
+                    }
+                }
                 scopes.push(Scope {
                     ctm,
                     paints,
                     visible,
                     opacity: alpha,
                     group: Some(el),
+                    clips,
                 });
             }
             continue;
         }
 
+        if tag == "use" {
+            let mut use_clips = up.clips.clone();
+            let ux = num(el, "x");
+            let uy = num(el, "y");
+            let use_ctm = if ux.is_finite() && uy.is_finite() && (ux != 0.0 || uy != 0.0) {
+                then(Transform::translation(ux, uy), ctm)
+            } else {
+                ctm
+            };
+            if paints && ctm_is_safe(use_ctm) && alpha > 0.0 {
+                if let Some(target_id) = href_id(el)
+                    && use_depth < MAX_USE_DEPTH
+                    && !active_uses.contains(&target_id)
+                    && let Some(&target_slice) = ctx.defs.targets.get(target_id)
+                {
+                    let bbox_fn = || group_bbox_in_rest(target_slice);
+                    if append_element_clips(el, ctx.defs, use_ctm, &bbox_fn, &mut use_clips) {
+                        scopes.push(Scope {
+                            ctm: use_ctm,
+                            paints: true,
+                            visible,
+                            opacity: alpha,
+                            group: Some(el),
+                            clips: use_clips,
+                        });
+                        active_uses.push(target_id);
+                        walk_markup(target_slice, root, scopes, active_uses, use_depth + 1, ctx);
+                        active_uses.pop();
+                        scopes.pop();
+                    }
+                }
+            }
+            if open {
+                scopes.push(Scope {
+                    ctm,
+                    paints: false,
+                    visible: false,
+                    opacity: alpha,
+                    group: None,
+                    clips: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        let inherited_clips = up.clips.clone();
         if open {
             scopes.push(Scope {
                 ctm,
@@ -205,62 +313,52 @@ pub(super) fn compile_color_icon(
                 visible: false,
                 opacity: alpha,
                 group: None,
+                clips: Vec::new(),
             });
         }
         if !paints || !visible || alpha <= 0.0 {
             continue;
         }
 
-        if tag == "use" {
-            if let Some(target_id) = href_id(el)
-                && let Some(&target_el) = defs.shapes.get(target_id)
-            {
-                let ux = num(el, "x");
-                let uy = num(el, "y");
-                let use_ctm = if ux != 0.0 || uy != 0.0 {
-                    then(Transform::translation(ux, uy), ctm)
-                } else {
-                    ctm
-                };
-                let target_ctm =
-                    attr(target_el, "transform").map_or(use_ctm, |t| then(transform(t), use_ctm));
-                if ctm_is_safe(target_ctm)
-                    && let Some(op) = build_draw_op(
-                        target_el,
-                        Some(el),
-                        &scopes,
-                        &defs,
-                        target_ctm,
-                        alpha,
-                        vb,
-                        vb_diag,
-                        current,
-                        stroke_scale,
-                    )
-                {
-                    ops.push(op);
-                }
-            }
-            continue;
-        }
-
-        if let Some(op) = build_draw_op(
-            el,
-            None,
-            &scopes,
-            &defs,
-            ctm,
-            alpha,
-            vb,
-            vb_diag,
-            current,
-            stroke_scale,
-        ) {
-            ops.push(op);
+        if let Some(op) = build_draw_op(el, scopes, inherited_clips, ctm, alpha, ctx) {
+            ctx.ops.push(op);
         }
     }
 
-    (!ops.is_empty()).then_some(ColorIconPlan { px, ops })
+    scopes.truncate(base_depth);
+}
+
+fn append_element_clips(
+    el: &str,
+    defs: &Defs<'_>,
+    ctm: Transform,
+    bbox_t: &dyn Fn() -> Option<Transform>,
+    out: &mut Vec<ClipOp>,
+) -> bool {
+    for (attr_name, is_mask) in [("clip-path", false), ("mask", true)] {
+        let Some(raw) = elem_prop(el, attr_name) else {
+            continue;
+        };
+        if out.len() >= MAX_CLIP_DEPTH {
+            // Never leak unclipped pixels if nesting exceeds MAX_CLIP_DEPTH.
+            return false;
+        }
+        match resolve_clip_ref(raw, is_mask, defs, ctm, bbox_t) {
+            ClipResolve::Unresolved => {}
+            ClipResolve::Empty => return false,
+            ClipResolve::Clip(clip_op) => out.push(clip_op),
+        }
+    }
+    true
+}
+
+fn safe_opacity(v: Option<&str>) -> f32 {
+    let raw = opacity(v);
+    if raw.is_finite() {
+        raw.clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
 }
 
 fn tag_name(el: &str) -> &str {
@@ -311,19 +409,11 @@ fn elem_prop<'a>(el: &'a str, name: &str) -> Option<&'a str> {
     style_prop(el, name).or_else(|| attr(el, name))
 }
 
-fn inherited_prop<'a>(
-    el: &'a str,
-    override_el: Option<&'a str>,
-    scopes: &[Scope<'a>],
-    name: &str,
-) -> Option<&'a str> {
+fn inherited_prop<'a>(el: &'a str, scopes: &[Scope<'a>], name: &str) -> Option<&'a str> {
     let clean = |v: &'a str| {
         let t = v.trim();
         (!t.is_empty() && !t.eq_ignore_ascii_case("inherit")).then_some(t)
     };
-    if let Some(v) = override_el.and_then(|o| elem_prop(o, name)).and_then(clean) {
-        return Some(v);
-    }
     if let Some(v) = elem_prop(el, name).and_then(clean) {
         return Some(v);
     }
@@ -334,98 +424,33 @@ fn inherited_prop<'a>(
         .find_map(|g| elem_prop(g, name).and_then(clean))
 }
 
-fn shape_path(el: &str) -> Option<String> {
-    let tag = tag_name(el);
-    match tag {
-        "rect" => {
-            let (x, y, w, h) = (
-                num(el, "x"),
-                num(el, "y"),
-                num(el, "width"),
-                num(el, "height"),
-            );
-            if !x.is_finite()
-                || !y.is_finite()
-                || !w.is_finite()
-                || !h.is_finite()
-                || w <= 0.0
-                || h <= 0.0
-            {
-                return None;
-            }
-            let has_rx = attr(el, "rx").is_some();
-            let has_ry = attr(el, "ry").is_some();
-            let (mut rx, mut ry) = match (has_rx, has_ry) {
-                (true, true) => (num(el, "rx"), num(el, "ry")),
-                (true, false) => {
-                    let r = num(el, "rx");
-                    (r, r)
-                }
-                (false, true) => {
-                    let r = num(el, "ry");
-                    (r, r)
-                }
-                (false, false) => (0.0, 0.0),
-            };
-            rx = rx.clamp(0.0, w * 0.5);
-            ry = ry.clamp(0.0, h * 0.5);
-            if rx <= 0.0 || ry <= 0.0 {
-                Some(format!("M{x} {y}h{w}v{h}h{}Z", -w))
-            } else {
-                Some(format!(
-                    "M{} {y}h{}a{rx} {ry} 0 0 1 {rx} {ry}v{}a{rx} {ry} 0 0 1 {} {ry}h{}a{rx} {ry} 0 0 1 {} {}v{}a{rx} {ry} 0 0 1 {rx} {}Z",
-                    x + rx,
-                    w - 2.0 * rx,
-                    h - 2.0 * ry,
-                    -rx,
-                    -(w - 2.0 * rx),
-                    -rx,
-                    -ry,
-                    -(h - 2.0 * ry),
-                    -ry,
-                ))
-            }
-        }
-        "circle" => {
-            let r = num(el, "r");
-            (r.is_finite() && r > 0.0)
-                .then(|| element_path(el))
-                .flatten()
-        }
-        "ellipse" => {
-            let (rx, ry) = (num(el, "rx"), num(el, "ry"));
-            (rx.is_finite() && ry.is_finite() && rx > 0.0 && ry > 0.0)
-                .then(|| element_path(el))
-                .flatten()
-        }
-        _ => element_path(el),
-    }
-}
-
 fn build_draw_op(
     el: &str,
-    override_el: Option<&str>,
     scopes: &[Scope<'_>],
-    defs: &Defs<'_>,
+    mut clips: Vec<ClipOp>,
     ctm: Transform,
     alpha: f32,
-    vb: [f32; 4],
-    vb_diag: f32,
-    current: &str,
-    stroke_scale: f32,
+    ctx: &WalkCtx<'_>,
 ) -> Option<DrawOp> {
     let path = shape_path(el)?;
     if path.is_empty() || path.len() > MAX_PATH_BYTES {
         return None;
     }
 
+    let bbox_fn = || {
+        let parsed = convex::parse(&path);
+        clip::shape_bbox(el, &parsed).and_then(|b| b.to_transform())
+    };
+    if !append_element_clips(el, ctx.defs, ctm, &bbox_fn, &mut clips) {
+        return None;
+    }
+
     let tag = tag_name(el);
-    let fill_raw = inherited_prop(el, override_el, scopes, "fill").unwrap_or("#000000");
-    let fill_alpha =
-        f64::from(alpha * opacity(inherited_prop(el, override_el, scopes, "fill-opacity")));
+    let fill_raw = inherited_prop(el, scopes, "fill").unwrap_or("#000000");
+    let fill_alpha = f64::from(alpha * safe_opacity(inherited_prop(el, scopes, "fill-opacity")));
     let fill = if tag != "line" && fill_alpha > 0.0 {
-        resolve_paint(fill_raw, el, &path, defs, vb, current).map(|paint| {
-            let rule = match inherited_prop(el, override_el, scopes, "fill-rule") {
+        resolve_paint(fill_raw, el, &path, ctx.defs, ctx.vb, ctx.current).map(|paint| {
+            let rule = match inherited_prop(el, scopes, "fill-rule") {
                 Some(v) if v.eq_ignore_ascii_case("evenodd") => FillRule::EvenOdd,
                 _ => FillRule::NonZero,
             };
@@ -439,47 +464,53 @@ fn build_draw_op(
         None
     };
 
-    let stroke_raw = inherited_prop(el, override_el, scopes, "stroke");
+    let stroke_raw = inherited_prop(el, scopes, "stroke");
     let stroke_alpha =
-        f64::from(alpha * opacity(inherited_prop(el, override_el, scopes, "stroke-opacity")));
+        f64::from(alpha * safe_opacity(inherited_prop(el, scopes, "stroke-opacity")));
     let stroke = if let Some(s_raw) = stroke_raw
         && stroke_alpha > 0.0
     {
-        let raw_w = inherited_prop(el, override_el, scopes, "stroke-width")
+        let raw_w = inherited_prop(el, scopes, "stroke-width")
             .and_then(|v| v.trim_end_matches("px").parse::<f32>().ok())
+            .filter(|v| v.is_finite())
             .unwrap_or(1.0);
-        let non_scaling = override_el
-            .and_then(|o| elem_prop(o, "vector-effect"))
-            .or_else(|| elem_prop(el, "vector-effect"))
+        let non_scaling = elem_prop(el, "vector-effect")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("non-scaling-stroke"));
         let w = if non_scaling {
             raw_w
         } else {
-            raw_w * stroke_scale
+            raw_w * ctx.stroke_scale
         };
         if w.is_finite() && w > 0.0 {
-            resolve_paint(s_raw, el, &path, defs, vb, current).map(|paint| {
-                let cap = match inherited_prop(el, override_el, scopes, "stroke-linecap") {
+            resolve_paint(s_raw, el, &path, ctx.defs, ctx.vb, ctx.current).and_then(|paint| {
+                let (paint, non_scaling_path) = if non_scaling {
+                    let ns_path = transform_path_d(&path, ctm)?;
+                    let ns_paint = transform_paint_by(paint, ctm)?;
+                    (ns_paint, Some(ns_path))
+                } else {
+                    (paint, None)
+                };
+                let cap = match inherited_prop(el, scopes, "stroke-linecap") {
                     Some(v) if v.eq_ignore_ascii_case("round") => LineCap::Round,
                     Some(v) if v.eq_ignore_ascii_case("square") => LineCap::Square,
                     _ => LineCap::Butt,
                 };
-                let join = match inherited_prop(el, override_el, scopes, "stroke-linejoin") {
+                let join = match inherited_prop(el, scopes, "stroke-linejoin") {
                     Some(v) if v.eq_ignore_ascii_case("round") => LineJoin::Round,
                     Some(v) if v.eq_ignore_ascii_case("bevel") => LineJoin::Bevel,
                     _ => LineJoin::Miter,
                 };
-                let miter_limit = inherited_prop(el, override_el, scopes, "stroke-miterlimit")
+                let miter_limit = inherited_prop(el, scopes, "stroke-miterlimit")
                     .and_then(|v| v.parse::<f64>().ok())
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .unwrap_or(4.0);
-                let dash_arr = inherited_prop(el, override_el, scopes, "stroke-dasharray")
-                    .and_then(|v| dash::parse_dash_array(v, vb_diag, false))
+                let dash_arr = inherited_prop(el, scopes, "stroke-dasharray")
+                    .and_then(|v| dash::parse_dash_array(v, ctx.vb_diag, false))
                     .filter(|arr| !arr.is_none());
                 let (dash_vec, dash_offset) = match dash_arr {
                     Some(arr) => {
-                        let off = inherited_prop(el, override_el, scopes, "stroke-dashoffset")
-                            .and_then(|v| dash::parse_dash_len(v, vb_diag, true))
+                        let off = inherited_prop(el, scopes, "stroke-dashoffset")
+                            .and_then(|v| dash::parse_dash_len(v, ctx.vb_diag, true))
                             .unwrap_or(0.0);
                         (
                             arr.as_slice().iter().map(|&v| f64::from(v)).collect(),
@@ -488,7 +519,7 @@ fn build_draw_op(
                     }
                     None => (Vec::new(), 0.0),
                 };
-                StrokeOp {
+                Some(StrokeOp {
                     paint,
                     width: f64::from(w),
                     cap,
@@ -497,7 +528,8 @@ fn build_draw_op(
                     dash: dash_vec,
                     dash_offset,
                     alpha: stroke_alpha,
-                }
+                    non_scaling_path,
+                })
             })
         } else {
             None
@@ -520,6 +552,7 @@ fn build_draw_op(
             f64::from(ctm.x),
             f64::from(ctm.y),
         ],
+        clips,
         fill,
         stroke,
     })

@@ -18,6 +18,7 @@ fn compiles_paths_rects_current_color_and_non_square_viewbox() {
         .expect("compiles color icon");
     assert_eq!(plan.px, 32);
     assert_eq!(plan.ops.len(), 2);
+    assert!(plan.ops[0].clips.is_empty());
 
     // 32x16 fitted into 32x32 square with min_x=-4 -> scale=1, ox=4, oy=8.
     assert!(approx(plan.ops[0].ctm[0], 1.0));
@@ -38,7 +39,7 @@ fn compiles_paths_rects_current_color_and_non_square_viewbox() {
 }
 
 #[test]
-fn compiles_group_inheritance_inline_style_transforms_and_stroke_scale() {
+fn compiles_group_inheritance_inline_style_transforms_and_non_scaling_stroke() {
     let icon = Icon::svg(
         "stroked",
         r##"<svg viewBox="0 0 24 24">
@@ -70,27 +71,36 @@ fn compiles_group_inheritance_inline_style_transforms_and_stroke_scale() {
     assert_eq!(s0.dash, vec![4.0, 2.0]);
     assert!(approx(s0.dash_offset, 1.0));
     assert!(approx(s0.alpha, 0.5));
+    assert!(s0.non_scaling_path.is_none());
 
     let s1 = plan.ops[1].stroke.as_ref().expect("non-scaling stroke");
     assert!(
         approx(s1.width, 2.0),
-        "non-scaling-stroke ignores stroke_scale"
+        "non-scaling-stroke keeps unscaled width"
     );
     assert!(
         approx(s1.alpha, 0.25),
         "group 0.5 * stroke-opacity 0.5 = 0.25"
     );
+    let ns_path = s1
+        .non_scaling_path
+        .as_deref()
+        .expect("non-scaling-stroke pre-transforms path into device space");
+    // (2, 18) -> scale 2 + (4, 8) = (8, 44); (22, 18) -> (48, 44).
+    assert!(ns_path.contains("M8 44"), "ns_path={ns_path}");
+    assert!(ns_path.contains("L48 44"), "ns_path={ns_path}");
 }
 
 #[test]
-fn compiles_linear_and_radial_gradients_with_units_and_transforms() {
+fn compiles_linear_and_radial_gradients_named_stop_opacity_and_nan_guard() {
     let icon = Icon {
         name: "grads",
         view: 24.0,
         body: r##"<defs>
             <linearGradient id="lin" x1="1" y1="2" x2="11" y2="12" gradientTransform="translate(2 3)scale(0.5)" gradientUnits="userSpaceOnUse">
-                <stop offset="0" stop-color="#7c4dff"/>
-                <stop offset="100%" stop-color="#ef5350" stop-opacity="0.5"/>
+                <stop offset="0" stop-color="white" stop-opacity="0"/>
+                <stop offset="50%" stop-color="rgb(10, 20, 30)" stop-opacity="0.5"/>
+                <stop offset="100%" stop-color="#ef5350" stop-opacity="NaN"/>
             </linearGradient>
             <linearGradient id="obb" x1=".25" y1="1" x2="0" y2="0">
                 <stop offset="0%" stop-color="#ab47bc"/>
@@ -115,11 +125,16 @@ fn compiles_linear_and_radial_gradients_with_units_and_transforms() {
             assert!(approx(g.y0, 4.0));
             assert!(approx(g.x1, 7.5));
             assert!(approx(g.y1, 9.0));
-            assert_eq!(g.stops.len(), 2);
+            assert_eq!(g.stops.len(), 3);
             assert!(approx(f64::from(g.stops[0].offset), 0.0));
-            assert_eq!(g.stops[0].color, "#7c4dff");
-            assert!(approx(f64::from(g.stops[1].offset), 1.0));
-            assert_eq!(g.stops[1].color, "rgba(239,83,80,0.5000)");
+            assert_eq!(g.stops[0].color, "rgba(255,255,255,0.0000)");
+            assert!(approx(f64::from(g.stops[1].offset), 0.5));
+            assert_eq!(g.stops[1].color, "rgba(10,20,30,0.5000)");
+            assert!(approx(f64::from(g.stops[2].offset), 1.0));
+            assert_eq!(
+                g.stops[2].color, "#ef5350",
+                "NaN stop-opacity falls back to opaque"
+            );
         }
         other => panic!("expected userSpaceOnUse LinearGradient, got {other:?}"),
     }
@@ -154,33 +169,106 @@ fn compiles_linear_and_radial_gradients_with_units_and_transforms() {
 }
 
 #[test]
-fn compiles_defs_use_shapes_and_skips_hidden_or_non_rendering_elements() {
+fn compiles_clip_path_and_silhouette_mask_on_groups_and_shapes() {
+    let icon = Icon::svg(
+        "clipped",
+        r##"<svg viewBox="0 0 16 16">
+            <defs>
+                <clipPath id="half"><rect x="0" y="0" width="8" height="16"/></clipPath>
+                <clipPath id="empty"/>
+                <mask id="m"><rect x="2" y="2" width="12" height="12" fill="white"/><rect x="0" y="0" width="2" height="2" fill="black"/></mask>
+            </defs>
+            <g clip-path="url(#half)">
+                <rect width="16" height="16" fill="#ff0000" mask="url(#m)"/>
+            </g>
+            <rect width="16" height="16" fill="#00ff00" clip-path="url(#empty)"/>
+        </svg>"##,
+    );
+    let plan =
+        compile_color_icon(IconData::from_icon(&icon), 32, "", 1.0).expect("compiles clipped icon");
+    assert_eq!(plan.ops.len(), 1, "empty clipPath must suppress its target");
+    assert_eq!(
+        plan.ops[0].clips.len(),
+        2,
+        "inherits group clipPath + applies element mask"
+    );
+    // 16 -> 32 (scale 2): half clip is [0..16, 0..32], mask is [4..28, 4..28].
+    assert_eq!(plan.ops[0].clips[0].rule, FillRule::NonZero);
+    assert!(
+        plan.ops[0].clips[0].path.contains("M0 0"),
+        "{}",
+        plan.ops[0].clips[0].path
+    );
+    assert!(
+        plan.ops[0].clips[0].path.contains("L16 32"),
+        "{}",
+        plan.ops[0].clips[0].path
+    );
+    assert!(
+        plan.ops[0].clips[1].path.contains("M4 4"),
+        "{}",
+        plan.ops[0].clips[1].path
+    );
+    assert!(
+        plan.ops[0].clips[1].path.contains("L28 28"),
+        "{}",
+        plan.ops[0].clips[1].path
+    );
+}
+
+#[test]
+fn compiles_use_svg_precedence_group_targets_and_guards_cycles() {
     let icon = Icon {
-        name: "use-shape",
+        name: "use-precedence",
         view: 32.0,
-        body: r##"<defs><path id="badge" fill="#d1c4e9" d="M2 2h4v4h-4z"/></defs>
-            <title>Ignored</title>
-            <path display="none" fill="#ff0000" d="M0 0h32v32h-32z"/>
-            <use xlink:href="#badge" x="4" y="6"/>
-            <use href="#badge" fill="#7e57c2"/>"##,
+        body: r##"<defs>
+            <path id="fixed" fill="#d1c4e9" d="M2 2h4v4h-4z"/>
+            <path id="inherit" d="M2 2h4v4h-4z"/>
+            <g id="grp" opacity="0.5">
+                <rect x="0" y="0" width="4" height="4" fill="#112233"/>
+                <path display="none" fill="#ff0000" d="M0 0h4v4h-4z"/>
+            </g>
+            <g id="cycle"><use href="#cycle"/></g>
+        </defs>
+        <use xlink:href="#fixed" fill="#7e57c2" x="4" y="6"/>
+        <use href="#inherit" fill="#7e57c2"/>
+        <use href="#grp" x="10" y="2"/>
+        <use href="#cycle"/>"##,
     };
     let plan =
         compile_color_icon(IconData::from_icon(&icon), 32, "", 1.0).expect("compiles defs/use");
-    assert_eq!(plan.ops.len(), 2);
+    assert_eq!(
+        plan.ops.len(),
+        3,
+        "fixed + inherit + visible child of grp; cycle safely ignored"
+    );
+
+    // Target explicit fill wins over <use> fill (SVG spec).
     assert!(approx(plan.ops[0].ctm[4], 4.0));
     assert!(approx(plan.ops[0].ctm[5], 6.0));
     assert_eq!(
         plan.ops[0].fill.as_ref().unwrap().paint,
         PaintStyle::Color("#d1c4e9".into())
     );
+
+    // Target without explicit fill inherits <use> fill.
     assert_eq!(
         plan.ops[1].fill.as_ref().unwrap().paint,
         PaintStyle::Color("#7e57c2".into())
     );
+
+    // Referenced <g> preserves group opacity, skips display=none child, and gets <use> translation.
+    assert!(approx(plan.ops[2].ctm[4], 10.0));
+    assert!(approx(plan.ops[2].ctm[5], 2.0));
+    assert!(approx(plan.ops[2].fill.as_ref().unwrap().alpha, 0.5));
+    assert_eq!(
+        plan.ops[2].fill.as_ref().unwrap().paint,
+        PaintStyle::Color("#112233".into())
+    );
 }
 
 #[test]
-fn rejects_zero_size_broken_viewbox_and_empty_drawings() {
+fn rejects_zero_size_broken_viewbox_nan_geometry_and_empty_drawings() {
     let broken = Icon {
         name: "broken",
         view: 16.0,
@@ -200,6 +288,20 @@ fn rejects_zero_size_broken_viewbox_and_empty_drawings() {
         r##"<svg viewBox="0 0 16 16"><rect width="16" height="16" fill="none"/></svg>"##,
     );
     assert!(compile_color_icon(IconData::from_icon(&invisible), 16, "", 1.0).is_none());
+
+    let nan_geom = Icon::svg(
+        "nan-geom",
+        r##"<svg viewBox="0 0 16 16">
+            <rect x="0" y="0" width="8" height="8" rx="NaN" fill="#ff0000"/>
+            <circle cx="NaN" cy="8" r="4" fill="#ff0000"/>
+            <ellipse cx="8" cy="8" rx="inf" ry="4" fill="#ff0000"/>
+            <line x1="NaN" y1="0" x2="8" y2="8" stroke="#ff0000"/>
+        </svg>"##,
+    );
+    assert!(
+        compile_color_icon(IconData::from_icon(&nan_geom), 16, "", 1.0).is_none(),
+        "NaN/Inf geometry must be rejected before emitting SVG paths"
+    );
 }
 
 #[test]

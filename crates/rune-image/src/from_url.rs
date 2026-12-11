@@ -12,7 +12,7 @@ use crate::mips::maybe_downsample_rgba;
 use crate::mips::mip_chain;
 #[cfg(all(test, any(feature = "svg", all(target_arch = "wasm32", target_os = "unknown"))))]
 use crate::mips::mip_chain_with_intrinsic;
-#[cfg(all(test, feature = "svg"))]
+#[cfg(all(test, any(feature = "svg", all(target_arch = "wasm32", target_os = "unknown"))))]
 use crate::svg::svg_rgba_with_size;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "svg"))]
 use crate::svg::svg_rgba_with_size_and_limits;
