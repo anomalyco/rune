@@ -196,13 +196,14 @@ impl RuntimeCore {
                 let outer = [clip, fade, fade_origin];
                 // A sliding window a step moves clips from its anchor's pose (`slide_anchor`).
                 let rs = self.paint.slide_anchor(&self.tree.nodes, &self.motion, &self.scene, s, self.reduced_motion, i, rect_pt, r_paint_exact, r, if unscaled { 1.0 } else { sc });
-                if !skip_retained_root_scroll_clip {
-                    clip = axes.intersect(clip, rs);
-                }
-                let allow_sfb = !skip_paint && !in_cache && !self.paint.is_snapshot() && effective_opacity > 0.001 && o > 0.001;
-                let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, layers);
-                own_child_fade = own;
-                inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+                let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+                let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
+                let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
+                own_child_fade = self.apply_child_clip_fade(
+                    i, bounds, axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
+                    skip_retained_root_scroll_clip, allow_layer, allow_sfb, rounded,
+                    (&mut clip, &mut fade, &mut fade_origin), layers,
+                );
                 if loop_drawn {
                     let root_inh = self.root_inh();
                     self.paint.note_slide(&self.tree.nodes, &self.motion, &self.scene, self.instances.len(), s, self.viewport, self.reduced_motion, root_inh, i, outer, rect_pt, rs, (if unscaled { 1.0 } else { sc }, sc));

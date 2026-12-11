@@ -589,35 +589,11 @@ impl RuntimeCore {
             if cover.is_none() { self.paint.set_drawn_scale(i, sc, n_nodes); }
             let radii = p.radius.0.map(|v| v * sc * s);
 
-            if !p.mask.is_none() {
-                let ins = p.mask.inset.0.map(|v| v * sc * s);
-                let fea = p.mask.feather.0.map(|v| (v * sc * s).clamp(-65504.0, 65504.0));
-                clip = [
-                    (r[0] + ins[0]).max(clip[0]),
-                    (r[1] + ins[1]).max(clip[1]),
-                    (r[2] - ins[2]).min(clip[2]),
-                    (r[3] - ins[3]).min(clip[3]),
-                ];
-                inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
-            }
             let mut growth_bottom = pcold.growth_bottom;
-            if row_mask >= 0.0 {
-                clip[3] = clip[3].min(r[3]);
-                // A fold's lifted contents (`GrowTrack::hide_above`) never draw above its top.
-                if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) { clip[1] = clip[1].max(r[1]); }
-                inherit_fade(&mut fade, &mut fade_origin, clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
-                if self.motion.grows.get(&n.id).is_some_and(|g| g.streaming || g.paced()) {
-                    growth_bottom = Some(r[3]);
-                }
-            }
-            if growth_card_clamped {
-                // Keep the bordered card's rounded bottom edge crisp and 100% opaque at `r[3]`
-                // instead of fading its side borders off into space.
-                fade[3] = 0.0;
-                if let Some(gb) = pcold.growth_bottom && r[3] <= gb + 1.0 {
-                    clip[3] = clip[3].max(r[3] + 1.0);
-                }
-            }
+            let mut mixed_mask_fade = self.apply_node_mask_and_row_fade(
+                i, &p, r, sc * s, row_mask, growth_card_clamped, pcold.growth_bottom,
+                &mut growth_bottom, (&mut clip, &mut fade, &mut fade_origin),
+            );
             let m = filter_margin + 2.0;
             let vis_r = paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s);
             let eff_vp = self.paint.retained_leaf_vp_px(vp, self.instances.len());
@@ -655,7 +631,10 @@ impl RuntimeCore {
                 self.motion.schedule_loop_wake(&mut self.paint, &self.scene, self.clock, self.time_scale, node_id, lnow, now, &mut ambient);
             }
 
-            if self.tree.has_retained_layer { self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible); }
+            if self.tree.has_retained_layer {
+                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible);
+                if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
+            }
             let layers::LayerScope {
                 o,
                 skip_paint,
@@ -682,6 +661,7 @@ impl RuntimeCore {
                 fade_origin: &mut fade_origin,
                 rounded: &mut rounded,
                 isolate: &mut isolate,
+                mixed_mask_fade,
                 layers: &mut layers,
                 active_cache: &mut active_cache,
             });

@@ -204,17 +204,11 @@ impl RuntimeCore {
             self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
         }
         let radii = p.radius.0.map(|v| v * sc * s);
-        if !p.mask.is_none() {
-            let ins = p.mask.inset.0.map(|v| v * sc * s);
-            let fea = p.mask.feather.0.map(|v| (v * sc * s).clamp(-65504.0, 65504.0));
-            clip = [
-                (r[0] + ins[0]).max(clip[0]),
-                (r[1] + ins[1]).max(clip[1]),
-                (r[2] - ins[2]).min(clip[2]),
-                (r[3] - ins[3]).min(clip[3]),
-            ];
-            inherit_fade(&mut fade, &mut fade_origin, clip, [r[0] + ins[0], r[1] + ins[1], r[2] - ins[2], r[3] - ins[3]], fea);
-        }
+        let mut unused_growth = None;
+        let mixed_mask_fade = self.apply_node_mask_and_row_fade(
+            i, &p, r, sc * s, -1.0, false, None, &mut unused_growth,
+            (&mut clip, &mut fade, &mut fade_origin),
+        );
         let m = filter_margin + 2.0;
         let vis_r = if mode.is_live() { screen_r } else { paint_content::clip::expand_text_line_layout_x(n, self.tree.tables.node_inset(n), screen_r, sc, s) };
         let visible = match node_turn {
@@ -251,6 +245,7 @@ impl RuntimeCore {
             fade_origin: &mut fade_origin,
             rounded: &mut rounded,
             isolate: &mut isolate,
+            mixed_mask_fade,
             layers: &mut pass.layers,
             active_cache: &mut pass.active_cache,
         });
@@ -344,25 +339,41 @@ impl RuntimeCore {
             } else {
                 r
             };
-            clip = axes.intersect(clip, rs);
-            let allow_sfb = !skip_paint && !in_cache && effective_opacity > 0.001 && o > 0.001;
-            let (own, origin) = self.resolve_scroll_fade_with_blur(i, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3], clip, rounded, allow_sfb, &mut pass.layers);
-            inherit_fade(&mut fade, &mut fade_origin, clip, origin, own);
+            let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+            let allow_sfb = allow_layer && !in_cache;
+            self.apply_child_clip_fade(
+                i, [r[0], r[1], w, h], axes, fade_axes.mask_fade(f), rs, sc * s, p.rect.edges()[3],
+                false, allow_layer, allow_sfb, rounded,
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
+            );
         } else if n.collapsing() {
             clip = intersect(r, clip);
         }
-        let n = &self.tree.nodes[i];
         let mask = self.paint.row_mask.get(i).copied().unwrap_or(-1.0);
         if mask >= 0.0 {
-            clip[3] = clip[3].min(r[3]);
-            if self.paint.row_lifts.iter().any(|&(ri, _)| ri == i) {
+            let mut next_clip = clip;
+            next_clip[3] = next_clip[3].min(r[3]);
+            let lift_top = self.paint.row_lifts.iter().any(|&(ri, _)| ri == i).then(|| {
                 let inset = self.fold_lift_clip_top(i);
-                let top = if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] };
-                clip[1] = clip[1].max(top);
+                if inset > 0.0 { (r[1] + inset * sc * s).floor() } else { r[1] }
+            });
+            if let Some(top) = lift_top {
+                next_clip[1] = next_clip[1].max(top);
             }
-            inherit_fade(&mut fade, &mut fade_origin, clip, r, [0.0, 0.0, 0.0, self.growth_feather(i)]);
+            let fea = [0.0, 0.0, 0.0, self.growth_feather(i)];
+            let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
+            let isolated = self.maybe_isolate_mixed_fade_layer(
+                i, [r[0], r[1], w, h], allow_layer, next_clip, r, fea,
+                (&mut clip, &mut fade, &mut fade_origin), &mut pass.layers,
+            );
+            clip = next_clip;
+            if (isolated & (1u8 << 3)) != 0 {
+                clip[3] = r[3];
+            }
+            inherit_fade(&mut fade, &mut fade_origin, clip, r, fea);
         }
 
+        let n = &self.tree.nodes[i];
         let mut dy = pinh.dy;
         let mut next_rigid = pinh.rigid;
         let mut next_cold = pcold;

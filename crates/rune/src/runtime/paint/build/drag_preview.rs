@@ -648,7 +648,7 @@ impl RuntimeCore {
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
                 paint_state_hash: 0, glyph_count, clip: &mut clip, fade: &mut fade,
                 fade_origin: &mut fade_origin, rounded: &mut rounded, isolate: &mut isolate,
-                layers: &mut layers, active_cache: &mut active_cache,
+                mixed_mask_fade: None, layers: &mut layers, active_cache: &mut active_cache,
             });
 
             let first_instance = self.instances.len();
