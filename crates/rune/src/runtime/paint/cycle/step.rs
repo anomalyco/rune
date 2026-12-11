@@ -140,6 +140,13 @@ impl RuntimeCore {
         (c.paint, out)
     }
 
+    /// Whether the last step spliced a passive `El::shape_with_rev` revision in place. Such an
+    /// instance keeps its index, so the host cannot tell it changed from the slot list alone.
+    #[cfg_attr(not(any(test, target_arch = "wasm32")), allow(dead_code))]
+    pub(crate) fn cycle_shape_spliced(&self) -> bool {
+        self.paint.keep.cycles.shape_spliced
+    }
+
     /// The paint the instances come from.
     pub(crate) fn paint_count(&self) -> u64 {
         self.paint.keep.cycles.paint
@@ -191,7 +198,17 @@ impl RuntimeCore {
         { return false; }
         if self.ambient.is_none() || !self.slots_hold() { return false; }
         if self.commit.virtual_fill.resuming(wall) || self.commit.virtual_items.fill_resuming(wall) { return false; }
-        if self.has_dirty_shape_for_mode() { return false; }
+        // A passive `El::shape_with_rev` bump splices in place as `loop_step` does, but `Rewind`
+        // records a tick unchanged, so only an ordinary frame may move the tape.
+        let shape_plan = if self.has_dirty_shape_for_mode() {
+            if self.motion.rewind().is_some() { return false; }
+            match self.plan_loop_shape_splices() {
+                Ok(plan) => Some(plan),
+                Err(_) => return false,
+            }
+        } else {
+            None
+        };
         // No poll: as on a window resting without a loop, the app's poll runs when its timers,
         // wakes or input ask, each of which takes an ordinary frame.
         self.clock = wall;
@@ -199,6 +216,13 @@ impl RuntimeCore {
         self.paint.fast.invalidate_upload_prefix();
         let mut patched = Vec::new();
         self.sample_cycle_slots(&mut patched);
+        self.paint.keep.cycles.shape_spliced = shape_plan.is_some();
+        if let Some(plan) = shape_plan {
+            self.apply_loop_shape_splices(plan);
+        }
+        for range in &self.paint.keep.cycles.spliced_shape_ranges {
+            patched.extend(range.start..range.end);
+        }
         self.record_cycle_rewind();
         if !patched.is_empty() {
             self.paint.fast.loop_steps = self.paint.fast.loop_steps.wrapping_add(1);

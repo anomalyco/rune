@@ -1,5 +1,10 @@
 use super::*;
-use crate::el::{El, col, el, icon};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use crate::el::{El, PassiveShapeMode, col, el, icon};
+use crate::render::KIND_RECT;
+use crate::rewind::Rewind;
 use rune_motion::AnimExt;
 
 static ARC: crate::Icon = crate::Icon {
@@ -843,4 +848,152 @@ fn paint_cycle_tick_refuses_while_store_track_running() {
     // Push the loop wake into the past so wall >= due.
     rt.motion.set_loop_wake((0.0, 0.0));
     assert!(!rt.core_mut().paint_cycle_tick(), "paint_cycle_tick refuses while a store track is running");
+}
+
+const SHAPE_TICK_BAR_A: Color = Color { r: 0.2, g: 0.75, b: 0.45, a: 1.0 };
+const SHAPE_TICK_BAR_B: Color = Color { r: 0.9, g: 0.35, b: 0.2, a: 1.0 };
+
+/// A stepped dot beside a passive `El::shape_with_rev` leaf (revision 2 adds a third bar).
+struct ShapeTickState {
+    rev: Rc<Cell<u64>>,
+    rewind: Option<Rewind>,
+}
+
+fn shape_tick_runtime(rewind: bool) -> (Runtime<ShapeTickState>, Rc<Cell<u64>>) {
+    fn view(s: &ShapeTickState, _: &mut Cx<ShapeTickState>) -> El {
+        let rev = Rc::clone(&s.rev);
+        col()
+            .size(160.0, 100.0)
+            .padding(8.0)
+            .gap(8.0)
+            .child(cycle_dot(1.0))
+            .child(el().key("bars").size(120.0, 24.0).shape_with_rev(Rc::clone(&rev), move |[_w, h], _, sh| {
+                let r = rev.get() as f32;
+                let sh = sh
+                    .rect([0.0, 0.0, 12.0 + r * 6.0, h], SHAPE_TICK_BAR_A)
+                    .rect([50.0, 0.0, 16.0 + r * 4.0, h], SHAPE_TICK_BAR_B);
+                if rev.get() >= 2 {
+                    sh.rect([100.0, 0.0, 8.0, h], SHAPE_TICK_BAR_A)
+                } else {
+                    sh
+                }
+            }))
+    }
+    let rev = Rc::new(Cell::new(0u64));
+    let state = ShapeTickState { rev: Rc::clone(&rev), rewind: rewind.then(Rewind::new) };
+    let mut rt = Runtime::new(state, view, (160.0, 100.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    if rewind {
+        rt.update(|s, tx| tx.record_rewind(s.rewind.as_ref()));
+    }
+    rt.wall_start = Some(crate::time::now());
+    rt.frame(0.0);
+    (rt, rev)
+}
+
+fn arm_shape_tick(rt: &mut Runtime<ShapeTickState>) {
+    let due = rt.wake_deadline().expect("stepped dot cycle wake");
+    rt.wall_start = Some(crate::time::now() - std::time::Duration::from_secs_f64(due + 0.01));
+}
+
+fn bar_index(rt: &Runtime<ShapeTickState>, w: f32) -> usize {
+    rt.instances
+        .iter()
+        .position(|q| q.params[1] == KIND_RECT && (q.rect[2] - w).abs() < 0.01)
+        .unwrap_or_else(|| panic!("a {w} wide bar"))
+}
+
+#[test]
+fn paint_cycle_tick_splices_a_passive_shape_then_resumes_a_pure_dot_cycle() {
+    const DT: f64 = 1.0 / 60.0;
+    let (mut web, web_rev) = shape_tick_runtime(false);
+    let (mut ordinary, ordinary_rev) = shape_tick_runtime(false);
+    ordinary.wall_start = web.wall_start;
+    assert!(!web.core().cycle_paint().1.is_empty(), "the dot cycle steps before the bump");
+    web_rev.set(1);
+    ordinary_rev.set(1);
+    arm_shape_tick(&mut web);
+    assert!(web.core_mut().paint_cycle_tick(), "paint_cycle_tick must splice a same-length passive shape beside the dot");
+    assert!(web.core().cycle_shape_spliced(), "a spliced revision must reach the host's damage diff");
+    assert!(!web.core().has_dirty_versioned_shape(), "the spliced revision is painted");
+    let bar = bar_index(&web, 18.0);
+    assert!(
+        !web.core().cycle_paint().1.contains(&(bar as u32)),
+        "a spliced bar keeps its slot, so the slot list alone can never name it"
+    );
+    ordinary.core_mut().set_loop_check_clock(web.clock);
+    ordinary.frame(DT);
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&web.instances[bar..bar + 2]),
+        bytemuck::cast_slice::<Instance, u8>(&ordinary.instances[bar..bar + 2]),
+        "the spliced bars must match an ordinary paint exactly"
+    );
+    assert_instances_close(&web.instances, &ordinary.instances, "shape tick");
+    web_rev.set(0);
+    arm_shape_tick(&mut web);
+    assert!(web.core_mut().paint_cycle_tick(), "shrinking 18 -> 12 splices in place");
+    assert!(web.core().cycle_shape_spliced(), "a shrunk bar leaves stale pixels unless the host diffs");
+    assert!((web.instances[bar_index(&web, 12.0)].rect[2] - 12.0).abs() < 0.01);
+    assert!(!web.core().has_dirty_versioned_shape(), "the shrinking revision is painted");
+    arm_shape_tick(&mut web);
+    assert!(web.core_mut().paint_cycle_tick(), "the dot keeps stepping");
+    assert!(!web.core().cycle_shape_spliced(), "a pure dot tick arms slot-only frames again");
+    assert!(!web.core().cycle_paint().1.is_empty(), "the dot slots still step");
+}
+
+#[test]
+fn paint_cycle_tick_declines_length_changing_shape_rev_without_mutating() {
+    let (mut web, rev) = shape_tick_runtime(false);
+    let before: Vec<u8> = bytemuck::cast_slice(&web.instances).to_vec();
+    let paint = web.core().paint_count();
+    rev.set(2);
+    arm_shape_tick(&mut web);
+    assert!(
+        !web.core_mut().paint_cycle_tick(),
+        "a length-changing revision takes an ordinary frame"
+    );
+    assert!(!web.core().cycle_shape_spliced(), "a declined tick splices nothing");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&web.instances),
+        before.as_slice(),
+        "a declined tick writes no instance"
+    );
+    assert_eq!(web.core().paint_count(), paint, "a declined tick never bumps the paint id");
+    assert!(web.core().has_dirty_versioned_shape(), "a declined splice keeps the revision dirty");
+}
+
+#[test]
+fn paint_cycle_tick_declines_passive_shape_bump_with_rewind_attached() {
+    let (mut web, rev) = shape_tick_runtime(true);
+    assert!(web.core().motion.rewind().is_some(), "the test attaches Rewind");
+    assert!(web.core().motion.rewind_can_record_unchanged(web.viewport), "the tick would otherwise record Rewind unchanged");
+    rev.set(1);
+    arm_shape_tick(&mut web);
+    assert!(
+        !web.core_mut().paint_cycle_tick(),
+        "a Rewind-attached tick leaves a shape bump to an ordinary frame"
+    );
+    assert!(!web.core().cycle_shape_spliced(), "a declined tick splices nothing");
+    assert!(web.core().has_dirty_versioned_shape(), "the declined revision stays dirty");
+}
+
+#[test]
+fn paint_cycle_tick_hold_keeps_stepping_a_passive_only_shape_bump() {
+    let (mut web, rev) = shape_tick_runtime(false);
+    web.core_mut().paint.passive_shape_mode = PassiveShapeMode::Hold;
+    let bar = bar_index(&web, 12.0);
+    let before: Vec<u8> = bytemuck::cast_slice(&web.instances[bar..bar + 2]).to_vec();
+    rev.set(1);
+    arm_shape_tick(&mut web);
+    assert!(
+        web.core_mut().paint_cycle_tick(),
+        "Hold ignores passive bumps, so the dot keeps stepping"
+    );
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&web.instances[bar..bar + 2]),
+        before.as_slice(),
+        "Hold holds the passive shape unchanged"
+    );
+    assert!(!web.core().cycle_shape_spliced(), "a held shape is never spliced");
+    assert!(web.core().has_dirty_versioned_shape(), "Hold leaves the passive revision unpainted");
 }
