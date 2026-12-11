@@ -212,15 +212,9 @@ impl<'a, Id> NavigationStack<'a, Id> {
     /// Sets the accessible landmark name on the root `navigation` element.
     pub fn label(mut self, label: impl Into<String>) -> Self { self.label = nonblank(label); self }
     /// Sets the fallback back-button label used when [`NavigationPage::back_label`] is unset.
-    pub fn default_back_label(mut self, label: impl Into<String>) -> Self {
-        if let Some(t) = nonblank(label) { self.default_back_label = t; }
-        self
-    }
+    pub fn default_back_label(mut self, label: impl Into<String>) -> Self { if let Some(t) = nonblank(label) { self.default_back_label = t; } self }
     /// Overrides the navigation bar content row height in logical points.
-    pub fn bar_height(mut self, points: f32) -> Self {
-        if points.is_finite() && points > 0.0 { self.bar_height = Some(points); }
-        self
-    }
+    pub fn bar_height(mut self, points: f32) -> Self { if points.is_finite() && points > 0.0 { self.bar_height = Some(points); } self }
     /// Enables or disables interactive leading-edge swipe back via [`El::on_edge_drag`].
     pub fn edge_swipe(mut self, enabled: bool) -> Self { self.edge_swipe = enabled; self }
     /// Overrides the window edge listened to by [`El::on_edge_drag`].
@@ -233,15 +227,9 @@ impl<'a, Id> NavigationStack<'a, Id> {
     /// Overrides the horizontal slide spring (defaults to `kit.motion.disclosure`).
     pub fn motion(mut self, spring: Spring) -> Self { self.motion = Some(spring); self }
     /// Supplies the closure rendering a [`NavigationPage`] for each currently mounted route.
-    pub fn page(mut self, render: impl Fn(&Id) -> NavigationPage + 'a) -> Self {
-        self.render_page = Some(Box::new(render));
-        self
-    }
+    pub fn page(mut self, render: impl Fn(&Id) -> NavigationPage + 'a) -> Self { self.render_page = Some(Box::new(render)); self }
     /// Registers a manual back handler when [`Self::bind`] is not used.
-    pub fn on_back<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
-        self.on_back = Some(TxHandler::try_new(f));
-        self
-    }
+    pub fn on_back<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self { self.on_back = Some(TxHandler::try_new(f)); self }
     /// Pre-erased variant of [`Self::on_back`].
     pub fn on_back_handler(mut self, handler: TxHandler) -> Self { self.on_back = Some(handler); self }
 }
@@ -395,10 +383,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     }
 
     fn render_or_empty(&self, id: &Id) -> NavigationPage {
-        match &self.render_page {
-            Some(render) => render(id),
-            None => NavigationPage::new("empty", "", el()),
-        }
+        match &self.render_page { Some(render) => render(id), None => NavigationPage::new("empty", "", el()) }
     }
 
     fn plan_focus_sync(&self, slot: &Rc<LiveSlide>, active_page: &NavigationPage) -> Option<El> {
@@ -633,13 +618,8 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     }
 
     fn build_page_layer(
-        &self,
-        k: &Kit,
-        page: NavigationPage,
-        kind: LayerKind,
-        show_back: bool,
-        rtl: bool,
-        back_handler: Option<TxHandler>,
+        &self, k: &Kit, page: NavigationPage, kind: LayerKind,
+        show_back: bool, rtl: bool, back_handler: Option<TxHandler>,
     ) -> El {
         let prefix = match kind {
             LayerKind::Active => self.key.clone(),
@@ -761,14 +741,8 @@ fn consume_nav_effects<Id>(effects: Effects<NavigationEffect<Id>>, slot: Option<
 
 #[allow(clippy::too_many_arguments)]
 fn apply_swipe_end_effects<Id>(
-    effects: Effects<NavigationEffect<Id>>,
-    slot: &LiveSlide,
-    width: f32,
-    cfg: NavigationSwipeConfig,
-    rtl: bool,
-    dir_sign: f32,
-    snap_immediately: bool,
-    tx: &mut Tx,
+    effects: Effects<NavigationEffect<Id>>, slot: &LiveSlide, width: f32, cfg: NavigationSwipeConfig,
+    rtl: bool, dir_sign: f32, snap_immediately: bool, tx: &mut Tx,
 ) -> Option<Id> {
     let mut popped = None;
     for eff in effects {
