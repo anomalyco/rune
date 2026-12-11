@@ -442,7 +442,7 @@ fn diff_portal(a: &Option<Box<ElPortalCold>>, b: &Option<Box<ElPortalCold>>, pat
 
 fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
     let FocusSpec {
-        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, tab_always,
+        physical, focus_lost, enabled, opt_out, disabled, press_focus, autofocus, landmark_entry, tab_always,
         order, group, directional, selected, reveal_selected, selected_row, preserve_on_press,
         ring, ring_radius, within, ring_off, flat_within, within_keyboard, ring_for, ring_always,
         ring_except, default, press_on_return, highlight, fill, border, follows, return_to, below,
@@ -451,7 +451,7 @@ fn same_focus_semantic(a: &FocusSpec, b: &FocusSpec) -> bool {
     } = b;
     a.physical.is_some() == physical.is_some() && a.focus_lost.is_some() == focus_lost.is_some()
         && a.enabled == *enabled && a.opt_out == *opt_out && a.disabled == *disabled
-        && a.press_focus == *press_focus && a.autofocus == *autofocus && a.tab_always == *tab_always
+        && a.press_focus == *press_focus && a.autofocus == *autofocus && a.landmark_entry == *landmark_entry && a.tab_always == *tab_always
         && a.order == *order && a.group == *group && a.directional == *directional
         && a.selected == *selected && a.reveal_selected == *reveal_selected && a.selected_row == *selected_row
         && a.preserve_on_press == *preserve_on_press && a.ring == *ring && opt_f32_eq(a.ring_radius, *ring_radius)

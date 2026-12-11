@@ -427,16 +427,48 @@ impl RuntimeCore {
         }
     }
 
+    /// Preferred initial focus target inside landmark `mark` when F6 enters it with no live
+    /// remembered control: the first Tab stop owned by `mark` marked with
+    /// [`crate::El::landmark_entry`] (or belonging to a [`crate::El::focus_group`] marked with it),
+    /// else the first focusable descendant owned by `mark` marked with it. Descendants inside a
+    /// nested landmark belong to that inner landmark and do not claim `mark`.
+    fn landmark_entry_in(&self, mark: usize, order: &[usize]) -> Option<usize> {
+        let nodes = &self.tree.nodes;
+        let in_mark = |j: usize| landmark_of(nodes, j) == Some(mark);
+        order
+            .iter()
+            .copied()
+            .find(|&j| {
+                in_mark(j)
+                    && (nodes[j].focus.landmark_entry
+                        || self
+                            .focus_group(j)
+                            .is_some_and(|g| nodes[g].focus.landmark_entry && in_mark(g)))
+            })
+            .or_else(|| {
+                (0..nodes.len())
+                    .find(|&j| nodes[j].focus.landmark_entry && self.can_focus(j) && in_mark(j))
+            })
+    }
+
     /// F6 (Shift+F6 back): focus moves to the next landmark (`banner`, `navigation`, `main`,
-    /// `complementary`, `form`, `search`, a labelled `region`) that has a Tab stop, onto the
-    /// control focused last inside it, else its first Tab stop, as browsers and Windows apps
-    /// cycle panes. Inside a modal it does nothing: the modal is the only pane.
+    /// `complementary`, `form`, `search`, a labelled `region`) that owns a focusable entry, onto
+    /// the control focused last inside it, else its [`crate::El::landmark_entry`] control, else
+    /// its first owned Tab stop, skipping wrapper landmarks with no owned controls. Inside a modal
+    /// it does nothing: the modal is the only pane.
     fn cycle_landmark(&mut self, app: &mut dyn AppDriver, back: bool, tx: &mut Tx) -> bool {
         if self.has_window_modal() || self.focused_modal_layer().is_some() { return false; }
         let order = self.tab_order();
         let marks: Vec<(usize, usize)> = (0..self.tree.nodes.len())
             .filter(|&i| is_landmark(&self.tree.nodes, i) && self.allowed(i) && node_sized(&self.tree.nodes, i) && !self.subtree_exiting(i))
-            .filter_map(|i| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)).map(|first| (i, first)))
+            .filter_map(|i| {
+                let first = order
+                    .iter()
+                    .copied()
+                    .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
+                    .or_else(|| self.landmark_entry_in(i, &order))?;
+                Some((i, first))
+            })
             .collect();
         if marks.is_empty() { return false; }
         let here = self.focused_index().and_then(|f| marks.iter().rposition(|&(m, _)| path_inside(&self.tree.nodes, f, m)));
@@ -447,9 +479,18 @@ impl RuntimeCore {
             None => 0,
         };
         let (mark, first) = marks[next];
-        let remembered = self.kbd.focus.scope_memory(&self.tree.nodes[mark].path)
-            .and_then(|p| order.iter().copied().find(|&j| self.tree.nodes[j].path == p));
-        let target = remembered.unwrap_or(first);
+        let remembered = self
+            .kbd
+            .focus
+            .scope_memory(&self.tree.nodes[mark].path)
+            .and_then(|p| {
+                self.live(p).filter(|&j| {
+                    self.can_focus(j) && landmark_of(&self.tree.nodes, j) == Some(mark)
+                })
+            });
+        let target = remembered
+            .or_else(|| self.landmark_entry_in(mark, &order))
+            .unwrap_or(first);
         self.focus_and_reveal(app, target, tx);
         true
     }
