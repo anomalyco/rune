@@ -521,7 +521,7 @@ impl Host {
         }
         // Clear held physical keys so a key pressed on the old window cannot stick, without
         // disturbing in-view element keyboard focus (`kbd.focus`).
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         if let Some(w) = &mut self.win {
             w.first_frame.hide();
         }

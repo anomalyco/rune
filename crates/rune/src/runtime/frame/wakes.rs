@@ -168,7 +168,7 @@ impl RuntimeCore {
             }
             if !focused {
                 self.finish_composition();
-                self.keys_lost();
+                self.keys_lost(app);
                 // Losing the window ends hover, rather than waiting out an exit grace. A window
                 // that isn't key still hears the pointer, so its next move starts the wait again.
                 self.end_hover_delays();
@@ -178,13 +178,10 @@ impl RuntimeCore {
             // Already logically unfocused, but unfocused pointer/wheel/physical/IME traffic may
             // have left stale held modifiers, keys, or composition: clear them without re-firing
             // `App::on_focus(false)` or `Action::WindowFocus(false)`.
-            if self.has_active_or_queued_ime_composition_for(app) {
-                self.finish_composition();
-            }
             if self.has_unfocused_keys_to_clear() {
                 self.kbd.held = physical_dispatch::Activation::Up;
             }
-            self.keys_lost();
+            self.keys_lost(app);
         }
         if !focused { self.edit.clear_input_click(); self.wheel_lost(); }
         changed
@@ -220,14 +217,31 @@ impl RuntimeCore {
     /// The window gets no more keys: it lost focus or hid, which may never report a blur. The
     /// focused physical handler hears `FocusLost` and held modifier keys are released, once
     /// until the window has focus again (or until unfocused input leaves held keys/modifiers
-    /// stale again). A hidden host steps `hidden_timer_frame` while `keys_queued` to deliver
-    /// them.
-    pub(crate) fn keys_lost(&mut self) {
+    /// stale again). Active or queued IME compositions (including live bound `TextEdit` state
+    /// not yet committed into the view) are finished before releasing keys. A hidden host steps
+    /// `hidden_timer_frame` while `keys_queued` to deliver them.
+    pub(crate) fn keys_lost(&mut self, app: &mut dyn AppDriver) {
+        self.cancel_pending_keymap();
+        self.cancel_pending_pastes();
+        if self.has_active_or_queued_ime_composition_for(app) {
+            self.finish_composition();
+        }
+        self.keys_lost_physical();
+    }
+
+    /// [`Self::keys_lost`] for callers without an [`AppDriver`] (such as `hide_reset`, which
+    /// already finishes composition unconditionally ahead of this call).
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn keys_lost_without_app(&mut self) {
         self.cancel_pending_keymap();
         self.cancel_pending_pastes();
         if self.has_active_or_queued_ime_composition() {
             self.finish_composition();
         }
+        self.keys_lost_physical();
+    }
+
+    fn keys_lost_physical(&mut self) {
         if std::mem::replace(&mut self.kbd.keys_lost, true) && !self.has_unfocused_keys_to_clear() {
             return;
         }
@@ -361,3 +375,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "wakes_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "wakes_focus_tests.rs"]
+mod focus_tests;

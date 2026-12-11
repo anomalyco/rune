@@ -179,7 +179,7 @@ impl Host {
         self.app.rt_mut().paint.set_windows_acrylic_materials(false);
 
         // Cancel active input state (`wind_down` without hiding the window or changing `life`).
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         self.secure_input.set(false);
         self.ime.clear();
         if let Some(w) = &self.win { w.window.set_ime_allowed(false); }

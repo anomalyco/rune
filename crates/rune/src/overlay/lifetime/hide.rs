@@ -159,7 +159,7 @@ impl OverlayCore {
                     app.rt_mut().shell_request = None;
                 }
             }
-            app.rt_mut().keys_lost();
+            app.keys_lost();
         }
         self.mods = Default::default();
         self.control_click = false;

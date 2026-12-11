@@ -403,9 +403,9 @@ impl RuntimeCore {
     }
 
     /// Like [`Self::has_active_or_queued_ime_composition`], also checking bound `text_input`
-    /// fields via `app` state accessors.
+    /// fields via `app` state accessors so pre-commit edits to a bound `TextEdit` are observed.
     pub(in crate::runtime) fn has_active_or_queued_ime_composition_for(&mut self, app: &mut dyn AppDriver) -> bool {
-        let active = self.composing(app);
+        let active = self.app_ime_composing(app) || self.composing(app);
         self.queued_ime_composition_active(active)
     }
 

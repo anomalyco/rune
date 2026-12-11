@@ -289,7 +289,7 @@ impl HostedWindow {
     pub(super) fn hide(&mut self) {
         if !self.life.shown() { return; }
         self.life.hide(crate::platform::reopen::stamp);
-        self.app.rt_mut().keys_lost();
+        self.app.keys_lost();
         self.app.cancel_popups();
         self.app.cancel_file_dialogs();
         self.app.cancel_shares();
