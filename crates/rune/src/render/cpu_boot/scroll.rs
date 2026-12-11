@@ -160,7 +160,7 @@ impl ScrollScratch {
 
     /// Releases every retained scratch allocation to zero capacity on window rest.
     #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
         allow(dead_code)
     )]
     pub(super) fn release_all(&mut self) {

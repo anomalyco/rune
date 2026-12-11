@@ -69,6 +69,12 @@ impl Running {
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
         self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        if let Some(cpu) = self.draw.cpu_mut()
+            && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
+        {
+            self.app.rt_mut().invalidate();
+        }
+        self.in_canvas.give_back_cpu();
         self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
     }
 

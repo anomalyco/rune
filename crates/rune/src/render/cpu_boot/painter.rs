@@ -168,7 +168,6 @@ impl CpuPainter {
         self.dirty.clear();
         self.dirty_rects.clear();
         self.rect_scratch.clear();
-        self.peak_flats = 0;
         self.prev = None;
         self.flags = None;
         self.spare_bins.clear();
@@ -216,7 +215,7 @@ impl CpuPainter {
 
     /// Releases cached bitmaps and transient scratch on rest (keeping tile `hashes` for wake);
     /// with `all = true` (hidden rest), also frees active bitmaps and tile hashes to zero.
-    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)), allow(dead_code))]
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)), allow(dead_code))]
     pub(crate) fn give_back(&mut self, all: bool, resident: &mut HashMap<u64, u64>) -> bool {
         let dropped_active = self.layer_cache.give_back(all, resident);
         self.image_stamps.give_back(all);

@@ -344,6 +344,16 @@ impl CpuCanvas {
         true
     }
 
+    /// Releases retained CPU painter caches and scratch buffers when the tab is hidden; returns
+    /// `true` if an active cached layer entry was evicted so the caller invalidates `RuntimeCore`.
+    pub(super) fn give_back(
+        &mut self,
+        all: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+    ) -> bool {
+        self.painter.give_back(all, resident)
+    }
+
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.
     pub(super) fn pixels(&self) -> &[u8] { &self.buffer }
 

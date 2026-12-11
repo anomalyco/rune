@@ -119,7 +119,9 @@ fn rect_list_and_rects_into_stay_inline_and_reuse_spill_scratch() {
         "repeated spill must reuse scratch capacity"
     );
 
-    // Active trim keeps spilled peak warm, then drops when a subsequent window stays inline.
+    // clear() (called by CpuPainter::forget on buffer swaps) preserves peak_runs so a subsequent
+    // active trim_unused() in the same interval keeps actively used spill capacity warm.
+    scratch.clear();
     scratch.trim_unused();
     assert!(scratch.capacity() >= 32);
     rects_into(&inline_dirty, cols, size, &mut scratch, &mut out);

@@ -372,7 +372,6 @@ pub(super) struct RectScratch {
 impl RectScratch {
     pub(super) fn clear(&mut self) {
         self.runs.clear();
-        self.peak_runs = 0;
     }
 
     #[cfg_attr(
@@ -386,7 +385,7 @@ impl RectScratch {
     }
 
     #[cfg_attr(
-        not(any(target_os = "windows", target_os = "linux", target_os = "macos", test)),
+        not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", test)),
         allow(dead_code)
     )]
     pub(super) fn release_all(&mut self) {
