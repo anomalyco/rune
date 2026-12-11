@@ -11,63 +11,35 @@ use super::{
     read_wayland_primary, select_backend, try_handoff_write,
 };
 use crate::clipboard::native::WorkerSlot;
-use crate::clipboard::wayland::{ExternalSelection, external_selection, notify_external_selection};
+use crate::clipboard::wayland::{
+    DataControlBoard, ExternalSelection, WaylandClipboardCmd, external_selection,
+    notify_external_selection,
+};
 use crate::clipboard::{
-    Backend, ClipboardContent, ClipboardOffer, ClipboardWrite, Purpose, Reply, Request,
-    SecretState,
+    Backend, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardWrite, Purpose, Reply,
+    Request, SecretState,
 };
 
 #[test]
 fn select_backend_prefers_data_control_then_window_device_then_x11_then_arboard() {
-    let probed = RefCell::new(Vec::new());
-    let picked = select_backend(
-        || { probed.borrow_mut().push("data_control"); Some("dc") },
-        || { probed.borrow_mut().push("window_device"); Some("wd") },
-        || { probed.borrow_mut().push("x11"); Some("x11") },
-        || { probed.borrow_mut().push("arboard"); Some("ab") },
-    );
-    assert_eq!(picked, Some(SelectedBackend::DataControl("dc")));
-    assert_eq!(*probed.borrow(), vec!["data_control"]);
-
-    let probed = RefCell::new(Vec::new());
-    let picked = select_backend(
-        || { probed.borrow_mut().push("data_control"); None::<&str> },
-        || { probed.borrow_mut().push("window_device"); Some("wd") },
-        || { probed.borrow_mut().push("x11"); Some("x11") },
-        || { probed.borrow_mut().push("arboard"); Some("ab") },
-    );
-    assert_eq!(picked, Some(SelectedBackend::WindowDevice("wd")));
-    assert_eq!(*probed.borrow(), vec!["data_control", "window_device"]);
-
-    let probed = RefCell::new(Vec::new());
-    let picked = select_backend(
-        || { probed.borrow_mut().push("data_control"); None::<&str> },
-        || { probed.borrow_mut().push("window_device"); None::<&str> },
-        || { probed.borrow_mut().push("x11"); Some("x11") },
-        || { probed.borrow_mut().push("arboard"); Some("ab") },
-    );
-    assert_eq!(picked, Some(SelectedBackend::X11("x11")));
-    assert_eq!(*probed.borrow(), vec!["data_control", "window_device", "x11"]);
-
-    let probed = RefCell::new(Vec::new());
-    let picked = select_backend(
-        || { probed.borrow_mut().push("data_control"); None::<&str> },
-        || { probed.borrow_mut().push("window_device"); None::<&str> },
-        || { probed.borrow_mut().push("x11"); None::<&str> },
-        || { probed.borrow_mut().push("arboard"); Some("ab") },
-    );
-    assert_eq!(picked, Some(SelectedBackend::Arboard("ab")));
-    assert_eq!(*probed.borrow(), vec!["data_control", "window_device", "x11", "arboard"]);
-
-    let probed = RefCell::new(Vec::new());
-    let picked = select_backend(
-        || { probed.borrow_mut().push("data_control"); None::<&str> },
-        || { probed.borrow_mut().push("window_device"); None::<&str> },
-        || { probed.borrow_mut().push("x11"); None::<&str> },
-        || { probed.borrow_mut().push("arboard"); None::<&str> },
-    );
-    assert_eq!(picked, None);
-    assert_eq!(*probed.borrow(), vec!["data_control", "window_device", "x11", "arboard"]);
+    let run = |dc: Option<&'static str>,
+               wd: Option<&'static str>,
+               x11: Option<&'static str>,
+               ab: Option<&'static str>| {
+        let probed = RefCell::new(Vec::new());
+        let picked = select_backend(
+            || { probed.borrow_mut().push("data_control"); dc },
+            || { probed.borrow_mut().push("window_device"); wd },
+            || { probed.borrow_mut().push("x11"); x11 },
+            || { probed.borrow_mut().push("arboard"); ab },
+        );
+        (picked, probed.into_inner())
+    };
+    assert_eq!(run(Some("dc"), Some("wd"), Some("x11"), Some("ab")), (Some(SelectedBackend::DataControl("dc")), vec!["data_control"]));
+    assert_eq!(run(None, Some("wd"), Some("x11"), Some("ab")), (Some(SelectedBackend::WindowDevice("wd")), vec!["data_control", "window_device"]));
+    assert_eq!(run(None, None, Some("x11"), Some("ab")), (Some(SelectedBackend::X11("x11")), vec!["data_control", "window_device", "x11"]));
+    assert_eq!(run(None, None, None, Some("ab")), (Some(SelectedBackend::Arboard("ab")), vec!["data_control", "window_device", "x11", "arboard"]));
+    assert_eq!(run(None, None, None, None), (None, vec!["data_control", "window_device", "x11", "arboard"]));
 }
 
 #[test]
@@ -86,45 +58,17 @@ fn fallback_is_alive_retires_xwayland_only_when_idle_and_window_device_is_ready(
 #[test]
 fn read_wayland_primary_falls_back_to_x11_only_on_window_device_miss() {
     let x11_calls = RefCell::new(0usize);
+    let bump = || *x11_calls.borrow_mut() += 1;
 
-    let text = read_wayland_primary(
-        false,
-        || Some("from-data-control".to_owned()),
-        || { *x11_calls.borrow_mut() += 1; Some("from-x11".to_owned()) },
-    );
-    assert_eq!(text.as_deref(), Some("from-data-control"));
+    assert_eq!(read_wayland_primary(false, || Some("from-data-control".to_owned()), || { bump(); Some("from-x11".to_owned()) }).as_deref(), Some("from-data-control"));
     assert_eq!(*x11_calls.borrow(), 0);
-
-    let text = read_wayland_primary(
-        false,
-        || None::<String>,
-        || { *x11_calls.borrow_mut() += 1; Some("from-x11".to_owned()) },
-    );
-    assert_eq!(text, None);
+    assert_eq!(read_wayland_primary(false, || None::<String>, || { bump(); Some("from-x11".to_owned()) }), None);
     assert_eq!(*x11_calls.borrow(), 0);
-
-    let text = read_wayland_primary(
-        true,
-        || None::<String>,
-        || { *x11_calls.borrow_mut() += 1; Some("from-xwayland".to_owned()) },
-    );
-    assert_eq!(text.as_deref(), Some("from-xwayland"));
+    assert_eq!(read_wayland_primary(true, || None::<String>, || { bump(); Some("from-xwayland".to_owned()) }).as_deref(), Some("from-xwayland"));
     assert_eq!(*x11_calls.borrow(), 1);
-
-    let raw = read_wayland_primary(
-        true,
-        || None::<Vec<u8>>,
-        || { *x11_calls.borrow_mut() += 1; Some(b"<b>hi</b>".to_vec()) },
-    );
-    assert_eq!(raw.as_deref(), Some(&b"<b>hi</b>"[..]));
+    assert_eq!(read_wayland_primary(true, || None::<Vec<u8>>, || { bump(); Some(b"<b>hi</b>".to_vec()) }).as_deref(), Some(&b"<b>hi</b>"[..]));
     assert_eq!(*x11_calls.borrow(), 2);
-
-    let raw = read_wayland_primary(
-        true,
-        || None::<Vec<u8>>,
-        || { *x11_calls.borrow_mut() += 1; None },
-    );
-    assert_eq!(raw, None);
+    assert_eq!(read_wayland_primary(true, || None::<Vec<u8>>, || { bump(); None }), None);
     assert_eq!(*x11_calls.borrow(), 3);
 }
 
@@ -168,41 +112,29 @@ fn arboard_ownership_clears_on_external_selection_and_foreign_reads() {
     // focus enter preserves ownership; foreign content or external clear drops ownership.
     own.record_write_offer(&ClipboardOffer::new().text("echoed"), 1);
     let mut probes = 0usize;
-    own.reconcile_external(
-        ExternalSelection { generation: 1, has_offer: true },
-        &mut probes,
-        |p| { *p += 1; Some(Zeroizing::new("other".to_owned())) },
-        |_| None,
-    );
+    let probe = |own: &mut ArboardOwnership, generation, has_offer, reply: &str, probes: &mut usize| {
+        own.reconcile_external(
+            ExternalSelection { generation, has_offer },
+            probes,
+            |p| { *p += 1; Some(Zeroizing::new(reply.to_owned())) },
+            |_| None,
+        );
+    };
+    probe(&mut own, 1, true, "other", &mut probes);
     assert_eq!(probes, 0);
     assert!(own.owns_selection());
 
-    own.reconcile_external(
-        ExternalSelection { generation: 2, has_offer: true },
-        &mut probes,
-        |p| { *p += 1; Some(Zeroizing::new("echoed".to_owned())) },
-        |_| None,
-    );
+    probe(&mut own, 2, true, "echoed", &mut probes);
     assert_eq!(probes, 1);
     assert!(own.owns_selection(), "initial focus echo of Arboard's own XWayland selection keeps ownership");
 
-    own.reconcile_external(
-        ExternalSelection { generation: 3, has_offer: true },
-        &mut probes,
-        |p| { *p += 1; Some(Zeroizing::new("external-take".to_owned())) },
-        |_| None,
-    );
+    probe(&mut own, 3, true, "external-take", &mut probes);
     assert_eq!(probes, 2);
     assert!(!own.owns_selection());
 
     // External selection cleared (`has_offer == false`) clears ownership without probing arboard.
     own.record_write(&ClipboardWrite::new(ClipboardContent::from("to-clear")), 3);
-    own.reconcile_external(
-        ExternalSelection { generation: 4, has_offer: false },
-        &mut probes,
-        |p| { *p += 1; Some(Zeroizing::new("to-clear".to_owned())) },
-        |_| None,
-    );
+    probe(&mut own, 4, false, "to-clear", &mut probes);
     assert_eq!(probes, 2);
     assert!(!own.owns_selection());
 
@@ -777,4 +709,81 @@ fn worker_clears_arboard_ownership_when_external_app_takes_clipboard() {
     assert!(env.fallback_dropped.load(Ordering::Acquire));
     assert_eq!(env.opens.load(Ordering::SeqCst), 2);
     slot.shutdown();
+}
+
+#[test]
+fn arboard_ownership_hashes_image_pixels_to_detect_same_size_takeover() {
+    let mut own = ArboardOwnership::new(0);
+    let red = ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 255, 0, 0, 255]).unwrap();
+    let same = ClipboardImage::from_rgba(2, 1, &[255, 0, 0, 255, 255, 0, 0, 255]).unwrap();
+    let blue = ClipboardImage::from_rgba(2, 1, &[0, 0, 255, 255, 0, 0, 255, 255]).unwrap();
+    let red_content = ClipboardContent::default().with_image(red);
+    let same_content = ClipboardContent::default().with_image(same);
+    let blue_content = ClipboardContent::default().with_image(blue);
+
+    own.record_write(&ClipboardWrite::new(red_content), 1);
+    own.observe_content(false, None);
+    assert!(own.owns_selection());
+    own.observe_content(true, Some(&same_content));
+    assert!(own.owns_selection(), "matching 2x1 pixels keep ownership");
+
+    // Same dimensions (2x1) with different pixels clears ownership on external selection.
+    own.reconcile_external(
+        ExternalSelection { generation: 2, has_offer: true },
+        &mut (),
+        |_| None,
+        |_| Some(blue_content.clone()),
+    );
+    assert!(!own.owns_selection(), "same-size different-pixel external image must clear ownership");
+
+    // Also clears directly via observe_content(true, ...) without a Wayland selection event.
+    own.record_write(&ClipboardWrite::new(same_content), 2);
+    own.observe_content(true, Some(&blue_content));
+    assert!(!own.owns_selection());
+}
+
+#[test]
+fn wayland_window_device_write_cancels_queued_cmd_on_timeout() {
+    let (tx, rx) = mpsc::channel();
+    let lost = Arc::new(AtomicBool::new(false));
+    let lost_cb = Arc::clone(&lost);
+    let offer = ClipboardOffer::new().text("timed-out").on_lost(move || {
+        lost_cb.store(true, Ordering::Release);
+    });
+
+    let res = DataControlBoard::write_window_device(
+        &offer,
+        false,
+        |cmd| tx.send(cmd).is_ok(),
+        Duration::from_millis(5),
+    );
+    assert!(res.is_err());
+    assert!(lost.load(Ordering::Acquire));
+
+    // Late dequeue sees `cancelled` set and skips applying the selection.
+    let WaylandClipboardCmd::Write { cancelled, reply, .. } = rx.try_recv().expect("queued write")
+    else {
+        panic!("expected WaylandClipboardCmd::Write");
+    };
+    assert!(cancelled.load(Ordering::Acquire));
+    assert!(cancelled.swap(true, Ordering::AcqRel));
+    drop(reply);
+
+    // A write dequeued before timeout is claimed by the consumer and returns its reply.
+    let (tx2, rx2) = mpsc::channel();
+    let consumer = std::thread::spawn(move || {
+        let WaylandClipboardCmd::Write { cancelled, reply, .. } = rx2.recv().unwrap() else {
+            panic!("expected WaylandClipboardCmd::Write");
+        };
+        assert!(!cancelled.swap(true, Ordering::AcqRel));
+        reply.send(Ok(())).ok();
+    });
+    let ok = DataControlBoard::write_window_device(
+        &ClipboardOffer::new().text("fresh"),
+        false,
+        |cmd| tx2.send(cmd).is_ok(),
+        Duration::from_secs(2),
+    );
+    assert!(ok.is_ok());
+    consumer.join().unwrap();
 }

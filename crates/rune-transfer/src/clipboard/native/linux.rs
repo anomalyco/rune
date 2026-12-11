@@ -13,6 +13,8 @@ use crate::clipboard::wayland::DataControlBoard;
 use crate::clipboard::wayland::ExternalSelection;
 #[cfg(x11)]
 use crate::clipboard::x11::wire::X11Board;
+#[cfg(any(x11, test))]
+use crate::clipboard::ClipboardImage;
 use crate::clipboard::{Backend, ClipboardContent, ClipboardOffer, ClipboardWrite};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,14 +111,39 @@ fn read_wayland_primary<T>(
 }
 
 #[cfg(any(x11, test))]
+fn hash_image_rgba(keys: &RandomState, width: u32, height: u32, rgba: &[u8]) -> u64 {
+    keys.hash_one((width, height, rgba))
+}
+
+#[cfg(any(x11, test))]
+fn hash_clipboard_image(
+    keys: &RandomState,
+    image: &ClipboardImage,
+    pre_encoded: Option<&(u32, u32, Arc<[u8]>)>,
+) -> Option<u64> {
+    if let Some((w, h, bytes)) = pre_encoded
+        && (*w, *h) == image.size()
+        && usize::try_from(*w)
+            .ok()
+            .and_then(|w| usize::try_from(*h).ok().and_then(|h| w.checked_mul(h)?.checked_mul(4)))
+            == Some(bytes.len())
+    {
+        return Some(hash_image_rgba(keys, *w, *h, bytes));
+    }
+    let rgba = rune_image::png_rgba8(image.png()).ok()?;
+    Some(hash_image_rgba(keys, rgba.width(), rgba.height(), rgba.as_raw()))
+}
+
+#[cfg(any(x11, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WrittenKind {
     /// Plain text (including secrets: only a keyed hash is stored, never plaintext).
     Text(u64),
     /// HTML plus its plain-text companion (`arboard` writes both).
     Html { html: u64, text: u64 },
-    /// Image dimensions written via `arboard::Clipboard::set_image`.
-    Image { width: u32, height: u32 },
+    /// Image dimensions and keyed hash over `(width, height, rgba)` written via
+    /// `arboard::Clipboard::set_image`.
+    Image { width: u32, height: u32, pixels: Option<u64> },
     /// File-list keyed hash written via `arboard::Set::file_list`.
     Files(u64),
 }
@@ -133,7 +160,12 @@ impl WrittenKind {
         }
         if let Some(image) = content.image() {
             let (width, height) = image.size();
-            return Self::Image { width, height };
+            #[cfg(x11)]
+            let pre_encoded = copy.encoded_rgba.as_ref();
+            #[cfg(not(x11))]
+            let pre_encoded = None;
+            let pixels = hash_clipboard_image(keys, image, pre_encoded);
+            return Self::Image { width, height, pixels };
         }
         if let Some(html) = content.html().filter(|h| !h.is_empty()) {
             return Self::Html {
@@ -169,13 +201,18 @@ impl WrittenKind {
                 c.html().is_some_and(|h| keys.hash_one(h) == html)
                     && keys.hash_one(c.text()) == text
             }),
-            Self::Image { width, height } => {
+            Self::Image { width, height, pixels } => {
                 if all {
                     content.is_some_and(|c| {
-                        c.image().is_some_and(|img| img.size() == (width, height))
-                            && c.text().is_empty()
+                        c.text().is_empty()
                             && c.html().is_none()
                             && c.files().is_empty()
+                            && c.image().is_some_and(|img| {
+                                img.size() == (width, height)
+                                    && pixels.is_some_and(|expected| {
+                                        hash_clipboard_image(keys, img, None) == Some(expected)
+                                    })
+                            })
                     })
                 } else {
                     content.is_none_or(|c| c.text().is_empty() && c.html().is_none())

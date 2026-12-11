@@ -11,6 +11,7 @@
 use std::cell::RefCell;
 use std::collections::hash_map::Entry;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::time::Duration;
 
@@ -579,7 +580,9 @@ impl Controller {
         }
         if let Some(rx) = &self.clipboard_rx {
             for cmd in rx.try_iter() {
-                if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                    && !cancelled.swap(true, Ordering::AcqRel)
+                {
                     offer.fire_lost();
                     reply.send(Err("Wayland display connection lost".into())).ok();
                 }
@@ -623,7 +626,9 @@ impl Controller {
             read_socket_nonblocking(&self.queue);
             if !drain_queue(&mut self.queue, &mut self.state) || foreign_connection_is_dead(&self.conn) {
                 for cmd in cmds {
-                    if let ClipboardCmd::Write { offer, reply, .. } = cmd {
+                    if let ClipboardCmd::Write { offer, cancelled, reply, .. } = cmd
+                        && !cancelled.swap(true, Ordering::AcqRel)
+                    {
                         offer.fire_lost();
                         reply.send(Err("Wayland display connection lost".into())).ok();
                     }
@@ -715,7 +720,10 @@ impl Controller {
 
     pub(super) fn run_clipboard(&mut self, cmd: ClipboardCmd) {
         match cmd {
-            ClipboardCmd::Write { offer, secret, reply } => {
+            ClipboardCmd::Write { offer, secret, cancelled, reply } => {
+                if cancelled.swap(true, Ordering::AcqRel) {
+                    return;
+                }
                 let result = self.write_clipboard(offer, secret);
                 reply.send(result).ok();
             }

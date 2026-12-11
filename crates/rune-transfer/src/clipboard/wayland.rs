@@ -3,7 +3,8 @@
 //! (GNOME), over the `wl_data_device` a window holds (`platform::wayland::drop`).
 
 #[cfg(any(x11, test))]
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -28,7 +29,12 @@ use wire::{Cmd, READ_TIMEOUT, connect_data_control, run_loop};
 /// compositors without data-control (GNOME); the host UI thread answers on its display queue.
 pub enum WaylandClipboardCmd {
     /// Owns the selection with these formats, served on request.
-    Write { offer: ClipboardOffer, secret: bool, reply: mpsc::Sender<Result<(), String>> },
+    Write {
+        offer: ClipboardOffer,
+        secret: bool,
+        cancelled: Arc<AtomicBool>,
+        reply: mpsc::Sender<Result<(), String>>,
+    },
     /// The selection's formats.
     Formats { reply: mpsc::Sender<Vec<String>> },
     /// The selection in `mime`, read on a worker thread.
@@ -158,6 +164,55 @@ impl DataControlBoard {
         rx.recv_timeout(READ_TIMEOUT).ok()
     }
 
+    /// Sends a queued `wl_data_device` write and cancels it on timeout so a late dequeue on the UI
+    /// thread never replaces the OS clipboard after failure was already reported.
+    pub(super) fn write_window_device(
+        offer: &ClipboardOffer,
+        secret: bool,
+        send: impl FnOnce(ClipboardCmd) -> bool,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (reply, rx) = mpsc::channel();
+        if !send(ClipboardCmd::Write {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
+            offer.fire_lost();
+            return Err("Wayland clipboard write timed out".into());
+        }
+        Self::wait_write_reply(offer, &cancelled, &rx, timeout)
+    }
+
+    fn wait_write_reply(
+        offer: &ClipboardOffer,
+        cancelled: &AtomicBool,
+        rx: &mpsc::Receiver<Result<(), String>>,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        match rx.recv_timeout(timeout) {
+            Ok(res) => res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Atomically claim cancellation: if the consumer already claimed the command,
+                // wait briefly for its imminent reply instead of reporting a spurious timeout.
+                if cancelled.swap(true, Ordering::AcqRel)
+                    && let Ok(res) = rx.recv_timeout(READ_TIMEOUT)
+                {
+                    return res;
+                }
+                offer.fire_lost();
+                Err("Wayland clipboard write timed out".into())
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                cancelled.store(true, Ordering::Release);
+                offer.fire_lost();
+                Err("Wayland clipboard write timed out".into())
+            }
+        }
+    }
+
     fn open_with<F>(connect: F) -> Option<Self>
     where
         F: FnOnce(
@@ -260,21 +315,20 @@ impl Backend for DataControlBoard {
 
     fn write_offer(&mut self, offer: &ClipboardOffer, secret: bool) -> Result<(), String> {
         if self.worker.is_none() {
-            let owned = offer.clone();
-            return Self::ask(|reply| ClipboardCmd::Write { offer: owned, secret, reply }).unwrap_or_else(|| {
-                offer.fire_lost();
-                Err("Wayland clipboard write timed out".into())
-            });
+            return Self::write_window_device(offer, secret, send_clipboard, READ_TIMEOUT);
         }
+        let cancelled = Arc::new(AtomicBool::new(false));
         let (reply, rx) = mpsc::channel();
-        if !self.send(Cmd::WriteOffer { offer: offer.clone(), secret, reply }) {
+        if !self.send(Cmd::WriteOffer {
+            offer: offer.clone(),
+            secret,
+            cancelled: Arc::clone(&cancelled),
+            reply,
+        }) {
             offer.fire_lost();
             return Err("Wayland clipboard worker stopped".into());
         }
-        rx.recv_timeout(READ_TIMEOUT).unwrap_or_else(|_| {
-            offer.fire_lost();
-            Err("Wayland clipboard write timed out".into())
-        })
+        Self::wait_write_reply(offer, &cancelled, &rx, READ_TIMEOUT)
     }
 
     fn text(&mut self) -> Option<Zeroizing<String>> {
