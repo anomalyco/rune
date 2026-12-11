@@ -504,8 +504,12 @@ fn worker_loop(worker: Arc<ImageUploadWorker>) {
     impl Drop for ActiveGuard {
         fn drop(&mut self) {
             if !self.released {
+                self.released = true;
                 let mut st = self.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-                self.release_locked(&mut st);
+                st.active_workers = st.active_workers.saturating_sub(1);
+                if st.active_workers == 0 {
+                    self.worker.done_cvar.notify_all();
+                }
             }
         }
     }
