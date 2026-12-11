@@ -13,8 +13,9 @@ use crate::runtime::rect::intersect;
 
 use super::fast::invalidate_keep_chain;
 use super::super::shift::{
-    self, CLIP_HIT, HAS_LAYER, HAS_TEXT_FADE, INNER_CLIP, INNER_HOVER, INNER_ROUND, SELF_LAYER,
-    SHIFT_OFF, SHIFT_VIS, is_pow2_scale, shift_offset,
+    self, CLIP_HIT, HAS_ATLAS_GLYPH, HAS_LAYER, HAS_OUTLINE_GLYPH, HAS_TEXT_FADE,
+    HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_HOVER, INNER_ROUND, SELF_LAYER, SHIFT_OFF, SHIFT_VIS,
+    is_pow2_scale, shift_offset,
 };
 use super::*;
 
@@ -65,6 +66,7 @@ pub(super) struct ScrollSlot {
     applied_drawn: [f32; 2],
     painted_rigid: [f32; 2],
     applied_snap: [f32; 2],
+    rigid_gliding: [bool; 2],
     check_inst: Option<(usize, f32, [f32; 4])>,
     painted_base: Option<PaintedScrollBase>,
     invalidated_keep: bool,
@@ -89,6 +91,7 @@ pub(super) struct ScrollStep {
     step_x: f32,
     step_y: f32,
     target_snap: [f32; 2],
+    next_raw: [f32; 2],
 }
 
 #[inline]
@@ -105,8 +108,9 @@ fn shift_rect(r: [f32; 4], ddx: f32, ddy: f32) -> [f32; 4] {
 }
 
 #[inline]
-fn snap_coord(rigid_pt: f32, phase_px: f32, s: f32) -> f32 {
-    (pixel_snap::quantize_px(rigid_pt * s + phase_px) + 0.5).floor()
+fn effective_coord(rigid_pt: f32, phase_px: f32, s: f32, gliding: bool) -> f32 {
+    let q = pixel_snap::quantize_px(rigid_pt * s + phase_px);
+    if gliding { q } else { (q + 0.5).floor() }
 }
 
 #[inline]
@@ -265,6 +269,7 @@ impl RuntimeCore {
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
                 || vcold.scroll_dy_err != 0.0 || vcold.scroll_rigid_err != 0.0 || vcold.snap_phase_err != 0.0
+                || vcold.rigid_corr != [0.0; 2]
                 || vcold.snap_parent.is_some_and(|p| p.left_moving())
                 || vinh.paint_clip.iter().any(|e| e.abs() >= 1e6)
             {
@@ -338,7 +343,7 @@ impl RuntimeCore {
                     ok = false; break;
                 }
                 if node_pointer_interactive(m) { has_pointer_interactive = true; }
-                agg_flags |= sr.flags & (INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE);
+                agg_flags |= sr.flags & (INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | HAS_UNBOXED_SHAPE | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH);
                 if !self.paint.seen[j] {
                     if (sr.flags & SHIFT_OFF) == 0 || (sr.flags & INNER_ROUND) != 0 { ok = false; break; }
                     let cb = sr.cull;
@@ -427,7 +432,11 @@ impl RuntimeCore {
                 vis_bounds, has_vis_bounds, span_min_hi, span_max_lo, has_span, off_max_lo, off_min_hi,
                 flags: agg_flags, has_pointer_interactive, s, parent_phase, snap_phase: vcold.snap_phase,
                 painted_drawn: [drawn_x, drawn_y], applied_drawn: [drawn_x, drawn_y], painted_rigid: vinh.rigid,
-                applied_snap: [snap_coord(vinh.rigid[0], 0.0, s), snap_coord(vinh.rigid[1], vcold.snap_phase, s)],
+                applied_snap: [
+                    effective_coord(vinh.rigid[0], 0.0, s, vcold.rigid_gliding[0]),
+                    effective_coord(vinh.rigid[1], vcold.snap_phase, s, vcold.rigid_gliding[1]),
+                ],
+                rigid_gliding: vcold.rigid_gliding,
                 check_inst, painted_base, invalidated_keep: false,
             });
         }
@@ -502,7 +511,11 @@ impl RuntimeCore {
                         curve.follow(next_offset);
                         if curve.target() > st.max { curve.retarget(st.max, scale_f64); }
                         if land_wheels { curve.advance(f64::INFINITY, false); } else { curve.advance(f64::from(step_dt), false); }
-                        next_offset = scroll_wheel::on_grid_or_end(curve.value(), st.max, scale_f64);
+                        next_offset = if curve.done() {
+                            scroll_wheel::on_grid_or_end(curve.value(), st.max, scale_f64)
+                        } else {
+                            curve.value().clamp(0.0, st.max)
+                        };
                         curve.applied(next_offset);
                         moved_hand = true;
                         if (next_offset - before).abs() > 1e-6 { source_y = Some(crate::ScrollSource::Direct); }
@@ -535,8 +548,27 @@ impl RuntimeCore {
             let (new_rx, new_ry) = (sl.painted_rigid[0] + total_ddx, sl.painted_rigid[1] + total_ddy);
             let max_mag = if is_pow2_scale(s) { 65536.0 } else { 8192.0 };
             if new_rx.abs() >= max_mag || new_ry.abs() >= max_mag { return Err("motion: a scroll"); }
-            let target_snap = [snap_coord(new_rx, 0.0, s), snap_coord(new_ry, sl.snap_phase, s)];
-            let paint_snap = [snap_coord(sl.painted_rigid[0], 0.0, s), snap_coord(sl.painted_rigid[1], sl.snap_phase, s)];
+            let target_snap = [
+                effective_coord(new_rx, 0.0, s, sl.rigid_gliding[0]),
+                effective_coord(new_ry, sl.snap_phase, s, sl.rigid_gliding[1]),
+            ];
+            let paint_snap = [
+                effective_coord(sl.painted_rigid[0], 0.0, s, sl.rigid_gliding[0]),
+                effective_coord(sl.painted_rigid[1], sl.snap_phase, s, sl.rigid_gliding[1]),
+            ];
+            let step_x = target_snap[0] - sl.applied_snap[0];
+            let step_y = target_snap[1] - sl.applied_snap[1];
+            let is_int_step = step_x == step_x.trunc() && step_y == step_y.trunc();
+            if !is_int_step && (sl.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0 {
+                return Err("motion: a scroll");
+            }
+            let next_gliding = sl.rigid_gliding[0] || sl.rigid_gliding[1];
+            if (sl.flags & HAS_OUTLINE_GLYPH) != 0 && !next_gliding {
+                return Err("motion: a scroll");
+            }
+            if (sl.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && self.text.draws_outlines() {
+                return Err("motion: a scroll");
+            }
             let (tsx, tsy, tdpx, tdpy) = (target_snap[0] - paint_snap[0], target_snap[1] - paint_snap[1], total_ddx * s, total_ddy * s);
             if (sl.flags & INNER_CLIP) != 0 && (sl.flags & CLIP_HIT) != 0 && (tsx != tdpx || tsy != tdpy) { return Err("motion: a scroll"); }
             if sl.has_vis_bounds {
@@ -557,10 +589,11 @@ impl RuntimeCore {
                 || (sl.off_min_hi[1].is_finite() && sl.off_min_hi[1] + tdpy <= sl.vis_vp[3] + SAFE_PAD)) { return Err("motion: a scroll"); }
             if total_ddx != 0.0 && ((sl.off_max_lo[0].is_finite() && sl.off_max_lo[0] + tdpx >= sl.vis_vp[0] - SAFE_PAD)
                 || (sl.off_min_hi[0].is_finite() && sl.off_min_hi[0] + tdpx <= sl.vis_vp[2] + SAFE_PAD)) { return Err("motion: a scroll"); }
+            let next_raw = [pixel_snap::quantize_px(new_rx * s), pixel_snap::quantize_px(new_ry * s + sl.snap_phase)];
             steps.push(ScrollStep {
                 slot_idx, next_offset, next_mode, next_x, next_drawn_y, next_hold, next_drawn_x,
                 next_held, moved_hand, source_y, source_x, ddx, ddy, total_ddx, total_ddy,
-                step_x: target_snap[0] - sl.applied_snap[0], step_y: target_snap[1] - sl.applied_snap[1], target_snap,
+                step_x, step_y, target_snap, next_raw,
             });
         }
         if steps.is_empty() { return Err("motion: a scroll"); }
@@ -603,6 +636,7 @@ impl RuntimeCore {
                 if let Some(src) = step.source_x { st.note_source(src); }
                 if let Some(src) = step.source_y { st.note_source(src); }
             }
+            self.paint.pixel_snap.advance_rigid_raw(node_id, step.next_raw);
             let (has_inner, has_layer, has_round, has_hover) =
                 ((flags & INNER_CLIP) != 0, (flags & HAS_LAYER) != 0, (flags & INNER_ROUND) != 0, (flags & INNER_HOVER) != 0);
             if step.step_x != 0.0 || step.step_y != 0.0 {

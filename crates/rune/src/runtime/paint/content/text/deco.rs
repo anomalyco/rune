@@ -16,7 +16,7 @@ fn inline_image_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2], resting: boo
     };
     let (x, y) = (at[0] + (drawn[0] - dw) * 0.5, at[1] + (drawn[1] - dh) * 0.5);
     if resting {
-        [on_grid(x, 0.0), on_grid(y, 0.0), dw, dh]
+        [on_grid(x, 0.0, 0.0), on_grid(y, 0.0, 0.0), dw, dh]
     } else {
         [x, y, dw, dh]
     }

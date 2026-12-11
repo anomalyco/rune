@@ -273,6 +273,12 @@ impl RuntimeCore {
                     next_rigid[0] -= st.drawn_x;
                 }
             }
+            let baked_scroll = self.tree.has_retained_layer
+                && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
+            if !baked_scroll {
+                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, s);
+            }
+            let n = &self.tree.nodes[i];
             if open_cache && sc > 1e-4 {
                 dx += (r_exact[0] / s - rect_pt[0]) / sc;
                 let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
@@ -331,12 +337,18 @@ impl RuntimeCore {
             next_cold.scale_lands_at_one = if cover.is_some() { false } else { scale_lands_at_one };
             next_cold.press_off_by = if cover.is_some() { [0.0; 2] } else { press_off_by };
             next_cold.snap_offset = if cover.is_some() { [0.0; 2] } else { off_d_rest };
+            if cover.is_some() {
+                next_cold.rigid_corr = [0.0; 2];
+                next_cold.rigid_gliding = [false; 2];
+            }
             next_cold.snap_layer = if cover.is_some() { 0 } else { snap_layer };
             next_cold.growth_bottom = growth_bottom;
             next_cold.screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             next_cold.snap_parent = snap_rest.filter(|_| {
                 cover.is_none()
                     && next_rigid == pinh.rigid
+                    && next_cold.rigid_corr == pcold.rigid_corr
+                    && next_cold.rigid_gliding == pcold.rigid_gliding
                     && next_cold.snap_phase == pcold.snap_phase
                     && next_cold.snap_phase_err == pcold.snap_phase_err
                     && next_cold.snap_phase_exact == pcold.snap_phase_exact

@@ -217,17 +217,16 @@ fn scrolled_rows_stay_crisp_and_keep_their_spacing() {
     let mut rt = Runtime::new((), view, (40.0, 60.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let pitch = |rt: &Runtime<()>| fills(rt).windows(2).map(|w| w[1][1] - w[0][1]).collect::<Vec<_>>();
-    let want = pitch(&rt);
-    let mut fractional = false;
+    let (want, mut fractional) = (pitch(&rt), false);
     for _ in 0..12 {
-        rt.wheel(20.0, 30.0, -0.37);
-        rt.frame(1.0 / 120.0);
-        let r0 = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect;
-        fractional |= !whole(r0[1] * 2.0);
-        assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))), "{:?}", fills(&rt));
-        assert_eq!(pitch(&rt), want);
+        rt.wheel(20.0, 30.0, -0.37); rt.frame(1.0 / 120.0);
+        fractional |= !whole(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect[1] * 2.0);
+        assert!(fills(&rt).iter().all(|r| whole(r[0]) && whole(r[2]) && whole(r[3])), "{:?}", fills(&rt));
+        assert!(pitch(&rt).iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-4));
     }
     assert!(fractional, "scrolled by fractional pixels");
+    for _ in 0..30 { rt.frame(1.0 / 120.0); }
+    assert!(fills(&rt).iter().all(|r| r.iter().all(|&v| whole(v))) && pitch(&rt) == want, "{:?}", fills(&rt));
 }
 
 #[test]

@@ -74,6 +74,7 @@ impl RuntimeCore {
         self.paint.row_h.clear();
         self.paint.row_mask.clear();
         self.paint.clear_row_lifts();
+        self.motion.has_active_growth = false;
         if self.motion.stacks.is_empty() {
             if !self.scroll.fold_sections.is_empty() {
                 self.scroll.fold_sections.retain(|(row, section), _| {
@@ -93,6 +94,9 @@ impl RuntimeCore {
         let mut emptied = Vec::new();
         let mut any_row_unsettled = false;
         for (cid, stack) in &self.motion.stacks {
+            if stack.moving || stack.growing || stack.slides.shifts().next().is_some() {
+                self.motion.has_active_growth = true;
+            }
             let Some(&ci) = self.tree.node_index.get(cid) else { continue };
             let Some(spec) = self.tree.nodes[ci].growth.as_deref().copied() else { continue };
             self.paint.ensure_growth_rows(n_nodes);

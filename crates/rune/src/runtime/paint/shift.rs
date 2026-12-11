@@ -37,6 +37,8 @@ pub(super) const SELF_LAYER: u16 = 1 << 10;
 pub(super) const INNER_GROUP_HIDDEN: u16 = 1 << 11;
 pub(super) const HAS_UNBOXED_SHAPE: u16 = 1 << 12;
 pub(super) const HAS_NON_UNIFORM_SCROLL_CHILD: u16 = 1 << 13;
+pub(super) const HAS_ATLAS_GLYPH: u16 = 1 << 14;
+pub(super) const HAS_OUTLINE_GLYPH: u16 = 1 << 15;
 
 const EMPTY_BOUNDS: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
@@ -195,12 +197,14 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         && c.snap_phase_err.is_finite()
         && !(c.growth_bottom.is_some() && n.vis.cold.get().is_some_and(|v| v.growth_card.is_some()));
 
-    let snapped_whole = info.r.iter().all(|v| v.fract() == 0.0);
+    let snapped_grid = (info.r[2] - info.r[0]).fract() == 0.0
+        && (info.r[3] - info.r[1]).fract() == 0.0
+        && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
     let mut shift_vis = common_ok
         && info.can_snap
         && !info.gliding
         && (!info.isolate || info.visible)
-        && (!has_round || (info.visible && snapped_whole))
+        && (!has_round || (info.visible && snapped_grid))
         && n.vis.grid.is_none() && !(rt.paint.native_dot_cycles && n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()))
         && !n.cold.get().is_some_and(|c| c.help_open)
         && !matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if p.waiting());
@@ -233,6 +237,8 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     }
 
     let mut self_layer = false;
+    let mut has_atlas_glyph = false;
+    let mut has_outline_glyph = false;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -240,6 +246,12 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
         if kind == KIND_LAYER {
             self_layer = true;
             if !layers::shift_layer_ok(q) { shift_vis = false; }
+        } else if kind == KIND_GLYPH {
+            if q.radii[3] > 0.0 {
+                has_outline_glyph = true;
+            } else {
+                has_atlas_glyph = true;
+            }
         }
         bounds = union_bounds(bounds, reach(q));
     }
@@ -273,6 +285,8 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
     if has_text_fade { flags |= HAS_TEXT_FADE; }
     if unboxed_shape { flags |= HAS_UNBOXED_SHAPE; }
     if non_uniform_scroll { flags |= HAS_NON_UNIFORM_SCROLL_CHILD; }
+    if has_atlas_glyph { flags |= HAS_ATLAS_GLYPH; }
+    if has_outline_glyph { flags |= HAS_OUTLINE_GLYPH; }
 
     let sr = &mut rt.paint.keep.shift[i];
     sr.bounds = bounds;
@@ -297,7 +311,7 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
     let parent = &mut shift[p];
     parent.bounds = union_bounds(parent.bounds, child.bounds);
     parent.cull = union_bounds(parent.cull, child.cull);
-    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN | HAS_UNBOXED_SHAPE | HAS_NON_UNIFORM_SCROLL_CHILD);
+    parent.flags |= child.flags & (ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | HAS_HIT | HAS_LAYER | INNER_ROUND | HAS_TEXT_FADE | INNER_GROUP_HIDDEN | HAS_UNBOXED_SHAPE | HAS_NON_UNIFORM_SCROLL_CHILD | HAS_ATLAS_GLYPH | HAS_OUTLINE_GLYPH);
     let p_clips = nodes[p].vis.clip.is_some()
         || nodes[p].scroll.is_some()
         || nodes[p].vis.clip_radius.is_some()
@@ -442,10 +456,33 @@ pub(super) fn plan(
     }
     let ddx_px = ddx * s;
     let ddy_px = if has_scroll_err { (ddy64 * f64::from(s)) as f32 } else { ddy * s };
-    let shift_x = (pixel_snap::quantize_px(pinh.rigid[0] * s) + 0.5).floor() - (pixel_snap::quantize_px(sr.origin[2] * s) + 0.5).floor();
-    let shift_y = (inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s) + 0.5).floor()
-        - (inh::quantize_rigid_y(sr.origin[3], old_cold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s) + 0.5).floor();
-    if !shift_y.is_finite() || shift_y != shift_y.trunc() {
+    let new_rx = pixel_snap::quantize_px(pinh.rigid[0] * s);
+    let old_rx = pixel_snap::quantize_px(sr.origin[2] * s);
+    let new_ry = inh::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+    let old_ry = inh::quantize_rigid_y(sr.origin[3], old_cold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s);
+    let new_eff_x = if pcold.rigid_gliding[0] { new_rx + pcold.rigid_corr[0] } else { (new_rx + 0.5).floor() };
+    let old_eff_x = if old_cold.rigid_gliding[0] { old_rx + old_cold.rigid_corr[0] } else { (old_rx + 0.5).floor() };
+    let new_eff_y = if pcold.rigid_gliding[1] { new_ry + pcold.rigid_corr[1] } else { (new_ry + 0.5).floor() };
+    let old_eff_y = if old_cold.rigid_gliding[1] { old_ry + old_cold.rigid_corr[1] } else { (old_ry + 0.5).floor() };
+    let shift_x = new_eff_x - old_eff_x;
+    let shift_y = new_eff_y - old_eff_y;
+    if !shift_x.is_finite() || !shift_y.is_finite() {
+        return None;
+    }
+    let is_int_shift = shift_x == shift_x.trunc() && shift_y == shift_y.trunc();
+    if !is_int_shift
+        && (pcold.rigid_corr != [0.0; 2]
+            || (sr.flags & (HAS_ATLAS_GLYPH | HAS_UNBOXED_SHAPE)) != 0)
+    {
+        return None;
+    }
+    let next_gliding = pcold.rigid_gliding[0] || pcold.rigid_gliding[1];
+    if (sr.flags & HAS_OUTLINE_GLYPH) != 0
+        && (!next_gliding || pcold.rigid_corr != [0.0; 2])
+    {
+        return None;
+    }
+    if (sr.flags & HAS_ATLAS_GLYPH) != 0 && next_gliding && rt.text.draws_outlines() {
         return None;
     }
 

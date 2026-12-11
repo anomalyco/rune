@@ -57,6 +57,7 @@ impl PresentBridge {
                 ),
                 force_isolated: spec.force_isolated
                     || matches!(sample.compositing, CompositingMode::IsolatedGroup { .. }),
+                has_active_motion: sample.has_active_motion,
             };
         }
         let scroll_delta = self
@@ -68,6 +69,7 @@ impl PresentBridge {
             opacity: spec.opacity,
             scroll_delta,
             force_isolated: spec.force_isolated || spec.opacity < 1.0 - 1e-4,
+            has_active_motion: false,
         }
     }
 

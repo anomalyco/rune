@@ -3,6 +3,9 @@
 
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
+mod fresh_paint;
+pub(in crate::runtime::paint) use fresh_paint::BakedRetainedFallback;
+
 use super::RetainedOpenArgs;
 use super::virtual_window::has_non_visible_rows_observer;
 use crate::present::{
@@ -10,6 +13,7 @@ use crate::present::{
     PresentRect, intersect_instance_clip,
 };
 use crate::runtime::RuntimeCore;
+use crate::runtime::paint::pixel_snap;
 
 impl RuntimeCore {
     /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
@@ -211,27 +215,68 @@ impl RuntimeCore {
                 opacity: cap.spec.opacity,
                 scroll_delta: rune_motion::Vec2::ZERO,
                 force_isolated: cap.spec.force_isolated || cap.spec.opacity < 1.0 - 1e-4,
+                has_active_motion: false,
             });
         let s = cap.dpi_scale;
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;
-        let dx_px = (dx_pt * s).round();
-        let dy_px = (dy_pt * s).round();
+        let inst_start = cap.inst_start.min(self.instances.len());
+        let baked_gliding = self
+            .paint
+            .present
+            .as_deref_mut()
+            .and_then(|b| b.open_fallback_baked.take())
+            .filter(|&(node_idx, _, _, _)| node_idx == cap.node_index)
+            .map(|(_, gliding, _, _)| gliding);
+        let (dx_px, dy_px, subpx_motion, shifted_bounds) = if let Some(gliding) = baked_gliding {
+            // Pose translation/scroll was freshly painted through `RigidGlide` in `build()`:
+            // keep true eased coordinates intact without post-hoc slice translation or rounding.
+            (0.0, 0.0, gliding, cap.base_bounds)
+        } else {
+            let has_integer_baked = self.instances[inst_start..].iter().any(|inst| {
+                matches!(inst.kind(), Some(Kind::Segment | Kind::Triangle))
+                    || (matches!(inst.kind(), Some(Kind::Glyph)) && inst.radii[3] == 0.0)
+            });
+            let raw_dx_px = dx_pt * s;
+            let raw_dy_px = dy_pt * s;
+            let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
+                || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
+            // Match `shift.rs` and `cycle/scroll.rs`: when the fallback slice contains an atlas
+            // mask / unboxed shape or `pixel_snap.easing()` is active under a fractional pose,
+            // reject/bail out of retained slice replay and force a fresh paint pass with the true
+            // eased coordinates instead of rounding and replaying the stale integer-snapped slice.
+            if is_frac
+                && (has_integer_baked || self.paint.pixel_snap.easing())
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)
+            {
+                bridge.fallback_fresh_ids.push((cap.spec.id, reason));
+                bridge.retry_fallback_build = true;
+                return;
+            }
+            let subpx = pose.has_active_motion && is_frac;
+            let (dx, dy) = if subpx {
+                (raw_dx_px, raw_dy_px)
+            } else {
+                (raw_dx_px.round(), raw_dy_px.round())
+            };
+            let bounds = PresentRect::new(
+                cap.base_bounds.x + pose.translation.x,
+                cap.base_bounds.y + pose.translation.y,
+                cap.base_bounds.w,
+                cap.base_bounds.h,
+            );
+            (dx, dy, subpx, bounds)
+        };
         let dx_pt_snapped = dx_px / s;
         let dy_pt_snapped = dy_px / s;
-
-        let shifted_bounds = PresentRect::new(
-            cap.base_bounds.x + pose.translation.x,
-            cap.base_bounds.y + pose.translation.y,
-            cap.base_bounds.w,
-            cap.base_bounds.h,
-        );
         let eff_clip_px = if cap.spec.scroll.is_some() {
+            let snap_edge = |v: f32| if subpx_motion { v } else { v.round() };
             [
-                cap.outer_clip_px[0].max((shifted_bounds.x * s).round()),
-                cap.outer_clip_px[1].max((shifted_bounds.y * s).round()),
-                cap.outer_clip_px[2].min((shifted_bounds.right() * s).round()),
-                cap.outer_clip_px[3].min((shifted_bounds.bottom() * s).round()),
+                cap.outer_clip_px[0].max(snap_edge(shifted_bounds.x * s)),
+                cap.outer_clip_px[1].max(snap_edge(shifted_bounds.y * s)),
+                cap.outer_clip_px[2].min(snap_edge(shifted_bounds.right() * s)),
+                cap.outer_clip_px[3].min(snap_edge(shifted_bounds.bottom() * s)),
             ]
         } else {
             cap.outer_clip_px
@@ -243,8 +288,6 @@ impl RuntimeCore {
             eff_clip_px[3] / s,
         ];
         let clip_empty = eff_clip_px[2] <= eff_clip_px[0] || eff_clip_px[3] <= eff_clip_px[1];
-
-        let inst_start = cap.inst_start.min(self.instances.len());
         if pose.opacity <= 0.0 || clip_empty {
             self.instances.truncate(inst_start);
             if self.track_marks && self.marks.len() > inst_start {

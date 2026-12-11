@@ -504,7 +504,10 @@ impl RuntimeCore {
             if let Some(frame) = bridge.sample_or_latest(now_s)
                 && Some(frame.frame_id) != bridge.last_composited_frame_id()
             {
-                if self.has_post_composite_overlays() || !self.paint.host_dot_cycles.is_empty() {
+                if self.has_post_composite_overlays()
+                    || !self.paint.host_dot_cycles.is_empty()
+                    || self.paint.pixel_snap.easing()
+                {
                     self.paint.present = Some(bridge);
                     self.build();
                     return self
@@ -562,7 +565,10 @@ impl RuntimeCore {
     /// host pulls a fresher background frame right before GPU upload.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn sync_retained_present_for_upload(&mut self) -> bool {
-        if self.has_post_composite_overlays() || self.commit.relayout {
+        if self.has_post_composite_overlays()
+            || self.commit.relayout
+            || self.paint.pixel_snap.easing()
+        {
             return false;
         }
         let Some(mut bridge) = self.paint.present.take() else {

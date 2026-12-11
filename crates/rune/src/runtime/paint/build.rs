@@ -19,11 +19,13 @@ impl RuntimeCore {
         self.motion.landed.flush_pending();
         let s = self.env.scale;
         let snap_px = |v: f32| grid(v, s) * s;
+        let mut retry = false;
+        loop {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
             now, vp, mut glyph_count, mut ambient, mut layers,
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
-        } = self.begin_paint_frame(s);
+        } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
         let has_loops = !self.motion.loops_is_empty();
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
@@ -120,7 +122,10 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            if let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
+            let fallback_baked = if self.tree.has_retained_layer {
+                self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)
+            } else { None };
+            if fallback_baked.is_none() && let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
                 skip_to = paint_index + len;
                 continue;
             }
@@ -451,6 +456,7 @@ impl RuntimeCore {
                 self.paint.offset_snap_now[i] = Some(off_d_now);
             }
             let rigid = [pixel_snap::quantize_px(pinh.rigid[0] * s), scroll_pose::quantize_rigid_y(pinh.rigid[1], pcold.scroll_rigid_err, pcold.snap_phase, pcold.snap_phase_err, s)];
+            let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold.rigid_corr, pcold.rigid_gliding);
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold.in_scroll);
             let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
             let sp = scroll_pose::resolve_scroll_pose_y(
@@ -461,7 +467,7 @@ impl RuntimeCore {
             let r_paint_exact = sp.r_paint_exact;
             let (self_origin_px, self_delta_px) = (self_origin_state.0.map(|v| v * s), self_origin_state.1.map(|v| v * s));
             let snap_layer = if can_snap && opens_snap_layer {
-                self.paint.pixel_snap.layer(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, pcold.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
+                self.paint.pixel_snap.layer_with_shift(n.id, (r_paint_exact, sp.unscaled_px, sc), rigid, eff_shift, pcold.snap_shift_int, pinh.in_cache() || n.vis_flags.cache())
             } else {
                 pcold.snap_layer
             };
@@ -469,7 +475,7 @@ impl RuntimeCore {
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
-                self.paint.pixel_snap.at_rest(n.id, r_paint_exact, rigid, pcold.snap_parent.filter(|_| !marquee_snap), cap_thin)
+                self.paint.pixel_snap.at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold.snap_parent.filter(|_| !marquee_snap), cap_thin)
             } else {
                 let growth_row = row_h >= 0.0;
                 let mut frac_applied = false;
@@ -509,6 +515,7 @@ impl RuntimeCore {
                 let raw = if unscaled { r_paint_exact } else { sp.unscaled_px };
                 let snap_ctx = pixel_snap::RigidSnap {
                     rigid,
+                    shift: eff_shift,
                     self_origin: self_origin_px,
                     self_delta: self_delta_px,
                     off_d_rest,
@@ -632,7 +639,7 @@ impl RuntimeCore {
             }
 
             if self.tree.has_retained_layer {
-                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible);
+                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh.clip, &mut visible);
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {
@@ -760,6 +767,12 @@ impl RuntimeCore {
             });
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
         }
-        self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)
+        if !retry && !self.paint.is_masked_snapshot_pass() && self.tree.has_retained_layer {
+            self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
+            self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
+            if self.take_retained_fallback_retry(&mut layers) { retry = true; continue; }
+        }
+        break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
+        }
     }
 }

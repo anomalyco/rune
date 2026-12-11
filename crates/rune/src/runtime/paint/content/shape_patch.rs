@@ -23,6 +23,7 @@ pub(in crate::runtime::paint) struct ShapeEmitArgs {
     pub(super) shape_size: [f32; 2],
     pub(super) direct_turn: Option<(f32, [f32; 2])>,
     pub(super) rigid: [f32; 2],
+    pub(super) rigid_shift: [f32; 2],
     pub(super) snaps: bool,
     pub(super) sc: f32,
     pub(super) stroke_sc: f32,
@@ -281,12 +282,12 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
     let still = a.cover_is_none && a.scale_motion == ScaleMotion::Still && !a.gliding && (a.sc - 1.0).abs() < 1e-5;
     let settled_snap = still || (a.cover_is_none && a.moving_to_one && !a.pos_gliding && (a.sc - 1.0).abs() <= 1e-5);
     let at = if a.snaps && still {
-        [on_grid(a.r_exact[0], a.rigid[0]), on_grid(a.r_exact[1], a.rigid[1])]
+        [on_grid(a.r_exact[0], a.rigid[0], a.rigid_shift[0]), on_grid(a.r_exact[1], a.rigid[1], a.rigid_shift[1])]
     } else if a.snaps && a.cover_is_none() && a.moving_to_one && !a.pos_gliding
         && let Some(se) = a.still_exact
     {
-        let dx = on_grid(se[0], a.rigid[0]) - se[0];
-        let dy = on_grid(se[1], a.rigid[1]) - se[1];
+        let dx = on_grid(se[0], a.rigid[0], a.rigid_shift[0]) - se[0];
+        let dy = on_grid(se[1], a.rigid[1], a.rigid_shift[1]) - se[1];
         [a.r_exact[0] + dx * a.sc, a.r_exact[1] + dy * a.sc]
     } else {
         [a.r[0] + (w - w_exact) * 0.5, a.r[1] + (h - h_exact) * 0.5]
@@ -300,6 +301,7 @@ pub(in crate::runtime::paint) fn emit_shape_instances(
             origin_pt: shape.view_box.is_none().then_some(a.origin_pt),
             s,
             rigid: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid },
+            shift: if shape.view_box.is_some() { [0.0; 2] } else { a.rigid_shift },
         }
     } else {
         let exact_origin = match shape.view_box {
@@ -335,6 +337,7 @@ impl Default for ShapeEmitArgs {
             shape_size: [0.0; 2],
             direct_turn: None,
             rigid: [0.0; 2],
+            rigid_shift: [0.0; 2],
             snaps: false,
             sc: 1.0,
             stroke_sc: 1.0,

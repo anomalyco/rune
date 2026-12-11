@@ -370,10 +370,18 @@ impl RuntimeCore {
                     } else {
                         curve.advance(f64::from(dt), catch_up);
                     }
-                    // On whole device pixels, as Chromium's scroll offsets are: everything inside
-                    // moves by the same whole pixels each frame and draws as it did, rather than
-                    // landing at a new fraction of a pixel every frame.
-                    st.offset = scroll_wheel::on_grid_or_end(curve.value(), st.max, scale);
+                    // Keep `st.offset` continuous `f64` during active wheel glide so high-refresh
+                    // scrolling glides smoothly sub-pixel via `RigidGlide`; snap to the device
+                    // pixel grid (or exact end) on landing.
+                    let raw = curve.value().clamp(0.0, st.max);
+                    let at_end = sp.stick_bottom && curve.ends_at_end() && (st.max - raw) * scale <= 1.0 / 64.0;
+                    st.offset = if at_end {
+                        st.max
+                    } else if curve.done() {
+                        scroll_wheel::on_grid_or_end(raw, st.max, scale)
+                    } else {
+                        raw
+                    };
                     curve.applied(st.offset);
                     // The hand moved it: the app hears a wheel's ease as the wheel.
                     st.moved();

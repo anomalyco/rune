@@ -86,7 +86,7 @@ pub(crate) struct PaintState {
     pub(super) seen: BitVec,
     /// Drawn videos' state generations; a change re-runs the view.
     pub(super) video_signature: u64,
-    pub(super) pixel_snap: pixel_snap::Glides,
+    pub(in crate::runtime) pixel_snap: pixel_snap::Glides,
     /// Last scale observation per node that has a scale or had one. See [`ScaleMotion`].
     pub(super) static_scales: HashMap<NodeId, ScaleSettle>,
     /// What the last paint painted, for subtrees that would paint it again (`paint_keep`).

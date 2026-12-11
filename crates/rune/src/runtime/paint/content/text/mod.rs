@@ -67,7 +67,7 @@ impl RuntimeCore {
         let (s, srgb, now) = (self.env.scale, self.paint.srgb_blend, self.t);
         let LeafBox {
             r, r_exact, exact_off, snaps, sc, o, clip: outer_clip, fade, pressed, press_to,
-            cover, scale_motion, rest, still_r, moving_to_one, gliding, pos_gliding, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
+            cover, scale_motion, rest, still_r, moving_to_one, gliding, rigid_gliding, pos_gliding, loop_vis, caret: input_caret, shown: outer_shown, shown_x: outer_shown_x, ..
         } = *b;
         let text_start = self.instances.len();
         let (node_id, color, tk, raster, zk, zr) = {
@@ -86,18 +86,33 @@ impl RuntimeCore {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let has_grad = self.tree.nodes[i].text_spec().is_some_and(TextSpec::has_text_gradient);
+        let can_subpx_glide = cover.is_none() && scale_motion == ScaleMotion::Still && (gliding || rigid_gliding);
+        let (glide, off) = if can_subpx_glide {
+            let ox = r[0] - r[0].round();
+            let oy = r[1] - r[1].round();
+            if !has_grad && self.text.draws_outlines() {
+                ([ox, oy], [ox, oy])
+            } else {
+                let eps = 1.0 / 64.0;
+                ([if ox.abs() < eps { 0.0 } else { ox }, if oy.abs() < eps { 0.0 } else { oy }], [ox, oy])
+            }
+        } else {
+            ([0.0; 2], [0.0; 2])
+        };
+        let moving_outline = cover.is_none()
+            && (scale_motion != ScaleMotion::Still || gliding || rigid_gliding);
         let place_masks = if has_grad {
             self.text.set_emit(crate::text::outline::Emit::Atlas);
             false
         } else {
-            self.text.begin_text(node_id.0, cover.is_none() && scale_motion != ScaleMotion::Still)
+            self.text.begin_text(node_id.0, moving_outline)
                 .into_iter().any(|e| e == crate::text::outline::PathEffect::PlaceMasks)
         };
         if place_masks {
             self.paint.scale_frame = Some(AnotherFrame);
         }
         let direct = self.text.emit() == crate::text::outline::Emit::Outline;
-        let (ins, x0, x1, y0, y1, mut origin, mut still_origin, glide, off) = {
+        let (ins, x0, x1, y0, y1, mut origin, mut still_origin) = {
             let n = &self.tree.nodes[i];
             let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else {
                 self.text.set_emit(crate::text::outline::Emit::Atlas);
@@ -126,12 +141,7 @@ impl RuntimeCore {
                     text_y(spec, sy0, sy1, text_height(spec, flow, s) * raster),
                 ]
             });
-            let (glide, off) = if gliding && cover.is_none() && scale_motion == ScaleMotion::Still {
-                ([pixel_snap::text_glide(r[0]), pixel_snap::text_glide(r[1])], [r[0] - r[0].round(), r[1] - r[1].round()])
-            } else {
-                ([0.0; 2], [0.0; 2])
-            };
-            (ins, x0, x1, y0, y1, origin, still_origin, glide, off)
+            (ins, x0, x1, y0, y1, origin, still_origin)
         };
         let (mut clip, mut shown, mut shown_x, mut text_fades) = (outer_clip, outer_shown, outer_shown_x, false);
         let single_scroll = {
@@ -176,9 +186,9 @@ impl RuntimeCore {
             shown_x = [shown_x[0].max(tc[0]), shown_x[1].min(tc[2])];
         }
         let rest_origin = [origin[0] - off[0], origin[1] - off[1]];
-        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
+        let resting_image = snaps && cover.is_none() && ((scale_motion == ScaleMotion::Still && !gliding && !rigid_gliding) || (moving_to_one && !pos_gliding)) && (tk - 1.0).abs() < 1e-5;
         let mut leaf = TextLeaf {
-            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding, resting_image, place_masks, direct,
+            i, text_start, s, srgb, now, r, o, color, tk, raster, scale_motion, gliding: gliding || rigid_gliding, resting_image, place_masks, direct,
             ins, x0, x1, y0, y1, origin, rest_origin, still_origin, glide, off, clip, fade, shown, shown_x, text_fades, loop_vis,
             input_caret, caret: None, selected_ink: None, rows: 0.0..0.0, inline_image_wake: None,
         };

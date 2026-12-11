@@ -67,6 +67,14 @@ pub(in crate::runtime::paint::keep) fn copy_shifted(rt: &mut RuntimeCore, i: usi
     let (r, bases) = rt.begin_kept_copy(o);
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
+        if (plan.flags & HAS_OUTLINE_GLYPH) != 0 {
+            for j in i..end {
+                if rt.tree.nodes[j].text().is_some() {
+                    rt.text.keep_outline_moving(rt.tree.nodes[j].id.0);
+                }
+            }
+            rt.paint.keep.has_outlines = true;
+        }
     }
 
     rt.paint.copy_kept_drawn_scale(i, o, len);

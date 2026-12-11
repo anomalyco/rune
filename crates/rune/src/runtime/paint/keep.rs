@@ -144,8 +144,12 @@ pub(in crate::runtime) struct PaintKeep {
     /// Frames stepped, and the one the last paint ran in: a second paint in a frame paints all.
     pub(in crate::runtime) frame: u64,
     painted: u64,
-    /// `(atlas.clock, atlas.resets, text_epoch)` at `keep_begin` to catch mid-frame evictions.
-    atlas_stamp: (u64, u64, u64),
+    /// `(atlas.clock, atlas.resets, text_epoch, outlines.generation)` at `keep_begin` to catch mid-frame evictions.
+    atlas_stamp: (u64, u64, u64, u64),
+    /// Whether this frame recorded or copied any translation-only Windfoil outline glyphs.
+    pub(super) has_outlines: bool,
+    /// Whether the previous frame kept Windfoil outline glyphs (pins `OutlineStore` across frames).
+    pub(in crate::runtime::paint) prev_has_outlines: bool,
     /// `atlas.missed()` at `keep_open` so a capacity-missed (`Unplaced`) glyph never keeps.
     node_missed: u64,
     /// This paint's nodes: last paint's index of each, one past each subtree, whether each
@@ -319,6 +323,8 @@ impl RuntimeCore {
         let had_markers = self.paint.has_compositor_markers;
         let k = &mut self.paint.keep;
         k.has_marks = had_markers;
+        k.prev_has_outlines = k.has_outlines;
+        k.has_outlines = false;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
         // Reserve the live frame length rather than copying stale peak capacity across both
@@ -365,6 +371,32 @@ impl RuntimeCore {
         k.hi = 0;
         k.kept = 0;
         k.base_cache = None;
+    }
+
+    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fresh fallback retry
+    /// without swapping away the previous frame's kept buffers.
+    pub(in crate::runtime) fn keep_reset_retry(&mut self) {
+        let k = &mut self.paint.keep;
+        k.has_outlines = false;
+        k.cycles.begin(self.commit.commits);
+        k.recs.clear();
+        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
+        k.shift.clear();
+        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        k.rec_extras.clear();
+        k.pages.clear();
+        k.images.clear();
+        k.dot_cycles.clear();
+        k.open.clear();
+        k.open_starts.clear();
+        k.has_lifted = false;
+        k.in_lifted = false;
+        k.retained.clear_cur();
+        k.cur_max_id = 0;
+        k.hi = 0;
+        k.kept = 0;
+        k.base_cache = None;
+        k.off_once = true;
     }
 
     /// Whether this paint copies what it can, from the window's shared state, and if so which
@@ -505,7 +537,9 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn keep_atlas_stamp(&self) -> (u64, u64, u64) { (self.text.atlas.clock(), self.text.atlas.resets(), self.text.text_epoch()) }
+    fn keep_atlas_stamp(&self) -> (u64, u64, u64, u64) {
+        (self.text.atlas.clock(), self.text.atlas.resets(), self.text.text_epoch(), self.text.atlas.outlines.generation())
+    }
     #[inline]
     fn is_lifted_root(&self, i: usize) -> bool { self.tree.nodes[i].vis_flags.raise() || self.paint.is_lifted_anchor(i) }
 

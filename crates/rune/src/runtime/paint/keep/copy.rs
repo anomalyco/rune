@@ -34,6 +34,11 @@ impl RuntimeCore {
             return None;
         }
         let plan = if r.inh == inh {
+            if (k.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0
+                && (!(pcold.rigid_gliding[0] || pcold.rigid_gliding[1]) || pcold.rigid_corr != [0.0; 2])
+            {
+                return None;
+            }
             None
         } else {
             Some(shift::plan(self, i, o, pinh, pcold, inh, inh_base)?)
@@ -96,6 +101,14 @@ impl RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
+        if (self.paint.keep.prev_shift[o].flags & shift::HAS_OUTLINE_GLYPH) != 0 {
+            for j in i..end {
+                if self.tree.nodes[j].text().is_some() {
+                    self.text.keep_outline_moving(self.tree.nodes[j].id.0);
+                }
+            }
+            self.paint.keep.has_outlines = true;
+        }
         let paint = &mut self.paint;
         paint.drawn[i..end].copy_from_slice(&paint.keep.drawn[o..o + len]);
         paint.copy_kept_drawn_scale(i, o, len);
