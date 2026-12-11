@@ -350,6 +350,14 @@ impl Shared {
     }
 }
 
+/// Diagnostic payload collected while releasing exclusive keyboard access, logged and emitted
+/// after the watchdog mutex is dropped so user diagnostic hooks never run under the watchdog lock.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ReleaseDiagnostic {
+    pub(crate) window: Option<String>,
+    pub(crate) message: String,
+}
+
 /// Background thread driver for the exclusive-keyboard stall watchdog.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct KeyWatchdog {
@@ -366,20 +374,21 @@ impl KeyWatchdog {
         stall: Duration,
         secure_focus: bool,
         wake: Waker,
-        release: impl FnMut() + Send + 'static,
+        release: impl FnMut() -> Option<ReleaseDiagnostic> + Send + 'static,
     ) -> Option<Self> {
         Self::spawn_with_source(Arc::new(FdInputSource::new(fd)), stall, secure_focus, wake, release)
     }
 
     /// Spawns a watchdog thread that blocks on `input` until unread data arrives, waits `stall`,
     /// and invokes `release` under the watchdog mutex if the loop neither turned nor focused a
-    /// secure field and input is still waiting.
+    /// secure field and input is still waiting. Any returned [`ReleaseDiagnostic`] is logged and
+    /// emitted after dropping the watchdog mutex.
     pub(crate) fn spawn_with_source(
         input: Arc<dyn InputSource>,
         stall: Duration,
         secure_focus: bool,
         wake: Waker,
-        mut release: impl FnMut() + Send + 'static,
+        mut release: impl FnMut() -> Option<ReleaseDiagnostic> + Send + 'static,
     ) -> Option<Self> {
         let shared = Arc::new(Shared::new(input, secure_focus));
         let bg = shared.clone();
@@ -473,21 +482,33 @@ impl KeyWatchdog {
                                     secure_focus,
                                 },
                             );
+                            let mut release_diag = None;
                             let mut wake_loop = false;
                             for effect in effects {
                                 match effect {
                                     Effect::ReleaseExclusive => {
                                         // Run under the watchdog mutex so release is strictly ordered
                                         // against `request_keys`, `release_keys`, and surface `Drop`.
-                                        release();
+                                        release_diag = release();
                                         wake_loop = true;
                                     }
                                     Effect::NotifyWatchdog | Effect::SyncFocusReleased => {}
                                 }
                             }
                             if wake_loop {
-                                // Never invoke the event-loop waker while holding the watchdog mutex.
+                                // Never invoke user diagnostic hooks or the event-loop waker while
+                                // holding the watchdog mutex.
                                 drop(guard);
+                                if let Some(diag) = release_diag {
+                                    eprintln!("rune: {}", diag.message);
+                                    rune_core::diagnostic::emit(
+                                        rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                                        rune_core::diagnostic::DiagnosticCode::OverlayKeyboardWatchdogReleased,
+                                        diag.window.as_deref(),
+                                        &diag.message,
+                                    );
+                                }
                                 wake();
                                 guard = bg.lock_state();
                             }

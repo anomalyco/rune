@@ -232,7 +232,15 @@ impl Host {
         let mut drop_target = crate::platform::macos::drop::install(&window);
         if self.options.click_through {
             if let Err(error) = window.set_cursor_hittest(false) {
-                eprintln!("click-through unavailable for {}: {error}", self.native_handle.key());
+                let key = self.native_handle.key();
+                eprintln!("click-through unavailable for {key}: {error}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                    Some(key),
+                    format!("click-through unavailable: {error}"),
+                );
             }
             #[cfg(target_os = "windows")]
             crate::platform::win32::apply_window_styles(&window, &self.windows_window);
@@ -378,7 +386,15 @@ impl Host {
         let (config, (), renderer) = configured;
         let actual_transparent = self.options.transparent && config.alpha_mode != wgpu::CompositeAlphaMode::Opaque;
         if self.options.transparent && !actual_transparent {
-            eprintln!("transparency unavailable for {}; using an opaque window", self.native_handle.key());
+            let key = self.native_handle.key();
+            eprintln!("transparency unavailable for {key}; using an opaque window");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+                Some(key),
+                "transparency unavailable; using an opaque window",
+            );
         }
         self.app.rt_mut().set_transparent(actual_transparent);
         let effective_srgb_blend = effective_srgb_blend_for_config(&config, srgb_blend);

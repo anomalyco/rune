@@ -23,15 +23,20 @@ extern "C" {
 /// Validates and decodes a fetched web font payload (TTF, OTF, TTC, or WOFF2) with strict size
 /// bounds, logging a console warning and returning `None` for empty, oversized, or corrupt WOFF2
 /// inputs.
-pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> {
+pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>, window: Option<&str>) -> Option<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > crate::text::MAX_WOFF2_DECOMPRESSED_BYTES {
-        web_sys::console::warn_1(
-            &format!(
-                "rune: font {url} rejected (size {} bytes exceeds limit {} bytes)",
-                bytes.len(),
-                crate::text::MAX_WOFF2_DECOMPRESSED_BYTES
-            )
-            .into(),
+        let msg = format!(
+            "font {url} rejected (size {} bytes exceeds limit {} bytes)",
+            bytes.len(),
+            crate::text::MAX_WOFF2_DECOMPRESSED_BYTES
+        );
+        web_sys::console::warn_1(&format!("rune: {msg}").into());
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Image,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+            window,
+            &msg,
         );
         return None;
     }
@@ -39,8 +44,14 @@ pub(super) fn decode_fetched_font(url: &str, bytes: Vec<u8>) -> Option<Vec<u8>> 
         match crate::text::decode_woff2(&bytes) {
             Ok(sfnt) => Some(sfnt),
             Err(err) => {
-                web_sys::console::warn_1(
-                    &format!("rune: font {url} failed to decode WOFF2: {err}").into(),
+                let msg = format!("font {url} failed to decode WOFF2: {err}");
+                web_sys::console::warn_1(&format!("rune: {msg}").into());
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Image,
+                    rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                    rune_core::diagnostic::DiagnosticCode::ImageFontLoadFailed,
+                    window,
+                    &msg,
                 );
                 None
             }

@@ -24,6 +24,7 @@ pub(super) struct GpuSide {
     pub(super) backend: wgpu::Backend,
     pub(super) damage: crate::window::damage::Damage,
     pub(super) subtree_readbacks: crate::render::subtree_readback::SubtreeReadbackQueue,
+    window_key: Option<String>,
     configure_gen: Rc<Cell<u64>>,
     health: Rc<RefCell<(crate::machine::Seq, super::web_math::SurfaceHealth)>>,
     retry_due: Rc<Cell<Option<crate::machine::Attempt>>>,
@@ -39,10 +40,13 @@ impl GpuSide {
     }
 }
 
-/// A GPU device or WebGL2 context loss waiting for `Browser::lost_device` to handle.
+/// A GPU device or WebGL2 context loss (or terminal uncaptured error) waiting for
+/// `Browser::lost_device` or `IslandManager::drain_lost_devices` to handle.
 pub(super) enum Loss {
     WebGpu(String),
     WebGl(String),
+    /// Terminal uncaptured GPU error already emitted as `DiagnosticCode::GpuUncapturedError`.
+    TerminalError(String),
 }
 
 impl Loss {
@@ -50,9 +54,19 @@ impl Loss {
         matches!(self, Loss::WebGl(_))
     }
 
+    pub(super) fn is_device_loss(&self) -> bool {
+        matches!(self, Loss::WebGpu(_) | Loss::WebGl(_))
+    }
+
     pub(super) fn reason(&self) -> &str {
         match self {
-            Loss::WebGpu(why) | Loss::WebGl(why) => why,
+            Loss::WebGpu(why) | Loss::WebGl(why) | Loss::TerminalError(why) => why,
+        }
+    }
+
+    pub(super) fn emit_diagnostic(&self, window_key: Option<&str>) {
+        if self.is_device_loss() {
+            health::emit_device_lost(self.is_webgl(), self.reason(), window_key);
         }
     }
 }
@@ -191,14 +205,28 @@ pub(super) fn gpu_side(
         return Err("WebGPU canvas has no supported configuration".into());
     };
     if transparent && !effective_transparent {
-        web_sys::console::warn_1(&"rune: web canvas transparency is unavailable on this GPU adapter; using an opaque canvas".into());
+        let msg = "web canvas transparency is unavailable on this GPU adapter; using an opaque canvas";
+        web_sys::console::warn_1(&format!("rune: {msg}").into());
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceTransparencyUnavailable,
+            rt.window_key(),
+            msg,
+        );
     }
     rt.transparent = effective_transparent;
     let backend = gpu.adapter.get_info().backend;
     let is_gl = backend == wgpu::Backend::Gl;
     let watch_proxy = proxy.clone();
-    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why| {
-        *lost.borrow_mut() = Some(if is_gl { Loss::WebGl(why) } else { Loss::WebGpu(why) });
+    let restore = health::watch(&gpu.device, gpu.lost_flag(), policy == crate::GpuLossPolicy::Terminal, move |why, is_device_loss| {
+        *lost.borrow_mut() = Some(if !is_device_loss {
+            Loss::TerminalError(why)
+        } else if is_gl {
+            Loss::WebGl(why)
+        } else {
+            Loss::WebGpu(why)
+        });
         watch_proxy.send_event(Wake::App).ok();
     });
     gpu.set_web_restore(restore);
@@ -229,6 +257,7 @@ pub(super) fn gpu_side(
         backend,
         damage: crate::window::damage::Damage::default(),
         subtree_readbacks: Default::default(),
+        window_key: rt.window_key().map(str::to_owned),
         configure_gen: Rc::new(Cell::new(0)),
         health: Rc::new(RefCell::new((crate::machine::Seq::default(), super::web_math::SurfaceHealth::default()))),
         retry_due: Rc::new(Cell::new(None)),
@@ -309,8 +338,10 @@ pub(super) fn configure_surface(side: &GpuSide) {
     let health = side.health.clone();
     let retry_due = side.retry_due.clone();
     let proxy = side.proxy.clone();
+    let window_key = side.window_key.clone();
     crate::window::configure_then(&side.surface, &side.gpu, &side.config, move |res| {
-        if res.is_err() {
+        let ok = res.is_ok();
+        if !ok {
             configure_gen.set(configure_gen.get().wrapping_add(1));
         }
         let effects = {
@@ -318,15 +349,35 @@ pub(super) fn configure_surface(side: &GpuSide) {
             let (seq, state) = &mut *h;
             state.step(seq, SurfaceHealthEvent::Outcome { attempt, error: res.err() })
         };
+        if ok {
+            rune_core::diagnostic::reset_code_for_window(
+                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                window_key.as_deref(),
+            );
+        }
         for effect in effects {
             match effect {
                 SurfaceHealthEffect::ReportFirst(err) => {
-                    web_sys::console::error_1(&format!("rune: web canvas surface refused configuration: {err}").into());
+                    let msg = format!("web canvas surface refused configuration: {err}");
+                    web_sys::console::error_1(&format!("rune: {msg}").into());
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        window_key.as_deref(),
+                        &msg,
+                    );
                 }
                 SurfaceHealthEffect::ReportGaveUp(err) => {
-                    web_sys::console::error_1(&format!(
-                        "rune: web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}"
-                    ).into());
+                    let msg = format!("web canvas surface gave up after {CONFIGURE_MAX_FAILURES} failures, waiting for resize: {err}");
+                    web_sys::console::error_1(&format!("rune: {msg}").into());
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                        rune_core::diagnostic::DiagnosticSeverity::Error,
+                        rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                        window_key.as_deref(),
+                        &msg,
+                    );
                 }
                 SurfaceHealthEffect::ScheduleRetry { attempt, delay } => {
                     let retry_due = retry_due.clone();

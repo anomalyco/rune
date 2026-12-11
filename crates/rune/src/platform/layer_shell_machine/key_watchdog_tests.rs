@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::Duration;
 
-use super::{Effect, Event, InputPoll, InputSource, KeyWatchdog, State, step};
+use super::{Effect, Event, InputPoll, InputSource, KeyWatchdog, ReleaseDiagnostic, State, step};
 use crate::machine::Effects;
 use crate::platform::layer_shell_machine::keyboard::{FocusEffect, FocusEvent, FocusState, step as step_focus};
 
@@ -314,6 +314,7 @@ fn idle_exclusive_watchdog_wakes_neither_watchdog_nor_loop() {
         }),
         move || {
             r.notify();
+            None
         },
     )
     .expect("spawn watchdog");
@@ -343,6 +344,7 @@ fn stalled_loop_with_unread_input_releases_once_disarms_and_flags_resume() {
         }),
         move || {
             r.notify();
+            None
         },
     )
     .expect("spawn watchdog");
@@ -397,6 +399,7 @@ fn secure_focus_suppresses_stall_release_until_focus_leaves() {
         }),
         move || {
             r.notify();
+            None
         },
     )
     .expect("spawn watchdog");
@@ -437,6 +440,7 @@ fn healthy_turning_loop_never_releases_and_drained_input_does_not_false_release(
         }),
         move || {
             r.notify();
+            None
         },
     )
     .expect("spawn watchdog");
@@ -470,8 +474,11 @@ fn disarm_drop_and_closed_source_stop_cleanly_without_releasing() {
     let input = MockInputSource::new();
     let releases = ReleaseSignal::new();
     let r = releases.clone();
-    let watchdog = KeyWatchdog::spawn_with_source(input.clone(), TEST_STALL, false, Arc::new(|| {}), move || r.notify())
-        .expect("spawn watchdog");
+    let watchdog = KeyWatchdog::spawn_with_source(input.clone(), TEST_STALL, false, Arc::new(|| {}), move || {
+        r.notify();
+        None
+    })
+    .expect("spawn watchdog");
 
     // Arm with unread input, then disarm before stall elapses.
     watchdog.arm_with(|| {});
@@ -491,8 +498,11 @@ fn disarm_drop_and_closed_source_stop_cleanly_without_releasing() {
     let input2 = MockInputSource::new();
     let releases2 = ReleaseSignal::new();
     let r2 = releases2.clone();
-    let watchdog2 = KeyWatchdog::spawn_with_source(input2.clone(), TEST_STALL, false, Arc::new(|| {}), move || r2.notify())
-        .expect("spawn watchdog");
+    let watchdog2 = KeyWatchdog::spawn_with_source(input2.clone(), TEST_STALL, false, Arc::new(|| {}), move || {
+        r2.notify();
+        None
+    })
+    .expect("spawn watchdog");
     watchdog2.arm_with(|| {});
     input2.close();
     std::thread::sleep(TEST_STALL * 2);
@@ -527,6 +537,7 @@ fn request_keys_and_drop_serialize_after_in_progress_release() {
                 }
                 log.lock().unwrap().push("release_end");
                 done_flag.store(true, Ordering::Release);
+                None
             },
         )
         .expect("spawn watchdog"),
@@ -587,6 +598,7 @@ fn unix_fd_watchdog_stays_idle_without_bytes_and_releases_without_reading_socket
         }),
         move || {
             r.notify();
+            None
         },
     )
     .expect("spawn fd watchdog");
@@ -614,4 +626,59 @@ fn unix_fd_watchdog_stays_idle_without_bytes_and_releases_without_reading_socket
     drop(watchdog);
     drop(server);
     Ok(())
+}
+
+#[test]
+fn release_diagnostic_emits_after_dropping_watchdog_mutex() {
+    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let input = MockInputSource::new();
+    let wakes = ReleaseSignal::new();
+    let wd_slot: Arc<std::sync::OnceLock<std::sync::Weak<KeyWatchdog>>> = Arc::new(std::sync::OnceLock::new());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+
+    let slot_for_hook = Arc::clone(&wd_slot);
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if diag.window() != Some("wd-lock-order") {
+            return;
+        }
+        // Calling `take_released` locks the watchdog mutex; succeeding here proves `emit` runs
+        // strictly after the watchdog mutex is dropped.
+        let released = slot_for_hook
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|wd| wd.take_released());
+        sink.lock().unwrap().push((diag.clone(), released));
+    });
+
+    let w = wakes.clone();
+    let watchdog = Arc::new(
+        KeyWatchdog::spawn_with_source(
+            input.clone(),
+            TEST_STALL,
+            false,
+            Arc::new(move || w.notify()),
+            move || {
+                Some(ReleaseDiagnostic {
+                    window: Some("wd-lock-order".into()),
+                    message: "overlay event loop stalled; released keys".into(),
+                })
+            },
+        )
+        .expect("spawn watchdog"),
+    );
+    wd_slot.set(Arc::downgrade(&watchdog)).ok().expect("set watchdog weak ref");
+
+    watchdog.arm_with(|| {});
+    input.set_readable(true);
+    assert!(wakes.wait_for(1, TEST_STALL * 10), "watchdog should wake after emitting diagnostic");
+
+    let list = seen.lock().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].0.subsystem(), DiagnosticSubsystem::Overlay);
+    assert_eq!(list[0].0.severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].0.code(), DiagnosticCode::OverlayKeyboardWatchdogReleased);
+    assert_eq!(list[0].0.window(), Some("wd-lock-order"));
+    assert!(list[0].1, "take_released must acquire watchdog mutex without deadlocking");
 }

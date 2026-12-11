@@ -65,16 +65,33 @@ pub(crate) fn decode_later(job: Job) -> bool {
     }
     d.1 += 1;
     drop(d);
-    if rune_core::task::spawn("rune-images", decode_jobs).is_ok() {
-        return true;
-    }
-    let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-    d.1 -= 1;
-    if d.1 > 0 {
-        return true;
-    }
-    d.0.pop_back();
-    false
+    let err = match rune_core::task::spawn("rune-images", decode_jobs) {
+        Ok(()) => return true,
+        Err(err) => err,
+    };
+    let has_worker = {
+        let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+        d.1 -= 1;
+        if d.1 > 0 {
+            true
+        } else {
+            d.0.pop_back();
+            false
+        }
+    };
+    let severity = if has_worker {
+        rune_core::diagnostic::DiagnosticSeverity::Degraded
+    } else {
+        rune_core::diagnostic::DiagnosticSeverity::Error
+    };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Image,
+        severity,
+        rune_core::diagnostic::DiagnosticCode::ImageWorkerUnavailable,
+        None,
+        format!("image decode worker could not start: {err}"),
+    );
+    has_worker
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -96,9 +113,20 @@ fn decode_jobs() {
                     true
                 }
             };
-            if respawn && rune_core::task::spawn("rune-images", decode_jobs).is_err() {
-                let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
-                d.1 -= 1;
+            if respawn
+                && let Err(err) = rune_core::task::spawn("rune-images", decode_jobs)
+            {
+                {
+                    let mut d = DECODING.lock().unwrap_or_else(|e| e.into_inner());
+                    d.1 -= 1;
+                }
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Image,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::ImageWorkerUnavailable,
+                    None,
+                    format!("image decode worker could not respawn: {err}"),
+                );
             }
         }
     }
@@ -133,10 +161,22 @@ fn decode_jobs() {
                 if !alive() {
                     continue;
                 }
-                if let Some(Ok(decoded)) = job.input.decode_caught(&alive)
-                    && target.store_mips_if_current(ticket, Arc::new(decoded))
-                {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                match job.input.decode_caught(&alive) {
+                    Some(Ok(decoded)) => {
+                        if target.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("pixel update failed and was dropped: {}", err.error),
+                        );
+                    }
+                    None => {}
                 }
             }
         }

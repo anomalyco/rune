@@ -369,3 +369,77 @@ fn acquire_slot_busy_counts_as_skipped_while_next_drawable_nil_counts_as_timeout
     assert_eq!(cause, Some(TimeoutCause::NextDrawableNil));
     assert_eq!(meter.totals().timeouts, 1, "nextDrawable nil counts as a real timeout");
 }
+
+#[test]
+fn acquire_reconfigure_failure_emits_surface_configure_failed_and_recovery_resets_window() {
+    use std::sync::{Arc, Mutex};
+    use super::{Missed, acquire_checked_with};
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use crate::frame::surface_stats::SurfaceMeter;
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    let valid = surface_config_sized(640, 480);
+    let mut meter = SurfaceMeter::new("pacing-win", Arc::default());
+
+    let res: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Err("swapchain refused".into()),
+    );
+    assert_eq!(res, Err(Missed::Unconfigured));
+    {
+        let list = crate::sync::lock_unpoisoned(&seen);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Surface);
+        assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+        assert_eq!(list[0].code(), DiagnosticCode::SurfaceConfigureFailed);
+        assert_eq!(list[0].window(), Some("pacing-win"));
+        assert!(list[0].message().contains("swapchain refused"));
+    }
+
+    // A successful reconfigure resets this window's dedup bucket so a later identical failure surfaces.
+    let mut attempts = 0u8;
+    let recovered: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        1,
+        &mut meter,
+        false,
+        false,
+        || {
+            attempts += 1;
+            if attempts == 1 { Err(Missed::Outdated) } else { Ok(()) }
+        },
+        || Ok(()),
+    );
+    assert_eq!(recovered, Ok(()));
+
+    let again: Result<(), Missed> = acquire_checked_with(
+        false,
+        &valid,
+        true,
+        0,
+        &mut meter,
+        false,
+        false,
+        || Err(Missed::Outdated),
+        || Err("swapchain refused".into()),
+    );
+    assert_eq!(again, Err(Missed::Unconfigured));
+    assert_eq!(crate::sync::lock_unpoisoned(&seen).len(), 2);
+}

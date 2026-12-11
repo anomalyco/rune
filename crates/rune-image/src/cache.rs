@@ -245,10 +245,22 @@ impl ImageCache {
         {
             let input = Input::Rgba(width, height, bytes);
             if u64::from(width) * u64::from(height) <= INLINE_RGBA_PIXELS {
-                if let Some(Ok(decoded)) = input.decode_caught(&|| true)
-                    && target.store_mips_if_current(ticket, Arc::new(decoded))
-                {
-                    (self.waker)();
+                match input.decode_caught(&|| true) {
+                    Some(Ok(decoded)) => {
+                        if target.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            (self.waker)();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("inline pixel update failed and was dropped: {}", err.error),
+                        );
+                    }
+                    None => {}
                 }
                 return Ok(());
             }
@@ -265,11 +277,22 @@ impl ImageCache {
             let weak = target.downgrade();
             let wake = self.waker.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let Some(Ok(decoded)) = from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await else {
-                    return;
-                };
-                if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
-                    wake();
+                match from_url::mip_chain_in_slices(width, height, &bytes, || weak.is_current(ticket)).await {
+                    Some(Ok(decoded)) => {
+                        if weak.store_mips_if_current(ticket, Arc::new(decoded)) {
+                            wake();
+                        }
+                    }
+                    Some(Err(err)) => {
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Image,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::ImagePixelUpdateDropped,
+                            None,
+                            format!("web pixel update failed and was dropped: {err}"),
+                        );
+                    }
+                    None => {}
                 }
             });
         }

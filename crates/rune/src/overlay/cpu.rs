@@ -322,9 +322,17 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
                     NeedsGpuAction::DegradedPaint(reason) => {
                         let first = Self::note_logged_bit(&mut self.logged_needs_gpu, reason);
                         if first {
-                            eprintln!(
-                                "rune: overlay {name} on CPU renderer degraded GPU-only feature {reason:?}; \
+                            let msg = format!(
+                                "overlay {name} on CPU renderer degraded GPU-only feature {reason:?}; \
                                  check Cx::renderer_kind() to adapt or use RendererKind::Gpu"
+                            );
+                            eprintln!("rune: {msg}");
+                            rune_core::diagnostic::emit(
+                                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                                rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                                Some(name),
+                                &msg,
                             );
                         }
                         let degraded_scene = scene.degraded(true);
@@ -371,9 +379,17 @@ impl<S: LayeredSeam> CpuPaintEngine<S> {
     fn handle_non_degradable(&mut self, name: &str, reason: NeedsGpu) -> CpuPaintOutcome {
         let first = Self::note_logged_bit(&mut self.logged_needs_gpu, reason);
         if first {
-            eprintln!(
-                "rune: overlay {name} on CPU renderer hit non-degradable GPU-only feature {reason:?}; \
+            let msg = format!(
+                "overlay {name} on CPU renderer hit non-degradable GPU-only feature {reason:?}; \
                  switch to RendererKind::Gpu or avoid {reason:?} on CPU overlays"
+            );
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Overlay,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::OverlayFeatureFallback,
+                Some(name),
+                &msg,
             );
         }
         if self.presenter.has_presented() {

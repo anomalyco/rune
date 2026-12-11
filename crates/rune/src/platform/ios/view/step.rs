@@ -341,7 +341,15 @@ unsafe fn run_event(
                             wake,
                         )
                     } {
-                        eprintln!("rune: iOS CAMetalLayer attach failed: {err}");
+                        let msg = format!("iOS CAMetalLayer attach failed: {err}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                            None,
+                            &msg,
+                        );
                         queue.push_back(Event::WindowDetached);
                     } else {
                         #[cfg(feature = "accessibility")]

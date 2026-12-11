@@ -372,8 +372,19 @@ impl CpuFrameBackend for Win32CpuFrame {
                 if !gpu_failed { log_and_start_gpu(host, NeedsGpu::Target, None, first_frame_ready); }
                 if host.win.as_ref().is_some_and(|w| matches!(w.native.mode, SurfaceMode::Cpu { job: GpuJob::Failed, .. })) {
                     static LOGGED: AtomicBool = AtomicBool::new(false);
-                    if !LOGGED.swap(true, Ordering::Relaxed) {
-                        eprintln!("rune: {width} x {height} window exceeds CPU DIB cap with no usable GPU");
+                    let first_log = !LOGGED.swap(true, Ordering::Relaxed);
+                    if first_log || rune_core::diagnostic::has_listeners() {
+                        let msg = format!("{width} x {height} window exceeds CPU DIB cap with no usable GPU");
+                        if first_log {
+                            eprintln!("rune: {msg}");
+                        }
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Error,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                            Some(host.native_handle.key()),
+                            &msg,
+                        );
                     }
                     return RenderPrep::Abort;
                 }
@@ -381,7 +392,15 @@ impl CpuFrameBackend for Win32CpuFrame {
                 if let Some(l) = host.win.as_mut() { l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME)); }
                 return RenderPrep::Abort;
             }
-            eprintln!("rune: no memory for a {width} x {height} frame buffer");
+            let msg = format!("no memory for a {width} x {height} frame buffer");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::SurfaceUnavailable,
+                Some(host.native_handle.key()),
+                &msg,
+            );
             l.backoff_step(BackoffEvent::At(crate::time::now() + TIMER_FRAME));
             return RenderPrep::Abort;
         };

@@ -213,7 +213,9 @@ impl LayerHostCore {
             let target_format = crate::window::blend_target(attached.config.format, rt.srgb_blend());
             crate::window::rebuild_renderer_core(&self.gpu.device, &mut self.renderer, target_format, rt);
         } else if !self.reblend(rt) {
-            eprintln!("rune: embedded layer surface could not follow the runtime's blend mode");
+            let msg = "embedded layer surface could not follow the runtime's blend mode";
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, rt.window_key(), msg);
         }
     }
 
@@ -267,7 +269,9 @@ impl LayerHostCore {
             if attached.config.width != px_w || attached.config.height != px_h {
                 (attached.config.width, attached.config.height, reset) = (px_w, px_h, true);
                 if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
-                    eprintln!("rune: embedded layer surface refused its new size: {error}");
+                    let msg = format!("embedded layer surface refused its new size: {error}");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, rt.window_key(), &msg);
                 }
             }
         }
@@ -290,7 +294,9 @@ impl LayerHostCore {
                 wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                     self.damage.reset();
                     if let Err(error) = crate::window::configure(&attached.surface, &self.gpu, &attached.config) {
-                        eprintln!("rune: embedded layer surface refused reconfiguration: {error}");
+                        let msg = format!("embedded layer surface refused reconfiguration: {error}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Error, rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed, None, &msg);
                         return Acquire::Missed(Missed::Unconfigured);
                     }
                     if retries == 0 { return Acquire::Missed(Missed::Outdated); }

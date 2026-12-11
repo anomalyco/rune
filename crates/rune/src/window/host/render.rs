@@ -651,7 +651,9 @@ pub(super) fn submit_and_present_window(
         && let handover::SurfaceMode::Rebinding { handover } = std::mem::take(&mut l.native.mode)
     {
         if let Err(error) = handover.commit() {
+            let msg = format!("the window's new swap chain couldn't take over: {error}");
             terminal_commit_error = super::create::handle_rebind_commit_failure(l, handover, host.terminal_loss.is_terminal(), error);
+            rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback, Some(host.native_handle.key()), &msg);
         } else {
             l.native.mode = handover::SurfaceMode::Handed { handover };
         }
