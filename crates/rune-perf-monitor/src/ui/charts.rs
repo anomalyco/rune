@@ -182,13 +182,11 @@ pub struct StageSlice {
     pub ms: f64,
 }
 
-/// Compact stage summary displayed in `BottomTape` and `RightTape`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct TapeStageSummary {
-    pub label: String,
-    pub short_label: &'static str,
-    pub short_pct: String,
-    pub highlight: bool,
+/// Number of horizontal budget dashes emitted for a full histogram of width `w` at pixel size `px`.
+#[inline]
+pub(crate) fn budget_dash_count(w: f32, px: f32) -> usize {
+    let min_dim = px * 0.125;
+    (((w - min_dim).max(0.0) / 7.0).floor() as usize) + 1
 }
 
 /// Auto-expanding Y-axis ceiling shared between histogram/tape charts and axis tick labels.
@@ -554,12 +552,25 @@ fn render_vertical_bars(
             }
         }
 
-        let budget_rect = [0.0, y_budget.min(h - line_h), w, line_h];
-        shape = if fixed_arity {
-            fixed_rect(shape, Some(budget_rect), theme.chart_budget)
-        } else {
-            shape.rect(budget_rect, theme.chart_budget)
+        let y_line = y_budget.min(h - line_h);
+        let push_rect = |s: Shape, rect: Option<[f32; 4]>| match (fixed_arity, rect) {
+            (true, r) => fixed_rect(s, r, theme.chart_budget),
+            (false, Some(r)) => s.rect(r, theme.chart_budget),
+            (false, None) => s,
         };
+        if full {
+            let (dashes, dash_min) = (budget_dash_count(w, px), px * 0.125);
+            for d in 0..dashes {
+                let x = (d as f32) * 7.0;
+                let dw = (w - x).clamp(0.0, 3.0);
+                shape = push_rect(
+                    shape,
+                    (dw > 0.0 && dw >= dash_min).then_some([x, y_line, dw, line_h]),
+                );
+            }
+        } else {
+            shape = push_rect(shape, Some([0.0, y_line, w, line_h]));
+        }
         if let Some(sc) = scratch {
             if sc.pts.len().saturating_sub(run_start) >= 2 {
                 sc.runs.push((run_start, sc.pts.len()));

@@ -684,17 +684,23 @@ fn defensive_math_formatting_ceil_bypass_and_phantom_wake_edge() {
 
 #[test]
 fn responsive_auto_tape_collapse_and_bottom_full_height_cap() {
-    // Unspecified / invalid heights preserve the 224 pt default.
-    for h in [None, Some(0.0), Some(-10.0), Some(f32::NAN), Some(f32::INFINITY)] {
+    // Unspecified / invalid heights preserve the 166 pt default.
+    for h in [
+        None,
+        Some(0.0),
+        Some(-10.0),
+        Some(f32::NAN),
+        Some(f32::INFINITY),
+    ] {
         assert_eq!(bottom_full_height(h), BOTTOM_FULL_HEIGHT);
     }
-    // 48% cap clamped to [156, 224] pt.
+    // 48% cap clamped to [156, 166] pt.
     assert_eq!(bottom_full_height(Some(300.0)), BOTTOM_FULL_MIN_HEIGHT);
     assert_eq!(bottom_full_height(Some(325.0)), 156.0);
     assert_eq!(bottom_full_height(Some(340.0)), 163.0);
-    assert_eq!(bottom_full_height(Some(360.0)), 172.0);
-    assert_eq!(bottom_full_height(Some(466.0)), 223.0);
-    assert_eq!(bottom_full_height(Some(467.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(345.0)), 165.0);
+    assert_eq!(bottom_full_height(Some(346.0)), BOTTOM_FULL_HEIGHT);
+    assert_eq!(bottom_full_height(Some(360.0)), BOTTOM_FULL_HEIGHT);
     assert_eq!(bottom_full_height(Some(680.0)), BOTTOM_FULL_HEIGHT);
 
     // Bottom edge auto-collapses strictly below 340 pt height.
@@ -734,9 +740,24 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     use crate::{HostSpanId, HostSpanTable};
     use rune::{FrameStage, StageBoundary};
 
-    let stage_span = |obs: &PerfObserverHandle, base: Instant, start_us: u64, end_us: u64, st: FrameStage, seq: u64| {
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(start_us), st, StageBoundary::Begin, Some(seq));
-        obs.observe_stage_parts_for_test(base + Duration::from_micros(end_us), st, StageBoundary::End, Some(seq));
+    let stage_span = |obs: &PerfObserverHandle,
+                      base: Instant,
+                      start_us: u64,
+                      end_us: u64,
+                      st: FrameStage,
+                      seq: u64| {
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(start_us),
+            st,
+            StageBoundary::Begin,
+            Some(seq),
+        );
+        obs.observe_stage_parts_for_test(
+            base + Duration::from_micros(end_us),
+            st,
+            StageBoundary::End,
+            Some(seq),
+        );
     };
 
     let origin = launch_origin();
@@ -764,19 +785,47 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
     let f1 = at_ms(origin, 500);
     stage_span(&obs, f1, 0, 1_500, FrameStage::Layout, 1);
     stage_span(&obs, f1, 1_500, 2_000, FrameStage::Paint, 1);
-    obs.observe_encoded_parts_for_test(f1 + Duration::from_micros(2_000), 1, FrameOutcome::Drawn, Some(1.4), Some(0.6), None, None);
+    obs.observe_encoded_parts_for_test(
+        f1 + Duration::from_micros(2_000),
+        1,
+        FrameOutcome::Drawn,
+        Some(1.4),
+        Some(0.6),
+        None,
+        None,
+    );
 
     // Frame 2 (breach, origin + 1_200 ms): Redraw wraps Runtime 1.0 ms (600 us host span) + Text 4.2 ms + Paint 1.8 ms.
     let f2 = at_ms(origin, 1_200);
     obs.observe_stage_parts_for_test(f2, FrameStage::Redraw, StageBoundary::Begin, Some(2));
     obs.observe_stage_parts_for_test(f2, FrameStage::Runtime, StageBoundary::Begin, Some(2));
-    let tok = spans.enter_span_at(span_id, f2 + Duration::from_micros(100)).expect("gate enabled");
+    let tok = spans
+        .enter_span_at(span_id, f2 + Duration::from_micros(100))
+        .expect("gate enabled");
     spans.exit_span_at(tok, f2 + Duration::from_micros(700));
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(1_000), FrameStage::Runtime, StageBoundary::End, Some(2));
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(1_000),
+        FrameStage::Runtime,
+        StageBoundary::End,
+        Some(2),
+    );
     stage_span(&obs, f2, 1_000, 5_200, FrameStage::Text, 2);
     stage_span(&obs, f2, 5_200, 7_000, FrameStage::Paint, 2);
-    obs.observe_stage_parts_for_test(f2 + Duration::from_micros(7_000), FrameStage::Redraw, StageBoundary::End, Some(2));
-    obs.observe_encoded_parts_for_test(f2 + Duration::from_micros(7_000), 2, FrameOutcome::Drawn, Some(5.2), Some(1.8), None, None);
+    obs.observe_stage_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        FrameStage::Redraw,
+        StageBoundary::End,
+        Some(2),
+    );
+    obs.observe_encoded_parts_for_test(
+        f2 + Duration::from_micros(7_000),
+        2,
+        FrameOutcome::Drawn,
+        Some(5.2),
+        Some(1.8),
+        None,
+        None,
+    );
 
     assert!(feed.push_sample(mem_sample(at_ms(origin, 1_500), 128, 64)));
     feed.record_rest_reclaim(at_ms(origin, 2_000), 128 * 1024 * 1024, 120 * 1024 * 1024);
@@ -797,7 +846,10 @@ fn window_snapshot_returns_raw_stage_exclusive_ms_breaches_host_spans_and_launch
         assert_eq!(br.seq, 2);
         assert!((guard.at_ms(br.at) - 1_207.0).abs() < 1e-3);
         let stages = br.stages.expect("breach retains raw StageTimes");
-        assert_eq!(stages.get(FrameStage::Runtime), Duration::from_micros(1_000));
+        assert_eq!(
+            stages.get(FrameStage::Runtime),
+            Duration::from_micros(1_000)
+        );
         assert_eq!(stages.get(FrameStage::Text), Duration::from_micros(4_200));
         assert_eq!(stages.get(FrameStage::Paint), Duration::from_micros(1_800));
         assert_eq!(stages.largest_non_pacing_stage(), Some(FrameStage::Text));

@@ -1,17 +1,13 @@
-//! Compact fast-path strip and accessible tooltips for [`super::PerfPanel`].
+//! Fast-path summary formatters and accessible tooltips for [`super::PerfPanel`].
 //!
-//! Shows `bounded/(bounded+blocked)` for classified `LayoutBoundary` remounts, and separates
+//! Formats `bounded/(bounded+blocked)` for classified `LayoutBoundary` remounts, and separates
 //! non-empty candidate `prefix_hits`/`prefix_fallbacks` from `no_candidate_calls`/`patched_calls`
 //! across the `Renderer::write_instances` call population without emitting percentages on a zero
 //! denominator or fabricating a GPU upload readout on CPU-only windows.
 
 use std::fmt::Write as _;
 
-use rune::{Color, Direction, El, Side, TextStyle, row, text};
-
-use crate::ui::sep_dot;
-use crate::ui::theme::{PerfTheme, typo};
-use crate::{FastPathsReport, RemountFastPathsReport, UploadFastPathsReport};
+use crate::{RemountFastPathsReport, UploadFastPathsReport};
 
 /// A finite `rate` as a percentage clamped to `0..=100`.
 fn pct(rate: Option<f64>) -> Option<f64> {
@@ -129,63 +125,4 @@ pub fn format_upload_fast_path_help(u: &UploadFastPathsReport) -> String {
         ],
     );
     out
-}
-
-/// One `label value` strip cell with its accessible tooltip; the value turns amber when `cold`.
-fn cell(
-    key: String,
-    label: &'static str,
-    (value, cold): (String, bool),
-    help: String,
-    theme: &PerfTheme,
-) -> El {
-    let value_color = if cold { theme.amber } else { theme.text_chrome };
-    row()
-        .key(key)
-        .gap(4.0)
-        .items_center()
-        .shrink_by(0.0)
-        .help(help)
-        .help_side(Side::Top)
-        .child(ltr(label, typo::MICRO, theme.text_faint))
-        .child(ltr(value, typo::META_MED, value_color))
-}
-
-/// No-wrap left-to-right text in `font` and `color`.
-fn ltr(content: impl rune::IntoTextStr, font: TextStyle, color: Color) -> El {
-    text(content)
-        .font(font)
-        .color(color)
-        .nowrap()
-        .dir(Direction::Ltr)
-}
-
-pub(crate) fn render_fast_paths_strip(
-    key_prefix: &str,
-    fp: &FastPathsReport,
-    theme: &PerfTheme,
-) -> El {
-    let rem = format_remount_fast_path(&fp.remount);
-    let rem_help = format_remount_fast_path_help(&fp.remount);
-    let rem_cell = cell([key_prefix, "-fpr"].concat(), "Rem", rem, rem_help, theme);
-    let mut values = row().gap(6.0).items_center().shrink_by(0.0).child(rem_cell);
-    if let Some(u) = &fp.upload {
-        let (up, help) = (format_upload_fast_path(u), format_upload_fast_path_help(u));
-        let up_cell = cell([key_prefix, "-fpu"].concat(), "Up", up, help, theme);
-        values = values
-            .child(sep_dot(&[key_prefix, "-fp1"].concat(), theme))
-            .child(up_cell);
-    }
-
-    row()
-        .key([key_prefix, "-fast-paths"].concat())
-        .w_full()
-        .h(17.0)
-        .items_center()
-        .justify_between()
-        .gap(6.0)
-        .shrink_by(0.0)
-        .clip_soft(0.0)
-        .child(ltr("Paths", typo::MICRO, theme.text_muted))
-        .child(values)
 }

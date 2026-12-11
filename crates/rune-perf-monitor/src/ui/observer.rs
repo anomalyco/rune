@@ -21,9 +21,74 @@ use crate::ui::PerfSpanEntry;
 use crate::ui::ring::{CeilState, LiveRing};
 use crate::ui::snapshot::dur_ms;
 use crate::{
-    FastPathsReport, HostAttribution, HostSpanHandle, HostSpanTable, MonitorConfig, WindowMonitor,
-    WindowSnapshot,
+    FastPathsReport, HostAttribution, HostSpanHandle, HostSpanSummary, HostSpanTable,
+    MonitorConfig, WindowMonitor, WindowSnapshot,
 };
+
+/// Mode-matched host sub-span summaries captured on panel publication and freeze.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct PublishedHostSpans {
+    pub has_table: bool,
+    pub avg_spans: Vec<PerfSpanEntry<'static>>,
+    pub avg_top_system: Option<(&'static str, u32)>,
+    pub spike_spans: Vec<PerfSpanEntry<'static>>,
+    pub spike_top_system: Option<(&'static str, u32)>,
+}
+
+fn pick_spike_host_spans(snap: &WindowSnapshot<'_>) -> Option<HostSpanSummary> {
+    let hp_spans = snap.held_peak_host_spans();
+    let wr_spans = snap.worst_host_spans();
+    match (snap.held_peak(), snap.worst()) {
+        (None, Some(_)) => wr_spans,
+        (Some(_), None) => hp_spans,
+        (Some(a), Some(b)) => {
+            let aw = a.work.unwrap_or_default();
+            let bw = b.work.unwrap_or_default();
+            if bw > aw {
+                wr_spans.or(hp_spans)
+            } else {
+                hp_spans.or(wr_spans)
+            }
+        }
+        (None, None) => hp_spans.or(wr_spans),
+    }
+}
+
+pub(crate) fn extract_published_host_spans(
+    monitor: &WindowMonitor,
+    at: Instant,
+) -> Option<PublishedHostSpans> {
+    let table = monitor.host_span_table();
+    let snap = monitor.snapshot(at);
+    let avg_summary = match snap
+        .last_drawn_host_attribution()
+        .or_else(|| monitor.last_host_attribution())
+    {
+        Some(HostAttribution::Available(sum)) => Some(sum),
+        _ => None,
+    };
+    let spike_summary = pick_spike_host_spans(&snap).or(avg_summary);
+    let has_table = !table.is_empty();
+    if !has_table && avg_summary.is_none() && spike_summary.is_none() {
+        return None;
+    }
+    let to_entries = |sum: Option<HostSpanSummary>| match sum {
+        Some(s) => (
+            PerfSpanEntry::from_host_summary(&s, &table),
+            s.top_system.map(|name| (name, s.top_system_us)),
+        ),
+        None => (Vec::new(), None),
+    };
+    let (avg_spans, avg_top_system) = to_entries(avg_summary);
+    let (spike_spans, spike_top_system) = to_entries(spike_summary);
+    Some(PublishedHostSpans {
+        has_table,
+        avg_spans,
+        avg_top_system,
+        spike_spans,
+        spike_top_system,
+    })
+}
 
 /// Minimum spacing between passive live bar chart (`El::shape_with_rev`) revision bumps during
 /// continuous high-refresh drawing. Set below one 120 Hz refresh period (7 ms vs 8.33 ms) so
@@ -185,10 +250,21 @@ impl WindowMonitorSnapshot<'_> {
         self.snapshot().fast_paths()
     }
 
-    /// Converts the most recently available [`crate::HostSpanSummary`] into [`PerfSpanEntry`] rows
-    /// suitable for [`super::PerfAttribution::spans`].
+    /// Most recently reported display refresh rate (Hz), if known.
+    #[inline]
+    pub fn display_hz(&self) -> Option<f64> {
+        self.core.monitor.display_hz()
+    }
+
+    /// Converts the most recently available `Drawn` [`crate::HostSpanSummary`] into
+    /// [`PerfSpanEntry`] rows suitable for [`super::PerfAttribution::spans`].
     pub fn recent_host_spans(&self) -> Vec<PerfSpanEntry<'static>> {
-        match self.core.monitor.last_host_attribution() {
+        match self
+            .core
+            .monitor
+            .last_drawn_host_attribution()
+            .or_else(|| self.core.monitor.last_host_attribution())
+        {
             Some(HostAttribution::Available(summary)) => {
                 PerfSpanEntry::from_host_summary(&summary, &self.core.monitor.host_span_table())
             }
@@ -291,7 +367,13 @@ impl PerfObserverHandle {
             .map_or_else(|_| HostSpanTable::empty(), |c| c.monitor.host_span_table())
     }
 
-    /// Converts the most recently available [`crate::HostSpanSummary`] into [`PerfSpanEntry`] rows.
+    /// Most recently reported display refresh rate (Hz), if known.
+    pub fn display_hz(&self) -> Option<f64> {
+        self.core.try_borrow().ok()?.monitor.display_hz()
+    }
+
+    /// Converts the most recently available `Drawn` [`crate::HostSpanSummary`] into
+    /// [`PerfSpanEntry`] rows.
     pub fn recent_host_spans(&self) -> Vec<PerfSpanEntry<'static>> {
         self.window_snapshot(launch_origin())
             .map(|g| g.recent_host_spans())
