@@ -69,15 +69,32 @@ pub fn crc32(bytes: &[u8]) -> u32 {
     !crc
 }
 
-/// Normalizes a ZIP entry path to POSIX `/` separators and rejects traversal (`..`) or empty paths.
+/// Normalizes a ZIP entry path to POSIX `/` separators and rejects empty paths, NUL bytes,
+/// leading root separators (`/` or `\`), Windows drive prefixes (`C:\...`, `C:/...`),
+/// and parent-directory traversal (`..`).
 pub fn normalize_zip_path(raw: &str) -> Result<String, CliError> {
-    let replaced = raw.replace('\\', "/");
-    let trimmed = replaced.trim_start_matches('/');
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return Err(CliError::new("ZIP entry path cannot be empty"));
     }
+    if raw.contains('\0') {
+        return Err(error_fmt(format_args!(
+            "ZIP entry path contains forbidden NUL byte: {raw:?}"
+        )));
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(error_fmt(format_args!(
+            "ZIP entry path must be relative (cannot start with root separator): {raw}"
+        )));
+    }
+    if has_windows_drive_prefix(raw) {
+        return Err(error_fmt(format_args!(
+            "ZIP entry path cannot contain a Windows drive prefix: {raw}"
+        )));
+    }
+
+    let replaced = raw.replace('\\', "/");
     let mut parts = Vec::new();
-    for seg in trimmed.split('/') {
+    for seg in replaced.split('/') {
         if seg.is_empty() || seg == "." {
             continue;
         }
@@ -86,12 +103,22 @@ pub fn normalize_zip_path(raw: &str) -> Result<String, CliError> {
                 "ZIP entry path contains forbidden `..` segment: {raw}"
             )));
         }
+        if parts.is_empty() && has_windows_drive_prefix(seg) {
+            return Err(error_fmt(format_args!(
+                "ZIP entry path cannot contain a Windows drive prefix: {raw}"
+            )));
+        }
         parts.push(seg);
     }
     if parts.is_empty() {
         return Err(error_fmt(format_args!("invalid ZIP entry path: {raw}")));
     }
     Ok(parts.join("/"))
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
 /// Creates a brand-new ZIP/JAR containing only `STORED` entries.
@@ -363,6 +390,7 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
     }
 
     let mut entries = Vec::with_capacity(usize::from(total_entries));
+    let mut seen_names = BTreeSet::new();
     let mut pos = cd_offset;
     for _ in 0..total_entries {
         if pos + 46 > cd_end {
@@ -396,8 +424,14 @@ fn parse_zip_archive(bytes: &[u8]) -> Result<Vec<ParsedZipEntry<'_>>, CliError> 
             return Err(CliError::new("truncated ZIP central directory variable fields"));
         }
 
-        let name = String::from_utf8(bytes[name_start..name_end].to_vec())
+        let raw_name = String::from_utf8(bytes[name_start..name_end].to_vec())
             .map_err(|_| CliError::new("non-UTF-8 entry name in base APK ZIP"))?;
+        let name = normalize_zip_path(&raw_name)?;
+        if !seen_names.insert(name.clone()) {
+            return Err(error_fmt(format_args!(
+                "duplicate ZIP entry path in archive: {name}"
+            )));
+        }
         let cd_extra = &bytes[name_end..extra_end];
         let comment = &bytes[extra_end..comment_end];
         pos = comment_end;

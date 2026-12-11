@@ -59,7 +59,7 @@ pub struct AndroidToolchain {
     pub llvm_nm: PathBuf,
     pub llvm_readelf: PathBuf,
     pub kotlinc: PathBuf,
-    pub kotlin_stdlib_jar: Option<PathBuf>,
+    pub kotlin_stdlib_jar: PathBuf,
     pub javac: Option<PathBuf>,
     pub keytool: Option<PathBuf>,
 }
@@ -197,7 +197,12 @@ pub fn discover_toolchain(
         .or_else(|| find_tool_in_dirs(&env.path_dirs, &adb_candidates));
 
     let kotlinc = resolve_kotlinc(host, env)?;
-    let kotlin_stdlib_jar = resolve_kotlin_stdlib(&kotlinc, env);
+    let kotlin_stdlib_jar = resolve_kotlin_stdlib(&kotlinc, env).ok_or_else(|| {
+        error_fmt(format_args!(
+            "`kotlin-stdlib.jar` not found for `kotlinc` at {} (checked `KOTLIN_HOME/lib/kotlin-stdlib.jar`, `KOTLIN_HOME/libexec/lib/kotlin-stdlib.jar`, and relative to `kotlinc`); set `KOTLIN_HOME` or install a complete Kotlin compiler distribution",
+            kotlinc.display()
+        ))
+    })?;
 
     let javac = resolve_jdk_tool(host, "javac", env);
     let keytool = resolve_jdk_tool(host, "keytool", env);

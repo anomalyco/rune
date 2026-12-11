@@ -294,6 +294,7 @@ fn execute_build(
     let link_args = build_aapt2_link_args(
         &toolchain.android_jar,
         &config.android_manifest,
+        min_sdk,
         compiled_res_zip.as_deref(),
         compiled_res_zip.as_ref().map(|_| gen_dir.as_path()),
         &base_apk_path,
@@ -333,7 +334,7 @@ fn execute_build(
             toolchain.host,
             &toolchain.android_jar,
             &classes_dir,
-            toolchain.kotlin_stdlib_jar.as_deref(),
+            Some(toolchain.kotlin_stdlib_jar.as_path()),
             &classes_dir,
             &java_files,
         );
@@ -346,7 +347,7 @@ fn execute_build(
         min_sdk,
         &dex_dir,
         &classes_jar,
-        toolchain.kotlin_stdlib_jar.as_deref(),
+        &toolchain.kotlin_stdlib_jar,
     );
     run_checked_command(&toolchain.d8, &d8_args, &[], "d8")?;
 

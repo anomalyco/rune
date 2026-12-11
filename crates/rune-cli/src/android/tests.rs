@@ -212,6 +212,75 @@ key_alias = "toml-alias"
 }
 
 #[test]
+fn virtual_workspace_resolves_member_package_with_p_flag() {
+    let tmp = TempDir::new("virtual-ws");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nresolver = \"3\"\nmembers = [\"apps/*\"]\n",
+    )
+    .unwrap();
+
+    let mobile = root.join("apps/mobile");
+    let desktop = root.join("apps/desktop");
+    fs::create_dir_all(mobile.join("res")).unwrap();
+    fs::create_dir_all(&desktop).unwrap();
+    fs::write(
+        mobile.join("Cargo.toml"),
+        r#"[package]
+name = "ordo-mobile"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.rune.android]
+abis = ["arm64-v8a"]
+min_sdk = 29
+"#,
+    )
+    .unwrap();
+    fs::write(
+        desktop.join("Cargo.toml"),
+        "[package]\nname = \"ordo-desktop\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let args = AndroidBuildArgs {
+        package: Some("ordo-mobile".to_string()),
+        ..AndroidBuildArgs::default()
+    };
+    let cfg = resolve_android_config_with_env(&args, root, &SigningEnv::default()).unwrap();
+    assert_eq!(cfg.package, "ordo-mobile");
+    assert_eq!(cfg.abis, vec![AndroidAbi::Arm64V8a]);
+    assert_eq!(cfg.min_sdk, Some(29));
+    assert!(cfg.manifest_path.ends_with(Path::new("apps/mobile/Cargo.toml")));
+    assert_eq!(cfg.res_dir, Some(cfg.crate_dir.join("res")));
+
+    // Omitting -p in a multi-member virtual workspace fails with an actionable member list.
+    let ambig = resolve_android_config_with_env(
+        &AndroidBuildArgs::default(),
+        root,
+        &SigningEnv::default(),
+    )
+    .unwrap_err();
+    assert!(ambig.message.contains("virtual workspace"));
+    assert!(ambig.message.contains("ordo-mobile"));
+    assert!(ambig.message.contains("ordo-desktop"));
+
+    // Unknown -p reports available members.
+    let unknown = resolve_android_config_with_env(
+        &AndroidBuildArgs {
+            package: Some("missing-pkg".to_string()),
+            ..AndroidBuildArgs::default()
+        },
+        root,
+        &SigningEnv::default(),
+    )
+    .unwrap_err();
+    assert!(unknown.message.contains("missing-pkg"));
+    assert!(unknown.message.contains("ordo-mobile"));
+}
+
+#[test]
 fn signing_resolution_handles_debug_release_and_missing_credentials() {
     let debug_ks = PathBuf::from("/tmp/debug.keystore");
     let debug = RawSigningInputs::default().resolve(debug_ks.clone()).unwrap();
@@ -392,7 +461,7 @@ fn toolchain_discovery_works_across_windows_macos_and_linux_hosts() {
         let tc = discover_toolchain(host, None, None, None, &env).unwrap();
         assert_eq!(tc.platform_api, 35);
         assert_eq!(tc.build_tools_version, "35.0.0");
-        assert!(tc.kotlin_stdlib_jar.is_some(), "missing stdlib for {host:?}");
+        assert!(tc.kotlin_stdlib_jar.is_file(), "missing stdlib for {host:?}");
         assert!(tc.adb.is_some());
         assert!(tc.javac.is_some());
         assert!(tc.keytool.is_some());
@@ -447,6 +516,30 @@ fn toolchain_discovery_works_across_windows_macos_and_linux_hosts() {
         resolve_kotlin_stdlib(&kotlinc, &ToolEnv::default()),
         Some(stdlib)
     );
+
+    // Missing kotlin-stdlib.jar must fail fast during toolchain discovery.
+    let missing_stdlib_tmp = TempDir::new("missing-stdlib");
+    let (sdk, _ndk, jdk, kotlin) = build_mock_sdk(missing_stdlib_tmp.path(), HostOs::Linux);
+    fs::remove_file(kotlin.join("lib/kotlin-stdlib.jar")).unwrap();
+    let missing_err = discover_toolchain(
+        HostOs::Linux,
+        None,
+        None,
+        None,
+        &ToolEnv {
+            android_home: Some(sdk),
+            java_home: Some(jdk),
+            kotlin_home: Some(kotlin),
+            ..ToolEnv::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        missing_err.message.contains("kotlin-stdlib.jar"),
+        "expected kotlin-stdlib.jar diagnostic, got: {}",
+        missing_err.message
+    );
+    assert!(missing_err.message.contains("KOTLIN_HOME"));
 }
 
 #[test]
@@ -542,10 +635,13 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
     let link = build_aapt2_link_args(
         Path::new("android.jar"),
         Path::new("AndroidManifest.xml"),
+        28,
         Some(Path::new("compiled.zip")),
         Some(Path::new("gen")),
         Path::new("base.apk"),
     );
+    assert!(link.contains(&OsString::from("--min-sdk-version")));
+    assert!(link.contains(&OsString::from("28")));
     assert!(link.contains(&OsString::from("--auto-add-overlay")));
     assert!(link.contains(&OsString::from("--java")));
 
@@ -582,7 +678,7 @@ fn abi_matrix_and_command_builders_cover_universal_split_and_cross_platform_cp()
         28,
         Path::new("dex"),
         Path::new("classes.jar"),
-        Some(Path::new("kotlin-stdlib.jar")),
+        Path::new("kotlin-stdlib.jar"),
     );
     assert!(d8_args.contains(&OsString::from("28")));
     assert!(d8_args.contains(&OsString::from("kotlin-stdlib.jar")));

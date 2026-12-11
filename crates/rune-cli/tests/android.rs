@@ -209,6 +209,117 @@ fn pure_rust_apk_zip_preserves_base_entries_and_appends_uncompressed_multi_abi_l
     }
 
     assert!(read_zip_entries(b"not a zip").is_err());
+
+    // Path traversal, root prefixes, Windows drive prefixes, and NUL bytes must be rejected.
+    for bad_path in [
+        "",
+        "../escape.so",
+        "lib/../escape.so",
+        "/etc/passwd",
+        r"\windows\system32\cmd.exe",
+        r"C:\Windows\win.ini",
+        "C:/Windows/win.ini",
+        "./C:/Windows/win.ini",
+        "classes\0.dex",
+    ] {
+        assert!(
+            normalize_zip_path(bad_path).is_err(),
+            "expected bad ZIP path to be rejected: {bad_path:?}"
+        );
+    }
+
+    // Duplicate normalized paths in extra entries are rejected.
+    let dup_extra = merge_apk_zip(
+        &base,
+        &[
+            StoredEntry {
+                name: "lib/arm64-v8a/libordo.so".to_string(),
+                data: b"a",
+            },
+            StoredEntry {
+                name: r"lib\arm64-v8a\libordo.so".to_string(),
+                data: b"b",
+            },
+        ],
+    );
+    assert!(dup_extra.is_err());
+
+    // Malicious and duplicate entries inside an untrusted base APK must be rejected.
+    for bad_base_entry in ["../evil.so", r"C:\Windows\win.ini", "C:/evil.so", "/etc/passwd"] {
+        let malicious_base = build_raw_zip(&[(bad_base_entry, b"payload")]);
+        assert!(
+            read_zip_entries(&malicious_base).is_err(),
+            "read_zip_entries must reject malicious base entry {bad_base_entry:?}"
+        );
+        assert!(
+            merge_apk_zip(&malicious_base, &[]).is_err(),
+            "merge_apk_zip must reject malicious base entry {bad_base_entry:?}"
+        );
+    }
+
+    let dup_base = build_raw_zip(&[("classes.dex", b"one"), ("./classes.dex", b"two")]);
+    assert!(read_zip_entries(&dup_base).is_err());
+    assert!(merge_apk_zip(&dup_base, &[]).is_err());
+}
+
+/// Builds a minimal raw STORED ZIP archive without normalizing entry names (for negative testing).
+fn build_raw_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data) in entries {
+        let offset = out.len() as u32;
+        let name_bytes = name.as_bytes();
+        let size = data.len() as u32;
+        let checksum = crc32(data);
+
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0x0021u16.to_le_bytes());
+        out.extend_from_slice(&checksum.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0x0021u16.to_le_bytes());
+        cd.extend_from_slice(&checksum.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name_bytes);
+    }
+
+    let cd_offset = out.len() as u32;
+    let cd_size = cd.len() as u32;
+    let count = entries.len() as u16;
+    out.extend_from_slice(&cd);
+
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
 }
 
 #[test]

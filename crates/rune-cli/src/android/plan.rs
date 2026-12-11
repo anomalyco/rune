@@ -144,10 +144,12 @@ pub fn build_aapt2_compile_args(res_dir: &Path, compiled_zip: &Path) -> Vec<OsSt
     ]
 }
 
-/// Constructs `aapt2 link` arguments, including optional compiled resources and `R.java` generation.
+/// Constructs `aapt2 link` arguments, including `--min-sdk-version`, optional compiled resources,
+/// and `R.java` generation.
 pub fn build_aapt2_link_args(
     android_jar: &Path,
     manifest: &Path,
+    min_sdk: u32,
     compiled_res_zip: Option<&Path>,
     java_gen_dir: Option<&Path>,
     base_apk: &Path,
@@ -158,6 +160,8 @@ pub fn build_aapt2_link_args(
         android_jar.as_os_str().to_os_string(),
         OsString::from("--manifest"),
         manifest.as_os_str().to_os_string(),
+        OsString::from("--min-sdk-version"),
+        OsString::from(min_sdk.to_string()),
     ];
     if let Some(res_zip) = compiled_res_zip {
         args.push(OsString::from("--auto-add-overlay"));
@@ -232,15 +236,15 @@ pub fn build_javac_args(
     args
 }
 
-/// Constructs `d8` arguments to convert JVM bytecode into DEX files.
+/// Constructs `d8` arguments to convert JVM bytecode and `kotlin-stdlib.jar` into DEX files.
 pub fn build_d8_args(
     android_jar: &Path,
     min_sdk: u32,
     dex_dir: &Path,
     classes_jar: &Path,
-    kotlin_stdlib: Option<&Path>,
+    kotlin_stdlib: &Path,
 ) -> Vec<OsString> {
-    let mut args = vec![
+    vec![
         OsString::from("--lib"),
         android_jar.as_os_str().to_os_string(),
         OsString::from("--min-api"),
@@ -248,11 +252,8 @@ pub fn build_d8_args(
         OsString::from("--output"),
         dex_dir.as_os_str().to_os_string(),
         classes_jar.as_os_str().to_os_string(),
-    ];
-    if let Some(stdlib) = kotlin_stdlib {
-        args.push(stdlib.as_os_str().to_os_string());
-    }
-    args
+        kotlin_stdlib.as_os_str().to_os_string(),
+    ]
 }
 
 /// Constructs `adb [-s <serial>] install -r <apk>` arguments.
