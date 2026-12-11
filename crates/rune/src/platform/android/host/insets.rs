@@ -13,8 +13,18 @@ use crate::platform::android::machine::{Event, ImeAnimationEvent};
 use super::emit::dispatch;
 
 /// Returns the `RegisterNatives` entries on `dev.rune.RuneView` for IME inset animations.
-pub(super) fn native_methods() -> [JNINativeMethod; 3] {
+pub(super) fn native_methods() -> [JNINativeMethod; 5] {
     [
+        jni_method(
+            c"nativeImeAnimationPrepare",
+            c"()V",
+            native_ime_animation_prepare as *const () as *mut c_void,
+        ),
+        jni_method(
+            c"nativeImeAnimationCancelPrepare",
+            c"()V",
+            native_ime_animation_cancel_prepare as *const () as *mut c_void,
+        ),
         jni_method(
             c"nativeImeAnimationStart",
             c"()V",
@@ -31,6 +41,28 @@ pub(super) fn native_methods() -> [JNINativeMethod; 3] {
             native_ime_animation_end as *const () as *mut c_void,
         ),
     ]
+}
+
+unsafe extern "system" fn native_ime_animation_prepare(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        dispatch(
+            env,
+            this,
+            Event::ImeInsetAnimation(ImeAnimationEvent::Prepare),
+            ptr::null_mut(),
+        );
+    })
+}
+
+unsafe extern "system" fn native_ime_animation_cancel_prepare(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || {
+        dispatch(
+            env,
+            this,
+            Event::ImeInsetAnimation(ImeAnimationEvent::CancelPrepare),
+            ptr::null_mut(),
+        );
+    })
 }
 
 unsafe extern "system" fn native_ime_animation_start(env: *mut JNIEnv, this: jobject) {
