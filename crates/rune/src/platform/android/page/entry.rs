@@ -107,7 +107,6 @@ impl PageEntry {
         let on_close_request = app.on_close_request;
         let on_close = app.on_close;
         let on_quit = app.on_quit;
-        let on_quit_cleanup = app.on_quit_cleanup;
         let on_rest = app.on_rest;
         let on_memory_warning = app.on_memory_warning;
         let on_share = app.on_share.take();
@@ -153,7 +152,6 @@ impl PageEntry {
             on_close_request,
             on_close,
             on_quit,
-            on_quit_cleanup,
             on_rest,
             on_memory_warning,
             on_share,
@@ -230,7 +228,6 @@ impl PageEntry {
             on_close_request,
             on_close,
             on_quit: None,
-            on_quit_cleanup: None,
             on_rest: None,
             on_memory_warning: None,
             on_share: None,
@@ -310,7 +307,6 @@ pub(super) struct TypedPage<S: 'static> {
     pub(super) on_close_request: Option<fn(&mut S, &mut Tx) -> CloseResponse>,
     pub(super) on_close: Option<fn(&mut S, &mut Tx)>,
     pub(super) on_quit: Option<fn(&mut S, &mut Tx)>,
-    pub(super) on_quit_cleanup: Option<crate::app::QuitCleanupHook<S>>,
     pub(super) on_rest: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_memory_warning: Option<fn(&mut S, &mut Tx) -> bool>,
     pub(super) on_share: Option<crate::share::incoming::OnShare<S>>,

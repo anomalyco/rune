@@ -567,13 +567,14 @@ pub(super) fn dispatch_with_target(
                         }
                     } else {
                         let inspect_woke = super::inspect::pump_host(env, host);
+                        let ime_editor = host.state.ime_editor;
                         let follow = machine::step(
                             &mut host.state,
                             Event::FrameDone {
                                 drew: false,
                                 animating: pre_draw_changed || inspect_woke,
                                 wake_after_secs: None,
-                                editor: host.state.ime_editor,
+                                editor: ime_editor,
                                 ime_restart: false,
                                 field_tap: false,
                             },

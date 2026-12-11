@@ -81,8 +81,6 @@ pub(super) trait AndroidPage {
     fn run_on_close_request(&mut self, env: StackEnv, wake: &Waker) -> Option<CloseResponse>;
     fn run_on_close(&mut self, env: StackEnv, wake: &Waker);
     fn run_on_quit(&mut self, env: StackEnv, wake: &Waker);
-    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration>;
-    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup, env: StackEnv, wake: &Waker);
     fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome;
     fn apply_saved_state(&mut self, bytes: &[u8]) -> bool;
     fn deliver_initial_saved_state(&mut self) -> bool;
@@ -350,10 +348,6 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
     }
 
     fn run_on_quit(&mut self, env: StackEnv, wake: &Waker) { self.run_on_quit_inner(env, wake); }
-    fn quit_cleanup_timeout(&self) -> Option<std::time::Duration> { self.quit_cleanup_timeout_inner() }
-    fn run_on_quit_cleanup(&mut self, cleanup: crate::QuitCleanup, env: StackEnv, wake: &Waker) {
-        self.run_on_quit_cleanup_inner(cleanup, env, wake);
-    }
 
     fn save_state(&mut self) -> crate::app::saved_state::SaveOutcome { self.save_state_inner() }
     fn apply_saved_state(&mut self, bytes: &[u8]) -> bool { self.apply_saved_state_inner(bytes) }
