@@ -745,14 +745,16 @@ impl Menu {
         let return_to = self.focus_return.take().unwrap_or(anchor_key);
         let wheel_outside = self.modal_wheel_outside;
         let boundary = self.boundary.take();
-        let surface = self.surface(k, &tree, &mut subs).focus_return(return_to);
+        let surface = self.surface(k, &tree, &mut subs).focus_return(return_to.as_str());
         push_anchored_modal(k, layer, dismiss, surface, &key, placement, gutter, wheel_outside);
         if let Some(boundary) = boundary
             && let Some(surface) = layer.pop()
         {
             layer.push(surface.anchored_in(boundary));
         }
-        layer.extend(subs);
+        // Sibling submenu surfaces inherit the same focus_return so closing the menu while a
+        // submenu item holds focus still restores the configured target.
+        layer.extend(subs.into_iter().map(|sub| sub.focus_return(return_to.as_str())));
     }
 
     pub fn build(mut self, k: &Kit, layer: &mut Vec<El>) -> El {

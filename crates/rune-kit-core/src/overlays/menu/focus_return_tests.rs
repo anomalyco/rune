@@ -3,7 +3,7 @@
 
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, TextEdit, TextStyle, col, el, row, text_input};
 
-use crate::{Button, Kit, Menu, MenuItem, Menubar, MenubarMenu, root};
+use crate::{Button, Kit, Menu, MenuEntry, MenuItem, Menubar, MenubarMenu, root};
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
@@ -34,6 +34,7 @@ fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
 #[derive(Default)]
 struct MenuFocusApp {
     open: bool,
+    sub_open: bool,
     return_to: Option<String>,
     picked: Vec<String>,
     editor: TextEdit,
@@ -46,6 +47,12 @@ fn menu_focus_view(s: &MenuFocusApp, _: &mut Cx<MenuFocusApp>) -> El {
         .on_press(|s: &mut MenuFocusApp| s.open = !s.open)
         .build(&k)
         .key("actions-btn");
+    let sub = vec![MenuEntry::item(
+        MenuItem::new("Export PDF").key("export-pdf").on_select(|s: &mut MenuFocusApp| {
+            s.picked.push("pdf".into());
+            s.open = false;
+        }),
+    )];
     let mut menu = Menu::new("actions")
         .trigger(trigger_btn)
         .open(s.open)
@@ -57,7 +64,13 @@ fn menu_focus_view(s: &MenuFocusApp, _: &mut Cx<MenuFocusApp>) -> El {
         .item(MenuItem::new("Paste").key("paste").on_select(|s: &mut MenuFocusApp| {
             s.picked.push("paste".into());
             s.open = false;
-        }));
+        }))
+        .item(
+            MenuItem::new("Export")
+                .key("export")
+                .submenu(sub, s.sub_open)
+                .on_submenu(|s: &mut MenuFocusApp, open| s.sub_open = open),
+        );
     if let Some(target) = &s.return_to {
         menu = menu.focus_return(target.as_str());
     }
@@ -128,6 +141,86 @@ fn menu_focus_return_restores_explicit_target_and_falls_back_when_blank() {
     press_key(&mut rt, Key::Escape);
     assert!(!rt.state.open);
     assert_eq!(focused_key(&rt).as_deref(), Some("actions-btn"));
+}
+
+#[test]
+fn menu_focus_return_restores_configured_target_when_closing_from_submenu() {
+    let mut rt = Runtime::new(
+        MenuFocusApp { return_to: Some("editor".into()), ..MenuFocusApp::default() },
+        menu_focus_view,
+        (640.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.set_full_keyboard_access(true);
+    settle(&mut rt);
+
+    // Open via keyboard from `actions-btn` (distinct from configured `editor` target), move into
+    // the sibling submenu surface, and activate `export-pdf` via Enter.
+    rt.update(|_, tx| tx.focus("actions-btn", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    assert!(rt.state.open);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Down);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export"));
+    press_key(&mut rt, Key::Right);
+    assert!(rt.state.sub_open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export-pdf"));
+    press_key(&mut rt, Key::Enter);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open);
+    assert_eq!(rt.state.picked, ["pdf"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+    assert!(rt.state.editor.focused);
+
+    // Clicking the focused submenu item also returns focus to `editor`.
+    rt.update(|_, tx| tx.focus("actions-btn", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export-pdf"));
+    click_key(&mut rt, "export-pdf");
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open);
+    assert_eq!(rt.state.picked, ["pdf", "pdf"]);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+    assert!(rt.state.editor.focused);
+
+    // Outside click on scrim while a submenu item is focused closes menu + submenu and restores `editor`.
+    rt.update(|_, tx| tx.focus("actions-btn", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export-pdf"));
+    rt.pointer_down(580.0, 350.0);
+    rt.pointer_up(580.0, 350.0);
+    settle(&mut rt);
+    assert!(!rt.state.open);
+    assert!(!rt.state.sub_open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+    assert!(rt.state.editor.focused);
+
+    // Escape inside the controlled submenu still returns focus to `export`; a second Escape closes
+    // the menu and restores `editor`.
+    rt.update(|_, tx| tx.focus("actions-btn", true));
+    settle(&mut rt);
+    press_key(&mut rt, Key::Enter);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Down);
+    press_key(&mut rt, Key::Right);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export-pdf"));
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.open);
+    assert!(!rt.state.sub_open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("export"));
+    press_key(&mut rt, Key::Escape);
+    assert!(!rt.state.open);
+    assert_eq!(focused_key(&rt).as_deref(), Some("editor"));
+    assert!(rt.state.editor.focused);
 }
 
 #[derive(Default)]
