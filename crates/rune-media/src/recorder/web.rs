@@ -116,6 +116,7 @@ mod dom {
     /// delivers the finalized `blob:` URL to [`Shared`].
     fn complete_pending_stop(inner: &Rc<RefCell<WebSessionInner>>, timed_out: bool) {
         let outcome = inner.try_borrow_mut().ok().map(|mut g| {
+            let g = &mut *g;
             let disposition = g.stop_disposition.take();
             let duration = g.current_elapsed();
             let has_receiver = match &disposition {
@@ -497,6 +498,7 @@ mod dom {
                         format!("browser MediaRecorder error: {msg}")
                     };
                     let outcome = inner.try_borrow_mut().ok().map(|mut g| {
+                        let g = &mut *g;
                         let disposition = g.stop_disposition.take();
                         let was_cancelled = g.cancelled;
                         let duration = g.current_elapsed();
@@ -561,10 +563,10 @@ mod dom {
                     let (in_flight, retired) = begin_graceful_stop(&inner, disposition);
                     retire_later(retired);
                     if !in_flight {
-                        let url = inner
-                            .try_borrow_mut()
-                            .ok()
-                            .and_then(|mut g| assemble_blob_url(&mut g.chunks, &g.mime).ok());
+                        let url = inner.try_borrow_mut().ok().and_then(|mut g| {
+                            let g = &mut *g;
+                            assemble_blob_url(&mut g.chunks, &g.mime).ok()
+                        });
                         if let Some(shared) = weak_end.upgrade() {
                             shared.interrupted_with_path(
                                 attempt,
@@ -694,6 +696,7 @@ mod dom {
         // Recorder was already inactive (or `stop()` threw): assemble buffered chunks now.
         let _ = session.0.take();
         let mut guard = inner.borrow_mut();
+        let guard = &mut *guard;
         let duration = guard.current_elapsed();
         let result = assemble_blob_url(&mut guard.chunks, &guard.mime)
             .map(|url| StoppedDevice { duration, path: Some(url) });
