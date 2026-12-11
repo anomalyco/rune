@@ -15,9 +15,11 @@ pub(super) fn loop_step(
     rt: &mut RuntimeCore,
     at: Instant,
 ) -> Result<(Vec<u32>, f64), &'static str> {
-    let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
     let dt = at.saturating_duration_since(clock.last()).as_secs_f64();
-    let patched = rt.loop_step(dt)?;
+    let patched = {
+        let _paint = crate::frame::profile::Scope::new(crate::frame::profile::Phase::Paint);
+        rt.loop_step(dt)?
+    };
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok((patched, dt))

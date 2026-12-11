@@ -65,6 +65,7 @@ fn hash_memory_samples(samples: &[MemoryPoint]) -> u64 {
 struct MemoryColKey<'a> {
     theme: PerfTheme,
     layout: PerfLayout,
+    observer_id: usize,
     col_w_bits: u32,
     spark_h_bits: u32,
     trailing_reserve_bits: u32,
@@ -219,9 +220,11 @@ pub(crate) fn render_memory_section<S: 'static>(
         .map(f64_canon_bits);
     let slope_key = format_1_key(slope_mb);
 
+    let observer_id = ctx.observer.identity();
     let mem_ver = MemoryColKey {
         theme: *theme,
         layout,
+        observer_id,
         col_w_bits: f32_canon_bits(col_w),
         spark_h_bits: f32_canon_bits(exact_spark_h),
         trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),
@@ -341,6 +344,7 @@ pub(crate) fn render_memory_section<S: 'static>(
             let heap_u64 = pm.heap_bytes.and_then(|b| u64::try_from(b).ok());
             let trimmed = is_heap_exceeding_primary(&pm);
             let spark_ver = (
+                observer_id,
                 static_samples_digest,
                 p.revision,
                 p.samples.len(),

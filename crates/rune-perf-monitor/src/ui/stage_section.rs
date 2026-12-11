@@ -161,11 +161,17 @@ pub(crate) fn format_top_span_label(
     name.to_owned()
 }
 
+#[inline]
+fn cache_key(c: CacheCounts) -> ((u64, bool), u64, u64) {
+    (format_cache_pct_key(c), c.hits, c.misses)
+}
+
 #[derive(Hash)]
 struct StageColKey {
     theme: PerfTheme,
     layout: PerfLayout,
     mode: StageMode,
+    action_sink_id: usize,
     col_w_bits: u32,
     body_h_bits: u32,
     trailing_reserve_bits: u32,
@@ -201,25 +207,14 @@ pub(crate) fn render_stage_section<S: 'static>(
     let track_w = (inner_w - LABEL_COL_W - MS_COL_W - ROW_GAP_X * 2.0).max(40.0);
     let wf_digest = hash_waterfall(&wf);
     let spans_digest = hash_spans(ctx.resolved_spans);
-    let memo_cache = (
-        format_cache_pct_key(w.caches.memo),
-        w.caches.memo.hits,
-        w.caches.memo.misses,
-    );
-    let paint_cache = (
-        format_cache_pct_key(w.caches.paint),
-        w.caches.paint.hits,
-        w.caches.paint.misses,
-    );
-    let app_cache = (
-        format_cache_pct_key(w.caches.app),
-        w.caches.app.hits,
-        w.caches.app.misses,
-    );
+    let memo_cache = cache_key(w.caches.memo);
+    let paint_cache = cache_key(w.caches.paint);
+    let app_cache = cache_key(w.caches.app);
     let stages_ver = StageColKey {
         theme: *theme,
         layout,
         mode,
+        action_sink_id: ctx.on_action.identity(),
         col_w_bits: f32_canon_bits(col_w),
         body_h_bits: f32_canon_bits(avail_body_h),
         trailing_reserve_bits: f32_canon_bits(trailing_reserve.max(0.0)),

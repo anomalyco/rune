@@ -18,8 +18,8 @@ use super::waterfall::{
 };
 use super::*;
 use crate::{
-    Activity, CacheCounts, Capture, HostSpanId, HostSpanTable, MemorySample, MonitorConfig,
-    Readiness, Usage,
+    Activity, CacheCounts, Capture, Control, HostSpanId, HostSpanTable, MemorySample,
+    MonitorConfig, Readiness, Usage,
 };
 
 fn at_ms(base: Instant, ms: u64) -> Instant {
@@ -1109,13 +1109,32 @@ fn bottom_full_win_rev_only_update_hits_memory_memo_and_invalidates_on_col3_inpu
         "theme change must invalidate Col 3"
     );
 
+    // 4b. Switching live PerfPanelState (new observer_id with matching proc_rev/samples) invalidates Col 3.
+    let mut panel2 = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel2.show(&mut feed, base, 0.0);
+    assert_eq!(
+        panel2.snapshot().unwrap().process.revision,
+        rt.state.panel.snapshot().unwrap().process.revision
+    );
+    let mut prev_panel = std::mem::replace(&mut rt.state.panel, panel2);
+    prev_panel.close();
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        super::memory_section::memory_col_builds(),
+        b1 + 4,
+        "switching live PerfPanelState observer must invalidate Col 3"
+    );
+
     // 5. layout change (BottomFull -> RightFull) invalidates Col 3 immediately.
     rt.state.panel.set_layout(PerfLayout::RightFull);
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(
         super::memory_section::memory_col_builds(),
-        b1 + 4,
+        b1 + 5,
         "layout change must invalidate Col 3"
     );
     let elems_rf = rt.elements();
@@ -1147,5 +1166,104 @@ fn bottom_full_win_rev_only_update_hits_memory_memo_and_invalidates_on_col3_inpu
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert!(rt.stale_memo_reuses().is_empty());
+    rt.state.panel.close();
+}
+
+#[test]
+fn memoized_buttons_invoke_updated_on_action_callback_on_memo_hit() {
+    struct CallbackHarness {
+        panel: PerfPanelState,
+        use_second_cb: bool,
+        first_hits: Vec<PerfAction>,
+        second_hits: Vec<PerfAction>,
+    }
+
+    let base = launch_origin();
+    let mut feed = PerfProcessFeed::manual().with_origin(base);
+    assert!(feed.push_sample(mem_sample(base, 140, 64)));
+    let mut panel = PerfPanelState::default()
+        .with_origin(base)
+        .with_layout(PerfLayout::BottomFull);
+    let _out = panel.show(&mut feed, base, 0.0);
+    push_drawn_with_stage(&panel, at_ms(base, 100), 1, FrameStage::Paint, 3.0);
+    let out1 = panel.poll_with_clock(&mut feed, at_ms(base, 300), 0.3, true);
+    assert!(out1.changed);
+
+    let mut rt = Runtime::new(
+        CallbackHarness {
+            panel,
+            use_second_cb: false,
+            first_hits: Vec::new(),
+            second_hits: Vec::new(),
+        },
+        |h: &CallbackHarness, cx: &mut Cx<CallbackHarness>| {
+            let panel = PerfPanel::new(&h.panel).display_hz(165.0);
+            let child = if h.use_second_cb {
+                panel.view(cx, |s: &mut CallbackHarness, act, _| {
+                    s.second_hits.push(act);
+                })
+            } else {
+                panel.view(cx, |s: &mut CallbackHarness, act, _| {
+                    s.first_hits.push(act);
+                })
+            };
+            col().w_full().h_full().child(child)
+        },
+        (1_280.0, 680.0),
+        Env::new(true, 1.0),
+    );
+    rt.verify_memos(rune::memo::MemoVerifyMode::STRICT);
+    rt.frame(0.0);
+    let elems_before = rt.elements();
+    let frame_memo = elem_by_key(&elems_before, "bf-frame").memo.clone();
+    let stages_memo = elem_by_key(&elems_before, "bf-stages").memo.clone();
+    let dock_memo = elem_by_key(&elems_before, "perf-bottom-controls")
+        .memo
+        .clone();
+
+    let (x, y) = rt.find("ctl-copy").expect("ctl-copy button");
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.first_hits, vec![PerfAction::CopySummary]);
+    assert!(rt.state.second_hits.is_empty());
+
+    // Replace ONLY `on_action` while all displayed values hold steady: memos must hit and buttons
+    // across Frame, Stages, and the pinned dock must invoke the newly installed callback.
+    rt.state.first_hits.clear();
+    rt.state.use_second_cb = true;
+    rt.invalidate();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.stale_memo_reuses().is_empty());
+    let elems_after = rt.elements();
+    assert_eq!(elem_by_key(&elems_after, "bf-frame").memo, frame_memo);
+    assert_eq!(elem_by_key(&elems_after, "bf-stages").memo, stages_memo);
+    assert_eq!(
+        elem_by_key(&elems_after, "perf-bottom-controls").memo,
+        dock_memo
+    );
+
+    for (key, expected) in [
+        ("ctl-copy", PerfAction::CopySummary),
+        ("bf-spike", PerfAction::SetStageMode(StageMode::Spike)),
+        ("ctl-pause", PerfAction::Control(Control::Freeze)),
+    ] {
+        rt.state.second_hits.clear();
+        let (bx, by) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("missing memoized button {key}"));
+        rt.pointer_down(bx, by);
+        rt.pointer_up(bx, by);
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state.first_hits.is_empty(),
+            "stale callback #1 must not fire on {key}"
+        );
+        assert_eq!(
+            rt.state.second_hits,
+            vec![expected],
+            "updated callback #2 must fire on memoized button {key}"
+        );
+    }
     rt.state.panel.close();
 }

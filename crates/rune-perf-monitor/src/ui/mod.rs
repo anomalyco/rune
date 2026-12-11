@@ -490,6 +490,8 @@ impl<'a> PerfPanel<'a> {
             (StageMode::Avg, Some(ps)) => (&ps.avg_spans, ps.avg_top_system),
             (_, None) => (self.attribution.spans, None),
         };
+        let action_sink = self.state.action_sink();
+        action_sink.set(on_action);
         let view_ctx = PanelViewCtx {
             title: self.title,
             theme,
@@ -511,7 +513,8 @@ impl<'a> PerfPanel<'a> {
             avail_height: avail_h,
             forced_compact,
             close_shortcut_hint: self.close_shortcut_hint.as_deref(),
-            on_action: Rc::new(on_action),
+            on_action: action_sink,
+            _state: std::marker::PhantomData,
         };
         match effective_layout {
             PerfLayout::BottomTape => layout_tape::render_bottom_tape(&view_ctx),

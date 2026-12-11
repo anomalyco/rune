@@ -4,6 +4,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::rc::Rc;
 
 use rune::{Color, Direction, El, LineCap, Shape, Side, Tx, col, el, row, text};
@@ -17,11 +18,10 @@ use crate::ui::layout_tape::{
 use crate::ui::observer::PerfObserverHandle;
 use crate::ui::pace::DisplayPace;
 use crate::ui::snapshot::PanelSnapshot;
+use crate::ui::state::ActionSink;
 use crate::ui::theme::{PerfTheme, typo};
 use crate::ui::{PerfAction, PerfAttribution, PerfByteGauge, PerfSpanEntry};
 use crate::{Capture, Control};
-
-type ActionCallback<S> = Rc<dyn Fn(&mut S, PerfAction, &mut Tx)>;
 
 pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub title: &'a str,
@@ -44,7 +44,8 @@ pub(crate) struct PanelViewCtx<'a, S: 'static> {
     pub avail_height: Option<f32>,
     pub forced_compact: bool,
     pub close_shortcut_hint: Option<&'a str>,
-    pub on_action: ActionCallback<S>,
+    pub on_action: ActionSink,
+    pub _state: PhantomData<fn(&mut S)>,
 }
 
 pub(crate) fn chart_el<S: 'static>(
@@ -171,7 +172,7 @@ pub(crate) fn ghost_button<S: 'static>(
     action: PerfAction,
 ) -> El {
     let theme = &ctx.theme;
-    let cb = Rc::clone(&ctx.on_action);
+    let sink = ctx.on_action.clone();
     let active = toggle == Some(true);
     let fg = if active {
         active_color.unwrap_or(theme.text_chrome)
@@ -199,7 +200,7 @@ pub(crate) fn ghost_button<S: 'static>(
         .press(theme.surface_press)
         .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
         .shrink_by(0.0)
-        .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx))
+        .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx))
         .child(
             text(label)
                 .font(if active { typo::MICRO_MED } else { typo::MICRO })
@@ -239,13 +240,13 @@ fn icon_button<S: 'static>(
     if disabled {
         btn = btn.opacity(0.4);
     } else {
-        let cb = Rc::clone(&ctx.on_action);
+        let sink = ctx.on_action.clone();
         btn = btn
             .press_on_return()
             .hover(theme.surface_hover)
             .press(theme.surface_press)
             .hover_motion(rune::tok::motion::INSTANT, rune::tok::motion::INSTANT_EXIT)
-            .on_press(move |s: &mut S, tx: &mut Tx| cb(s, action, tx));
+            .on_press(move |s: &mut S, tx: &mut Tx| sink.dispatch(s, action, tx));
     }
     btn.child(glyph)
 }
@@ -665,7 +666,26 @@ struct DockMemoKey<'a> {
     has_frames: bool,
     forced_compact: bool,
     close_hint: Option<&'a str>,
+    action_sink_id: usize,
     theme: PerfTheme,
+}
+
+impl<'a> DockMemoKey<'a> {
+    fn new<S: 'static>(ctx: &PanelViewCtx<'a, S>, layout: PerfLayout, top_bits: u32) -> Self {
+        let w = &ctx.snapshot.window;
+        Self {
+            layout,
+            top_bits,
+            frozen: w.capture == Capture::Frozen,
+            export_enabled: ctx.export_enabled,
+            export_busy: ctx.export_busy,
+            has_frames: w.has_frames(),
+            forced_compact: ctx.forced_compact,
+            close_hint: ctx.close_shortcut_hint,
+            action_sink_id: ctx.on_action.identity(),
+            theme: ctx.theme,
+        }
+    }
 }
 
 /// Pixel-locked bottom-edge chrome dock pinned flush-right in both `BottomFull` and `BottomTape`
@@ -676,17 +696,7 @@ pub(crate) fn pinned_bottom_dock<S: 'static>(
     top: f32,
 ) -> El {
     let w = &ctx.snapshot.window;
-    let dock_ver = DockMemoKey {
-        layout,
-        top_bits: f32_canon_bits(top),
-        frozen: w.capture == Capture::Frozen,
-        export_enabled: ctx.export_enabled,
-        export_busy: ctx.export_busy,
-        has_frames: w.has_frames(),
-        forced_compact: ctx.forced_compact,
-        close_hint: ctx.close_shortcut_hint,
-        theme: ctx.theme,
-    };
+    let dock_ver = DockMemoKey::new(ctx, layout, f32_canon_bits(top));
     rune::memo("perf-bottom-controls", dock_ver, || {
         let is_full = layout == PerfLayout::BottomFull;
         let (toggle, close) =
@@ -745,17 +755,7 @@ pub(crate) fn right_full_dock_width<S: 'static>(ctx: &PanelViewCtx<'_, S>) -> f3
 /// `RightTape` (`[Expand?] [Close]`).
 pub(crate) fn pinned_right_dock<S: 'static>(ctx: &PanelViewCtx<'_, S>, layout: PerfLayout) -> El {
     let w = &ctx.snapshot.window;
-    let dock_ver = DockMemoKey {
-        layout,
-        top_bits: 0,
-        frozen: w.capture == Capture::Frozen,
-        export_enabled: ctx.export_enabled,
-        export_busy: ctx.export_busy,
-        has_frames: w.has_frames(),
-        forced_compact: ctx.forced_compact,
-        close_hint: ctx.close_shortcut_hint,
-        theme: ctx.theme,
-    };
+    let dock_ver = DockMemoKey::new(ctx, layout, 0);
     rune::memo("perf-right-controls", dock_ver, || {
         let is_full = layout == PerfLayout::RightFull;
         let (toggle, close) =
