@@ -367,3 +367,160 @@ fn movable_dialog_stays_reachable_across_viewport_resize_and_initial_oob_offset(
     rt.frame(0.144);
     assert!(!rt.state.open, "close button remains clickable after extreme viewport shrink");
 }
+
+#[test]
+fn movable_dialog_wider_than_viewport_pans_horizontally_to_reach_close_button() {
+    // Pure bounds: centered 400 pt panel in a 200 pt viewport flips to
+    // [layer_right - panel_right, layer_left - panel_left] = [-100.0, 100.0].
+    let wide = move_bounds([0.0, 0.0, 200.0, 400.0], [-100.0, 100.0, 400.0, 200.0], 16.0)
+        .expect("wide overflow bounds");
+    assert_eq!(
+        wide,
+        MoveBounds { min_x: -100.0, max_x: 100.0, min_y: -84.0, max_y: 84.0 }
+    );
+    assert_eq!(wide.clamp([0.0, 0.0]), [0.0, 0.0]);
+    assert_eq!(wide.clamp([-5000.0, 0.0]), [-100.0, 0.0]);
+    assert_eq!(wide.clamp([5000.0, 0.0]), [100.0, 0.0]);
+    assert_eq!(wide.clamp([-45.0, 0.0]), [-45.0, 0.0]);
+
+    // Non-zero layer origin, asymmetric wide panel, and huge margin preserve viewport spanning.
+    let offset_wide = move_bounds([50.0, 20.0, 200.0, 400.0], [-50.0, 120.0, 400.0, 200.0], 16.0)
+        .expect("offset wide overflow bounds");
+    assert_eq!((offset_wide.min_x, offset_wide.max_x), (-100.0, 100.0));
+
+    let asym_wide = move_bounds([0.0, 0.0, 200.0, 400.0], [0.0, 100.0, 400.0, 200.0], 16.0)
+        .expect("asymmetric wide overflow bounds");
+    assert_eq!((asym_wide.min_x, asym_wide.max_x), (-200.0, 0.0));
+
+    let huge_margin_wide =
+        move_bounds([0.0, 0.0, 200.0, 400.0], [-100.0, 100.0, 400.0, 200.0], 300.0)
+            .expect("wide panel ignores huge margin");
+    assert_eq!((huge_margin_wide.min_x, huge_margin_wide.max_x), (-100.0, 100.0));
+
+    // Panel narrower than the viewport but wider than the padded area stays centered at 0.
+    let snug = move_bounds([0.0, 0.0, 200.0, 400.0], [5.0, 100.0, 190.0, 200.0], 16.0)
+        .expect("snug panel bounds");
+    assert_eq!((snug.min_x, snug.max_x), (0.0, 0.0));
+
+    // End-to-end horizontal drag on a centered 400 pt panel in a 200 pt viewport.
+    struct WideApp {
+        open: bool,
+        at: [f32; 2],
+    }
+
+    fn view(s: &WideApp, _: &mut Cx<WideApp>) -> El {
+        let drags = active_drags();
+        let layer_rect = rune::memo::layout("wide-layer");
+        let panel_rect = rune::memo::layout("wide-dialog");
+        let bounds = layer_rect
+            .zip(panel_rect)
+            .and_then(|(lr, pr)| move_bounds(lr, pr, DEFAULT_LAYER_MARGIN));
+        let movable = Dialog::new("wide", "Wide")
+            .open(s.open)
+            .movable(s.at, |s: &mut WideApp, at| s.at = at)
+            .movable
+            .expect("movable configured");
+        let offset = bounds.map_or(movable.offset, |b| b.clamp(movable.offset));
+
+        let handle = el()
+            .key("header-drag")
+            .role("none")
+            .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+            .a11y_hidden()
+            .focusable(false);
+        let handle = (movable.attach)(handle, drags, "wide".to_owned(), offset, bounds);
+
+        let header = row()
+            .key("header")
+            .w_full()
+            .h(48.0)
+            .padding(12.0)
+            .items_center()
+            .child(handle)
+            .child(el().grow(1.0).shrink())
+            .child(
+                el().key("close")
+                    .size(20.0, 20.0)
+                    .on_press(|s: &mut WideApp| s.open = false),
+            );
+        let panel = col()
+            .key("wide-dialog")
+            .w(400.0)
+            .h(200.0)
+            .offset(offset[0], offset[1])
+            .offset_motion(Anim::INSTANT)
+            .child(header)
+            .child(el().w_full().grow(1.0));
+        let mut layer = Vec::new();
+        if s.open {
+            layer.push(
+                col()
+                    .key("wide-layer")
+                    .absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .child(panel),
+            );
+        }
+        crate::root(col().w_full().h_full(), layer)
+    }
+
+    let mut rt = Runtime::new(
+        WideApp { open: true, at: [0.0, 0.0] },
+        view,
+        (200.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+
+    // Centered 400 pt panel starts at [-100, 300] so the right-side close button is offscreen.
+    let (initial_panel, _) = rt.presented("wide-dialog").expect("initial wide panel");
+    assert_near(initial_panel[0], -100.0, "initial centered wide panel left");
+    assert_near(initial_panel[2], 400.0, "initial wide panel width");
+    let close_before = elem(&rt, "close").rect;
+    assert!(
+        close_before[0] >= 200.0,
+        "close button starts offscreen to the right: {close_before:?}"
+    );
+
+    let [_, hy, _, hh] = elem(&rt, "header").rect;
+    let (gx, gy) = (100.0, hy + hh * 0.5);
+    rt.pointer_down(gx, gy);
+    rt.frame(0.016);
+
+    // Drag far left: right edge stops flush at viewport right (200) and brings close into view.
+    rt.pointer_move(gx - 2000.0, gy);
+    rt.frame(0.032);
+    assert_eq!(rt.state.at, [-100.0, 0.0], "left pan clamps to layer_right - panel_right");
+    let (left_pan, _) = rt.presented("wide-dialog").expect("left-panned wide panel");
+    assert_near(left_pan[0], -200.0, "left edge stays at or left of viewport left");
+    assert_near(left_pan[0] + left_pan[2], 200.0, "right edge stops flush with viewport right");
+    let close_after = elem(&rt, "close").rect;
+    assert!(
+        close_after[0] >= 0.0 && close_after[0] + close_after[2] <= 200.0,
+        "close button is fully inside viewport after panning left: {close_after:?}"
+    );
+
+    // Drag far right: left edge stops flush at viewport left (0) without dragging panel offscreen.
+    rt.pointer_move(gx + 2000.0, gy);
+    rt.frame(0.048);
+    assert_eq!(rt.state.at, [100.0, 0.0], "right pan clamps to layer_left - panel_left");
+    let (right_pan, _) = rt.presented("wide-dialog").expect("right-panned wide panel");
+    assert_near(right_pan[0], 0.0, "left edge stops flush with viewport left");
+    assert_near(right_pan[0] + right_pan[2], 400.0, "right edge stays at or right of viewport right");
+
+    // Pan back left, release, and click the now-visible close button to dismiss the dialog.
+    rt.pointer_move(gx - 2000.0, gy);
+    rt.frame(0.064);
+    rt.pointer_up(gx - 2000.0, gy);
+    rt.frame(0.080);
+    let (cx, cy) = rt.find("close").expect("close button reachable after horizontal pan");
+    assert!(cx > 0.0 && cx < 200.0 && cy > 0.0 && cy < 400.0);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.096);
+    assert!(!rt.state.open, "close button is clickable once panned into viewport");
+}

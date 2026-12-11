@@ -97,6 +97,17 @@ fn clamp_range_x(pos: f32, size: f32, layer_left: f32, layer_width: f32, margin:
     let hi = max_edge - (pos + size);
     if lo.is_finite() && hi.is_finite() && lo <= hi {
         (lo, hi)
+    } else if size > layer_width {
+        // Panel is wider than the viewport: allow panning horizontally across the viewport so
+        // both the left edge and right-side close button can be brought into view without
+        // dragging the panel offscreen.
+        let pan_min = (layer_left + layer_width) - (pos + size);
+        let pan_max = layer_left - pos;
+        if pan_min.is_finite() && pan_max.is_finite() && pan_min <= pan_max {
+            (pan_min, pan_max)
+        } else {
+            (0.0, 0.0)
+        }
     } else {
         (0.0, 0.0)
     }
