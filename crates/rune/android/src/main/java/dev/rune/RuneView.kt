@@ -1588,7 +1588,7 @@ open class RuneView @JvmOverloads constructor(
         } catch (_: Throwable) {
             null
         }
-        val mime = intent.type?.trim()?.ifEmpty { null }
+        val mime = intent.type?.ifEmpty { null }
         val uris = extractSharedContentUris(intent, action)
 
         if (text == null && subject == null && html == null && uris.isEmpty()) {
@@ -1736,7 +1736,7 @@ open class RuneView @JvmOverloads constructor(
             // Fall back to URI segment / unknown size when a provider refuses metadata queries.
         }
         val mime = try {
-            resolver.getType(uri)?.trim().orEmpty()
+            resolver.getType(uri).orEmpty()
         } catch (_: Throwable) {
             ""
         }
