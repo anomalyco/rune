@@ -16,8 +16,8 @@ use crate::clipboard::wayland::{
     notify_external_selection,
 };
 use crate::clipboard::{
-    Backend, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardWrite, Purpose, Reply,
-    Request, SecretState,
+    Backend, ClipboardContent, ClipboardImage, ClipboardOffer, ClipboardWrite, CopyError, Purpose,
+    Reply, Request, SecretState,
 };
 
 #[test]
@@ -446,7 +446,7 @@ fn tracked_offer(text: &str) -> (ClipboardOffer, Arc<AtomicBool>) {
     (offer, lost)
 }
 
-fn write_slot_direct(slot: &WorkerSlot, offer: ClipboardOffer) -> Result<(), String> {
+fn write_slot_direct(slot: &WorkerSlot, offer: ClipboardOffer) -> Result<(), CopyError> {
     let (reply, rx) = mpsc::channel();
     assert!(slot.send_write_direct(offer, reply));
     rx.recv_timeout(Duration::from_secs(2)).expect("write reply")
