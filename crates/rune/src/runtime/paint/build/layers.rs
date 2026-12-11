@@ -214,7 +214,8 @@ impl RuntimeCore {
         } = node;
         let n = &self.tree.nodes[i];
         let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
-        let has_screen_units = screen_units.any() || n.vis.screen_box();
+        let is_screen_box = n.vis.screen_box();
+        let has_screen_units = screen_units.any() || is_screen_box;
         if let Some(ac) = active_cache.as_mut() {
             ac.has_screen_units |= has_screen_units;
         }
@@ -646,7 +647,7 @@ impl RuntimeCore {
                         None => h.write_u8(0),
                     }
                     h.write_u32(pcold.pressed.to_bits());
-                    h.write_u8(u8::from(screen_units.non_scaling_strokes) | (u8::from(screen_units.screen_text) << 1) | (u8::from(n.vis.screen_box()) << 2));
+                    h.write_u8(u8::from(screen_units.non_scaling_strokes) | (u8::from(screen_units.screen_text) << 1) | (u8::from(is_screen_box) << 2));
                     if let Some(c) = pcold.press_to {
                         h.write_u8(1);
                         for ch in [c.r, c.g, c.b, c.a] {

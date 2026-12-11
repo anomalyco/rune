@@ -94,12 +94,19 @@ fn resolve_preview_dim(d: Dimension, source_dim: f32) -> (Dimension, bool) {
 }
 
 /// Clones only the visual, layout, and text state of `old` for a standalone preview subtree.
+///
+/// Snapshot rects already come from `self.paint.drawn` (post-scale), so baked-in positive uniform
+/// scales (`NodeCold::static_scale` and uniform positive `VisualRare::affine`) are reset to `1.0`
+/// so `paint_preview_nodes` preserves the exact drawn size without double-scaling.
 fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::NodeTables, id: NodeId, parent: Option<usize>, local: MRect, target: [f32; 4]) -> Node {
     let mut cold = old.cold.clone();
     if let Some(ex) = cold.extra_mut()
         && let Some(c) = ex.cold.get_mut_if_some()
     {
         c.focus = Default::default();
+        if c.static_scale > 0.0 {
+            c.static_scale = 1.0;
+        }
         c.time_scale = 1.0;
         c.scroll = None;
         if let Some(r) = c.rare.get_mut_if_some() {
@@ -128,10 +135,16 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
     node_flags.set_flow(old.flow());
     node_flags.set(types::NodeFlags::SELECTION_OFF, true);
     node_flags.set(types::NodeFlags::IN_FLOW, old.in_flow());
+    let mut vis = old.vis.clone();
+    if vis.uniform_scale_xy() != 1.0
+        && let Some(r) = vis.cold.rare_get_mut_if_some()
+    {
+        r.affine = None;
+    }
     let mut node = Node {
         id, path: old.path.clone(), key: old.key.clone(),
         handlers: Default::default(), cold,
-        vis: old.vis.clone(),
+        vis,
         target, local, taffy: old.taffy, epoch: old.epoch,
         flags: node_flags, parent_idx: types::ParentIdx::from_option(parent), role_tag: crate::el::RoleTag::GROUP,
         vis_flags: old.vis_flags,

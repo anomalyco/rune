@@ -6,10 +6,13 @@
 use std::mem::size_of;
 
 use super::Inh;
-use crate::el::{ScreenUnitOverride, Visual};
+use crate::el::ScreenUnitOverride;
+#[cfg(target_pointer_width = "64")]
+use crate::el::Visual;
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::render::{Instance, KIND_GLYPH, KIND_LAYER, KIND_RECT, KIND_SEGMENT, KIND_SHADOW, NO_CLIP};
 use crate::runtime::commit::memo_reuse::same_visual;
+#[cfg(target_pointer_width = "64")]
 use crate::runtime::types::Node;
 use crate::text::FontSmoothing;
 use crate::{
@@ -101,7 +104,9 @@ fn build_pill() -> El {
 
 #[test]
 fn screen_box_sizes_zero_alloc_and_same_visual() {
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<El>(), 160);
+    #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<Visual>(), 32);
     #[cfg(target_pointer_width = "64")]
     assert_eq!(size_of::<Node>(), 144);

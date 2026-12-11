@@ -553,3 +553,85 @@ fn cross_window_preview_transfers_across_scales_and_clears_on_leave_cover_and_re
     assert_eq!(rt_b.app_drag_preview_rect(), None);
     assert_eq!(rt_b.instances.len(), b_base);
 }
+
+#[test]
+fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
+    let _g = DragTestGuard::acquire();
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(600.0, 400.0)
+            .origin(0.0, 0.0)
+            .scale(0.5)
+            .child(
+                el().key("card")
+                    .absolute(80.0, 60.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .fill(rgb(0.2, 0.5, 0.8))
+                    .drag_payload(RowId(11))
+                    .drag_threshold(4.0)
+                    .child(
+                        el().key("badge")
+                            .absolute(10.0, 8.0)
+                            .size(20.0, 10.0)
+                            .fill(rgb(0.9, 0.8, 0.2)),
+                    ),
+            )
+            .child(
+                el().key("card_xy")
+                    .absolute(80.0, 260.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale_xy(1.5, 1.5)
+                    .fill(rgb(0.6, 0.3, 0.7))
+                    .drag_payload(RowId(12))
+                    .drag_threshold(4.0),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let baseline = rt.instances.len();
+
+    // "card": 100x40 screen_box(true).scale(1.5) under 0.5x ancestor -> drawn at [40, 30, 150, 60].
+    // Grab at (120, 50) -> grab_offset = [80, 20]; drag to (280, 220) -> ghost at [200, 200, 150, 60].
+    rt.pointer_down(120.0, 50.0);
+    rt.pointer_move(280.0, 220.0);
+    rt.frame(1.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 200.0, 150.0, 60.0], "screen_box scale(1.5) ghost rect");
+    assert!(rt.instances.len() > baseline);
+    let preview = &rt.instances[baseline..];
+    assert!(
+        find_rect_at(preview, [200.0, 200.0, 150.0, 60.0]),
+        "screen_box(true).scale(1.5) ghost must draw at 150x60, not double-scaled 225x90",
+    );
+    assert!(!find_rect_at(preview, [200.0, 200.0, 225.0, 90.0]));
+    assert!(
+        find_rect_at(preview, [215.0, 212.0, 30.0, 15.0]),
+        "child badge inside screen_box(true).scale(1.5) ghost must keep 1.5x drawn geometry",
+    );
+
+    rt.cancel_pointer();
+    rt.frame(2.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_xy": 100x40 screen_box(true).scale_xy(1.5, 1.5) under 0.5x ancestor -> drawn at [40, 130, 150, 60].
+    rt.pointer_down(90.0, 150.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(3.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box scale_xy ghost rect");
+    assert!(rt.instances.len() > baseline);
+    let preview_xy = &rt.instances[baseline..];
+    assert!(
+        find_rect_at(preview_xy, [200.0, 220.0, 150.0, 60.0]),
+        "screen_box(true).scale_xy(1.5, 1.5) ghost must draw at 150x60 without double-scaling",
+    );
+    assert!(!find_rect_at(preview_xy, [200.0, 220.0, 225.0, 90.0]));
+
+    rt.cancel_pointer();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+}
