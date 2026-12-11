@@ -94,14 +94,18 @@ fn drag_preview_with_system_material_does_not_leak_materials_into_live_frame() {
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 
-fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
-    instances.iter().any(|inst| {
+fn find_rect_instance(instances: &[Instance], expected: [f32; 4]) -> Option<&Instance> {
+    instances.iter().find(|inst| {
         inst.kind() == Some(Kind::Rect)
             && approx_eq(inst.rect[0], expected[0])
             && approx_eq(inst.rect[1], expected[1])
             && approx_eq(inst.rect[2], expected[2])
             && approx_eq(inst.rect[3], expected[3])
     })
+}
+
+fn find_rect_at(instances: &[Instance], expected: [f32; 4]) -> bool {
+    find_rect_instance(instances, expected).is_some()
 }
 
 #[derive(Default)]
@@ -569,6 +573,8 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
                     .origin(0.0, 0.0)
                     .screen_box(true)
                     .scale(1.5)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
                     .fill(rgb(0.2, 0.5, 0.8))
                     .drag_payload(RowId(11))
                     .drag_threshold(4.0)
@@ -576,6 +582,7 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
                         el().key("badge")
                             .absolute(10.0, 8.0)
                             .size(20.0, 10.0)
+                            .radius(4.0)
                             .fill(rgb(0.9, 0.8, 0.2)),
                     ),
             )
@@ -586,8 +593,24 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
                     .origin(0.0, 0.0)
                     .screen_box(true)
                     .scale_xy(1.5, 1.5)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
                     .fill(rgb(0.6, 0.3, 0.7))
                     .drag_payload(RowId(12))
+                    .drag_threshold(4.0),
+            )
+            .child(
+                el().key("card_nss")
+                    .absolute(400.0, 60.0)
+                    .size(100.0, 40.0)
+                    .origin(0.0, 0.0)
+                    .screen_box(true)
+                    .scale(1.5)
+                    .non_scaling_strokes(true)
+                    .radius(8.0)
+                    .border(2.0, rgb(1.0, 1.0, 1.0))
+                    .fill(rgb(0.2, 0.7, 0.4))
+                    .drag_payload(RowId(13))
                     .drag_threshold(4.0),
             )
     }
@@ -595,6 +618,14 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
     let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let baseline = rt.instances.len();
+
+    let live_card = find_rect_instance(&rt.instances, [40.0, 30.0, 150.0, 60.0]).expect("live card rect");
+    assert!(
+        live_card.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "live 1.5x card with radius 8 must draw radius 12, got {:?}",
+        live_card.radii,
+    );
+    assert!(approx_eq(live_card.params[0], 3.0), "live 1.5x card border width 2 must draw 3, got {}", live_card.params[0]);
 
     // "card": 100x40 screen_box(true).scale(1.5) under 0.5x ancestor -> drawn at [40, 30, 150, 60].
     // Grab at (120, 50) -> grab_offset = [80, 20]; drag to (280, 220) -> ghost at [200, 200, 150, 60].
@@ -604,14 +635,25 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
     assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 200.0, 150.0, 60.0], "screen_box scale(1.5) ghost rect");
     assert!(rt.instances.len() > baseline);
     let preview = &rt.instances[baseline..];
+    let card_ghost = find_rect_instance(preview, [200.0, 200.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5) ghost must draw at 150x60, not double-scaled 225x90");
     assert!(
-        find_rect_at(preview, [200.0, 200.0, 150.0, 60.0]),
-        "screen_box(true).scale(1.5) ghost must draw at 150x60, not double-scaled 225x90",
+        card_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged 1.5x card must preserve scaled corner radius 12 (not unscaled 8), got {:?}",
+        card_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_ghost.params[0], 3.0),
+        "dragged 1.5x card must preserve scaled border width 3 (not unscaled 2), got {}",
+        card_ghost.params[0],
     );
     assert!(!find_rect_at(preview, [200.0, 200.0, 225.0, 90.0]));
+    let badge_ghost = find_rect_instance(preview, [215.0, 212.0, 30.0, 15.0])
+        .expect("child badge inside screen_box(true).scale(1.5) ghost must keep 1.5x drawn geometry");
     assert!(
-        find_rect_at(preview, [215.0, 212.0, 30.0, 15.0]),
-        "child badge inside screen_box(true).scale(1.5) ghost must keep 1.5x drawn geometry",
+        badge_ghost.radii.iter().all(|&r| approx_eq(r, 6.0)),
+        "dragged child badge must preserve 1.5x corner radius 6, got {:?}",
+        badge_ghost.radii,
     );
 
     rt.cancel_pointer();
@@ -625,13 +667,45 @@ fn source_snapshot_preserves_screen_box_own_scale_without_double_scaling() {
     assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box scale_xy ghost rect");
     assert!(rt.instances.len() > baseline);
     let preview_xy = &rt.instances[baseline..];
+    let card_xy_ghost = find_rect_instance(preview_xy, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale_xy(1.5, 1.5) ghost must draw at 150x60 without double-scaling");
     assert!(
-        find_rect_at(preview_xy, [200.0, 220.0, 150.0, 60.0]),
-        "screen_box(true).scale_xy(1.5, 1.5) ghost must draw at 150x60 without double-scaling",
+        card_xy_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged 1.5x scale_xy card must preserve scaled corner radius 12 (not unscaled 8), got {:?}",
+        card_xy_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_xy_ghost.params[0], 3.0),
+        "dragged 1.5x scale_xy card must preserve scaled border width 3, got {}",
+        card_xy_ghost.params[0],
     );
     assert!(!find_rect_at(preview_xy, [200.0, 220.0, 225.0, 90.0]));
 
     rt.cancel_pointer();
     rt.frame(4.0 / 60.0);
+    assert_eq!(rt.app_drag_preview_rect(), None);
+
+    // "card_nss": screen_box(true).scale(1.5).non_scaling_strokes(true) -> drawn at [200, 30, 150, 60].
+    // Corner radius scales to 12 while border width stays in screen units (2).
+    rt.pointer_down(250.0, 50.0);
+    rt.pointer_move(250.0, 240.0);
+    rt.frame(5.0 / 60.0);
+    assert_rect_approx(rt.app_drag_preview_rect(), [200.0, 220.0, 150.0, 60.0], "screen_box non_scaling_strokes ghost rect");
+    let preview_nss = &rt.instances[baseline..];
+    let card_nss_ghost = find_rect_instance(preview_nss, [200.0, 220.0, 150.0, 60.0])
+        .expect("screen_box(true).scale(1.5).non_scaling_strokes(true) ghost rect");
+    assert!(
+        card_nss_ghost.radii.iter().all(|&r| approx_eq(r, 12.0)),
+        "dragged non_scaling_strokes card must still scale corner radius to 12, got {:?}",
+        card_nss_ghost.radii,
+    );
+    assert!(
+        approx_eq(card_nss_ghost.params[0], 2.0),
+        "dragged non_scaling_strokes card must keep unscaled border width 2, got {}",
+        card_nss_ghost.params[0],
+    );
+
+    rt.cancel_pointer();
+    rt.frame(6.0 / 60.0);
     assert_eq!(rt.app_drag_preview_rect(), None);
 }
