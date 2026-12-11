@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use rune::{Direction, Drag, KeyEvent, Mods};
+use rune::{Direction, Drag, KeyEvent, Mods, Tx};
 
 use crate::Grip;
 
@@ -89,6 +89,7 @@ pub struct TableState {
     row_anchor: Option<String>,
     focused_row: Option<usize>,
     cells: CellSelection,
+    cell_dragging: bool,
 }
 
 impl TableState {
@@ -374,6 +375,52 @@ impl TableState {
         &mut self.cells
     }
 
+    /// Currently active grid cell coordinate, if set.
+    pub fn active_cell(&self) -> Option<CellCoord> {
+        self.cells.active
+    }
+
+    /// Returns `true` when `coord` is the active grid cell.
+    pub fn is_cell_active(&self, coord: CellCoord) -> bool {
+        self.cells.is_active(coord)
+    }
+
+    /// Returns `true` when `coord` lies inside the active [`CellSelection`] rectangle.
+    pub fn is_cell_selected(&self, coord: CellCoord) -> bool {
+        self.cells.contains(coord)
+    }
+
+    /// Applies a pointer press on `coord` (`Shift` extends from the existing anchor; a plain press
+    /// places both `active` and `anchor` on `coord`), updates [`Self::focused_row`], and arms
+    /// drag-over selection until [`Self::end_cell_drag`] is called.
+    pub fn press_cell(&mut self, coord: CellCoord, mods: Mods) -> CellCoord {
+        let next = self.cells.press(coord, mods);
+        self.focused_row = Some(next.row);
+        self.cell_dragging = true;
+        next
+    }
+
+    /// Extends the active [`CellSelection`] rectangle to `coord` while a pointer drag initiated by
+    /// [`Self::press_cell`] is active. Returns `true` when the active cell changed.
+    pub fn drag_over_cell(&mut self, coord: CellCoord) -> bool {
+        if !self.cell_dragging || self.cells.active == Some(coord) {
+            return false;
+        }
+        self.cells.extend_to(coord);
+        self.focused_row = Some(coord.row);
+        true
+    }
+
+    /// Ends an active pointer cell-selection drag.
+    pub fn end_cell_drag(&mut self) {
+        self.cell_dragging = false;
+    }
+
+    /// Returns `true` while a pointer cell-selection drag is in progress.
+    pub fn is_cell_dragging(&self) -> bool {
+        self.cell_dragging
+    }
+
     /// Handles arrow/`Home`/`End`/`PageUp`/`PageDown` navigation over `(rows, cols)` cells,
     /// updating [`Self::focused_row`] to match when handled.
     pub fn handle_cell_key(
@@ -386,6 +433,31 @@ impl TableState {
     ) -> Option<CellCoord> {
         let next = self.cells.handle_key(ev, dir, rows, cols, page_rows)?;
         self.focused_row = Some(next.row);
+        self.cell_dragging = false;
+        Some(next)
+    }
+
+    /// Like [`Self::handle_cell_key`], and when handled also queues [`Tx::scroll_into_view`] (or
+    /// [`Tx::scroll_into_view_in`] when `scope` is non-empty) for the destination row key produced
+    /// by `row_key`, revealing both normal and virtualized rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn handle_cell_key_and_reveal(
+        &mut self,
+        ev: &KeyEvent,
+        dir: Direction,
+        rows: usize,
+        cols: usize,
+        page_rows: usize,
+        scope: Option<&str>,
+        row_key: impl FnOnce(usize) -> String,
+        tx: &mut Tx,
+    ) -> Option<CellCoord> {
+        let next = self.handle_cell_key(ev, dir, rows, cols, page_rows)?;
+        let key = row_key(next.row);
+        match scope.filter(|s| !s.is_empty()) {
+            Some(s) => tx.scroll_into_view_in(s, key),
+            None => tx.scroll_into_view(key),
+        }
         Some(next)
     }
 }

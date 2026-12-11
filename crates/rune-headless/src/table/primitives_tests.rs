@@ -134,3 +134,128 @@ fn aria_table_helpers_emit_expected_roles_and_coords() {
     assert_eq!(find_a11y(&tree, "tbl").unwrap()["role"], "table");
     assert_eq!(find_a11y(&tree, "static-cell").unwrap()["role"], "cell");
 }
+
+#[test]
+fn cell_selection_press_extend_and_row_queries() {
+    let mut cells = CellSelection::default();
+    let plain = Mods::default();
+    let shift = Mods { shift: true, ..plain };
+
+    assert_eq!(cells.press(CellCoord::new(1, 1), plain), CellCoord::new(1, 1));
+    assert_eq!(cells.active, Some(CellCoord::new(1, 1)));
+    assert_eq!(cells.anchor, Some(CellCoord::new(1, 1)));
+    assert!(cells.is_active(CellCoord::new(1, 1)));
+    assert!(cells.contains(CellCoord::new(1, 1)));
+    assert!(!cells.contains(CellCoord::new(1, 2)));
+    assert_eq!(cells.active_col_for_row(1), Some(1));
+    assert_eq!(cells.active_col_for_row(2), None);
+    assert_eq!(cells.selected_cols_for_row(1), Some((1, 1)));
+    assert_eq!(cells.selected_cols_for_row(0), None);
+
+    // Shift-press extends from existing anchor into a 3x2 rectangle.
+    assert_eq!(cells.press(CellCoord::new(3, 2), shift), CellCoord::new(3, 2));
+    assert_eq!(cells.anchor, Some(CellCoord::new(1, 1)));
+    assert_eq!(cells.active, Some(CellCoord::new(3, 2)));
+    assert_eq!(cells.range(), Some((CellCoord::new(1, 1), CellCoord::new(3, 2))));
+    assert_eq!(cells.active_col_for_row(3), Some(2));
+    assert_eq!(cells.selected_cols_for_row(2), Some((1, 2)));
+    assert!(cells.contains(CellCoord::new(2, 1)));
+    assert!(!cells.contains(CellCoord::new(2, 0)));
+
+    // Reverse extension normalizes top-left..bottom-right bounds.
+    cells.extend_to(CellCoord::new(0, 0));
+    assert_eq!(cells.range(), Some((CellCoord::new(0, 0), CellCoord::new(1, 1))));
+    assert_eq!(cells.selected_cols_for_row(0), Some((0, 1)));
+
+    // Plain press collapses selection back to a single cell.
+    cells.press(CellCoord::new(2, 0), plain);
+    assert_eq!(cells.range(), Some((CellCoord::new(2, 0), CellCoord::new(2, 0))));
+}
+
+#[test]
+fn aria_cell_selected_emits_selected_and_unselected_only_for_gridcells() {
+    fn has_state(v: &serde_json::Value, state: &str) -> bool {
+        v["states"].as_array().is_some_and(|arr| arr.iter().any(|s| s == state))
+    }
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let grid_row = aria_row(row().key("gr"), None, Some(1), None)
+            .child(
+                aria_cell_selected(
+                    row().key("gc-sel").size(60.0, 24.0),
+                    true,
+                    Some(1),
+                    None,
+                    Some(true),
+                )
+                .child(text("On")),
+            )
+            .child(
+                aria_cell_selected(
+                    row().key("gc-off").size(60.0, 24.0),
+                    true,
+                    Some(2),
+                    Some(2),
+                    Some(false),
+                )
+                .child(text("Off")),
+            )
+            .child(
+                aria_cell_selected(
+                    row().key("gc-unset").size(60.0, 24.0),
+                    true,
+                    Some(4),
+                    None,
+                    None,
+                )
+                .child(text("Unset")),
+            );
+        let static_row = aria_row(row().key("sr"), None, Some(1), None).child(
+            aria_cell_selected(
+                row().key("sc-sel").size(60.0, 24.0),
+                false,
+                Some(1),
+                None,
+                Some(true),
+            )
+            .child(text("Static")),
+        );
+        col()
+            .child(
+                aria_table(col().key("g"), TableRole::Grid, Some("Grid"), Some(1), Some(4))
+                    .child(grid_row),
+            )
+            .child(
+                aria_table(col().key("t"), TableRole::Table, Some("Static"), Some(1), Some(1))
+                    .child(static_row),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let tree = rt.accessibility_json();
+
+    let gc_sel = find_a11y(&tree, "gc-sel").expect("gc-sel");
+    assert_eq!(gc_sel["role"], "grid-cell");
+    assert_eq!(gc_sel["columnIndex"], 1);
+    assert!(has_state(gc_sel, "selected"));
+    assert!(!has_state(gc_sel, "unselected"));
+
+    let gc_off = find_a11y(&tree, "gc-off").expect("gc-off");
+    assert_eq!(gc_off["role"], "grid-cell");
+    assert_eq!(gc_off["columnIndex"], 2);
+    assert_eq!(gc_off["columnSpan"], 2);
+    assert!(has_state(gc_off, "unselected"));
+    assert!(!has_state(gc_off, "selected"));
+
+    let gc_unset = find_a11y(&tree, "gc-unset").expect("gc-unset");
+    assert_eq!(gc_unset["role"], "grid-cell");
+    assert_eq!(gc_unset["columnIndex"], 4);
+    assert!(!has_state(gc_unset, "selected"));
+    assert!(!has_state(gc_unset, "unselected"));
+
+    let sc_sel = find_a11y(&tree, "sc-sel").expect("sc-sel");
+    assert_eq!(sc_sel["role"], "cell");
+    assert!(!has_state(sc_sel, "selected"));
+    assert!(!has_state(sc_sel, "unselected"));
+}

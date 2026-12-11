@@ -31,6 +31,10 @@ impl<'a> States<'a> {
     pub(crate) fn reborrow(&mut self) -> States<'_> {
         States { app: &mut *self.app, extra: self.extra.as_deref_mut() }
     }
+
+    pub(crate) fn as_ref(&self) -> StatesRef<'_> {
+        StatesRef { app: &*self.app, extra: self.extra.as_deref() }
+    }
 }
 
 /// [`States`] for reads (index-built rows, drag-out items).
@@ -102,6 +106,14 @@ impl<'a> StateAccess<'a> {
     #[inline]
     pub fn reborrow(&mut self) -> StateAccess<'_> {
         StateAccess { inner: self.inner.reborrow() }
+    }
+
+    /// Returns a read-only [`StateRef`] view of the active state slots for a shorter lifetime so
+    /// mutable handlers can invoke read-only callbacks (such as row-ID resolvers) without
+    /// duplicating them.
+    #[inline]
+    pub fn as_state_ref(&self) -> StateRef<'_> {
+        StateRef { inner: self.inner.as_ref() }
     }
 }
 

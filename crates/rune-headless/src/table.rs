@@ -11,8 +11,9 @@ mod treegrid;
 mod builder_tests;
 
 pub use builder::{
-    Table, TableHeaderRender, TableHeaderRenderState, TableRowIdFn, TableRowNestingFn,
-    TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
+    Table, TableCellSelectHandler, TableHeaderRender, TableHeaderRenderState, TableRowIdFn,
+    TableRowNestingFn, TableRowRender, TableRowRenderState, TableSortHandler, TableStateRef,
+    table_cell_key, table_row_key,
 };
 pub use state::{TableColumnSpec, TableState};
 pub use treegrid::{
@@ -107,6 +108,26 @@ impl CellSelection {
         self.anchor = Some(coord);
     }
 
+    /// Extends the selection rectangle to `coord`, preserving the existing `anchor` (or setting
+    /// `anchor` to `coord` when none is set).
+    pub fn extend_to(&mut self, coord: CellCoord) {
+        self.active = Some(coord);
+        if self.anchor.is_none() {
+            self.anchor = Some(coord);
+        }
+    }
+
+    /// Applies a pointer press on `coord`: `Shift` extends from the existing `anchor` via
+    /// [`Self::extend_to`], while a plain press selects `coord` via [`Self::select`].
+    pub fn press(&mut self, coord: CellCoord, mods: Mods) -> CellCoord {
+        if mods.shift {
+            self.extend_to(coord);
+        } else {
+            self.select(coord);
+        }
+        coord
+    }
+
     /// Clears active and anchor coordinates.
     pub fn clear(&mut self) {
         self.active = None;
@@ -122,6 +143,33 @@ impl CellSelection {
             CellCoord::new(a.row.min(b.row), a.col.min(b.col)),
             CellCoord::new(a.row.max(b.row), a.col.max(b.col)),
         ))
+    }
+
+    /// Returns `true` when `coord` is the active cell.
+    pub fn is_active(&self, coord: CellCoord) -> bool {
+        self.active == Some(coord)
+    }
+
+    /// Returns `true` when `coord` lies inside the inclusive selection rectangle [`Self::range`].
+    pub fn contains(&self, coord: CellCoord) -> bool {
+        self.range().is_some_and(|(lo, hi)| {
+            coord.row >= lo.row
+                && coord.row <= hi.row
+                && coord.col >= lo.col
+                && coord.col <= hi.col
+        })
+    }
+
+    /// Returns the 0-based active column when `row` holds the active cell.
+    pub fn active_col_for_row(&self, row: usize) -> Option<usize> {
+        self.active.and_then(|c| (c.row == row).then_some(c.col))
+    }
+
+    /// Returns the inclusive `(start_col, end_col)` 0-based column span selected on `row`, if
+    /// `row` intersects [`Self::range`].
+    pub fn selected_cols_for_row(&self, row: usize) -> Option<(usize, usize)> {
+        self.range()
+            .and_then(|(lo, hi)| (row >= lo.row && row <= hi.row).then_some((lo.col, hi.col)))
     }
 
     /// Handles arrow, `Home`, `End`, `PageUp`, and `PageDown` keys across a `rows × cols` grid,
@@ -158,9 +206,10 @@ impl CellSelection {
             Key::PageDown if !ev.mods.cmd => CellCoord::new((cur.row + page).min(rows - 1), cur.col),
             _ => return None,
         };
-        self.active = Some(next);
-        if !ev.mods.shift || self.anchor.is_none() {
-            self.anchor = Some(next);
+        if ev.mods.shift {
+            self.extend_to(next);
+        } else {
+            self.select(next);
         }
         Some(next)
     }
@@ -432,6 +481,24 @@ pub fn aria_cell(
     }
     if let Some(ci) = col_index {
         e = e.column_index(ci);
+    }
+    e
+}
+
+/// Like [`aria_cell`], also applying `aria-selected` (`Some(true)` / `Some(false)`) on
+/// interactive `role="gridcell"` elements while omitting it on static `role="cell"` elements.
+pub fn aria_cell_selected(
+    el: El,
+    interactive_grid: bool,
+    col_index: Option<usize>,
+    col_span: Option<usize>,
+    selected: Option<bool>,
+) -> El {
+    let mut e = aria_cell(el, interactive_grid, col_index, col_span);
+    if interactive_grid
+        && let Some(sel) = selected
+    {
+        e = e.a11y_selected(sel).focus_selected(sel);
     }
     e
 }
