@@ -347,9 +347,31 @@ impl Renderer {
     /// frame texture across all platforms (non-blocking — keeping blit/clear pipelines cached),
     /// shared layer buffer slabs when zero targets remain, and idle backdrop copies, blur pyramids,
     /// and `BackdropBlur` persistent handles. With `all`, also drops active uncached layer targets,
-    /// every image atlas texture, and glyph/instance scratch. Active on-screen cache targets stay
-    /// resident and evicted cache nodes are removed from `resident`.
+    /// every image atlas texture, and glyph/instance scratch; on `wasm32`, `all` additionally evicts
+    /// every active monolithic and tiled `El::cache` target so background tabs drop GPU render
+    /// targets under iOS Safari/WebKit Jetsam ceilings. Evicted cache nodes are removed from
+    /// `resident`.
     pub fn give_back(&mut self, all: bool, resident: &mut std::collections::HashMap<u64, u64>, images: &ImageAtlas) -> bool {
+        self.give_back_inner(all, cfg!(target_arch = "wasm32") && all, resident, images)
+    }
+
+    /// Test hook exercising the `wasm32` full-eviction `give_back(true)` path on native targets.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn give_back_evicting_active(
+        &mut self,
+        resident: &mut std::collections::HashMap<u64, u64>,
+        images: &ImageAtlas,
+    ) -> bool {
+        self.give_back_inner(true, true, resident, images)
+    }
+
+    fn give_back_inner(
+        &mut self,
+        all: bool,
+        evict_active_caches: bool,
+        resident: &mut std::collections::HashMap<u64, u64>,
+        images: &ImageAtlas,
+    ) -> bool {
         for t in self.layers.retained.drain(..) {
             if let Some((node, _)) = t.cache { resident.remove(&node); }
         }
@@ -372,21 +394,42 @@ impl Renderer {
             false
         };
         if all {
-            for slot in &mut self.layers.targets {
-                if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
-                    *slot = None;
-                } else if let Some(t) = slot.as_mut() {
-                    if !t.cached_images.is_empty() {
-                        if let Some((node, _)) = t.cache.take() {
-                            resident.remove(&node);
-                        }
-                        *slot = None;
-                    } else {
-                        t.blur = None;
+            if evict_active_caches {
+                for slot in self.layers.targets.drain(..) {
+                    if let Some((node, _)) = slot.and_then(|t| t.cache) {
+                        resident.remove(&node);
                     }
                 }
+                for al in self.layers.tiled.active.drain(..) {
+                    resident.remove(&al.node);
+                }
+                self.layers.tiled.by_layer.clear();
+                self.layers.plan.clear();
+                self.layers.inline_cutouts.clear();
+                self.layers.planner.dispositions.clear();
+                self.layers.hazards.clear();
+                self.layers.top_scopes = Vec::new();
+                self.layers.plan_guard = None;
+                self.layers
+                    .cache_render_pending
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                for slot in &mut self.layers.targets {
+                    if slot.as_ref().is_some_and(|t| t.cache.is_none()) {
+                        *slot = None;
+                    } else if let Some(t) = slot.as_mut() {
+                        if !t.cached_images.is_empty() {
+                            if let Some((node, _)) = t.cache.take() {
+                                resident.remove(&node);
+                            }
+                            *slot = None;
+                        } else {
+                            t.blur = None;
+                        }
+                    }
+                }
+                let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             }
-            let _ = self.layers.tiled.evict_image_backed_active(Some(resident));
             self.layers.scroll_fade_blur.release_targets();
             self.layers.drop_shadow.release_targets();
             self.layers.release_blur_pool();

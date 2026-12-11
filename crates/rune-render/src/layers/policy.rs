@@ -46,15 +46,29 @@ pub(crate) const fn layer_format_tag(f: wgpu::TextureFormat) -> u8 {
 pub const BUDGET_REF_BPP: u64 = 8;
 /// Default offscreen texture budget for `El::cache` subtrees at 8 B/px (32 MiB);
 /// SDR 4 B/px formats scale to 16 MiB via [`default_cache_budget_for_bpp`] for identical pixel capacity.
+#[cfg(not(target_arch = "wasm32"))]
 pub const DEFAULT_CACHE_BUDGET: u64 = 32 * 1024 * 1024;
+/// Default offscreen texture budget for `El::cache` subtrees at 8 B/px on `wasm32` (12 MiB;
+/// 6 MiB on 4 B/px SDR via [`default_cache_budget_for_bpp`]).
+#[cfg(target_arch = "wasm32")]
+pub const DEFAULT_CACHE_BUDGET: u64 = 12 * 1024 * 1024;
 /// Spare layer target pool ceiling at 8 B/px (`Layers::spare`, 16 MiB); SDR 4 B/px formats scale to
 /// 8 MiB via [`spare_bytes_for_bpp`], alongside `MAX_SPARE_TARGETS`.
+#[cfg(not(target_arch = "wasm32"))]
 pub const SPARE_BYTES: u64 = 16 * 1024 * 1024;
+/// Spare layer target pool ceiling at 8 B/px on `wasm32` (`Layers::spare`, 6 MiB; 3 MiB on 4 B/px SDR).
+#[cfg(target_arch = "wasm32")]
+pub const SPARE_BYTES: u64 = 6 * 1024 * 1024;
 /// Target count caps preserving pre-4B/px descriptor ceilings (D3D12 `MAX_VIEWS = 16,384`).
 pub const MAX_RETAINED_TARGETS: usize = 1024;
 pub const MAX_SPARE_TARGETS: usize = 512;
 /// Maximum width or height of a cached subtree's offscreen texture in device pixels.
+#[cfg(not(target_arch = "wasm32"))]
 pub const MAX_CACHE_DIM: u32 = 4096;
+/// Maximum width or height of a cached subtree's offscreen texture in device pixels on `wasm32`
+/// (larger subtrees route to viewport-culled `512x512` tiled backing).
+#[cfg(target_arch = "wasm32")]
+pub const MAX_CACHE_DIM: u32 = 2048;
 
 /// Scales [`DEFAULT_CACHE_BUDGET`] proportionally to `bpp` (16 MiB at 4 B/px SDR, 32 MiB at 8 B/px HDR).
 #[inline]

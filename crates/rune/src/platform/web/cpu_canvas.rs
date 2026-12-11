@@ -436,14 +436,28 @@ impl CpuCanvas {
         true
     }
 
-    /// Releases retained CPU painter caches and scratch buffers when the tab is hidden; returns
-    /// `true` if an active cached layer entry was evicted so the caller invalidates `RuntimeCore`.
+    /// Releases retained CPU painter caches, scratch buffers, and — when `all == true` (tab
+    /// hide) — the BGRA framebuffer, reusable JS `ImageData` strip, and DOM `<canvas>` backing
+    /// store; returns `true` if an active cached layer entry was evicted so the caller invalidates
+    /// `RuntimeCore`.
     pub(super) fn give_back(
         &mut self,
         all: bool,
         resident: &mut std::collections::HashMap<u64, u64>,
     ) -> bool {
-        self.painter.give_back(all, resident)
+        let evicted = self.painter.give_back(all, resident);
+        if all {
+            self.buffer = Vec::new();
+            self.image = None;
+            self.size = (0, 0);
+            self.last_degraded = false;
+            // A 0x0 canvas frees the browser's 2D backing store immediately instead of waiting for
+            // GC; the next `paint()` sees `self.size != (w, h)`, resizes the canvas, and restores
+            // `ctx.set_image_smoothing_enabled(false)` after the HTML spec's context-state reset.
+            self.canvas.set_width(0);
+            self.canvas.set_height(0);
+        }
+        evicted
     }
 
     /// The frame painted last: B, G, R, A, `size.0 * 4` bytes a row.

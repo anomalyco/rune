@@ -79,7 +79,12 @@ impl Running {
         self.disarm_gpu_pose(); self.clear_retained_present_pending();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
-        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
+        {
+            let rt = self.app.rt_mut();
+            rt.drop_images();
+            rt.rest();
+            rt.release_hidden();
+        }
         if let Some(cpu) = self.draw.cpu_mut()
             && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
         {
@@ -90,6 +95,7 @@ impl Running {
             let rt = self.app.rt_mut();
             side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
             let _ = side.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            let _ = side.renderer.core.shrink_empty_glyph_atlas(&rt.text.atlas);
             side.renderer.trim_uploads();
             let atlas = &mut rt.text.atlas;
             let resident = &atlas.resident_caches;

@@ -97,7 +97,11 @@ impl AtlasGlyph {
 /// Steady-state shelf pages (page 0 + one secondary page for ping-pong eviction).
 pub(super) const MAX_STEADY_PAGES: usize = 2;
 /// Hard ceiling on total glyph atlas pages if a single frame or unframed loop overflows.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_OVERFLOW_PAGES: usize = 8;
+/// Hard ceiling on total glyph atlas pages on `wasm32` (3 pages = 12 MiB max R8Unorm).
+#[cfg(target_arch = "wasm32")]
+pub(super) const MAX_OVERFLOW_PAGES: usize = 3;
 /// Blank entries (spaces) a page eviction keeps: they sit on no page, so an eviction leaves them
 /// until there are more than this, then drops them all.
 pub(super) const MAX_BLANKS: usize = 2048;
@@ -105,7 +109,11 @@ pub(super) const MAX_BLANKS: usize = 2048;
 /// no page too, so an eviction leaves them until there are more than this, then drops them all.
 pub(super) const MAX_EMPTY_ICONS: usize = 1024;
 /// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) before frame-boundary eviction.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const COLOR_GLYPH_BUDGET: usize = 8 * 1024 * 1024;
+/// CPU byte budget for cached RGBA colour glyphs (`color_pixels`) on `wasm32` (3 MiB).
+#[cfg(target_arch = "wasm32")]
+pub(super) const COLOR_GLYPH_BUDGET: usize = 3 * 1024 * 1024;
 /// Idle byte floor for `TextSystem::rest()` eviction of unshown RGBA colour glyphs.
 pub(super) const COLOR_GLYPH_IDLE_BUDGET: usize = 1024 * 1024;
 

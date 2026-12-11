@@ -377,3 +377,114 @@ fn paint_at_scale_renders_2x_boot_cpu_frame_while_preserving_3x_runtime_scale() 
         Some(crate::runtime::PresentedDamage::Rects(vec![[10.0, 5.0, 20.0, 10.0]])),
     );
 }
+
+#[test]
+fn cpu_canvas_hide_releases_backing_and_next_paint_reallocates_cleanly() {
+    const NATIVE_SIZE: (u32, u32) = (240, 120);
+    let mut rt = Runtime::new(
+        (),
+        |_, _| {
+            crate::col()
+                .size(NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32)
+                .fill(Color { r: 0.12, g: 0.18, b: 0.28, a: 1.0 })
+                .child(
+                    crate::text("Resume after tab hide")
+                        .key("label")
+                        .font(crate::TextStyle::new(16.0, 500.0))
+                        .color(Color { r: 0.95, g: 0.96, b: 0.98, a: 1.0 }),
+                )
+        },
+        (NATIVE_SIZE.0 as f32, NATIVE_SIZE.1 as f32),
+        Env::new(true, 1.0),
+    );
+    crate::render::cpu_boot::attach_text(&mut rt.core_mut().text.atlas);
+    rt.frame(0.0);
+
+    let mut painter = CpuPainter::new(1);
+    let mut size = (0u32, 0u32);
+    let mut buffer = Vec::<u8>::new();
+    let mut strip_h = 0u32;
+
+    let paint_once = |rt: &mut Runtime<()>,
+                      painter: &mut CpuPainter,
+                      size: &mut (u32, u32),
+                      buffer: &mut Vec<u8>,
+                      strip_h: &mut u32| {
+        let (w, h) = NATIVE_SIZE;
+        let resized = *size != (w, h);
+        if resized {
+            buffer.clear();
+            buffer.resize(w as usize * h as usize * 4, 0);
+            *strip_h = cpu_strip_height(h);
+            painter.forget();
+            *size = (w, h);
+        }
+        painter.fill_masks(&mut rt.core_mut().text.atlas);
+        let core = rt.core();
+        let scene = Scene::new(
+            &core.instances,
+            &core.text.atlas,
+            &core.images,
+            (w, h),
+            core.clear_color(),
+        )
+        .srgb_blend(core.srgb_blend())
+        .fade_stops(core.fade_stops())
+        .backdrop_filters(core.backdrop_filters())
+        .lcd(false);
+        let painted = painter
+            .paint(&scene, &mut Target::new(buffer, w, h))
+            .expect("CPU paint");
+        let plan = painter.upload_plan(&painted, (w, h));
+        (resized, plan.blit.is_some(), plan.present_rects.to_vec())
+    };
+
+    let (resized_initial, blit_initial, rects_initial) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_initial);
+    assert!(!blit_initial);
+    assert!(!rects_initial.is_empty());
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, NATIVE_SIZE.1.min(CPU_IMAGE_STRIP_MAX_ROWS));
+    let before_hide = buffer.clone();
+    let resets_before = rt.core().text.atlas.resets();
+    let outline_gen_before = rt.core().text.atlas.outlines.generation();
+
+    // Hide: exact commit_hidden() + CpuCanvas::give_back(true) contract.
+    {
+        let core = rt.core_mut();
+        core.drop_images();
+        core.rest();
+        core.release_hidden();
+        let _ = painter.give_back(true, &mut core.text.atlas.resident_caches);
+    }
+    buffer = Vec::new();
+    size = (0, 0);
+    strip_h = 0;
+
+    assert_eq!(buffer.capacity(), 0, "BGRA framebuffer freed on tab hide");
+    assert_eq!(size, (0, 0), "backing size zeroed so next paint reallocates canvas + buffer");
+    assert_eq!(strip_h, 0);
+    assert!(!cpu_needs_dpr_upgrade_redraw(size, NATIVE_SIZE));
+    assert!(!should_count_handover_drift_for_size(true, false, size, NATIVE_SIZE));
+    assert_eq!(rt.core().text.atlas.data.capacity(), 0);
+    assert!(rt.core().text.atlas.resets() > resets_before);
+    assert!(rt.core().text.atlas.outlines.generation() > outline_gen_before);
+    assert!(rt.core().commit.dirty);
+
+    // Resume: next frame rebuilds text/atlas, triggers reallocation, uploads without self-blit,
+    // and reproduces the pre-hide framebuffer bit-for-bit.
+    rt.frame(1.0 / 60.0);
+    let (resized_resume, blit_resume, rects_resume) =
+        paint_once(&mut rt, &mut painter, &mut size, &mut buffer, &mut strip_h);
+    assert!(resized_resume, "resumed paint must detect size == (0, 0) != (w, h)");
+    assert!(!blit_resume, "resumed paint must not self-blit from a cleared 0x0 canvas");
+    assert_eq!(size, NATIVE_SIZE);
+    assert_eq!(strip_h, cpu_strip_height(NATIVE_SIZE.1));
+    let strips: Vec<_> = rects_resume
+        .iter()
+        .flat_map(|&r| dirty_rect_strip_slices(NATIVE_SIZE.0, NATIVE_SIZE.1, r, CPU_IMAGE_STRIP_MAX_ROWS))
+        .collect();
+    assert!(!strips.is_empty());
+    assert_eq!(buffer, before_hide, "resumed CPU framebuffer must match pre-hide frame");
+}
