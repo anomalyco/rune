@@ -284,6 +284,7 @@ where
     let head_end = if tail_b <= budget {
         tail_b
     } else {
+        let mut prev_prefix_end = 0usize;
         loop {
             let (raw_end, hit_hard_break) = match bounded::hard_break_prefix_end(&content[..tail_b], lines, budget.min(tail_b)) {
                 Some(hb) => (hb, true),
@@ -293,6 +294,10 @@ where
             if end >= tail_b {
                 break tail_b;
             }
+            if end <= prev_prefix_end {
+                break end;
+            }
+            prev_prefix_end = end;
             let trim_floor = pills.iter().filter(|p| p.end as usize <= end).map(|p| p.end as usize).max().unwrap_or(0);
             let trimmed_end = trim_floor + content[trim_floor..end].trim_end().len();
             let l_win = make(text, Elision::new(trimmed_end, tail_b, ellipsis_len));

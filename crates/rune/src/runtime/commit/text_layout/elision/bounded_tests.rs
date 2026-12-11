@@ -100,3 +100,45 @@ fn unbreakable_tail_detects_ascii_identifiers_and_rejects_breaks() {
     assert!(!is_unbreakable_tail("abc", "def-ghi", false));
     assert!(!is_unbreakable_tail("abc", "漢字", false));
 }
+
+#[test]
+fn fixed_tail_middle_elision_terminates_on_whitespace_after_max_lines_newline() {
+    use crate::runtime::{Cx, Env, Runtime};
+    use crate::{El, MiddleTruncate, TextStyle, col, text};
+
+    let tail = "final_budget_v3.xlsx";
+    let huge = format!("line0\nline1\n   {}{tail}", "padding ".repeat(600));
+    let ref_s = format!("line0\nline1\n   padding padding {tail}");
+    let run = |content: String| {
+        fn view(s: &String, _: &mut Cx<String>) -> El {
+            let st = TextStyle::new(13.0, 400.0).lh(16.0);
+            col().w_full().child(
+                text(s.as_str())
+                    .key("t")
+                    .w(360.0)
+                    .font(st)
+                    .max_lines(2)
+                    .elide_middle_with(MiddleTruncate::tail(20).ellipsis("...")),
+            )
+        }
+        reset_clamp_probe_stats();
+        let mut rt = Runtime::new(content, view, (400.0, 400.0), Env::new(true, 2.0));
+        rt.frame(0.0);
+        let stats = clamp_probe_stats();
+        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let e = n.elided.expect("fixed-tail middle elision");
+        let spec = n.text().unwrap();
+        let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();
+        (e.drawn_text(spec, spec.content_str()), lines, stats)
+    };
+
+    let (h_shown, h_lines, (h_lay, h_cut)) = run(huge);
+    let (r_shown, r_lines, _) = run(ref_s);
+    assert_eq!(h_shown, r_shown, "bounded fixed-tail middle elision must match full layout");
+    assert_eq!(h_shown, format!("line0\nline1...{tail}"));
+    assert_eq!((h_lines, r_lines), (2, 2));
+    assert!(
+        h_lay < 1024 && h_cut < 1024,
+        "whitespace after max_lines newline must terminate immediately (lay={h_lay}B cut={h_cut}B)"
+    );
+}

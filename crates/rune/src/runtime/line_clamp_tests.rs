@@ -748,3 +748,45 @@ fn bounded_clamp_handles_combining_marks_zwj_emoji_cjk_and_rtl() {
         );
     }
 }
+
+#[test]
+fn bounded_mixed_bidi_auto_matches_full_layout() {
+    use crate::text;
+    let content = format!("(2026-12-11) [001] — {}", "שלום עולם 1234 בדיקה ABC-5678 טקסט 90 ".repeat(600));
+    fn view(s: &String, _: &mut Cx<String>) -> El {
+        col().w_full().child(text(s.as_str()).key("t").w(280.0).font(style()).max_lines(3))
+    }
+    reset_clamp_probe_stats();
+    let mut rt = Runtime::new(content.clone(), view, (320.0, 400.0), Env::new(true, 2.0));
+    rt.frame(0.0);
+    let (max_lay, max_cut) = clamp_probe_stats();
+    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let spec = n.text().unwrap();
+    assert_eq!(spec.dir(), crate::el::TextDir::Auto);
+    let b_e = n.elided.expect("bounded mixed-BiDi must clamp");
+    let b_lay = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
+
+    let mut full_rt = Runtime::new((), |_: &(), _: &mut Cx<()>| col(), (320.0, 400.0), Env::new(true, 2.0));
+    let (scale, max_w) = (2.0, 280.0 * 2.0);
+    let wrap = Some(max_w + commit::text_layout::FIT_SLACK);
+    let uncut = full_rt.text.layout_for_spec(&spec.as_text_input(scale, false), scale, wrap, parley::Alignment::Start);
+    let (f_lay, f_e) = commit::text_layout::clamped(&mut full_rt.text, spec, &content, scale, max_w, &uncut).unwrap();
+    let visual = |l: &Layout<Ink>| {
+        l.lines().map(|line| {
+            let runs: Vec<_> = line.items().filter_map(|it| match it {
+                parley::PositionedLayoutItem::GlyphRun(gr) => Some((
+                    gr.run().is_rtl(), gr.offset().to_bits(), gr.advance().to_bits(), gr.baseline().to_bits(),
+                    gr.glyphs().map(|g| (g.id, g.x.to_bits(), g.y.to_bits())).collect::<Vec<_>>(),
+                )),
+                _ => None,
+            }).collect();
+            (line.text_range(), runs)
+        }).collect::<Vec<_>>()
+    };
+    assert_eq!(b_e, f_e);
+    assert_eq!(b_e.drawn_text(spec, &content), f_e.drawn_text(spec, &content));
+    assert_eq!((b_lay.is_rtl(), b_lay.len()), (f_lay.is_rtl(), f_lay.len()));
+    assert!(b_lay.is_rtl() && b_lay.len() == 3);
+    assert_eq!(visual(b_lay.as_ref()), visual(f_lay.as_ref()));
+    assert!(max_lay < 16_384 && max_cut < 16_384, "lay={max_lay}B cut={max_cut}B");
+}
