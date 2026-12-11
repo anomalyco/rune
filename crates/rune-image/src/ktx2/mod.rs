@@ -212,8 +212,8 @@ fn parse_dfd(dfd: &[u8], default_srgb: bool) -> Result<DfdInfo, ImageError> {
             return Err(ImageError("invalid KTX2 DFD descriptor block size".into()));
         }
         if vendor_id == 0 && desc_type == 0 {
-            if block_size < 24 {
-                return Err(ImageError("truncated KTX2 basic DFD block".into()));
+            if block_size < 24 || !(block_size - 24).is_multiple_of(16) {
+                return Err(ImageError("invalid KTX2 basic DFD block size".into()));
             }
             if basic.is_none() {
                 let w2 = le_u32(dfd, pos + 8);

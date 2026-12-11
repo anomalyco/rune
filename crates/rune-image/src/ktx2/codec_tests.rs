@@ -309,7 +309,7 @@ fn software_fallback_enforces_max_alloc_for_astc_and_bc7_without_oom() {
 
     let (ktx, _) = build_ktx2(172, 256, 256, &[lv0], false, 1, 2, false, None);
     let cache = ImageCache::new(Arc::new(|| {}));
-    let img = cache.load_with_limits(ktx, ImageLimits::new().with_max_alloc(32 * 1024));
+    let img = cache.load_with_limits(ktx.clone(), ImageLimits::new().with_max_alloc(32 * 1024));
     assert_eq!(img.wait(), Ok([256, 256]));
     assert_eq!(img.decoded_bytes(), 16 * 1024);
     assert_eq!(img.to_rgba(), None, "software RGBA fallback must reject when w*h*4 > max_alloc");
@@ -322,6 +322,19 @@ fn software_fallback_enforces_max_alloc_for_astc_and_bc7_without_oom() {
     assert!(upload.decode_level_rgba(0).is_none());
     atlas.finish_block_upload(placed.page, upload);
     assert!(atlas.read_page_rgba(placed.page).is_empty(), "CpuPainter fallback must not allocate past max_alloc");
+
+    // Same tight max_alloc with gpu_only(true): once CPU blocks are evicted after upload,
+    // read_page_rgba must not allocate a 256 KiB transparent placeholder past the 32 KiB cap.
+    let img_gpu = cache.load_with_limits(ktx, ImageLimits::new().with_max_alloc(32 * 1024).with_gpu_only(true));
+    assert_eq!(img_gpu.wait(), Ok([256, 256]));
+    let placed_gpu = atlas.place(img_gpu.pixels(), [256.0, 256.0]).unwrap();
+    let upload_gpu = atlas.take_block_upload(placed_gpu.page).unwrap();
+    atlas.finish_block_upload(placed_gpu.page, upload_gpu);
+    assert_eq!(img_gpu.decoded_bytes(), 0);
+    assert!(
+        atlas.read_page_rgba(placed_gpu.page).is_empty(),
+        "gpu_only evicted placeholder must not allocate past caller max_alloc"
+    );
 
     // BC7 256x256: 64 KiB compressed vs 256 KiB RGBA.
     let bc7_lv = vec![0u8; 64 * 64 * 16];
@@ -347,6 +360,17 @@ fn ktx2_rejects_missing_basic_dfd_and_malformed_kvd_padding() {
     let dfd_off = u32::from_le_bytes(non_basic_dfd[48..52].try_into().unwrap()) as usize;
     non_basic_dfd[dfd_off + 4..dfd_off + 8].copy_from_slice(&1u32.to_le_bytes()); // vendor_id = 1
     assert!(cache.load(non_basic_dfd).wait().is_err(), "DFD without basic block must be rejected");
+
+    // 2b. Basic DFD with partial 16-byte sample record (24 + 4 = 28 B) must be rejected;
+    // exact 24 + 16 = 40 B (1 full sample record) must be accepted.
+    let mut partial_sample_dfd = vec![0u8; 32];
+    partial_sample_dfd[0..4].copy_from_slice(&32u32.to_le_bytes());
+    partial_sample_dfd[8..12].copy_from_slice(&((28u32 << 16) | 2u32).to_le_bytes());
+    assert!(parse_dfd(&partial_sample_dfd, true).is_err(), "partial basic DFD sample record must fail");
+    let mut one_sample_dfd = vec![0u8; 44];
+    one_sample_dfd[0..4].copy_from_slice(&44u32.to_le_bytes());
+    one_sample_dfd[8..12].copy_from_slice(&((40u32 << 16) | 2u32).to_le_bytes());
+    assert!(parse_dfd(&one_sample_dfd, true).is_ok(), "basic DFD with 1 full 16-byte sample record must pass");
 
     // 3. Direct validate_kvd checks: trailing unaligned bytes, missing pad, non-zero pad, missing NUL, empty key.
     assert!(validate_kvd(&[1, 0, 0]).is_err(), "unaligned KVD length must fail");

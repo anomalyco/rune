@@ -96,6 +96,7 @@ impl ImageAtlas {
             level_bytes,
             total_block_bytes: blocks.total_bytes,
             generation,
+            max_alloc: blocks.max_alloc,
         };
         let key = (pixels.id, level);
         if self.slots.get(&key).is_some_and(|s| {
@@ -250,6 +251,7 @@ impl ImageAtlas {
                 level_bytes: bmeta.level_byte_len(handle.meta.size, level),
                 total_block_bytes: bmeta.total_block_bytes,
                 generation,
+                max_alloc: bmeta.max_alloc,
             };
             let page = self.allocate_block_page(mw, mh, meta);
             self.next_upload_rev = self.next_upload_rev.wrapping_add(1).max(1);
@@ -424,12 +426,16 @@ impl ImageAtlas {
     /// a `with_gpu_only(true)` image's CPU copy has already been released.
     pub(super) fn read_block_page_rgba(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
+        let Some(meta) = page.block_meta() else { return Vec::new() };
         if let Some(rgba) = self.try_read_block_page_rgba(index) {
             return rgba;
         }
         if self.find_block_decoded(index).is_some() {
             return Vec::new();
         }
+        let Ok(len) = crate::blocks::checked_rgba_bytes(page.width, page.height, meta.max_alloc) else {
+            return Vec::new();
+        };
         for slot in self.slots.values() {
             if slot.page != index {
                 continue;
@@ -447,9 +453,6 @@ impl ImageAtlas {
                 }
             }
         }
-        match crate::blocks::checked_rgba_bytes(page.width, page.height, crate::MAX_ALLOC) {
-            Ok(len) => vec![0u8; len],
-            Err(_) => Vec::new(),
-        }
+        vec![0u8; len]
     }
 }

@@ -112,6 +112,7 @@ pub(crate) struct BlockGpuOnlyMeta {
     pub(crate) premultiplied: bool,
     pub(crate) mip_count: usize,
     pub(crate) total_block_bytes: usize,
+    pub(crate) max_alloc: u64,
 }
 
 impl BlockGpuOnlyMeta {
@@ -159,6 +160,8 @@ pub struct BlockPageMeta {
     pub total_block_bytes: usize,
     /// Owning `Pixels` frame generation at placement time.
     pub generation: u64,
+    /// Caller's effective `ImageLimits::max_alloc` cap (clamped to `MAX_ALLOC`).
+    pub(crate) max_alloc: u64,
 }
 
 /// Returns `width * height * 4` in bytes when non-zero, overflow-free, and within `max_alloc`
@@ -297,6 +300,7 @@ impl BlockMipChain {
             premultiplied: self.premultiplied,
             mip_count: self.levels.len(),
             total_block_bytes: self.total_bytes,
+            max_alloc: self.max_alloc,
         }
     }
 
