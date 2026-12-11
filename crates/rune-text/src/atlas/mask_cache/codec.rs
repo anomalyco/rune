@@ -76,10 +76,45 @@ pub(super) fn decode(bytes: &[u8], stamp: Option<u64>) -> Option<MaskCache> {
     Some(MaskCache { entries, data, color, _gauge: gauge })
 }
 
+fn push_entry(
+    budget: usize,
+    seen: &mut FxHashSet<StableKey>,
+    table: &mut Vec<u8>,
+    data: &mut Vec<u8>,
+    key: StableKey,
+    m: Option<Mask>,
+    bytes: &[u8],
+) {
+    let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
+    if i16::try_from(m.left).is_err()
+        || i16::try_from(m.top).is_err()
+        || table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()).saturating_add(bytes.len()) > budget
+        || !seen.insert(key)
+    {
+        return;
+    }
+    key.put(table);
+    for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] {
+        table.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(bytes);
+}
+
 impl Snapshot {
-    /// The cache's bytes: the masks in use (the GPU's filled again here), then earlier ones not
-    /// among them, until [`BUDGET`].
-    pub(super) fn encode(mut self) -> Vec<u8> {
+    /// The cache's bytes: the masks in use (the GPU's filled or reconstructed here), then earlier
+    /// ones not among them, until [`BUDGET`].
+    pub(super) fn encode(self) -> Vec<u8> {
+        self.encode_inner(BUDGET, None)
+    }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(super) fn encode_with_budget_counted(self, budget: usize) -> (Vec<u8>, usize) {
+        let mut reconstructed = 0usize;
+        let bytes = self.encode_inner(budget, Some(&mut reconstructed));
+        (bytes, reconstructed)
+    }
+
+    fn encode_inner(mut self, budget: usize, mut gpu_reconstructed: Option<&mut usize>) -> Vec<u8> {
         let mut filled: Vec<Vec<u8>> = vec![Vec::new(); self.fills.len()];
         let mut active_indices: Option<Vec<usize>> = None;
         let mut active_fills: Vec<QueuedFill> = Vec::new();
@@ -124,11 +159,11 @@ impl Snapshot {
             active_indices = Some(idx_map);
             self.store = Some(local);
         }
-        if let Some(store) = &self.store {
+        if let Some(store) = self.store.take() {
             let fills_slice: &[QueuedFill] = if active_indices.is_some() { &active_fills } else { &self.fills };
             for group in outline::share_rows(fills_slice) {
                 let mut outs: Vec<Vec<u8>> = group.iter().map(|_| Vec::new()).collect();
-                outline::fill_shared::<outline::F4>(store, fills_slice, &group, &mut outs, None);
+                outline::fill_shared::<outline::F4>(&store, fills_slice, &group, &mut outs, None);
                 for (&i, bytes) in group.iter().zip(outs) {
                     let dst = active_indices.as_ref().map_or(i as usize, |m| m[i as usize]);
                     filled[dst] = bytes;
@@ -140,14 +175,11 @@ impl Snapshot {
         let mut table = Vec::new();
         let mut data = Vec::new();
         let mut seen = FxHashSet::default();
-        let mut add = |key: StableKey, m: Option<Mask>, bytes: &[u8], table: &mut Vec<u8>, data: &mut Vec<u8>| {
-            let m = m.unwrap_or(Mask { w: 0, h: 0, left: 0, top: 0, lcd: false, color: false });
-            if i16::try_from(m.left).is_err() || i16::try_from(m.top).is_err() || table.len() + ENTRY_BYTES + data.len() + bytes.len() > BUDGET || !seen.insert(key) { return; }
-            key.put(table);
-            for v in [m.w | (u32::from(m.lcd) << 31) | (u32::from(m.color) << 30), m.h, m.left as u32, m.top as u32] { table.extend_from_slice(&v.to_le_bytes()); }
-            data.extend_from_slice(bytes);
-        };
+        let mut gpu_scratch = crate::raster::windfoil::GpuMaskScratch::default();
         for (key, item) in &self.items {
+            if table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()) > budget {
+                break;
+            }
             let hash = match sums.entry(key.font) {
                 std::collections::hash_map::Entry::Occupied(occ) => *occ.get(),
                 std::collections::hash_map::Entry::Vacant(vac) => {
@@ -160,22 +192,77 @@ impl Snapshot {
                 _ => StableKey::of(key, hash),
             };
             match item {
-                Item::Blank => add(stable, None, &[], &mut table, &mut data),
-                Item::Bytes(m, bytes) => add(stable, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(m, i) => if filled[*i].len() == (m.w as usize).saturating_mul(m.h as usize) { add(stable, Some(*m), &filled[*i], &mut table, &mut data); },
+                Item::Blank => push_entry(budget, &mut seen, &mut table, &mut data, stable, None, &[]),
+                Item::Bytes(m, bytes) => push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), bytes),
+                Item::Fill(m, i) => {
+                    if filled[*i].len() == (m.w as usize).saturating_mul(m.h as usize) {
+                        push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), &filled[*i]);
+                    }
+                }
+                Item::GpuMask(m) => {
+                    let Some(need) = (m.w as usize).checked_mul(m.h as usize) else { continue };
+                    if i16::try_from(m.left).is_err()
+                        || i16::try_from(m.top).is_err()
+                        || table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()).saturating_add(need) > budget
+                        || seen.contains(&stable)
+                    {
+                        continue;
+                    }
+                    let Some((blob, _)) = self.fonts.get(&key.font) else { continue };
+                    let coords: &[i16] = self
+                        .gpu_coords
+                        .get(&(key.font, key.index(), key.coords))
+                        .map_or(&[], |c| c.as_ref());
+                    if let Some(count) = gpu_reconstructed.as_deref_mut() {
+                        *count += 1;
+                    }
+                    if crate::raster::windfoil::reconstruct_gpu_mask_with_scratch(
+                        &mut gpu_scratch,
+                        key,
+                        m.w,
+                        m.h,
+                        m.lcd,
+                        blob.as_ref(),
+                        coords,
+                        self.apple_pipeline,
+                    ) {
+                        push_entry(budget, &mut seen, &mut table, &mut data, stable, Some(*m), &gpu_scratch.bytes);
+                    }
+                }
             }
         }
         for (key, item) in &self.icons {
+            if table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()) > budget {
+                break;
+            }
             match item {
-                Item::Blank => add(*key, None, &[], &mut table, &mut data),
-                Item::Bytes(m, bytes) => add(*key, Some(*m), bytes, &mut table, &mut data),
-                Item::Fill(..) => {}
+                Item::Blank => push_entry(budget, &mut seen, &mut table, &mut data, *key, None, &[]),
+                Item::Bytes(m, bytes) => push_entry(budget, &mut seen, &mut table, &mut data, *key, Some(*m), bytes),
+                Item::Fill(..) | Item::GpuMask(..) => {}
             }
         }
         if let Some(earlier) = &self.earlier {
             for (key, e) in &earlier.entries {
+                if table.len().saturating_add(ENTRY_BYTES).saturating_add(data.len()) > budget {
+                    break;
+                }
                 let bytes = &earlier.data[e.range()];
-                add(*key, Some(Mask { w: u32::from(e.w), h: u32::from(e.h), left: i32::from(e.left), top: i32::from(e.top), lcd: e.lcd(), color: e.color() }), bytes, &mut table, &mut data);
+                push_entry(
+                    budget,
+                    &mut seen,
+                    &mut table,
+                    &mut data,
+                    *key,
+                    Some(Mask {
+                        w: u32::from(e.w),
+                        h: u32::from(e.h),
+                        left: i32::from(e.left),
+                        top: i32::from(e.top),
+                        lcd: e.lcd(),
+                        color: e.color(),
+                    }),
+                    bytes,
+                );
             }
         }
         let count = (table.len() / ENTRY_BYTES) as u32;
