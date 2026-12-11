@@ -246,6 +246,9 @@ class RuneMediaPlayer private constructor(
         releaseResources()
     }
 
+    private fun isClosedOrReleased(): Boolean =
+        synchronized(resourceLock) { closed.get() || resourcesReleased.get() }
+
     private fun registerOpenedExtractor(opened: OpenedExtractor): Boolean {
         val accepted = synchronized(resourceLock) {
             if (resourcesReleased.get() || closed.get()) {
@@ -447,9 +450,14 @@ class RuneMediaPlayer private constructor(
         var audioTrack: AudioTrack? = null
 
         try {
-            if (closed.get() || resourcesReleased.get()) return
-            val opened = openExtractor(sourceKind, source, headers, streamHandle)
-            if (!registerOpenedExtractor(opened)) return
+            if (isClosedOrReleased()) return
+            val opened = openExtractorWithRegistration(
+                sourceKind,
+                source,
+                headers,
+                streamHandle,
+            ) { registerOpenedExtractor(it) } ?: return
+            if (isClosedOrReleased()) return
             val extractor = opened.extractor
 
             val tracks = selectTracks(extractor, videoEnabled)
@@ -1056,11 +1064,23 @@ class RuneMediaPlayer private constructor(
             source: String,
             headers: Map<String, String>,
             streamHandle: Long,
-        ): OpenedExtractor {
-            val extractor = MediaExtractor()
+        ): OpenedExtractor =
+            openExtractorWithRegistration(sourceKind, source, headers, streamHandle, null)
+                ?: throw IOException("media extractor initialization aborted")
+
+        private fun openExtractorWithRegistration(
+            sourceKind: Int,
+            source: String,
+            headers: Map<String, String>,
+            streamHandle: Long,
+            registerBeforeSetDataSource: ((OpenedExtractor) -> Boolean)?,
+        ): OpenedExtractor? {
+            var extractor: MediaExtractor? = null
             var pfd: ParcelFileDescriptor? = null
             var dataSource: NativeStreamDataSource? = null
+            var registered = false
             try {
+                var isHttp = false
                 when (sourceKind) {
                     SOURCE_FILE_PATH -> {
                         val file = File(source)
@@ -1068,7 +1088,6 @@ class RuneMediaPlayer private constructor(
                             throw IOException("no such file: $source")
                         }
                         pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                        extractor.setDataSource(pfd.fileDescriptor)
                     }
                     SOURCE_URI -> {
                         val uri = Uri.parse(source)
@@ -1078,7 +1097,6 @@ class RuneMediaPlayer private constructor(
                                     ?: throw IOException("Android Context is unavailable for content:// URI")
                                 pfd = ctx.contentResolver.openFileDescriptor(uri, "r")
                                     ?: throw IOException("ContentResolver returned null descriptor")
-                                extractor.setDataSource(pfd.fileDescriptor)
                             }
                             "file" -> {
                                 val host = uri.host
@@ -1087,10 +1105,9 @@ class RuneMediaPlayer private constructor(
                                 }
                                 val path = uri.path ?: throw IOException("file:// URI has no path")
                                 pfd = ParcelFileDescriptor.open(File(path), ParcelFileDescriptor.MODE_READ_ONLY)
-                                extractor.setDataSource(pfd.fileDescriptor)
                             }
                             "http", "https" -> {
-                                extractor.setDataSource(source, headers)
+                                isHttp = true
                             }
                             else -> throw IOException("unsupported media URI scheme")
                         }
@@ -1099,17 +1116,37 @@ class RuneMediaPlayer private constructor(
                         if (streamHandle == 0L) {
                             throw IOException("invalid native media stream handle")
                         }
-                        val ds = NativeStreamDataSource(streamHandle)
-                        dataSource = ds
-                        extractor.setDataSource(ds)
+                        dataSource = NativeStreamDataSource(streamHandle)
                     }
                     else -> throw IOException("unknown media source kind: $sourceKind")
                 }
-                return OpenedExtractor(extractor, pfd, dataSource)
+
+                val createdExtractor = MediaExtractor()
+                extractor = createdExtractor
+                val opened = OpenedExtractor(createdExtractor, pfd, dataSource)
+                if (registerBeforeSetDataSource != null) {
+                    if (!registerBeforeSetDataSource(opened)) {
+                        // Registration callback already released opened handles on rejection.
+                        return null
+                    }
+                    registered = true
+                }
+
+                val localPfd = opened.pfd
+                val localDataSource = opened.dataSource
+                when {
+                    localPfd != null -> createdExtractor.setDataSource(localPfd.fileDescriptor)
+                    isHttp -> createdExtractor.setDataSource(source, headers)
+                    localDataSource != null -> createdExtractor.setDataSource(localDataSource)
+                    else -> throw IOException("no media data source configured")
+                }
+                return opened
             } catch (t: Throwable) {
-                try { extractor.release() } catch (_: Throwable) {}
-                try { pfd?.close() } catch (_: Throwable) {}
-                try { dataSource?.close() } catch (_: Throwable) {}
+                if (!registered) {
+                    try { extractor?.release() } catch (_: Throwable) {}
+                    try { pfd?.close() } catch (_: Throwable) {}
+                    try { dataSource?.close() } catch (_: Throwable) {}
+                }
                 throw t
             }
         }
