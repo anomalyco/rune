@@ -657,7 +657,7 @@ impl RuntimeCore {
                 }
                 self.tree.hit_geom_gen = self.tree.hit_geom_gen.wrapping_add(1);
                 self.paint.present = Some(bridge);
-                self.sync_captured_drawn_rects_for_frame(&frame);
+                self.sync_captured_drawn_rects_for_frame(&frame, None);
                 return true;
             }
             if self.tree.built && self.tree.built_matches() {

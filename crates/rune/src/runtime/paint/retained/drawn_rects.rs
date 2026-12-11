@@ -5,7 +5,6 @@ use rune_motion::Vec2;
 
 use crate::present::{
     OpenRetainedCapture, PosePlan, PoseRejectReason, PresentBridge, PropertyUpdate,
-    ScrollThresholdBounds,
 };
 use crate::runtime::RuntimeCore;
 
