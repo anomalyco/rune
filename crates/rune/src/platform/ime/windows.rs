@@ -22,14 +22,16 @@ use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM}
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::Ime::{
-    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, GCS_COMPATTR, GCS_COMPCLAUSE, GCS_COMPSTR,
-    GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE, IMN_OPENCANDIDATE,
-    IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION, IMR_RECONVERTSTRING,
-    ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext, RECONVERTSTRING,
+    ATTR_TARGET_CONVERTED, ATTR_TARGET_NOTCONVERTED, CPS_CANCEL, GCS_COMPATTR, GCS_COMPCLAUSE,
+    GCS_COMPSTR, GCS_CURSORPOS, IMECHARPOSITION, IMN_CHANGECANDIDATE, IMN_CLOSECANDIDATE,
+    IMN_OPENCANDIDATE, IMR_CONFIRMRECONVERTSTRING, IMR_DOCUMENTFEED, IMR_QUERYCHARPOSITION,
+    IMR_RECONVERTSTRING, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    NI_COMPOSITIONSTR, RECONVERTSTRING,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, WM_IME_COMPOSITION, WM_IME_REQUEST, WM_NCDESTROY,
+    GetClientRect, WM_IME_COMPOSITION, WM_IME_NOTIFY, WM_IME_REQUEST, WM_IME_STARTCOMPOSITION,
+    WM_NCDESTROY,
 };
 
 use crate::edit::{Clause, ImeText};
@@ -140,6 +142,41 @@ pub(crate) fn has_rtl_keyboard_layout() -> bool {
         .any(|&hkl| super::is_rtl_primary_lang_id((hkl as usize as u16) & 0x03ff))
 }
 
+/// Whether a Win32 IME message arriving while no editable field is focused
+/// (`cursor_area.is_none()`) must be suppressed in the `RUNI` subclass so keeping a non-secure
+/// `HIMC` warm across internal focus hops never opens a stray composition or candidate popup.
+const fn should_suppress_ime_message(message: u32, wparam: u32, text_focused: bool) -> bool {
+    if text_focused {
+        return false;
+    }
+    match message {
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION => true,
+        WM_IME_NOTIFY => matches!(wparam, IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE),
+        _ => false,
+    }
+}
+
+fn text_focused(hwnd: HWND) -> bool {
+    WINDOWS.with_borrow(|all| {
+        all.get(&hwnd.addr())
+            .is_some_and(|w| w.cursor_area.is_some())
+    })
+}
+
+/// Cancels any active composition string on `hwnd`'s input context without touching winit's
+/// `ime_allowed` flag.
+unsafe fn cancel_himc(hwnd: HWND) {
+    // SAFETY: `hwnd` is this thread's live window; any non-null context is released before return.
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if himc.is_null() {
+            return;
+        }
+        ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+        ImmReleaseContext(hwnd, himc);
+    }
+}
+
 unsafe extern "system" fn procedure(
     hwnd: HWND,
     message: u32,
@@ -148,6 +185,14 @@ unsafe extern "system" fn procedure(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if should_suppress_ime_message(message, wparam as u32, text_focused(hwnd)) {
+        if message == WM_IME_STARTCOMPOSITION {
+            // SAFETY: this window's own input context, released immediately; cancels any stray
+            // composition if an IME activates while no editable field is focused.
+            unsafe { cancel_himc(hwnd) };
+        }
+        return 0;
+    }
     match message {
         WM_IME_COMPOSITION if super::windows_composition_has_preedit_update(lparam) => {
             // SAFETY: this window's own input context, released at once.
@@ -343,3 +388,7 @@ unsafe fn query_char_position(
     }
     1
 }
+
+#[cfg(test)]
+#[path = "windows_suppress_tests.rs"]
+mod suppress_tests;

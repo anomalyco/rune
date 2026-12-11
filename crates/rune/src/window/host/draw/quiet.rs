@@ -346,7 +346,7 @@ impl WindowFrame<'_> {
             self.host.app.rt_mut(),
             &mut self.host.secure_input,
             &mut self.host.ime,
-            self.host.ime_waits,
+            self.host.ime_waits || cfg!(target_os = "windows"),
             &self.host.clipboard,
             menu_scheme,
         );
@@ -426,6 +426,17 @@ impl WindowFrame<'_> {
             self.host.meter.set_pacing(l.pacing_state(pacing_moving));
         }
         self.state.frame_scope.end();
+        #[cfg(target_os = "windows")]
+        if !self.host.ime_waits
+            && let Some(l) = self.host.win.as_ref()
+        {
+            crate::input::host_events::sync_ime(
+                &l.window,
+                self.host.app.rt_mut(),
+                &mut self.host.ime,
+                l.window.has_focus(),
+            );
+        }
         self.host.frame_reports.unchanged(self.state.target);
     }
 
