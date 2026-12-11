@@ -1,4 +1,5 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el, text};
+use rune::accesskit::Action;
+use rune::{Cx, El, Env, HelpLook, Key, KeyEvent, Mods, Runtime, col, el, text};
 use rune_kit::{Button, Dialog, IconButton, Kit, Popover, WindowTitlebar, root};
 
 #[derive(Default)]
@@ -91,14 +92,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     root(body, layer)
 }
 
-fn send_key(rt: &mut Runtime<State>, key: Key) {
+fn send_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
     rt.key(KeyEvent { key, mods: Mods::default() });
     for _ in 0..5 {
         rt.frame(0.016);
     }
 }
 
-fn focused_key(rt: &Runtime<State>) -> Option<String> {
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
 }
 
@@ -197,4 +198,175 @@ fn cx_press_on_return_activates_kit_buttons_dialog_and_popover_close() {
     assert!(!rt.state.popover_open, "Popover internal close button closes on Return under Cx::press_on_return");
     assert_eq!(rt.state.popover_closes, 1);
     assert_eq!(focused_key(&rt).as_deref(), Some("popover-trigger"));
+}
+
+fn find_a11y<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    if v["key"] == key {
+        return Some(v);
+    }
+    v["children"].as_array()?.iter().find_map(|c| find_a11y(c, key))
+}
+
+#[test]
+fn builder_press_on_return_and_aria_disabled_on_button_and_icon_button() {
+    #[derive(Default)]
+    struct App {
+        default_presses: usize,
+        btn_default: usize,
+        btn_return: usize,
+        btn_return_off: usize,
+        icon_default: usize,
+        icon_return: usize,
+        blocked: usize,
+    }
+
+    fn view(_: &App, cx: &mut Cx<App>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.1).on_focus(true));
+        let k = Kit::neutral(true);
+        col()
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .gap(8.0)
+            .child(
+                Button::new("Default")
+                    .on_press(|s: &mut App| s.btn_default += 1)
+                    .build(&k)
+                    .key("btn-default"),
+            )
+            .child(
+                Button::new("Return")
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.btn_return += 1)
+                    .build(&k)
+                    .key("btn-return"),
+            )
+            .child(
+                Button::new("Return off")
+                    .press_on_return(true)
+                    .press_on_return(false)
+                    .on_press(|s: &mut App| s.btn_return_off += 1)
+                    .build(&k)
+                    .key("btn-return-off"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Copy default")
+                    .on_press(|s: &mut App| s.icon_default += 1)
+                    .build(&k)
+                    .key("icon-default"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Copy return")
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.icon_return += 1)
+                    .build(&k)
+                    .key("icon-return"),
+            )
+            .child(
+                Button::new("Save")
+                    .help("Sync in progress")
+                    .aria_disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("btn-aria-disabled"),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .label("Close")
+                    .help("Locked while running")
+                    .aria_disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("icon-aria-disabled"),
+            )
+            .child(
+                Button::new("Disabled")
+                    .disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("btn-disabled"),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .label("Disabled icon")
+                    .disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("icon-disabled"),
+            )
+            .child(
+                Button::new("Confirm")
+                    .on_press(|s: &mut App| s.default_presses += 1)
+                    .build(&k)
+                    .key("window-default")
+                    .default_button(),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (420.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.016);
+
+    // Without Cx::press_on_return, default and press_on_return(false) buttons route Enter to default_button.
+    for key in ["btn-default", "btn-return-off", "icon-default"] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.016);
+        send_key(&mut rt, Key::Enter);
+    }
+    assert_eq!((rt.state.btn_default, rt.state.btn_return_off, rt.state.icon_default), (0, 0, 0));
+    assert_eq!(rt.state.default_presses, 3);
+
+    // press_on_return(true) on Button and IconButton activates on Enter and preempts default_button.
+    for key in ["btn-return", "icon-return"] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.016);
+        send_key(&mut rt, Key::Enter);
+    }
+    assert_eq!((rt.state.btn_return, rt.state.icon_return), (1, 1));
+    assert_eq!(rt.state.default_presses, 3, "press_on_return(true) preempts default_button");
+
+    // Tab reaches aria_disabled Button and IconButton (exposing tooltips) and skips disabled(true) ones.
+    let mut visited = Vec::new();
+    for _ in 0..8 {
+        send_key(&mut rt, Key::Tab);
+        visited.push(focused_key(&rt).unwrap_or_default());
+    }
+    assert!(visited.iter().any(|k| k == "btn-aria-disabled"), "Tab visits aria_disabled Button: {visited:?}");
+    assert!(visited.iter().any(|k| k == "icon-aria-disabled"), "Tab visits aria_disabled IconButton: {visited:?}");
+    assert!(!visited.iter().any(|k| k == "btn-disabled"), "Tab skips disabled Button: {visited:?}");
+    assert!(!visited.iter().any(|k| k == "icon-disabled"), "Tab skips disabled IconButton: {visited:?}");
+
+    // Focusing aria_disabled buttons opens their help tooltip and ignores Space, Enter, click, and a11y click.
+    for (key, tip) in [
+        ("btn-aria-disabled", "Sync in progress"),
+        ("icon-aria-disabled", "Locked while running"),
+    ] {
+        rt.pointer_move(0.0, 0.0);
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.016);
+        assert_eq!(focused_key(&rt).as_deref(), Some(key));
+        assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some(tip));
+        send_key(&mut rt, Key::Text(" ".into()));
+        send_key(&mut rt, Key::Enter);
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(0.016);
+        assert!(!rt.accessibility_action(key, Action::Click, None));
+        let tree = rt.accessibility_json();
+        let node = find_a11y(&tree, key).unwrap();
+        let states: Vec<&str> = node["states"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert!(states.contains(&"disabled"), "{key} missing disabled state: {node}");
+    }
+    assert_eq!(rt.state.blocked, 0);
 }

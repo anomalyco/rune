@@ -158,7 +158,7 @@ impl IconButton {
         }
         let (ink, disabled_alpha) = (s.icon, s.disabled_opacity);
         let enabled = state != State::Disabled;
-        let live_inactive = state == State::Rest && !active;
+        let live_inactive = state == State::Rest && !self.common.aria_disabled && !active;
         let danger_live = self.variant == IconButtonVariant::GhostDanger && live_inactive;
         let muted_live = self.variant == IconButtonVariant::GhostMuted && live_inactive && has_hover_fill;
         let icon_hover_ink = match self.glyph {
@@ -167,7 +167,8 @@ impl IconButton {
             _ => None,
         };
         let danger_custom_live = danger_live && ink != k.c.danger.fg && matches!(self.glyph, IconGlyph::ElWith(_));
-        let mut e = s.paint(k, row().size(side, side).center().radius(radius), state, true);
+        let paint_interactive = !self.common.aria_disabled || state == State::Focus;
+        let mut e = s.paint(k, row().size(side, side).center().radius(radius), state, paint_interactive);
         if let Some(hi) = icon_hover_ink {
             e = e.hover_group_pointer().press_color(hi);
         } else if danger_custom_live {

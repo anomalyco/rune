@@ -1,4 +1,5 @@
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, el};
+use rune::accesskit::Action;
+use rune::{Cx, El, Env, HelpLook, Key, KeyEvent, Mods, Runtime, col, el};
 
 use super::*;
 
@@ -305,4 +306,304 @@ fn styled_buttons_and_toggles_match_headless_a11y_and_keyboard_activation() {
         rt.frame(1.0 / 60.0);
     }
     assert_eq!(rt.state.disabled_clicks, 0);
+}
+
+fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key)
+}
+
+#[test]
+fn aria_disabled_keeps_button_and_icon_button_tab_focusable_with_disabled_visuals_and_no_press() {
+    #[derive(Default)]
+    struct App {
+        presses: usize,
+    }
+
+    fn view(_: &App, cx: &mut Cx<App>) -> El {
+        cx.help_look(HelpLook::system(true).delay(0.1).on_focus(true));
+        let k = Kit::neutral(true);
+        col()
+            .padding(16.0)
+            .gap(6.0)
+            .child(
+                Button::new("Save")
+                    .help("Waiting for sync")
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-btn-aria"),
+            )
+            .child(
+                headless::Button::new(el().size(80.0, 24.0))
+                    .label("Save")
+                    .description("Waiting for sync")
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build()
+                    .key("h-btn-aria"),
+            )
+            .child(
+                Button::new("Bold")
+                    .variant(ButtonVariant::GhostMuted)
+                    .pressed(true)
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-toggle-aria"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Copy")
+                    .help("Nothing selected")
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-icon-aria"),
+            )
+            .child(
+                headless::Button::new(el().size(24.0, 24.0))
+                    .label("Copy")
+                    .description("Nothing selected")
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build()
+                    .key("h-icon-aria"),
+            )
+            .child(
+                Button::new("Hard off")
+                    .disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-btn-disabled"),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .label("Close")
+                    .disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-icon-disabled"),
+            )
+            .child(
+                Button::new("Both")
+                    .disabled(true)
+                    .aria_disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-btn-both"),
+            )
+            .child(
+                IconButton::new(k.glyph.close)
+                    .label("Both icon")
+                    .aria_disabled(true)
+                    .disabled(true)
+                    .on_press(|s: &mut App| s.presses += 1)
+                    .build(&k)
+                    .key("s-icon-both"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (360.0, 480.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let send = |rt: &mut Runtime<App>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    };
+
+    let tree = rt.accessibility_json();
+    assert_same_a11y(&tree, "s-btn-aria", "h-btn-aria");
+    assert_same_a11y(&tree, "s-icon-aria", "h-icon-aria");
+
+    let els = rt.elements();
+    let el_by_key = |key: &str| {
+        els.iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+    };
+
+    for key in ["s-btn-aria", "s-toggle-aria", "s-icon-aria"] {
+        let node = find_a11y(&tree, key).unwrap();
+        assert!(states_of(node).contains(&"disabled"), "{key} should report disabled state");
+        assert_eq!(actions_of(node), vec!["focus"], "{key} should advertise focus only");
+        let info = el_by_key(key);
+        assert!(info.focusable && info.disabled, "{key} stays focusable and disabled");
+        assert!(
+            (info.layer_opacity - 0.5).abs() < 1e-4,
+            "{key} applies disabled layer opacity: {}",
+            info.layer_opacity
+        );
+    }
+    assert_eq!(states_of(find_a11y(&tree, "s-toggle-aria").unwrap()), vec!["checked", "disabled"]);
+
+    for key in ["s-btn-disabled", "s-icon-disabled", "s-btn-both", "s-icon-both"] {
+        let node = find_a11y(&tree, key).unwrap();
+        assert_eq!(states_of(node), vec!["disabled"]);
+        assert!(actions_of(node).is_empty(), "{key} must stay non-focusable with no actions");
+        let info = el_by_key(key);
+        assert!(!info.focusable && info.disabled, "{key} stays unfocusable and disabled");
+    }
+
+    // Tab traverses only the aria-disabled buttons, surfaces their tooltips on focus, and skips hard-disabled ones.
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s-btn-aria"));
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Waiting for sync"));
+    send(&mut rt, Key::Text(" ".into()));
+    send(&mut rt, Key::Enter);
+
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("h-btn-aria"));
+
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s-toggle-aria"));
+    send(&mut rt, Key::Text(" ".into()));
+    send(&mut rt, Key::Enter);
+
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s-icon-aria"));
+    assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Nothing selected"));
+    send(&mut rt, Key::Text(" ".into()));
+    send(&mut rt, Key::Enter);
+
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("h-icon-aria"));
+
+    send(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("s-btn-aria"));
+
+    // Pointer clicks and AccessKit Click are ignored, while AccessKit Focus succeeds.
+    for key in ["s-btn-aria", "s-toggle-aria", "s-icon-aria"] {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+        assert!(rt.accessibility_action(key, Action::Focus, None), "{key} accepts Action::Focus");
+        assert!(!rt.accessibility_action(key, Action::Click, None), "{key} refuses Action::Click");
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.presses, 0, "aria_disabled buttons must ignore click, Space, Enter, and a11y click");
+}
+
+#[test]
+fn press_on_return_builder_activates_button_icon_button_and_toggle_on_enter() {
+    #[derive(Default)]
+    struct App {
+        btn_default: usize,
+        btn_return: usize,
+        btn_return_off: usize,
+        icon_default: usize,
+        icon_return: usize,
+        toggle_return: bool,
+        blocked: usize,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let k = Kit::neutral(true);
+        col()
+            .padding(16.0)
+            .gap(6.0)
+            .child(
+                Button::new("Default")
+                    .on_press(|s: &mut App| s.btn_default += 1)
+                    .build(&k)
+                    .key("btn-default"),
+            )
+            .child(
+                Button::new("Return")
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.btn_return += 1)
+                    .build(&k)
+                    .key("btn-return"),
+            )
+            .child(
+                Button::new("Return off")
+                    .press_on_return(true)
+                    .press_on_return(false)
+                    .on_press(|s: &mut App| s.btn_return_off += 1)
+                    .build(&k)
+                    .key("btn-return-off"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Icon default")
+                    .on_press(|s: &mut App| s.icon_default += 1)
+                    .build(&k)
+                    .key("icon-default"),
+            )
+            .child(
+                IconButton::new(k.glyph.copy)
+                    .label("Icon return")
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.icon_return += 1)
+                    .build(&k)
+                    .key("icon-return"),
+            )
+            .child(
+                Button::new("Toggle return")
+                    .pressed(s.toggle_return)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.toggle_return = !s.toggle_return)
+                    .build(&k)
+                    .key("toggle-return"),
+            )
+            .child(
+                Button::new("Aria disabled return")
+                    .aria_disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("aria-return"),
+            )
+            .child(
+                Button::new("Disabled return")
+                    .disabled(true)
+                    .press_on_return(true)
+                    .on_press(|s: &mut App| s.blocked += 1)
+                    .build(&k)
+                    .key("disabled-return"),
+            )
+    }
+
+    let mut rt = Runtime::new(App::default(), view, (360.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let send = |rt: &mut Runtime<App>, key: Key| {
+        rt.key(KeyEvent { key, mods: Mods::default() });
+        rt.frame(1.0 / 60.0);
+    };
+
+    for key in [
+        "btn-default",
+        "btn-return",
+        "btn-return-off",
+        "icon-default",
+        "icon-return",
+        "toggle-return",
+        "aria-return",
+        "disabled-return",
+    ] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        send(&mut rt, Key::Enter);
+    }
+
+    assert_eq!(rt.state.btn_default, 0, "default Button ignores Enter");
+    assert_eq!(rt.state.btn_return_off, 0, "press_on_return(false) ignores Enter");
+    assert_eq!(rt.state.icon_default, 0, "default IconButton ignores Enter");
+    assert_eq!(rt.state.btn_return, 1, "Button::press_on_return(true) activates on Enter");
+    assert_eq!(rt.state.icon_return, 1, "IconButton::press_on_return(true) activates on Enter");
+    assert!(rt.state.toggle_return, "toggle Button::press_on_return(true) activates on Enter");
+    assert_eq!(rt.state.blocked, 0, "disabled and aria_disabled ignore Enter even with press_on_return(true)");
+
+    // Default and press_on_return(false) buttons still activate on Space.
+    for key in ["btn-default", "btn-return-off", "icon-default"] {
+        rt.update(move |_, tx| tx.focus(key, true));
+        rt.frame(0.0);
+        send(&mut rt, Key::Text(" ".into()));
+    }
+    assert_eq!((rt.state.btn_default, rt.state.btn_return_off, rt.state.icon_default), (1, 1, 1));
 }
