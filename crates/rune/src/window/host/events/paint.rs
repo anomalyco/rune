@@ -63,6 +63,8 @@ impl Host {
         let satisfied = self.win.as_ref().is_some_and(Win::take_redraw_on_paint);
         // A new accent, scroller style, light/dark, contrast, reduced-motion or double-click
         // preference asks every window to redraw.
+        #[cfg(target_os = "windows")]
+        let windows_tablet_changed;
         {
             let rt = self.app.rt_mut();
             rt.set_system_accent(crate::system_accent());
@@ -70,7 +72,7 @@ impl Host {
             rt.set_system_text_scale(crate::platform::text_scale::cached());
             #[cfg(target_os = "windows")]
             {
-                rt.sync_windows_tablet_mode_if_changed();
+                windows_tablet_changed = rt.sync_windows_tablet_mode_if_changed();
                 rt.sync_windows_languages_if_changed();
             }
             #[cfg(target_os = "linux")]
@@ -85,6 +87,10 @@ impl Host {
             if self.args.theme.is_none() && let Some(dark) = self.win.as_ref().and_then(|l| crate::platform::preferences::desktop_dark(&l.window)) {
                 rt.set_system_dark(dark);
             }
+        }
+        #[cfg(target_os = "windows")]
+        if windows_tablet_changed && crate::platform::win32::touch_input::system_tablet_mode() {
+            self.note_windows_tablet_mode();
         }
         if self.app.rt().text.needs_subpixel_detection() {
             self.sync_subpixel_order();
@@ -126,9 +132,13 @@ impl Host {
             }
         }
         #[cfg(target_os = "windows")]
+        let _kb_changed = self.sync_windows_input_pane_inset();
+        #[cfg(target_os = "windows")]
         let dm_keep_polling = self.flush_direct_manipulation();
         self.redraw();
         self.shell(event_loop);
+        #[cfg(target_os = "windows")]
+        self.sync_windows_input_pane_focus();
         #[cfg(target_os = "windows")]
         if dm_keep_polling && let Some(l) = &self.win && !l.waits_for_slot() {
             l.request_redraw();

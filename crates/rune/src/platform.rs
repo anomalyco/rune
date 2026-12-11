@@ -101,6 +101,9 @@ pub(crate) mod win32_direct_manipulation;
 #[path = "platform/win32/drop_target/session.rs"]
 pub(crate) mod win32_drop_target_session;
 #[cfg(all(test, not(target_os = "windows")))]
+#[path = "platform/win32/input_pane.rs"]
+pub(crate) mod win32_input_pane;
+#[cfg(all(test, not(target_os = "windows")))]
 #[path = "platform/win32/layered.rs"]
 pub(crate) mod win32_layered;
 #[cfg(all(test, not(target_os = "windows")))]

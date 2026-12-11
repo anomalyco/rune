@@ -214,6 +214,8 @@ pub(in crate::window) struct Native {
     pub(in crate::window) drop_target: Option<crate::platform::win32::drop_target::DropTarget>,
     /// Per-window `IDirectManipulation` controller for Precision Touchpad scroll inertia and pinch.
     pub(in crate::window) direct_manipulation: Option<crate::platform::win32::direct_manipulation::DirectManipulation>,
+    /// Per-window `IFrameworkInputPane` observer and `ITipInvocation` touch-keyboard bridge.
+    pub(in crate::window) input_pane: crate::platform::win32::input_pane::InputPaneSlot,
     /// Cached DWM system backdrop state for this live `HWND` (`platform::win32::backdrop`).
     pub(in crate::window) backdrop: crate::platform::win32::backdrop::BackdropTracker,
     /// Last observed maximized state, so maximize/unmaximize transitions re-apply an active DWM

@@ -101,6 +101,8 @@ impl Host {
             }
         }
         let rt = self.app.rt_mut();
+        #[cfg(target_os = "windows")]
+        rt.set_keyboard_inset(0.0);
         rt.set_window_backdrop(crate::WindowBackdrop::None);
         #[cfg(any(
             target_os = "windows",
@@ -157,6 +159,8 @@ impl Host {
                 self.menus.detach_window();
                 self.win = None;
                 self.clear_native_handle();
+                #[cfg(target_os = "windows")]
+                self.reset_windows_input_pane_inset();
             }
             self.app.release_compositor_gpu();
             self.subtree_readbacks = Default::default();
