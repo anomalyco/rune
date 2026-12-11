@@ -149,6 +149,37 @@ impl WebWindows {
         }
     }
 
+    /// Releases retained GPU layer targets, image pages, backdrops, shaders, and upload staging
+    /// chunks on every live in-canvas window/overlay slot when the browser tab is hidden.
+    pub(super) fn give_back_gpu(&mut self) {
+        if !self.gpu.iter().any(Option::is_some) {
+            return;
+        }
+        let gpu_slots = &mut self.gpu;
+        self.manager.for_each_slot_rt_mut(|idx, rt| {
+            let Some(slot) = gpu_slots.get_mut(idx).and_then(Option::as_mut) else {
+                return;
+            };
+            let had_images = !rt.images.pages.is_empty();
+            let caches_before = rt.text.atlas.resident_caches.len();
+            let tiles_before = rt.text.atlas.resident_cache_tiles.len();
+            rt.drop_images();
+            rt.rest();
+            slot.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+            let _ = slot.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            slot.renderer.trim_uploads();
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            let evicted = atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before;
+            if had_images || evicted {
+                rt.invalidate();
+            }
+        });
+        self.staged = Vec::new();
+    }
+
     pub(super) fn release_gpu(&mut self) {
         self.gpu.clear();
         self.manager.for_each_rt_mut(|rt| {

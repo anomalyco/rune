@@ -214,7 +214,7 @@ impl CompanionStore {
     /// Records `commits` at a periodic `trim_unused()` pass and returns `true` when zero commits
     /// occurred since the previous trim/rest pass (allowing `TreeState::spare_nodes` to be freed
     /// during sustained animation/loop frames).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     pub(in crate::runtime) fn record_trim_commits(&self, commits: u64) -> bool {
         self.commits_at_last_trim.replace(commits) == commits

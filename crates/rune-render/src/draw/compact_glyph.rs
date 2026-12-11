@@ -46,7 +46,6 @@ pub const MIN_COMPACT_GLYPH_RUN: usize = 8;
 pub const COMPACT_STYLE_BLOCK_BYTES: u64 = (COMPACT_MAX_STYLES as u64) * COMPACT_STYLE_ENTRY_BYTES;
 
 /// Minimum byte floor when shrinking `CompactGlyphGpu::vertex_buffer` (256 glyphs = 6 KiB).
-#[cfg(not(target_arch = "wasm32"))]
 pub const COMPACT_GLYPH_BUFFER_MIN_BYTES: u64 = 256 * COMPACT_GLYPH_BYTES;
 
 const KIND_GLYPH_BITS: u32 = KIND_GLYPH.to_bits();

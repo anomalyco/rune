@@ -1,13 +1,10 @@
 //! Image-atlas GPU uploads, page pruning, and oversized GPU instance-buffer shrinking.
 
 use rune_image::pixels::ImageAtlas;
-#[cfg(not(target_arch = "wasm32"))]
-use crate::Instance;
-use crate::{Renderer, pipelines};
+use crate::{Instance, Renderer, pipelines};
 
 /// Minimum byte floor when shrinking `Renderer::instances` (256 instances = 32 KiB, matching
 /// initial capacity).
-#[cfg(not(target_arch = "wasm32"))]
 const INSTANCE_BUFFER_MIN_BYTES: u64 = 256 * std::mem::size_of::<Instance>() as u64;
 
 impl Renderer {
@@ -102,30 +99,35 @@ impl Renderer {
 
     /// Returns a live `wgpu::Device` handle safe to use during `trim_unused` / `give_back`
     /// (returning `None` when attached host hooks report device loss or terminal failure).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn live_device_for_trim(&self) -> Option<wgpu::Device> {
-        if self.is_host_lost_or_terminal_failed() {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if self.is_host_lost_or_terminal_failed() {
+                return None;
+            }
+            if let Some(hooks) = &self.host_hooks {
+                let mut out = None;
+                hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));
+                return out;
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        if self.host_hooks.as_ref().is_some_and(|h| h.is_lost()) {
             return None;
         }
-        if let Some(hooks) = &self.host_hooks {
-            let mut out = None;
-            hooks.with_live_device_for_trim(&mut |device| out = Some(device.clone()));
-            out
-        } else {
-            self.uploads.device.clone()
-        }
+        self.uploads.device.clone()
     }
 
     /// Recreates `self.instances` at a smaller power-of-two byte size when its capacity is at
     /// least 4x `used_bytes.max(INSTANCE_BUFFER_MIN_BYTES)`, forgetting the upload baseline,
     /// cached loop units, and any armed retained pose so the next `prepare` repopulates cleanly.
-    #[cfg(not(target_arch = "wasm32"))]
     fn shrink_instance_buffer_if_oversized(&mut self, used_bytes: u64) -> bool {
         let Some(device) = self.live_device_for_trim() else { return false };
         let wide_shrunk = self.instances.shrink_if_oversized(&device, used_bytes, INSTANCE_BUFFER_MIN_BYTES);
         let compact_shrunk = self.shrink_compact_glyphs_if_oversized(&device);
         if wide_shrunk || compact_shrunk {
             self.forget_instances();
+            #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
             self.disarm_pose();
         }
@@ -136,7 +138,6 @@ impl Renderer {
     /// clears drawn instance counts/batches, and shrinks an oversized GPU instance buffer back to
     /// its floor. Returns whether any texture was held. The next `upload_images` recreates
     /// textures for pages still present in `ImageAtlas`.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn clear_images(&mut self) -> bool {
         let had = self.images.iter().any(Option::is_some);
         self.count = 0;
@@ -150,11 +151,11 @@ impl Renderer {
             self.layers.clear_images();
             if had { self.layers.bump_image_content_gen(); }
         }
-        #[cfg(feature = "alloc-sites")]
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if had_slots || had || shrunk {
             self.report_pools();
         }
-        #[cfg(not(feature = "alloc-sites"))]
+        #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
         let _ = shrunk;
         had
     }
@@ -164,7 +165,6 @@ impl Renderer {
     /// instance buffer (4x hysteresis). Releases layer image bind groups only for dropped slots so
     /// unaffected targets stay bound and no freed texture is held. Returns whether any GPU image
     /// texture was dropped.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn prune_images(&mut self, images: &ImageAtlas) -> bool {
         // Trim quiet CPU compact-glyph delta shadows independently of live GPU device availability.
         self.trim_compact_glyph_cpu_shadow(Some(rune_core::time::now()));
@@ -191,11 +191,11 @@ impl Renderer {
             self.layers.prune_stale_image_bindings();
             self.layers.bump_image_content_gen();
         }
-        #[cfg(feature = "alloc-sites")]
+        #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         if changed || shrunk {
             self.report_pools();
         }
-        #[cfg(not(feature = "alloc-sites"))]
+        #[cfg(not(all(feature = "alloc-sites", not(target_arch = "wasm32"))))]
         let _ = shrunk;
         dropped
     }

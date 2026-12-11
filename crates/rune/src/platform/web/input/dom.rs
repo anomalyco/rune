@@ -69,13 +69,31 @@ impl Running {
         // Commit cancellation, FocusLost, FinishIme and poll now: browsers pause rAF while hidden.
         self.commit_dom_frame(window, false);
         self.disarm_gpu_pose(); self.clear_retained_present_pending();
+        let caches_before = self.app.rt().text.atlas.resident_caches.len();
+        let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
+        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
         if let Some(cpu) = self.draw.cpu_mut()
             && cpu.give_back(true, &mut self.app.rt_mut().text.atlas.resident_caches)
         {
             self.app.rt_mut().invalidate();
         }
+        if let Some(side) = self.draw.gpu_mut() {
+            side.damage.reset();
+            let rt = self.app.rt_mut();
+            side.renderer.core.sync_outline_used_rows(rt.text.atlas.outlines.rows());
+            let _ = side.renderer.give_back(true, &mut rt.text.atlas.resident_caches, &rt.images);
+            side.renderer.trim_uploads();
+            let atlas = &mut rt.text.atlas;
+            let resident = &atlas.resident_caches;
+            atlas.resident_cache_tiles.retain(|node, _| resident.contains_key(node));
+            let evicted = atlas.resident_caches.len() != caches_before
+                || atlas.resident_cache_tiles.len() != tiles_before;
+            if evicted {
+                rt.invalidate();
+            }
+        }
         self.in_canvas.give_back_cpu();
-        self.app.rt_mut().drop_images(); self.app.rt_mut().rest();
+        self.in_canvas.give_back_gpu();
     }
 
     /// Handles one DOM event. Returns whether a frame must be drawn: a page's scroll only draws
@@ -170,7 +188,10 @@ impl Running {
                     InitAction::NoOp => return false,
                 }
             }
-            Some("viewport") => if !self.apply_viewport(event, window) { return false; },
+            // Coalesce viewport and visualViewport resize/scroll updates onto the next rAF
+            // instead of running a synchronous frame inside the DOM event (avoids 2x work
+            // per vsync during iOS virtual keyboard animations).
+            Some("viewport") => return self.apply_viewport(event, window),
             Some("dpr") => {
                 let size = window.inner_size();
                 let scale = event["scale"].as_f64().unwrap_or_else(|| window.scale_factor()).max(0.5) as f32;

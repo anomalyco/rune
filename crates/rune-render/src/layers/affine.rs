@@ -165,7 +165,6 @@ impl AffinePipelines {
         Self { layout, shader: None, entries: Vec::new() }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
     }

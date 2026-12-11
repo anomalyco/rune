@@ -202,7 +202,7 @@ impl RuntimeCore {
     /// Drops in-flight text flights, cached glyph and icon masks, outline records, cached glyph
     /// runs and cached text quads when a hidden non-prewarmed overlay gives its GPU surface back.
     /// The next visible frame places what it draws again.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn drop_hidden_masks(&mut self) {
         self.paint.fast.invalidate_idle();
         self.motion.clear_flights();
@@ -316,7 +316,7 @@ impl RuntimeCore {
     /// virtual lists warm, skips full companion thread-local rest hooks, O(words) rewind-tape
     /// compaction (shrinking only slack rewind buffer capacities with 2× hysteresis), and
     /// `App::on_rest`, never disturbs active loops or springs, and never marks the view dirty.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn trim_unused(&mut self) {
         // Release `spare_nodes` elements before trimming text/images so stale `Rc<Layout>`
         // references from prior commits drop their strong counts on this pass; if zero view
@@ -324,12 +324,22 @@ impl RuntimeCore {
         let drop_spare = self.host.companion.record_trim_commits(self.commit.commits);
         self.prune_path_ids();
         self.tree.rest(drop_spare, !self.commit.memo.is_empty());
-        let now_s = self.now_clock();
-        self.commit.trim_unused(now_s);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now_s = self.now_clock();
+            self.commit.trim_unused(now_s);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.commit.retained.trim_unused();
+            self.commit.layout.trim_in_place(false);
+            self.commit.sync_layout_gauge();
+        }
         self.touch_visible_glyph_cache();
         self.text.trim_unused();
         self.images.trim_unused();
         self.motion.rest(&self.tree.node_index);
+        #[cfg(not(target_arch = "wasm32"))]
         self.motion.trim_unused();
         self.shrink_frame_tables(false);
         self.host.companion.trim_unused(self.commit.commits);

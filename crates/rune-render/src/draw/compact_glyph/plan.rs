@@ -329,7 +329,6 @@ impl CompactGlyphPlan {
             + self.styles.capacity() * std::mem::size_of::<CompactGlyphStyle>()
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_oversized(&mut self) {
         let r_target = self.runs.len().max(16);
         if self.runs.capacity() > r_target.saturating_mul(2) {

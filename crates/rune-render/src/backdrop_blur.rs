@@ -340,7 +340,6 @@ impl BackdropBlur {
 
     /// Drops the pyramid and the bindings of the pooled backdrops, which `Renderer::give_back`
     /// drops; the next blurred frame makes them again.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn give_back(&mut self) {
         self.drop_pyramid();
         self.first.clear();
@@ -370,7 +369,6 @@ impl BackdropBlur {
     }
 
     /// Drops the retained composite `ShaderModule` while keeping compiled composite pipelines.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.warmed.drop_shader_module();
         if let Some(f) = &mut self.filter { f.shader = None; }

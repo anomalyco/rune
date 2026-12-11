@@ -192,7 +192,6 @@ impl WarmedBackdropBlur {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.composite = None;
     }

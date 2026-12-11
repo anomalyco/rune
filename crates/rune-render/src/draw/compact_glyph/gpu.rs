@@ -8,7 +8,6 @@ use std::ops::Range;
 use rune_staging::{GrowBuffer, Staging};
 
 use super::super::classify::{COMPACT_GLYPH_BYTES, COMPACT_MAX_STYLES, COMPACT_STYLE_ENTRY_BYTES};
-#[cfg(not(target_arch = "wasm32"))]
 use super::COMPACT_GLYPH_BUFFER_MIN_BYTES;
 pub use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 use super::pipeline::{get_or_build_base, get_or_build_pipeline, supports_compact_glyphs};
@@ -96,7 +95,6 @@ pub struct CompactGlyphGpu {
     pub(crate) flushed_ranges_scratch: Vec<Range<usize>>,
     prev_glyphs: Vec<CompactGlyphInstance>,
     prev_styles: Vec<CompactGlyphStyle>,
-    #[cfg(not(target_arch = "wasm32"))]
     last_uploaded: rune_core::time::Instant,
     pub vertex_buffer: GrowBuffer,
     pub style_buffer: wgpu::Buffer,
@@ -195,7 +193,6 @@ impl CompactGlyphGpu {
             flushed_ranges_scratch: Vec::new(),
             prev_glyphs: Vec::new(),
             prev_styles: Vec::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             last_uploaded: rune_core::time::now(),
             vertex_buffer,
             style_buffer,
@@ -413,10 +410,7 @@ impl CompactGlyphGpu {
         staging: &Staging,
         retained_glyphs: usize,
     ) -> (u64, u64) {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.last_uploaded = rune_core::time::now();
-        }
+        self.last_uploaded = rune_core::time::now();
         if self.plan.is_empty() {
             self.prev_glyphs.clear();
             self.prev_styles.clear();
@@ -553,7 +547,6 @@ impl CompactGlyphGpu {
 
     /// Trims CPU delta shadows (`prev_glyphs`/`prev_styles`) and oversized CPU scratch vectors
     /// independently of GPU device availability.
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn trim_cpu_shadow(&mut self, quiet_now: Option<rune_core::time::Instant>) {
         let should_release = quiet_now.is_none_or(|now| {
             now.saturating_duration_since(self.last_uploaded)
@@ -583,7 +576,6 @@ impl CompactGlyphGpu {
 
     /// Shrinks oversized GPU vertex and style buffers with 4x hysteresis. Returns `true` when
     /// any GPU buffer was replaced (caller must forget upload baselines).
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn shrink_gpu_buffers_if_oversized(&mut self, device: &wgpu::Device) -> bool {
         let used_glyph_bytes = (self.plan.glyphs.len() as u64).saturating_mul(COMPACT_GLYPH_BYTES);
         let mut gpu_replaced = self.vertex_buffer.shrink_if_oversized(

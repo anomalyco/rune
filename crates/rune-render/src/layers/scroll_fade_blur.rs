@@ -491,7 +491,6 @@ impl ScrollFadeBlurPipelines {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_modules(&mut self) {
         self.pass1_shader = None;
         self.pass2_shader = None;

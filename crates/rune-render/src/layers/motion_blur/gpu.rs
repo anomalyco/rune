@@ -68,7 +68,6 @@ impl MotionBlurPipelines {
         Self { layout, mb_layout, shader: None, entries: Vec::new(), stride, capacity, uniforms, bind_group }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
     pub fn drop_shader_module(&mut self) {
         self.shader = None;
     }

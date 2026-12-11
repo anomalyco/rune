@@ -222,7 +222,6 @@ impl Renderer {
 
     /// Records per-page live row counts after glyph uploads so `trim_unused` / `give_back`
     /// can shrink oversized non-Apple pages without disturbing externally populated pages.
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn sync_atlas_used_rows(&mut self, atlas: &Atlas) {
         self.uploads.atlas_used_rows.clear();
         let used0 = if self.uploads.external_atlas_rows(0) > 0 { self.atlas.height() } else { atlas.page_rows(0) };
@@ -238,7 +237,6 @@ impl Renderer {
     /// power-of-two page (`ATLAS_START_ROWS..=ATLAS_SIZE`), rebinds, and submits the copy so the
     /// oversized texture drops immediately. Never runs on Apple Silicon (keeping `R8Unorm` pages
     /// off `COPY_SRC` and in `MTLStorageMode::Shared` with zero blits).
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shrink_oversized_glyph_atlas(&mut self) -> bool {
         if !GPU_ATLAS_COPY_ON_SHRINK {
             return false;
