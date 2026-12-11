@@ -310,9 +310,91 @@ fn nested_landmark_entry_does_not_claim_enclosing_landmark() {
 }
 
 #[test]
+fn nested_landmark_before_outer_tab_stop_falls_back_to_outer_own_button() {
+    struct State {
+        outer_has_own_button: bool,
+        outer_has_disabled_entry: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut main = col().key("main").role("main").size(300.0, 200.0)
+            .child(
+                col().key("search").role("search").size(260.0, 80.0)
+                    .child(btn("search-clear"))
+                    .child(btn("search-input").landmark_entry()),
+            );
+        if s.outer_has_own_button {
+            main = main.child(btn("main-btn"));
+        }
+        if s.outer_has_disabled_entry {
+            main = main.child(btn("main-entry").disabled(true).landmark_entry());
+        }
+        col().size(320.0, 240.0).child(main)
+    }
+
+    // 1. Nested search landmark appears before outer main's own button: F6 into main lands on
+    //    main-btn (nearest-landmark ownership), not on search's Tab stop.
+    let mut rt = Runtime::new(
+        State { outer_has_own_button: true, outer_has_disabled_entry: false },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("main-btn"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("main-btn"));
+
+    // Shift+F6 from unfocused enters nested search first, then outer main's own button.
+    let mut rt = Runtime::new(
+        State { outer_has_own_button: true, outer_has_disabled_entry: false },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-input"));
+    shift_f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("main-btn"));
+
+    // 2. When outer's own landmark_entry is disabled, fallback still picks outer's own button.
+    let mut rt = Runtime::new(
+        State { outer_has_own_button: true, outer_has_disabled_entry: true },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("main-btn"));
+
+    // 3. Only when outer has no direct Tab stop of its own does F6 fall into the nested landmark.
+    let mut rt = Runtime::new(
+        State { outer_has_own_button: false, outer_has_disabled_entry: false },
+        view,
+        (320.0, 240.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    f6(&mut rt);
+    assert_eq!(focused_key(&rt).as_deref(), Some("search-clear"));
+}
+
+#[test]
 fn landmark_entry_preserves_hot_sizes_updates_keep_epoch_and_respects_modal() {
-    assert_eq!(std::mem::size_of::<El>(), 160);
-    assert_eq!(std::mem::size_of::<super::Node>(), 144);
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160);
+        assert_eq!(std::mem::size_of::<super::Node>(), 144);
+    }
     assert!(el().cold.focus.is_empty());
 
     #[derive(Default)]

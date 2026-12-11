@@ -465,8 +465,9 @@ impl RuntimeCore {
                 let first = order
                     .iter()
                     .copied()
-                    .find(|&j| path_inside(&self.tree.nodes, j, i))
-                    .or_else(|| self.landmark_entry_in(i, &order))?;
+                    .find(|&j| landmark_of(&self.tree.nodes, j) == Some(i))
+                    .or_else(|| self.landmark_entry_in(i, &order))
+                    .or_else(|| order.iter().copied().find(|&j| path_inside(&self.tree.nodes, j, i)))?;
                 Some((i, first))
             })
             .collect();
