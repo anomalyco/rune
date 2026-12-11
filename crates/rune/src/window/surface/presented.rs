@@ -330,7 +330,7 @@ impl Presented {
         Self::settle_core(this, rt.core(), config, moving, next_tick, rests, composed)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), any(test, target_os = "windows", target_os = "linux", target_os = "macos")))]
     #[inline(always)]
     pub(crate) fn settle_core(
         this: &mut Option<Self>,

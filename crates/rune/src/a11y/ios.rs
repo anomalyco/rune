@@ -73,6 +73,7 @@ impl IosTraits {
         Self(self.0 | other.0)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) const fn is_empty(self) -> bool {
         self.0 == 0
@@ -114,6 +115,7 @@ impl IosFrame {
     }
 
     /// Translates this view-local point frame into screen point coordinates given `view_origin`.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn to_screen_rect(self, view_origin_in_screen: (f64, f64)) -> Self {
         let ox = if view_origin_in_screen.0.is_finite() { view_origin_in_screen.0 } else { 0.0 };

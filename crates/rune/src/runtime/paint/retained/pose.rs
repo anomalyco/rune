@@ -630,8 +630,8 @@ impl RuntimeCore {
 
     /// Whether the window has live retained layers and therefore requests platform scanout
     /// confirmation (`false` with zero cost on ordinary windows).
+    #[cfg(any(test, target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
     #[inline]
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn wants_present_feedback(&self) -> bool {
         self.paint.has_active_retained_layers()
     }

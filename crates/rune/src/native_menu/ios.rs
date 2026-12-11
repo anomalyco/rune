@@ -431,7 +431,7 @@ fn plan_sections(
 /// entries and titling named top-level menus with `label_menu(name)`.
 #[cfg(test)]
 #[inline]
-pub(crate) fn plan_menu(
+pub(super) fn plan_menu(
     descriptions: &[Description],
     label_menu: impl Fn(&str) -> String,
 ) -> MenuPlan {

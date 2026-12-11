@@ -75,6 +75,7 @@ pub(crate) enum PlatformFocusEvent {
     Refused { view: NativeViewId, seq: u64 },
     /// The user clicked (or app code moved first responder) directly into a subview of `view`
     /// without Rune initiating `Enter`.
+    #[cfg_attr(all(target_os = "ios", not(test)), allow(dead_code))]
     ClickedIn { view: NativeViewId },
     /// The user tabbed past the last key view (`Forward`) or Shift+Tabbed before the first key
     /// view (`Backward`) inside `view`.
