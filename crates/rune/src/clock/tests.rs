@@ -198,3 +198,69 @@ fn linux_clock_watch_starts_and_drops_cleanly() {
     assert!(watch.is_some(), "LinuxClockWatch initializes timerfd + eventfd cleanly");
     drop(watch);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_clock_watch_detects_localtime_delete_and_move_away() {
+    use std::sync::{Arc, Mutex, mpsc};
+
+    assert_ne!(linux::ETC_INOTIFY_MASK & libc::IN_DELETE, 0);
+    assert_ne!(linux::ETC_INOTIFY_MASK & libc::IN_MOVED_FROM, 0);
+
+    let root = std::env::temp_dir().join(format!("rune-clock-linux-{}", std::process::id()));
+    let etc_dir = root.join("etc");
+    let outside_dir = root.join("outside");
+    drop(std::fs::remove_dir_all(&root));
+    std::fs::create_dir_all(&etc_dir).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+
+    let localtime = etc_dir.join("localtime");
+    std::fs::write(&localtime, b"TZif2-a").unwrap();
+
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let watch = linux::LinuxClockWatch::new_in_dir(
+        Arc::new(move |kind| {
+            drop(tx.lock().unwrap().send(kind));
+        }),
+        etc_dir.clone(),
+        false,
+    )
+    .expect("LinuxClockWatch initializes on temp dir");
+
+    // Deleting `/etc/localtime` fires `IN_DELETE` and reverts the system time zone to UTC.
+    std::fs::remove_file(&localtime).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(ClockChangeKind::TimeZoneChanged),
+        "deleting localtime must emit TimeZoneChanged via IN_DELETE",
+    );
+
+    // Moving `localtime` back in fires `IN_MOVED_TO`.
+    let staged = outside_dir.join("localtime.staged");
+    std::fs::write(&staged, b"TZif2-b").unwrap();
+    std::fs::rename(&staged, &localtime).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(ClockChangeKind::TimeZoneChanged),
+        "moving localtime into watched dir must emit TimeZoneChanged",
+    );
+
+    // Moving `localtime` out of the watched dir fires only `IN_MOVED_FROM` on `etc_dir`.
+    let moved_out = outside_dir.join("localtime.moved");
+    std::fs::rename(&localtime, &moved_out).unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(2)),
+        Ok(ClockChangeKind::TimeZoneChanged),
+        "moving localtime out of watched dir must emit TimeZoneChanged via IN_MOVED_FROM",
+    );
+
+    // Unrelated file deletions in `/etc` must not emit false `TimeZoneChanged` events.
+    let unrelated = etc_dir.join("hosts");
+    std::fs::write(&unrelated, b"127.0.0.1 localhost\n").unwrap();
+    std::fs::remove_file(&unrelated).unwrap();
+    assert_eq!(rx.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout));
+
+    drop(watch);
+    drop(std::fs::remove_dir_all(&root));
+}

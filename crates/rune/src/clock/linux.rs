@@ -6,10 +6,11 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::OsString;
+use std::ffi::{CString, OsString};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use super::{ClockEmit, classify_linux_clock_wake};
@@ -21,6 +22,14 @@ const TFD_TIMER_CANCEL_ON_SET: libc::c_int = 1 << 1;
 /// Far-future re-arm horizon (1 year in seconds) so the `CLOCK_REALTIME` timerfd stays armed
 /// without waking periodically while remaining well inside 32- and 64-bit `time_t`.
 const REARM_HORIZON_SECS: i64 = 365 * 24 * 60 * 60;
+/// `inotify` watch mask on `/etc` covering in-place writes, atomic replacements, metadata updates,
+/// and removal or move-away of `/etc/localtime` (which reverts the system time zone to UTC).
+pub(super) const ETC_INOTIFY_MASK: u32 = libc::IN_CLOSE_WRITE
+    | libc::IN_MOVED_TO
+    | libc::IN_MOVED_FROM
+    | libc::IN_CREATE
+    | libc::IN_DELETE
+    | libc::IN_ATTRIB;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LocaltimeStat {
@@ -33,8 +42,8 @@ struct LocaltimeStat {
     ctime_nsec: i64,
 }
 
-fn localtime_stat() -> Option<LocaltimeStat> {
-    let meta = std::fs::metadata(Path::new("/etc/localtime")).ok()?;
+fn localtime_stat(path: &Path) -> Option<LocaltimeStat> {
+    let meta = std::fs::metadata(path).ok()?;
     Some(LocaltimeStat {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -54,10 +63,10 @@ struct TzFingerprint {
 }
 
 impl TzFingerprint {
-    fn current() -> Self {
-        let tz = crate::env::var_os("TZ");
-        let tzdir = crate::env::var_os("TZDIR");
-        let localtime = if tz.is_none() { localtime_stat() } else { None };
+    fn current(localtime_path: &Path, check_tz_env: bool) -> Self {
+        let tz = if check_tz_env { crate::env::var_os("TZ") } else { None };
+        let tzdir = if check_tz_env { crate::env::var_os("TZDIR") } else { None };
+        let localtime = if tz.is_none() { localtime_stat(localtime_path) } else { None };
         Self { tz, tzdir, localtime }
     }
 }
@@ -86,7 +95,8 @@ fn arm_cancel_on_set(timer_fd: libc::c_int) -> bool {
     }
 }
 
-fn open_etc_inotify() -> Option<OwnedFd> {
+fn open_dir_inotify(dir: &Path) -> Option<OwnedFd> {
+    let c_dir = CString::new(dir.as_os_str().as_bytes()).ok()?;
     // SAFETY: `inotify_init1` takes flags only and returns a new fd or -1.
     let raw = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
     if raw < 0 {
@@ -94,14 +104,13 @@ fn open_etc_inotify() -> Option<OwnedFd> {
     }
     // SAFETY: `raw` is a newly created valid fd owned exclusively here.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-    let mask = libc::IN_CLOSE_WRITE | libc::IN_MOVED_TO | libc::IN_CREATE | libc::IN_ATTRIB;
-    // SAFETY: `c"/etc"` is a valid NUL-terminated path and `fd` is a valid inotify fd.
-    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c"/etc".as_ptr(), mask) };
+    // SAFETY: `c_dir` is a valid NUL-terminated path and `fd` is a valid inotify fd.
+    let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), c_dir.as_ptr(), ETC_INOTIFY_MASK) };
     (wd >= 0).then_some(fd)
 }
 
 fn drain_fd(fd: libc::c_int) {
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     loop {
         // SAFETY: `fd` is non-blocking and `buf` is valid writable storage of `buf.len()` bytes.
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
@@ -120,6 +129,10 @@ pub(super) struct LinuxClockWatch {
 
 impl LinuxClockWatch {
     pub(super) fn new(emit: ClockEmit) -> Option<Self> {
+        Self::new_in_dir(emit, PathBuf::from("/etc"), true)
+    }
+
+    pub(super) fn new_in_dir(emit: ClockEmit, etc_dir: PathBuf, check_tz_env: bool) -> Option<Self> {
         // SAFETY: creating non-blocking close-on-exec timerfd and eventfd descriptors.
         let timer_raw = unsafe {
             libc::timerfd_create(libc::CLOCK_REALTIME, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
@@ -141,11 +154,23 @@ impl LinuxClockWatch {
         // SAFETY: `stop_raw` is a valid newly created fd.
         let stop_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(stop_raw) });
         let worker_stop = Arc::clone(&stop_fd);
-        let inotify_fd = open_etc_inotify();
+        let inotify_fd = open_dir_inotify(&etc_dir);
+        let localtime_path = etc_dir.join("localtime");
+        let initial_tz = TzFingerprint::current(&localtime_path, check_tz_env);
 
         let spawned = std::thread::Builder::new()
             .name("rune-clock-watch".into())
-            .spawn(move || watch_loop(emit, worker_stop, timer_fd, inotify_fd));
+            .spawn(move || {
+                watch_loop(
+                    emit,
+                    worker_stop,
+                    timer_fd,
+                    inotify_fd,
+                    localtime_path,
+                    check_tz_env,
+                    initial_tz,
+                )
+            });
 
         spawned.ok().map(|_| Self { stop_fd })
     }
@@ -172,8 +197,10 @@ fn watch_loop(
     stop_fd: Arc<OwnedFd>,
     timer_fd: OwnedFd,
     inotify_fd: Option<OwnedFd>,
+    localtime_path: PathBuf,
+    check_tz_env: bool,
+    mut last_tz: TzFingerprint,
 ) {
-    let mut last_tz = TzFingerprint::current();
     let mut fds = [
         libc::pollfd { fd: stop_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: timer_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -234,7 +261,7 @@ fn watch_loop(
         }
 
         if timer_canceled || inotify_fired {
-            let next_tz = TzFingerprint::current();
+            let next_tz = TzFingerprint::current(&localtime_path, check_tz_env);
             let tz_changed = next_tz != last_tz;
             if tz_changed {
                 last_tz = next_tz;
