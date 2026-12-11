@@ -6,10 +6,7 @@
 //! (`ui/src/navigation/menu/machine.ts`): focus returns to the trigger as the menu closes,
 //! without a ring when the pointer opened it.
 
-use std::any::Any;
-use std::cell::RefCell;
 use std::rc::Rc;
-use std::time::Duration;
 
 mod access_key;
 #[cfg(test)]
@@ -17,6 +14,8 @@ mod access_key_tests;
 mod aim;
 #[cfg(test)]
 mod aim_tests;
+#[cfg(test)]
+mod ergonomics_tests;
 #[cfg(test)]
 mod focus_return_tests;
 #[cfg(test)]
@@ -29,15 +28,20 @@ mod menubar_tests;
 mod press_tests;
 #[cfg(test)]
 mod tests;
+mod wiring;
 
 pub use item::MenuItem;
 pub use menubar::{Menubar, MenubarMenu, MenubarState, native_menu_bar};
 
-use rune::{Color, El, Key, KeyEvent, PointerPress, Tx, col, el, row, text};
+use rune::{Color, El, PointerPress, Tx, col, el, row, text};
 
 use super::overlay::{Modal, Placement, anchor_trigger, dismissal_tx, push_anchored_modal, scrim_key, trigger_key};
 use super::popover::fit_scroll_bar;
-use crate::{Kit, headless};
+use crate::{Kit, MenuCheckPlacement, headless};
+use wiring::{
+    AnyState, Bind, Closers, Dismiss, HoverFn, KeyFn, Look, MenuStyle, RowHover, SetOpen,
+    close_submenus, open_submenus, plain, submenu_arrows,
+};
 
 /// A menu at a secondary-press position. Store the point from `El::on_secondary_press`
 /// in app state; clear it in `on_close` and item callbacks. Uses Menu's flipping anchor.
@@ -47,96 +51,6 @@ pub fn context_menu(key: impl Into<String>, trigger: El, point: Option<PointerPr
     match point {
         Some(p) => menu.at(p.x, p.y),
         None => menu,
-    }
-}
-
-/// How long the pointer rests on a row before its submenu opens.
-const SUBMENU_HOVER_DELAY: Duration = Duration::from_millis(200);
-/// How long the pointer rests on a sibling row (outside an open submenu's safe triangle) before
-/// closing the open submenu or switching to the sibling's submenu.
-const SUBMENU_SWITCH_DELAY: Duration = Duration::from_millis(100);
-
-type AnyState = dyn Any + 'static;
-type SetOpen = Rc<dyn Fn(&mut AnyState, bool)>;
-type HoverFn = Rc<dyn Fn(&mut AnyState, bool, &mut Tx)>;
-type KeyFn = Rc<dyn Fn(&mut AnyState, &KeyEvent, &mut Tx) -> bool>;
-type PressFn = Rc<dyn Fn(&mut AnyState, &mut Tx)>;
-type Bind<F> = Rc<dyn Fn(El, F) -> El>;
-/// Closers of every controlled submenu open in a menu, its nested submenus' included.
-type Closers = Rc<[SetOpen]>;
-/// `Menu::on_close`'s dismissal, built once the menu knows which submenus to close with it.
-type Dismiss = Box<dyn FnOnce(Closers) -> (El, Modal)>;
-
-/// Closes the menu's open controlled submenus, so the next time it opens they start closed.
-fn close_submenus(closers: &[SetOpen], s: &mut AnyState) {
-    for close in closers {
-        close(&mut *s, false);
-    }
-}
-
-/// Closes every open controlled sibling submenu whose entry index differs from `keep`.
-/// Returns whether at least one sibling closer ran.
-fn close_other_submenus(closers: &[(usize, String, SetOpen)], keep: usize, s: &mut AnyState) -> bool {
-    let mut changed = false;
-    for (i, _, close) in closers {
-        if *i != keep {
-            close(&mut *s, false);
-            changed = true;
-        }
-    }
-    changed
-}
-
-/// Collects the closers of `entries`' open controlled submenus and of submenus open inside them.
-fn open_submenus(entries: &[MenuEntry], out: &mut Vec<SetOpen>) {
-    for entry in entries {
-        if let MenuEntry::Item(item) = entry
-            && let Some((sub, true)) = &item.sub
-        {
-            if let Some(t) = &item.sub_toggle {
-                out.push(t.set.clone());
-            }
-            open_submenus(sub, out);
-        }
-    }
-}
-
-/// A submenu's open callback ([`MenuItem::on_submenu`]) with the app's state type erased, and
-/// binders that attach state-typed hover, key and press handlers, so a menu can wire its rows
-/// without being generic over the app.
-#[derive(Clone)]
-struct SubToggle {
-    set: SetOpen,
-    hover: Bind<HoverFn>,
-    key: Bind<KeyFn>,
-    press: Bind<PressFn>,
-}
-
-impl SubToggle {
-    fn new<S: 'static>(f: impl Fn(&mut S, bool) + 'static) -> SubToggle {
-        SubToggle {
-            set: Rc::new(move |s: &mut AnyState, open: bool| {
-                if let Some(s) = s.downcast_mut::<S>() {
-                    f(s, open);
-                }
-            }),
-            hover: Rc::new(|e: El, h: HoverFn| e.on_hover_change(move |s: &mut S, inside: bool, tx: &mut Tx| h(s as &mut AnyState, inside, tx))),
-            key: Rc::new(|e: El, h: KeyFn| e.chain_on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| h(s as &mut AnyState, ev, tx))),
-            press: Rc::new(|e: El, h: PressFn| e.on_press(move |s: &mut S, tx: &mut Tx| h(s as &mut AnyState, tx))),
-        }
-    }
-}
-
-fn plain(ev: &KeyEvent) -> bool {
-    ev.mods == rune::Mods::default()
-}
-
-/// The arrows that enter and leave a submenu where the key arrived: Right and Left, swapped
-/// right to left, as the submenu's chevron and Rune's focus navigation swap.
-fn submenu_arrows(tx: &Tx) -> (Key, Key) {
-    match tx.key_direction() {
-        rune::Direction::Rtl => (Key::Left, Key::Right),
-        _ => (Key::Right, Key::Left),
     }
 }
 
@@ -153,19 +67,6 @@ impl MenuEntry {
     pub fn item(i: MenuItem) -> MenuEntry {
         MenuEntry::Item(Box::new(i))
     }
-}
-
-/// What a row of a menu with controlled submenus does when the pointer rests on it.
-struct RowHover {
-    bind: Bind<HoverFn>,
-    /// This row's entry index, so it doesn't close its own submenu.
-    index: usize,
-    /// The menu's open submenus: entry index, submenu key, and closer, shared by every row.
-    close: Rc<[(usize, String, SetOpen)]>,
-    /// Key of the enclosing menu surface, for safe-triangle aim-cone lookups.
-    menu_key: String,
-    /// Per-runtime safe-triangle state shared across this menu and its open submenu.
-    aim: Rc<RefCell<aim::MenuAimStore>>,
 }
 
 /// A dropdown menu: `Menu::new("file").trigger(button).item(..).open(s.open).build(&kit, &mut layer)`.
@@ -200,25 +101,6 @@ pub struct Menu {
     boundary: Option<String>,
     /// Explicit override for access-key underline cues (`None` follows runtime keyboard cues).
     pub(super) show_access_keys: Option<bool>,
-}
-
-/// A menu's own padding, separator spacing, inner border and backdrop; `None` keeps the theme's.
-#[derive(Clone, Copy, Default)]
-struct Look {
-    padding: Option<f32>,
-    separator_spacing: Option<(f32, f32)>,
-    border: Option<f32>,
-    border_color: Option<Color>,
-    backdrop_blur: Option<f32>,
-    surface_fill: Option<Color>,
-}
-
-#[derive(Clone, Copy)]
-struct MenuStyle {
-    standard: bool,
-    look: Look,
-    trailing_slots: u8,
-    show_cues: bool,
 }
 
 impl Menu {
@@ -367,6 +249,25 @@ impl Menu {
         self.look.surface_fill = Some(fill);
         self
     }
+    /// Overrides where [`MenuItem::checked`] draws its check mark ([`MenuCheckPlacement::Trailing`]
+    /// or [`MenuCheckPlacement::Leading`]) for this menu and its open submenus, overriding
+    /// [`MenuMetrics::check_placement`](crate::MenuMetrics::check_placement).
+    pub fn check_placement(mut self, placement: MenuCheckPlacement) -> Self {
+        self.look.check_placement = Some(placement);
+        self
+    }
+    /// Overrides the check mark ink colour for [`MenuItem::checked`] in this menu and its open
+    /// submenus, overriding [`MenuMetrics::check_color`](crate::MenuMetrics::check_color).
+    pub fn check_color(mut self, color: Color) -> Self {
+        self.look.check_color = Some(color);
+        self
+    }
+    /// Overrides the persistent fill colour for [`MenuItem::selected`] rows in this menu and its
+    /// open submenus, overriding [`MenuMetrics::selected_fill`](crate::MenuMetrics::selected_fill).
+    pub fn selected_fill(mut self, fill: Color) -> Self {
+        self.look.selected_fill = Some(fill);
+        self
+    }
     pub fn group_label(mut self, l: impl Into<String>) -> Self {
         self.entries.push(MenuEntry::Label(l.into()));
         self
@@ -467,7 +368,7 @@ impl Menu {
         // reopens with them closed.
         self.dismiss = Some(Box::new(move |closers: Closers| {
             dismissal_tx(key, move |s: &mut S, tx: &mut Tx| {
-                close_submenus(&closers, s);
+                close_submenus(&closers, s, tx);
                 f(s, tx)
             })
         }));
@@ -591,12 +492,17 @@ impl Menu {
         // that row opens on it, and every other row closes the open one. Also reserve a trailing
         // 16 pt accessory column on every row whenever any item in this menu has a check indicator
         // or submenu chevron, so shortcuts end on one vertical edge across rows.
+        let check_leading = look.check_placement.unwrap_or(mm.check_placement) == MenuCheckPlacement::Leading;
         let mut bind: Option<Bind<HoverFn>> = None;
         let mut open_closers_vec: Vec<(usize, String, SetOpen)> = Vec::new();
+        let mut has_checked_item = false;
         let mut trailing_slots = 0u8;
         for (i, e) in self.entries.iter().enumerate() {
             if let MenuEntry::Item(item) = e {
-                trailing_slots = trailing_slots.max(item.trailing_slots());
+                if item.has_checked() {
+                    has_checked_item = true;
+                }
+                trailing_slots = trailing_slots.max(item.trailing_slots(check_leading));
                 if let Some((_, open)) = &item.sub
                     && let Some(t) = &item.sub_toggle
                 {
@@ -610,6 +516,7 @@ impl Menu {
                 }
             }
         }
+        let leading_check = check_leading && has_checked_item;
         let aim = (bind.is_some() || parent_menu_key.is_some()).then(aim::aim_store);
         if let Some(aim) = &aim
             && bind.is_some()
@@ -640,7 +547,15 @@ impl Menu {
                         }),
                         _ => None,
                     };
-                    item.build(k, MenuStyle { standard, look, trailing_slots, show_cues }, &self.key, i, hover, tree, layer)
+                    item.build(
+                        k,
+                        MenuStyle { standard, look, leading_check, trailing_slots, show_cues },
+                        &self.key,
+                        i,
+                        hover,
+                        tree,
+                        layer,
+                    )
                 }
                 MenuEntry::Separator => {
                     let color = if standard { c.border_weak } else { c.border_muted };

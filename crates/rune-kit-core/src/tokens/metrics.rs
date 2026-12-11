@@ -14,7 +14,9 @@ pub use inputs::{
     CheckboxColors, FieldMetrics, KeybindMetrics, ProgressMetrics, SegmentedMetrics, StandardSwitchMetrics, SwitchLook,
     SwitchMetrics, TextAreaMetrics,
 };
-pub use overlays::{DialogMetrics, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics};
+pub use overlays::{
+    DialogMetrics, MenuCheckPlacement, MenuMetrics, PopoverMetrics, PopupBackdrop, PopupRowMetrics, SelectMetrics,
+};
 
 pub(crate) fn non_neg(v: f32) -> f32 {
     if v.is_finite() && v > 0.0 { v } else { 0.0 }
