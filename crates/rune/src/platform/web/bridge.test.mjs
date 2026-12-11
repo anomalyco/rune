@@ -8739,3 +8739,324 @@ test('touch telemetry Float64Array ring buffer preserves interleaved multi-touch
         bridge.destroy(h);
     }
 });
+
+test('syncNativeViews mounts overlay layer, syncs geometry/clip-path/occlusion/z-index without reparenting iframes, and hides on unmount', () => {
+    const { h, doc } = setup();
+    try {
+        // Lazy layer creation: empty sync creates no DOM layer.
+        bridge.syncNativeViews(h, '[]');
+        assert.equal(h.nativeViews, null);
+
+        const makeSlot = id => {
+            const clipEl = doc.createElement('div');
+            clipEl.setAttribute('data-rune-native-view-id', String(id));
+            const containerEl = doc.createElement('div');
+            containerEl.setAttribute('data-rune-native-view-container', '');
+            clipEl.insertBefore(containerEl, null);
+            const iframe = doc.createElement('iframe');
+            containerEl.insertBefore(iframe, null);
+            return { clipEl, containerEl, iframe };
+        };
+
+        const slotA = makeSlot(1);
+        const slotB = makeSlot(2);
+        bridge.attachNativeView(h, '1', slotA.clipEl, slotA.containerEl);
+        bridge.attachNativeView(h, '2', slotB.clipEl, slotB.containerEl);
+
+        assert.ok(h.nativeViews, 'nativeViews layer must be created');
+        assert.equal(h.nativeViews.getAttribute('data-rune-native-views'), '');
+        assert.ok(h.nativeViews.style.cssText.includes('pointer-events:none'));
+        assert.ok(h.nativeViews.style.cssText.includes('z-index:2'));
+        assert.ok(h.nativeViewStyle, 'container auto-sizing style rule must be installed');
+        const bodyKids = doc.body.children;
+        assert.ok(bodyKids.indexOf(h.nativeViews) > bodyKids.indexOf(h.a11y), 'nativeViews must follow a11y in DOM order');
+
+        const cp = "path(evenodd, 'M0 0H200V95H0Z M20 10H80V40H20Z')";
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, o: 0.85, cp, z: 1 },
+            { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], in: true, z: 2 },
+        ]));
+
+        assert.ok(slotA.clipEl.style.cssText.includes('left:10px;top:0px;width:200px;height:95px'));
+        assert.ok(slotA.clipEl.style.cssText.includes('display:block;visibility:visible;pointer-events:auto;z-index:1'));
+        assert.ok(slotA.clipEl.style.cssText.includes('opacity:0.85'));
+        assert.ok(slotA.clipEl.style.cssText.includes(`clip-path:${cp}`));
+        assert.equal(slotA.clipEl.inert, false);
+        assert.ok(slotA.containerEl.style.cssText.includes('left:0px;top:-25px;width:200px;height:120px'));
+        assert.ok(slotA.containerEl.style.cssText.includes('border-radius:12px'));
+
+        assert.ok(slotB.clipEl.style.cssText.includes('pointer-events:none;z-index:2'));
+        assert.equal(slotB.clipEl.inert, true);
+        assert.ok(slotB.containerEl.style.cssText.includes('pointer-events:none'));
+
+        // Reordering z-index flips stacking via CSS z-index WITHOUT moving iframe wrappers in DOM.
+        let moves = 0;
+        const origInsert = h.nativeViews.insertBefore.bind(h.nativeViews);
+        h.nativeViews.insertBefore = (node, ref) => { moves += 1; return origInsert(node, ref); };
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '2', c: [40, 50, 160, 80], i: [0, 0, 160, 80], occ: true, cp: 'inset(50%)', z: 1 },
+            { id: '1', c: [10, 0, 200, 95], i: [0, -25, 200, 120], r: 12, z: 2 },
+        ]));
+        assert.equal(moves, 0, 'z-order changes must never reparent live iframe wrappers');
+        assert.ok(slotA.clipEl.style.cssText.includes('z-index:2'));
+        assert.ok(slotB.clipEl.style.cssText.includes('visibility:hidden;pointer-events:none;z-index:1'));
+        assert.ok(slotB.clipEl.style.cssText.includes('clip-path:inset(50%)'));
+        assert.equal(slotB.clipEl.inert, true);
+
+        // Keyboard shift translates nativeViews alongside canvas, a11y, and webImages.
+        bridge.sync(h, 'field', 'abc', 0, 3, 3, false);
+        bridge.syncCaret(h, 20, 420, 2, 20);
+        bridge.syncVisualViewport(h, 0, 300, 600);
+        assert.ok(h.nativeViews.style.transform.includes('translate3d(0, -'), 'keyboard shift must translate nativeViews');
+
+        // Empty sync hides slots (preserving parent attachment for in_window() and iframe state).
+        bridge.syncNativeViews(h, '[]');
+        assert.ok(slotA.clipEl.style.cssText.includes('display:none'));
+        assert.equal(slotA.clipEl.parentElement, h.nativeViews);
+        assert.equal(slotA.clipEl.inert, true);
+
+        // Detach removes layer, style, and sentinels while preserving app-owned container and iframe.
+        bridge.detachNativeViews(h);
+        assert.equal(h.nativeViews, null);
+        assert.equal(h.nativeViewStyle, null);
+        assert.equal(slotA.clipEl.parentElement, null);
+        assert.equal(slotA.iframe.parentElement, slotA.containerEl);
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews focus handoff handles Enter, Refused, ClickedIn, iframe blur, TabbedOut, Reclaim, and external blur', async () => {
+    const { h, doc, win, canvas, events } = setup();
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '7');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const firstInput = doc.createElement('input');
+        firstInput.type = 'text';
+        const lastButton = doc.createElement('button');
+        containerEl.insertBefore(firstInput, null);
+        containerEl.insertBefore(lastButton, null);
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '7', clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+
+        // 1. Forward Enter focuses first focusable child and emits `entered`.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: false, seq: 11 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, firstInput);
+        assert.equal(bridge.hasNativeViewFocus(h), true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '7', seq: 11 }],
+        );
+
+        // 2. Internal Tab from firstInput does NOT emit tabbed_out; Shift+Tab at firstInput DOES.
+        events.length = 0;
+        let prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: firstInput, key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(events.filter(e => e.kind === 'native_view_focus').length, 0);
+
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: firstInput, key: 'Tab', shiftKey: true, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: true }],
+        );
+
+        // 3. Backward Enter focuses last focusable child (`lastButton`), and forward Tab exits.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: true, seq: 12 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, lastButton);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '7', seq: 12 }],
+        );
+
+        events.length = 0;
+        prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: lastButton, key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: false }],
+        );
+
+        // 4. Reclaim restores DOM focus back to the Rune canvas.
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'reclaim', id: '7' }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, canvas);
+        assert.equal(bridge.hasNativeViewFocus(h), false);
+
+        // 5. Direct user click-in (`focusin`) reports `clicked_in` and arms Tab sentinels.
+        events.length = 0;
+        firstInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: firstInput });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'clicked_in', id: '7' }],
+        );
+        const slot = h.nativeViewSlots.get('7');
+        assert.equal(slot.startSentinel.tabIndex, 0);
+        assert.equal(slot.endSentinel.tabIndex, 0);
+
+        // Landing on end sentinel (cross-origin iframe Tab exit) emits `tabbed_out` forward.
+        events.length = 0;
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: slot.endSentinel });
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '7', backward: false }],
+        );
+        assert.equal(slot.endSentinel.tabIndex, -1);
+
+        // 6. Cross-origin iframe click-in via window blur with document.activeElement === iframe.
+        const iframe = doc.createElement('iframe');
+        containerEl.insertBefore(iframe, null);
+        events.length = 0;
+        doc.activeElement = iframe;
+        win.dispatchEvent({ type: 'blur' });
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'clicked_in', id: '7' }],
+        );
+
+        // 7. Going inert while focused reclaims focus back to canvas even if inert drops focus to body.
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], in: true, z: 1 },
+        ]));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, canvas);
+
+        // 8. Entering an inert slot emits `refused`.
+        events.length = 0;
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '7', backward: false, seq: 13 }));
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'refused', id: '7', seq: 13 }],
+        );
+
+        // 9. Focus leaving hosted DOM to an external host element emits `blurred` and Reclaim does NOT steal host focus.
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '7', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+        const hostInput = doc.createElement('input');
+        doc.body.append(hostInput);
+        firstInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusin', target: firstInput });
+        events.length = 0;
+        hostInput.focus();
+        h.nativeViews.dispatchEvent({ type: 'focusout', target: firstInput, relatedTarget: hostInput });
+        await Promise.resolve();
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'blurred', id: '7' }],
+        );
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'reclaim', id: '7' }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, hostInput, 'reclaim must not steal focus from external host element');
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews large form (>256 focusable inputs) does not exit Tab early and enters last input backward', async () => {
+    const { h, doc, events } = setup();
+    try {
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '9');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const inputs = [];
+        for (let i = 0; i < 300; i++) {
+            const inp = doc.createElement('input');
+            inp.type = 'text';
+            containerEl.insertBefore(inp, null);
+            inputs.push(inp);
+        }
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '9', clipEl, containerEl);
+        bridge.syncNativeViews(h, JSON.stringify([
+            { id: '9', c: [0, 0, 200, 100], i: [0, 0, 200, 100], z: 1 },
+        ]));
+
+        // Tab on the 256th input (index 255) stays inside the form.
+        events.length = 0;
+        let prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[255], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, false);
+        assert.equal(events.filter(e => e.kind === 'native_view_focus').length, 0);
+
+        // Backward Enter focuses the true last input (index 299), and forward Tab exits there.
+        bridge.focusNativeView(h, JSON.stringify({ kind: 'enter', id: '9', backward: true, seq: 21 }));
+        await Promise.resolve();
+        assert.equal(doc.activeElement, inputs[299]);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'entered', id: '9', seq: 21 }],
+        );
+
+        events.length = 0;
+        prevented = false;
+        h.nativeViews.dispatchEvent({ type: 'keydown', target: inputs[299], key: 'Tab', shiftKey: false, preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.deepEqual(
+            events.filter(e => e.kind === 'native_view_focus'),
+            [{ kind: 'native_view_focus', event: 'tabbed_out', id: '9', backward: false }],
+        );
+    } finally {
+        bridge.destroy(h);
+    }
+});
+
+test('nativeViews follows page height in document mode, chains unhandled wheel to canvas, and cleans up on destroy', () => {
+    const { h, doc, canvas } = setup({ page: true });
+    try {
+        bridge.syncPage(h, 1800, false);
+        const clipEl = doc.createElement('div');
+        clipEl.setAttribute('data-rune-native-view-id', '3');
+        const containerEl = doc.createElement('div');
+        containerEl.setAttribute('data-rune-native-view-container', '');
+        const scroller = doc.createElement('div');
+        scroller.style.overflowY = 'auto';
+        scroller.scrollHeight = 500;
+        scroller.clientHeight = 100;
+        scroller.scrollTop = 0;
+        containerEl.insertBefore(scroller, null);
+        clipEl.insertBefore(containerEl, null);
+
+        bridge.attachNativeView(h, '3', clipEl, containerEl);
+        assert.ok(h.nativeViews.style.cssText.includes('position:absolute'));
+        assert.ok(h.nativeViews.style.cssText.includes('height:1800px'));
+
+        bridge.syncPage(h, 2400, false);
+        assert.equal(h.nativeViews.style.height, '2400px');
+
+        // Wheel downward while inner scroller has room stays with hosted DOM (not forwarded).
+        let forwardedWheels = 0;
+        canvas.addEventListener('wheel', () => { forwardedWheels += 1; });
+        h.nativeViews.dispatchEvent({ type: 'wheel', target: scroller, deltaX: 0, deltaY: 40, preventDefault() {} });
+        assert.equal(forwardedWheels, 0, 'scrollable hosted child must keep wheel while not at boundary');
+
+        // Wheel upward at scrollTop === 0 chains to Rune canvas.
+        h.nativeViews.dispatchEvent({ type: 'wheel', target: scroller, deltaX: 0, deltaY: -40, preventDefault() {} });
+        assert.equal(forwardedWheels, 1, 'boundary wheel must chain to Rune canvas');
+
+        const layer = h.nativeViews;
+        bridge.destroy(h);
+        assert.equal(h.nativeViews, null);
+        assert.equal(layer.parentElement, null);
+        assert.equal(clipEl.parentElement, null);
+    } finally {
+        bridge.destroy(h);
+    }
+});

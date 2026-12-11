@@ -40,8 +40,9 @@ pub(crate) mod focus;
 pub(crate) mod ios;
 #[cfg(target_os = "macos")]
 pub(crate) mod macos;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")))]
 mod stub;
+pub(crate) mod web;
 pub(crate) mod windows;
 
 #[cfg(test)]
@@ -75,9 +76,11 @@ use winit::raw_window_handle::{HandleError, HasWindowHandle, WindowHandle};
 use self::ios::Backend;
 #[cfg(target_os = "macos")]
 use self::macos::Backend;
+#[cfg(target_arch = "wasm32")]
+use self::web::Backend;
 #[cfg(target_os = "windows")]
 use self::windows::Backend;
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")))]
 use self::stub::Backend;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
@@ -97,6 +100,12 @@ impl NativeViewId {
     #[inline]
     pub const fn get(self) -> u64 {
         self.0
+    }
+
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn from_raw(raw: u64) -> Option<Self> {
+        if raw == 0 { None } else { Some(Self(raw)) }
     }
 }
 
@@ -160,11 +169,11 @@ impl NativeView {
         }
     }
 
-    /// Whether the current target supports native view hosting (`true` on macOS, iOS, and
-    /// Windows).
+    /// Whether the current target supports native view hosting (`true` on macOS, iOS, Windows,
+    /// and browser `wasm32`).
     #[inline]
     pub const fn is_supported() -> bool {
-        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"))
     }
 
     /// Stable process-unique identifier shared across all clones of this slot.
@@ -198,6 +207,36 @@ impl NativeView {
     #[inline]
     pub fn has_subviews(&self) -> bool {
         self.inner.backend.has_subviews()
+    }
+
+    /// Returns this slot's browser host container `<div>` on `wasm32`, if backed by a live DOM
+    /// document.
+    ///
+    /// Apps can append an `<iframe>` (with their own `sandbox` / `allow` attributes) or any
+    /// custom DOM subtree directly into this container, or use [`Self::attach_element`]. Direct
+    /// children are automatically sized to fill the container bounds.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub fn html_element(&self) -> Option<web_sys::HtmlElement> {
+        self.inner.backend.html_element()
+    }
+
+    /// Attaches `element` (for example an `<iframe>` or custom widget) as a direct child of this
+    /// slot's browser host container `<div>` on `wasm32`.
+    ///
+    /// Returns `true` when attached, or `false` if this slot is unbacked or DOM insertion failed.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub fn attach_element(&self, element: &web_sys::Element) -> bool {
+        self.inner.backend.attach_element(element)
+    }
+
+    /// Detaches `element` from this slot's browser host container `<div>` on `wasm32` if it is
+    /// currently a direct child of this container.
+    #[cfg(target_arch = "wasm32")]
+    #[inline]
+    pub fn detach_element(&self, element: &web_sys::Element) -> bool {
+        self.inner.backend.detach_element(element)
     }
 
     /// Reports that the user tabbed past the end (`backward: false`) or before the start
@@ -243,7 +282,7 @@ impl NativeView {
         Rc::downgrade(&self.inner)
     }
 
-    #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows"))]
+    #[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"))]
     #[inline]
     #[allow(dead_code)]
     pub(crate) fn strong_count(&self) -> usize {
@@ -334,7 +373,7 @@ pub struct NativeViewDraw {
     /// Weak handle to the slot so the frame draw list never extends a dropped [`NativeView`]'s
     /// lifetime.
     #[cfg_attr(
-        not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+        not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")),
         allow(dead_code)
     )]
     pub(crate) weak: Weak<NativeViewInner>,
@@ -386,7 +425,7 @@ impl NativeViewDraw {
     }
 
     /// Upgrades the slot if at least one strong [`NativeView`] clone is still alive.
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", test))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32", test))]
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn upgrade_inner(&self) -> Option<Rc<NativeViewInner>> {
@@ -499,7 +538,7 @@ impl<S: 'static> crate::Runtime<S> {
 /// frames live in window points, so this uses `window_scale()` rather than `env.scale`
 /// (`window_scale * zoom`).
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "ios", target_os = "windows")),
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")),
     allow(dead_code)
 )]
 #[inline]
@@ -511,7 +550,6 @@ pub(crate) fn present_draws(rt: &crate::runtime::RuntimeCore) -> (&[NativeViewDr
 /// - `clip_frame`: outer clipping container frame in the host view's top-left point coordinates;
 /// - `inner_frame`: inner container frame relative to `clip_frame`, preserving the full unclipped
 ///   width/height so scrolled subviews are clipped rather than resized.
-#[cfg_attr(not(any(target_os = "macos", target_os = "ios", test)), allow(dead_code))]
 #[inline]
 pub(crate) fn clip_and_inner_frames(rect: [f64; 4], clip: Option<[f64; 4]>) -> ([f64; 4], [f64; 4]) {
     match clip {

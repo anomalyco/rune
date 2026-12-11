@@ -330,6 +330,9 @@ impl IslandManager {
                 embedded: true, fit_height, document: false, test_id_attr: app.rt().test_id_attribute(),
                 automation: app.rt().host.web_automation, click_through_empty, preserve_host_focus,
             });
+            let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
+            let nv_window = slot.window.clone();
+            native_views.set_wake(Rc::new(move || { nv_window.request_redraw(); }));
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
@@ -356,7 +359,7 @@ impl IslandManager {
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _location_watch, _menus: menus, shortcuts, input,
-                web_images: Default::default(), clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
+                web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
             });
             slot.window.request_redraw();
         }

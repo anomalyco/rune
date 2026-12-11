@@ -61,13 +61,13 @@ fn handle_clone_identity_equality_hash_and_support() {
     assert!(dbg.contains("NativeView"));
     assert_eq!(
         NativeView::is_supported(),
-        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+        cfg!(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32"))
     );
     assert!(!a.in_window());
     assert!(!a.has_subviews());
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_arch = "wasm32")))]
 #[test]
 fn unsupported_platform_stub_returns_unavailable_window_handle() {
     use winit::raw_window_handle::{HandleError, HasWindowHandle};
