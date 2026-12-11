@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::panic::Location;
 
-use rune::{El, TextHighlight, col, rich, text};
+use rune::{Direction, El, TextHighlight, col, rich, text};
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
 use super::fold::{FoldMap, resolve_line_starts, strip_byte_ranges};
@@ -259,7 +259,7 @@ impl<'a> CodeView<'a> {
             rune::SharedSpans::Shared(rc) => El::rich_shared(self.source, rc),
             other => rich(self.source, other.into_vec()),
         };
-        code = code.key("code").font(style).color(c.text_base).w_full().min_h(min_inner);
+        code = code.key("code").dir(Direction::Ltr).font(style).color(c.text_base).w_full().min_h(min_inner);
 
         if self.selectable {
             code = code.selectable(true).selection_color(self.surface.selection_color.unwrap_or_else(|| k.selection()));
@@ -302,7 +302,7 @@ impl<'a> CodeView<'a> {
             },
         );
 
-        let mut root = col().role("code").child(content);
+        let mut root = col().role("code").dir(Direction::Ltr).child(content);
         if let Some(l) = self.surface.label.filter(|s| !s.is_empty()) {
             root = root.label(l);
         }
