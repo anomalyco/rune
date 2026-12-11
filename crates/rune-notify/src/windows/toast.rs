@@ -106,7 +106,7 @@ impl Drop for WorkerExitGuard {
     }
 }
 
-fn send_removal(mut cmd: RemovalEvent) {
+fn send_removal(cmd: RemovalEvent) {
     let mut slot = REMOVAL_WORKER.lock().unwrap_or_else(|e| e.into_inner());
     let decision =
         windows_format::step_worker_gate(&mut slot.gate, WorkerGateEvent::AcquireForSend);
@@ -129,7 +129,11 @@ fn send_removal(mut cmd: RemovalEvent) {
                     return;
                 }
                 Err(mpsc::TrySendError::Disconnected(disconnected_cmd)) => {
-                    cmd = disconnected_cmd;
+                    windows_format::coalesce_queued_event(
+                        &mut slot.overflow,
+                        disconnected_cmd,
+                        REMOVAL_QUEUE_CAP,
+                    );
                     slot.tx = None;
                     let prior = slot.prior_failures;
                     windows_format::step_worker_gate(
