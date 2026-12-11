@@ -80,6 +80,9 @@ fn assert_leases(cache: &MemoCache, live_before: usize) {
 
 #[test]
 fn cold_stamp_is_set_once_at_zero_and_expires_exactly_at_the_threshold() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(COLD_MAX_AGE_SECS, 60.0);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
     assert_eq!(COLD_MAX_AGE_SECS, 15.0);
 
     // `0.0` is a real clock reading, not "unset".
@@ -104,24 +107,24 @@ fn cold_stamp_is_set_once_at_zero_and_expires_exactly_at_the_threshold() {
         "a still-cold entry keeps its first stamp"
     );
 
-    cache.trim_unused(14.999);
+    cache.trim_unused(COLD_MAX_AGE_SECS - 0.001);
     assert!(
         cache.entries.contains_key("a"),
-        "14.999 s cold stays cached"
+        "just below COLD_MAX_AGE_SECS stays cached"
     );
     cache.trim_unused(COLD_MAX_AGE_SECS);
     assert!(
         !cache.entries.contains_key("a"),
-        "15.0 s cold expires on the sweep"
+        "COLD_MAX_AGE_SECS cold expires on the sweep"
     );
     assert!(cache.entries.contains_key("b"), "live entry kept");
 
     // Same boundary away from zero.
     let mut cache = commit_at(MemoCache::default(), 100.0, || drop(memo("a", 0u32, el)));
     cache = commit_at(cache, 100.0, || drop(memo("b", 0u32, el)));
-    cache.trim_unused(114.999);
+    cache.trim_unused(100.0 + COLD_MAX_AGE_SECS - 0.001);
     assert!(cache.entries.contains_key("a"));
-    cache.trim_unused(115.0);
+    cache.trim_unused(100.0 + COLD_MAX_AGE_SECS);
     assert!(!cache.entries.contains_key("a"));
     assert_eq!(cache.live_len(), 1);
 }
@@ -192,15 +195,15 @@ fn multi_level_revival_clears_stamps_and_restamps_on_the_next_transition() {
     for id in ids {
         assert_eq!(stamp(&cache, id), 6.0);
     }
-    cache.trim_unused(20.0);
+    cache.trim_unused(6.0 + COLD_MAX_AGE_SECS - 1.0);
     assert!(
         ids.iter().all(|id| cache.entries.contains_key(*id)),
-        "14 s since the second transition: kept"
+        "1 s below COLD_MAX_AGE_SECS since the second transition: kept"
     );
-    cache.trim_unused(21.0);
+    cache.trim_unused(6.0 + COLD_MAX_AGE_SECS);
     assert!(
         ids.iter().all(|id| !cache.entries.contains_key(*id)),
-        "15 s since the second transition: expired"
+        "COLD_MAX_AGE_SECS since the second transition: expired"
     );
     assert!(cache.entries.contains_key("other"));
 }
@@ -237,7 +240,7 @@ fn aged_child_cascades_through_younger_cold_parents_but_never_a_live_root() {
     kid.cold_at_s = 0.0;
 
     let live_before = cache.gauges.live_bytes();
-    let dropped = cache.expire_aged_cold(16.0, COLD_MAX_AGE_SECS);
+    let dropped = cache.expire_aged_cold(COLD_MAX_AGE_SECS + 1.0, COLD_MAX_AGE_SECS);
     assert_eq!(dropped, 3, "aged child plus both younger cold parents");
     for id in ["g", "g/p", "g/p/c"] {
         assert!(
@@ -290,7 +293,7 @@ fn expiry_reconciles_gauge_leases_and_keeps_younger_cold_entries() {
     assert_eq!(cache.expire_aged_cold(10.0, COLD_MAX_AGE_SECS), 0);
     assert_eq!(cache.gauges.cold_bytes(), cold_before);
 
-    cache.trim_unused(16.0);
+    cache.trim_unused(COLD_MAX_AGE_SECS + 1.0);
     assert!(!cache.entries.contains_key("old"));
     assert!(
         cache.entries.contains_key("mid"),
@@ -305,7 +308,7 @@ fn expiry_reconciles_gauge_leases_and_keeps_younger_cold_entries() {
         );
     }
 
-    cache.trim_unused(23.0);
+    cache.trim_unused(8.0 + COLD_MAX_AGE_SECS);
     assert!(!cache.entries.contains_key("mid"));
     assert_eq!(cache.cold_bytes(), 0);
     assert_leases(&cache, live_before);
@@ -370,10 +373,10 @@ fn sustained_trim_sweeps_expire_a_cold_tab_without_rebuilding_the_live_view() {
         "tab A returns warm with zero rebuilds"
     );
 
-    // Leave tab A again, then sustain loop-only frames for 30 s: no commit advances the epoch.
+    // Leave tab A again, then sustain loop-only frames past COLD_MAX_AGE_SECS: no commit advances the epoch.
     switch(&mut rt, 1);
     let commits = rt.stats.commits;
-    for step in 1..=30 {
+    for step in 1..=70 {
         rt.frame
             .test_clock_mut()
             .unwrap()

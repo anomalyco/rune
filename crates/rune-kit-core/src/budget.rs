@@ -83,7 +83,9 @@ const STALE_COMMITS: u64 = 1024;
 /// Loop-only frames (spinners, blinking carets, sheen animations) draw without rebuilding views
 /// and never advance `commit_generation()`; a wall-clock TTL lets periodic native `TrimUnused` and
 /// active `insert` sweeps reclaim abandoned-tab caches even when commits stall.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(60);
+#[cfg(all(not(target_arch = "wasm32"), any(target_os = "ios", target_os = "android")))]
 pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(15);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;

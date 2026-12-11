@@ -28,7 +28,7 @@ pub(crate) use axis::{VirtualAxis, VirtualGridSpec, child_bounds, child_bounds_x
 pub(crate) use sections::{GridFullRow, GridRowMap};
 pub(crate) use extent_index::RowExtentIndex;
 pub(crate) use heights::{KnownHeightsKey, VirtualParkEnv, norm_f32_bits};
-pub(crate) use mounted::{PinnedFill, SelectBudget};
+pub(crate) use mounted::{OverscanFill, SelectBudget};
 use opt_extent::OptExtent;
 use places::Places;
 pub(crate) use reconcile::{ExactNeed, SyncContext};
@@ -176,8 +176,8 @@ pub(crate) struct VirtualList {
     pub reported_visible_detail: Option<crate::el::VisibleRows>,
     /// What the last applied commit mounted, for a memo holding this list to keep its nodes.
     pub mounted: Option<Mounted>,
-    /// Incremental fill phase for offscreen overscan rows above a bottom-pinned viewport.
-    pinned_fill: PinnedFill,
+    /// Incremental fill phase for deferred offscreen overscan rows (pinned and unpinned).
+    overscan_fill: OverscanFill,
     keys_gen: u64,
     layout_gen: u64,
     last_committed_geom: Option<(u32, u32, u32, u32)>,

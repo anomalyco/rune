@@ -271,7 +271,21 @@ impl RuntimeCore {
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
         for pass in 0..3 {
             let need = if pass == 0 {
-                self.virtual_window_changed()
+                let deferred_any = self
+                    .commit
+                    .virtuals
+                    .values()
+                    .any(crate::el::virtual_list::VirtualList::has_deferred_overscan_fill);
+                if deferred_any {
+                    self.virtual_viewport_uncovered()
+                        || self
+                            .commit
+                            .virtuals
+                            .iter()
+                            .any(|(path, v)| !v.has_deferred_overscan_fill() && self.wants_window(path, v))
+                } else {
+                    self.virtual_window_changed()
+                }
             } else {
                 self.virtual_viewport_uncovered()
             };

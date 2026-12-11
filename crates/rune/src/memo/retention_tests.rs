@@ -593,9 +593,10 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     use super::built::CLOSURE_BOX_BYTES;
     use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
 
-    assert_eq!(COLD_GRACE_COMMITS, 16);
-    assert_eq!(COLD_MAX_ENTRIES, 256);
-    assert_eq!(COLD_MAX_BYTES, 3 << 20);
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (128, 2048, 12 << 20));
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!((COLD_GRACE_COMMITS, COLD_MAX_ENTRIES, COLD_MAX_BYTES), (16, 256, 3 << 20));
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -740,9 +741,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
 }
 
 #[test]
-fn default_cold_max_bytes_enforces_three_mib_ceiling() {
+fn default_cold_max_bytes_enforces_target_ceiling() {
     use super::retention::COLD_MAX_BYTES;
 
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(COLD_MAX_BYTES, 12 << 20);
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     assert_eq!(COLD_MAX_BYTES, 3 << 20);
 
     let enter_cache = |cache: MemoCache| {
@@ -763,9 +767,9 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
         )
     };
 
-    // Four 900 KiB cold memos (~3.52 MiB total) exceed the 3 MiB default cap (even though they
-    // would have fit under the old 6 MiB cap): oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
-    let chunk = 900 * 1024;
+    // Four chunks of 30% of COLD_MAX_BYTES (~120% total) exceed the default cap while three (~90%)
+    // fit: oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
+    let chunk = (COLD_MAX_BYTES as usize) * 3 / 10;
     let mut cache = MemoCache::default();
     for id in ["c0", "c1", "c2", "c3"] {
         let since = cache.next_pass();
@@ -782,22 +786,22 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
 
     assert!(
         cache.cold_bytes() <= COLD_MAX_BYTES,
-        "default cold cap must hold cold bytes ({}) <= 3 MiB ({COLD_MAX_BYTES})",
+        "default cold cap must hold cold bytes ({}) <= COLD_MAX_BYTES ({COLD_MAX_BYTES})",
         cache.cold_bytes(),
     );
-    assert!(!cache.entries.contains_key("c0"), "oldest 900 KiB cold memo evicted past 3 MiB");
-    assert!(cache.entries.contains_key("c1"), "three newest 900 KiB memos (~2.64 MiB) fit");
+    assert!(!cache.entries.contains_key("c0"), "oldest cold memo evicted past COLD_MAX_BYTES");
+    assert!(cache.entries.contains_key("c1"), "three newest cold memos (~90% of cap) fit");
     assert!(cache.entries.contains_key("c2"));
     assert!(cache.entries.contains_key("c3"));
     assert!(cache.entries.contains_key("live"));
 
-    // A single entry exceeding 3 MiB stays live while mounted and drops immediately on unmount.
+    // A single entry exceeding COLD_MAX_BYTES stays live while mounted and drops immediately on unmount.
     let since = cache.next_pass();
     let g = enter_cache(cache);
-    drop(memo("oversized", 0u32, || text("y".repeat(3 << 20))));
+    drop(memo("oversized", 0u32, || text("y".repeat(COLD_MAX_BYTES as usize))));
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
-    assert!(cache.entries.contains_key("oversized"), "live entry over 3 MiB stays cached");
+    assert!(cache.entries.contains_key("oversized"), "live entry over COLD_MAX_BYTES stays cached");
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -806,10 +810,12 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
     cache.keep_since(since, f64::NAN);
     assert!(
         !cache.entries.contains_key("oversized"),
-        "cold entry over 3 MiB drops immediately on unmount",
+        "cold entry over COLD_MAX_BYTES drops immediately on unmount",
     );
     assert!(cache.cold_bytes() <= COLD_MAX_BYTES);
 }
+
+
 
 #[test]
 fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
