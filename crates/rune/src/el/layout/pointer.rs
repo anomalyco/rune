@@ -117,7 +117,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_option_as_alt_mode(mut self, mode: crate::OptionAsAlt) -> Self {
-        if mode != crate::OptionAsAlt::None || !self.cold.is_empty() {
+        if mode != crate::OptionAsAlt::None || self.cold.option_as_alt != crate::OptionAsAlt::None {
             self.cold_mut().option_as_alt = mode;
         }
         self
@@ -140,7 +140,7 @@ impl El {
     /// # let _ = caret;
     /// ```
     pub fn ime_purpose(mut self, purpose: crate::ImePurpose) -> Self {
-        if purpose != crate::ImePurpose::Normal || !self.cold.is_empty() {
+        if purpose != crate::ImePurpose::Normal || self.cold.ime_purpose != crate::ImePurpose::Normal {
             self.cold_mut().ime_purpose = purpose;
         }
         self

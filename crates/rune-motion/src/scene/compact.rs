@@ -59,7 +59,11 @@ impl Scene {
     /// call allocates and moves nothing.
     pub fn shrink_to_live(&mut self) {
         let live = self.index.len();
-        let node_floor = live.saturating_add(live / 2).max(64);
+        let node_floor = if self.nodes.len() > live {
+            live.saturating_add(live / 2).max(64)
+        } else {
+            live.saturating_mul(2).max(64)
+        };
         let index_floor = live.saturating_mul(2).max(64);
 
         // 1. Always safe even during active loops: trim overshot transient and side buffers

@@ -39,7 +39,7 @@ impl El {
         /// allocating an offscreen layer.
         [fn(e)] mask_linear / set_mask_linear(angle: f32, stops: impl AsRef<[(f32, f32)]>) => {
             let mask = normalize_alpha_mask_stops(angle, stops.as_ref()).map(Box::new);
-            if mask.is_some() || !e.vis.cold.is_empty() {
+            if mask.is_some() || e.vis.cold.mask.is_some() {
                 e.vis.cold_mut().mask = mask;
             }
         };
@@ -365,7 +365,7 @@ impl El {
     /// fill and under any text. It does not affect layout or hit testing.
     pub fn shape(mut self, shape: Shape) -> Self {
         let sh = (!shape.is_empty()).then(|| Rc::new(shape));
-        if sh.is_some() || !self.vis.cold.is_empty() {
+        if sh.is_some() || self.vis.cold.shape.is_some() || self.vis.cold.shape_builder.is_some() {
             let cold = self.vis.cold_mut();
             cold.shape = sh;
             cold.shape_builder = None;
@@ -382,7 +382,7 @@ impl El {
     pub fn dim(mut self, alpha: f32) -> Self {
         fn apply(e: &mut El, alpha: f32) {
             e.expand_memo();
-            if alpha < 1.0 || !e.vis.cold.is_empty() {
+            if alpha < 1.0 || e.vis.cold.rare_get().is_some() {
                 e.vis.cold_mut().paint_alpha *= alpha;
             }
             for child in &mut e.children {
@@ -403,7 +403,7 @@ impl El {
     /// (and `layerOpacity` in `--tree` JSON).
     pub fn layer_opacity(mut self, alpha: f32) -> Self {
         let alpha = alpha.clamp(0.0, 1.0);
-        if alpha < 1.0 || !self.vis.cold.is_empty() {
+        if alpha < 1.0 || self.vis.cold.rare_get().is_some() {
             self.vis.cold_mut().layer_opacity *= alpha;
         }
         self
@@ -454,9 +454,10 @@ impl El {
     /// intersections use a layer. Hit testing uses the rectangular clip bounds, including visually
     /// clipped corner areas.
     pub fn clip_rounded(mut self, radius: f32) -> Self {
-        let cold = self.vis.cold_mut();
-        cold.clip_corners = None;
-        cold.clip_radius = Some(radius.max(0.0));
+        if let Some(rare) = self.vis.cold.rare_get_mut_if_some() {
+            rare.clip_corners = None;
+        }
+        self.vis.cold_mut().clip_radius = Some(radius.max(0.0));
         self
     }
 

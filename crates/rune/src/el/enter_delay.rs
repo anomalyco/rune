@@ -35,6 +35,9 @@ impl El {
     /// multiplies the entrance's: its own delay applies to that change only.
     pub fn enter_delay(mut self, seconds: f32) -> Self {
         let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
+        if seconds == 0.0 && self.vis.cold.enter_delay == 0.0 {
+            return self;
+        }
         self.vis.cold_mut().enter_delay = seconds;
         self
     }
@@ -67,7 +70,7 @@ impl El {
     /// leaving too, or an element removed mid-entrance.
     pub fn exit_delay(mut self, seconds: f32) -> Self {
         let seconds = if seconds.is_finite() { seconds.max(0.0) } else { 0.0 };
-        if seconds == 0.0 && self.vis.cold.is_empty() {
+        if seconds == 0.0 && self.vis.cold.exit_delay == 0.0 {
             return self;
         }
         self.vis.cold_mut().exit_delay = seconds;

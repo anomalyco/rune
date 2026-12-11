@@ -637,6 +637,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
             .on_hover(|_: &mut ()| {})
     });
     let expected_handlers = (std::mem::size_of::<crate::el::Handlers>()
+        + 2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<crate::el::HandlersRare>()
         + 3 * CLOSURE_BOX_BYTES) as u64;
     assert_eq!(
@@ -672,6 +673,7 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
         )
     });
     let expected_virtual_rows = (std::mem::size_of::<crate::el::ElCold>()
+        + 2 * std::mem::size_of::<usize>()
         + std::mem::size_of::<crate::el::ElRare>()
         + std::mem::size_of::<crate::el::virtual_rows::RowSource>()
         + 2 * CLOSURE_BOX_BYTES) as u64;
@@ -884,29 +886,44 @@ fn sealed_memo_reads_and_nested_have_zero_slack_and_tight_map_shrink() {
     assert_eq!(recorded_reads.cx.capacity(), recorded_reads.cx.len(), "end_recording cx must have zero slack");
     assert_eq!(recorded_reads.deferred.capacity(), recorded_reads.deferred.len(), "end_recording deferred must have zero slack");
 
-    // Populate 200 live memos, then drop 100 and rest(): 1.25x hysteresis shrinks entries below 200-entry peak.
+    // Populate 260 live memos (512-bucket table, capacity 448), then drop to 150 and rest():
+    // old 2x target (300) stayed at 512 buckets (448), whereas 1.25x (187) shrinks to 256 buckets (<= 224).
     let since = cache.next_pass();
     let g = enter_cache(cache);
-    for i in 0..200u32 {
+    for i in 0..260u32 {
         drop(memo(format!("m-{i}"), 0u32, el));
     }
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
     let peak_cap = cache.entries.capacity();
-    assert!(peak_cap >= 200);
+    assert!(peak_cap >= 260);
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
-    for i in 0..100u32 {
+    for i in 0..150u32 {
         drop(memo(format!("m-{i}"), 0u32, el));
     }
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
     cache.rest();
-    assert_eq!(cache.entries.len(), 100);
+    assert_eq!(cache.entries.len(), 150);
     assert!(
-        cache.entries.capacity() < peak_cap,
-        "1.25x shrink_sparse hysteresis must shrink entries below peak: {} < {peak_cap}",
+        cache.entries.capacity() <= 224 && cache.entries.capacity() < peak_cap,
+        "1.25x shrink_sparse hysteresis must shrink 512 -> 256 buckets: {} (peak {peak_cap})",
         cache.entries.capacity()
     );
+
+    // At hashbrown boundary len = 113, repeated rest() stays idempotent.
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for i in 0..113u32 {
+        drop(memo(format!("m-{i}"), 0u32, el));
+    }
+    cache = g.finish().0;
+    cache.keep_since(since, f64::NAN);
+    cache.rest();
+    let cap_once = cache.entries.capacity();
+    cache.rest();
+    assert_eq!(cache.entries.len(), 113);
+    assert_eq!(cache.entries.capacity(), cap_once, "repeated rest() at len=113 must be idempotent");
 }

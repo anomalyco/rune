@@ -398,20 +398,25 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
     let blue = Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 };
 
     // 1. Handlers: hot press/cursor/press_scale stay in Handlers without allocating HandlersRare,
-    // and non-modal clearers keep HandlersRare unallocated.
+    // and non-modal clearers neither allocate HandlersRare nor CoW-clone shared Handlers.
     let btn = el()
         .on_press(|_: &mut ()| {})
         .cursor(Cursor::Pointer)
         .press_scale(0.98)
-        .press_offset(0.0, 1.0)
-        .modal_click_outside(true);
-    let h = btn.handlers.get().expect("on_press allocates Handlers");
+        .press_offset(0.0, 1.0);
+    let shared_btn = btn.clone();
+    let non_modal = btn.modal_click_outside(true).modal_wheel_outside(true);
+    assert!(
+        crate::cold::Cold::ptr_eq(&shared_btn.handlers, &non_modal.handlers),
+        "non-modal modifiers must not CoW-clone shared Handlers"
+    );
+    let h = non_modal.handlers.get().expect("on_press allocates Handlers");
     assert!(h.rare.is_empty(), "hot press/cursor/press_scale must not allocate HandlersRare");
-    let dbl = btn.on_double_press(|_: &mut ()| {});
+    let dbl = non_modal.on_double_press(|_: &mut ()| {});
     assert!(!dbl.handlers.get().unwrap().rare.is_empty(), "rare handler allocates HandlersRare");
 
-    // 2. VisualCold: clip/group_opacity/hover_fill/press_fill stay in VisualCold without
-    // allocating VisualRare, and clearers / default setters keep VisualRare unallocated.
+    // 2. VisualCold: clip_rounded/group_opacity/hover_fill/press_fill stay in VisualCold without
+    // allocating VisualRare, and clearers / no-op default setters keep VisualRare unallocated.
     let hot_vis = el()
         .clip_rounded(8.0)
         .group_opacity(0.5, 1.0)
@@ -421,27 +426,36 @@ fn cold_rare_tails_stay_unallocated_for_hot_builders_and_guard_clearers() {
         .clear_mask()
         .clear_motion_blur()
         .pixel_snap_offset(true)
-        .blur(0.0);
+        .blur(0.0)
+        .backdrop_blur(0.0)
+        .rotate(0.0)
+        .hover_scale(1.0)
+        .dim(1.0)
+        .layer_opacity(1.0)
+        .enter_delay(0.0)
+        .exit_delay(0.0);
     assert!(!hot_vis.vis.cold.is_empty());
     assert!(hot_vis.vis.cold.rare_get().is_none(), "hot visual fields and clearers must not allocate VisualRare");
     let rare_vis = hot_vis.backdrop_blur(4.0);
     assert!(rare_vis.vis.cold.rare_get().is_some(), "backdrop_blur allocates VisualRare");
 
-    // 3. ElCold: label/help/scroll stay in ElCold without allocating ElRare, and unanchored
-    // modifiers keep ElRare unallocated.
-    let hot_cold = el()
-        .label("scroll-pane")
-        .help("tip")
+    // 3. ElCold: plain help and scroll each stay in ElCold without allocating ElRare, and
+    // no-op rare modifiers keep ElRare unallocated.
+    let help_only = el().label("help-btn").help("tip").help_anchor("").aspect_fit(0.0);
+    assert!(!help_only.cold.is_empty());
+    assert!(help_only.cold.rare_get().is_none(), "plain label/help must not allocate ElRare");
+
+    let scroll_only = el()
         .scroll(ScrollSpec::stick_bottom())
         .anchored_margin(4.0);
-    assert!(!hot_cold.cold.is_empty());
-    assert!(hot_cold.cold.rare_get().is_none(), "hot ElCold fields and no-op modifiers must not allocate ElRare");
-    let rare_cold = hot_cold.anchored("host", Side::Bottom, Align::Start, 4.0);
+    assert!(!scroll_only.cold.is_empty());
+    assert!(scroll_only.cold.rare_get().is_none(), "plain scroll and unanchored margin must not allocate ElRare");
+    let rare_cold = scroll_only.anchored("host", Side::Bottom, Align::Start, 4.0);
     assert!(rare_cold.cold.rare_get().is_some(), "anchored allocates ElRare");
 }
 
 #[test]
-fn runtime_rest_compacts_interior_layout_holes_and_remaps_taffy_handles() {
+fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_content() {
     struct S {
         show_middle: bool,
     }
@@ -461,9 +475,11 @@ fn runtime_rest_compacts_interior_layout_holes_and_remaps_taffy_handles() {
     let mut rt = Runtime::new(S { show_middle: true }, view, (240.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(rt.commit.layout.live_count(), 1551);
+    let cap_peak = rt.commit.layout.storage_stats().slot_capacity;
 
-    // Drop 450 interior rows ahead of 1100 live tail rows: 450/1551 > 25% dead holes (>= 256)
-    // while slot_capacity (<= 2048) stays <= 2 * 1101 so hot commit does not compact yet.
+    // Drop 450 interior rows ahead of 1100 live tail rows: 450/1551 > 25% interior dead holes
+    // (>= 256) while capacity <= 2 * 1101. End-of-commit compaction compacts slots and remaps
+    // every live Node::taffy while node_idx is in sync with tree.nodes.
     rt.update(|s, tx| {
         s.show_middle = false;
         tx.instant();
@@ -471,33 +487,44 @@ fn runtime_rest_compacts_interior_layout_holes_and_remaps_taffy_handles() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.layout.live_count(), 1101);
 
+    if rt.commit.layout.supports_subtree_layout() {
+        let cap_after = rt.commit.layout.storage_stats().slot_capacity;
+        assert!(
+            cap_after <= 1101 + 1101 / 4 && cap_after < cap_peak,
+            "commit must compact >25% interior layout holes: peak={cap_peak} after={cap_after}"
+        );
+    }
+
     let probes = ["root", "tail-0", "tail-500", "tail-1099"];
     let before: Vec<_> = probes
         .iter()
         .map(|k| {
             let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(*k)).unwrap();
+            assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle must remain valid");
             (*k, n.id, rt.commit.layout.box_layout(n.taffy))
         })
         .collect();
-    let cap_before = rt.commit.layout.storage_stats().slot_capacity;
 
+    // Regression: `measure_content()` followed by `rest()` and a follow-up frame must never
+    // invalidate any present node's `taffy` handle.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = rt.measure_content();
+    }
     rt.rest();
-
-    if rt.commit.layout.supports_subtree_layout() {
-        let cap_after = rt.commit.layout.storage_stats().slot_capacity;
+    for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
         assert!(
-            cap_after <= 1101 && cap_after < cap_before,
-            "rest() must compact interior layout holes: before={cap_before} after={cap_after}"
+            rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
+            "present node {:?} taffy handle must stay valid after measure_content() + rest()",
+            n.key.as_deref()
         );
     }
     for (k, id, expected_box) in before {
         let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap();
         assert_eq!(n.id, id);
-        assert!(rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(), "{k} taffy handle must remain valid");
         assert_eq!(rt.commit.layout.box_layout(n.taffy), expected_box, "{k} layout box must stay exact");
     }
 
-    // Subsequent viewport relayout works cleanly with remapped SlotIds.
     rt.set_viewport((320.0, 400.0), 1.0);
     rt.frame(2.0 / 60.0);
     let root = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("root")).unwrap();

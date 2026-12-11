@@ -86,19 +86,27 @@ impl LayoutStore {
     /// Minimum dead slot count before interior-hole compaction triggers on trim/rest.
     const INTERIOR_COMPACT_MIN_DEAD: usize = 256;
 
-    /// Whether `slots` carries interior free holes exceeding 25% of `slots.len()` (with at least
-    /// `256` dead slots).
+    /// Whether `slots` carries interior free holes exceeding 25% of the live-bounded slot prefix
+    /// (excluding any trailing `UNMOUNTED` suffix, with at least `256` interior dead slots).
     #[inline]
     fn has_interior_holes(&self, live: usize) -> bool {
-        let dead = self.slots.len().saturating_sub(live);
-        dead >= Self::INTERIOR_COMPACT_MIN_DEAD && dead.saturating_mul(4) > self.slots.len()
+        let trailing_dead = self.node_idx.iter().rev().take_while(|&&n| n == UNMOUNTED).count();
+        let effective_len = self.slots.len().saturating_sub(trailing_dead);
+        let interior_dead = effective_len.saturating_sub(live);
+        interior_dead >= Self::INTERIOR_COMPACT_MIN_DEAD
+            && interior_dead.saturating_mul(4) > effective_len
     }
 
-    /// Whether `slots` capacity exceeds the 2x live-node trim threshold (`(live * 2).max(64)`).
+    /// Whether `slots` capacity exceeds the 2x live-node trim threshold (`(live * 2).max(64)`)
+    /// or carries interior free holes exceeding 25% of the live-bounded slot prefix (with at
+    /// least `256` interior dead slots).
     #[inline]
     pub fn needs_compact(&self) -> bool {
-        self.phase == CommitPhase::BetweenCommits
-            && self.slots.capacity() > self.by_key.len().saturating_mul(2).max(64)
+        if self.phase != CommitPhase::BetweenCommits {
+            return false;
+        }
+        let live = self.by_key.len();
+        self.slots.capacity() > live.saturating_mul(2).max(64) || self.has_interior_holes(live)
     }
 
     fn compact_slots_inner(

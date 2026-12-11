@@ -832,10 +832,11 @@ fn shrink_to_live_bounds_active_out_capacity_and_compacts_at_one_point_five_x() 
         scene.paint_changed.capacity()
     );
 
-    // 2. nodes_sparse compacts at 1.5x (not 2.0x) and stays idempotent at hashbrown boundaries
-    // (live = 113 has with_capacity(113).capacity() == 224 > 113 * 1.5 = 169).
+    // 2. With dead slots present, nodes_sparse compacts in the (1.5x, 2.0x] window even while
+    // free.capacity() <= 64, stays pointer-idempotent on a second call, and does NOT thrash
+    // when growing by 1 node with zero dead slots.
     let mut sparse = Scene::new();
-    for i in 0..200u64 {
+    for i in 0..185u64 {
         sparse.insert(
             NodeId(1 + i),
             NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)),
@@ -843,16 +844,54 @@ fn shrink_to_live_bounds_active_out_capacity_and_compacts_at_one_point_five_x() 
         );
     }
     sparse.frame_at(0.0);
-    for i in 113..200u64 {
+    for i in 150..185u64 {
         sparse.unmount(NodeId(1 + i));
     }
     sparse.frame_at(0.1);
-    assert_eq!(sparse.len(), 113);
-    assert!(sparse.nodes.capacity() >= 200 && sparse.nodes.capacity() > 113 + 113 / 2);
+    assert_eq!(sparse.len(), 150);
+    assert!(sparse.free.capacity() <= 64, "free list stays <= 64 so 1.5x vector check drives compaction");
+    assert!(
+        sparse.nodes.capacity() > 150 + 150 / 2 && sparse.nodes.capacity() <= 150 * 2,
+        "capacity {} must lie strictly inside (1.5x, 2.0x] of 150 live nodes",
+        sparse.nodes.capacity()
+    );
 
     sparse.shrink_to_live();
-    assert_eq!(sparse.nodes.capacity(), 113, "nodes compacted at 1.5x threshold");
+    assert_eq!(sparse.nodes.capacity(), 150, "dead slots compacted at 1.5x threshold");
+    let ptr_once = sparse.nodes.as_ptr();
     let bytes_once = sparse.estimated_bytes();
     sparse.shrink_to_live();
-    assert_eq!(sparse.estimated_bytes(), bytes_once, "1.5x shrink_to_live is idempotent at live=113");
+    assert_eq!(sparse.nodes.as_ptr(), ptr_once, "second shrink_to_live must not reallocate");
+    assert_eq!(sparse.estimated_bytes(), bytes_once, "second shrink_to_live is idempotent");
+
+    // Adding 1 node with zero dead slots doubles capacity (<= 2x) and must not trigger compaction.
+    sparse.insert(NodeId(9999), NodeSpec::new(Rect::new(0.0, 0.0, 40.0, 4.0)), Mount::Initial);
+    sparse.frame_at(0.2);
+    assert_eq!(sparse.len(), 151);
+    assert_eq!(sparse.nodes.len(), 151);
+    let ptr_grown = sparse.nodes.as_ptr();
+    sparse.shrink_to_live();
+    assert_eq!(sparse.nodes.as_ptr(), ptr_grown, "zero-dead-slot growth within 2x must not re-compact");
+
+    // 3. Hashbrown load-boundary idempotency (live = 113 has index.capacity() == 224 > 113 * 1.5).
+    let mut boundary = Scene::new();
+    for i in 0..150u64 {
+        boundary.insert(
+            NodeId(1 + i),
+            NodeSpec::new(Rect::new(0.0, i as f32 * 4.0, 40.0, 4.0)),
+            Mount::Initial,
+        );
+    }
+    boundary.frame_at(0.0);
+    for i in 113..150u64 {
+        boundary.unmount(NodeId(1 + i));
+    }
+    boundary.frame_at(0.1);
+    boundary.shrink_to_live();
+    assert_eq!(boundary.nodes.capacity(), 113);
+    let boundary_ptr = boundary.nodes.as_ptr();
+    let boundary_bytes = boundary.estimated_bytes();
+    boundary.shrink_to_live();
+    assert_eq!(boundary.nodes.as_ptr(), boundary_ptr, "live=113 boundary must stay pointer-idempotent");
+    assert_eq!(boundary.estimated_bytes(), boundary_bytes);
 }

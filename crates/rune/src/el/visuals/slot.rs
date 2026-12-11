@@ -93,9 +93,7 @@ impl VisualColdSlot {
     /// or cloning a shared `VisualExtra` / `VisualCold` when `VisualRare` is absent.
     #[inline(always)]
     pub(crate) fn rare_get_mut_if_some(&mut self) -> Option<&mut VisualRare> {
-        if self.rare_get().is_none() {
-            return None;
-        }
+        self.rare_get()?;
         self.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
     }
 

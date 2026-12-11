@@ -90,8 +90,10 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
         + usize::from(h.on_secondary_press.is_some())
         + usize::from(h.on_hover.is_some())
         + usize::from(h.on_hover_change.is_some());
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
     if !shared_rare && let Some(r) = h.rare.get() {
         bytes = bytes
+            .saturating_add(rc_hdr)
             .saturating_add(std::mem::size_of_val(r))
             .saturating_add(opt_box_bytes(&r.keymap))
             .saturating_add(opt_box_bytes(&r.drop))
@@ -197,8 +199,10 @@ fn cold_heap_bytes(c: &crate::el::ElCold, shared_rare: bool) -> usize {
             .saturating_add(inp.edit.text.capacity())
             .saturating_add(inp.placeholder.capacity());
     }
+    let rc_hdr = 2 * std::mem::size_of::<usize>();
     if !shared_rare && let Some(r) = c.rare.get() {
         bytes = bytes
+            .saturating_add(rc_hdr)
             .saturating_add(std::mem::size_of_val(r))
             .saturating_add(vec_cap_bytes(&r.live))
             .saturating_add(vec_cap_bytes(&r.help_icons))
@@ -340,15 +344,24 @@ pub(super) fn seal_memo_el(
     let mut flags = SealFlags::EMPTY;
     let mut portal_bytes = 0usize;
     let mut max_sub = el.cold.memo_ref().map_or(0, |b| b.max_subtree_bytes);
-    let cold_shared = shared_root
-        .or_else(|| el.cold.memo_ref().map(|b| &b.root))
-        .is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
+    let (cold_shared, cold_rare_shared) = {
+        let shared = shared_root.or_else(|| el.cold.memo_ref().map(|b| &b.root));
+        let cs = shared.is_some_and(|r| crate::el::ElColdSlot::cold_ptr_eq(&el.cold, &r.cold));
+        let crs = cs
+            || shared.is_some_and(|r| {
+                matches!(
+                    (el.cold.get(), r.cold.get()),
+                    (Some(c), Some(sc)) if crate::cold::Cold::ptr_eq(&c.rare, &sc.rare)
+                )
+            });
+        (cs, crs)
+    };
     let has_portal_entries = el
         .cold
         .get()
         .is_some_and(|c| c.portal.as_deref().is_some_and(|p| !p.portals.is_empty()));
     if has_portal_entries {
-        if !cold_shared {
+        if !cold_rare_shared {
             if let Some(r) = el.cold.rare_get_mut_if_some()
                 && let Some(p) = r.portal.as_deref_mut()
             {
@@ -435,7 +448,9 @@ pub(super) fn seal_memo_el(
                         r.vis.cold.get().is_some_and(|svc| crate::cold::Cold::ptr_eq(&vc.rare, &svc.rare))
                     })
                 {
-                    bytes = bytes.saturating_add(vr.retained_bytes());
+                    bytes = bytes
+                        .saturating_add(2 * std::mem::size_of::<usize>())
+                        .saturating_add(vr.retained_bytes());
                 }
             }
         }
@@ -486,11 +501,8 @@ pub(super) fn seal_memo_el(
             }
         }
         if !cold_shared {
-            let shared_rare = shared.is_some_and(|r| {
-                r.cold.get().is_some_and(|sc| crate::cold::Cold::ptr_eq(&c.rare, &sc.rare))
-            });
             bytes = bytes
-                .saturating_add(cold_heap_bytes(c, shared_rare))
+                .saturating_add(cold_heap_bytes(c, cold_rare_shared))
                 .saturating_add(portal_bytes);
         }
     }

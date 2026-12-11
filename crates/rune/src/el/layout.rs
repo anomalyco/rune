@@ -379,7 +379,7 @@ impl El {
         } else {
             0.0
         };
-        if ratio > 0.0 || !self.cold.is_empty() {
+        if ratio > 0.0 || self.cold.aspect_fit != 0.0 {
             self.cold_mut().aspect_fit = ratio;
         }
         self
