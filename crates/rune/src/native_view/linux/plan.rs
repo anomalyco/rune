@@ -14,7 +14,7 @@
 
 use crate::Occluder;
 
-use super::{NativeViewDraw, NativeViewId, dedup_last_indices};
+use super::super::{NativeViewDraw, NativeViewId, dedup_last_indices};
 
 /// Safe coordinate clamp in pixels (`±1,000,000 px`), preventing `f32 -> i32` saturation or
 /// subtraction overflow while far exceeding any virtual desktop.
