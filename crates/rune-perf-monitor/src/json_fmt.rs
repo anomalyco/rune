@@ -139,18 +139,36 @@ fn write_meta(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
 }
 
 fn write_gpu_meta(out: &mut impl Write, g: &rune::GpuMeta) -> io::Result<()> {
-    kv(out, b"{ \"adapterName\": ", &*g.adapter_name, write_json_str)?;
-    write!(out, ", \"vendorId\": {}, \"deviceId\": {}", g.vendor_id, g.device_id)?;
+    kv(
+        out,
+        b"{ \"adapterName\": ",
+        &*g.adapter_name,
+        write_json_str,
+    )?;
+    write!(
+        out,
+        ", \"vendorId\": {}, \"deviceId\": {}",
+        g.vendor_id, g.device_id
+    )?;
     kv(out, b", \"backend\": ", g.backend, write_json_str)?;
     kv(out, b", \"driver\": ", &*g.driver, write_json_str)?;
     kv(out, b", \"driverInfo\": ", &*g.driver_info, write_json_str)?;
-    kv(out, b", \"surfaceFormat\": ", &*g.surface_format, write_json_str)?;
+    kv(
+        out,
+        b", \"surfaceFormat\": ",
+        &*g.surface_format,
+        write_json_str,
+    )?;
     kv(out, b", \"presentMode\": ", g.present_mode, write_json_str)?;
     write!(
         out,
         ", \"frameLatency\": {}, \"forcesWholeFrames\": {} }}",
         g.frame_latency,
-        if g.forces_whole_frames { "true" } else { "false" },
+        if g.forces_whole_frames {
+            "true"
+        } else {
+            "false"
+        },
     )
 }
 
@@ -297,7 +315,7 @@ fn write_fast_paths(out: &mut impl Write, fp: &crate::FastPathsReport) -> io::Re
     write_opt(out, r.bounded_rate(), write_f64)?;
     write!(
         out,
-        ",\n      \"blockers\": {{ \"multiOrItems\": {}, \"sizingOrEpoch\": {}, \"scrollport\": {}, \"boundaryStyle\": {}, \"interiorHazard\": {}, \"crossBoundary\": {}, \"postCheck\": {} }}\n    }}",
+        ",\n      \"blockers\": {{ \"multiOrItems\": {}, \"sizingOrEpoch\": {}, \"scrollport\": {}, \"boundaryStyle\": {}, \"interiorHazard\": {}, \"crossBoundary\": {}, \"postCheck\": {} }}",
         b.multi_or_items,
         b.sizing_or_epoch,
         b.scrollport,
@@ -305,6 +323,18 @@ fn write_fast_paths(out: &mut impl Write, fp: &crate::FastPathsReport) -> io::Re
         b.interior_hazard,
         b.cross_boundary,
         b.post_check,
+    )?;
+    let reasons = &b.cross_boundary_reasons;
+    write!(
+        out,
+        ",\n      \"crossBoundaryReasons\": {{ \"layoutRead\": {}, \"scrollportState\": {}, \"exteriorHazard\": {}, \"interiorHazard\": {}, \"ancestorHazard\": {}, \"overlayPortal\": {}, \"shadowCheck\": {} }}\n    }}",
+        reasons.layout_read,
+        reasons.scrollport_state,
+        reasons.exterior_hazard,
+        reasons.interior_hazard,
+        reasons.ancestor_hazard,
+        reasons.overlay_portal,
+        reasons.shadow_check,
     )?;
     if let Some(u) = &fp.upload {
         let rr = &u.reject_reasons;
@@ -519,7 +549,10 @@ fn write_frames(out: &mut impl Write, exp: &CaptureExport) -> io::Result<()> {
         } else {
             out.write_all(b"null")?;
         }
-        write_comma_opt_u64(out, f.host_valid().then_some(u64::from(f.omitted_host_us())))?;
+        write_comma_opt_u64(
+            out,
+            f.host_valid().then_some(u64::from(f.omitted_host_us())),
+        )?;
         let uninstr =
             (f.stage_valid() && f.host_valid()).then_some(u64::from(f.runtime_uninstrumented_us()));
         write_comma_opt_u64(out, uninstr)?;
