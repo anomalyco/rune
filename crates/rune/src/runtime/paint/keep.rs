@@ -662,10 +662,9 @@ pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(
     if was_len == 0 {
         return;
     }
-    let low_water = was_len.saturating_add((was_len >> 5).max(16));
+    let low_water = was_len.saturating_add((was_len >> 5).max((floor >> 2).min(16)));
     if now.capacity() < low_water {
-        let min_slack = low_water.saturating_add(63) & !63;
-        let target = headroom_1_125(was_len, floor).max(min_slack);
+        let target = headroom_1_125(was_len, floor);
         let add = target.saturating_sub(now.len());
         if add > 0 {
             now.reserve_exact(add);

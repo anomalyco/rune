@@ -14,8 +14,8 @@ pub(in crate::runtime) const DEFAULT_GROUP_RECT: [f32; 4] =
 
 /// `Inh::clip_id` sentinel for default `(NO_CLIP, NO_CLIP)`.
 pub(in crate::runtime) const CLIP_DEFAULT: u16 = 0;
-/// `Inh::clip_id` sentinel when `> 65,534` distinct clip pairs occur in one frame (beyond the
-/// `1..=65,534` inline slots) and the pair spills into `InhCold::clip_spill`.
+/// `Inh::clip_id` sentinel when a frame exceeds `65,534` occupied table entries (`1..=65,534`)
+/// and the clip pair spills into `InhCold::clip_spill`.
 pub(in crate::runtime) const CLIP_OVERFLOW: u16 = u16::MAX;
 
 const F_HELD_MOVING: u8 = 1 << 0;

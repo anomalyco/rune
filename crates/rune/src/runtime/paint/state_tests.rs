@@ -535,51 +535,89 @@ fn u32_paint_order_scratch_uses_four_byte_indices() {
 
 #[test]
 fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
-    use crate::{Color, ScrollSpec, row, text};
+    use crate::{Color, ScrollSpec, row};
 
+    const DT: f32 = 1.0 / 600.0;
     fn view(_: &(), _: &mut Cx<()>) -> El {
-        let mut content = col().key("content").w_full().gap(4.0).padding(6.0);
-        for i in 0..80usize {
+        let sidebar = col()
+            .key("sidebar")
+            .size(80.0, 360.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(
+                col()
+                    .w_full()
+                    .child(el().key("stick").size(80.0, 24.0).fill(Color::WHITE).sticky_top(0.0))
+                    .child(el().size(80.0, 600.0)),
+            );
+        // Place rounded-clipped cards comfortably in the middle of the 360 px viewport so all
+        // 100 smooth `loop_step` ticks stay inside the safe rigid-scroll band.
+        let mut content = col().key("content").w_full().gap(6.0);
+        content = content.child(el().size(200.0, 140.0));
+        for i in 0..6usize {
             content = content.child(
-                row()
-                    .key(format!("card-{i}"))
-                    .size(200.0, 28.0)
+                el().key(format!("card-{i}"))
+                    .size(200.0, 20.0)
                     .fill(Color { r: 0.15, g: 0.18, b: 0.24, a: 1.0 })
-                    .clip_rounded(4.0)
-                    .child(text(format!("Item {i}")).color(Color::WHITE)),
+                    .clip_rounded(4.0),
             );
         }
-        col()
+        content = content.child(el().size(200.0, 500.0));
+        let scroller = col()
             .key("scroller")
-            .size(240.0, 220.0)
+            .size(240.0, 360.0)
             .scroll(ScrollSpec { stick_bottom: false })
-            .child(content)
+            .child(content);
+        row().w_full().h_full().child(sidebar).child(scroller)
     }
 
-    let mut rt = Runtime::new((), view, (260.0, 240.0), Env::new(true, 1.0));
-    rt.frame(0.0);
-    rt.frame(1.0 / 60.0);
-    let base_clips = rt.core().paint.inh_clips.len();
-    let base_cold = rt.core().paint.inh_cold.len();
+    let mut fast = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
+    let mut ref_rt = Runtime::new((), view, (340.0, 360.0), Env::new(true, 1.0));
+    fast.set_system_reduced_motion(false);
+    fast.wall_start = Some(crate::time::now());
+    ref_rt.set_system_reduced_motion(false);
+    fast.frame(0.0);
+    ref_rt.frame(0.0);
+    assert!(fast.core().tree.has_sticky, "tree must exercise StickyFrameTable");
+    fast.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    ref_rt.update(|_, tx| tx.scroll_to("scroller", 0.0, 48.0));
+    fast.frame(DT);
+    ref_rt.frame(DT);
 
-    // Drive 100 smooth scroll ticks (via continuous wheel impulses) and ensure inh_clips and
-    // inh_cold stay bounded rather than accumulating O(steps * inner_clips) entries.
-    let mut max_clips = base_clips;
-    let mut max_cold = base_cold;
+    let base_clips = fast.core().paint.inh_clips.len();
+    let base_cold = fast.core().paint.inh_cold.len();
+    let base_sticky = fast.core().scroll.sticky_frame.frames_len();
+
     for step in 0..100u32 {
-        if step % 10 == 0 {
-            rt.wheel(120.0, 120.0, -40.0);
-        }
-        rt.frame(1.0 / 60.0);
-        max_clips = max_clips.max(rt.core().paint.inh_clips.len());
-        max_cold = max_cold.max(rt.core().paint.inh_cold.len());
+        let res = fast.core_mut().loop_step(DT);
+        assert!(res.is_ok(), "step {step}: expected fast loop_step scroll hit, got {res:?}");
+        ref_rt.frame(DT);
+        assert!(
+            fast.core().paint.inh_clips.len() <= base_clips + 16,
+            "step {step}: inh_clips grew unboundedly (base={base_clips}, cur={})",
+            fast.core().paint.inh_clips.len()
+        );
+        assert!(
+            fast.core().paint.inh_cold.len() <= base_cold + 16,
+            "step {step}: inh_cold grew unboundedly (base={base_cold}, cur={})",
+            fast.core().paint.inh_cold.len()
+        );
+        assert!(
+            fast.core().scroll.sticky_frame.frames_len() <= base_sticky + 8,
+            "step {step}: sticky_frame bands grew unboundedly (base={base_sticky}, cur={})",
+            fast.core().scroll.sticky_frame.frames_len()
+        );
     }
-    assert!(
-        max_clips <= base_clips * 2 + 64,
-        "inh_clips must stay bounded across 100 smooth scroll steps (base={base_clips}, max={max_clips})"
-    );
-    assert!(
-        max_cold <= base_cold * 2 + 64,
-        "inh_cold must stay bounded across 100 smooth scroll steps (base={base_cold}, max={max_cold})"
-    );
+
+    // Resolved clips after 100 loop_step ticks must match ordinary fresh paint across every node.
+    let n = fast.core().paint.inh_scratch.len();
+    assert_eq!(n, ref_rt.core().paint.inh_scratch.len());
+    for i in 0..n {
+        let a = fast.core().paint.inh_clips_of(&fast.core().paint.inh_scratch[i]);
+        let b = ref_rt.core().paint.inh_clips_of(&ref_rt.core().paint.inh_scratch[i]);
+        assert!(
+            (0..4).all(|k| (a.0[k] == b.0[k] || (a.0[k] - b.0[k]).abs() <= 1e-3)
+                && (a.1[k] == b.1[k] || (a.1[k] - b.1[k]).abs() <= 1e-3)),
+            "node {i}: loop_step clips {a:?} differed from fresh build {b:?}"
+        );
+    }
 }

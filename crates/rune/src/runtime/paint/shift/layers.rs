@@ -3,9 +3,8 @@
 //! and shares identical rules with `loop_step` rigid scroll patching.
 
 use crate::render::{Instance, KIND_LAYER, KIND_LAYER_END};
-use crate::runtime::paint::inh::Inh;
 #[cfg(debug_assertions)]
-use crate::runtime::paint::inh::InhCold;
+use crate::runtime::paint::inh::{Inh, InhCold};
 #[cfg(debug_assertions)]
 use crate::runtime::paint::keep::PaintRec;
 

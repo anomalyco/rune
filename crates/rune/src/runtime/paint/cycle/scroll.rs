@@ -436,6 +436,14 @@ impl RuntimeCore {
                     group_rects,
                 }
             });
+            let has_inner_or_layer = (agg_flags & (INNER_CLIP | HAS_LAYER)) != 0;
+            if (has_inner_or_layer
+                && (self.paint.inh_clips.len().saturating_add(end - v) >= inh::CLIP_OVERFLOW as usize
+                    || self.paint.inh_scratch[v + 1..end].iter().any(|h| h.clip_id == inh::CLIP_OVERFLOW)))
+                || (self.tree.has_sticky && self.scroll.sticky_frame.has_overflow())
+            {
+                continue;
+            }
             let check_inst = self.instances[inst_range.clone()].iter().enumerate()
                 .find(|(_, q)| q.params[1] != KIND_LAYER_END)
                 .map(|(off, q)| (inst_range.start + off, q.params[1], q.rect));
@@ -453,7 +461,7 @@ impl RuntimeCore {
                 ],
                 rigid_gliding: vcold.rigid_gliding,
                 check_inst, painted_base,
-                base_clip_ids: if (agg_flags & (INNER_CLIP | HAS_LAYER)) != 0 { self.paint.inh_scratch[v + 1..end].iter().map(|h| h.clip_id).collect() } else { Vec::new() },
+                base_clip_ids: if has_inner_or_layer { self.paint.inh_scratch[v + 1..end].iter().map(|h| h.clip_id).collect() } else { Vec::new() },
                 base_cold_ids: if (agg_flags & (INNER_ROUND | INNER_HOVER)) != 0 { self.paint.inh_scratch[v + 1..end].iter().map(|h| h.cold).collect() } else { Vec::new() },
                 invalidated_keep: false,
             });
@@ -618,7 +626,12 @@ impl RuntimeCore {
                 step_x, step_y, total_step_x: tsx, total_step_y: tsy, target_snap, next_raw,
             });
         }
-        if steps.is_empty() { return Err("motion: a scroll"); }
+        if steps.is_empty()
+            || steps.len() > 1
+            || slots.iter().enumerate().any(|(idx, sl)| idx != steps[0].slot_idx && sl.invalidated_keep)
+        {
+            return Err("motion: a scroll");
+        }
         Ok(steps)
     }
 
@@ -638,8 +651,6 @@ impl RuntimeCore {
             (cyc.scroll_base_inh_clips_len, cyc.scroll_base_inh_cold_len, cyc.scroll_base_sticky_frames_len)
         };
         for step in steps {
-            let single_slot = !self.paint.keep.cycles.scrolls.iter().enumerate()
-                .any(|(idx, sl)| idx != step.slot_idx && sl.invalidated_keep);
             let (node, node_id, end, inst, hits, wheel, overlay, help, drop_r, vp_clip, vp_pclip, flags, s, need_inval, base, base_clip_ids, base_cold_ids) = {
                 let sl = &mut self.paint.keep.cycles.scrolls[step.slot_idx];
                 sl.applied_drawn = [step.next_drawn_x, step.next_drawn_y];
@@ -691,13 +702,9 @@ impl RuntimeCore {
                 }
                 self.hit.invalidate_grids();
                 let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.nodes.len();
-                let reset_clips = single_slot && (has_inner || has_layer) && !base_clip_ids.is_empty();
-                let reset_cold = single_slot && (has_round || has_hover) && !base_cold_ids.is_empty();
-                if reset_clips { self.paint.inh_clips.truncate(base_clips_len); }
-                if reset_cold { self.paint.inh_cold.truncate(base_cold_len); }
-                if single_slot && update_sticky_frame && base.is_some() && !self.scroll.sticky_frame.has_overflow() {
-                    self.scroll.sticky_frame.truncate_frames(base_sticky_len);
-                }
+                if has_inner || has_layer { self.paint.inh_clips.truncate(base_clips_len); }
+                if has_round || has_hover { self.paint.inh_cold.truncate(base_cold_len); }
+                if update_sticky_frame && base.is_some() { self.scroll.sticky_frame.truncate_frames(base_sticky_len); }
                 let mut layer_end = 0usize;
                 for (d, j) in (node + 1..end).enumerate() {
                     if has_layer && (self.paint.keep.shift[j].flags & SELF_LAYER) != 0 {
@@ -724,38 +731,29 @@ impl RuntimeCore {
                         self.paint.drawn[j] = [old_d[0] + step.ddx, old_d[1] + step.ddy, old_d[2], old_d[3]];
                     }
                     if has_inner || has_layer {
-                        let (src_h, sx, sy) = if reset_clips {
-                            let mut o = h; o.clip_id = base_clip_ids[d]; if reset_cold { o.cold = base_cold_ids[d]; }
-                            (o, step.total_step_x, step.total_step_y)
-                        } else { (h, step.step_x, step.step_y) };
-                        let (mut c, mut pc) = self.paint.inh_clips_of(&src_h);
-                        shift::layers::shift_clip_against_outer(&mut c, vp_clip, sx, sy);
-                        if j < layer_end { shift::layers::shift_open_clip(&mut pc, sx, sy); }
-                        else { shift::layers::shift_clip_against_outer(&mut pc, vp_pclip, sx, sy); }
+                        let mut orig = h;
+                        orig.clip_id = base_clip_ids[d];
+                        let (mut c, mut pc) = self.paint.inh_clips_of(&orig);
+                        shift::layers::shift_clip_against_outer(&mut c, vp_clip, step.total_step_x, step.total_step_y);
+                        if j < layer_end { shift::layers::shift_open_clip(&mut pc, step.total_step_x, step.total_step_y); }
+                        else { shift::layers::shift_clip_against_outer(&mut pc, vp_pclip, step.total_step_x, step.total_step_y); }
                         let parent_cid = self.tree.nodes[j].parent().map_or(inh::CLIP_DEFAULT, |p| self.paint.inh_scratch[p].clip_id);
                         self.paint.set_inh_clips(&mut h, parent_cid, c, pc);
                     }
                     if has_round || has_hover {
                         let m = &self.tree.nodes[j];
                         let parent_cold = m.parent().map_or(0, |p| self.paint.inh_scratch[p].cold);
-                        let src_cold = if reset_cold { base_cold_ids[d] } else { h.cold };
+                        let src_cold = base_cold_ids[d];
                         let mut cold = if src_cold == 0 { InhCold::DEFAULT } else { self.paint.inh_cold[src_cold as usize - 1] };
-                        cold.clip_spill = (h.clip_id == inh::CLIP_OVERFLOW).then(|| self.paint.inh_cold_of(&h).clip_spill).flatten();
                         if has_hover {
                             if m.vis.tracks_hover_paint() || m.vis_flags.hover_group() {
-                                cold.group_rect = match base.as_ref().and_then(|b| b.group_rects.iter().find(|&&(idx, _)| idx == j)) {
-                                    Some(&(_, br)) => shift_rect(br, step.total_ddx, step.total_ddy),
-                                    None if reset_cold => shift_rect(cold.group_rect, step.total_ddx, step.total_ddy),
-                                    None => shift_rect(cold.group_rect, step.ddx, step.ddy),
-                                };
+                                let br = base.as_ref().and_then(|b| b.group_rects.iter().find(|&&(idx, _)| idx == j)).map_or(cold.group_rect, |&(_, r)| r);
+                                cold.group_rect = shift_rect(br, step.total_ddx, step.total_ddy);
                             } else {
                                 cold.group_rect = if parent_cold == 0 { inh::DEFAULT_GROUP_RECT } else { self.paint.inh_cold[parent_cold as usize - 1].group_rect };
                             }
                         }
-                        if has_round {
-                            let (rx, ry) = if reset_cold { (step.total_step_x, step.total_step_y) } else { (step.step_x, step.step_y) };
-                            shift::layers::shift_rounded_mask(&mut cold.rounded, rx, ry);
-                        }
+                        if has_round { shift::layers::shift_rounded_mask(&mut cold.rounded, step.total_step_x, step.total_step_y); }
                         h.cold = if cold == InhCold::DEFAULT { 0 }
                             else if parent_cold != 0 && self.paint.inh_cold[parent_cold as usize - 1] == cold { parent_cold }
                             else { let nc = self.paint.inh_cold.len() as u32 + 1; self.paint.inh_cold.push(cold); nc };

@@ -4,15 +4,16 @@
 use super::super::PaintKeep;
 use crate::runtime::paint::state::PaintState;
 
-/// Quantizes `len` to `1.125×` headroom (`len + (len >> 3)`), rounded up to a 64-element multiple
-/// and clamped to `floor`. Prevents `+1` streamed growth from triggering `RawVec` 2× doubling
-/// across ping-pong twins while reclaiming excess capacity tightly on active `trim_unused`.
+/// Quantizes `len` to `1.125×` headroom (`len + max(len >> 3, min(floor / 4, 16))`), rounded up
+/// to a 64-element multiple while preserving small `floor` values when `raw <= floor`. Shared by
+/// active `trim_unused` and `reserve_twin_headroom` so trimming never fights the next swap.
 #[inline]
 pub(in crate::runtime) fn headroom_1_125(len: usize, floor: usize) -> usize {
     if len == 0 {
         return floor;
     }
-    let raw = len.saturating_add(len >> 3);
+    let margin = (len >> 3).max((floor >> 2).min(16));
+    let raw = len.saturating_add(margin);
     if raw <= floor {
         floor
     } else {

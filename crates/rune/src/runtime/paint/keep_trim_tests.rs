@@ -650,6 +650,7 @@ fn twin_hysteresis_1_125x_avoids_doubling_on_streamed_growth_and_shrinks_symmetr
     for len in [50usize, 57, 113, 114] {
         let mut v: Vec<u32> = Vec::new();
         reserve_twin_headroom(&mut v, len, 64);
+        assert_eq!(v.capacity(), headroom_1_125(len, 64), "len={len}: trim and reserve must agree");
         assert!(v.capacity() > len + 16, "len={len} must reserve genuine slack, got {}", v.capacity());
     }
 
