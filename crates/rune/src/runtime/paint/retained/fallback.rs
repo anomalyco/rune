@@ -5,6 +5,8 @@ use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
 mod fresh_paint;
 pub(in crate::runtime::paint) use fresh_paint::BakedRetainedFallback;
+#[cfg(test)]
+pub(in crate::runtime::paint) use fresh_paint::repack_fade_for_clip;
 
 use super::RetainedOpenArgs;
 use super::virtual_window::has_non_visible_rows_observer;
@@ -242,25 +244,50 @@ impl RuntimeCore {
                     _ => {}
                 }
             }
+            let has_unshiftable_shape = self.paint.fast.retained_unshiftable_shape
+                || self.subtree_has_unshiftable_shape(cap.node_index);
+            let n = &self.tree.nodes[cap.node_index];
+            let has_own_rigid_owner = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
+            let mut snap_off = n.vis_flags.no_pixel_snap();
+            if !snap_off {
+                let mut cur = n.parent();
+                while let Some(p) = cur {
+                    if self.tree.nodes[p].vis_flags.no_pixel_snap() {
+                        snap_off = true;
+                        break;
+                    }
+                    cur = self.tree.nodes[p].parent();
+                }
+            }
+            let parent_rigid = self.paint.fast.retained_parent_rigid;
+            let has_scroll_delta = pose.scroll_delta != rune_motion::Vec2::ZERO;
             let raw_dx_px = dx_pt * s;
             let raw_dy_px = dy_pt * s;
             let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
                 || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
             let has_shift = is_frac || raw_dx_px.round() != 0.0 || raw_dy_px.round() != 0.0;
             let has_unquantized_tri = has_triangle
-                && (self.paint.keep.subtree_shift_vis_cleared(cap.node_index)
+                && (self.paint.fast.retained_unquantized_tri
+                    || self.paint.keep.subtree_shift_vis_cleared(cap.node_index)
                     || self.subtree_has_unquantized_shape_ops(cap.node_index));
-            // Match `shift.rs` and `cycle/scroll.rs`: when the fallback slice contains an atlas
-            // glyph mask, an unboxed window-snapped rect shape, or `pixel_snap.easing()` is
-            // active under a fractional pose, or contains unquantized / expanded-stroke triangles
-            // under ANY nonzero shift (integer or fractional — since `f32` vertex addition is not
-            // associative across exponent binades), reject retained slice replay and force a fresh
-            // paint pass with the true eased coordinates.
-            if ((is_frac
-                && (has_atlas_glyph
-                    || self.paint.pixel_snap.easing()
-                    || self.subtree_has_unboxed_rect_shape(cap.node_index)))
-                || (has_shift && has_unquantized_tri))
+            let needs_retry_for_rigid = is_frac
+                && !snap_off
+                && (parent_rigid != [0.0; 2]
+                    || (has_scroll_delta
+                        && (has_own_rigid_owner || pose.translation != rune_motion::Vec2::ZERO)));
+            // Match `shift.rs` and `cycle/scroll.rs`: reject slice replay when the fallback slice
+            // contains unquantized / expanded-stroke or gradient triangles under ANY nonzero shift
+            // (integer or fractional — since `f32` vertex addition is not associative across exponent
+            // binades), or contains an atlas glyph mask, an unshiftable shape (unboxed rect,
+            // expanded stroke, gradient mesh, or off-grid local shape coordinates), active
+            // `pixel_snap.easing()`, or coupled parent/scroll rigid offsets under a fractional
+            // pose.
+            if ((has_shift && has_unquantized_tri)
+                || (is_frac
+                    && (has_atlas_glyph
+                        || self.paint.pixel_snap.easing()
+                        || has_unshiftable_shape
+                        || needs_retry_for_rigid)))
                 && let Some(bridge) = self.paint.present.as_deref_mut()
                 && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)
             {
@@ -268,11 +295,75 @@ impl RuntimeCore {
                 bridge.retry_fallback_build = true;
                 return;
             }
-            let subpx = pose.has_active_motion && is_frac;
-            let (dx, dy) = if subpx {
-                (raw_dx_px, raw_dy_px)
+            let (dx, dy, subpx) = if snap_off {
+                (raw_dx_px, raw_dy_px, is_frac)
+            } else if !has_scroll_delta && !has_own_rigid_owner && parent_rigid == [0.0; 2] {
+                // Step `RigidGlide` identically to `maybe_prepare_retained_fallback_paint` so
+                // static vector layers crossing half-pixel edges (e.g. 0.49 -> 0.51 px) ease
+                // smoothly and match fresh paint coordinates instead of snap-jumping 1 px.
+                if pose.translation != rune_motion::Vec2::ZERO
+                    || self.paint.pixel_snap.has_active_rigid(cap.root_node)
+                {
+                    let raw = [
+                        pixel_snap::quantize_px(pose.translation.x * s),
+                        pixel_snap::quantize_px(pose.translation.y * s),
+                    ];
+                    let was_eligible_moving = self
+                        .paint
+                        .present
+                        .as_deref()
+                        .and_then(|b| b.latest_frame())
+                        .is_some_and(|f| f.layer(cap.spec.id).is_some_and(|l| l.has_active_motion));
+                    if was_eligible_moving && !self.paint.pixel_snap.has_rigid_track(cap.root_node) {
+                        self.paint.pixel_snap.seed_moving_rigid(cap.root_node, raw);
+                    }
+                    let moving = [
+                        pose.has_active_motion && pose.translation.x != 0.0,
+                        pose.has_active_motion && pose.translation.y != 0.0,
+                    ];
+                    let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                        cap.root_node,
+                        raw,
+                        moving,
+                        [false, false],
+                        true,
+                    );
+                    let eff = pixel_snap::rigid_shift_px(raw, corr, gliding);
+                    (eff[0], eff[1], gliding[0] || gliding[1])
+                } else {
+                    (0.0, 0.0, false)
+                }
+            } else if has_scroll_delta
+                && pose.translation == rune_motion::Vec2::ZERO
+                && !has_own_rigid_owner
+                && parent_rigid == [0.0; 2]
+            {
+                let scroll_key = rune_motion::NodeId(cap.root_node.0 | (1u64 << 63));
+                let raw = [
+                    pixel_snap::quantize_px(-pose.scroll_delta.x * s),
+                    pixel_snap::quantize_px(-pose.scroll_delta.y * s),
+                ];
+                let moving = [
+                    pose.has_active_motion && pose.scroll_delta.x != 0.0,
+                    pose.has_active_motion && pose.scroll_delta.y != 0.0,
+                ];
+                let (corr, gliding) = self.paint.pixel_snap.rigid_glide(
+                    scroll_key,
+                    raw,
+                    moving,
+                    [false, false],
+                    true,
+                );
+                let eff = pixel_snap::rigid_shift_px(raw, corr, gliding);
+                (eff[0], eff[1], gliding[0] || gliding[1])
             } else {
-                (raw_dx_px.round(), raw_dy_px.round())
+                let subpx = pose.has_active_motion && is_frac;
+                let (dx, dy) = if subpx {
+                    (raw_dx_px, raw_dy_px)
+                } else {
+                    (raw_dx_px.round(), raw_dy_px.round())
+                };
+                (dx, dy, subpx)
             };
             let bounds = PresentRect::new(
                 cap.base_bounds.x + pose.translation.x,
@@ -340,12 +431,19 @@ impl RuntimeCore {
                 .truncate(cap.overlay_start.min(self.hit.overlay_hits.len()));
             self.hit.invalidate_grids();
         } else {
+            let outer_fade = self.paint.fast.retained_outer_fade;
+            let outer_fade_origin = self.paint.fast.retained_outer_fade_origin;
             for inst in &mut self.instances[inst_start..] {
                 if !matches!(inst.kind(), Some(Kind::LayerEnd)) {
                     if dx_px != 0.0 || dy_px != 0.0 {
                         inst.translate(dx_px, dy_px);
                     }
-                    inst.clip = intersect_instance_clip(inst.clip, eff_clip_px);
+                    let prev_clip = inst.clip;
+                    let next_clip = intersect_instance_clip(prev_clip, eff_clip_px);
+                    if next_clip != prev_clip {
+                        inst.clip = next_clip;
+                        fresh_paint::repack_fade_for_clip(inst, prev_clip, next_clip, outer_fade, outer_fade_origin);
+                    }
                 }
             }
             #[cfg(feature = "media")]

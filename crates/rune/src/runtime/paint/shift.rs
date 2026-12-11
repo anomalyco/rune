@@ -4,7 +4,7 @@
 
 use std::hash::Hasher;
 
-use crate::render::{KIND_LAYER, KIND_LAYER_END, KIND_SEGMENT, KIND_TRIANGLE};
+use crate::render::{KIND_LAYER, KIND_LAYER_END};
 
 use super::*;
 use crate::runtime::rect::{inset_edge, union};
@@ -142,19 +142,6 @@ pub(super) fn is_pow2_scale(s: f32) -> bool {
 }
 
 #[inline(always)]
-fn coord_on_grid(v: f32) -> bool {
-    v.abs() < 131_072.0 && pixel_snap::quantize_px(v) == v
-}
-
-/// True when a `KIND_SEGMENT` or `KIND_TRIANGLE` instance has every vertex/rect coordinate on
-/// the 1/64 px grid so translating by a 1/64-px rigid scroll shift is bit-exact across binades.
-#[inline(always)]
-pub(super) fn shape_inst_on_grid(q: &Instance) -> bool {
-    let base = q.rect.iter().all(|&v| coord_on_grid(v)) && q.radii.iter().all(|&v| coord_on_grid(v));
-    if q.params[1] == KIND_TRIANGLE { base && coord_on_grid(q.uv[0]) && coord_on_grid(q.uv[1]) } else { base }
-}
-
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(in crate::runtime) fn inh_key_from_base(
     base: u64,
@@ -181,7 +168,7 @@ pub(in crate::runtime) fn inh_key_from_base(
 }
 
 /// Populates `ShiftRec` for node `i` after it painted itself.
-pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unquantized_tri: bool, node_unboxed_rect_shape: bool) {
+pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, shape_flags: crate::runtime::paint::shape::ShapeEmitFlags) {
     let s = rt.env.scale;
     let n = &rt.tree.nodes[i];
     let cull = [
@@ -215,7 +202,7 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
         && (info.r[3] - info.r[1]).fract() == 0.0
         && info.r.iter().all(|&v| pixel_snap::quantize_px(v) == v);
     let mut shift_vis = common_ok
-        && !unquantized_tri
+        && !shape_flags.unquantized_tri
         && info.can_snap
         && !info.gliding
         && (!info.isolate || info.visible)
@@ -255,11 +242,10 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
     let mut self_layer = false;
     let mut has_atlas_glyph = false;
     let mut has_outline_glyph = false;
-    // Unboxed `Op::Rect` / `Op::RectGradient` shapes snap from `f32` `rect_pt` via `grid(v, s)`
-    // rather than `r_paint_exact`, and unquantized expanded strokes / gradient meshes can differ
-    // by 1 ULP across binades; grid-quantized `Segment`/`Triangle` and view-boxed shapes translate
-    // rigidly by 1/64-px scroll shifts.
-    let mut unboxed_shape = node_unboxed_rect_shape;
+    // Unboxed `Op::Rect` / `Op::RectGradient` shapes, expanded strokes, gradient meshes, and
+    // off-grid local shape coordinates are classified in `push_shape` before adding world origin;
+    // clean grid-quantized `Segment`/`Triangle` and grid-aligned view-boxed shapes shift rigidly.
+    let unboxed_shape = shape_flags.unshiftable;
     let start = rt.paint.keep.recs[i].inst[0] as usize;
     for q in &rt.instances[start..] {
         let kind = q.params[1];
@@ -273,8 +259,6 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode, unqu
             } else {
                 has_atlas_glyph = true;
             }
-        } else if (kind == KIND_SEGMENT || kind == KIND_TRIANGLE) && !shape_inst_on_grid(q) {
-            unboxed_shape = true;
         }
         bounds = union_bounds(bounds, reach(q));
     }

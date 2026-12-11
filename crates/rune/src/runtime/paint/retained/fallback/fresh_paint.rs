@@ -4,6 +4,7 @@
 //! `RuntimeCore::build` instead of rounding and replaying a stale integer-snapped slice.
 
 use rune_motion::{NodeId, Vec2};
+use rune_paint::{Instance, STOP_FADE_BIAS, pack_clip_radii, unpack_clip_radii, unpack_fade};
 
 use crate::present::FallbackReason;
 use crate::runtime::RuntimeCore;
@@ -72,49 +73,35 @@ impl RuntimeCore {
         false
     }
 
-    /// Returns `true` when `root_idx`'s subtree contains a pixel-snapped shape leaf whose
-    /// resolved `Shape` has an unboxed window-snapped `Op::Rect` / `Op::RectGradient`.
-    pub(in crate::runtime::paint) fn subtree_has_unboxed_rect_shape(&self, root_idx: usize) -> bool {
+    /// Returns `true` when `root_idx`'s subtree contains a shape leaf whose resolved `Shape` has
+    /// unshiftable operations (unboxed `Op::Rect` / `Op::RectGradient`, expanded strokes, diagram
+    /// paths, or gradient meshes) that must paint fresh across fractional poses.
+    pub(in crate::runtime::paint) fn subtree_has_unshiftable_shape(&self, root_idx: usize) -> bool {
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
             if j > root_idx && !self.is_descendant_of(j, root_idx) {
                 break;
             }
-            let node = &self.tree.nodes[j];
-            if node.vis_flags.no_pixel_snap() {
-                continue;
-            }
-            let Some(vc) = node.vis.cold.get() else {
+            let Some(vc) = self.tree.nodes[j].vis.cold.get() else {
                 continue;
             };
-            let unboxed_rect = vc
+            let unshiftable = vc
                 .shape
                 .as_deref()
-                .is_some_and(crate::el::shape_has_unboxed_rect)
+                .is_some_and(crate::el::shape_has_unshiftable_ops)
                 || vc
                     .shape_builder
                     .as_deref()
-                    .is_some_and(|sb| sb.cached_has_unboxed_rect() == Some(true));
-            if unboxed_rect {
-                let mut snap_off = false;
-                let mut cur = node.parent();
-                while let Some(p) = cur {
-                    if self.tree.nodes[p].vis_flags.no_pixel_snap() {
-                        snap_off = true;
-                        break;
-                    }
-                    cur = self.tree.nodes[p].parent();
-                }
-                if !snap_off {
-                    return true;
-                }
+                    .is_some_and(|sb| sb.cached_has_unshiftable_ops() == Some(true));
+            if unshiftable {
+                return true;
             }
         }
         false
     }
 
-    /// Returns `true` when `root_idx`'s subtree contains text, grid, or pixel-snapped unboxed-rect
-    /// shape leaves that emit integer-baked atlas glyph masks or `origin_pt`-snapped rects.
+    /// Returns `true` when `root_idx`'s subtree contains text, grid, or unshiftable shape leaves
+    /// that emit integer-baked atlas glyph masks, `origin_pt`-snapped rects, or expanded strokes.
     fn subtree_has_integer_baked_leaves(&self, root_idx: usize) -> bool {
         let n_nodes = self.tree.nodes.len();
         for j in root_idx..n_nodes {
@@ -129,7 +116,7 @@ impl RuntimeCore {
                 return true;
             }
         }
-        self.subtree_has_unboxed_rect_shape(root_idx)
+        self.subtree_has_unshiftable_shape(root_idx)
     }
 
     /// Returns `true` when `root_idx`'s subtree contains shape or grid ops that can emit
@@ -143,8 +130,11 @@ impl RuntimeCore {
             }
             if let Some(vc) = self.tree.nodes[j].vis.cold.get()
                 && (vc.grid.is_some()
-                    || vc.shape_builder.is_some()
-                    || vc.shape.as_deref().is_some_and(shape_has_unquantized_op))
+                    || vc.shape.as_deref().is_some_and(crate::el::shape_has_unquantized_op)
+                    || vc
+                        .shape_builder
+                        .as_deref()
+                        .is_some_and(|sb| sb.cached_has_unquantized_ops() == Some(true)))
             {
                 return true;
             }
@@ -361,20 +351,63 @@ impl RuntimeCore {
     }
 }
 
-fn shape_has_unquantized_op(shape: &crate::Shape) -> bool {
-    use crate::shape::{LineCap, Op};
-    shape.ops.iter().any(|op| match op {
-        Op::Stroke { points, closed, cap, .. } => {
-            *cap == LineCap::Square || *closed || points.len() > 2
+/// Repacks `inst.fade` when `intersect_instance_clip` tightens any clip edge from `prev_clip`
+/// to `next_clip`, keeping soft-edge fade offsets (`fade[2]`) and clamped rounded clip radii
+/// (`fade[3]`) consistent with `rune_paint::pack_fade` and `pack_clip_radii`.
+pub(in crate::runtime::paint) fn repack_fade_for_clip(
+    inst: &mut Instance,
+    prev_clip: [f32; 4],
+    next_clip: [f32; 4],
+    outer_fade: [f32; 4],
+    outer_fade_origin: [f32; 4],
+) {
+    const OPEN_EDGE_PX: f32 = 1e6;
+    if inst.fade == [0; 4] {
+        return;
+    }
+    if inst.fade[0] != 0 || inst.fade[1] != 0 {
+        let (widths, offsets) = unpack_fade(inst.fade);
+        let mut bytes = inst.fade[2].to_le_bytes();
+        for e in 0..4 {
+            if next_clip[e].to_bits() == prev_clip[e].to_bits() {
+                continue;
+            }
+            let w = widths[e].abs();
+            if w <= 0.0 {
+                continue;
+            }
+            let is_stops = bytes[e] & 0x80;
+            let offset = if prev_clip[e].abs() >= OPEN_EDGE_PX {
+                if outer_fade[e] != 0.0 && outer_fade_origin[e].abs() < OPEN_EDGE_PX {
+                    let raw_w = if outer_fade[e] > STOP_FADE_BIAS {
+                        outer_fade[e] - STOP_FADE_BIAS
+                    } else {
+                        outer_fade[e]
+                    };
+                    let w_eff = if (raw_w.abs() - w).abs() <= 0.5 { raw_w.abs() } else { w };
+                    let dist = if e < 2 {
+                        next_clip[e] - outer_fade_origin[e]
+                    } else {
+                        outer_fade_origin[e] - next_clip[e]
+                    };
+                    if w_eff > 0.0 { (dist / w_eff).clamp(0.0, 1.0) } else { 0.0 }
+                } else {
+                    0.0
+                }
+            } else {
+                let delta = if e < 2 {
+                    next_clip[e] - prev_clip[e]
+                } else {
+                    prev_clip[e] - next_clip[e]
+                };
+                ((offsets[e] * w + delta) / w).clamp(0.0, 1.0)
+            };
+            bytes[e] = (((offset * 127.0 + 0.5) as u32).min(127) as u8) | is_stops;
         }
-        Op::Segment { cap, .. } => *cap == LineCap::Square,
-        Op::StrokeStyled { points, closed, style, .. } => {
-            style.is_dashed() || style.cap() == LineCap::Square || *closed || points.len() != 2
-        }
-        Op::FillGradient { .. }
-        | Op::FillCompoundGradient { .. }
-        | Op::FillAreaGradient { .. }
-        | Op::RectGradient { .. } => true,
-        _ => false,
-    })
+        inst.fade[2] = u32::from_le_bytes(bytes);
+    }
+    if inst.fade[3] != 0 {
+        let radii = unpack_clip_radii(inst.fade[3]);
+        inst.fade[3] = pack_clip_radii(next_clip, radii);
+    }
 }

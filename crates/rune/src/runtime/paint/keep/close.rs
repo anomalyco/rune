@@ -7,10 +7,18 @@ impl RuntimeCore {
     pub(in crate::runtime) fn keep_painted(&mut self, i: usize, painted_ok: bool, shift_node: Option<shift::ShiftNode>) {
         let node_image = std::mem::take(&mut self.paint.node_image);
         let node_unquantized_tri = std::mem::take(&mut self.paint.keep.node_unquantized_tri);
-        let node_unboxed_rect_shape = std::mem::take(&mut self.paint.fast.node_unboxed_rect_shape);
+        let node_unshiftable_shape = std::mem::take(&mut self.paint.fast.node_unshiftable_shape);
         if !self.paint.keep.recording || self.paint.keep.in_lifted { return; }
         if let Some(info) = shift_node {
-            shift::note_painted(self, i, info, node_unquantized_tri, node_unboxed_rect_shape);
+            shift::note_painted(
+                self,
+                i,
+                info,
+                crate::runtime::paint::shape::ShapeEmitFlags {
+                    unquantized_tri: node_unquantized_tri,
+                    unshiftable: node_unshiftable_shape,
+                },
+            );
         }
         let missed = self.text.atlas.missed();
         let k = &mut self.paint.keep;

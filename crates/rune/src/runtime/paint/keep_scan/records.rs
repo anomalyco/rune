@@ -85,8 +85,7 @@ impl RuntimeCore {
         delta: isize,
         new_insts: &[Instance],
         spliced_rev: u64,
-        unquantized_tri: bool,
-        unboxed_rect: bool,
+        shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     ) {
         let new_own = own_key_with(self, self.tree.has_dissolve, self.active_modal().is_some(), self.tree.has_versioned_shapes(), self.paint.passive_shape_mode, Some(spliced_rev), i);
         let k = &mut self.paint.keep;
@@ -106,16 +105,9 @@ impl RuntimeCore {
             }
         }
         k.recs[i].own = new_own;
-        let mut needs_unboxed = unboxed_rect;
         if !new_insts.is_empty() {
             let mut extra = k.shift[i].bounds;
             for q in new_insts {
-                let kind = q.params[1];
-                if (kind == crate::render::KIND_SEGMENT || kind == crate::render::KIND_TRIANGLE)
-                    && !shift::shape_inst_on_grid(q)
-                {
-                    needs_unboxed = true;
-                }
                 extra = shift::union_bounds(extra, shift::reach(q));
             }
             if extra != k.shift[i].bounds {
@@ -127,7 +119,7 @@ impl RuntimeCore {
                 }
             }
         }
-        if unquantized_tri && i < k.shift.len() {
+        if shape_flags.unquantized_tri && i < k.shift.len() {
             k.shift[i].flags &= !shift::SHIFT_VIS;
             let mut cur = self.tree.nodes[i].parent();
             while let Some(p) = cur {
@@ -135,7 +127,7 @@ impl RuntimeCore {
                 cur = self.tree.nodes[p].parent();
             }
         }
-        if needs_unboxed && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
+        if shape_flags.unshiftable && i < k.shift.len() && (k.shift[i].flags & shift::HAS_UNBOXED_SHAPE) == 0 {
             k.shift[i].flags |= shift::HAS_UNBOXED_SHAPE;
             let mut cur = self.tree.nodes[i].parent();
             while let Some(p) = cur {

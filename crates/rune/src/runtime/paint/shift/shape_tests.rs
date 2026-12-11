@@ -7,36 +7,23 @@ use std::rc::Rc;
 use super::tests::assert_matches_fresh;
 use super::*;
 use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
-use crate::render::{KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE};
+use crate::render::{KIND_RADIAL, KIND_RECT, KIND_SEGMENT, KIND_TRIANGLE, NO_CLIP, STOP_FADE_BIAS, pack_fade};
 use crate::shape::Gradient;
 use crate::{
     Color, Cx, El, Env, GrowthSpec, LineCap, Runtime, ScrollSpec, Shape, TextStyle, canvas,
     canvas_with, col, el, row, text,
 };
 
-fn rgb(r: f32, g: f32, b: f32) -> Color {
-    Color { r, g, b, a: 1.0 }
-}
+fn rgb(r: f32, g: f32, b: f32) -> Color { Color { r, g, b, a: 1.0 } }
+fn whole(v: f32) -> bool { (v - v.round()).abs() < 1e-4 }
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("missing node key {key:?}"))
-}
-
-fn whole(v: f32) -> bool {
-    (v - v.round()).abs() < 1e-4
+    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node key {key:?}"))
 }
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
     rt.frame(0.0);
-    for _ in 0..8 {
-        if !rt.frame(1.0 / 120.0) {
-            break;
-        }
-    }
+    for _ in 0..8 { if !rt.frame(1.0 / 120.0) { break; } }
 }
 
 #[test]
@@ -83,96 +70,39 @@ fn canvas_with_vector_thumbnails_reuse_paint_keep_across_fractional_scroll_and_m
     }
 
     for scale in [1.0f32, 1.25, 1.5, 2.0] {
-        let strict_calls = Rc::new(Cell::new(0));
-        let copy_calls = Rc::new(Cell::new(0));
-        let fresh_calls = Rc::new(Cell::new(0));
-        let mut strict = Runtime::new(
-            State { calls: Rc::clone(&strict_calls) },
-            view,
-            (240.0, 220.0),
-            Env::new(true, scale),
-        );
+        let (strict_calls, copy_calls, fresh_calls) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let mut strict = Runtime::new(State { calls: Rc::clone(&strict_calls) }, view, (240.0, 220.0), Env::new(true, scale));
         strict.set_paint_keep_strict(true);
-        let mut copy = Runtime::new(
-            State { calls: Rc::clone(&copy_calls) },
-            view,
-            (240.0, 220.0),
-            Env::new(true, scale),
-        );
-        let mut fresh = Runtime::new(
-            State { calls: Rc::clone(&fresh_calls) },
-            view,
-            (240.0, 220.0),
-            Env::new(true, scale),
-        );
-        for r in [&mut strict, &mut copy, &mut fresh] {
-            r.set_system_reduced_motion(false);
-            r.frame(0.0);
-        }
+        let mut copy = Runtime::new(State { calls: Rc::clone(&copy_calls) }, view, (240.0, 220.0), Env::new(true, scale));
+        let mut fresh = Runtime::new(State { calls: Rc::clone(&fresh_calls) }, view, (240.0, 220.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
         copy.paint.keep.force_copy = true;
 
         let thumb_idx = node_idx_by_key(&copy, "thumb-2");
-        assert_eq!(
-            copy.paint.keep.shift[thumb_idx].flags & HAS_UNBOXED_SHAPE,
-            0,
-            "scale={scale}: pure vector canvas_with must not be classified as HAS_UNBOXED_SHAPE"
-        );
-        assert!(
-            copy.instances.iter().any(|q| q.params[1] == KIND_SEGMENT)
-                && copy.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE),
-            "scale={scale}: canvas_with thumbnails should emit both KIND_SEGMENT and KIND_TRIANGLE"
-        );
+        assert_eq!(copy.paint.keep.shift[thumb_idx].flags & HAS_UNBOXED_SHAPE, 0, "scale={scale}: pure vector canvas_with must not be HAS_UNBOXED_SHAPE");
+        assert!(copy.instances.iter().any(|q| q.params[1] == KIND_SEGMENT) && copy.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE));
 
-        let mut max_kept = 0usize;
-        let mut saw_fractional_segment = false;
-        let mut calls_after_warmup = None;
+        let (mut max_kept, mut saw_fractional_segment, mut calls_after_warmup) = (0usize, false, None);
         for step in 0..14 {
             // 0.37 pt/frame produces fractional pixel scroll offsets on every scale.
-            for r in [&mut strict, &mut copy, &mut fresh] {
-                r.wheel(120.0, 110.0, -0.37);
-            }
+            for r in [&mut strict, &mut copy, &mut fresh] { r.wheel(120.0, 110.0, -0.37); }
             strict.frame(1.0 / 120.0);
             copy.frame(1.0 / 120.0);
             fresh.paint.keep.off_once = true;
             fresh.frame(1.0 / 120.0);
 
-            assert_eq!(
-                strict.paint_keep_mismatches(),
-                0,
-                "scale={scale} step={step}: strict PaintKeep mismatch"
-            );
-            assert_matches_fresh(
-                &mut copy,
-                &mut fresh,
-                &format!("canvas_with scale={scale} step={step}"),
-            );
-
-            if copy
-                .instances
-                .iter()
-                .any(|q| q.params[1] == KIND_SEGMENT && !whole(q.radii[1]))
-            {
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}: strict PaintKeep mismatch");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("canvas_with scale={scale} step={step}"));
+            if copy.instances.iter().any(|q| q.params[1] == KIND_SEGMENT && !whole(q.radii[1])) {
                 saw_fractional_segment = true;
                 max_kept = max_kept.max(copy.paint.keep.last_kept);
             }
-            if step == 4 {
-                calls_after_warmup = Some(copy_calls.get());
-            }
+            if step == 4 { calls_after_warmup = Some(copy_calls.get()); }
         }
-        assert!(
-            saw_fractional_segment,
-            "scale={scale}: test must exercise fractional segment coordinates under RigidGlide"
-        );
-        assert!(
-            max_kept > 0,
-            "scale={scale}: canvas_with vector thumbnails must hit PaintKeep shift copy during fractional scroll"
-        );
+        assert!(saw_fractional_segment, "scale={scale}: test must exercise fractional segment coords");
+        assert!(max_kept > 0, "scale={scale}: canvas_with thumbnails must hit PaintKeep shift copy");
         let warmup = calls_after_warmup.unwrap();
-        assert!(
-            copy_calls.get() <= warmup + 4,
-            "scale={scale}: canvas_with closure calls should stay bounded during shift reuse (warmup={warmup}, end={})",
-            copy_calls.get()
-        );
+        assert!(copy_calls.get() <= warmup + 4, "scale={scale}: closure calls grew during shift reuse (warmup={warmup}, end={})", copy_calls.get());
     }
 }
 
@@ -254,6 +184,137 @@ fn canvas_with_view_box_rect_and_radial_gradient_glide_and_reuse_paint_keep_on_f
             max_kept > 0,
             "scale={scale}: view_box canvas_with must hit PaintKeep shift copy on fractional scroll"
         );
+    }
+}
+
+#[test]
+fn view_box_sub_quantum_rect_is_preserved_and_matches_fresh_across_fractional_scroll() {
+    const TINY_W: f32 = 1.0 / 256.0;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col()
+            .key("scroll")
+            .size(200.0, 180.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..16).map(|i| {
+                let hairline = canvas_with(|_, _| {
+                    Shape::new()
+                        .view_box(24.0, 24.0)
+                        .rect([0.0, 0.0, TINY_W, 10.0], Color::WHITE)
+                })
+                .key(format!("tiny-{i}"))
+                .size(24.0, 24.0);
+                row().key(format!("row-{i}")).w_full().h(32.0).px(8.0).child(hairline)
+            }))
+    }
+
+    for scale in [1.0f32, 1.5, 2.0] {
+        let mut strict = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
+        strict.set_paint_keep_strict(true);
+        let mut copy = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
+        let mut fresh = Runtime::new((), view, (200.0, 180.0), Env::new(true, scale));
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.set_system_reduced_motion(false);
+            r.frame(0.0);
+        }
+        copy.paint.keep.force_copy = true;
+
+        let expected_w = TINY_W * scale;
+        let has_tiny = |rt: &Runtime<()>| {
+            rt.instances.iter().any(|q| {
+                q.params[1] == KIND_RECT
+                    && q.rect[2] > 0.0
+                    && (q.rect[2] - expected_w).abs() < 1e-5
+            })
+        };
+        assert!(has_tiny(&copy), "scale={scale}: sub-1/64 view_box rect must never collapse to zero");
+        let tiny_idx = node_idx_by_key(&copy, "tiny-1");
+        assert_ne!(
+            copy.paint.keep.shift[tiny_idx].flags & HAS_UNBOXED_SHAPE,
+            0,
+            "scale={scale}: sub-1/64 off-grid view_box rect must fail closed on PaintKeep shift"
+        );
+
+        for step in 0..8 {
+            for r in [&mut strict, &mut copy, &mut fresh] {
+                r.wheel(100.0, 90.0, -0.37);
+            }
+            strict.frame(1.0 / 120.0);
+            copy.frame(1.0 / 120.0);
+            fresh.paint.keep.off_once = true;
+            fresh.frame(1.0 / 120.0);
+
+            assert!(has_tiny(&copy), "scale={scale} step={step}: sub-1/64 rect dropped under scroll");
+            assert_eq!(strict.paint_keep_mismatches(), 0, "scale={scale} step={step}");
+            assert_matches_fresh(&mut copy, &mut fresh, &format!("tiny-vb scale={scale} step={step}"));
+        }
+    }
+}
+
+#[test]
+fn expanded_stroke_coincident_world_grid_width_2_000012_fails_closed_at_160_144_under_dy_neg_32_5() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let content = el().key("content").size(240.0, 480.0).child(
+            canvas_with(|_, _| {
+                // Translucent multi-segment stroke expands to local vertex offset +/- 1.000006 px.
+                // At world y = 144.0 (ULP = 2^-16), 144.0 + 1.000006 rounds to exact 145.0 on the
+                // 1/64 grid, but under dy = -32.5 (y = 111.5, ULP = 2^-17) fresh paint produces
+                // 112.5000076 instead of 112.5. Local-space classification must fail closed.
+                Shape::new().stroke(
+                    vec![[0.0, 0.0], [16.0, 0.0], [16.0, 16.0]],
+                    2.000012,
+                    Color::WHITE.alpha(0.5),
+                )
+            })
+            .key("coinc-stroke")
+            .absolute(160.0, 144.0)
+            .size(40.0, 40.0),
+        );
+        col()
+            .key("scroll")
+            .size(240.0, 240.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .child(content)
+    }
+
+    let mut strict = Runtime::new((), view, (240.0, 240.0), Env::new(true, 1.0));
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new((), view, (240.0, 240.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), view, (240.0, 240.0), Env::new(true, 1.0));
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_system_reduced_motion(false);
+        r.frame(0.0);
+    }
+    copy.paint.keep.force_copy = true;
+
+    let stroke_idx = node_idx_by_key(&copy, "coinc-stroke");
+    assert_ne!(
+        copy.paint.keep.shift[stroke_idx].flags & HAS_UNBOXED_SHAPE,
+        0,
+        "expanded stroke with width=2.000012 at (160, 144) must be flagged HAS_UNBOXED_SHAPE from local ops"
+    );
+
+    // Jump to scroll y = 32.5 (dy = -32.5) and continue fractional scrolling.
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.update(|_, tx| tx.scroll_to_instant_f64("scroll", 0.0, 32.5));
+    }
+    strict.frame(1.0 / 120.0);
+    copy.frame(1.0 / 120.0);
+    fresh.paint.keep.off_once = true;
+    fresh.frame(1.0 / 120.0);
+    assert_eq!(strict.paint_keep_mismatches(), 0, "dy=-32.5 strict mismatch");
+    assert_matches_fresh(&mut copy, &mut fresh, "coincident expanded stroke dy=-32.5");
+
+    for step in 0..6 {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.wheel(120.0, 120.0, -0.5);
+        }
+        strict.frame(1.0 / 120.0);
+        copy.frame(1.0 / 120.0);
+        fresh.paint.keep.off_once = true;
+        fresh.frame(1.0 / 120.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step} strict mismatch");
+        assert_matches_fresh(&mut copy, &mut fresh, &format!("coincident expanded stroke step={step}"));
     }
 }
 
@@ -354,10 +415,11 @@ fn unboxed_rect_shape_and_expanded_stroke_fail_closed_on_fractional_scroll_with_
 }
 
 #[test]
-fn retained_fallback_replays_canvas_with_vector_shapes_without_retry_across_fractional_pose() {
+fn retained_fallback_replays_canvas_with_vector_shapes_without_retry_and_matches_fresh_coords() {
     struct State {
         ty: f32,
         late_drop_fallback: bool,
+        force_fresh_bake: bool,
         calls: Rc<Cell<usize>>,
     }
 
@@ -388,12 +450,18 @@ fn retained_fallback_replays_canvas_with_vector_shapes_without_retry_across_frac
                 .size(28.0, 24.0),
             );
         if s.late_drop_fallback {
-            // Triggers late fallback in `close_open_retained_capture` (`drop_hits > drop_start`)
-            // so `apply_retained_fallback` runs directly on the Segment/Triangle slice.
             pane = pane.child(
                 el().key("drop-zone")
                     .size(40.0, 16.0)
                     .on_drop_text(|_: &mut State, _, _| {}),
+            );
+        }
+        if s.force_fresh_bake {
+            // Zero-instance unboxed Op::Rect forces fresh RigidGlide bake as exact reference.
+            pane = pane.child(
+                canvas(Shape::new().rect([0.0, 0.0, 1.0, 1.0], Color::TRANSPARENT))
+                    .key("fresh-sentinel")
+                    .size(1.0, 1.0),
             );
         }
         el().w_full().h_full().child(pane.retained_layer(spec))
@@ -401,98 +469,186 @@ fn retained_fallback_replays_canvas_with_vector_shapes_without_retry_across_frac
 
     for late_drop_fallback in [false, true] {
         let calls = Rc::new(Cell::new(0));
+        let fresh_calls = Rc::new(Cell::new(0));
         let mut rt = Runtime::new(
-            State { ty: 0.0, late_drop_fallback, calls: Rc::clone(&calls) },
+            State { ty: 0.0, late_drop_fallback, force_fresh_bake: false, calls: Rc::clone(&calls) },
             view,
             (240.0, 200.0),
             Env::new(true, 1.5),
         );
-        rt.set_system_reduced_motion(false);
-        rt.frame(0.0);
+        let mut fresh = Runtime::new(
+            State { ty: 0.0, late_drop_fallback, force_fresh_bake: true, calls: fresh_calls },
+            view,
+            (240.0, 200.0),
+            Env::new(true, 1.5),
+        );
+        for r in [&mut rt, &mut fresh] {
+            r.set_system_reduced_motion(false);
+            r.frame(0.0);
+        }
 
         let pane_idx = node_idx_by_key(&rt, "ret-pane");
         assert!(
-            !rt.subtree_has_unboxed_rect_shape(pane_idx),
-            "late={late_drop_fallback}: vector canvas_with must not trigger unboxed-rect fallback guard"
+            !rt.core().subtree_has_unshiftable_shape(pane_idx),
+            "late={late_drop_fallback}: vector canvas_with must not trigger unshiftable fallback guard"
         );
-        let calls_after_init = calls.get();
-        assert_eq!(calls_after_init, 1, "initial frame builds canvas_with exactly once");
+        assert_eq!(calls.get(), 1, "initial frame builds canvas_with exactly once");
 
+        let mut saw_frac_seg = false;
         for &ty in &[0.375f32, 1.625, 4.25, 10.375] {
-            rt.state.ty = ty;
-            rt.invalidate();
-            rt.frame(1.0 / 120.0);
-
+            for r in [&mut rt, &mut fresh] {
+                r.state.ty = ty;
+                r.invalidate();
+                r.frame(1.0 / 120.0);
+            }
             let bridge = rt.paint.present.as_deref().expect("present bridge active");
             assert!(
-                bridge.fallback_fresh_ids.is_empty(),
-                "late={late_drop_fallback} ty={ty}: vector canvas_with fallback must not retry_fallback_build: {:?}",
+                bridge.fallback_fresh_ids.is_empty() && !bridge.retry_fallback_build,
+                "late={late_drop_fallback} ty={ty}: vector fallback must not retry: {:?}",
                 bridge.fallback_fresh_ids
             );
-            assert!(!bridge.retry_fallback_build, "retry_fallback_build must remain false");
             assert!(
                 rt.instances.iter().any(|q| q.params[1] == KIND_SEGMENT)
                     && rt.instances.iter().any(|q| q.params[1] == KIND_TRIANGLE),
-                "late={late_drop_fallback} ty={ty}: fallback replay must preserve Segment and Triangle instances"
+                "late={late_drop_fallback} ty={ty}: missing Segment/Triangle instances"
             );
+            assert_eq!(
+                bytemuck::cast_slice::<Instance, u8>(&rt.instances),
+                bytemuck::cast_slice::<Instance, u8>(&fresh.instances),
+                "late={late_drop_fallback} ty={ty}: replayed retained fallback must match fresh coordinates bit-exact"
+            );
+            if rt.instances.iter().any(|q| q.params[1] == KIND_SEGMENT && !whole(q.radii[1])) {
+                saw_frac_seg = true;
+            }
             assert_eq!(rt.paint_keep_mismatches(), 0);
         }
+        assert!(saw_frac_seg, "late={late_drop_fallback}: test must observe fractional Segment coords");
+
+        // Static vector layer crossing 0.49 -> 0.51 px must ease via RigidGlide and match fresh
+        // paint instead of snap-jumping 1 px.
+        let mut static_rt = Runtime::new(State { ty: 0.49, late_drop_fallback, force_fresh_bake: false, calls: Rc::new(Cell::new(0)) }, view, (240.0, 200.0), Env::new(true, 1.0));
+        let mut static_fresh = Runtime::new(State { ty: 0.49, late_drop_fallback, force_fresh_bake: true, calls: Rc::new(Cell::new(0)) }, view, (240.0, 200.0), Env::new(true, 1.0));
+        for r in [&mut static_rt, &mut static_fresh] { r.set_system_reduced_motion(false); r.frame(0.0); }
+        let seg_y = |r: &Runtime<State>| r.instances.iter().find(|q| q.params[1] == KIND_SEGMENT).expect("segment").radii[1];
+        let y0 = seg_y(&static_rt);
+        assert!(whole(y0), "late={late_drop_fallback}: resting vector y0 must be whole px: {y0}");
+        assert_eq!(bytemuck::cast_slice::<Instance, u8>(&static_rt.instances), bytemuck::cast_slice::<Instance, u8>(&static_fresh.instances));
+
+        static_rt.state.ty = 0.51;
+        static_rt.invalidate();
+        let moving = static_rt.frame(1.0 / 120.0);
+        static_fresh.state.ty = 0.51;
+        static_fresh.invalidate();
+        let fresh_moving = static_fresh.frame(1.0 / 120.0);
+        let sbridge = static_rt.paint.present.as_deref().expect("present bridge active");
+        assert!(sbridge.fallback_fresh_ids.is_empty() && !sbridge.retry_fallback_build);
+        let y1 = seg_y(&static_rt);
+        assert!((y1 - y0).abs() < 0.1, "late={late_drop_fallback}: static vector 0.49 -> 0.51 must not snap-jump: y0={y0}, y1={y1}");
+        assert_eq!(moving, fresh_moving);
+        assert!(moving, "late={late_drop_fallback}: 0.49 -> 0.51 must stay awake until settled");
+        assert_eq!(bytemuck::cast_slice::<Instance, u8>(&static_rt.instances), bytemuck::cast_slice::<Instance, u8>(&static_fresh.instances), "late={late_drop_fallback}: 0.49 -> 0.51 must match fresh paint bit-exact");
     }
 }
 
 #[test]
-fn retained_fallback_still_fails_closed_for_unboxed_rect_shape_under_fractional_pose() {
+fn retained_fallback_fails_closed_for_unboxed_rect_and_expanded_stroke_and_repacks_fade() {
     struct State {
         ty: f32,
+        expanded_stroke: bool,
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let spec = RetainedLayerSpec::new(RetainedLayerId(6412))
             .with_translation(rune_motion::Vec2::new(0.0, s.ty))
             .with_traits(LayerTraits::SUPPORTED_2D.with_composing_ime());
+        let child = if s.expanded_stroke {
+            canvas(Shape::new().stroke(
+                vec![[2.0, 2.0], [20.0, 2.0], [20.0, 16.0]],
+                2.000012,
+                Color::WHITE.alpha(0.5),
+            ))
+            .key("expanded-stroke")
+            .size(32.0, 24.0)
+        } else {
+            canvas(Shape::new().rect([2.0, 2.0, 24.0, 16.0], Color::WHITE))
+                .key("unboxed-rect")
+                .size(32.0, 24.0)
+        };
         el().w_full().h_full().child(
             el().key("pane")
                 .absolute(10.0, 20.0)
                 .size(120.0, 40.0)
-                .child(
-                    canvas(Shape::new().rect([2.0, 2.0, 24.0, 16.0], Color::WHITE))
-                        .key("unboxed-rect")
-                        .size(32.0, 24.0),
-                )
+                .child(child)
                 .retained_layer(spec),
         )
     }
 
-    let mut rt = Runtime::new(State { ty: 0.49 }, view, (200.0, 120.0), Env::new(true, 1.0));
-    rt.set_system_reduced_motion(false);
-    rt.frame(0.0);
-    let pane_idx = node_idx_by_key(&rt, "pane");
-    assert!(
-        rt.subtree_has_unboxed_rect_shape(pane_idx),
-        "pixel-snapped unboxed Op::Rect must be detected by retained fallback guard"
-    );
+    for expanded_stroke in [false, true] {
+        let mut rt = Runtime::new(
+            State { ty: 0.49, expanded_stroke },
+            view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_system_reduced_motion(false);
+        rt.frame(0.0);
+        let pane_idx = node_idx_by_key(&rt, "pane");
+        assert!(
+            rt.core().subtree_has_unshiftable_shape(pane_idx),
+            "expanded={expanded_stroke}: must be detected by retained fallback guard"
+        );
 
-    // Crossing 0.49 -> 0.51 px must bake through RigidGlide (easing smoothly without a 1 px jump).
-    let rect_y = |rt: &Runtime<State>| {
-        rt.instances
-            .iter()
-            .find(|q| q.params[1] == KIND_RECT && (q.rect[2] - 24.0).abs() < 1e-3)
-            .expect("unboxed shape rect instance")
-            .rect[1]
+        let sample_y = |rt: &Runtime<State>| {
+            if expanded_stroke {
+                rt.instances
+                    .iter()
+                    .find(|q| q.params[1] == KIND_TRIANGLE)
+                    .expect("expanded stroke triangle")
+                    .rect[1]
+            } else {
+                rt.instances
+                    .iter()
+                    .find(|q| q.params[1] == KIND_RECT && (q.rect[2] - 24.0).abs() < 1e-3)
+                    .expect("unboxed shape rect instance")
+                    .rect[1]
+            }
+        };
+        let y0 = sample_y(&rt);
+        rt.state.ty = 0.51;
+        rt.invalidate();
+        let moving = rt.frame(1.0 / 120.0);
+        let y1 = sample_y(&rt);
+        assert!(
+            (y1 - y0).abs() < 0.1,
+            "expanded={expanded_stroke}: 0.49 -> 0.51 px must ease via RigidGlide: y0={y0}, y1={y1}"
+        );
+        assert!(moving, "expanded={expanded_stroke}: easing fallback must stay awake until settled");
+        assert_eq!(rt.paint_keep_mismatches(), 0);
+    }
+
+    // Verify fallback clip intersection repacks soft-edge fade offsets identically to `pack_fade`.
+    let inner_prev = [0.0, 100.0, 200.0, 300.0];
+    let inner_next = [0.0, 112.0, 200.0, 292.0];
+    let inner_w = [0.0, 24.0, 0.0, STOP_FADE_BIAS + 32.0];
+    let mut inner_inst = Instance {
+        rect: [0.0, 100.0, 50.0, 50.0],
+        radii: [0.0; 4],
+        fill: [1.0; 4],
+        border: [0.0; 4],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        uv: [0.0; 4],
+        clip: inner_next,
+        fade: pack_fade(inner_w, inner_prev, inner_prev),
     };
-    let y0 = rect_y(&rt);
-    assert!(whole(y0), "resting unboxed rect must land crisp on whole pixel: {y0}");
+    crate::runtime::paint::retained::repack_fade_for_clip(&mut inner_inst, inner_prev, inner_next, [0.0; 4], NO_CLIP);
+    assert_eq!(inner_inst.fade, pack_fade(inner_w, inner_prev, inner_next));
 
-    rt.state.ty = 0.51;
-    rt.invalidate();
-    let moving = rt.frame(1.0 / 120.0);
-    let y1 = rect_y(&rt);
-    assert!(
-        (y1 - y0).abs() < 0.1,
-        "unboxed Op::Rect fallback 0.49 -> 0.51 px must ease via RigidGlide without a 1 px step: y0={y0}, y1={y1}"
-    );
-    assert!(moving, "easing unboxed Op::Rect fallback must stay awake until settled");
-    assert_eq!(rt.paint_keep_mismatches(), 0);
+    let outer_w = [16.0, -24.0, 0.0, 0.0];
+    let outer_origin = [10.0, 20.0, 210.0, 220.0];
+    let outer_next = [14.0, 32.0, 210.0, 220.0];
+    let mut outer_inst = Instance { clip: outer_next, fade: pack_fade(outer_w, outer_origin, NO_CLIP), ..inner_inst };
+    crate::runtime::paint::retained::repack_fade_for_clip(&mut outer_inst, NO_CLIP, outer_next, outer_w, outer_origin);
+    assert_eq!(outer_inst.fade, pack_fade(outer_w, outer_origin, outer_next));
 }
 
 #[test]

@@ -81,6 +81,11 @@ impl RuntimeCore {
         if needs_images && !self.images.hold_all(&self.paint.keep.prev_images[imgs]) {
             return None;
         }
+        if (self.paint.keep.prev_shift[o].flags & shift::HAS_UNBOXED_SHAPE) != 0
+            && self.paint.has_open_retained_capture()
+        {
+            self.paint.fast.retained_unshiftable_shape = true;
+        }
         match plan {
             None => self.keep_copy(i, o, end, glyph_count),
             Some(plan) => shift::copy_shifted(self, i, o, end, plan, glyph_count),
