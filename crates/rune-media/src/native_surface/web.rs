@@ -4,10 +4,11 @@
 //! Accepts WebCodecs [`web_sys::VideoFrame`], [`web_sys::ImageBitmap`],
 //! [`web_sys::HtmlCanvasElement`], [`web_sys::OffscreenCanvas`], and
 //! [`web_sys::HtmlVideoElement`]. On WebGPU, every source uploads directly through
-//! `Queue::copy_external_image_to_texture`; on WebGL2, `ImageBitmap`, `HTMLCanvasElement`, and
-//! `HTMLVideoElement` upload directly while `VideoFrame` and `OffscreenCanvas` stage through a
-//! reusable hidden 2D `HTMLCanvasElement` so `wgpu-hal/gles` never panics and pixel bytes never
-//! cross into WASM memory. On the CPU 2D canvas fallback, frames composite directly through
+//! `Queue::copy_external_image_to_texture`; on WebGL2, unflipped/unpremultiplied `ImageBitmap`,
+//! `HTMLCanvasElement`, and `HTMLVideoElement` upload directly while `VideoFrame`,
+//! `OffscreenCanvas`, and flipped or premultiplied `ImageBitmap` stage through a reusable hidden
+//! 2D `HTMLCanvasElement` so `wgpu`'s downlevel GLES backend never rejects or panics and pixel
+//! bytes never cross into WASM memory. On the CPU 2D canvas fallback, frames composite directly through
 //! `CanvasRenderingContext2d::drawImage`.
 
 pub(crate) mod state;
@@ -377,7 +378,9 @@ impl WebExternalImage {
             return Err("web external image handle was already released".into());
         };
         Ok(match handle {
-            ExternalHandle::VideoFrame(vf) => wgpu::ExternalImageSource::VideoFrame(vf.clone()),
+            ExternalHandle::VideoFrame(vf) => {
+                wgpu::ExternalImageSource::VideoFrame(Clone::clone(vf))
+            }
             ExternalHandle::ImageBitmap(bmp) => wgpu::ExternalImageSource::ImageBitmap(bmp.clone()),
             ExternalHandle::HtmlCanvas(canvas) => {
                 wgpu::ExternalImageSource::HTMLCanvasElement(canvas.clone())
@@ -425,8 +428,9 @@ impl WebExternalImage {
     }
 }
 
-/// Reusable hidden 2D `HTMLCanvasElement` used exclusively on WebGL2 when uploading `VideoFrame`
-/// or `OffscreenCanvas` (where `wgpu-hal/gles` lacks direct `ExternalImageSource` support).
+/// Reusable hidden 2D `HTMLCanvasElement` used exclusively on WebGL2 when uploading `VideoFrame`,
+/// `OffscreenCanvas`, or flipped/premultiplied `ImageBitmap` (where `wgpu`'s downlevel GLES
+/// backend lacks direct `ExternalImageSource` support).
 pub(crate) struct WebStagingCanvas {
     canvas: web_sys::HtmlCanvasElement,
     ctx: web_sys::CanvasRenderingContext2d,
@@ -543,20 +547,19 @@ impl NativeSurface {
         };
 
         let result = match &frame.source {
-            Source::WebExternal(img) => {
-                let live = img.current_size()?;
-                if live != frame.size {
+            Source::WebExternal(img) => match img.current_size() {
+                Err(err) => Err(err),
+                Ok(live) if live != frame.size => {
                     Err("web external image dimensions changed before 2D draw".into())
-                } else {
-                    draw_planned_2d(ctx, &plan, |ctx, sw, sh| {
-                        if img.flip_y() {
-                            ctx.scale(1.0, -1.0)
-                                .map_err(|err| format!("2D canvas flip_y scale failed: {err:?}"))?;
-                        }
-                        img.draw_raw_to_2d(ctx, -sw * 0.5, -sh * 0.5, sw, sh)
-                    })
                 }
-            }
+                Ok(_) => draw_planned_2d(ctx, &plan, |ctx, sw, sh| {
+                    if img.flip_y() {
+                        ctx.scale(1.0, -1.0)
+                            .map_err(|err| format!("2D canvas flip_y scale failed: {err:?}"))?;
+                    }
+                    img.draw_raw_to_2d(ctx, -sw * 0.5, -sh * 0.5, sw, sh)
+                }),
+            },
             Source::WebVideo(wv) => {
                 let video = wv.video();
                 if video.ready_state() < 2 {

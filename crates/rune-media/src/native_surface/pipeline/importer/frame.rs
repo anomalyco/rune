@@ -137,7 +137,12 @@ impl SurfaceImporter {
                     max_dim,
                 )?;
                 let [width, height] = live_size;
-                let source = match web::plan_gpu_upload_path(img.kind(), device.as_webgpu().is_some()) {
+                let source = match web::plan_gpu_upload_path(
+                    img.kind(),
+                    device.as_webgpu().is_some(),
+                    img.flip_y(),
+                    img.premultiplied_alpha(),
+                ) {
                     web::WebGpuUploadPath::DirectCopy => img.to_wgpu_source()?,
                     web::WebGpuUploadPath::StageVia2dCanvas => {
                         let canvas = web::WebStagingCanvas::stage(&mut self.web_staging, img, live_size)?;

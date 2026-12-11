@@ -75,32 +75,49 @@ fn web_external_image_kind_metadata_and_backend_upload_paths() {
         assert!(!kind.name().is_empty());
         assert!(kind.supports_webgpu_copy());
         assert!(kind.supports_cpu_canvas_draw());
-        assert_eq!(plan_gpu_upload_path(kind, true), WebGpuUploadPath::DirectCopy);
+        for (flip_y, premultiplied_alpha) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            assert_eq!(
+                plan_gpu_upload_path(kind, true, flip_y, premultiplied_alpha),
+                WebGpuUploadPath::DirectCopy
+            );
+        }
     }
 
-    // WebGL2 uploads ImageBitmap, HTMLCanvasElement, and HTMLVideoElement directly, while
-    // VideoFrame and OffscreenCanvas stage through a reusable 2D canvas to avoid wgpu-hal/gles
-    // unimplemented/unreachable panics.
+    // WebGL2 uploads unflipped/unpremultiplied ImageBitmap, HTMLCanvasElement, and
+    // HTMLVideoElement directly, while VideoFrame, OffscreenCanvas, and flipped/premultiplied
+    // ImageBitmap stage through a reusable 2D canvas to avoid wgpu downlevel rejections and
+    // wgpu-hal/gles unimplemented/unreachable panics.
     assert_eq!(
-        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false),
+        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false, false, false),
         WebGpuUploadPath::DirectCopy
     );
-    assert_eq!(
-        plan_gpu_upload_path(WebExternalImageKind::HtmlCanvas, false),
-        WebGpuUploadPath::DirectCopy
-    );
-    assert_eq!(
-        plan_gpu_upload_path(WebExternalImageKind::HtmlVideo, false),
-        WebGpuUploadPath::DirectCopy
-    );
-    assert_eq!(
-        plan_gpu_upload_path(WebExternalImageKind::VideoFrame, false),
-        WebGpuUploadPath::StageVia2dCanvas
-    );
-    assert_eq!(
-        plan_gpu_upload_path(WebExternalImageKind::OffscreenCanvas, false),
-        WebGpuUploadPath::StageVia2dCanvas
-    );
+    for (flip_y, premultiplied_alpha) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        assert_eq!(
+            plan_gpu_upload_path(WebExternalImageKind::HtmlCanvas, false, flip_y, premultiplied_alpha),
+            WebGpuUploadPath::DirectCopy
+        );
+        assert_eq!(
+            plan_gpu_upload_path(WebExternalImageKind::HtmlVideo, false, flip_y, premultiplied_alpha),
+            WebGpuUploadPath::DirectCopy
+        );
+        assert_eq!(
+            plan_gpu_upload_path(WebExternalImageKind::VideoFrame, false, flip_y, premultiplied_alpha),
+            WebGpuUploadPath::StageVia2dCanvas
+        );
+        assert_eq!(
+            plan_gpu_upload_path(
+                WebExternalImageKind::OffscreenCanvas,
+                false,
+                flip_y,
+                premultiplied_alpha
+            ),
+            WebGpuUploadPath::StageVia2dCanvas
+        );
+    }
 
     assert!(WebExternalImageKind::VideoFrame.default_close_on_drop());
     assert!(WebExternalImageKind::VideoFrame.supports_close());
@@ -119,6 +136,39 @@ fn web_external_image_kind_metadata_and_backend_upload_paths() {
     assert!(GpuFrameContract::WEB.release_callback_on_skip);
     assert!(GpuFrameContract::WEB.oriented);
     assert!(!GpuFrameContract::WEB.producer_acquire_fence);
+}
+
+#[test]
+fn webgl2_upload_planner_stages_flipped_or_premultiplied_image_bitmap() {
+    assert_eq!(
+        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false, false, false),
+        WebGpuUploadPath::DirectCopy
+    );
+    assert_eq!(
+        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false, true, false),
+        WebGpuUploadPath::StageVia2dCanvas
+    );
+    assert_eq!(
+        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false, false, true),
+        WebGpuUploadPath::StageVia2dCanvas
+    );
+    assert_eq!(
+        plan_gpu_upload_path(WebExternalImageKind::ImageBitmap, false, true, true),
+        WebGpuUploadPath::StageVia2dCanvas
+    );
+    for (flip_y, premultiplied_alpha) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        assert_eq!(
+            plan_gpu_upload_path(
+                WebExternalImageKind::ImageBitmap,
+                true,
+                flip_y,
+                premultiplied_alpha
+            ),
+            WebGpuUploadPath::DirectCopy
+        );
+    }
 }
 
 #[test]

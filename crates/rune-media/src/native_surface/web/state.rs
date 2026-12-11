@@ -57,11 +57,13 @@ impl WebExternalImageKind {
     }
 
     /// Whether `wgpu`'s WebGL2 (`wgpu-hal/gles`) backend can copy this source directly via
-    /// `Queue::copy_external_image_to_texture` without staging through a 2D canvas.
+    /// `Queue::copy_external_image_to_texture` without staging through a 2D canvas (when neither
+    /// `flip_y` nor `premultiplied_alpha` is requested for `ImageBitmap`).
     ///
     /// In `wgpu-hal/gles`, `OffscreenCanvas` hits `unreachable!()` and `VideoFrame` requires
-    /// unstable `glow` bindings; those kinds stage through a reusable 2D `HTMLCanvasElement` on
-    /// WebGL2 instead of panicking or copying pixels through WASM linear memory.
+    /// unstable `glow` bindings; on downlevel WebGL2, `ImageBitmap` also rejects `flip_y` and
+    /// `premultiplied_alpha`. Those uploads stage through a reusable 2D `HTMLCanvasElement` on
+    /// WebGL2 instead of failing, panicking, or copying pixels through WASM linear memory.
     #[must_use]
     pub const fn supports_direct_webgl2_copy(self) -> bool {
         matches!(self, Self::ImageBitmap | Self::HtmlCanvas | Self::HtmlVideo)
@@ -91,10 +93,26 @@ pub enum WebGpuUploadPath {
 }
 
 /// Selects the legal zero-WASM-copy GPU upload path for `kind` on WebGPU (`is_webgpu = true`) or
-/// WebGL2 (`is_webgpu = false`).
+/// WebGL2 (`is_webgpu = false`), accounting for `flip_y` and `premultiplied_alpha`.
+///
+/// On WebGL2 (`wgpu`'s downlevel GLES backend), `ImageBitmap` uploads with `flip_y` or
+/// `premultiplied_alpha` enabled cannot be copied directly because WebGL2 ignores
+/// `UNPACK_FLIP_Y_WEBGL` and `UNPACK_PREMULTIPLY_ALPHA_WEBGL` for `ImageBitmap`; those route
+/// through the reusable 2D staging canvas instead.
 #[must_use]
-pub const fn plan_gpu_upload_path(kind: WebExternalImageKind, is_webgpu: bool) -> WebGpuUploadPath {
-    if is_webgpu || kind.supports_direct_webgl2_copy() {
+pub const fn plan_gpu_upload_path(
+    kind: WebExternalImageKind,
+    is_webgpu: bool,
+    flip_y: bool,
+    premultiplied_alpha: bool,
+) -> WebGpuUploadPath {
+    if is_webgpu {
+        return WebGpuUploadPath::DirectCopy;
+    }
+    if matches!(kind, WebExternalImageKind::ImageBitmap) && (flip_y || premultiplied_alpha) {
+        return WebGpuUploadPath::StageVia2dCanvas;
+    }
+    if kind.supports_direct_webgl2_copy() {
         WebGpuUploadPath::DirectCopy
     } else {
         WebGpuUploadPath::StageVia2dCanvas
