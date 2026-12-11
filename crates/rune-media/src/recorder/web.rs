@@ -185,8 +185,53 @@ mod dom {
             .unwrap_or_default()
     }
 
+    fn clear_recorder_handlers(recorder: &JsValue) {
+        js_sys::Reflect::set(recorder, &JsValue::from_str("ondataavailable"), &JsValue::NULL).ok();
+        js_sys::Reflect::set(recorder, &JsValue::from_str("onerror"), &JsValue::NULL).ok();
+        js_sys::Reflect::set(recorder, &JsValue::from_str("onstop"), &JsValue::NULL).ok();
+    }
+
+    fn clear_track_ended(stream: &JsValue) {
+        if let Some(tracks) = call_method0(stream, "getAudioTracks") {
+            let arr = js_sys::Array::from(&tracks);
+            for idx in 0..arr.length() {
+                let track = arr.get(idx);
+                js_sys::Reflect::set(&track, &JsValue::from_str("onended"), &JsValue::NULL).ok();
+            }
+        }
+    }
+
+    /// Closures detached from DOM targets; dropped immediately on synchronous teardown or on the
+    /// next microtask when torn down from inside a JS callback so a closure never drops itself
+    /// while executing.
+    #[derive(Default)]
+    struct RetiredClosures {
+        _on_data: Option<Closure<dyn FnMut(JsValue)>>,
+        _on_error: Option<Closure<dyn FnMut(JsValue)>>,
+        _on_stop: Option<Closure<dyn FnMut(JsValue)>>,
+        _on_track_ended: Option<Closure<dyn FnMut(JsValue)>>,
+        _on_meter_tick: Option<Closure<dyn FnMut()>>,
+    }
+
+    impl RetiredClosures {
+        fn merge(&mut self, other: Self) {
+            if self._on_data.is_none() { self._on_data = other._on_data; }
+            if self._on_error.is_none() { self._on_error = other._on_error; }
+            if self._on_stop.is_none() { self._on_stop = other._on_stop; }
+            if self._on_track_ended.is_none() { self._on_track_ended = other._on_track_ended; }
+            if self._on_meter_tick.is_none() { self._on_meter_tick = other._on_meter_tick; }
+        }
+    }
+
+    fn retire_later(retired: RetiredClosures) {
+        wasm_bindgen_futures::spawn_local(async move {
+            drop(retired);
+        });
+    }
+
     struct WebSessionInner {
         cancelled: bool,
+        stop_pending: bool,
         mime: String,
         stream: Option<JsValue>,
         recorder: Option<JsValue>,
@@ -195,6 +240,7 @@ mod dom {
         chunks: Vec<JsValue>,
         on_data: Option<Closure<dyn FnMut(JsValue)>>,
         on_error: Option<Closure<dyn FnMut(JsValue)>>,
+        on_stop: Option<Closure<dyn FnMut(JsValue)>>,
         on_track_ended: Option<Closure<dyn FnMut(JsValue)>>,
         on_meter_tick: Option<Closure<dyn FnMut()>>,
         elapsed: f64,
@@ -205,6 +251,7 @@ mod dom {
         fn new(mime: String) -> Self {
             Self {
                 cancelled: false,
+                stop_pending: false,
                 mime,
                 stream: None,
                 recorder: None,
@@ -213,6 +260,7 @@ mod dom {
                 chunks: Vec::new(),
                 on_data: None,
                 on_error: None,
+                on_stop: None,
                 on_track_ended: None,
                 on_meter_tick: None,
                 elapsed: 0.0,
@@ -239,50 +287,136 @@ mod dom {
             }
         }
 
-        fn teardown(&mut self, request_final_data: bool) {
-            self.cancelled = true;
-            self.pause_clock();
-
+        fn stop_metering(&mut self) -> Option<Closure<dyn FnMut()>> {
             if let Some(id) = self.meter_interval.take()
                 && let Some(window) = web_sys::window()
             {
                 window.clear_interval_with_handle(id);
             }
-            self.on_meter_tick = None;
-
             if let Some(ctx) = self.audio_ctx.take() {
                 call_method0(&ctx, "close");
             }
+            self.on_meter_tick.take()
+        }
+
+        fn detach_track_ended(&mut self) -> Option<Closure<dyn FnMut(JsValue)>> {
+            if let Some(stream) = &self.stream {
+                clear_track_ended(stream);
+            }
+            self.on_track_ended.take()
+        }
+
+        fn detach_recorder_and_tracks(&mut self) -> RetiredClosures {
+            self.cancelled = true;
+            self.stop_pending = false;
+            self.pause_clock();
+            let _on_meter_tick = self.stop_metering();
 
             if let Some(recorder) = self.recorder.take() {
                 let state = recorder_state_str(&recorder);
-                if request_final_data && (state == "recording" || state == "paused") {
-                    call_method0(&recorder, "requestData");
-                }
-                js_sys::Reflect::set(&recorder, &JsValue::from_str("ondataavailable"), &JsValue::NULL).ok();
-                js_sys::Reflect::set(&recorder, &JsValue::from_str("onerror"), &JsValue::NULL).ok();
+                clear_recorder_handlers(&recorder);
                 if state != "inactive" {
                     call_method0(&recorder, "stop");
                 }
             }
-            self.on_data = None;
-            self.on_error = None;
 
             if let Some(stream) = self.stream.take() {
-                if let Some(tracks) = call_method0(&stream, "getAudioTracks") {
-                    let arr = js_sys::Array::from(&tracks);
-                    for idx in 0..arr.length() {
-                        let track = arr.get(idx);
-                        js_sys::Reflect::set(&track, &JsValue::from_str("onended"), &JsValue::NULL).ok();
-                    }
-                }
+                clear_track_ended(&stream);
                 stop_tracks(&stream);
             }
-            self.on_track_ended = None;
+
+            RetiredClosures {
+                _on_data: self.on_data.take(),
+                _on_error: self.on_error.take(),
+                _on_stop: self.on_stop.take(),
+                _on_track_ended: self.on_track_ended.take(),
+                _on_meter_tick,
+            }
         }
     }
 
-    pub(crate) struct Session(Rc<RefCell<WebSessionInner>>);
+    impl Drop for WebSessionInner {
+        fn drop(&mut self) {
+            let _retired = self.detach_recorder_and_tracks();
+        }
+    }
+
+    /// Stops an active `MediaRecorder` while keeping `ondataavailable` attached until `onstop`
+    /// fires, so the final `dataavailable` chunk emitted after `stop()` and right before `onstop`
+    /// is preserved before `onstop` tears down closures and media tracks.
+    fn begin_graceful_stop(inner: &Rc<RefCell<WebSessionInner>>) -> RetiredClosures {
+        let (recorder_to_stop, mut retired) = {
+            let mut guard = inner.borrow_mut();
+            guard.cancelled = true;
+            guard.pause_clock();
+            let meter_cb = guard.stop_metering();
+            let track_cb = guard.detach_track_ended();
+
+            if guard.stop_pending {
+                return RetiredClosures {
+                    _on_meter_tick: meter_cb,
+                    _on_track_ended: track_cb,
+                    ..RetiredClosures::default()
+                };
+            }
+
+            match guard.recorder.clone() {
+                Some(recorder) if recorder_state_str(&recorder) != "inactive" => {
+                    guard.stop_pending = true;
+                    let state = Rc::clone(inner);
+                    let on_stop = Closure::<dyn FnMut(JsValue)>::new(move |_ev: JsValue| {
+                        let retired = state
+                            .try_borrow_mut()
+                            .ok()
+                            .map(|mut g| g.detach_recorder_and_tracks());
+                        if let Some(retired) = retired {
+                            retire_later(retired);
+                        }
+                    });
+                    js_sys::Reflect::set(&recorder, &JsValue::from_str("onstop"), on_stop.as_ref()).ok();
+                    guard.on_stop = Some(on_stop);
+                    (
+                        Some(recorder),
+                        RetiredClosures {
+                            _on_meter_tick: meter_cb,
+                            _on_track_ended: track_cb,
+                            ..RetiredClosures::default()
+                        },
+                    )
+                }
+                _ => {
+                    let mut retired = guard.detach_recorder_and_tracks();
+                    retired.merge(RetiredClosures {
+                        _on_meter_tick: meter_cb,
+                        _on_track_ended: track_cb,
+                        ..RetiredClosures::default()
+                    });
+                    (None, retired)
+                }
+            }
+        };
+
+        if let Some(recorder) = recorder_to_stop
+            && call_method0(&recorder, "stop").is_none()
+        {
+            retired.merge(inner.borrow_mut().detach_recorder_and_tracks());
+        }
+
+        retired
+    }
+
+    pub(crate) struct Session(Option<Rc<RefCell<WebSessionInner>>>);
+
+    impl Drop for Session {
+        fn drop(&mut self) {
+            if let Some(inner) = self.0.take()
+                && let Ok(mut guard) = inner.try_borrow_mut()
+                && !guard.stop_pending
+            {
+                let _retired = guard.detach_recorder_and_tracks();
+            }
+        }
+    }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(target_feature = "atomics"), feature = "web-video"))]
     #[allow(unsafe_code)]
@@ -400,7 +534,7 @@ mod dom {
             .map_err(|_| "getUserMedia did not return a Promise".to_owned())?;
 
         let inner = Rc::new(RefCell::new(WebSessionInner::new(fallback_mime)));
-        let inner_task = Rc::clone(&inner);
+        let inner_weak = Rc::downgrade(&inner);
         let weak = Arc::downgrade(shared);
         let chosen_mime_owned = chosen_mime.map(str::to_owned);
 
@@ -420,6 +554,10 @@ mod dom {
             };
             store_permission(MicPermission::Granted);
 
+            let Some(inner_task) = inner_weak.upgrade() else {
+                stop_tracks(&stream);
+                return;
+            };
             if inner_task.borrow().cancelled {
                 stop_tracks(&stream);
                 return;
@@ -473,8 +611,11 @@ mod dom {
                 .filter(|s| !s.is_empty());
 
             let on_data = {
-                let state = Rc::clone(&inner_task);
+                let state = Rc::downgrade(&inner_task);
                 Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+                    let Some(inner) = state.upgrade() else {
+                        return;
+                    };
                     if let Ok(data) = js_sys::Reflect::get(&ev, &JsValue::from_str("data"))
                         && !data.is_null()
                         && !data.is_undefined()
@@ -484,7 +625,7 @@ mod dom {
                             .and_then(|v| v.as_f64())
                             .unwrap_or(0.0);
                         if size > 0.0
-                            && let Ok(mut guard) = state.try_borrow_mut()
+                            && let Ok(mut guard) = inner.try_borrow_mut()
                         {
                             guard.chunks.push(data);
                         }
@@ -494,20 +635,29 @@ mod dom {
             js_sys::Reflect::set(&recorder, &JsValue::from_str("ondataavailable"), on_data.as_ref()).ok();
 
             let on_error = {
-                let state = Rc::clone(&inner_task);
+                let state = Rc::downgrade(&inner_task);
                 let weak_err = weak.clone();
                 Closure::<dyn FnMut(JsValue)>::new(move |ev: JsValue| {
+                    let Some(inner) = state.upgrade() else {
+                        return;
+                    };
                     let err_obj = js_sys::Reflect::get(&ev, &JsValue::from_str("error")).unwrap_or(ev);
                     let (_, msg) = js_error_name_and_message(&err_obj);
-                    let duration = state
+                    let (was_stopping, duration, retired) = inner
                         .try_borrow_mut()
                         .map(|mut g| {
+                            let stopping = g.stop_pending || g.cancelled;
                             let d = g.current_elapsed();
-                            g.teardown(false);
-                            d
+                            let r = g.detach_recorder_and_tracks();
+                            (stopping, d, Some(r))
                         })
-                        .unwrap_or(0.0);
-                    if let Some(shared) = weak_err.upgrade() {
+                        .unwrap_or((true, 0.0, None));
+                    if let Some(retired) = retired {
+                        retire_later(retired);
+                    }
+                    if !was_stopping
+                        && let Some(shared) = weak_err.upgrade()
+                    {
                         let reason = if msg.is_empty() {
                             "browser MediaRecorder encountered an error".into()
                         } else {
@@ -520,21 +670,20 @@ mod dom {
             js_sys::Reflect::set(&recorder, &JsValue::from_str("onerror"), on_error.as_ref()).ok();
 
             let on_track_ended = {
-                let state = Rc::clone(&inner_task);
+                let state = Rc::downgrade(&inner_task);
                 let weak_end = weak.clone();
                 Closure::<dyn FnMut(JsValue)>::new(move |_ev: JsValue| {
-                    let already_cancelled = state.try_borrow().map(|g| g.cancelled).unwrap_or(true);
+                    let Some(inner) = state.upgrade() else {
+                        return;
+                    };
+                    let (already_cancelled, duration) = inner
+                        .try_borrow()
+                        .map(|g| (g.cancelled, g.current_elapsed()))
+                        .unwrap_or((true, 0.0));
                     if already_cancelled {
                         return;
                     }
-                    let duration = state
-                        .try_borrow_mut()
-                        .map(|mut g| {
-                            let d = g.current_elapsed();
-                            g.teardown(true);
-                            d
-                        })
-                        .unwrap_or(0.0);
+                    retire_later(begin_graceful_stop(&inner));
                     if let Some(shared) = weak_end.upgrade() {
                         shared.interrupted(attempt, "the microphone went away".into(), duration);
                     }
@@ -550,7 +699,7 @@ mod dom {
 
             // Optional AnalyserNode metering via Web Audio API (no extra web-sys features).
             let (audio_ctx, meter_interval, on_meter_tick) =
-                start_analyser_meter(&window, &stream, Rc::clone(&inner_task), weak.clone(), attempt);
+                start_analyser_meter(&window, &stream, Rc::downgrade(&inner_task), weak.clone(), attempt);
 
             let start_ok = js_sys::Reflect::get(&recorder, &JsValue::from_str("start"))
                 .ok()
@@ -559,6 +708,8 @@ mod dom {
                 .is_some();
 
             if !start_ok {
+                clear_recorder_handlers(&recorder);
+                clear_track_ended(&stream);
                 if let Some(id) = meter_interval {
                     window.clear_interval_with_handle(id);
                 }
@@ -576,13 +727,17 @@ mod dom {
                 let mut guard = inner_task.borrow_mut();
                 if guard.cancelled {
                     drop(guard);
+                    clear_recorder_handlers(&recorder);
+                    clear_track_ended(&stream);
                     if let Some(id) = meter_interval {
                         window.clear_interval_with_handle(id);
                     }
                     if let Some(ctx) = audio_ctx {
                         call_method0(&ctx, "close");
                     }
-                    call_method0(&recorder, "stop");
+                    if recorder_state_str(&recorder) != "inactive" {
+                        call_method0(&recorder, "stop");
+                    }
                     stop_tracks(&stream);
                     return;
                 }
@@ -605,13 +760,13 @@ mod dom {
             }
         });
 
-        Ok(Session(inner))
+        Ok(Session(Some(inner)))
     }
 
     fn start_analyser_meter(
         window: &web_sys::Window,
         stream: &JsValue,
-        inner: Rc<RefCell<WebSessionInner>>,
+        inner: std::rc::Weak<RefCell<WebSessionInner>>,
         weak: std::sync::Weak<Shared>,
         attempt: Attempt,
     ) -> (Option<JsValue>, Option<i32>, Option<Closure<dyn FnMut()>>) {
@@ -661,10 +816,9 @@ mod dom {
         let mut meter = Meter::default();
         let dt = Recorder::METER_INTERVAL.as_secs_f64();
         let cb = Closure::<dyn FnMut()>::new(move || {
-            let active = inner
-                .try_borrow()
-                .map(|g| !g.cancelled && g.active_since.is_some())
-                .unwrap_or(false);
+            let active = inner.upgrade().is_some_and(|s| {
+                s.try_borrow().is_ok_and(|g| !g.cancelled && g.active_since.is_some())
+            });
             if !active {
                 return;
             }
@@ -685,7 +839,9 @@ mod dom {
     }
 
     pub(crate) fn pause(session: &Session) {
-        if let Ok(mut guard) = session.0.try_borrow_mut() {
+        if let Some(inner) = &session.0
+            && let Ok(mut guard) = inner.try_borrow_mut()
+        {
             guard.pause_clock();
             if let Some(recorder) = &guard.recorder
                 && recorder_state_str(recorder) == "recording"
@@ -696,7 +852,9 @@ mod dom {
     }
 
     pub(crate) fn resume(session: &Session) {
-        if let Ok(mut guard) = session.0.try_borrow_mut() {
+        if let Some(inner) = &session.0
+            && let Ok(mut guard) = inner.try_borrow_mut()
+        {
             if let Some(recorder) = &guard.recorder
                 && recorder_state_str(recorder) == "paused"
             {
@@ -706,11 +864,14 @@ mod dom {
         }
     }
 
-    pub(crate) fn stop(session: Session) -> Result<StoppedDevice, String> {
-        let mut guard = session.0.borrow_mut();
-        let duration = guard.current_elapsed();
-        guard.teardown(true);
+    pub(crate) fn stop(mut session: Session) -> Result<StoppedDevice, String> {
+        let Some(inner) = session.0.take() else {
+            return Err("the recording already ended".into());
+        };
+        let duration = inner.borrow().current_elapsed();
+        let _retired = begin_graceful_stop(&inner);
 
+        let mut guard = inner.borrow_mut();
         let parts = js_sys::Array::new();
         for chunk in guard.chunks.drain(..) {
             parts.push(&chunk);
@@ -724,16 +885,18 @@ mod dom {
         Ok(StoppedDevice { duration, path: Some(PathBuf::from(url)) })
     }
 
-    pub(crate) fn finish(session: Session) {
-        if let Ok(mut guard) = session.0.try_borrow_mut() {
-            guard.teardown(false);
+    pub(crate) fn finish(mut session: Session) {
+        if let Some(inner) = session.0.take() {
+            let _retired = begin_graceful_stop(&inner);
         }
     }
 
-    pub(crate) fn cancel(session: Session) {
-        if let Ok(mut guard) = session.0.try_borrow_mut() {
+    pub(crate) fn cancel(mut session: Session) {
+        if let Some(inner) = session.0.take()
+            && let Ok(mut guard) = inner.try_borrow_mut()
+        {
             guard.chunks.clear();
-            guard.teardown(false);
+            let _retired = guard.detach_recorder_and_tracks();
         }
     }
 }

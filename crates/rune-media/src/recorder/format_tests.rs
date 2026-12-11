@@ -317,9 +317,12 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let (stream, feeder) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream_obs = stream.clone();
-    let sink: Box<dyn AudioSink> = Box::new(WavFileWriter::create(&wav_path, 16_000, 1).unwrap());
-    let session = pcm::start_with(&rec.shared, attempt, wav_path.clone(), move || Ok((stream, sink)))
-        .unwrap();
+    let sink = WavFileWriter::create(&wav_path, 16_000, 1).unwrap();
+    let session = pcm::start_with(&rec.shared, attempt, wav_path.clone(), move || {
+        let sink: Box<dyn AudioSink> = Box::new(sink);
+        Ok((stream, sink))
+    })
+    .unwrap();
 
     // Feed 1600 samples (0.1 s at 16 kHz) and wait for the recorder thread to drain them.
     feeder.push_samples(&[0.5f32; 1_600]);
@@ -346,11 +349,12 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let attempt2 = rec2.shared.ctl.lock().unwrap().seq.next();
     let (stream2, _feeder2) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
-    let sink2: Box<dyn AudioSink> =
-        Box::new(WavFileWriter::create(&cancel_path, 16_000, 1).unwrap());
-    let session2 =
-        pcm::start_with(&rec2.shared, attempt2, cancel_path.clone(), move || Ok((stream2, sink2)))
-            .unwrap();
+    let sink2 = WavFileWriter::create(&cancel_path, 16_000, 1).unwrap();
+    let session2 = pcm::start_with(&rec2.shared, attempt2, cancel_path.clone(), move || {
+        let sink2: Box<dyn AudioSink> = Box::new(sink2);
+        Ok((stream2, sink2))
+    })
+    .unwrap();
     assert!(cancel_path.exists());
     pcm::cancel(session2);
     assert!(!cancel_path.exists());
@@ -362,11 +366,12 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let (stream3, feeder3) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream3_obs = stream3.clone();
-    let sink3: Box<dyn AudioSink> =
-        Box::new(WavFileWriter::create(&drop_path, 16_000, 1).unwrap());
-    let session3 =
-        pcm::start_with(&rec3.shared, attempt3, drop_path.clone(), move || Ok((stream3, sink3)))
-            .unwrap();
+    let sink3 = WavFileWriter::create(&drop_path, 16_000, 1).unwrap();
+    let session3 = pcm::start_with(&rec3.shared, attempt3, drop_path.clone(), move || {
+        let sink3: Box<dyn AudioSink> = Box::new(sink3);
+        Ok((stream3, sink3))
+    })
+    .unwrap();
     feeder3.push_samples(&[0.25f32; 800]);
     wait_drained(&stream3_obs);
     pcm::finish(session3);
@@ -385,11 +390,12 @@ fn pcm_driver_records_pauses_resumes_stops_cancels_and_handles_device_loss() {
     let (stream4, feeder4) =
         AudioInputStream::open_synthetic(AudioInputConfig::new(16_000, 1)).unwrap();
     let stream4_obs = stream4.clone();
-    let sink4: Box<dyn AudioSink> =
-        Box::new(WavFileWriter::create(&lost_path, 16_000, 1).unwrap());
-    let session4 =
-        pcm::start_with(&rec4.shared, attempt4, lost_path.clone(), move || Ok((stream4, sink4)))
-            .unwrap();
+    let sink4 = WavFileWriter::create(&lost_path, 16_000, 1).unwrap();
+    let session4 = pcm::start_with(&rec4.shared, attempt4, lost_path.clone(), move || {
+        let sink4: Box<dyn AudioSink> = Box::new(sink4);
+        Ok((stream4, sink4))
+    })
+    .unwrap();
     {
         let mut c = rec4.shared.ctl.lock().unwrap();
         c.phase = Phase::Recording {
