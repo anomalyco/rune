@@ -35,6 +35,25 @@ mod unix_tz_refresh {
     /// 2024-01-15 12:00:00 UTC (winter / EST in America/New_York).
     const WINTER_MS: i64 = 1_705_320_000_000;
 
+    #[cfg(target_os = "linux")]
+    fn assert_no_concurrent_test_threads() {
+        let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        let threads: usize = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Threads:"))
+            .and_then(|value| value.trim().parse().ok())
+            .expect("parse Threads from /proc/self/status");
+        // Under `--exact --test-threads=1`, `libtest` runs this test either on the main thread (1)
+        // or on a single test worker thread while the main thread blocks in `recv()` (2).
+        assert!(
+            (1..=2).contains(&threads),
+            "expected at most 2 threads (libtest main + single test worker), found {threads}",
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn assert_no_concurrent_test_threads() {}
+
     /// RAII guard that captures an environment variable and restores it on `Drop`, including
     /// during panic unwinding.
     struct EnvGuard {
@@ -44,22 +63,32 @@ mod unix_tz_refresh {
 
     impl EnvGuard {
         fn capture(key: &'static str) -> Self {
+            assert_eq!(
+                crate::env::var(CHILD_ENV).as_deref(),
+                Some("1"),
+                "EnvGuard may only run inside the isolated tz_change_child subprocess",
+            );
+            assert_no_concurrent_test_threads();
             Self { key, original: crate::env::var_os(key) }
         }
 
         #[allow(unsafe_code)]
         fn set(&self, value: &str) {
-            // SAFETY: Used only inside `tz_change_child`, an isolated single-threaded child
-            // process launched with `--exact --test-threads=1` with no background threads
-            // spawned by the test.
+            // SAFETY: `EnvGuard::capture` verifies we are inside the isolated `tz_change_child`
+            // subprocess launched with `--exact --test-threads=1` (and checks `/proc/self/status`
+            // on Linux). Under `--exact --test-threads=1`, `libtest` runs only this test—either on
+            // the main thread or on a single test worker thread while the main thread blocks
+            // waiting for completion without reading the environment—and `rune-core` spawns no
+            // background threads during this test, so no other thread concurrently reads or writes
+            // the process environment.
             unsafe { std::env::set_var(self.key, value) };
         }
 
         #[allow(unsafe_code)]
         fn remove(&self) {
-            // SAFETY: Used only inside `tz_change_child`, an isolated single-threaded child
-            // process launched with `--exact --test-threads=1` with no background threads
-            // spawned by the test.
+            // SAFETY: Same isolated `tz_change_child` subprocess precondition enforced by
+            // `EnvGuard::capture`: no other test or background thread runs concurrently, and any
+            // parked `libtest` main thread performs no environment access while this test runs.
             unsafe { std::env::remove_var(self.key) };
         }
     }
@@ -69,13 +98,14 @@ mod unix_tz_refresh {
         fn drop(&mut self) {
             match self.original.as_ref() {
                 Some(value) => {
-                    // SAFETY: `EnvGuard` is constructed only inside `tz_change_child`, an
-                    // isolated single-threaded child process (`--exact --test-threads=1`) with no
-                    // background threads spawned by the test.
+                    // SAFETY: `EnvGuard` is constructed only via `EnvGuard::capture` inside the
+                    // isolated `tz_change_child` subprocess (`--exact --test-threads=1`), where no
+                    // other test or background thread runs concurrently and any parked `libtest`
+                    // main thread performs no environment access while this test runs.
                     unsafe { std::env::set_var(self.key, value) };
                 }
                 None => {
-                    // SAFETY: Same isolated single-threaded child-process precondition as above.
+                    // SAFETY: Same isolated `tz_change_child` subprocess precondition as above.
                     unsafe { std::env::remove_var(self.key) };
                 }
             }
@@ -120,7 +150,7 @@ mod unix_tz_refresh {
     }
 
     #[test]
-    #[ignore = "runs in a single-threaded child of local_time_picks_up_tz_changes_across_dst_seasons"]
+    #[ignore = "runs in an isolated child process of local_time_picks_up_tz_changes_across_dst_seasons"]
     fn tz_change_child() {
         if crate::env::var(CHILD_ENV).as_deref() != Some("1") {
             return;
