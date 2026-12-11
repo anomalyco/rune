@@ -85,6 +85,8 @@ pub(crate) trait AppDriver: ViewDriver {
     fn on_ime(&mut self, ev: &Ime, tx: &mut Tx) -> bool;
     fn has_on_magic_tap(&self) -> bool;
     fn on_magic_tap(&mut self, tx: &mut Tx) -> bool;
+    fn has_on_back_gesture(&self) -> bool;
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool;
     fn has_on_field_menu(&self) -> bool;
     fn on_field_menu(&mut self, req: crate::FieldMenuRequest, tx: &mut Tx);
     fn has_on_popup_menu(&self) -> bool;
@@ -125,6 +127,7 @@ pub(crate) struct RuntimeHooks<S: 'static> {
     pub(crate) on_frame_landed: Option<crate::app::OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &Ime, &mut Tx) -> bool>,
     pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
@@ -155,6 +158,7 @@ impl<S: 'static> RuntimeHooks<S> {
             on_frame_landed: None,
             on_ime: None,
             on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -412,6 +416,19 @@ impl<S: 'static> AppDriver for AppRefMut<'_, S> {
             None => Some(&mut *self.state),
         };
         state.is_some_and(|state| Tx::took(app_call!(f, state, tx), tx))
+    }
+
+    fn has_on_back_gesture(&self) -> bool {
+        self.hooks.on_back_gesture.is_some()
+    }
+
+    fn on_back_gesture(&mut self, ev: crate::BackGestureEvent, tx: &mut Tx) -> bool {
+        let Some(f) = self.hooks.on_back_gesture else { return false };
+        let state = match &mut self.hooks.playground {
+            Some(playground) => playground.key_state(self.state),
+            None => Some(&mut *self.state),
+        };
+        state.is_some_and(|state| Tx::took(app_call!(f, state, ev, tx), tx))
     }
 
     fn has_on_field_menu(&self) -> bool {

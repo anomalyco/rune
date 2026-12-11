@@ -99,6 +99,15 @@ impl<S: 'static> HostRuntime<S> {
         }
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_on_back_gesture(&self) -> bool {
+        match self {
+            Self::Owned(rt) => rt.hooks.on_back_gesture.is_some(),
+            Self::Shared(rt) => rt.has_on_back_gesture(),
+            Self::Transitioning => false,
+        }
+    }
+
     pub(crate) fn is_shared_stale(&self) -> bool {
         match self {
             Self::Owned(_) => false,

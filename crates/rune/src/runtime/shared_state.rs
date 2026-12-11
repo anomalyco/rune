@@ -254,6 +254,11 @@ impl<S: 'static> SharedRuntime<S> {
         &self.core
     }
 
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_on_back_gesture(&self) -> bool {
+        self.hooks.as_ref().is_some_and(|h| h.on_back_gesture.is_some())
+    }
+
     /// This window's retained tree. Panics while [`Self::with_runtime_temporarily`] has lent it.
     #[inline(always)]
     pub(crate) fn core_mut(&mut self) -> &mut RuntimeCore {
@@ -522,6 +527,7 @@ pub(crate) fn shared_window_parts<S: 'static>(
     });
     core.host.has_on_frame_landed = hooks.on_frame_landed.is_some();
     hooks.on_ime = spec.on_ime;
+    hooks.on_back_gesture = spec.on_back_gesture;
     hooks.turn_scope = turn_scope;
 
     (core, hooks)

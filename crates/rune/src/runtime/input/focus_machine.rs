@@ -514,6 +514,8 @@ pub(crate) struct KeyboardState {
     last_key_consumed: bool,
     /// Re-entrancy guard active while `perform_magic_tap` is dispatching.
     pub(in crate::runtime) in_magic_tap: bool,
+    /// Re-entrancy guard active while `back_gesture` is dispatching.
+    pub(in crate::runtime) in_back_gesture: bool,
     /// Platform first-responder handoff state machine for hosted `El::native_view` containers.
     pub(crate) native_view_focus: crate::native_view::focus::NativeViewFocus,
 }
@@ -550,6 +552,7 @@ impl KeyboardState {
             focus_returned: false,
             last_key_consumed: false,
             in_magic_tap: false,
+            in_back_gesture: false,
             native_view_focus: crate::native_view::focus::NativeViewFocus::default(),
             unmounted_focused: Vec::new(),
             synced_inputs: rustc_hash::FxHashMap::default(),

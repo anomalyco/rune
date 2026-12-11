@@ -196,6 +196,31 @@ impl<S: 'static> App<S> {
         /// });
         /// ```
         on_magic_tap(f: fn(&mut S, &mut Tx) -> bool) => runtime.on_magic_tap;
+        /// Window-level fallback handler for predictive back gestures (`Started`, `Progressed`,
+        /// `Cancelled`, `Committed`) when no live, enabled, modal-allowed element handles the
+        /// gesture via [`El::on_back_gesture`](crate::El::on_back_gesture).
+        ///
+        /// Active on Android 14+ (`OnBackAnimationCallback`, with `Committed` fallback on older
+        /// Android versions) and testable off-device via
+        /// [`Runtime::back_gesture`](crate::Runtime::back_gesture). Return `true` to consume the
+        /// gesture (preventing fallback to `Key::Escape`, page pop, or system back on
+        /// [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)); return `false` to
+        /// decline and let default back handling proceed.
+        ///
+        /// ```
+        /// use rune::{App, AppSpec, BackGestureEvent, el};
+        ///
+        /// struct Nav { progress: f32, depth: usize }
+        /// let spec = AppSpec::new("Nav", (360.0, 800.0), || Nav { progress: 0.0, depth: 2 }, |_, _| el());
+        /// let _app = App::new(spec).on_back_gesture(|s, ev, _| match ev {
+        ///     BackGestureEvent::Started { .. } => { s.progress = 0.0; s.depth > 1 }
+        ///     BackGestureEvent::Progressed { progress, .. } => { s.progress = progress; s.depth > 1 }
+        ///     BackGestureEvent::Cancelled => { s.progress = 0.0; true }
+        ///     BackGestureEvent::Committed if s.depth > 1 => { s.progress = 0.0; s.depth -= 1; true }
+        ///     BackGestureEvent::Committed => false,
+        /// });
+        /// ```
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool) => runtime.on_back_gesture;
         /// In-window handler for a text field's context menu (right-click, Menu key, Shift+F10) on
         /// platforms where [`crate::popup_menu_supported`] is false (such as Linux), or on macOS
         /// and Windows when opted in via [`Self::in_window_popup_menus`].

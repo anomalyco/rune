@@ -348,6 +348,18 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    /// Whether Rune currently wants Android 13+ / 14+ to intercept system Back / predictive back
+    /// gestures instead of letting Android run its native predictive back-to-home animation.
+    ///
+    /// Returns `true` when there is a poppable stacked page (`visible_stack.len() > 1`) or when
+    /// the top visible page has an active `on_back_gesture` handler, poppable overlay (active
+    /// modal or live `El::on_escape` surface), or focused text input.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn has_back_gesture_handler(&self) -> bool {
+        self.visible_stack.len() > 1
+            || self.top_page().is_some_and(AndroidPage::has_back_gesture_handler)
+    }
+
     /// Whether any currently visible page in the activity requests capture exclusion
     /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
     /// `WindowHandle::set_exclude_from_capture`).
@@ -372,20 +384,64 @@ impl PageStack {
         self.slots.get_mut(slot)?.as_mut()
     }
 
-    /// Handles Android system Back on the top page:
-    /// 1. Deliver `Key::Escape` to the top page and step its input.
-    /// 2. Stay if `Key::Escape` was consumed (or if its handler closed the page).
-    /// 3. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
-    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
-    /// 4. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
-    ///    goes back.
+    /// Handles Android system Back on the top page (API < 34 `onBackPressed` / API 33
+    /// `OnBackInvokedCallback`) by routing [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed)
+    /// first, then falling back to `Key::Escape`, stacked page pop, or [`BackOutcome::Unhandled`].
     pub(crate) fn handle_back(&mut self) -> BackOutcome {
-        let _ = self.pump();
+        self.handle_back_gesture(crate::BackGestureEvent::Committed)
+    }
+
+    /// Handles an Android predictive back gesture event (`Started`, `Progressed`, `Cancelled`, or
+    /// `Committed`) on the top page.
+    ///
+    /// Non-commit phases route to `El::on_back_gesture` / `App::on_back_gesture` and return
+    /// [`BackOutcome::Consumed`] if a handler handled the update (requesting a redraw).
+    /// On [`BackGestureEvent::Committed`](crate::BackGestureEvent::Committed):
+    /// 1. Deliver `Committed` to `El::on_back_gesture` / `App::on_back_gesture`; stay if consumed.
+    /// 2. Otherwise deliver `Key::Escape` to the top page and step its input.
+    /// 3. Stay if `Key::Escape` was consumed (or if its handler closed the page).
+    /// 4. Otherwise, on a stacked page (`depth > 1`), consult `on_close_request`: stay on
+    ///    `CloseResponse::Defer`, or pop and run `on_close` on `CloseResponse::Close` / none.
+    /// 5. On the root window (`depth == 1`), return [`BackOutcome::Unhandled`] so the activity
+    ///    goes back.
+    pub(crate) fn handle_back_gesture(&mut self, event: crate::BackGestureEvent) -> BackOutcome {
+        let Some(event) = event.sanitized() else {
+            return BackOutcome::Unhandled;
+        };
+        self.pump();
         let Some(&top_slot) = self.visible_stack.last() else {
             return BackOutcome::Unhandled;
         };
         let env = self.env.clone();
         let wake = self.waker.clone();
+        let gesture_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
+            Some(page) => page.dispatch_back_gesture(event, env.clone(), &wake),
+            None => return BackOutcome::Unhandled,
+        };
+        let gesture_shell = self
+            .slots
+            .get_mut(top_slot)
+            .and_then(Option::as_mut)
+            .map_or(PageShellAction::None, |p| p.take_shell_action());
+
+        if !event.is_commit() || gesture_consumed {
+            match gesture_shell {
+                PageShellAction::Close if top_slot != 0 => {
+                    self.close_slot(top_slot);
+                }
+                PageShellAction::UserCloseRequest if top_slot != 0 => {
+                    self.request_close_slot(top_slot);
+                }
+                _ => {}
+            }
+            self.pump();
+            return if gesture_consumed {
+                BackOutcome::Consumed
+            } else {
+                BackOutcome::Unhandled
+            };
+        }
+
         let escape_consumed = match self.slots.get_mut(top_slot).and_then(Option::as_mut) {
             Some(page) => page.dispatch_escape(env, &wake),
             None => return BackOutcome::Unhandled,
@@ -399,7 +455,7 @@ impl PageStack {
         let outcome = match shell_action {
             PageShellAction::Close => {
                 if top_slot != 0 {
-                    let _ = self.close_slot(top_slot);
+                    self.close_slot(top_slot);
                     BackOutcome::Consumed
                 } else if escape_consumed {
                     BackOutcome::Consumed
@@ -408,18 +464,18 @@ impl PageStack {
                 }
             }
             PageShellAction::UserCloseRequest if top_slot != 0 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ if escape_consumed => BackOutcome::Consumed,
             _ if self.visible_stack.len() > 1 => {
-                let _ = self.request_close_slot(top_slot);
+                self.request_close_slot(top_slot);
                 BackOutcome::Consumed
             }
             _ => BackOutcome::Unhandled,
         };
 
-        let _ = self.pump();
+        self.pump();
         outcome
     }
 

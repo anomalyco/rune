@@ -80,6 +80,7 @@ open class RuneView @JvmOverloads constructor(
     private var runeAppliedFlagSecure = false
     private var surfaceSecure = false
     private var surfaceAttached = false
+    private var backGestureInterceptEnabled = false
     private var currentPointerIconType: Int = POINTER_ICON_ARROW
     private var mousePrimaryPressed = false
     private var votedRefreshHz: Float = 0f
@@ -229,6 +230,28 @@ open class RuneView @JvmOverloads constructor(
         cancelLabel: String?,
         allowDeviceCredential: Boolean,
     ) -> Unit)? = null
+
+    /**
+     * Optional observer invoked on the UI thread whenever Rune's back-gesture interception state
+     * changes (`true` when an `on_back_gesture` handler, poppable overlay/modal, focused text
+     * input, or stacked page is active; `false` when Android should run its native predictive
+     * back-to-home animation).
+     *
+     * [RuneActivity] wires this automatically. Assigning a non-null observer delivers the current
+     * [isBackGestureInterceptEnabled] state immediately so startup transitions during `nativeInit`
+     * or `nativeReattach` are never missed.
+     */
+    var onBackGestureInterceptChanged: ((enabled: Boolean) -> Unit)? = null
+        set(value) {
+            field = value
+            if (!detached) {
+                value?.invoke(backGestureInterceptEnabled)
+            }
+        }
+
+    /** Whether Rune currently wants Android 13+/14+ to intercept system Back gestures. */
+    val isBackGestureInterceptEnabled: Boolean
+        get() = backGestureInterceptEnabled
 
     init {
         System.loadLibrary(libName)
@@ -1968,8 +1991,46 @@ open class RuneView @JvmOverloads constructor(
         if (!detached) nativeDisplayFeatures(packed, density)
     }
 
-    /** Returns true if Rune consumed Back (routed as Escape); false lets the Activity go back. */
+    /**
+     * Called by Rust (UI thread) whenever Rune's back-gesture interception state transitions
+     * between `false` (no active `on_back_gesture` handler, poppable overlay, or stacked page —
+     * letting Android play its native predictive back-to-home animation) and `true`.
+     */
+    fun setBackGestureInterceptEnabled(enabled: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setBackGestureInterceptEnabled(enabled) }
+            return
+        }
+        if (detached || backGestureInterceptEnabled == enabled) return
+        backGestureInterceptEnabled = enabled
+        onBackGestureInterceptChanged?.invoke(enabled)
+    }
+
+    /** Returns true if Rune consumed Back (routed via back gesture / Escape); false lets the Activity go back. */
     fun handleBack(): Boolean = !detached && nativeBack()
+
+    /** Forwards Android 14+ predictive back `onBackStarted` to Rune. */
+    fun handleBackStarted(touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackStarted(touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackProgressed` to Rune. */
+    fun handleBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int) {
+        if (!detached) nativeBackProgressed(progress, touchYPx, swipeEdge)
+    }
+
+    /** Forwards Android 14+ predictive back `onBackCancelled` to Rune. */
+    fun handleBackCancelled() {
+        if (!detached) nativeBackCancelled()
+    }
+
+    /**
+     * Forwards Android 14+ predictive back `onBackInvoked` (commit) to Rune.
+     *
+     * Returns `true` if Rune consumed the commit; `false` lets the Activity run its unhandled-back
+     * fallback.
+     */
+    fun handleBackCommitted(): Boolean = !detached && nativeBackCommitted()
 
     /**
      * Called by Rust (UI thread) to position or hide native selection handles, the drag magnifier,
@@ -2004,6 +2065,8 @@ open class RuneView @JvmOverloads constructor(
         autofillFieldBounds.setEmpty()
         onDocumentPick = null
         onUserPresence = null
+        onBackGestureInterceptChanged = null
+        backGestureInterceptEnabled = false
         holder.removeCallback(this)
         setOnApplyWindowInsetsListener(null)
         clearPreparedImeAnimation()
@@ -2104,6 +2167,10 @@ open class RuneView @JvmOverloads constructor(
     private external fun nativePause()
     private external fun nativeStop()
     private external fun nativeBack(): Boolean
+    private external fun nativeBackStarted(touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackProgressed(progress: Float, touchYPx: Float, swipeEdge: Int)
+    private external fun nativeBackCancelled()
+    private external fun nativeBackCommitted(): Boolean
     private external fun nativeTouch(
         action: Int,
         flags: Int,

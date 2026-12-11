@@ -53,6 +53,7 @@ pub(crate) struct RuntimeConfig<S: 'static> {
     pub(crate) on_frame_landed: Option<OnFrameLanded<S>>,
     pub(crate) on_ime: Option<fn(&mut S, &crate::Ime, &mut Tx) -> bool>,
     pub(crate) on_magic_tap: Option<fn(&mut S, &mut Tx) -> bool>,
+    pub(crate) on_back_gesture: Option<fn(&mut S, crate::BackGestureEvent, &mut Tx) -> bool>,
     pub(crate) on_field_menu: Option<fn(&mut S, crate::FieldMenuRequest, &mut Tx)>,
     pub(crate) on_popup_menu: Option<fn(&mut S, crate::PopupMenuRequest, &mut Tx)>,
     pub(crate) turn_scope: Option<crate::app::TurnScope<S>>,
@@ -109,6 +110,7 @@ impl<S: 'static> Clone for RuntimeConfig<S> {
             on_frame_landed: self.on_frame_landed.clone(),
             on_ime: self.on_ime,
             on_magic_tap: self.on_magic_tap,
+            on_back_gesture: self.on_back_gesture,
             on_field_menu: self.on_field_menu,
             on_popup_menu: self.on_popup_menu,
             turn_scope: self.turn_scope,
@@ -155,6 +157,7 @@ impl<S: 'static> Default for RuntimeConfig<S> {
             on_frame_landed: None,
             on_ime: None,
             on_magic_tap: None,
+            on_back_gesture: None,
             on_field_menu: None,
             on_popup_menu: None,
             turn_scope: None,
@@ -228,6 +231,7 @@ impl<S: 'static> Runtime<S> {
             on_frame_landed,
             on_ime,
             on_magic_tap,
+            on_back_gesture,
             on_field_menu,
             on_popup_menu,
             turn_scope,
@@ -272,6 +276,7 @@ impl<S: 'static> Runtime<S> {
         self.hooks.on_frame_landed = on_frame_landed;
         self.hooks.on_ime = on_ime;
         self.hooks.on_magic_tap = on_magic_tap;
+        self.hooks.on_back_gesture = on_back_gesture;
         self.hooks.on_field_menu = on_field_menu;
         self.hooks.on_popup_menu = on_popup_menu;
         self.hooks.turn_scope = turn_scope;
@@ -611,6 +616,7 @@ mod tests {
             .on_frame_landed(|_, _, _| {})
             .on_ime(|s, _: &Ime, _| { s.ime += 1; true })
             .on_magic_tap(|_, _| true)
+            .on_back_gesture(|_, _, _| true)
             .on_field_menu(|_, _, _| {})
             .on_popup_menu(|_, _, _| {})
             .in_window_popup_menus(true)
@@ -644,6 +650,7 @@ mod tests {
         assert!(rt.core().host.has_on_frame_landed);
         assert!(rt.hooks.on_ime.is_some());
         assert!(rt.hooks.on_magic_tap.is_some());
+        assert!(rt.hooks.on_back_gesture.is_some());
         assert!(rt.hooks.on_field_menu.is_some());
         assert!(rt.hooks.on_popup_menu.is_some());
         assert!(rt.in_window_popup_menus());
@@ -707,6 +714,6 @@ mod tests {
         assert_eq!(cfg.test_id_attribute, None);
         assert!(cfg.map_pointer.is_none());
         assert!(!cfg.recover_panics && cfg.strict_keys.is_none() && cfg.panic_fallback.is_none() && cfg.on_panic.is_none());
-        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
+        assert!(cfg.on_focus.is_none() && cfg.on_mods.is_none() && cfg.on_visibility.is_none() && cfg.on_url_change.is_none() && cfg.on_file_drag.is_none() && cfg.on_frame_landed.is_none() && cfg.on_ime.is_none() && cfg.on_magic_tap.is_none() && cfg.on_back_gesture.is_none() && cfg.on_field_menu.is_none() && cfg.on_popup_menu.is_none() && cfg.dev_stats.is_none());
     }
 }

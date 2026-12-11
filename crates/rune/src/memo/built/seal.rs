@@ -107,6 +107,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             + usize::from(r.on_spellcheck.is_some())
             + usize::from(r.on_spellcheck_languages.is_some())
             + usize::from(r.on_escape.is_some())
+            + usize::from(r.on_back_gesture.is_some())
             + usize::from(r.key_layer.is_some())
             + usize::from(r.key_layer_up.is_some())
             + usize::from(r.menu_bar_key.is_some())

@@ -330,6 +330,8 @@ impl<S: 'static> WindowSpec<S> {
         clear_on_active_trim();
         /// This window's editor's input method events, like `App::on_ime`.
         on_ime(f: fn(&mut S, &crate::Ime, &mut crate::Tx) -> bool);
+        /// Predictive back gesture handler for this window, like [`App::on_back_gesture`].
+        on_back_gesture(f: fn(&mut S, crate::BackGestureEvent, &mut crate::Tx) -> bool);
         /// In-window handler for text-field menus, like [`App::on_field_menu`].
         on_field_menu(f: fn(&mut S, crate::FieldMenuRequest, &mut crate::Tx));
         /// In-window handler for pop-up and context menus, like [`App::on_popup_menu`].
