@@ -110,6 +110,8 @@ pub struct Select {
     width: f32,
     fill: bool,
     menu_width: MenuWidth,
+    max_height: Option<f32>,
+    help: Option<String>,
     icon: Option<&'static Icon>,
     leading: Option<El>,
     trailing: Option<El>,
@@ -131,6 +133,7 @@ impl Select {
                 .match_current_by_id(keyed_options)
                 .emit_active_descendant(false),
             width: 280.0, fill: false, menu_width: MenuWidth::default(),
+            max_height: None, help: None,
             icon: None, leading: None, trailing: None, option_leading: None, invalid: false,
             state: State::Rest, appearance: SelectAppearance::Inline,
             size: None, surface: PopupSurface::default(),
@@ -306,6 +309,14 @@ impl Select {
         /// [`Self::new`]/[`Self::grouped`], or its [`SelectOption::id`] for [`Self::options`]).
         [call] highlighted(o: Option<&str>) => headless;
         [call] placement(p: Placement) => headless;
+        /// Keeps the open listbox inside the element keyed `key` (intersected with the window)
+        /// when it flips, aligns, clamps, and fits ([`El::anchored_in`](rune::El::anchored_in)) —
+        /// for example a pane or safe area left free by system bars and an on-screen keyboard.
+        ///
+        /// Passing an empty string clears any previously configured boundary and returns to
+        /// clamping against the full window (matching [`crate::Menu::boundary`]). Falls back to
+        /// the window when no element with `key` is mounted.
+        [call] boundary(key: impl Into<String>) => headless;
         /// The trigger's press (open or close the listbox).
         [call_s(S)] on_toggle(f: impl Fn(&mut S) + 'static) => headless;
         /// [`Self::on_toggle`] whose callback receives the change's [`Tx`], so opening or closing
@@ -361,6 +372,26 @@ impl Select {
         self
     }
 
+    /// Overrides the open listbox's maximum height in points (default
+    /// `4.0 + 6.0 * (row_height + 2.0) + (row_height - 6.0).max(0.0)`, 206 points at the default
+    /// 28-point row height).
+    ///
+    /// Positive finite values cap the open listbox at `points` before it scrolls (still shrinking
+    /// to fit smaller windows or a configured [`Self::boundary`]). Zero, negative, or non-finite
+    /// values clear the override and fall back to the default height.
+    pub fn max_height(mut self, points: f32) -> Self {
+        self.max_height = (points.is_finite() && points > 0.0).then_some(points);
+        self
+    }
+
+    /// Tooltip text shown after the hover delay while the pointer rests on the trigger
+    /// ([`El::help`](rune::El::help)). Blank values clear any prior help text and leave no
+    /// tooltip (matching [`crate::MenuItem::help`]).
+    pub fn help(mut self, text: impl Into<String>) -> Self {
+        self.help = crate::nonblank(text);
+        self
+    }
+
     /// The field alone, for an app that opens its own menu or picker on press (`on_toggle`):
     /// `open` still turns the chevron and highlights the field, but no listbox is built.
     pub fn trigger(mut self, k: &Kit) -> El {
@@ -393,11 +424,12 @@ impl Select {
         let overlay_motion = k.motion.overlay;
         let option_leading = self.option_leading;
 
-        // About six and three-quarter rows tall at most, so a longer list shows its next row's
-        // label fading under the edge and reads as one that scrolls (hex#840); consecutive
-        // options sit 2 points apart, headers flush.
+        let max_h = self.max_height.unwrap_or_else(|| listbox_max_height(row_m.height));
+        // About six and three-quarter rows tall at most by default, so a longer list shows its
+        // next row's label fading under the edge and reads as one that scrolls (hex#840);
+        // consecutive options sit 2 points apart, headers flush.
         let listbox = self.menu_width.apply_listbox(
-            col().max_h(listbox_max_height(row_m.height)).min_h(0.0).shrink(),
+            col().max_h(max_h).min_h(0.0).shrink(),
             &anchor_key,
             160.0,
             368.0,
@@ -458,6 +490,9 @@ impl Select {
                                 .opacity(if opt.selected { 1.0 } else { 0.0 }),
                         ),
                     );
+                if opt.selected && !opt.highlighted && let Some(selected_fill) = row_m.selected_fill {
+                    item = item.fill(selected_fill);
+                }
                 if !opt.disabled {
                     item = if opt.highlighted { item.fill(hover) } else { item.focus_highlight(hover) };
                 } else {
@@ -584,7 +619,11 @@ impl Select {
                 t
             }
         };
-        k.disabled_dim(trigger, disabled)
+        let mut trigger = k.disabled_dim(trigger, disabled);
+        if let Some(help) = self.help.take() {
+            trigger = trigger.help(help);
+        }
+        trigger
     }
 }
 
@@ -603,3 +642,7 @@ mod size_tests;
 #[cfg(test)]
 #[path = "select_option_leading_tests.rs"]
 mod option_leading_tests;
+
+#[cfg(test)]
+#[path = "select_ergonomics_tests.rs"]
+mod ergonomics_tests;

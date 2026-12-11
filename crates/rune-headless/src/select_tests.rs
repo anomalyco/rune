@@ -710,3 +710,87 @@ fn select_open_state_observers_order_erased_lens_step_closed_and_precedence() {
     click_el(&mut rt, "sel-trigger");
     assert!(rt.state.picker.is_open(), "manual .open(false) must not toggle SelectState");
 }
+
+#[test]
+fn select_boundary_confines_overlay_and_survives_placement_and_gap() {
+    #[derive(Clone, Copy)]
+    struct Spec {
+        boundary: Option<&'static str>,
+        placement_after: bool,
+        gap_after: Option<f32>,
+        clear_after: bool,
+        split: bool,
+    }
+
+    fn view(s: &Spec, _: &mut Cx<Spec>) -> El {
+        let opts = [
+            SelectOption::new("a", "Alpha"),
+            SelectOption::new("b", "Beta"),
+            SelectOption::new("c", "Gamma"),
+            SelectOption::new("d", "Delta"),
+        ];
+        let mut sel = Select::new("sel")
+            .options(&opts)
+            .open(true)
+            .trigger(row().size(100.0, 24.0))
+            .render_option(|opt| row().size(100.0, 24.0).child(text(opt.label).a11y_hidden()));
+        if !s.placement_after {
+            sel = sel.placement(Placement::BottomStart);
+        }
+        if let Some(b) = s.boundary {
+            sel = sel.boundary(b);
+        }
+        if s.placement_after {
+            sel = sel.placement(Placement::BottomStart);
+        }
+        if let Some(g) = s.gap_after {
+            sel = sel.gap(g);
+        }
+        if s.clear_after {
+            sel = sel.boundary("");
+        }
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = Select::new("sel")
+                .options(&opts)
+                .open(true)
+                .trigger(row().size(100.0, 24.0))
+                .build_trigger();
+            sel.build_overlay(&mut layer);
+            t
+        } else {
+            sel.build(&mut layer)
+        };
+        let pane = col().key("pane").w_full().h(180.0).pt(120.0).pl(20.0).child(trigger);
+        root(col().w_full().h_full().child(pane), layer)
+    }
+
+    let rect_of = |spec: Spec| {
+        let mut rt = Runtime::new(spec, view, (300.0, 300.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        find_el(&rt, "sel-content").rect
+    };
+
+    let base = Spec { boundary: None, placement_after: false, gap_after: None, clear_after: false, split: false };
+    let unbounded = rect_of(base);
+    assert!(unbounded[1] + unbounded[3] > 180.5, "unbounded overlay extends below 180pt pane: {unbounded:?}");
+
+    let bounded = rect_of(Spec { boundary: Some("pane"), ..base });
+    assert!(bounded[1] >= -0.5 && bounded[1] + bounded[3] <= 180.5, "bounded overlay stays in pane: {bounded:?}");
+    assert!(bounded[1] < 120.0, "bounded overlay flips above trigger: {bounded:?}");
+
+    let after_placement = rect_of(Spec { boundary: Some("pane"), placement_after: true, ..base });
+    assert_eq!(after_placement, bounded, ".placement() must preserve .boundary()");
+
+    let after_gap = rect_of(Spec { boundary: Some("pane"), placement_after: true, gap_after: Some(8.0), ..base });
+    assert!(after_gap[1] >= -0.5 && after_gap[1] + after_gap[3] <= 180.5, ".gap() must preserve .boundary(): {after_gap:?}");
+    assert!(((bounded[1] - after_gap[1]) - 4.0).abs() < 0.5, ".gap(8) shifts flipped surface 4pt further up: {after_gap:?} vs {bounded:?}");
+
+    let split_bounded = rect_of(Spec { boundary: Some("pane"), split: true, ..base });
+    assert_eq!(split_bounded, bounded, "split build_overlay must match build boundary");
+
+    let cleared = rect_of(Spec { boundary: Some("pane"), clear_after: true, ..base });
+    assert_eq!(cleared, unbounded, "empty boundary clears prior boundary");
+}

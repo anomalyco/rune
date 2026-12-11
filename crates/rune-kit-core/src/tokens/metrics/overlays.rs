@@ -50,8 +50,9 @@ impl DialogMetrics {
     }
 }
 
-/// Row height and highlight corner radius shared by compact [`Menu`](crate::Menu) items,
-/// [`Select`](crate::Select) listbox rows, and [`PopupList`](crate::PopupList) rows.
+/// Row height, highlight corner radius, and optional selected-row rest fill shared by compact
+/// [`Menu`](crate::Menu) items, [`Select`](crate::Select) listbox rows, and
+/// [`PopupList`](crate::PopupList) rows.
 ///
 /// ```
 /// # use rune_kit_core::{Kit, PopupRowMetrics};
@@ -62,12 +63,16 @@ impl DialogMetrics {
 pub struct PopupRowMetrics {
     pub height: f32,
     pub radius: f32,
+    /// Optional rest background fill painted behind selected [`Select`](crate::Select) listbox
+    /// options (`None` keeps the built-in transparent rest fill with only the trailing check
+    /// mark). Hover and keyboard-highlight fills stay intact on top.
+    pub selected_fill: Option<Color>,
 }
 
 impl PopupRowMetrics {
-    /// The built-in row: 28 points tall with `k.radius.sm` corners.
+    /// The built-in row: 28 points tall with `k.radius.sm` corners and no selected-row fill.
     pub fn kit(k: &Kit) -> PopupRowMetrics {
-        PopupRowMetrics { height: 28.0, radius: k.radius.sm }
+        PopupRowMetrics { height: 28.0, radius: k.radius.sm, selected_fill: None }
     }
 }
 
@@ -250,7 +255,11 @@ impl Kit {
     }
     pub(crate) fn popup_row_metrics(&self) -> PopupRowMetrics {
         let m = self.metrics.popup_row.unwrap_or_else(|| PopupRowMetrics::kit(self));
-        PopupRowMetrics { height: non_neg(m.height), radius: non_neg(m.radius) }
+        PopupRowMetrics {
+            height: non_neg(m.height),
+            radius: non_neg(m.radius),
+            selected_fill: m.selected_fill,
+        }
     }
     pub(crate) fn select_metrics(&self) -> SelectMetrics {
         let m = self.metrics.select.unwrap_or_else(|| SelectMetrics::kit(self));

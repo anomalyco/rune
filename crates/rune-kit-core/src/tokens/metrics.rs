@@ -220,7 +220,7 @@ pub struct Metrics {
     /// [`Dialog`](crate::Dialog) radius, header padding, and title style; else [`DialogMetrics::kit`].
     pub dialog: Option<DialogMetrics>,
     /// Compact [`Menu`](crate::Menu), [`Select`](crate::Select), and [`PopupList`](crate::PopupList)
-    /// row height and radius; else [`PopupRowMetrics::kit`].
+    /// row height, radius, and optional selected-row fill; else [`PopupRowMetrics::kit`].
     pub popup_row: Option<PopupRowMetrics>,
     /// [`Select`](crate::Select) trigger chevron; else [`SelectMetrics::kit`].
     pub select: Option<SelectMetrics>,

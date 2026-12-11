@@ -1,0 +1,359 @@
+use rune::{Color, Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use serde_json::Value;
+
+use super::{Select, SelectAppearance, SelectOption, listbox_max_height};
+use crate::{Kit, Placement, PopupRowMetrics, root};
+
+fn find_el<S>(rt: &Runtime<S>, key: &str) -> rune::ElementInfo {
+    rt.elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+        .unwrap_or_else(|| panic!("missing live element `{key}`"))
+}
+
+fn settled<S: 'static>(state: S, view: fn(&S, &mut Cx<S>) -> El, size: (f32, f32)) -> Runtime<S> {
+    let mut rt = Runtime::new(state, view, size, Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(0.0);
+    rt
+}
+
+fn find_a11y<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    if node.get("key").and_then(Value::as_str) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")
+        .and_then(Value::as_array)
+        .and_then(|kids| kids.iter().find_map(|k| find_a11y(k, key)))
+}
+
+fn press_key<S: 'static>(rt: &mut Runtime<S>, key: Key) {
+    rt.key(KeyEvent { key, mods: Mods::default() });
+    rt.frame(1.0 / 60.0);
+}
+
+fn color_close(actual: Option<Color>, expected: Color) -> bool {
+    actual.is_some_and(|c| {
+        (c.r - expected.r).abs() < 1e-3
+            && (c.g - expected.g).abs() < 1e-3
+            && (c.b - expected.b).abs() < 1e-3
+            && (c.a - expected.a).abs() < 1e-3
+    })
+}
+
+#[test]
+fn select_boundary_confines_listbox_and_handles_clear_missing_order_and_split() {
+    #[derive(Clone, Copy)]
+    struct Spec {
+        boundary: Option<&'static str>,
+        placement_after: bool,
+        clear_after: bool,
+        split: bool,
+    }
+
+    fn view(s: &Spec, _: &mut Cx<Spec>) -> El {
+        let k = Kit::neutral(true);
+        let opts = ["Alpha", "Beta", "Gamma"];
+        let mut sel = Select::new("pick", &opts).current(Some("Alpha")).open(true);
+        if !s.placement_after {
+            sel = sel.placement(Placement::BottomStart);
+        }
+        if let Some(b) = s.boundary {
+            sel = sel.boundary(b);
+        }
+        if s.placement_after {
+            sel = sel.placement(Placement::BottomStart);
+        }
+        if s.clear_after {
+            sel = sel.boundary("");
+        }
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = Select::new("pick", &opts)
+                .current(Some("Alpha"))
+                .open(true)
+                .build_trigger(&k);
+            sel.build_overlay(&k, &mut layer);
+            t
+        } else {
+            sel.build(&k, &mut layer)
+        };
+        let pane = col().key("pane").w_full().h(180.0).pt(120.0).pl(20.0).child(trigger);
+        root(col().w_full().h_full().child(pane), layer)
+    }
+
+    let rect_of = |spec: Spec| find_el(&settled(spec, view, (360.0, 340.0)), "pick-content").rect;
+    let base = Spec { boundary: None, placement_after: false, clear_after: false, split: false };
+
+    let unbounded = rect_of(base);
+    assert!(unbounded[1] + unbounded[3] > 180.5, "unbounded listbox should extend past 180pt pane: {unbounded:?}");
+
+    let bounded = rect_of(Spec { boundary: Some("pane"), ..base });
+    assert!(bounded[1] >= -0.5, "bounded listbox top stays inside pane: {bounded:?}");
+    assert!(bounded[1] + bounded[3] <= 180.5, "bounded listbox bottom stays inside pane: {bounded:?}");
+    assert!(bounded[1] < 120.0, "bounded listbox flips above trigger inside pane: {bounded:?}");
+
+    let after_placement = rect_of(Spec { boundary: Some("pane"), placement_after: true, ..base });
+    assert_eq!(after_placement, bounded, ".placement() must preserve .boundary()");
+
+    let split_bounded = rect_of(Spec { boundary: Some("pane"), split: true, ..base });
+    assert_eq!(split_bounded, bounded, "split build_overlay must apply the same boundary as build");
+
+    let cleared = rect_of(Spec { boundary: Some("pane"), clear_after: true, ..base });
+    assert_eq!(cleared, unbounded, "empty boundary restores full-window clamping");
+
+    let missing = rect_of(Spec { boundary: Some("no-such-pane"), ..base });
+    assert_eq!(missing, unbounded, "unmounted boundary key falls back to full window");
+}
+
+#[test]
+fn select_max_height_overrides_default_and_sanitizes_invalid_values() {
+    #[derive(Clone, Copy)]
+    struct Spec {
+        first: Option<f32>,
+        second: Option<f32>,
+        split: bool,
+    }
+
+    fn view(s: &Spec, _: &mut Cx<Spec>) -> El {
+        let k = Kit::neutral(true);
+        let opts: Vec<String> = (0..16).map(|i| format!("Option {i:02}")).collect();
+        let mut sel = Select::new("tall", &opts).current(Some("Option 00")).open(true);
+        if let Some(h) = s.first {
+            sel = sel.max_height(h);
+        }
+        if let Some(h) = s.second {
+            sel = sel.max_height(h);
+        }
+        let mut layer = Vec::new();
+        let trigger = if s.split {
+            let t = Select::new("tall", &opts)
+                .current(Some("Option 00"))
+                .open(true)
+                .build_trigger(&k);
+            sel.build_overlay(&k, &mut layer);
+            t
+        } else {
+            sel.build(&k, &mut layer)
+        };
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let height_of = |spec: Spec| {
+        let rect = find_el(&settled(spec, view, (400.0, 600.0)), "tall-content").rect;
+        assert!(rect.iter().all(|v| v.is_finite()), "listbox rect must stay finite: {rect:?}");
+        rect[3]
+    };
+
+    let default_h = listbox_max_height(28.0);
+    let unset = height_of(Spec { first: None, second: None, split: false });
+    assert!((unset - default_h).abs() < 0.5, "default listbox height should be {default_h}, got {unset}");
+
+    let taller = height_of(Spec { first: Some(340.0), second: None, split: false });
+    assert!((taller - 340.0).abs() < 0.5, "max_height(340) should grow listbox to ~340pt, got {taller}");
+    assert!(taller > unset + 100.0);
+
+    let taller_split = height_of(Spec { first: Some(340.0), second: None, split: true });
+    assert!((taller_split - taller).abs() < 0.5, "split build_overlay honours max_height: {taller_split}");
+
+    let shorter = height_of(Spec { first: Some(110.0), second: None, split: false });
+    assert!((shorter - 110.0).abs() < 0.5, "max_height(110) should cap listbox at ~110pt, got {shorter}");
+
+    let overridden = height_of(Spec { first: Some(340.0), second: Some(130.0), split: false });
+    assert!((overridden - 130.0).abs() < 0.5, "last valid max_height wins: {overridden}");
+
+    for bad in [0.0, -0.0, -24.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let fallback = height_of(Spec { first: Some(340.0), second: Some(bad), split: false });
+        assert!(
+            (fallback - default_h).abs() < 0.5,
+            "invalid max_height({bad:?}) must clear override and fall back to {default_h}, got {fallback}",
+        );
+    }
+}
+
+#[test]
+fn select_help_attaches_tooltip_to_trigger_and_ignores_blank_values() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+        let body = col()
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(Select::new("plain", &["A", "B"]).current(Some("A")).build(&k, &mut layer))
+            .child(
+                Select::new("inline-tip", &["A", "B"])
+                    .label("Model")
+                    .current(Some("A"))
+                    .help("Choose the active model")
+                    .build(&k, &mut layer),
+            )
+            .child(
+                Select::new("field-tip", &["A", "B"])
+                    .appearance(SelectAppearance::Field)
+                    .current(Some("B"))
+                    .help("Select a theme")
+                    .build(&k, &mut layer),
+            )
+            .child(
+                Select::new("disabled-tip", &["A", "B"])
+                    .disabled(true)
+                    .help("Locked while syncing")
+                    .build(&k, &mut layer),
+            )
+            .child(
+                Select::new("split-tip", &["A", "B"])
+                    .help("Split trigger tip")
+                    .build_trigger(&k),
+            )
+            .child(
+                Select::new("standalone-tip", &["A", "B"])
+                    .help("Standalone trigger tip")
+                    .trigger(&k),
+            )
+            .child(Select::new("empty-tip", &["A"]).help("").build(&k, &mut layer))
+            .child(Select::new("spaces-tip", &["A"]).help("   \t\n").build(&k, &mut layer))
+            .child(
+                Select::new("cleared-tip", &["A"])
+                    .help("Will be cleared")
+                    .help("  ")
+                    .build(&k, &mut layer),
+            );
+        root(body, layer)
+    }
+
+    let rt = settled((), view, (420.0, 420.0));
+
+    assert_eq!(find_el(&rt, "plain-trigger").help, None);
+    assert_eq!(find_el(&rt, "inline-tip-trigger").help.as_deref(), Some("Choose the active model"));
+    assert_eq!(find_el(&rt, "field-tip-trigger").help.as_deref(), Some("Select a theme"));
+    assert_eq!(find_el(&rt, "disabled-tip-trigger").help.as_deref(), Some("Locked while syncing"));
+    assert_eq!(find_el(&rt, "split-tip-trigger").help.as_deref(), Some("Split trigger tip"));
+    assert_eq!(find_el(&rt, "standalone-tip-trigger").help.as_deref(), Some("Standalone trigger tip"));
+    assert_eq!(find_el(&rt, "empty-tip-trigger").help, None);
+    assert_eq!(find_el(&rt, "spaces-tip-trigger").help, None);
+    assert_eq!(find_el(&rt, "cleared-tip-trigger").help, None);
+
+    // Accessible name and value stay intact alongside help.
+    let tree = rt.accessibility_json();
+    let node = find_a11y(&tree, "inline-tip-trigger").expect("inline-tip trigger in a11y");
+    assert_eq!(node["name"], "Model");
+    assert_eq!(node["value"], "A");
+}
+
+#[test]
+fn popup_row_metrics_selected_fill_paints_selected_option_without_clobbering_highlight() {
+    const SEL_FILL: Color = Color { r: 0.15, g: 0.35, b: 0.75, a: 0.25 };
+
+    #[derive(Clone, Copy)]
+    struct App {
+        selected_fill: Option<Color>,
+        highlighted: Option<&'static str>,
+        current: &'static str,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut k = Kit::neutral(true);
+        if let Some(fill) = s.selected_fill {
+            k.metrics.popup_row = Some(PopupRowMetrics {
+                selected_fill: Some(fill),
+                ..PopupRowMetrics::kit(&k)
+            });
+        }
+        let opts = [
+            SelectOption::new("alpha", "Alpha"),
+            SelectOption::new("beta", "Beta"),
+            SelectOption::new("gamma", "Gamma"),
+            SelectOption::new("legacy", "Legacy").disabled(true),
+        ];
+        let mut layer = Vec::new();
+        let trigger = Select::options("pick", &opts)
+            .current(Some(s.current))
+            .highlighted(s.highlighted)
+            .open(true)
+            .build(&k, &mut layer);
+        root(col().w_full().h_full().padding(16.0).child(trigger), layer)
+    }
+
+    let k = Kit::neutral(true);
+    assert_eq!(PopupRowMetrics::kit(&k).selected_fill, None);
+
+    // Text-scale transformation preserves selected_fill.
+    let mut scaled_kit = k.clone();
+    scaled_kit.metrics.popup_row = Some(PopupRowMetrics {
+        selected_fill: Some(SEL_FILL),
+        ..PopupRowMetrics::kit(&scaled_kit)
+    });
+    assert_eq!(scaled_kit.with_text_scale(1.25).popup_row_metrics().selected_fill, Some(SEL_FILL));
+
+    // Default (selected_fill = None): selected row keeps transparent rest fill (100% backward compatible).
+    let rt_default = settled(
+        App { selected_fill: None, highlighted: None, current: "beta" },
+        view,
+        (360.0, 300.0),
+    );
+    let default_beta = find_el(&rt_default, "pick-option-beta");
+    assert_eq!(default_beta.fill, Color::TRANSPARENT);
+    assert_eq!(default_beta.effective_fill, None);
+
+    // With selected_fill = Some(SEL_FILL): selected row paints SEL_FILL while unselected rows stay clear.
+    let mut rt = settled(
+        App { selected_fill: Some(SEL_FILL), highlighted: None, current: "beta" },
+        view,
+        (360.0, 300.0),
+    );
+    let alpha = find_el(&rt, "pick-option-alpha");
+    let beta = find_el(&rt, "pick-option-beta");
+    assert_eq!(alpha.fill, Color::TRANSPARENT);
+    assert_eq!(alpha.effective_fill, None);
+    assert_eq!(beta.fill, SEL_FILL);
+    assert_eq!(beta.effective_fill, Some(SEL_FILL));
+
+    // Hovering the selected row still composites focus_highlight(hover) on top of SEL_FILL.
+    let (bx, by) = (beta.rect[0] + beta.rect[2] * 0.5, beta.rect[1] + beta.rect[3] * 0.5);
+    rt.pointer_move(bx, by);
+    rt.frame(1.0 / 60.0);
+    let beta_hovered = find_el(&rt, "pick-option-beta");
+    assert!(beta_hovered.effective_fill.is_some());
+    assert!(
+        !color_close(beta_hovered.effective_fill, SEL_FILL),
+        "hovering a selected option must composite hover highlight rather than staying flat",
+    );
+
+    // Moving hover to an unselected option highlights that option while selected option keeps SEL_FILL.
+    let (ax, ay) = (alpha.rect[0] + alpha.rect[2] * 0.5, alpha.rect[1] + alpha.rect[3] * 0.5);
+    rt.pointer_move(ax, ay);
+    rt.frame(1.0 / 60.0);
+    assert!(color_close(find_el(&rt, "pick-option-alpha").effective_fill, k.c.hover));
+    assert!(color_close(find_el(&rt, "pick-option-beta").effective_fill, SEL_FILL));
+
+    // Keyboard Down onto selected option highlights it on top of SEL_FILL; moving away restores SEL_FILL.
+    press_key(&mut rt, Key::Down);
+    let beta_kbd = find_el(&rt, "pick-option-beta");
+    assert!(beta_kbd.focused && beta_kbd.focus_visible);
+    assert!(beta_kbd.effective_fill.is_some() && !color_close(beta_kbd.effective_fill, SEL_FILL));
+    press_key(&mut rt, Key::Down);
+    assert!(color_close(find_el(&rt, "pick-option-gamma").effective_fill, k.c.hover));
+    assert!(color_close(find_el(&rt, "pick-option-beta").effective_fill, SEL_FILL));
+
+    // Explicit highlighted() on the selected option is never clobbered by selected_fill.
+    let rt_hl = settled(
+        App { selected_fill: Some(SEL_FILL), highlighted: Some("beta"), current: "beta" },
+        view,
+        (360.0, 300.0),
+    );
+    let beta_hl = find_el(&rt_hl, "pick-option-beta");
+    assert_eq!(beta_hl.fill, k.c.hover);
+    assert_eq!(beta_hl.effective_fill, Some(k.c.hover));
+
+    // Disabled selected option keeps selected_fill and 0.5 layer opacity.
+    let rt_dis = settled(
+        App { selected_fill: Some(SEL_FILL), highlighted: None, current: "legacy" },
+        view,
+        (360.0, 300.0),
+    );
+    let legacy = find_el(&rt_dis, "pick-option-legacy");
+    assert_eq!(legacy.fill, SEL_FILL);
+    assert!((legacy.layer_opacity - 0.5).abs() < 0.01);
+}
