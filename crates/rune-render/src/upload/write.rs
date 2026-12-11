@@ -765,5 +765,8 @@ impl Renderer {
         atlas.resend_rows();
         atlas.invalidate_outlines();
         self.layers.on_upload_loss();
+        if let Some(blur) = &mut self.backdrop_blur {
+            blur.white_uploaded = false;
+        }
     }
 }

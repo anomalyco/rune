@@ -501,6 +501,14 @@ impl Renderer {
     }
 }
 
+/// Whether `RUNE_GPU_LOG` diagnostic stderr output is enabled (any value other than `"0"`).
+/// Cached once in a `OnceLock` so disabled runs pay zero overhead on the hot path.
+#[inline]
+pub(crate) fn gpu_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| rune_core::env::var_os("RUNE_GPU_LOG").is_some_and(|v| v != "0"))
+}
+
 /// Out-of-line panic for [`Renderer::new`] and [`Renderer::new_classic`], so the formatting
 /// machinery stays off both constructors.
 #[cold]

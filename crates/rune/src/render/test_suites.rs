@@ -263,6 +263,16 @@ mod pass_suite {
         #[path = "blit_tests.rs"]
         mod tests;
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[path = "."]
+    mod split_mod {
+        use crate::render::*;
+        use rune_render::pass::blit::{BackdropCopyMode, BackdropCopyPath};
+        use rune_render::pass::*;
+        #[path = "split_tests.rs"]
+        mod tests;
+    }
 }
 
 #[path = "pipelines"]
