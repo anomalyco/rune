@@ -69,6 +69,7 @@ impl RuntimeCore {
                         .is_some_and(|g| g.h <= 1e-4 && g.target > 0.0)
             });
             let mut paced_unrevealed_above = false;
+            let mut held_row_above = false;
             for (k, id) in stack.order.iter().enumerate() {
                 let is_closing = stack.closing.contains_key(id);
                 let has_waiting_successor = last_waiting_zero.is_some_and(|last| last > k);
@@ -91,11 +92,16 @@ impl RuntimeCore {
                 // A newly mounted row starting from zero height waits behind any superseded
                 // streaming row above it that is still revealing its lower lines, keeping one
                 // causal top-to-bottom reveal front instead of opening below half-clipped text.
-                let hold_behind_paced = !in_run
-                    && !is_closing
+                // Any row below that held row also holds downward retargets (such as a live tail
+                // shrinking its bottom rhythm for the incoming row) until the held row releases,
+                // preventing the stack from contracting and reversing scroll ahead of the opening.
+                let held_zero = !is_closing
                     && paced_unrevealed_above
                     && h0 <= 1e-4
                     && g.target > 0.0;
+                let hold_behind_paced = !in_run
+                    && !is_closing
+                    && (held_zero || (held_row_above && g.target < h0 - 1e-4));
                 // A row above the tail (the last row) carries it.
                 let carrying = k + 2 == n_rows;
                 let superseded = !g.streaming && has_waiting_successor;
@@ -163,6 +169,9 @@ impl RuntimeCore {
                         .push(Action::GrowthSettled(self.tree.nodes[ri].path.to_string()));
                 }
                 g.was_moving = now_moving;
+                if held_zero {
+                    held_row_above = true;
+                }
                 if !is_closing && !g.streaming && g.paced() && g.h + 1.0 < g.target {
                     paced_unrevealed_above = true;
                 }

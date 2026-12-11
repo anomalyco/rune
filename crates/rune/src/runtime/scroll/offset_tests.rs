@@ -576,3 +576,87 @@ fn scroll_to_glide_composes_hand_and_no_pre_jump_and_preserves_sizes() {
         "hand(true) reports ScrollSource::Direct on timed glide frames: {sources:?}",
     );
 }
+
+#[test]
+fn collapse_tail_end_ignores_growing_stack_climbing_from_below() {
+    let mut st = ScrollState::default();
+    // Climbing from below into `(laid, laid + 0.5]`: never clamp regardless of `stack_growing`.
+    st.offset = 817.78;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), None);
+    assert_eq!(st.collapse_tail_end(Some(818.0), true), None);
+
+    // Standing at `end` while the stack still has growing rows: never clamp.
+    st.offset = 818.0;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), true), None);
+
+    // Standing at `end` while a purely shrinking stack collapses its last 0.5 pt tail: hold `end`.
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), Some(818.0));
+
+    // Already-pinned shrinking from above (`offset > end`): follow `max` smoothly without snapping.
+    st.offset = 818.4;
+    st.max = 818.28;
+    assert_eq!(st.collapse_tail_end(Some(818.0), false), None);
+
+    // End-to-end: a faster-opening fold row mounts while a slower tail shrinks, pushing presented
+    // `max` up from below across `laid = 818.0` into `(818.0, 818.5]`. A pinned `stick_bottom`
+    // viewport must keep `offset == max` on every frame with zero 1-frame clamp blip.
+    #[derive(Default)]
+    struct CrossState {
+        mounted: bool,
+    }
+    fn view(s: &CrossState, _: &mut Cx<CrossState>) -> El {
+        let mut rows = col()
+            .key("rows")
+            .w_full()
+            .growth(crate::el::GrowthSpec::default())
+            .child(el().key("base").w_full().h(945.0));
+        if s.mounted {
+            rows = rows.child(
+                el().key("tool")
+                    .w_full()
+                    .h(54.0)
+                    .fold_glide(Spring::new(0.20, 0.0)),
+            );
+        }
+        rows = rows.child(
+            el().key("tail")
+                .w_full()
+                .h(if s.mounted { 39.0 } else { 57.0 })
+                .fold_glide(Spring::new(0.34, 0.0)),
+        );
+        col().size(240.0, 220.0).child(
+            col()
+                .key("scroll")
+                .size(240.0, 220.0)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(rows),
+        )
+    }
+
+    let mut rt = Runtime::new(CrossState::default(), view, (240.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_eq!(scroll_state(&rt, "scroll").max, 782.0);
+    assert_eq!(scroll_state(&rt, "scroll").offset, 782.0);
+
+    rt.update(|s, tx| {
+        s.mounted = true;
+        tx.grow_visible_tail("rows");
+    });
+    let mut crossed_window = false;
+    for f in 0..240 {
+        rt.frame(1.0 / 160.0);
+        let st = scroll_state(&rt, "scroll");
+        if st.max > 818.0 && st.max <= 818.5 {
+            crossed_window = true;
+        }
+        assert!(
+            (st.offset - st.max).abs() <= 1e-6,
+            "frame {f}: pinned offset {} lagged max {} across laid=818.0",
+            st.offset,
+            st.max,
+        );
+    }
+    assert!(crossed_window, "faster opening row + slower shrinking tail must cross (818.0, 818.5]");
+}

@@ -333,7 +333,10 @@ impl RuntimeCore {
             .reduce(f64::max)?;
         let short = f64::from(n.target[3]) - content_bottom;
         // Stuck on a shrinking stack's end: the rows' last fraction collapses under it (see `step_scroll`).
-        let end = st.collapse_tail_end(st.laid()).unwrap_or(f64::INFINITY);
+        let stack_growing = st.laid().is_some() && self.viewport_growing(i);
+        let end = st
+            .collapse_tail_end(st.laid(), stack_growing)
+            .unwrap_or(f64::INFINITY);
         if st.held && (short <= 0.5 || lag - short >= -0.5) {
             Some(self.scroll_overflow(i).min(end) + lag)
         } else if st.max > 0.0 {

@@ -631,3 +631,93 @@ fn live_tail_poll_mounted_virtual_row_keeps_entrance_transition_and_smoothstep_f
     let settled_op = run.rt.scene.presented(cmd_id).expect("cmd presented").opacity;
     assert!((settled_op - 1.0).abs() < 1e-3, "entrance settles cleanly to full opacity, got {settled_op}");
 }
+
+/// An exiting element with `El::ride_bottom` (whether exiting directly or nested inside an exiting
+/// container) stays frozen at its unmounted position while its ancestor growth row shrinks, rather
+/// than receiving a positive `row_dy` push from the row's new shorter layout height.
+#[test]
+fn exiting_ride_bottom_elements_do_not_receive_growth_row_offset_push() {
+    fn view(live: &bool, _: &mut Cx<bool>) -> El {
+        let lane = col()
+            .key("tail")
+            .w_full()
+            .h(if *live { 39.0 } else { 31.0 })
+            .pt(if *live { 10.0 } else { 6.0 })
+            .child_exit(Transition::opacity())
+            .children(live.then(|| {
+                el().key("status")
+                    .w(40.0)
+                    .h(10.0)
+                    .fill(Color::WHITE)
+                    .ride_bottom(f32::MAX)
+            }))
+            .children(live.then(|| {
+                col().key("wrapper").w(40.0).h(10.0).child(
+                    el().key("nested-status")
+                        .w(40.0)
+                        .h(10.0)
+                        .fill(Color::WHITE)
+                        .ride_bottom(7.0),
+                )
+            }));
+        let rows = col()
+            .key("rows")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("earlier").w_full().h(320.0))
+            .child(lane);
+        col().w_full().h_full().child(
+            col()
+                .key("viewport")
+                .w_full()
+                .h_full()
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(rows),
+        )
+    }
+
+    let mut rt = Runtime::new(true, view, (300.0, 220.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt.update(|live, tx| {
+        *live = false;
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let at = |rt: &Runtime<bool>, key: &str| {
+        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key))
+    };
+    let tail_id = rt.tree.nodes[at(&rt, "tail").expect("tail mounted")].id;
+    let tail_h = rt.motion.grows[&tail_id].h;
+    assert!(
+        tail_h > 31.5 && tail_h < 39.0,
+        "tail row must be mid-shrink above new 31 pt layout, got {tail_h}"
+    );
+
+    let mut saw_exiting = false;
+    let mut saw_nested_exiting = false;
+    for step in 0..8 {
+        if let Some(si) = at(&rt, "status") {
+            let sid = rt.tree.nodes[si].id;
+            assert!(rt.is_exiting(sid), "step {step}: status must be exiting");
+            saw_exiting = true;
+            assert!(
+                rt.paint.row_dy[si].abs() <= 1e-4,
+                "step {step}: exiting status must not get ride_bottom push, got row_dy={}",
+                rt.paint.row_dy[si],
+            );
+        }
+        if let Some(ni) = at(&rt, "nested-status") {
+            assert!(rt.core().subtree_exiting(ni), "step {step}: nested-status must be subtree_exiting");
+            saw_nested_exiting = true;
+            assert!(
+                rt.paint.row_dy[ni].abs() <= 1e-4,
+                "step {step}: nested exiting status must not get ride_bottom push, got row_dy={}",
+                rt.paint.row_dy[ni],
+            );
+        }
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(saw_exiting && saw_nested_exiting, "must observe both direct and nested exiting status frames");
+}

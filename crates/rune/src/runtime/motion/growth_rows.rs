@@ -198,10 +198,12 @@ impl RuntimeCore {
             if let Some(&h) = header.filter(|&&h| h > ri && h < k) { self.paint.row_dy[h] += lift; }
         }
         // `El::ride_bottom`: an element rides its growth row's presented bottom, never above
-        // `min_top` (unless its layout already puts it there). Rows at their layout move nothing.
+        // `min_top` (unless its layout already puts it there). Rows at their layout move nothing,
+        // and exiting elements stay frozen at their unmounted position.
         if any_row_unsettled {
             for i in 0..n_nodes {
                 let Some(min_top) = self.tree.nodes[i].cold.get().and_then(|c| c.ride_bottom) else { continue };
+                if self.subtree_exiting(i) { continue; }
                 let mut cur = self.tree.nodes[i].parent();
                 while let Some(anc) = cur {
                     if self.tree.nodes[anc].scroll.is_some() { break; }

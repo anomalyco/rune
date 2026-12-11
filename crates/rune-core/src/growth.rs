@@ -617,13 +617,13 @@ impl GrowTrack {
         // by `(1 + b) × rem`: scale the landing threshold by `1 + |b|` so the final frame never
         // lurches visible rows on screen when `restore` hands `lift` off to the pinned scroll.
         // When `aim == target` (the entire glide fits on screen), wait until `SETTLE` rather than
-        // snapping the final 0.5 pt (1 px at 2×) early.
+        // snapping the final 0.5–1.0 pt early.
         let stage_eps = match (self.stage, self.lift) {
             (Stage::RideTo(_), Lift::Easing { b, .. }) => {
                 let base = if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 0.5 };
                 (base / (1.0 + b.abs())).max(1.0 / 128.0)
             }
-            _ => 1.0,
+            _ => if (self.target - aim).abs() <= 1e-4 { SETTLE } else { 1.0 },
         };
         if self.stage.is_set() && rem.abs() < stage_eps {
             // The glide carried the row to the window's edge: the rest lands at once, out of view,
