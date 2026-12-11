@@ -130,31 +130,50 @@ impl RuntimeCore {
         claimed
     }
 
-    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the current
-    /// held mouse press, or empty candidates if the press cannot be claimed.
-    fn discover_mouse_claim_candidates(&self) -> ClaimCandidates {
-        let Some(held) = self.pointer.press.held() else { return ClaimCandidates::default() };
+    /// Validates the currently held mouse press target for ancestor claiming, returning its live
+    /// node index and optional axis restriction (`Some(!child_axis)` when the target has its own
+    /// `on_drag` and declared `child_axis` via [`El::claims_drag_axis`], or `None` when any axis
+    /// may claim). Returns `None` if the held press cannot be claimed under a mouse.
+    fn mouse_claim_target(&self) -> Option<(usize, Option<bool>)> {
+        let held = self.pointer.press.held()?;
         if held.touch
             || held.button != crate::PointerButton::Primary
             || held.modified_press.is_some()
-            || held.drag_handler.is_some()
             || held.drag_out.is_some()
             || held.hit == capture::Hit::Cancelled
             || self.edit.input_click.captured()
             || self.edit.selectable.phase.drag_active()
         {
-            return ClaimCandidates::default();
+            return None;
         }
-        let Some(i) = self.live_index(&held.path) else { return ClaimCandidates::default() };
+        let i = self.live_index(&held.path)?;
         let n = &self.tree.nodes[i];
-        if n.handlers.on_drag.is_some()
-            || self.drags_out(n)
+        if self.drags_out(n)
             || n.handlers.app_drag.is_some()
             || self.is_selectable(i)
             || self.textbox_input(i).is_some()
         {
-            return ClaimCandidates::default();
+            return None;
         }
+        let only_axis = if held.drag_handler.is_some() || n.handlers.on_drag.is_some() {
+            Some(!n.handlers.claims_drag_axis?)
+        } else {
+            None
+        };
+        Some((i, only_axis))
+    }
+
+    /// Resolves the innermost eligible horizontal and vertical claiming ancestors of the current
+    /// held mouse press, or empty candidates if the press cannot be claimed.
+    ///
+    /// A descendant with its own `on_drag` keeps its press unless it declares an axis via
+    /// [`El::claims_drag_axis`], in which case only orthogonal claiming ancestors (`!axis`) may
+    /// compete and claim the press.
+    fn discover_mouse_claim_candidates(&self) -> ClaimCandidates {
+        let Some((i, only_axis)) = self.mouse_claim_target() else {
+            return ClaimCandidates::default();
+        };
+        let n = &self.tree.nodes[i];
         let mut candidates = ClaimCandidates::default();
         let mut p = n.parent();
         while let Some(a) = p {
@@ -163,6 +182,7 @@ impl RuntimeCore {
                 && self.allowed(a)
                 && self.drags_with(a, crate::PointerButton::Primary)
                 && let Some(axis) = self.tree.nodes[a].handlers.claims_drag_axis
+                && only_axis.is_none_or(|want| want == axis)
             {
                 let slot = if axis { &mut candidates.horizontal } else { &mut candidates.vertical };
                 if slot.is_none() {
@@ -172,7 +192,7 @@ impl RuntimeCore {
                         .unwrap_or(crate::drag_out::DRAG_THRESHOLD);
                     *slot = Some(ClaimAxis { node: self.tree.nodes[a].id, threshold });
                 }
-                if candidates.horizontal.is_some() && candidates.vertical.is_some() {
+                if only_axis.is_some() || (candidates.horizontal.is_some() && candidates.vertical.is_some()) {
                     break;
                 }
             }
@@ -254,7 +274,8 @@ impl RuntimeCore {
     }
 
     /// Queues one cancelled `Phase::Up` for an active descendant `on_drag` without dropping the
-    /// held press, used when an orthogonal `touch_drag_axis` child yields to a claiming ancestor.
+    /// held press, used when an orthogonal `touch_drag_axis` or `claims_drag_axis` child yields to
+    /// a claiming ancestor.
     fn queue_cancelled_held_drag(&mut self) {
         let Some(held) = self.pointer.press.held() else { return };
         let Some(fallback) = held.drag_handler.clone() else { return };
@@ -269,7 +290,8 @@ impl RuntimeCore {
             _ => [prev_drag.start_x + dx, prev_drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);
-        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, time, ..prev_drag };
+        let telemetry = self.pointer.drag_telemetry(prev_drag.telemetry);
+        let d = Drag { phase: Phase::Up, x: lx, y: ly, dx, dy, cancelled: true, escaped: false, window: [x, y], screen, velocity: [0.0; 2], time, telemetry, ..prev_drag };
         self.stop_drag_edge_scroll();
         self.pointer.push_drag_gone(path.clone(), handler);
         self.frame.queue.push_press(Action::Drag(path, d, button), activation);
@@ -309,6 +331,15 @@ impl RuntimeCore {
             .held()
             .map(|h| (h.at, h.touch, h.activation, h.drag.press_mods, h.drag.time))
         {
+            if !touch {
+                let Some((ci, only_axis)) = self.mouse_claim_target() else { return false };
+                if only_axis.is_some_and(|want| want != horizontal)
+                    || ci == ai
+                    || !self.node_holds(ai, ci)
+                {
+                    return false;
+                }
+            }
             if self.pointer.app_drag.is_pending() {
                 self.cancel_app_drag_with(false);
             }
@@ -320,6 +351,7 @@ impl RuntimeCore {
             held.drag = down;
             held.hit = capture::Hit::down(false);
             held.moved = true;
+            held.click_slop = None;
             held.drag_out = None;
             held.link = None;
             held.pressed_on_down = false;
@@ -356,3 +388,7 @@ impl RuntimeCore {
 #[cfg(test)]
 #[path = "claims_drag_axis_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "claims_drag_axis_handoff_tests.rs"]
+mod handoff_tests;
