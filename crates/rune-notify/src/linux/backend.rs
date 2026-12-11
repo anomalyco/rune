@@ -226,34 +226,42 @@ pub(super) async fn handle_remove_group(active: &mut ActiveBackend, group: Strin
     match active {
         ActiveBackend::None => return,
         ActiveBackend::Portal { proxy, shown, .. } => {
-            for id in shown.remove_group(&group) {
-                if let Some(Err(err)) = timeout(
+            for id in shown.group_ids(&group) {
+                match timeout(
                     RPC_TIMEOUT,
                     proxy.call::<_, _, ()>("RemoveNotification", &(id.as_str(),)),
                 )
                 .await
                 {
-                    let kind = classify_zbus_error(&err);
-                    if kind != DbusErrorKind::Other {
-                        rpc_err = Some(kind);
-                        break;
+                    Some(Ok(())) => shown.remove(&id),
+                    Some(Err(err)) => {
+                        let kind = classify_zbus_error(&err);
+                        if kind != DbusErrorKind::Other {
+                            rpc_err = Some(kind);
+                            break;
+                        }
                     }
+                    None => {}
                 }
             }
         }
         ActiveBackend::Fdo { proxy, shown, .. } => {
-            for server in shown.remove_group(&group) {
-                if let Some(Err(err)) = timeout(
+            for (id, server) in shown.group_members(&group) {
+                match timeout(
                     RPC_TIMEOUT,
                     proxy.call::<_, _, ()>("CloseNotification", &(server,)),
                 )
                 .await
                 {
-                    let kind = classify_zbus_error(&err);
-                    if kind != DbusErrorKind::Other {
-                        rpc_err = Some(kind);
-                        break;
+                    Some(Ok(())) => shown.remove_entry(&id, server),
+                    Some(Err(err)) => {
+                        let kind = classify_zbus_error(&err);
+                        if kind != DbusErrorKind::Other {
+                            rpc_err = Some(kind);
+                            break;
+                        }
                     }
+                    None => {}
                 }
             }
         }

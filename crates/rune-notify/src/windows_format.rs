@@ -11,8 +11,14 @@ use super::{Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Noti
 
 /// Default Windows toast group for notifications without an explicit [`Notification::group`].
 pub(crate) const DEFAULT_GROUP: &str = "rune";
+/// Namespace prefix for caller-supplied Windows toast groups so user groups (including `"rune"`)
+/// never collide with [`DEFAULT_GROUP`].
+pub(crate) const USER_GROUP_PREFIX: &str = "g:";
 /// Windows caps both `ToastNotification.Tag` and `ToastNotification.Group` at 64 characters.
 pub(crate) const TOAST_KEY_MAX: usize = 64;
+/// Maximum unhashed character length for a caller-supplied group key once prefixed with
+/// [`USER_GROUP_PREFIX`].
+const USER_GROUP_MAX: usize = TOAST_KEY_MAX - USER_GROUP_PREFIX.len();
 /// The host of a protocol-activated notification link.
 pub(crate) const LINK_HOST: &str = "notification";
 /// The user-info key a button's arguments carry the notification's id under.
@@ -205,41 +211,53 @@ pub(crate) fn escape_xml(s: &str) -> String {
     out
 }
 
-/// Deterministic Windows toast tag or group key: returns `raw` verbatim when it is at most
-/// [`TOAST_KEY_MAX`] characters, otherwise returns a 16-character 64-bit FNV-1a hex digest so keys
-/// stay valid across process restarts.
+fn hash_toast_key(raw: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h);
+    format!("{:016x}", h.finish())
+}
+
+/// Deterministic Windows toast tag key: returns `raw` verbatim when it is at most
+/// [`TOAST_KEY_MAX`] characters, otherwise returns a 16-character hex digest matching the
+/// pre-existing `DefaultHasher` encoding so upgrades can still cancel previously delivered
+/// >64-character toasts by original id.
 pub(crate) fn toast_key(raw: &str) -> String {
+    // At most `TOAST_KEY_MAX` bytes is at most `TOAST_KEY_MAX` chars; past that, stop counting at
+    // the first char beyond the limit instead of walking the whole id.
     if raw.len() <= TOAST_KEY_MAX || raw.chars().nth(TOAST_KEY_MAX).is_none() {
         return raw.to_owned();
     }
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    let mut hash = OFFSET;
-    for &b in raw.as_bytes() {
-        hash ^= u64::from(b);
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("{hash:016x}")
+    hash_toast_key(raw)
 }
 
-/// Maps an optional [`Notification::group`] to the Windows `ToastNotification.Group` string
-/// (falling back to [`DEFAULT_GROUP`] when unset or empty).
+/// Maps an optional [`Notification::group`] to the Windows `ToastNotification.Group` string:
+/// ungrouped notifications use [`DEFAULT_GROUP`] (`"rune"`), while non-empty user groups are
+/// namespaced with [`USER_GROUP_PREFIX`] (`"g:"`) so a caller group named `"rune"` never
+/// collides with ungrouped notifications.
 pub(crate) fn toast_group(group: Option<&str>) -> String {
     match group.filter(|g| !g.is_empty()) {
-        Some(g) => toast_key(g),
+        Some(g) => {
+            if g.len() <= USER_GROUP_MAX || g.chars().nth(USER_GROUP_MAX).is_none() {
+                [USER_GROUP_PREFIX, g].concat()
+            } else {
+                format!("{USER_GROUP_PREFIX}{}", hash_toast_key(g))
+            }
+        }
         None => DEFAULT_GROUP.to_owned(),
     }
 }
 
 /// Maps a Windows `ToastNotification.Group` string read from `ToastNotificationHistory` back to
-/// an optional group key (treating empty and [`DEFAULT_GROUP`] as ungrouped).
+/// an optional group key, treating empty strings and [`DEFAULT_GROUP`] as ungrouped and
+/// stripping [`USER_GROUP_PREFIX`] from namespaced user groups.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 pub(crate) fn group_from_toast(raw: &str) -> Option<String> {
     if raw.is_empty() || raw == DEFAULT_GROUP {
-        None
-    } else {
-        Some(raw.to_owned())
+        return None;
     }
+    let name = raw.strip_prefix(USER_GROUP_PREFIX).unwrap_or(raw);
+    (!name.is_empty()).then(|| name.to_owned())
 }
 
 /// Maps [`Urgency`] to the Windows Toast XML `<toast scenario="...">` attribute value, or `None`
@@ -304,19 +322,19 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
     let mut scratch = String::new();
     out.push_str("<toast ");
     if let Some(scenario) = toast_scenario(n.urgency) {
-        write!(out, "scenario="{scenario}" ").ok();
+        write!(out, "scenario=\"{scenario}\" ").ok();
     }
     match scheme {
         Some(scheme) => {
             write_protocol_link(&mut scratch, scheme, n);
-            write!(out, "activationType="protocol" launch="{}"", XmlEscaped(&scratch)).ok();
+            write!(out, "activationType=\"protocol\" launch=\"{}\"", XmlEscaped(&scratch)).ok();
         }
         None => {
             encode_args_into(&mut scratch, &n.info, &[]);
-            write!(out, "launch="{}"", XmlEscaped(&scratch)).ok();
+            write!(out, "launch=\"{}\"", XmlEscaped(&scratch)).ok();
         }
     }
-    write!(out, "><visual><binding template="ToastGeneric"><text>{}</text>", XmlEscaped(&n.title)).ok();
+    write!(out, "><visual><binding template=\"ToastGeneric\"><text>{}</text>", XmlEscaped(&n.title)).ok();
     if !n.body.is_empty() {
         write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
     }
@@ -329,7 +347,7 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
             if let Action::Reply { id, placeholder, .. } = a {
                 write!(
                     out,
-                    "<input id="{}" type="text" placeHolderContent="{}"/>",
+                    "<input id=\"{}\" type=\"text\" placeHolderContent=\"{}\"/>",
                     XmlEscaped(id),
                     XmlEscaped(placeholder),
                 )
@@ -343,7 +361,7 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
                     encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
                     write!(
                         out,
-                        "<action content="{}" arguments="{}" activationType="{activation}"/>",
+                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\"/>",
                         XmlEscaped(label),
                         XmlEscaped(&scratch),
                     )
@@ -354,7 +372,7 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
                     encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
                     write!(
                         out,
-                        "<action content="{}" arguments="{}" activationType="{activation}" hint-inputId="{}"/>",
+                        "<action content=\"{}\" arguments=\"{}\" activationType=\"{activation}\" hint-inputId=\"{}\"/>",
                         XmlEscaped(label),
                         XmlEscaped(&scratch),
                         XmlEscaped(id),
@@ -366,7 +384,7 @@ pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activ
         out.push_str("</actions>");
     }
     if toast_is_silent(n.sound, n.urgency) {
-        out.push_str("<audio silent="true"/>");
+        out.push_str("<audio silent=\"true\"/>");
     }
     out.push_str("</toast>");
     out

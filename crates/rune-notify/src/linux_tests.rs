@@ -555,7 +555,7 @@ fn fdo_urgency_and_portal_priority_and_category_map_cleanly() {
 }
 
 #[test]
-fn fdo_and_portal_shown_list_delivered_and_remove_by_group() {
+fn fdo_and_portal_shown_list_delivered_and_confirm_group_removals() {
     let mut fdo = FdoShown::with_cap(8);
     fdo.record_with_meta("n-1".into(), 10, Some("g-1".into()), "One".into(), Vec::new());
     fdo.record_with_meta("n-2".into(), 20, Some("g-1".into()), "Two".into(), Vec::new());
@@ -568,18 +568,42 @@ fn fdo_and_portal_shown_list_delivered_and_remove_by_group() {
             DeliveredNotification { id: "n-3".into(), group: None, title: "Three".into() },
         ]
     );
-    assert_eq!(fdo.remove_group("g-1"), vec![10, 20]);
+
+    // Listing group members must not drop entries before D-Bus confirms CloseNotification.
+    let members = fdo.group_members("g-1");
+    assert_eq!(members, vec![("n-1".to_owned(), 10), ("n-2".to_owned(), 20)]);
+    assert_eq!(fdo.len(), 3);
+
+    // Confirm only the first member; the failed/unconfirmed second member stays tracked.
+    fdo.remove_entry("n-1", 10);
+    fdo.remove_entry("n-2", 999);
+    assert_eq!(fdo.len(), 2);
+    assert_eq!(fdo.group_members("g-1"), vec![("n-2".to_owned(), 20)]);
+    assert_eq!(
+        fdo.delivered(),
+        vec![
+            DeliveredNotification { id: "n-2".into(), group: Some("g-1".into()), title: "Two".into() },
+            DeliveredNotification { id: "n-3".into(), group: None, title: "Three".into() },
+        ]
+    );
+    fdo.remove_entry("n-2", 20);
     assert_eq!(fdo.len(), 1);
     assert_eq!(fdo.delivered()[0].id, "n-3");
 
     let mut portal = PortalShown::with_cap(8);
     portal.record_with_meta("p-1".into(), Some("g-a".into()), "Alpha".into(), Vec::new());
-    portal.record_with_meta("p-2".into(), Some("g-b".into()), "Beta".into(), Vec::new());
-    assert_eq!(portal.delivered().len(), 2);
-    assert_eq!(portal.remove_group("g-a"), vec!["p-1".to_owned()]);
+    portal.record_with_meta("p-2".into(), Some("g-a".into()), "Alpha Two".into(), Vec::new());
+    portal.record_with_meta("p-3".into(), Some("g-b".into()), "Beta".into(), Vec::new());
+    assert_eq!(portal.group_ids("g-a"), vec!["p-1".to_owned(), "p-2".to_owned()]);
+    assert_eq!(portal.delivered().len(), 3);
+
+    // Confirm only p-1; unconfirmed p-2 remains tracked for retry.
+    portal.remove("p-1");
+    assert_eq!(portal.group_ids("g-a"), vec!["p-2".to_owned()]);
+    portal.remove("p-2");
     assert_eq!(
         portal.delivered(),
-        vec![DeliveredNotification { id: "p-2".into(), group: Some("g-b".into()), title: "Beta".into() }]
+        vec![DeliveredNotification { id: "p-3".into(), group: Some("g-b".into()), title: "Beta".into() }]
     );
 }
 

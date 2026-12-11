@@ -565,20 +565,14 @@ impl PortalShown {
         self.entries.retain(|e| e.id != id);
     }
 
-    /// Removes all tracked notifications belonging to `group`, returning their notification ids.
-    pub(crate) fn remove_group(&mut self, group: &str) -> Vec<String> {
-        let mut ids = Vec::new();
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].group.as_deref() == Some(group) {
-                if let Some(entry) = self.entries.remove(i) {
-                    ids.push(entry.id);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        ids
+    /// Returns the ids of all tracked notifications belonging to `group` without removing them
+    /// (callers remove each id via [`Self::remove`] only after the portal confirms removal).
+    pub(crate) fn group_ids(&self, group: &str) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|e| e.group.as_deref() == Some(group))
+            .map(|e| e.id.clone())
+            .collect()
     }
 
     /// Lists currently tracked active portal notifications.
@@ -673,20 +667,21 @@ impl FdoShown {
         self.entries.remove(pos).map(|e| e.server)
     }
 
-    /// Removes all tracked notifications belonging to `group`, returning their server ids.
-    pub(crate) fn remove_group(&mut self, group: &str) -> Vec<u32> {
-        let mut servers = Vec::new();
-        let mut i = 0;
-        while i < self.entries.len() {
-            if self.entries[i].group.as_deref() == Some(group) {
-                if let Some(entry) = self.entries.remove(i) {
-                    servers.push(entry.server);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        servers
+    /// Returns `(id, server)` pairs for all tracked notifications belonging to `group` without
+    /// removing them (callers remove each entry via [`Self::remove_entry`] only after D-Bus
+    /// `CloseNotification` succeeds).
+    pub(crate) fn group_members(&self, group: &str) -> Vec<(String, u32)> {
+        self.entries
+            .iter()
+            .filter(|e| e.group.as_deref() == Some(group))
+            .map(|e| (e.id.clone(), e.server))
+            .collect()
+    }
+
+    /// Removes the tracked entry matching both `id` and `server` (used after D-Bus
+    /// `CloseNotification` succeeds so failed or unattempted group removals stay tracked).
+    pub(crate) fn remove_entry(&mut self, id: &str, server: u32) {
+        self.entries.retain(|e| !(e.id == id && e.server == server));
     }
 
     /// Lists currently tracked active FDO notifications.
