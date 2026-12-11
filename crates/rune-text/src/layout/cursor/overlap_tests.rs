@@ -185,3 +185,48 @@ fn positioned_text_clamps_overlapping_consecutive_lines_and_preserves_columns() 
     // Column 2 is horizontally disjoint and untouched.
     assert_eq!(boxes[2], [200.0, 10.0, 40.0, 16.0]);
 }
+
+#[test]
+fn positioned_text_clamps_reverse_visual_order_lines_and_preserves_columns() {
+    // Same-column lines supplied in reverse visual order (y=38..54, y=24..40, y=10..26)
+    // followed by a horizontally disjoint column 2 line at y=24..40.
+    let mut text = String::new();
+    let mut rects = Vec::new();
+    for (s, x0, y0, h, br) in [
+        ("lower", 10.0_f32, 38.0_f32, 16.0_f32, "\n"),
+        ("middl", 10.0_f32, 24.0_f32, 16.0_f32, "\n"),
+        ("upper", 10.0_f32, 10.0_f32, 16.0_f32, "\n"),
+        ("col2!", 200.0_f32, 24.0_f32, 16.0_f32, ""),
+    ] {
+        let mut x = x0;
+        for c in s.chars() {
+            text.push(c);
+            rects.push([x, y0, 8.0, h]);
+            x += 8.0;
+        }
+        for c in br.chars() {
+            text.push(c);
+            rects.push([0.0; 4]);
+        }
+    }
+    let pt = PositionedText::new(text, rects);
+    let boxes = pt.range_boxes(0, pt.len());
+    assert_eq!(boxes.len(), 4);
+
+    // Split cleanly at midpoints 39.0 and 25.0: [39..54], [25..39], [10..25].
+    assert!((boxes[0][1] - 39.0).abs() <= 1e-4 && (boxes[0][1] + boxes[0][3] - 54.0).abs() <= 1e-4);
+    assert!((boxes[1][1] - 25.0).abs() <= 1e-4 && (boxes[1][1] + boxes[1][3] - 39.0).abs() <= 1e-4);
+    assert!((boxes[2][1] - 10.0).abs() <= 1e-4 && (boxes[2][1] + boxes[2][3] - 25.0).abs() <= 1e-4);
+
+    // Zero overlap across every pair of emitted boxes.
+    for a in 0..boxes.len() {
+        for b in (a + 1)..boxes.len() {
+            let (ra, rb) = (boxes[a], boxes[b]);
+            let h_overlap = ra[0] < rb[0] + rb[2] - 1e-4 && rb[0] < ra[0] + ra[2] - 1e-4;
+            let v_overlap = ra[1] < rb[1] + rb[3] - 1e-4 && rb[1] < ra[1] + ra[3] - 1e-4;
+            assert!(!(h_overlap && v_overlap), "reverse-order boxes [{a}]={ra:?} and [{b}]={rb:?} overlap");
+        }
+    }
+    // Column 2 stays completely untouched.
+    assert_eq!(boxes[3], [200.0, 24.0, 40.0, 16.0]);
+}

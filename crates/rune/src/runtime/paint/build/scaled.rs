@@ -150,6 +150,7 @@ pub(super) enum WalkScope<'a> {
 struct ScaledGuard<'a> {
     core: &'a mut RuntimeCore,
     instances: Vec<Instance>,
+    selection_rect_indices: Vec<usize>,
     surfaces: Vec<crate::render::PaintSurfaceDraw>,
     marks: Vec<u32>,
     text_quads: quads::TextQuads,
@@ -168,6 +169,7 @@ struct ScaledGuard<'a> {
 impl<'a> ScaledGuard<'a> {
     fn enter(core: &'a mut RuntimeCore, order: &[usize]) -> Self {
         let instances = std::mem::take(&mut core.instances);
+        let selection_rect_indices = std::mem::take(&mut core.paint.selection_rect_indices);
         let surfaces = std::mem::take(&mut core.surfaces);
         let marks = std::mem::take(&mut core.marks);
         let text_quads = std::mem::replace(&mut core.paint.text_quads, quads::TextQuads::new());
@@ -199,6 +201,7 @@ impl<'a> ScaledGuard<'a> {
         Self {
             core,
             instances,
+            selection_rect_indices,
             surfaces,
             marks,
             text_quads,
@@ -220,6 +223,7 @@ impl<'a> ScaledGuard<'a> {
 impl Drop for ScaledGuard<'_> {
     fn drop(&mut self) {
         self.core.instances = std::mem::take(&mut self.instances);
+        self.core.paint.selection_rect_indices = std::mem::take(&mut self.selection_rect_indices);
         self.core.surfaces = std::mem::take(&mut self.surfaces);
         self.core.marks = std::mem::take(&mut self.marks);
         self.core.paint.text_quads = std::mem::replace(&mut self.text_quads, quads::TextQuads::new());

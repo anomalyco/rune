@@ -113,7 +113,10 @@ impl state::PaintState {
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
             commit_gen, has_screen_units: ac.has_screen_units, materials: cached_materials,
         });
-        if is_resident && surfaces.len() == surface_start { instances.truncate(start + 1); }
+        if is_resident && surfaces.len() == surface_start {
+            instances.truncate(start + 1);
+            self.truncate_selection_rects(start + 1);
+        }
         Self::seal_cache_marker(instances, marks, track_marks, start, [b0, b1, bw, bh], ac.node_id, sig);
     }
 

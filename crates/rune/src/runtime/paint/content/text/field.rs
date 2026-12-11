@@ -265,12 +265,17 @@ impl RuntimeCore {
             }
         }
         if e.focused && !departing {
+            let (instances, sel_rects, extra_carets) = (
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                &mut self.paint.extra_carets_scratch,
+            );
             if let Some((da, db, c)) = Self::collect_field_selections_and_carets(
                 n, shown_bytes, origin, r[0], tk, s, gliding, window_focused, input_caret,
-                &mut leaf.caret, &mut self.paint.extra_carets_scratch,
+                &mut leaf.caret, extra_carets,
                 |flow, highlight, sa, sb| {
                     selectable::push_field_selection(
-                        &mut self.instances, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
+                        instances, sel_rects, flow, sa, sb, origin, tk, premul(highlight, o, srgb), s, clip, fade,
                     );
                 },
             ) {
@@ -340,7 +345,19 @@ impl RuntimeCore {
         let fill = premul(highlight, o, srgb);
         for &(_, a, b) in mark_ranges.iter().filter(|m| m.0 == i) {
             let map = |a, b| n.elided.map_or((a, b), |e| e.range(a, b));
-            text_marks::push_mark(&mut self.instances, flow, spec.display_str(n.input.as_deref()), (a, b), map, base_origin, tk, fill, clip, fade);
+            text_marks::push_mark(
+                &mut self.instances,
+                &mut self.paint.selection_rect_indices,
+                flow,
+                spec.display_str(n.input.as_deref()),
+                (a, b),
+                map,
+                base_origin,
+                tk,
+                fill,
+                clip,
+                fade,
+            );
         }
         if let Some((a, b)) = selectable::range_in(sel_ranges, i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
@@ -351,6 +368,7 @@ impl RuntimeCore {
                 .map_or((spec.cold.selection, None), |st| st.pick(self.caret_window_focused()));
             selectable::push_selection(
                 &mut self.instances,
+                &mut self.paint.selection_rect_indices,
                 flow,
                 a,
                 b,

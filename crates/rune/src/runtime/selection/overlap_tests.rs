@@ -2,8 +2,10 @@
 //! multiline text fields, text marks, zoomed text, and stacked `selection_group` texts emit zero
 //! vertically overlapping highlight rectangles and zero double-blended seam pixels.
 
+use bytemuck::Zeroable;
+
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
-use crate::render::{Instance, KIND_RECT, NO_CLIP};
+use crate::render::{Instance, KIND_GLYPH, KIND_RECT, NO_CLIP};
 use crate::{
     Color, Cx, El, Env, PaintCommand, Runtime, TextEdit, TextMark, TextStyle, col, text, text_input,
 };
@@ -60,7 +62,7 @@ fn assert_no_double_blended_pixels<S: 'static>(
         radii: [0.0; 4],
         clip: NO_CLIP,
         fade: [0; 4],
-        ..first_sel
+        ..*first_sel
     };
     let mut ref_buf = vec![0u8; 16 * 16 * 4];
     let mut ref_painter = CpuPainter::new(1);
@@ -343,33 +345,161 @@ fn stacked_selection_group_texts_never_overlap_or_double_blend() {
 }
 
 #[test]
-fn clamp_vertical_overlap_trims_adjacent_lines_and_isolates_columns() {
+fn unrelated_same_color_background_never_trims_single_line_selection() {
+    fn single_selection_rect(bg: Color) -> [f32; 4] {
+        fn view(bg: &Color, _: &mut Cx<Color>) -> El {
+            let style = TextStyle::new(14.5, 400.0).lh(23.0);
+            col()
+                .size(280.0, 140.0)
+                .fill(Color::BLACK)
+                .padding(20.0)
+                .child(
+                    col()
+                        .size(240.0, 80.0)
+                        .fill(*bg)
+                        .padding(18.0)
+                        .child(
+                            text("Single line selectable text")
+                                .key("single")
+                                .font(style)
+                                .color(Color::BLACK)
+                                .selectable(true)
+                                .selection_color(SEL_BLUE),
+                        ),
+                )
+        }
+        let mut rt = Runtime::new(bg, view, (280.0, 140.0), Env::new(true, 1.5));
+        rt.frame(0.0);
+        rt.update(|_, tx| tx.select_all_text("single"));
+        rt.frame(0.0);
+        let indices = &rt.core().paint.selection_rect_indices;
+        assert_eq!(indices.len(), 1, "expected exactly 1 recorded selection rect");
+        rt.core().instances[indices[0]].rect
+    }
+
+    let in_black = single_selection_rect(Color::BLACK);
+    let in_same_blue = single_selection_rect(SEL_BLUE);
+    assert!(in_black[3] >= 30.0, "expected full single-line height, got {in_black:?}");
+    assert_eq!(
+        in_same_blue, in_black,
+        "unrelated same-color background rect must never trim a single-line selection"
+    );
+}
+
+#[test]
+fn long_selection_group_paragraph_over_256_glyphs_still_clamps_next_text() {
+    const LONG_PARA: &str = concat!(
+        "This first selectable paragraph contains well over three hundred visible characters ",
+        "so its emitted glyph instances far exceed any fixed 256-instance tail scan window ",
+        "before the next stacked selectable text element in the same selection group begins ",
+        "painting directly beneath it with zero gap and fractional DPI scaling enabled across ",
+        "every single wrapped line of prose in this long container."
+    );
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.5, 400.0).lh(23.0);
+        col()
+            .key("grp-long")
+            .size(320.0, 500.0)
+            .fill(Color::BLACK)
+            .padding(12.0)
+            .gap(0.0)
+            .selection_group(true)
+            .child(
+                text(LONG_PARA)
+                    .key("p1")
+                    .font(style)
+                    .w(260.0)
+                    .color(Color::BLACK)
+                    .selectable(true)
+                    .selection_color(SEL_BLUE),
+            )
+            .child(
+                text("Second text after long paragraph")
+                    .key("p2")
+                    .font(style)
+                    .w(260.0)
+                    .color(Color::BLACK)
+                    .selectable(true)
+                    .selection_color(SEL_BLUE),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (320.0, 500.0), Env::new(true, 1.5));
+    rt.frame(0.0);
+    let rect_of = |rt: &Runtime<()>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap()
+            .rect
+    };
+    let r1 = rect_of(&rt, "p1");
+    let r2 = rect_of(&rt, "p2");
+    rt.pointer_down(r1[0] + 2.0, r1[1] + 10.0);
+    rt.observe_pointer(r2[0] + r2[2] - 2.0, r2[1] + r2[3] - 6.0);
+    rt.pointer_up(r2[0] + r2[2] - 2.0, r2[1] + r2[3] - 6.0);
+    rt.frame(0.0);
+
+    assert!(rt.core().instances.len() > 300, "expected >300 instances in long paragraph");
+    let rects: Vec<[f32; 4]> = rt
+        .core()
+        .paint
+        .selection_rect_indices
+        .iter()
+        .map(|&idx| rt.core().instances[idx].rect)
+        .collect();
+    assert!(rects.len() >= 8, "expected >= 8 selection rects across both texts, got {}", rects.len());
+    assert_no_rect_overlaps(&rects, "long selection_group >256 glyphs");
+    assert_no_double_blended_pixels(&mut rt, (480, 750), "long selection_group >256 glyphs");
+}
+
+#[test]
+fn clamp_vertical_overlap_trims_recorded_lines_ignores_bg_and_spans_over_256_instances() {
     let fill = [0.0, 0.2, 0.4, 0.35];
     let clip = NO_CLIP;
-    let mk = |rect: [f32; 4]| Instance {
+    let mk_rect = |rect: [f32; 4]| Instance {
         rect,
         fill,
         clip,
         params: [0.0, KIND_RECT, 0.0, 1.0],
         ..Instance::zeroed()
     };
-    let out = vec![
-        mk([0.0, 0.0, 160.0, 35.0]),
-        mk([0.0, 35.0, 160.0, 35.0]),
-    ];
+    let mk_glyph = || Instance {
+        rect: [0.0, 0.0, 8.0, 14.0],
+        fill: [1.0, 1.0, 1.0, 1.0],
+        clip,
+        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+        ..Instance::zeroed()
+    };
 
-    // Overlapping line directly below gets trimmed from y=69 to y=70.
+    // Index 0 is an unrelated same-color background rect (NOT recorded in `sel_rects`).
+    let mut out = vec![
+        mk_rect([0.0, 0.0, 200.0, 120.0]),
+        mk_rect([0.0, 0.0, 160.0, 35.0]),
+        mk_rect([0.0, 35.0, 160.0, 35.0]),
+    ];
+    // Insert >256 intervening glyph instances after the last recorded selection rect.
+    out.resize_with(out.len() + 300, mk_glyph);
+    let sel_rects = vec![1usize, 2usize];
+
+    // Unrelated background at index 0 must NEVER trim a single-line selection when `sel_rects` is empty.
+    let mut single = [10.0, 40.0, 120.0, 35.0];
+    super::selectable::clamp_vertical_overlap(&out, &[], &mut single, fill, clip);
+    assert_eq!(single, [10.0, 40.0, 120.0, 35.0]);
+
+    // Overlapping line >256 instances after selection line 2 STILL gets trimmed from y=69 to y=70.
     let mut below = [0.0, 69.0, 160.0, 35.0];
-    super::selectable::clamp_vertical_overlap(&out, &mut below, fill, clip, 0);
+    super::selectable::clamp_vertical_overlap(&out, &sel_rects, &mut below, fill, clip);
     assert_eq!(below, [0.0, 70.0, 160.0, 34.0]);
 
     // Horizontally disjoint second column at the same y band stays untouched.
     let mut col2 = [190.0, 69.0, 160.0, 35.0];
-    super::selectable::clamp_vertical_overlap(&out, &mut col2, fill, clip, 0);
+    super::selectable::clamp_vertical_overlap(&out, &sel_rects, &mut col2, fill, clip);
     assert_eq!(col2, [190.0, 69.0, 160.0, 35.0]);
 
     // Same-line BiDi/chip neighbour (small vertical offset) stays untouched.
     let mut same_line = [80.0, 36.0, 80.0, 34.0];
-    super::selectable::clamp_vertical_overlap(&out, &mut same_line, fill, clip, 0);
+    super::selectable::clamp_vertical_overlap(&out, &sel_rects, &mut same_line, fill, clip);
     assert_eq!(same_line, [80.0, 36.0, 80.0, 34.0]);
 }

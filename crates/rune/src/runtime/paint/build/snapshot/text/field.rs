@@ -15,9 +15,8 @@ fn clamp_snapshot_selection_overlap(
     role: &'static str,
     color: Color,
 ) {
-    let from = commands.len().saturating_sub(256);
     let mut closed_scopes = 0usize;
-    for cmd in commands[from..].iter().rev() {
+    for cmd in commands.iter().rev() {
         if rect_pt[3] <= 0.0 {
             return;
         }
@@ -498,7 +497,7 @@ impl RuntimeCore {
                 for line in marked.split_inclusive('\n') {
                     let trimmed = at + line.trim_end_matches(['\n', '\r']).len();
                     let (from, to) = n.elided.map_or((at, trimmed), |e| e.range(at, trimmed));
-                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, false) {
+                    for (bb, _, line_idx) in flow.range_boxes_with_lines(from, to, true) {
                         let rect = selection::text_marks::pixel_rect(base_origin, bb, tk);
                         push_snapshot_selection_box(rec, rect, [0.0; 4], inv_s, clip, Some(i), key, "highlight", mark_hl, line_idx);
                     }

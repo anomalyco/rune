@@ -138,6 +138,8 @@ pub(crate) struct PaintState {
     pub(super) pages_scratch: Vec<(u16, u32)>,
     pub(super) quad_inst_scratch: Vec<Instance>,
     pub(super) extra_carets_scratch: Vec<[f32; 4]>,
+    /// `Instance` indices of selection/mark highlight rects emitted in the current paint pass.
+    pub(in crate::runtime) selection_rect_indices: Vec<usize>,
     pub(super) layer_scratch: Vec<(usize, usize, usize)>,
     pub(in crate::runtime) cache_live_scratch: BitVec,
     pub(super) cache_check_scratch: BitVec,
@@ -278,6 +280,7 @@ impl PaintState {
             pages_scratch: Vec::new(),
             quad_inst_scratch: Vec::new(),
             extra_carets_scratch: Vec::new(),
+            selection_rect_indices: Vec::new(),
             layer_scratch: Vec::new(),
             cache_live_scratch: BitVec::new(),
             cache_check_scratch: BitVec::new(),
@@ -442,6 +445,13 @@ impl PaintState {
     #[inline]
     pub(crate) fn host_dot_cycles(&self) -> &[paint_keep::cycle::dot_cycle::HostDotCycleDraw] {
         &self.host_dot_cycles
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn truncate_selection_rects(&mut self, inst_len: usize) {
+        while self.selection_rect_indices.last().is_some_and(|&idx| idx >= inst_len) {
+            self.selection_rect_indices.pop();
+        }
     }
 
     #[inline]

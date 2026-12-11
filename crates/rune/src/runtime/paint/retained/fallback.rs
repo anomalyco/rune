@@ -290,6 +290,7 @@ impl RuntimeCore {
         let clip_empty = eff_clip_px[2] <= eff_clip_px[0] || eff_clip_px[3] <= eff_clip_px[1];
         if pose.opacity <= 0.0 || clip_empty {
             self.instances.truncate(inst_start);
+            self.paint.truncate_selection_rects(inst_start);
             if self.track_marks && self.marks.len() > inst_start {
                 self.marks.truncate(inst_start);
             }

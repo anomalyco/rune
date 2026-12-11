@@ -53,6 +53,11 @@ fn clamp_line_boxes(prev: &mut LineBoxes, curr: &mut LineBoxes) {
                 p[3] = (split - p_y0).max(0.0);
                 c[1] = split;
                 c[3] = (c_y1 - split).max(0.0);
+            } else if c_y0 < p_y0 && c_y1 > p_y0 {
+                let split = 0.5 * (c_y1.min(p_y1) + p_y0);
+                c[3] = (split - c_y0).max(0.0);
+                p[1] = split;
+                p[3] = (p_y1 - split).max(0.0);
             }
         });
     });

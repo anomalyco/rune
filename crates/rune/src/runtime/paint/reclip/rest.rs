@@ -257,7 +257,7 @@ impl PaintState {
             + vb(&self.dissolve_scratch) + vb(&self.glyph_scratch) + vb(&self.deco_scratch)
             + vb(&self.piece_spans_scratch) + vb(&self.pill_icons_scratch) + vb(&self.pill_images_scratch)
             + vb(&self.bare_scratch) + vb(&self.bare_all_scratch) + vb(&self.pages_scratch)
-            + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.layer_scratch)
+            + vb(&self.quad_inst_scratch) + vb(&self.extra_carets_scratch) + vb(&self.selection_rect_indices) + vb(&self.layer_scratch)
             + self.cache_live_scratch.heap_bytes() + self.cache_check_scratch.heap_bytes()
             + vb(&self.cache_paint_scratch) + self.cache_inside_scratch.heap_bytes()
             + vb(&self.materials) + vb(&self.web_images) + vb(&self.native_views)
@@ -321,6 +321,7 @@ impl PaintState {
         self.pages_scratch = Vec::new();
         self.quad_inst_scratch = Vec::new();
         self.extra_carets_scratch = Vec::new();
+        self.selection_rect_indices = Vec::new();
         self.layer_scratch = Vec::new();
         self.cache_live_scratch = BitVec::new();
         self.cache_check_scratch = BitVec::new();
@@ -398,6 +399,7 @@ pub(in crate::runtime::paint) fn rest_paint_state(
     shrink_tight_clear(&mut ps.pages_scratch, 16);
     shrink_tight_clear(&mut ps.quad_inst_scratch, 64);
     shrink_tight_clear(&mut ps.extra_carets_scratch, 8);
+    shrink_tight_clear(&mut ps.selection_rect_indices, 32);
     for v in [&mut ps.order_first, &mut ps.order_next, &mut ps.order_base_rank] {
         shrink_tight_clear(v, 32);
     }
