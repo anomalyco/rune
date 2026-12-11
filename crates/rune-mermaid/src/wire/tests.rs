@@ -498,3 +498,173 @@ fn decoder_rejects_malformed_truncated_oversized_nan_and_corrupt_payloads() {
     oversized[4] = KIND_SVG_RES;
     assert_eq!(decode_svg_result(&oversized), Err(WireError::LimitExceeded));
 }
+
+#[test]
+fn derived_negative_line_height_and_zero_width_ops_round_trip_cleanly() {
+    let base_font = TextStyle::new(13.0, 400.0); // default line_height == 0.0
+    let mut style = DiagramStyle::neutral(true);
+    style.font = TextStyle {
+        line_height: -2.0,
+        ..base_font
+    };
+    let mut buf = Vec::new();
+    encode_style_request(&style, None, None, &mut buf).expect("encode negative line_height style");
+    let dec_style = decode_style_request(&buf).expect("decode normalized line_height style");
+    assert_eq!(dec_style.style.font.line_height, 0.0);
+
+    // Label with derived negative line_height (-4.0 from class_fonts) and Op::Stroke with 0px width.
+    let mut scene = sample_scene();
+    scene.labels[0].font = TextStyle {
+        size: 11.0,
+        weight: 400.0,
+        line_height: -4.0,
+        italic: true,
+        ..base_font
+    };
+    scene.ops.push(Op::Stroke {
+        points: vec![[0.0, 0.0], [20.0, 0.0]],
+        closed: false,
+        width: 0.0,
+        cap: LineCap::Round,
+        color: Color::BLACK,
+    });
+    encode_scene_result(&Ok(scene.clone()), None, true, &mut buf)
+        .expect("encode negative line_height label & 0px stroke op");
+    let dec = decode_scene_result(&buf, base_font)
+        .expect("decode normalized label & 0px stroke op")
+        .result
+        .expect("ok scene");
+    assert_eq!(dec.labels[0].font.line_height, 0.0);
+    assert!(matches!(
+        dec.ops.last(),
+        Some(Op::Stroke { width, .. }) if *width == 0.0
+    ));
+
+    // Negative Op::Stroke width is still rejected on encode and decode.
+    let mut bad_stroke = scene.clone();
+    bad_stroke.ops.push(Op::Stroke {
+        points: vec![[0.0, 0.0], [20.0, 0.0]],
+        closed: false,
+        width: -0.5,
+        cap: LineCap::Round,
+        color: Color::BLACK,
+    });
+    assert_eq!(
+        encode_scene_result(&Ok(bad_stroke), None, true, &mut buf),
+        Err(WireError::NegativeDimension)
+    );
+
+    // Non-positive font size or negative weight are rejected symmetrically on encode.
+    let mut bad_font = style;
+    bad_font.font.size = 0.0;
+    assert_eq!(
+        encode_style_request(&bad_font, None, None, &mut buf),
+        Err(WireError::NegativeDimension)
+    );
+    let mut neg_weight = style;
+    neg_weight.font.weight = -1.0;
+    assert_eq!(
+        encode_style_request(&neg_weight, None, None, &mut buf),
+        Err(WireError::NegativeDimension)
+    );
+    let mut nan_lh = style;
+    nan_lh.font.line_height = f32::NAN;
+    assert_eq!(
+        encode_style_request(&nan_lh, None, None, &mut buf),
+        Err(WireError::NonFiniteFloat)
+    );
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn real_diagrams_with_default_zero_line_height_and_zero_stroke_width_round_trip() {
+    let mut style = DiagramStyle::neutral(true);
+    style.font = TextStyle::new(13.0, 400.0); // line_height == 0.0 -> derived small/class fonts go negative
+    let mut buf = Vec::new();
+    for src in [
+        "classDiagram\n  class Service {\n    <<interface>>\n    +run()\n  }",
+        "sequenceDiagram\n  A->>B: ping\n  B-->>A: pong",
+        "flowchart LR\n  A[Borderless] --> B[Normal]\n  style A stroke-width:0px",
+    ] {
+        let orig = crate::try_scene(src, &style, None).expect("native scene");
+        encode_scene_result(&Ok(orig), None, true, &mut buf).expect("encode real scene");
+        let dec = decode_scene_result(&buf, style.font)
+            .expect("decode real scene")
+            .result
+            .expect("ok real scene");
+        assert!(dec.labels.iter().all(|l| l.font.line_height >= 0.0));
+    }
+}
+
+#[test]
+fn max_width_validation_and_steady_rank_cap_fail_closed() {
+    let mut style = DiagramStyle::neutral(true);
+    let mut buf = Vec::new();
+
+    // Positive infinity is permitted (unbounded layout width).
+    style.max_width = f32::INFINITY;
+    encode_style_request(&style, None, None, &mut buf).expect("encode +inf max_width");
+    let dec_inf = decode_style_request(&buf).expect("decode +inf max_width");
+    assert_eq!(dec_inf.style.max_width, f32::INFINITY);
+
+    // NaN and -Inf max_width are rejected on both encode and decode.
+    for bad in [f32::NAN, f32::NEG_INFINITY] {
+        style.max_width = bad;
+        assert_eq!(
+            encode_style_request(&style, None, None, &mut buf),
+            Err(WireError::NonFiniteFloat)
+        );
+    }
+    style.max_width = -1.0;
+    assert_eq!(
+        encode_style_request(&style, None, None, &mut buf),
+        Err(WireError::NegativeDimension)
+    );
+
+    // Mutate valid style request's max_width bytes to NaN and -Inf to verify decode rejection.
+    style.max_width = 680.0;
+    encode_style_request(&style, None, None, &mut buf).expect("encode valid style");
+    // Offsets: magic(4) + kind(1) + 10*color(160) + font(4+4+4+4+1+1+1=19) = 184
+    let mw_off = 4 + 1 + 160 + 19;
+    assert_eq!(
+        f32::from_le_bytes(buf[mw_off..mw_off + 4].try_into().unwrap()),
+        680.0
+    );
+    for (bad, want) in [
+        (f32::NAN, WireError::NonFiniteFloat),
+        (f32::NEG_INFINITY, WireError::NonFiniteFloat),
+        (-10.0, WireError::NegativeDimension),
+    ] {
+        let mut mutated = buf.clone();
+        mutated[mw_off..mw_off + 4].copy_from_slice(&bad.to_le_bytes());
+        assert_eq!(decode_style_request(&mutated), Err(want));
+    }
+
+    // Out-of-bounds SteadyMemory rank values are rejected on both encode and decode.
+    let mut huge_rank = sample_steady();
+    huge_rank.layouts[0].rank.push(super::MAX_STEADY_RANK + 1);
+    assert_eq!(
+        encode_style_request(&style, None, Some(&huge_rank), &mut buf),
+        Err(WireError::LimitExceeded)
+    );
+
+    let valid_steady = sample_steady();
+    encode_style_request(&style, None, Some(&valid_steady), &mut buf).expect("encode valid steady");
+    // Patch the first rank entry (sample_steady has rank = [0, 1, 2]) to u32::MAX.
+    let mut mutated_rank = buf.clone();
+    // After style request without hover: magic(4)+kind(1)+10*color(160)+font(19)+max_width(4)+min_scale(4)+max_items(4)+analytic(1)+budget(20)+hover_tag(1)+steady_tag(1)+layouts_len(4)+rank_len(4) = 227
+    let first_rank_off = mw_off + 4 + 4 + 4 + 1 + 20 + 1 + 1 + 4 + 4;
+    assert_eq!(
+        u32::from_le_bytes(
+            mutated_rank[first_rank_off..first_rank_off + 4]
+                .try_into()
+                .unwrap()
+        ),
+        0
+    );
+    mutated_rank[first_rank_off..first_rank_off + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        decode_style_request(&mutated_rank),
+        Err(WireError::LimitExceeded)
+    );
+}

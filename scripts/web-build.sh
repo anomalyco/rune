@@ -625,11 +625,11 @@ sys.stdout.write(next(iter(dirs)))
             mm_dir="$root/$mm_dir"
         fi
         if [[ -n ${MERMAID_WASM:-} && -f "$MERMAID_WASM" ]]; then
-            cp "$MERMAID_WASM" "$dest/mermaid.wasm"
+            cp "$MERMAID_WASM" "$dest/mermaid.wasm" || return 1
             return 0
         fi
         if [[ -f "$mm_dir/assets/mermaid.wasm" ]]; then
-            cp "$mm_dir/assets/mermaid.wasm" "$dest/mermaid.wasm"
+            cp "$mm_dir/assets/mermaid.wasm" "$dest/mermaid.wasm" || return 1
             return 0
         fi
         guest_manifest="$mm_dir/../../tools/mermaid-wasm/Cargo.toml"
@@ -637,14 +637,15 @@ sys.stdout.write(next(iter(dirs)))
             echo "missing Rune mermaid guest crate: $guest_manifest (or set MERMAID_WASM)" >&2
             return 1
         fi
-        local guest_target="$target/mermaid-wasm"
+        local rune_root guest_target="$target/mermaid-wasm"
+        rune_root=$(cd "$mm_dir/../.." && pwd) || return 1
         CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
         CARGO_PROFILE_RELEASE_LTO=true \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
         CARGO_PROFILE_RELEASE_DEBUG=0 \
         CARGO_PROFILE_RELEASE_STRIP=true \
-        RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=--max-memory=67108864" \
-        "$cargo" build --release --target wasm32-unknown-unknown \
+        RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$rune_root=/rune -C link-arg=--max-memory=67108864" \
+        "$cargo" build --locked --release --target wasm32-unknown-unknown \
             --manifest-path "$guest_manifest" \
             --target-dir "$guest_target" || return 1
         built="$guest_target/wasm32-unknown-unknown/release/mermaid_wasm.wasm"
@@ -658,7 +659,7 @@ sys.stdout.write(next(iter(dirs)))
             wasm-opt -Oz ${keep[@]+"${keep[@]}"} --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext --enable-reference-types \
                 "$built" -o "$dest/mermaid.wasm" || return 1
         else
-            cp "$built" "$dest/mermaid.wasm"
+            cp "$built" "$dest/mermaid.wasm" || return 1
         fi
     fi
 }

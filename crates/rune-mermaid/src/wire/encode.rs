@@ -7,8 +7,8 @@ use rune::{Align, Color, LineCap, Shape};
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
-    MAX_STEADY_NODES, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS, MAX_WIRE_BYTES, WIRE_MAGIC,
-    WireError,
+    MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
+    MAX_WIRE_BYTES, WIRE_MAGIC, WireError,
 };
 use crate::DiagramStyle;
 use crate::canvas::model::{Hover, Kind, Label, Op, Piece, Scene, Spot};
@@ -80,6 +80,38 @@ impl<'a> Writer<'a> {
     }
 
     #[inline]
+    fn push_font_metrics(
+        &mut self,
+        size: f32,
+        weight: f32,
+        line_height: f32,
+    ) -> Result<(), WireError> {
+        if !size.is_finite() || !weight.is_finite() || !line_height.is_finite() {
+            return Err(WireError::NonFiniteFloat);
+        }
+        if size <= 0.0 || weight < 0.0 {
+            return Err(WireError::NegativeDimension);
+        }
+        self.push_f32(size)?;
+        self.push_f32(weight)?;
+        // Derived fonts (e.g. `small()` / `class_fonts()` subtracting from default `0.0`) can
+        // yield finite negative `line_height`, which `TextStyle::line_px()` treats identically
+        // to `0.0` (`1.25 * size`).
+        self.push_f32(line_height.max(0.0))
+    }
+
+    #[inline]
+    fn push_max_width(&mut self, v: f32) -> Result<(), WireError> {
+        if v.is_nan() || v == f32::NEG_INFINITY {
+            return Err(WireError::NonFiniteFloat);
+        }
+        if v < 0.0 {
+            return Err(WireError::NegativeDimension);
+        }
+        self.push_f32_raw(v)
+    }
+
+    #[inline]
     fn push_pt(&mut self, p: [f32; 2]) -> Result<(), WireError> {
         self.push_f32(p[0])?;
         self.push_f32(p[1])
@@ -124,6 +156,9 @@ impl<'a> Writer<'a> {
         }
         self.push_usize_u32(m.rank.len())?;
         for &r in &m.rank {
+            if r > MAX_STEADY_RANK {
+                return Err(WireError::LimitExceeded);
+            }
             self.push_usize_u32(r)?;
         }
         self.push_usize_u32(m.along.len())?;
@@ -454,6 +489,12 @@ impl<'a> Writer<'a> {
                     } => {
                         self.push_u8(1)?;
                         self.push_bool(*closed)?;
+                        if !width.is_finite() {
+                            return Err(WireError::NonFiniteFloat);
+                        }
+                        if *width < 0.0 {
+                            return Err(WireError::NegativeDimension);
+                        }
                         self.push_f32(*width)?;
                         self.push_u8(encode_cap(*cap))?;
                         self.push_color(*color)?;
@@ -489,9 +530,7 @@ impl<'a> Writer<'a> {
         }
         self.push_pt(l.at)?;
         self.push_pt(l.size)?;
-        self.push_f32(l.font.size)?;
-        self.push_f32(l.font.weight)?;
-        self.push_f32(l.font.line_height)?;
+        self.push_font_metrics(l.font.size, l.font.weight, l.font.line_height)?;
         self.push_bool(l.font.italic)?;
         self.push_color(l.color)?;
         self.push_bool(l.wrap)?;
@@ -550,9 +589,7 @@ pub(crate) fn encode_style_request(
     ] {
         w.push_color(c)?;
     }
-    w.push_f32(style.font.size)?;
-    w.push_f32(style.font.weight)?;
-    w.push_f32(style.font.line_height)?;
+    w.push_font_metrics(style.font.size, style.font.weight, style.font.line_height)?;
     w.push_f32(style.font.tracking)?;
     w.push_bool(style.font.italic)?;
     match style.font.family {
@@ -572,7 +609,7 @@ pub(crate) fn encode_style_request(
             w.push_f32(sz)?;
         }
     }
-    w.push_f32_raw(style.max_width)?;
+    w.push_max_width(style.max_width)?;
     w.push_f32(style.min_scale)?;
     w.push_usize_u32(style.max_items)?;
     w.push_bool(style.analytic_fills)?;

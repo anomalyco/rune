@@ -36,7 +36,7 @@ CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
 CARGO_PROFILE_RELEASE_DEBUG=0 \
 CARGO_PROFILE_RELEASE_STRIP=true \
 RUSTFLAGS="$rustflags" \
-"$cargo" build --release --target wasm32-unknown-unknown \
+"$cargo" build --locked --release --target wasm32-unknown-unknown \
     --manifest-path "$guest_dir/Cargo.toml" \
     --target-dir "$target_dir"
 

@@ -33,10 +33,11 @@ fn request_loaded_happy_path_and_idempotency() {
             attempt: 1,
             module: "mod-v1"
         }),
-        Some(ModuleEffect::NotifyReady)
+        Some(ModuleEffect::NotifyStateChanged)
     );
     assert_eq!(m.state(), &ModuleState::Ready("mod-v1"));
     assert_eq!(m.ready_module(), Some(&"mod-v1"));
+    assert!(!m.is_failed());
 
     // Subsequent Request / Loaded / LoadFailed while Ready are no-ops.
     assert_eq!(m.step(ModuleEvent::Request), None);
@@ -100,7 +101,7 @@ fn stale_attempt_completions_are_ignored() {
             attempt: 2,
             module: "v2"
         }),
-        Some(ModuleEffect::NotifyReady)
+        Some(ModuleEffect::NotifyStateChanged)
     );
     assert_eq!(m.ready_module(), Some(&"v2"));
 }
@@ -115,8 +116,13 @@ fn failure_blocks_auto_retry_until_url_changes() {
             url: DEFAULT_WEB_MERMAID_URL.to_owned(),
         })
     );
-    assert_eq!(m.step(ModuleEvent::LoadFailed { attempt: 1 }), None);
+    // LoadFailed wakes the host so open streaming fences fall back from blank holder to source.
+    assert_eq!(
+        m.step(ModuleEvent::LoadFailed { attempt: 1 }),
+        Some(ModuleEffect::NotifyStateChanged)
+    );
     assert_eq!(m.state(), &ModuleState::Failed);
+    assert!(m.is_failed());
     assert!(m.ready_module().is_none());
 
     // Further Requests while Failed stay quiet (no infinite retry storms).
@@ -130,12 +136,13 @@ fn failure_blocks_auto_retry_until_url_changes() {
     assert_eq!(m.step(ModuleEvent::SetUrl("   \t\n ".to_owned())), None);
     assert_eq!(m.state(), &ModuleState::Failed);
 
-    // New URL resets Failed -> Unloaded so the next Request fetches from the new URL.
+    // New URL resets Failed -> Unloaded and notifies host to refresh stale caches/fallback views.
     assert_eq!(
         m.step(ModuleEvent::SetUrl("/retry/mermaid.wasm".to_owned())),
-        None
+        Some(ModuleEffect::NotifyStateChanged)
     );
     assert_eq!(m.state(), &ModuleState::Unloaded);
+    assert!(!m.is_failed());
     assert_eq!(
         m.step(ModuleEvent::Request),
         Some(ModuleEffect::StartFetch {
@@ -169,7 +176,7 @@ fn set_url_from_unloaded_and_ready_behaves_cleanly() {
             attempt: 1,
             module: "m1"
         }),
-        Some(ModuleEffect::NotifyReady)
+        Some(ModuleEffect::NotifyStateChanged)
     );
     assert_eq!(m.ready_module(), Some(&"m1"));
 
@@ -180,10 +187,10 @@ fn set_url_from_unloaded_and_ready_behaves_cleanly() {
     );
     assert_eq!(m.ready_module(), Some(&"m1"));
 
-    // Setting a different URL while Ready resets Ready -> Unloaded.
+    // Setting a different URL while Ready resets Ready -> Unloaded and invalidates cached scenes.
     assert_eq!(
         m.step(ModuleEvent::SetUrl("/cdn/mermaid.wasm".to_owned())),
-        None
+        Some(ModuleEffect::NotifyStateChanged)
     );
     assert_eq!(m.state(), &ModuleState::Unloaded);
     assert!(m.ready_module().is_none());

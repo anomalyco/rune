@@ -13,7 +13,7 @@ rune = { workspace = true }
 js-sys = { workspace = true }
 wasm-bindgen = { workspace = true }
 wasm-bindgen-futures = { workspace = true }
-web-sys = { workspace = true, features = ["RequestInit", "RequestMode", "Response", "Window"] }
+web-sys = { workspace = true, features = ["Headers", "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "RequestMode", "Response", "Window"] }
 
 [dev-dependencies]
 rune = { workspace = true, default-features = true }

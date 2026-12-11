@@ -145,8 +145,9 @@ pub(crate) enum ModuleEvent<M> {
 pub(crate) enum ModuleEffect {
     /// Spawn an async fetch + compile task for `(attempt, url)`.
     StartFetch { attempt: u64, url: String },
-    /// Bump [`web_ready_generation`] and invoke any registered waker.
-    NotifyReady,
+    /// Clear any cached guest instance, bump [`web_ready_generation`], and invoke any registered
+    /// waker so host caches and fallback UI views refresh cleanly.
+    NotifyStateChanged,
 }
 
 /// Pure-Rust explicit state machine owning the module lifecycle, configured URL, and monotonic
@@ -193,6 +194,10 @@ impl<M> ModuleMachine<M> {
         }
     }
 
+    pub(crate) fn is_failed(&self) -> bool {
+        matches!(self.state, ModuleState::Failed)
+    }
+
     fn alloc_attempt(&mut self) -> u64 {
         self.next_attempt = self.next_attempt.wrapping_add(1).max(1);
         self.next_attempt
@@ -214,7 +219,7 @@ impl<M> ModuleMachine<M> {
             ModuleEvent::Loaded { attempt, module } => match self.state {
                 ModuleState::Loading { attempt: cur } if cur == attempt => {
                     self.state = ModuleState::Ready(module);
-                    Some(ModuleEffect::NotifyReady)
+                    Some(ModuleEffect::NotifyStateChanged)
                 }
                 ModuleState::Unloaded
                 | ModuleState::Loading { .. }
@@ -224,7 +229,7 @@ impl<M> ModuleMachine<M> {
             ModuleEvent::LoadFailed { attempt } => match self.state {
                 ModuleState::Loading { attempt: cur } if cur == attempt => {
                     self.state = ModuleState::Failed;
-                    None
+                    Some(ModuleEffect::NotifyStateChanged)
                 }
                 ModuleState::Unloaded
                 | ModuleState::Loading { .. }
@@ -242,7 +247,7 @@ impl<M> ModuleMachine<M> {
                     ModuleState::Unloaded => None,
                     ModuleState::Failed | ModuleState::Ready(_) => {
                         self.state = ModuleState::Unloaded;
-                        None
+                        Some(ModuleEffect::NotifyStateChanged)
                     }
                     ModuleState::Loading { .. } => {
                         let attempt = self.alloc_attempt();

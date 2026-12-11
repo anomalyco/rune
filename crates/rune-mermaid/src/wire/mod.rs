@@ -59,6 +59,7 @@ pub(crate) const MAX_CODE_RANGES: usize = 4_096;
 pub(crate) const MAX_HOVER_LABELS: usize = 4_096;
 pub(crate) const MAX_STEADY_LAYOUTS: usize = 256;
 pub(crate) const MAX_STEADY_NODES: usize = 4_096;
+pub(crate) const MAX_STEADY_RANK: usize = 4_096;
 #[allow(dead_code)]
 pub(crate) const MAX_MEASURED_LINES: usize = 4_096;
 

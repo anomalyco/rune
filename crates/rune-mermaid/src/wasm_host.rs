@@ -25,7 +25,7 @@ use rune::{Color, Span, TextStyle};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{RequestInit, RequestMode, Response};
+use web_sys::{Headers, ReadableStreamDefaultReader, RequestInit, RequestMode, Response};
 
 use crate::DiagramStyle;
 use crate::canvas::Scene;
@@ -120,16 +120,12 @@ fn clear_cached_instance() {
 }
 
 pub(crate) fn set_url(url: &str) {
-    let prev_url_changed = LOADER.with(|cell| {
-        let mut loader = cell.borrow_mut();
-        let effect = loader.machine.step(ModuleEvent::SetUrl(url.to_owned()));
-        let needs_clear = loader.machine.ready_module().is_none();
-        (effect, needs_clear)
+    let effect = LOADER.with(|cell| {
+        cell.borrow_mut()
+            .machine
+            .step(ModuleEvent::SetUrl(url.to_owned()))
     });
-    if prev_url_changed.1 {
-        clear_cached_instance();
-    }
-    run_effect(prev_url_changed.0);
+    run_effect(effect);
 }
 
 pub(crate) fn set_waker(waker: Arc<dyn Fn() + Send + Sync + 'static>) {
@@ -140,6 +136,10 @@ pub(crate) fn set_waker(waker: Arc<dyn Fn() + Send + Sync + 'static>) {
 
 pub(crate) fn is_ready() -> bool {
     LOADER.with(|cell| cell.borrow().machine.ready_module().is_some())
+}
+
+pub(crate) fn is_failed() -> bool {
+    LOADER.with(|cell| cell.borrow().machine.is_failed())
 }
 
 fn run_effect(effect: Option<ModuleEffect>) {
@@ -156,7 +156,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
                 run_effect(next);
             });
         }
-        Some(ModuleEffect::NotifyReady) => {
+        Some(ModuleEffect::NotifyStateChanged) => {
             clear_cached_instance();
             bump_ready_generation();
             let waker = LOADER.with(|cell| cell.borrow().waker.clone());
@@ -224,6 +224,85 @@ fn validate_compiled_module(module: &WebAssembly::Module) -> bool {
     true
 }
 
+fn is_html_content_type(headers: &Headers) -> bool {
+    let Ok(Some(raw)) = headers.get("content-type") else {
+        return false;
+    };
+    let mime = raw
+        .split_once(';')
+        .map_or(raw.as_str(), |(head, _)| head)
+        .trim();
+    mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
+fn declared_content_length(headers: &Headers) -> Option<u64> {
+    let Ok(Some(raw)) = headers.get("content-length") else {
+        return None;
+    };
+    raw.split(',')
+        .filter_map(|part| part.trim().parse::<u64>().ok())
+        .max()
+}
+
+async fn read_response_bounded(response: &Response, limit: usize) -> Option<Vec<u8>> {
+    let Some(body) = response.body() else {
+        let ab_promise = response.array_buffer().ok()?;
+        let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
+        let total = buf.byte_length() as usize;
+        if total < MIN_WASM_BYTES || total > limit {
+            return None;
+        }
+        let mut out = vec![0u8; total];
+        Uint8Array::new(&buf).copy_to(&mut out);
+        return Some(out);
+    };
+    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into().ok()?;
+    let mut out = Vec::new();
+    loop {
+        let chunk_val = match JsFuture::from(reader.read()).await {
+            Ok(v) => v,
+            Err(_) => {
+                drop(reader.cancel());
+                reader.release_lock();
+                return None;
+            }
+        };
+        let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if done {
+            reader.release_lock();
+            break;
+        }
+        let Ok(val) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
+            drop(reader.cancel());
+            reader.release_lock();
+            return None;
+        };
+        if val.is_undefined() || val.is_null() {
+            continue;
+        }
+        let Ok(chunk) = val.dyn_into::<Uint8Array>() else {
+            drop(reader.cancel());
+            reader.release_lock();
+            return None;
+        };
+        let chunk_len = chunk.length() as usize;
+        if out.len().saturating_add(chunk_len) > limit {
+            drop(reader.cancel());
+            reader.release_lock();
+            return None;
+        }
+        if chunk_len > 0 {
+            let prev = out.len();
+            out.resize(prev + chunk_len, 0);
+            chunk.copy_to(&mut out[prev..]);
+        }
+    }
+    Some(out)
+}
+
 async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
     let window = web_sys::window()?;
     let init = RequestInit::new();
@@ -237,41 +316,46 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
         return None;
     }
 
-    if supports_compile_streaming()
-        && let Ok(cloned) = response.clone()
-    {
-        let cloned_val: &JsValue = cloned.as_ref();
-        let resolved = Promise::resolve(cloned_val);
-        let stream_promise = WebAssembly::compile_streaming(&resolved);
-        if let Ok(val) = JsFuture::from(stream_promise).await
-            && let Ok(module) = val.dyn_into::<WebAssembly::Module>()
+    let headers = response.headers();
+    if is_html_content_type(&headers) {
+        return None;
+    }
+
+    // Enforce `MAX_WASM_BYTES` before streaming compilation: reject oversized or undersized
+    // declared `Content-Length` immediately, use `compileStreaming` only when a bounded
+    // `Content-Length` is declared, and read unknown/chunked bodies through a bounded stream
+    // reader enforcing `MAX_WASM_BYTES` before calling `WebAssembly.compile`.
+    let content_len = declared_content_length(&headers);
+    if let Some(len) = content_len {
+        if len < MIN_WASM_BYTES as u64 || len > MAX_WASM_BYTES as u64 {
+            return None;
+        }
+        if supports_compile_streaming()
+            && let Ok(cloned) = response.clone()
         {
-            return validate_compiled_module(&module).then_some(module);
+            let cloned_val: &JsValue = cloned.as_ref();
+            let resolved = Promise::resolve(cloned_val);
+            let stream_promise = WebAssembly::compile_streaming(&resolved);
+            if let Ok(val) = JsFuture::from(stream_promise).await
+                && let Ok(module) = val.dyn_into::<WebAssembly::Module>()
+            {
+                return validate_compiled_module(&module).then_some(module);
+            }
         }
     }
 
-    let ab_promise = response.array_buffer().ok()?;
-    let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
-    if !has_valid_wasm_header(&buf) {
+    let bytes = read_response_bounded(&response, MAX_WASM_BYTES).await?;
+    if !is_valid_wasm_header(&bytes, bytes.len()) {
         return None;
     }
-    let compile_promise = WebAssembly::compile(buf.as_ref());
+    let js_bytes = Uint8Array::from(bytes.as_slice());
+    let compile_promise = WebAssembly::compile(js_bytes.as_ref());
     let module = JsFuture::from(compile_promise)
         .await
         .ok()?
         .dyn_into::<WebAssembly::Module>()
         .ok()?;
     validate_compiled_module(&module).then_some(module)
-}
-
-fn has_valid_wasm_header(buf: &ArrayBuffer) -> bool {
-    let total = buf.byte_length() as usize;
-    if total < MIN_WASM_BYTES || total > MAX_WASM_BYTES {
-        return false;
-    }
-    let mut magic = [0u8; 4];
-    Uint8Array::new_with_byte_offset_and_length(buf.as_ref(), 0, 4).copy_to(&mut magic);
-    is_valid_wasm_header(&magic, total)
 }
 
 fn read_guest_bytes(memory: &WebAssembly::Memory, ptr: u32, len: u32) -> Result<Vec<u8>, ()> {
@@ -321,10 +405,10 @@ fn decode_measure_style(bytes: &[u8]) -> Option<(TextStyle, Option<f32>)> {
         || !weight.is_finite()
         || weight < 0.0
         || !line_height.is_finite()
-        || line_height < 0.0
     {
         return None;
     }
+    let line_height = line_height.max(0.0);
     let max_w = if has_max_w {
         if !max_w_val.is_finite() {
             return None;

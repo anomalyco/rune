@@ -161,7 +161,6 @@ pub use canvas::drawing::prepare_drawing;
 pub use canvas::drawing::try_prepare_drawing;
 pub use canvas::model::Hover;
 pub use error::MermaidError;
-pub use header::may_draw;
 pub use style::DiagramStyle;
 pub use web_state::set_web_mermaid_url;
 pub use web_state::set_web_waker;
@@ -420,6 +419,18 @@ fn render_inner(
         scenes::built(src, style, hover, None).0
     };
     scene.map(|s| s.el(style, mode != Mode::Still))
+}
+
+/// Whether `src`, the complete lines of a diagram still arriving, may draw once more arrive: it
+/// has no header yet (only blank lines, comments or front matter), or its header names a type
+/// this crate draws. On browser `wasm32`, returns `false` once `mermaid.wasm` fails to load so
+/// open streaming fences fall back to showing source instead of holding a blank placeholder.
+pub fn may_draw(src: &str) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if wasm_host::is_failed() {
+        return false;
+    }
+    header::may_draw(src)
 }
 
 /// Whether `src` parses as a supported diagram under the default item limit (400).

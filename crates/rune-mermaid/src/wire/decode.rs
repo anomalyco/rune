@@ -7,8 +7,8 @@ use rune::{Align, Color, LineCap, Shape, TextStyle};
 use super::{
     KIND_SCENE_RES, KIND_STYLE_REQ, KIND_SVG_RES, MAX_CODE_RANGES, MAX_HOVER_LABELS, MAX_HOVERS,
     MAX_LABELS, MAX_OPS, MAX_PATH_COMMANDS, MAX_PIECES, MAX_POINTS_PER_OP, MAX_STEADY_LAYOUTS,
-    MAX_STEADY_NODES, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS, MAX_WIRE_BYTES,
-    SceneWireResponse, StyleRequest, WIRE_MAGIC, WireError,
+    MAX_STEADY_NODES, MAX_STEADY_RANK, MAX_STR_BYTES, MAX_STYLE_BYTES, MAX_TOTAL_POINTS,
+    MAX_WIRE_BYTES, SceneWireResponse, StyleRequest, WIRE_MAGIC, WireError,
 };
 use crate::canvas::model::{Code, Hover, Kind, Label, LabelKey, Op, Piece, Scene, Spot};
 use crate::error::MermaidError;
@@ -151,7 +151,11 @@ impl<'a> Reader<'a> {
         let rank_len = self.read_count(MAX_STEADY_NODES)?;
         let mut rank = Vec::with_capacity(rank_len.min(128));
         for _ in 0..rank_len {
-            rank.push(self.read_u32()? as usize);
+            let r = self.read_u32()? as usize;
+            if r > MAX_STEADY_RANK {
+                return Err(WireError::LimitExceeded);
+            }
+            rank.push(r);
         }
         let along_len = self.read_count(MAX_STEADY_NODES)?;
         let mut along = Vec::with_capacity(along_len.min(128));
@@ -446,7 +450,7 @@ impl<'a> Reader<'a> {
                 return Err(WireError::NegativeDimension);
             }
             let font_weight = self.read_nonneg_f32()?;
-            let font_lh = self.read_nonneg_f32()?;
+            let font_lh = self.read_f32()?.max(0.0);
             let italic = self.read_bool()?;
             let color = self.read_color()?;
             let wrap = self.read_bool()?;
@@ -516,10 +520,8 @@ impl<'a> Reader<'a> {
                 }
                 1 => {
                     let closed = self.read_bool()?;
-                    let width = self.read_f32()?;
-                    if width <= 0.0 {
-                        return Err(WireError::NegativeDimension);
-                    }
+                    // Allow `0.0` from `stroke-width: 0px` in raw `Scene::ops`.
+                    let width = self.read_nonneg_f32()?;
                     let cap = decode_cap(self.read_u8()?)?;
                     let color = self.read_color()?;
                     let points = self.read_points(2, &mut total_pts)?;
@@ -601,7 +603,7 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         return Err(WireError::NegativeDimension);
     }
     let weight = r.read_nonneg_f32()?;
-    let line_height = r.read_nonneg_f32()?;
+    let line_height = r.read_f32()?.max(0.0);
     let tracking = r.read_f32()?;
     let italic = r.read_bool()?;
     let (family, family_name) = match r.read_u8()? {
@@ -618,6 +620,12 @@ pub(crate) fn decode_style_request(bytes: &[u8]) -> Result<StyleRequest, WireErr
         _ => return Err(WireError::InvalidTag),
     };
     let max_width = r.read_f32_raw()?;
+    if max_width.is_nan() || max_width == f32::NEG_INFINITY {
+        return Err(WireError::NonFiniteFloat);
+    }
+    if max_width < 0.0 {
+        return Err(WireError::NegativeDimension);
+    }
     let min_scale = r.read_f32()?.clamp(0.0, 1.0);
     let max_items = (r.read_u32()? as usize).clamp(1, MAX_ITEMS_CEILING);
     let analytic_fills = r.read_bool()?;
