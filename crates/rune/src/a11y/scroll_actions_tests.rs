@@ -529,10 +529,7 @@ fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
 #[test]
 fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
     use accesskit::{ActionRequest, TreeId};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    };
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 
     let mut rt = multi_viewport_runtime();
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -590,6 +587,29 @@ fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
     assert!(link.receive_core(rt.core_mut(), "Scroll"));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_offset_f64("board"), Some((140.0, 240.0)));
+
+    // Vertical page Scroll mid-glide accumulates from the animated target (not pre-frame offset).
+    let _ = link.service(&mut rt, "Scroll");
+    rt.update(|_, tx| tx.scroll_to("board", 140.0, 500.0));
+    assert!(rt.frame(1.0 / 60.0));
+    let (_, mid_y) = rt.scroll_offset_f64("board").expect("mid-glide page up offset");
+    assert!(mid_y < 500.0, "vertical glide still in flight: {mid_y}");
+    let _ = link.service(&mut rt, "Scroll");
+    link.queue_action(req(Ak::ScrollUp, page()));
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((140.0, 356.0)));
+
+    let _ = link.service(&mut rt, "Scroll");
+    rt.update(|_, tx| tx.scroll_to("board", 140.0, 100.0));
+    assert!(rt.frame(1.0 / 60.0));
+    let (_, mid_y) = rt.scroll_offset_f64("board").expect("mid-glide page down offset");
+    assert!(mid_y > 100.0, "vertical glide still in flight: {mid_y}");
+    let _ = link.service(&mut rt, "Scroll");
+    link.queue_actions([req(Ak::ScrollDown, page()), req(Ak::ScrollDown, page())]);
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((140.0, 388.0)));
 }
 
 #[test]
@@ -600,27 +620,11 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
     let mut link = crate::a11y::AccessibilityLink::new();
     link.activate();
     let initial = link.service(&mut rt, "Scroll").expect("initial AccessKit tree");
-    let id_of = |key: &str| {
-        initial
-            .nodes
-            .iter()
-            .find(|(_, n)| n.author_id() == Some(key))
-            .map(|(id, _)| *id)
-            .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
-    };
-    let pane_id = id_of("pane");
-    let strip_id = id_of("strip");
-    let board_id = id_of("board");
-    let fits_id = id_of("fits");
-    let plain_id = id_of("plain");
+    let id_of = |key: &str| initial.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).map(|(id, _)| *id).unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"));
+    let (pane_id, strip_id, board_id, fits_id, plain_id) = (id_of("pane"), id_of("strip"), id_of("board"), id_of("fits"), id_of("plain"));
 
     // Seed board at (50.0, 100.0) and publish the snapshot.
-    link.queue_action(ActionRequest {
-        action: Ak::SetScrollOffset,
-        target_tree: TreeId::ROOT,
-        target_node: board_id,
-        data: Some(ActionData::SetScrollOffset(Point { x: 50.0, y: 100.0 })),
-    });
+    link.queue_action(ActionRequest { action: Ak::SetScrollOffset, target_tree: TreeId::ROOT, target_node: board_id, data: Some(ActionData::SetScrollOffset(Point { x: 50.0, y: 100.0 })) });
     let _ = link.service(&mut rt, "Scroll");
     settle(&mut rt);
     let _ = link.service(&mut rt, "Scroll");
@@ -638,12 +642,7 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
 
     // Combine an in-frame vertical page scroll with a horizontal-only SetScrollPercent(-1 on Y):
     // both axes apply in one single frame without clobbering the updated Y offset.
-    link.queue_action(ActionRequest {
-        action: Ak::ScrollDown,
-        target_tree: TreeId::ROOT,
-        target_node: board_id,
-        data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
-    });
+    link.queue_action(ActionRequest { action: Ak::ScrollDown, target_tree: TreeId::ROOT, target_node: board_id, data: Some(ActionData::ScrollUnit(ScrollUnit::Page)) });
     link.queue_partial_scroll_offset(TreeId::ROOT, board_id, Some(100.0), None);
     assert!(link.receive_core(rt.core_mut(), "Scroll"));
     rt.frame(1.0 / 60.0);
@@ -661,10 +660,7 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
         (board_id, None, None),
     ] {
         link.queue_partial_scroll_offset(TreeId::ROOT, target, x, y);
-        assert!(
-            !link.receive_core(rt.core_mut(), "Scroll"),
-            "partial scroll offset ({x:?}, {y:?}) on {target:?} must be rejected"
-        );
+        assert!(!link.receive_core(rt.core_mut(), "Scroll"), "partial scroll offset ({x:?}, {y:?}) on {target:?} must be rejected");
     }
     settle(&mut rt);
     assert_eq!(rt.scroll_offset_f64("board"), Some((100.0, 464.0)));

@@ -642,33 +642,28 @@ pub(crate) fn run(
             if x == 0 && y == 0 { return false; }
             let view = host.view();
             let Some(i) = view.node_index(&path) else { return false };
-            let axes = view.nodes()[i].scroll_axes;
-            let Some(st) = view.scroll_state(view.nodes()[i].id) else { return false };
-            if pages && x == 0 {
-                if !axes.y() { return false; }
-                tx.scroll_page(path, y);
+            let n = &view.nodes()[i];
+            let axes = n.scroll_axes;
+            let Some(st) = view.scroll_state(n.id) else { return false };
+            let (dx, dy) = if pages { (f64::from(n.local.w) * 0.9, f64::from(n.local.h) * 0.9) } else { (LINE, LINE) };
+            let delta_x = if x != 0 {
+                if !axes.x() { return false; }
+                let d = st.x.toward(-dx * f64::from(x));
+                if !d.is_finite() { return false; }
+                Some(d)
             } else {
-                let r = view.drawn()[i];
-                let (dx, dy) = if pages { (f64::from(r[2]) * 0.9, f64::from(r[3]) * 0.9) } else { (LINE, LINE) };
-                let delta_x = if x != 0 {
-                    if !axes.x() { return false; }
-                    let d = st.x.toward(-dx * f64::from(x));
-                    if !d.is_finite() { return false; }
-                    Some(d)
-                } else {
-                    None
-                };
-                let delta_y = if y != 0 {
-                    if !axes.y() { return false; }
-                    let d = dy * f64::from(y);
-                    if !d.is_finite() { return false; }
-                    Some(d)
-                } else {
-                    None
-                };
-                if delta_x.is_none() && delta_y.is_none() { return false; }
-                tx.scroll_by_f64(path, delta_x, delta_y);
-            }
+                None
+            };
+            let delta_y = if y != 0 {
+                if !axes.y() { return false; }
+                let d = dy * f64::from(y);
+                if !d.is_finite() { return false; }
+                Some(d)
+            } else {
+                None
+            };
+            if delta_x.is_none() && delta_y.is_none() { return false; }
+            tx.scroll_by_f64(path, delta_x, delta_y);
             true
         }
         A11yAct::ScrollTo { x, y, set_x, set_y } => {
