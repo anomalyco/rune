@@ -5,7 +5,10 @@
 //!
 //! - **Zero startup and zero hot-path cost:** the `wasmi` interpreter (native) / Web Worker
 //!   (`wasm32`), the deflated `ratex-math.wasm` module, and the deflated KaTeX font pack are never
-//!   touched until the first math in a document is drawn.
+//!   touched until the first math in a document is drawn. On browser `wasm32`, the two deflated
+//!   assets are omitted from the app's `.wasm` binary and fetched lazily from `math/` (or the
+//!   base URL configured via [`set_web_math_base_url`]) on the first math render, falling back to
+//!   plain-text rendering if offline or unavailable.
 //! - **Host-enforced isolation:** every limit (16 KiB input, 40M fuel, 16 MiB linear memory,
 //!   250 ms wall-clock deadline, 4096×4096 max texture dim, 4 MiB max single bitmap, 2048 dash cap,
 //!   and full `RM01` wire validation) is enforced outside the guest. Any failure falls back to
@@ -22,6 +25,8 @@ mod cache;
 mod raster;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod sandbox;
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown"), test))]
+mod web_assets;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web_worker;
 mod wire;
@@ -342,17 +347,52 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
         Vec::new()
     };
     drop(evicted);
+    notify_clients();
+}
+
+fn notify_clients() {
     GENERATION.fetch_add(1, Ordering::Release);
-    let clients: Vec<Arc<ClientState>> = CLIENTS
-        .lock()
-        .map(|list| list.iter().filter_map(std::sync::Weak::upgrade).collect())
-        .unwrap_or_default();
+    let clients: Vec<Arc<ClientState>> =
+        CLIENTS.lock().map(|list| list.iter().filter_map(std::sync::Weak::upgrade).collect()).unwrap_or_default();
     for client in clients {
         let waker = client.waker.lock().ok().and_then(|w| w.clone());
         if let Some(w) = waker {
             w();
         }
     }
+}
+
+/// Marks every render buffered in `MathCache::waiting` as `Failed` (called on browser `wasm32`
+/// when lazy asset fetching fails so no `Pending` entries remain stuck in the cache).
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn fail_waiting() {
+    let waiting: Vec<Waiting> =
+        CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| guard.waiting.drain(..).collect())).unwrap_or_default();
+    for job in waiting {
+        finish_job(job.key, None);
+    }
+}
+
+/// Sets the base URL used on browser `wasm32` targets to lazily fetch `ratex-math.wasm.deflate`
+/// and `katex-fonts.pack.deflate` on the first math render (defaults to `"math/"`).
+///
+/// Has no effect on native targets, which embed both assets directly.
+pub fn set_web_math_base_url(base_url: impl AsRef<str>) {
+    set_web_math_base_url_inner(base_url.as_ref());
+}
+
+fn set_web_math_base_url_inner(base_url: &str) {
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if web_worker::set_base_url(base_url) {
+        raster::clear_font_store();
+        let cleared_failed =
+            CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| guard.clear_failed())).unwrap_or(false);
+        if cleared_failed {
+            notify_clients();
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let _ = base_url;
 }
 
 /// Sends what a full queue held back while it has room (on the UI thread: the web worker's queue
@@ -457,6 +497,10 @@ pub(crate) fn is_rendered(source: &str) -> bool {
 pub(crate) fn poll_or_enqueue(source: &str, body_pt: f32, ink: Color, scale: f32) -> MathStatus {
     let trimmed = source.trim();
     if trimmed.is_empty() || trimmed.len() > MAX_INPUT_BYTES {
+        return MathStatus::Failed;
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    if web_worker::assets_failed() {
         return MathStatus::Failed;
     }
     pump_waiting();

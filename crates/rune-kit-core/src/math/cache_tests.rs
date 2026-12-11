@@ -295,3 +295,31 @@ fn math_gauge_tracks_ready_bitmap_bytes_across_insert_remove_and_clear() {
     assert_eq!(c.gauge_bytes(), 0);
     assert!(c.entries.contains_key(&key("pending")), "pending render preserved");
 }
+
+#[test]
+fn clear_failed_drops_only_failed_entries_and_keeps_lru_consistent() {
+    let mut c = MathCache::default();
+    c.insert(
+        key("ready"),
+        CacheEntry::Ready(RenderedMath {
+            id: 1,
+            pixels: Pixels::new(),
+            width_pt: 10.0,
+            height_pt: 10.0,
+            baseline_pt: 8.0,
+            margin_pt: 1.0,
+            byte_len: 512,
+        }),
+    );
+    c.insert(key("pending"), CacheEntry::Pending);
+    c.insert(key("failed-1"), CacheEntry::Failed);
+    c.insert(key("failed-2"), CacheEntry::Failed);
+
+    assert!(c.clear_failed());
+    assert!(!c.clear_failed());
+    assert!(c.entries.contains_key(&key("ready")));
+    assert!(c.entries.contains_key(&key("pending")));
+    assert!(!c.entries.contains_key(&key("failed-1")));
+    assert!(!c.entries.contains_key(&key("failed-2")));
+    assert_eq!(c.lru_keys().len(), c.entries.len());
+}

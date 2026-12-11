@@ -1,7 +1,8 @@
 //! Host-side KaTeX font rasteriser (`skrifa` + `tiny-skia`) for validated `RM01` display lists.
 //!
-//! - Zero work at startup: the deflated 20-font KaTeX pack inflates once on the first math
-//!   rasterisation, and each individual TTF is parsed with `skrifa::FontRef` lazily on first use.
+//! - Zero work at startup: the deflated 20-font KaTeX pack (embedded on native, lazily fetched
+//!   on browser `wasm32` via `web_worker`) inflates once on the first math rasterisation, and
+//!   each individual TTF is parsed with `skrifa::FontRef` lazily on first use.
 //! - Hard texture and memory bounds: `px_w <= 4096`, `px_h <= 4096` (safe on both `ImageAtlas`
 //!   8192 and WebGL2 `max_texture_dimension_2d = 4096`), `px_w * px_h <= 1_048_576` (4 MiB max
 //!   RGBA against an 8 MiB LRU cache, preventing self-eviction / whole-cache wipes).
@@ -33,7 +34,8 @@ const KATEX_EM_RATIO: f32 = 1.21;
 /// Hard ceiling on inflating `katex-fonts.pack.deflate` (actual pack is 514,049 bytes).
 const MAX_FONT_PACK_BYTES: usize = 1024 * 1024;
 
-static KATEX_FONTS_PACK_DEFLATE: &[u8] = include_bytes!("../../assets/math/katex-fonts.pack.deflate");
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) static KATEX_FONTS_PACK_DEFLATE: &[u8] = include_bytes!("../../assets/math/katex-fonts.pack.deflate");
 
 const FONT_NAMES: [&str; 20] = [
     "AMS-Regular",
@@ -74,12 +76,8 @@ fn font_index(name: &str) -> Option<usize> {
     FONT_NAMES.binary_search(&stripped).ok()
 }
 
-fn load_font_store() -> Option<FontStore> {
-    let mut pack = miniz_oxide::inflate::decompress_to_vec_with_limit(
-        KATEX_FONTS_PACK_DEFLATE,
-        MAX_FONT_PACK_BYTES,
-    )
-    .ok()?;
+pub(super) fn load_font_store_from_deflate(deflated: &[u8]) -> Option<FontStore> {
+    let mut pack = miniz_oxide::inflate::decompress_to_vec_with_limit(deflated, MAX_FONT_PACK_BYTES).ok()?;
     if pack.len() < 8 || &pack[..4] != b"KF01" {
         return None;
     }
@@ -115,6 +113,22 @@ fn load_font_store() -> Option<FontStore> {
         ranges,
         _lease: lease,
     })
+}
+
+fn load_font_store() -> Option<FontStore> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        load_font_store_from_deflate(KATEX_FONTS_PACK_DEFLATE)
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        let deflated = super::web_worker::fonts_pack_deflate()?;
+        let store = load_font_store_from_deflate(&deflated);
+        if store.is_none() {
+            super::web_worker::note_fonts_decode_failed();
+        }
+        store
+    }
 }
 
 fn font_store() -> Option<Arc<FontStore>> {
