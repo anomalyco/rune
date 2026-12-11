@@ -10,7 +10,7 @@ use taffy::style::{
     LengthPercentageAuto, Overflow, Position, RepetitionCount, Style, TrackSizingFunction,
 };
 
-use super::{escape_cow, write_escaped};
+use super::page::BoundedWriter;
 use crate::color::Color;
 use crate::el::{GradientGeometry, RadialGradient, TextSpec, Visual};
 
@@ -602,12 +602,26 @@ pub(super) fn text(spec: &TextSpec, d: &mut Decls) {
 
 /// The text with its spans (weight, size, colour, code backgrounds, underlines) and its links.
 pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -> String {
+    let mut writer = BoundedWriter::new(0, None);
+    text_html_bounded(spec, input, &mut writer)
+        .expect("unbounded text_html cannot exceed byte limit")
+}
+
+/// Bounded counterpart to [`text_html`]: writes escaped inline HTML through `writer`, aborting
+/// immediately with `Err(running_bytes)` once exceeding the configured byte cap (even partway
+/// through a single large rich-text node).
+pub(super) fn text_html_bounded(
+    spec: &TextSpec,
+    input: Option<&crate::el::InputSpec>,
+    writer: &mut BoundedWriter,
+) -> Result<String, usize> {
     let content = spec.display_str(input);
     if content.is_empty() && spec.cold.source.is_some() {
-        return spec
-            .extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT)
-            .map(|t| match escape_cow(&t) { Cow::Borrowed(_) => t.into_owned(), Cow::Owned(s) => s })
-            .unwrap_or_default();
+        let mut out = String::new();
+        if let Some(t) = spec.extract_slice_for(content, 0, 0, crate::el::Extract::EXPORT) {
+            writer.push_escaped(&mut out, &t)?;
+        }
+        return Ok(out);
     }
     let hrefs: Vec<Option<String>> = spec.cold.links.iter()
         .map(|l| spec.resolved_link_href(l, crate::el::LinkIds::Relative))
@@ -629,7 +643,8 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
     cuts.retain(|&c| c <= content.len() && content.is_char_boundary(c) && !images.iter().any(|&(a, b)| a < c && c < b));
     cuts.sort_unstable();
     cuts.dedup();
-    let mut out = String::with_capacity(content.len());
+    let cap = writer.remaining().map_or(content.len(), |rem| content.len().min(rem));
+    let mut out = String::with_capacity(cap);
     let mut style = String::new();
     let mut span_feats: Vec<([u8; 4], u16)> = Vec::new();
     let mut open_link: Option<usize> = None;
@@ -643,16 +658,18 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             .find(|&(_, &(s, e))| (s as usize) <= a && b <= e as usize)
             .map(|(k, _)| k);
         if link != open_link {
-            if open_nowrap.take().is_some() { out.push_str("</span>"); }
-            if open_link.is_some() { out.push_str("</a>"); }
+            if open_nowrap.take().is_some() { writer.push_str(&mut out, "</span>")?; }
+            if open_link.is_some() { writer.push_str(&mut out, "</a>")?; }
             if let Some(k) = link && let Some(href) = &hrefs[k] {
-                out.push_str("<a href=\""); write_escaped(&mut out, href); out.push_str("\">");
+                writer.push_str(&mut out, "<a href=\"")?;
+                writer.push_escaped(&mut out, href)?;
+                writer.push_str(&mut out, "\">")?;
             }
             open_link = link;
         }
         if nowrap != open_nowrap {
-            if open_nowrap.is_some() { out.push_str("</span>"); }
-            if nowrap.is_some() { out.push_str("<span style=\"white-space:pre\">"); }
+            if open_nowrap.is_some() { writer.push_str(&mut out, "</span>")?; }
+            if nowrap.is_some() { writer.push_str(&mut out, "<span style=\"white-space:pre\">")?; }
             open_nowrap = nowrap;
         }
         // What a reader of the page sees: no uncopied bytes, an image by its label.
@@ -739,16 +756,16 @@ pub(super) fn text_html(spec: &TextSpec, input: Option<&crate::el::InputSpec>) -
             if !span_expand_lh { style.push_str("line-height:0;"); }
         }
         if style.is_empty() {
-            write_escaped(&mut out, &text);
+            writer.push_escaped(&mut out, &text)?;
         } else {
-            out.push_str("<span style=\"");
-            write_escaped(&mut out, style.trim_end_matches(';'));
-            out.push_str("\">");
-            write_escaped(&mut out, &text);
-            out.push_str("</span>");
+            writer.push_str(&mut out, "<span style=\"")?;
+            writer.push_escaped(&mut out, style.trim_end_matches(';'))?;
+            writer.push_str(&mut out, "\">")?;
+            writer.push_escaped(&mut out, &text)?;
+            writer.push_str(&mut out, "</span>")?;
         }
     }
-    if open_nowrap.is_some() { out.push_str("</span>"); }
-    if open_link.is_some() { out.push_str("</a>"); }
-    out
+    if open_nowrap.is_some() { writer.push_str(&mut out, "</span>")?; }
+    if open_link.is_some() { writer.push_str(&mut out, "</a>")?; }
+    Ok(out)
 }

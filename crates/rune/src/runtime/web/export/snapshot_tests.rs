@@ -471,6 +471,129 @@ fn tx_snapshot_static_html_runs_synchronously_and_respects_live_only() {
 }
 
 #[test]
+fn runtime_snapshot_aborts_early_inside_single_large_rich_text_node() {
+    // 1. Single huge rich-text node with hundreds of styled spans and inline links.
+    let mut rich_str = String::new();
+    let mut spans = Vec::new();
+    let mut links = Vec::new();
+    for i in 0..400usize {
+        let start = rich_str.len();
+        let word = format!("item-{i:03} ");
+        rich_str.push_str(&word);
+        let end = start + word.len() - 1;
+        if i % 2 == 0 {
+            spans.push(crate::Span::new(start, end).bold());
+        } else {
+            links.push(Link::new(start..end, format!("https://example.com/item/{i}")));
+        }
+    }
+
+    let mut rich_el = rich(rich_str.clone(), spans.clone()).font(crate::tok::type_::BODY);
+    for link in &links {
+        rich_el = rich_el.link(link.clone());
+    }
+    let rich_spec = rich_el.text.as_deref().expect("rich element carries TextSpec");
+    let full_inner = css::text_html(rich_spec, None);
+    assert!(full_inner.len() > 15_000, "expected large rich inner HTML, got {}", full_inner.len());
+
+    // Direct bounded writer check: aborts partway through the single rich-text node.
+    let mut bounded = super::super::page::BoundedWriter::new(0, Some(256));
+    let inner_err = css::text_html_bounded(rich_spec, None, &mut bounded)
+        .expect_err("tight budget must abort partway through rich text");
+    assert!(
+        inner_err > 256 && inner_err < 1024,
+        "expected incremental abort near 256B, got {inner_err} (full inner: {})",
+        full_inner.len()
+    );
+
+    // End-to-end runtime snapshot check on the single large rich-text node.
+    struct RichState {
+        text: String,
+        spans: Vec<crate::Span>,
+        links: Vec<Link>,
+    }
+    fn rich_view(s: &RichState, _: &mut Cx<RichState>) -> El {
+        let mut node = rich(s.text.clone(), s.spans.clone())
+            .key("huge-rich")
+            .font(crate::tok::type_::BODY);
+        for link in &s.links {
+            node = node.link(link.clone());
+        }
+        col().key("root").w_full().role("main").child(node)
+    }
+
+    let mut rt = Runtime::new(
+        RichState { text: rich_str, spans, links },
+        rich_view,
+        (400.0, 600.0),
+        Env::default(),
+    );
+    rt.page_mode();
+    rt.frame(0.0);
+
+    let full = rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("default 512 KiB cap must fit rich-text scene");
+    let exact = full.byte_len();
+    assert!(exact > 15_000, "expected >15 KiB snapshot, got {exact}");
+
+    let cap = 2048;
+    let err = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(cap))
+        .expect_err("snapshot must abort inside single large rich-text node");
+    assert!(
+        matches!(err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes } if max_bytes == cap && actual > cap && actual < exact / 4),
+        "expected early incremental abort inside rich-text node (exact={exact}): {err:?}"
+    );
+
+    let at_cap = rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(exact))
+        .expect("exact max_bytes cap must succeed for rich-text node");
+    assert_eq!(at_cap.byte_len(), exact);
+
+    // 2. Single text node whose raw length fits the cap, but HTML entity escaping overflows it.
+    let entity_raw = "<&>\"'".repeat(2_000);
+    let entity_el = text(entity_raw).font(crate::tok::type_::BODY);
+    let entity_spec = entity_el.text.as_deref().expect("text element carries TextSpec");
+    let mut entity_writer = super::super::page::BoundedWriter::new(0, Some(12_000));
+    let entity_err = css::text_html_bounded(entity_spec, None, &mut entity_writer)
+        .expect_err("entity expansion must abort incrementally before escaping full string");
+    assert!(
+        entity_err > 12_000 && entity_err <= 12_006,
+        "expected abort on the exact entity crossing 12000B, got {entity_err}"
+    );
+
+    // 3. Single text node whose raw plain-text length already exceeds max_bytes aborts before
+    // building the full snapshot (and still succeeds at the exact cap).
+    let plain_raw = "a".repeat(20_000);
+    let mut plain_rt = Runtime::new(
+        plain_raw,
+        |s: &String, _: &mut Cx<String>| {
+            col()
+                .key("root")
+                .w_full()
+                .role("main")
+                .child(text(s.clone()).key("huge-plain").font(crate::tok::type_::BODY))
+        },
+        (400.0, 600.0),
+        Env::default(),
+    );
+    plain_rt.page_mode();
+    plain_rt.frame(0.0);
+    let plain_full = plain_rt
+        .snapshot_static_html(StaticHtmlOptions::default())
+        .expect("default cap must fit 20 KiB plain text");
+    let plain_exact = plain_full.byte_len();
+    let plain_err = plain_rt
+        .snapshot_static_html(StaticHtmlOptions::new().max_bytes(1024))
+        .expect_err("20 KiB single text node must fail under 1 KiB cap");
+    assert!(
+        matches!(plain_err, StaticHtmlError::ExceedsMaxBytes { actual, max_bytes: 1024 } if actual > 1024 && actual < plain_exact),
+        "expected early abort before full CSS/class serialization (exact={plain_exact}): {plain_err:?}"
+    );
+}
+
+#[test]
 fn static_html_snapshot_preserves_el_and_node_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
     assert_eq!(std::mem::size_of::<crate::runtime::Node>(), 144, "Node must remain 144 bytes");

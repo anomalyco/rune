@@ -330,19 +330,35 @@ pub(crate) fn page(widths: &[(f32, Vec<ExportNode>)]) -> (String, String) {
     (body, css)
 }
 
-struct BoundedWriter {
+pub(super) struct BoundedWriter {
     used: usize,
     limit: Option<usize>,
 }
 
 impl BoundedWriter {
     #[inline]
-    fn new(base_bytes: usize, limit: Option<usize>) -> Self {
+    pub(super) fn new(base_bytes: usize, limit: Option<usize>) -> Self {
         Self { used: base_bytes, limit }
     }
 
     #[inline]
-    fn reserve(&mut self, bytes: usize) -> Result<(), usize> {
+    pub(super) fn remaining(&self) -> Option<usize> {
+        self.limit.map(|limit| limit.saturating_sub(self.used))
+    }
+
+    #[inline]
+    pub(super) fn would_fit(&self, bytes: usize) -> Result<(), usize> {
+        let next = self.used.saturating_add(bytes);
+        if let Some(limit) = self.limit
+            && next > limit
+        {
+            return Err(next);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn reserve(&mut self, bytes: usize) -> Result<(), usize> {
         let next = self.used.saturating_add(bytes);
         if let Some(limit) = self.limit
             && next > limit
@@ -354,16 +370,38 @@ impl BoundedWriter {
     }
 
     #[inline]
-    fn push(&mut self, out: &mut String, ch: char) -> Result<(), usize> {
+    pub(super) fn push(&mut self, out: &mut String, ch: char) -> Result<(), usize> {
         self.reserve(ch.len_utf8())?;
         out.push(ch);
         Ok(())
     }
 
     #[inline]
-    fn push_str(&mut self, out: &mut String, s: &str) -> Result<(), usize> {
+    pub(super) fn push_str(&mut self, out: &mut String, s: &str) -> Result<(), usize> {
         self.reserve(s.len())?;
         out.push_str(s);
+        Ok(())
+    }
+
+    pub(super) fn push_escaped(&mut self, out: &mut String, s: &str) -> Result<(), usize> {
+        // Escaping never shrinks `s` (`escaped_len(s) >= s.len()`), so abort in O(1) if even the
+        // raw UTF-8 length exceeds the remaining budget.
+        self.would_fit(s.len())?;
+        let mut last = 0;
+        for (i, &b) in s.as_bytes().iter().enumerate() {
+            let idx = super::HTML_ESCAPE_LUT[b as usize];
+            if idx == 0 {
+                continue;
+            }
+            if i > last {
+                self.push_str(out, &s[last..i])?;
+            }
+            self.push_str(out, super::HTML_ESCAPES[idx as usize])?;
+            last = i + 1;
+        }
+        if last < s.len() {
+            self.push_str(out, &s[last..])?;
+        }
         Ok(())
     }
 
