@@ -1,12 +1,16 @@
-//! Rebuild the TalkBack focus index from the mirrored AccessKit tree.
+//! Rebuild the TalkBack focus and semantics index from the mirrored AccessKit tree.
 
 use std::borrow::Cow;
 
 use accesskit::{Action, Affine, Node, NodeId, Rect, Role};
 
+use super::super::semantics::{
+    ActivePane, AndroidNodeSemantics, CollectionContext, custom_actions_for_node,
+    derive_collection_info, derive_collection_item, pane_event_class_name, pane_title_for_node,
+};
 use super::{
     AndroidNodeProps, AndroidTreeIndex, IndexedNode, android_class_name, is_grouping_role,
-    is_text_input, needs_flag_lookup, resets_grouping_scope,
+    is_text_input, resets_grouping_scope,
 };
 use crate::a11y::roles;
 
@@ -17,12 +21,23 @@ impl AndroidTreeIndex {
         }
         self.dirty = false;
         self.props_by_id.clear();
+        self.semantics_by_id.clear();
         self.entries.clear();
+        self.pending_panes.clear();
         let Some(root) = self.root else {
             return;
         };
         let mut visited = rustc_hash::FxHashSet::default();
-        self.walk(root, Affine::IDENTITY, false, true, &mut visited);
+        let mut root_ordinal = 0i32;
+        self.walk(
+            root,
+            Affine::IDENTITY,
+            false,
+            true,
+            None,
+            &mut root_ordinal,
+            &mut visited,
+        );
     }
 
     fn walk(
@@ -31,6 +46,8 @@ impl AndroidTreeIndex {
         parent_transform: Affine,
         in_group: bool,
         is_root: bool,
+        collection_ctx: Option<CollectionContext>,
+        ordinal: &mut i32,
         visited: &mut rustc_hash::FxHashSet<u64>,
     ) {
         if !visited.insert(id.0) {
@@ -52,7 +69,15 @@ impl AndroidTreeIndex {
         let role = node.role();
         if !is_root && matches!(role, Role::GenericContainer | Role::TextRun) {
             for &child in node.children() {
-                self.walk(child, transform, in_group, false, visited);
+                self.walk(
+                    child,
+                    transform,
+                    in_group,
+                    false,
+                    collection_ctx,
+                    ordinal,
+                    visited,
+                );
             }
             return;
         }
@@ -115,8 +140,47 @@ impl AndroidTreeIndex {
 
         self.props_by_id.insert(id.0, props);
 
+        let custom_actions = custom_actions_for_node(&node, &mut self.custom_action_ids);
+        let pane_title = pane_title_for_node(&node, &self.nodes);
+        if let Some(ref title) = pane_title {
+            self.pending_panes.push((
+                id,
+                ActivePane {
+                    title: title.clone(),
+                    is_root,
+                    class_name: pane_event_class_name(role),
+                },
+            ));
+        }
+
+        let (collection, collection_item, child_collection_ctx, fresh_child_ordinal) =
+            if let Some((col_info, new_ctx)) =
+                derive_collection_info(role, &node, &self.nodes, self.focus, collection_ctx)
+            {
+                (Some(col_info), None, Some(new_ctx), true)
+            } else {
+                let (item, child_ctx, fresh) = derive_collection_item(
+                    role,
+                    &node,
+                    &filtered_children,
+                    &self.nodes,
+                    collection_ctx,
+                    ordinal,
+                );
+                (None, item, child_ctx, fresh)
+            };
+
+        let semantics = AndroidNodeSemantics {
+            flags: props.to_flags(),
+            collection,
+            collection_item,
+            pane_title,
+            custom_actions,
+        };
+        self.semantics_by_id.insert(id.0, semantics);
+
         let class_name = android_class_name(&node);
-        if !is_root && needs_flag_lookup(class_name) {
+        if !is_root {
             let bounds_px = node.bounds().map(|r| transform_rect_px(transform, r));
             let android_clickable = clickable || (focusable && !is_focused && !range_control);
             self.entries.push(IndexedNode {
@@ -140,8 +204,31 @@ impl AndroidTreeIndex {
             in_group
         };
 
-        for &child in node.children() {
-            self.walk(child, transform, child_in_group, false, visited);
+        if fresh_child_ordinal {
+            let mut next_ordinal = 0i32;
+            for &child in node.children() {
+                self.walk(
+                    child,
+                    transform,
+                    child_in_group,
+                    false,
+                    child_collection_ctx,
+                    &mut next_ordinal,
+                    visited,
+                );
+            }
+        } else {
+            for &child in node.children() {
+                self.walk(
+                    child,
+                    transform,
+                    child_in_group,
+                    false,
+                    child_collection_ctx,
+                    ordinal,
+                    visited,
+                );
+            }
         }
     }
 

@@ -1,12 +1,17 @@
-//! Android accessibility (TalkBack) adapter, scroll pacing, and per-role focusability rules.
+//! Android accessibility (TalkBack) adapter, scroll pacing, per-role focusability rules, and
+//! TalkBack semantics overlays (custom actions, collection positions, and pane titles).
 //!
-//! `focusable` and `throttle` compile on every target so host unit tests exercise the grouping
-//! policy and 100 ms scroll-pacing state machine without an Android emulator. The JNI bridge to
+//! `focusable`, `semantics`, and `throttle` compile on every target so host unit tests exercise
+//! the grouping policy, custom action ID mapping/routing, collection derivation, pane-title
+//! tracking, and 100 ms scroll-pacing state machine without an Android emulator. The JNI bridge to
 //! `accesskit_android::Adapter` compiles on `target_os = "android"` with `feature = "accessibility"`.
 
 pub(crate) mod focusable;
 #[cfg(test)]
 mod focusable_tests;
+pub(crate) mod semantics;
+#[cfg(test)]
+mod semantics_tests;
 pub(crate) mod throttle;
 #[cfg(test)]
 mod throttle_tests;
@@ -15,6 +20,7 @@ mod throttle_tests;
 mod bridge {
     use std::time::Duration;
 
+    use accesskit::{ActionHandler, ActionRequest, NodeId};
     use accesskit_android::jni::JNIEnv;
     use accesskit_android::jni::objects::JObject;
     use accesskit_android::jni::sys::{jfloat, jint};
@@ -26,20 +32,27 @@ mod bridge {
     use crate::time::Instant;
 
     use super::focusable::{AndroidTreeIndex, NodeQuery};
+    use super::semantics::{FOCUS_ACCESSIBILITY, FOCUS_INPUT, PaneEvent};
     use super::throttle::{self, Effect, Event, State};
 
-    const FOCUS_INPUT: jint = 1;
+    const ACTION_FOCUS: jint = 1 << 0;
+    const ACTION_ACCESSIBILITY_FOCUS: jint = 1 << 6;
+    const ACTION_CLEAR_ACCESSIBILITY_FOCUS: jint = 1 << 7;
 
     /// Outcome of a frame or wake accessibility sync turn.
     pub(crate) struct SyncOutcome {
         /// Events that must be raised on the UI thread after releasing host borrows.
         pub(crate) events: Option<QueuedEvents>,
+        /// Pane appearance/title/disappearance transitions to raise on API 28+ after releasing
+        /// host borrows.
+        pub(crate) pane_events: Vec<PaneEvent>,
         /// Delayed wake to schedule when scroll updates are held inside the 100 ms cooldown.
         pub(crate) wake_after: Option<(Attempt, Duration)>,
     }
 
     /// Per-view Android accessibility adapter bridging `AccessibilityLink`,
-    /// `accesskit_android::Adapter`, per-role focusability indexing, and scroll pacing.
+    /// `accesskit_android::Adapter`, per-role focusability and semantics indexing, and scroll
+    /// pacing.
     pub(crate) struct Adapter {
         link: AccessibilityLink,
         activation: Activation,
@@ -90,19 +103,20 @@ mod bridge {
 
         /// Drops any pending scroll-hold timer (on pause, surface detach, or shutdown).
         pub(crate) fn reset_throttle(&mut self) {
-            let _ = throttle::step(&mut self.seq, &mut self.throttle, Event::Reset);
+            drop(throttle::step(&mut self.seq, &mut self.throttle, Event::Reset));
         }
 
         fn apply_throttle(&mut self, rt: &mut RuntimeCore, event: Event) -> SyncOutcome {
             let mut outcome = SyncOutcome {
                 events: None,
+                pane_events: Vec::new(),
                 wake_after: None,
             };
             for effect in throttle::step(&mut self.seq, &mut self.throttle, event) {
                 match effect {
                     Effect::SyncNow => {
                         if let Some(update) = self.link.update(rt) {
-                            self.index.apply_update(&update);
+                            outcome.pane_events = self.index.apply_update_and_pane_events(&update);
                             outcome.events = self.inner.update_if_active(|| update);
                         }
                     }
@@ -114,18 +128,49 @@ mod bridge {
             outcome
         }
 
+        /// Resolves the exact AccessKit [`NodeId`] mapped by `accesskit_android` for
+        /// `virtual_view_id` via a side-effect-free `ACTION_FOCUS` probe on `self.inner`.
+        fn resolve_exact_node_id(
+            &mut self,
+            env: &mut JNIEnv<'_>,
+            virtual_view_id: jint,
+        ) -> Option<NodeId> {
+            struct NodeIdProbe(Option<NodeId>);
+            impl ActionHandler for NodeIdProbe {
+                fn do_action(&mut self, request: ActionRequest) {
+                    self.0 = Some(request.target_node);
+                }
+            }
+            let null = JObject::null();
+            let probe_action = PlatformAction::from_java(env, ACTION_FOCUS, &null)?;
+            let mut probe = NodeIdProbe(None);
+            if let Some(events) =
+                self.inner.perform_action(&mut probe, virtual_view_id, &probe_action)
+            {
+                drop(events);
+            }
+            probe.0
+        }
+
         pub(crate) fn create_accessibility_node_info<'local>(
             &mut self,
             env: &mut JNIEnv<'local>,
             host: &JObject,
             virtual_view_id: jint,
         ) -> JObject<'local> {
-            self.inner.create_accessibility_node_info(
+            let info = self.inner.create_accessibility_node_info(
                 &mut self.activation,
                 env,
                 host,
                 virtual_view_id,
-            )
+            );
+            if !info.is_null()
+                && virtual_view_id >= 0
+                && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+            {
+                self.index.bind_virtual_view(virtual_view_id, node_id);
+            }
+            info
         }
 
         pub(crate) fn find_focus<'local>(
@@ -139,15 +184,58 @@ mod bridge {
             if focus_type == FOCUS_INPUT && self.index.focus_is_root() {
                 return JObject::null();
             }
-            self.inner.find_focus(&mut self.activation, env, host, focus_type)
+            let info = self.inner.find_focus(&mut self.activation, env, host, focus_type);
+            if !info.is_null()
+                && focus_type == FOCUS_ACCESSIBILITY
+                && let Some(vvid) = self.index.accessibility_focus()
+                && vvid >= 0
+                && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
+            {
+                self.index.bind_virtual_view(vvid, node_id);
+            }
+            info
+        }
+
+        pub(crate) fn perform_custom_action(
+            &mut self,
+            env: &mut JNIEnv<'_>,
+            virtual_view_id: jint,
+            action: jint,
+        ) -> bool {
+            let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id) else {
+                return false;
+            };
+            if virtual_view_id >= 0 {
+                self.index.bind_virtual_view(virtual_view_id, node_id);
+            }
+            let Some(request) = self.index.resolve_custom_action_for_node(node_id, action) else {
+                return false;
+            };
+            self.actions.do_action(request);
+            true
         }
 
         pub(crate) fn perform_action(
             &mut self,
+            env: &mut JNIEnv<'_>,
             virtual_view_id: jint,
+            raw_action: jint,
             action: &PlatformAction,
         ) -> Option<QueuedEvents> {
-            self.inner.perform_action(&mut self.actions, virtual_view_id, action)
+            let events = self.inner.perform_action(&mut self.actions, virtual_view_id, action)?;
+            if raw_action == ACTION_ACCESSIBILITY_FOCUS {
+                self.index.set_accessibility_focus(Some(virtual_view_id));
+                if virtual_view_id >= 0
+                    && let Some(node_id) = self.resolve_exact_node_id(env, virtual_view_id)
+                {
+                    self.index.bind_virtual_view(virtual_view_id, node_id);
+                }
+            } else if raw_action == ACTION_CLEAR_ACCESSIBILITY_FOCUS
+                && self.index.accessibility_focus() == Some(virtual_view_id)
+            {
+                self.index.set_accessibility_focus(None);
+            }
+            Some(events)
         }
 
         pub(crate) fn on_hover_event(
@@ -159,8 +247,31 @@ mod bridge {
             self.inner.on_hover_event(&mut self.activation, action, x, y)
         }
 
-        pub(crate) fn node_flags(&mut self, query: &NodeQuery<'_>) -> jint {
-            self.index.flags_for_query(query)
+        pub(crate) fn node_semantics_json(
+            &mut self,
+            env: &mut JNIEnv<'_>,
+            virtual_view_id: Option<jint>,
+            focus_type: jint,
+            query: &NodeQuery<'_>,
+        ) -> Option<String> {
+            if focus_type != FOCUS_INPUT {
+                let effective_vvid = if focus_type == FOCUS_ACCESSIBILITY {
+                    self.index.accessibility_focus()
+                } else {
+                    virtual_view_id
+                };
+                if let Some(vvid) = effective_vvid
+                    && let Some(node_id) = self.resolve_exact_node_id(env, vvid)
+                {
+                    if vvid >= 0 {
+                        self.index.bind_virtual_view(vvid, node_id);
+                    }
+                    return self.index.semantics_for_node(node_id).to_json();
+                }
+            }
+            self.index
+                .semantics_for_query(virtual_view_id, focus_type, query)
+                .to_json()
         }
     }
 }

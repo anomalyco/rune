@@ -183,6 +183,8 @@ pub(super) fn dispatch_with_target(
     let mut pending_ui: Option<(Arc<Mutex<Option<ViewBridge>>>, f32, Presentation)> = None;
     #[cfg(feature = "accessibility")]
     let mut queued_a11y_events: Option<accesskit_android::QueuedEvents> = None;
+    #[cfg(feature = "accessibility")]
+    let mut queued_a11y_pane_events: Vec<crate::a11y::android::semantics::PaneEvent> = Vec::new();
     let is_suspend = matches!(
         event,
         Event::Paused
@@ -535,6 +537,7 @@ pub(super) fn dispatch_with_target(
                                 unsafe { schedule_a11y_wake(env, host, attempt, delay) };
                             }
                             queued_a11y_events = sync.events;
+                            queued_a11y_pane_events = sync.pane_events;
                         }
                     } else if pre_draw_changed {
                         host.state.pending_wake = true;
@@ -614,6 +617,11 @@ pub(super) fn dispatch_with_target(
     if let Some(events) = queued_a11y_events {
         // SAFETY: `HOST` borrow has ended; raise queued events on the UI thread.
         unsafe { a11y::raise_events(env, view_obj, events) };
+    }
+    #[cfg(feature = "accessibility")]
+    if !queued_a11y_pane_events.is_empty() {
+        // SAFETY: `HOST` borrow has ended; raise queued pane transition events on the UI thread.
+        unsafe { a11y::raise_pane_events(env, view_obj, &queued_a11y_pane_events) };
     }
     #[cfg(not(feature = "accessibility"))]
     let _ = view_obj;
