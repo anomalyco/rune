@@ -371,8 +371,11 @@ fn link_focus_unmount_exit_transition_rebuild_disabled_inert_and_link_removal() 
 
 #[test]
 fn link_focus_single_text_wrap_multiline_live_only_zero_cost_and_sizes() {
-    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    }
     assert!(std::mem::size_of::<crate::el::TextCold>() <= 96);
     assert!(std::mem::size_of::<crate::el::Handlers>() <= 128);
 

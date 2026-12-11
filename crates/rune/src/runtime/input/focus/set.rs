@@ -151,7 +151,7 @@ impl RuntimeCore {
     }
 
     pub(in crate::runtime) fn set_focus_notifying_with_select(&mut self, app: &mut dyn AppDriver, path: Option<String>, keyboard: bool, select_all: bool) -> (bool, bool) {
-        self.set_focus_notifying_with_links(app, path, keyboard, select_all, links::LinkFocusEntry::None)
+        self.set_focus_notifying_with_links(app, path, keyboard, select_all, link_focus::LinkFocusEntry::None)
     }
 
     pub(super) fn set_focus_notifying_with_links(
@@ -160,7 +160,7 @@ impl RuntimeCore {
         path: Option<String>,
         keyboard: bool,
         select_all: bool,
-        link_entry: links::LinkFocusEntry,
+        link_entry: link_focus::LinkFocusEntry,
     ) -> (bool, bool) {
         let (changed, cb_changed, cb_tx) = self.set_focus_collecting_with_links(app, path, keyboard, select_all, link_entry);
         if let Some(mut cb_tx) = cb_tx {
@@ -179,19 +179,19 @@ impl RuntimeCore {
         path: Option<String>,
         keyboard: bool,
         select_all: bool,
-        link_entry: links::LinkFocusEntry,
+        link_entry: link_focus::LinkFocusEntry,
     ) -> (bool, bool, Option<Tx>) {
         let old_path = self.kbd.focus.owned();
         let moved = old_path.as_deref() != path.as_deref();
         let changed = self.set_focus_entry(app, path, keyboard, focus_machine::FocusPass::Settle, select_all);
         match link_entry {
-            links::LinkFocusEntry::None => {}
-            links::LinkFocusEntry::Enter { backward } => {
+            link_focus::LinkFocusEntry::None => {}
+            link_focus::LinkFocusEntry::Enter { backward } => {
                 if let Some(i) = self.focused_index() && self.tree.nodes[i].input.is_none() {
                     self.edit.enter_links(&self.tree.nodes[i], backward);
                 }
             }
-            links::LinkFocusEntry::Index(k) => self.edit.set_link_focus(k),
+            link_focus::LinkFocusEntry::Index(k) => self.edit.set_link_focus(k),
         }
         let focus_cb = if moved { self.notify_focus_change(app, old_path.as_deref(), None) } else { None };
         let link_cb = self.notify_link_focus_change(app, None);

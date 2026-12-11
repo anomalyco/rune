@@ -395,16 +395,16 @@ impl RuntimeCore {
     /// `Tx::restore_menu_return_focus`) or scrolls `target`'s viewport. Callback requests merge
     /// into `tx` so overrides take effect in the same frame, as Tab, F6 and arrow keys move focus.
     pub(in crate::runtime) fn focus_and_reveal(&mut self, app: &mut dyn AppDriver, target: usize, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, links::LinkFocusEntry::None, tx);
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::None, tx);
     }
 
     /// Like [`Self::focus_and_reveal`], entering `target`'s inline links from the start
     /// (`backward == false`) or end (`backward == true`) before focus callbacks run.
     pub(in crate::runtime) fn focus_and_reveal_links(&mut self, app: &mut dyn AppDriver, target: usize, backward: bool, tx: &mut Tx) {
-        self.focus_and_reveal_inner(app, target, links::LinkFocusEntry::Enter { backward }, tx);
+        self.focus_and_reveal_inner(app, target, link_focus::LinkFocusEntry::Enter { backward }, tx);
     }
 
-    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: links::LinkFocusEntry, tx: &mut Tx) {
+    fn focus_and_reveal_inner(&mut self, app: &mut dyn AppDriver, target: usize, link_entry: link_focus::LinkFocusEntry, tx: &mut Tx) {
         let path = self.tree.nodes[target].path.clone();
         let key = self.tree.nodes[target].key.clone();
         let reveal_caret = self.tree.nodes[target].input.as_ref().is_some_and(|i| i.reveal_caret_on_focus);
