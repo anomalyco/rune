@@ -433,6 +433,11 @@ pub struct ImagePage {
     pub(crate) resized: bool,
     /// Whether this page's current live slots have been uploaded to a GPU texture.
     pub(crate) gpu_uploaded: bool,
+    /// `with_gpu_only(true)` decoded buffers uploaded from `self.data` while in `Backing::Cpu`
+    /// (e.g. CPU-to-GPU handover), held as weak references so `release_cpu_pages()` releases only
+    /// buffers this atlas uploaded and never drops freshly reloaded pixels waiting for another atlas.
+    pub(crate) deferred_gpu_only_releases:
+        Vec<(std::sync::Arc<crate::GpuOnlyImage>, std::sync::Weak<crate::Decoded>)>,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
     /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
@@ -543,12 +548,20 @@ impl ImagePage {
             .dirty_rects
             .capacity()
             .saturating_mul(std::mem::size_of::<([u32; 4], [u32; 4])>());
+        let deferred_releases = self
+            .deferred_gpu_only_releases
+            .capacity()
+            .saturating_mul(std::mem::size_of::<(
+                std::sync::Arc<crate::GpuOnlyImage>,
+                std::sync::Weak<crate::Decoded>,
+            )>());
         self.data
             .capacity()
             .saturating_add(self.shelves.heap_bytes())
             .saturating_add(pending_vec)
             .saturating_add(pending_patches)
             .saturating_add(dirty_rects)
+            .saturating_add(deferred_releases)
     }
 
     /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).
@@ -593,6 +606,7 @@ impl ImagePage {
             full_upload: true,
             resized: false,
             gpu_uploaded: false,
+            deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
             dirty_overflow: false,
@@ -701,6 +715,7 @@ impl ImagePage {
         self.shelves.reset();
         self.pending.clear();
         self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases.clear();
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.bump_content_gen();
     }
@@ -713,6 +728,7 @@ impl ImagePage {
         self.full_upload = false;
         self.resized = false;
         self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
@@ -809,6 +825,7 @@ impl ImagePage {
             self.full_upload = true;
             self.resized = false;
             self.gpu_uploaded = false;
+            self.deferred_gpu_only_releases.clear();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
@@ -858,6 +875,7 @@ impl ImagePage {
             }
             self.resized = true;
             self.gpu_uploaded = false;
+            self.deferred_gpu_only_releases.clear();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;

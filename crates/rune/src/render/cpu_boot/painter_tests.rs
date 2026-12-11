@@ -429,3 +429,89 @@ fn cpu_painter_reuses_worker_and_caller_scratch_and_releases_on_give_back() {
     assert_eq!(rested.populated, 0);
     assert_eq!(rested.retained_bytes, 0);
 }
+
+#[cfg(all(feature = "png", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[test]
+fn cpu_painter_reading_released_gpu_only_image_triggers_reload_and_repaints() {
+    use std::sync::{Arc, mpsc};
+    use std::time::Duration;
+    use crate::pixels::Backing;
+    use crate::render::{KIND_IMAGE, instance::shader_consts as sc};
+    use crate::{ImageCache, ImageLimits};
+
+    let (tx, rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+
+    // Encode a solid 16x16 opaque RGBA PNG ([200, 40, 60, 255]).
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 16, 16);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer.write_image_data(&[200u8, 40, 60, 255].repeat(16 * 16)).expect("png data");
+    }
+
+    let img = cache.load_with_limits(
+        png_bytes,
+        ImageLimits::new().with_mips(false).with_gpu_only(true),
+    );
+    assert_eq!(img.wait(), Ok([16, 16]));
+    while rx.try_recv().is_ok() {}
+
+    // Upload to a GPU-backed atlas so CPU pixels are released while the slot remains live.
+    let mut images = ImageAtlas::default();
+    images.set_backing(Backing::Gpu);
+    let placed = images.place(img.pixels(), [16.0, 16.0]).expect("place gpu_only image");
+    images.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 0);
+    assert!(images.pages[placed.page].dirty.is_none());
+
+    let size = (64u32, 32u32);
+    let black = [0.0, 0.0, 0.0, 1.0];
+    let atlas = Atlas::new();
+    let insts = [Instance {
+        rect: [0.0, 0.0, 16.0, 16.0],
+        radii: [0.0; 4],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        border: [0.0; 4],
+        params: [placed.page as f32, KIND_IMAGE, sc::IMAGE_FLAG_PREMULTIPLIED as f32, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        fade: [0; 4],
+    }];
+
+    // Frame 1: CpuPainter paints via read_page_rgba() fallback -> triggers async reload.
+    let mut painter = CpuPainter::new(1);
+    let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+    painter
+        .paint(&Scene::new(&insts, &atlas, &images, size, black).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("frame 1 paint");
+    let center = ((8 * size.0 + 8) * 4) as usize;
+    assert_eq!(&buf[center..center + 4], &[0, 0, 0, 255], "frame 1 draws transparent before reload");
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "CpuPainter read_page_rgba() fallback must trigger gpu_only reload"
+    );
+    assert_eq!(img.decoded_bytes(), 16 * 16 * 4);
+
+    // Frame 2: same CpuPainter and identical instances repaint once reloaded pixels arrive.
+    let p2 = painter
+        .paint(&Scene::new(&insts, &atlas, &images, size, black).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("frame 2 paint");
+    assert!(p2.dirty_tiles > 0, "reloaded gpu_only image must dirty and repaint its tile");
+    let mut expected = vec![0u8; (size.0 * size.1 * 4) as usize];
+    paint(&Scene::new(&insts, &atlas, &images, size, black).srgb_blend(true), &mut Target::new(&mut expected, size.0, size.1), 1)
+        .expect("reference paint");
+    assert_eq!(buf, expected);
+    // BGRA8 target: R=200 -> buf[center+2], G=40 -> buf[center+1], B=60 -> buf[center].
+    assert!(buf[center] > 40 && buf[center + 2] > 180, "reloaded pixel must be painted: {:?}", &buf[center..center + 4]);
+
+    // Frame 3: steady frame with unchanged reloaded pixels repaints 0 tiles.
+    let p3 = painter
+        .paint(&Scene::new(&insts, &atlas, &images, size, black).srgb_blend(true), &mut Target::new(&mut buf, size.0, size.1))
+        .expect("frame 3 paint");
+    assert_eq!(p3.dirty_tiles, 0, "unchanged reconstructed page must stay clean");
+}

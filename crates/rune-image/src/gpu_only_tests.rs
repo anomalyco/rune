@@ -366,3 +366,111 @@ fn gpu_only_ignores_animations_honors_first_frame_only_and_keeps_default_readbac
     assert!(regular.frame_rgba(0).is_some());
     assert!(regular.pixels().to_rgba().is_some());
 }
+
+#[test]
+fn gpu_only_already_uploaded_atlas_does_not_release_reload_for_waiting_atlas() {
+    let (tx, rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    let color = [90, 175, 230, 255];
+    let png = encode_solid_png(32, 16, color);
+    let limits = ImageLimits::new().with_mips(false).with_gpu_only(true);
+    let img = cache.load_with_limits(png, limits);
+    assert_eq!(img.wait(), Ok([32, 16]));
+    while rx.try_recv().is_ok() {}
+
+    // Handover window (atlas3) uploads initial decode while retaining CPU pixels.
+    let mut atlas3 = ImageAtlas::default();
+    let p3 = atlas3.place(img.pixels(), [32.0, 16.0]).unwrap();
+    atlas3.drain_page_uploads(p3.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 32 * 16 * 4);
+
+    // Window 1 (atlas1, Backing::Gpu) uploads initial decode and releases CPU pixels.
+    let mut atlas1 = ImageAtlas::default();
+    atlas1.set_backing(Backing::Gpu);
+    let (p1, _, held1) = atlas1
+        .place_at_filtered_held(img.pixels(), [32.0, 16.0], None, ImageFilter::Linear)
+        .unwrap();
+    let held1 = held1.unwrap();
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {});
+    atlas1.release_cpu_pages();
+    atlas1.end_frame();
+    assert_eq!(img.decoded_bytes(), 0);
+
+    // Window 2 (atlas2, Backing::Gpu) opens and triggers an async reload.
+    let mut atlas2 = ImageAtlas::default();
+    atlas2.set_backing(Backing::Gpu);
+    assert!(atlas2.place(img.pixels(), [32.0, 16.0]).is_none());
+    wait_for_wake(&rx, "waiting atlas2 reload");
+    assert_eq!(img.decoded_bytes(), 32 * 16 * 4);
+
+    // Window 1 paints a steady-state GPU frame (including release_cpu_pages) BEFORE Window 2
+    // places or uploads: Window 1 must NOT prematurely release Window 2's freshly reloaded pixels.
+    let (p1_again, _, _) = atlas1
+        .place_at_filtered_held(img.pixels(), [32.0, 16.0], None, ImageFilter::Linear)
+        .unwrap();
+    assert_eq!(p1_again, p1);
+    let mut w1_uploads = 0usize;
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {
+        w1_uploads += 1;
+    });
+    assert_eq!(w1_uploads, 0);
+    atlas1.release_cpu_pages();
+    assert_eq!(
+        img.decoded_bytes(),
+        32 * 16 * 4,
+        "already-uploaded atlas1 must leave reloaded pixels for waiting atlas2"
+    );
+
+    // Handover window (atlas3) commits release_cpu_pages for its earlier decode: its weak ref
+    // points to the superseded initial decode, so it must NOT release atlas2's newer reload either.
+    atlas3.release_cpu_pages();
+    assert_eq!(
+        img.decoded_bytes(),
+        32 * 16 * 4,
+        "handover atlas3 must not release a newer reload belonging to waiting atlas2"
+    );
+
+    // Window 2 places and uploads immediately using the preserved reload, then releases CPU pixels.
+    let p2 = atlas2.place(img.pixels(), [32.0, 16.0]).expect("atlas2 places preserved reload");
+    let mut w2_pixel = None;
+    atlas2.drain_page_uploads(p2.page, false, |_, _, uw, uh, bytes| {
+        assert_eq!((uw, uh), (32, 16));
+        w2_pixel = Some([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    });
+    assert_eq!(w2_pixel, Some(color));
+    assert_eq!(img.decoded_bytes(), 0);
+    assert!(atlas1.can_hold(&held1));
+}
+
+#[test]
+fn read_page_rgba_triggers_reload_for_released_gpu_only_slot() {
+    let (tx, rx) = mpsc::channel();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(()).ok();
+    }));
+    let color = [210, 60, 95, 255];
+    let png = encode_solid_png(16, 16, color);
+    let limits = ImageLimits::new().with_mips(false).with_gpu_only(true);
+    let img = cache.load_with_limits(png, limits);
+    assert_eq!(img.wait(), Ok([16, 16]));
+    while rx.try_recv().is_ok() {}
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(img.pixels(), [16.0, 16.0]).unwrap();
+    atlas.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 0);
+
+    // First CPU readback on the GPU-only released slot returns transparent zeros AND triggers reload.
+    let off = (placed.rect[1] as usize * atlas.pages[placed.page].width as usize + placed.rect[0] as usize) * 4;
+    let first = atlas.read_page_rgba(placed.page);
+    assert_eq!(&first[off..off + 4], &[0, 0, 0, 0]);
+    wait_for_wake(&rx, "read_page_rgba reload");
+    assert_eq!(img.decoded_bytes(), 16 * 16 * 4);
+
+    // Subsequent CPU readback sees the reloaded pixels without switching backing.
+    let second = atlas.read_page_rgba(placed.page);
+    assert_eq!(&second[off..off + 4], &color);
+}

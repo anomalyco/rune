@@ -180,16 +180,32 @@ impl ImageAtlas {
         self.backing = backing;
         match backing {
             Backing::Gpu => {
+                let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
                 for page in &mut self.pages {
                     if !page.data().is_empty() {
                         if page.dirty.is_some() {
                             page.full_upload = true;
                             page.gpu_uploaded = false;
+                            page.deferred_gpu_only_releases.clear();
                         }
                         page.drop_cpu_data();
                     }
+                    let deferred = std::mem::take(&mut page.deferred_gpu_only_releases);
+                    if page.is_active()
+                        && page.gpu_uploaded
+                        && page.dirty.is_none()
+                        && page.pending.is_empty()
+                    {
+                        for (handle, weak) in deferred {
+                            if let Some(decoded) = weak.upgrade() {
+                                to_release.push((handle, decoded));
+                            }
+                        }
+                    }
                 }
-                self.release_uploaded_gpu_only_slots();
+                for (handle, decoded) in to_release {
+                    handle.release_cpu(&decoded);
+                }
             }
             Backing::Cpu => {
                 for index in 0..self.pages.len() {
@@ -451,11 +467,10 @@ impl ImageAtlas {
         }
     }
 
-    fn release_uploaded_gpu_only_slots(&self) {
-        let mut to_release: Vec<(Arc<GpuOnlyImage>, Arc<Decoded>)> = Vec::new();
+    fn record_deferred_gpu_only_releases(&mut self, page_index: usize, (y0, y1): (u32, u32)) {
+        let mut uploaded = Vec::new();
         for slot in self.slots.values() {
-            let Some(page) = self.pages.get(slot.page) else { continue };
-            if !page.is_active() || !page.gpu_uploaded || page.dirty.is_some() || !page.pending.is_empty() {
+            if slot.page != page_index || slot.y >= y1 || slot.y.saturating_add(slot.h) <= y0 {
                 continue;
             }
             let Some(inner) = slot.live.upgrade() else { continue };
@@ -463,17 +478,19 @@ impl ImageAtlas {
                 let frame = inner.frame.lock().unwrap_or_else(|e| e.into_inner());
                 match &frame.data {
                     FrameData::GpuOnly { handle, decoded: Some(decoded) } => {
-                        Some((Arc::clone(handle), Arc::clone(decoded)))
+                        Some((Arc::clone(handle), Arc::downgrade(decoded)))
                     }
                     _ => None,
                 }
             };
             if let Some(pair) = pair {
-                to_release.push(pair);
+                uploaded.push(pair);
             }
         }
-        for (handle, decoded) in to_release {
-            handle.release_cpu(&decoded);
+        if !uploaded.is_empty()
+            && let Some(page) = self.pages.get_mut(page_index)
+        {
+            page.deferred_gpu_only_releases.extend(uploaded);
         }
     }
 
@@ -504,6 +521,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = false;
+            page.deferred_gpu_only_releases.clear();
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -528,6 +546,7 @@ impl ImageAtlas {
             page.full_upload = false;
             page.resized = false;
             page.gpu_uploaded = false;
+            page.deferred_gpu_only_releases.clear();
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
@@ -547,6 +566,7 @@ impl ImageAtlas {
             page.pending.clear();
             page.dirty_rects.clear();
             page.dirty_overflow = false;
+            let mut uploaded_band = None;
             if let Some((y0, y1)) = rows {
                 let row_bytes = page_w as usize * 4;
                 let max_y = (page.data().len() / row_bytes.max(1)) as u32;
@@ -554,7 +574,11 @@ impl ImageAtlas {
                 if y1 > y0 {
                     upload(0, y0, page_w, y1 - y0, &page.data()[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                     page.gpu_uploaded = true;
+                    uploaded_band = Some((y0, y1));
                 }
+            }
+            if let Some(band) = uploaded_band {
+                self.record_deferred_gpu_only_releases(index, band);
             }
             self.sync_gauge();
             return;
@@ -627,7 +651,8 @@ impl ImageAtlas {
 
     /// Reconstructs a full tightly packed RGBA8 buffer (`width * height * 4` bytes) for active
     /// page `index` from its live slots and pending writes, for CPU painting after `data` was
-    /// released on GPU upload.
+    /// released on GPU upload. Any `with_gpu_only(true)` slot whose CPU pixels were already
+    /// released triggers an async re-decode so a subsequent CPU read gets real pixels.
     pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
@@ -667,7 +692,9 @@ impl ImageAtlas {
     }
 
     fn with_live_slot_bytes(&self, slot: &Slot, level: usize, f: impl FnOnce(&[u8])) {
-        drop(Self::read_live_slot(slot, level, false, f));
+        if let LiveSlotResult::GpuOnlyMissing(handle) = Self::read_live_slot(slot, level, false, f) {
+            handle.request_reload();
+        }
     }
 
     fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) -> UploadLiveOutcome {
@@ -798,6 +825,7 @@ impl ImageAtlas {
                 page.full_upload = true;
                 page.resized = false;
                 page.gpu_uploaded = false;
+                page.deferred_gpu_only_releases.clear();
                 page.dirty = Some((0, page.height));
                 page.dirty_rects.clear();
                 page.dirty_overflow = false;
