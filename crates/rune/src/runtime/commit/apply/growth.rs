@@ -209,6 +209,9 @@ impl RuntimeCore {
             let (duration, glide) = (tx.motion.map_or(0.0, |m| m.spring().duration * 1.15), nodes[j].glide.map(|s| (s, self.fold_limit(id, j, &mut scratch.old_finder))));
             let hidden = if glide.is_some() { self.fold_hidden_above(nodes, j, h) } else { None };
             if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
+            let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
+            let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
+            let loop_lead = self.motion.loop_lead();
             let g = self.motion.grows.entry(id).or_insert_with(|| {
                 if existed && (!cut || live) && !nodes[j].virtual_mount() { GrowTrack::settled(0.0).with_duration(duration) } else { GrowTrack::settled(h) }
             });
@@ -216,6 +219,7 @@ impl RuntimeCore {
             let snap_change = ((instant && !live) || resized) && !streaming && (h - g.target).abs() > 1e-4;
             if tx.commit.lands() || !existed || first || self.reduced_motion || snap_change || row_reading {
                 *g = g.restarted(h);
+                g.rested_at = (!g.moving() && g.paced()).then_some(self.clock);
                 stack.pending_heights.remove(&id);
                 stack.slides.land(id);
             } else {
@@ -235,6 +239,15 @@ impl RuntimeCore {
                     if rides_from_end(g) && t > g.target + 1e-4 { reopened.push((j, g.give.is_some(), lifted)); }
                     let before = g.h;
                     let prev_remaining = if g.shutting_fold() { (g.h - g.target).max(0.0) } else { 0.0 };
+                    if (t - g.target).abs() > 1e-4
+                        && !g.moving()
+                        && g.paced()
+                        && let Some(prev) = g.rested_at.take()
+                    {
+                        let post_commit = (loop_lead * node_k).min(eff_k / 30.0);
+                        let idle_dt = ((self.clock - prev).max(0.0) * eff_k - post_commit).max(0.0) as f32;
+                        g.advance_rest(idle_dt);
+                    }
                     g.retarget(t);
                     let shutting_fold = shutting && g.shutting_fold();
                     let fold_hdr = if let Some((above, header)) = hidden.filter(|_| shutting_fold) {

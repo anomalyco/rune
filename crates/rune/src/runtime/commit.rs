@@ -535,7 +535,11 @@ impl RuntimeCore {
                 pruned = true;
                 if !self.take_unfroze_dirty() { break; }
             }
-            let follow_tx = if focus_follow_up { Tx { commit: Commit::Instant, ..Tx::default() } } else { Tx::default() };
+            let follow_tx = if focus_follow_up {
+                Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() }
+            } else {
+                Tx { preserve_scroll_slack: true, ..Tx::default() }
+            };
             self.edit.selectable.unfroze_dirty = false;
             self.prepare_keymap_cx();
             let next_measured = self.measure_commit(app, &follow_tx);
@@ -592,8 +596,12 @@ impl RuntimeCore {
         if self.settled && !tx.commit.lands() {
             let settled_tx = Tx { commit: tx.commit.merge(Commit::SettleKeepScroll), ..Tx::default() };
             self.commit_for(app, &settled_tx, CommitWhy::VIRTUAL);
-        } else {
+        } else if tx.preserve_scroll_slack {
             self.commit_for(app, tx, CommitWhy::VIRTUAL);
+        } else {
+            let mut virtual_tx = tx.clone();
+            virtual_tx.preserve_scroll_slack = true;
+            self.commit_for(app, &virtual_tx, CommitWhy::VIRTUAL);
         }
     }
 

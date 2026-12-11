@@ -2,7 +2,7 @@
 //! actively revealing text node.
 
 use super::*;
-use crate::runtime::motion::reveal_phase::RevealPhase;
+use crate::runtime::motion::reveal_phase::{FadingUnit, RevealPhase};
 use crate::{
     Color, Cx, Direction, El, Env, Family, Ime, Link, LinkPaint, PillStyle, RevealUnit, Runtime,
     ScrollFade, ScrollSpec, SelectionStyle, Span, TextEdit, TextHighlight, TextStyle, col, rich,
@@ -319,8 +319,9 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
-                words: vec![(5, now + 0.02), (6, now + 0.04)],
-                fade: 0.18,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
+                words: vec![FadingUnit::new(5, now + 0.02, 0.18), FadingUnit::new(6, now + 0.04, 0.18)],
             },
         );
         rt.paint.keep.off_once = true;
@@ -343,8 +344,9 @@ fn exact_end_equals_first_boundary_and_continuing_grapheme_match_uncached() {
             id,
             RevealPhase::Fading {
                 shown: 10,
-                words: vec![(4, now2), (6, now2 + 0.04)],
-                fade: 0.18,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(b"alpha
+beta"),
+                words: vec![FadingUnit::new(4, now2, 0.18), FadingUnit::new(6, now2 + 0.04, 0.18)],
             },
         );
         rt.paint.keep.off_once = true;
@@ -797,8 +799,11 @@ fn selections_ime_links_fg_highlights_isolates_elision_and_columns_keep_existing
             id,
             RevealPhase::Fading {
                 shown: 24,
-                words: vec![(19, now)],
-                fade: 0.20,
+                prefix_hash: crate::runtime::motion::reveal_phase::prefix_hash(
+                    &b"settled input line
+second line"[..24],
+                ),
+                words: vec![FadingUnit::new(19, now, 0.20)],
             },
         );
         rt.paint.keep.off_once = true;

@@ -660,7 +660,7 @@ impl RuntimeCore {
                 let now = if time_scaled { self.scene.store().node_time(id) } else { now };
                 let fade = if self.reduced_motion { spec.reveal.min(0.15) } else { spec.reveal };
                 let snapped = (tx.commit.snaps() && !matches!(tx.commit, Commit::Unprompted)) || first || concealing || hidden_snap || self.enters_unseen(&nodes, &unseen, i);
-                self.motion.commit_reveal(id, content, fade, spec.reveal_unit, now, time_scaled, was_present, snapped, tx.unprompted, nodes[i].virtual_mount(), self.reduced_motion);
+                self.motion.commit_reveal(id, content, fade, spec.reveal_unit, now, time_scaled && self.scene.store().node_time_scale(id) != 1.0, was_present, snapped, tx.unprompted, nodes[i].virtual_mount(), self.reduced_motion);
             }
         }
 

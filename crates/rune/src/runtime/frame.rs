@@ -558,7 +558,7 @@ impl RuntimeCore {
         }
         // Those scrolls moved the caret or field selection after the commit a view placed from it saw.
         if (self.edit.caret_watch && self.caret_moved(None)) || self.field_selection_read_moved() {
-            self.commit(app, &Tx { commit: Commit::Instant, ..Tx::default() });
+            self.commit(app, &Tx { commit: Commit::Instant, preserve_scroll_slack: true, ..Tx::default() });
         }
         self.deliver_visible_rows(app, &tx, commits0, pointer_hover);
         if self.commit.commits != commits_before_scroll && mount_rounds < mount::MAX_MOUNT_ROUNDS {
@@ -587,7 +587,7 @@ impl RuntimeCore {
             self.edit.selectable.unfroze_dirty = false;
             self.apply_select_request(app, request, from_change);
             if self.take_unfroze_dirty() {
-                self.commit_for(app, &Tx::default(), CommitWhy::DIRTY);
+                self.commit_for(app, &Tx { preserve_scroll_slack: true, ..Tx::default() }, CommitWhy::DIRTY);
             }
         }
         // What the commit or a `Tx::select_text` changed is heard next frame.

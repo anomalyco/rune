@@ -696,3 +696,93 @@ fn a_steady_climb_passes_the_cushion_edge_without_chattering() {
         assert!(prev > rate, "{rate} pt/s: the climb still climbs at rem=40 pt: {prev:.1} pt/s");
     }
 }
+
+#[test]
+fn rest_age_counts_only_rest_and_decays_streaming_rate_across_pauses() {
+    let mut t = GrowTrack::settled(20.0);
+    t.set_kind(true, false, None);
+
+    let mut target = 20.0_f32;
+    for k in 0..70 {
+        if k % 6 == 0 {
+            target += 18.0;
+            t.retarget(target);
+        }
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    assert!(t.age > pace::RESTART_AFTER, "active climb accumulated age={}", t.age);
+    assert_eq!(t.rest_age, 0.0, "active climb must not accumulate rest_age");
+
+    while t.moving() {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    for dt in substeps(0.025) {
+        t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+    }
+    assert!(t.rest_age > 0.0 && t.rest_age < pace::RESTART_AFTER);
+    let rate_before_short = t.rate;
+
+    t.retarget(t.target + 20.0);
+    assert!(
+        matches!(t.pace, Pace::Climbing { restart, .. } if restart == 0.0),
+        "brief pause after long climb must not false-trigger restart: {:?}",
+        t.pace
+    );
+    assert_eq!(t.rest_age, 0.0);
+
+    while t.moving() {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    for _ in 0..72 {
+        for dt in substeps(1.0 / 120.0) {
+            t.step_by(dt, GROWTH, &edge::FEATHER, false, false);
+        }
+    }
+    assert!(t.rest_age > pace::RESTART_AFTER);
+    assert!(
+        t.raw_rate < rate_before_short * 0.25 && t.rate < rate_before_short * 0.4,
+        "resting pause must decay stale arrival rate ({rate_before_short} -> raw={}, rate={})",
+        t.raw_rate,
+        t.rate
+    );
+    t.retarget(t.target + 20.0);
+    assert!(
+        matches!(t.pace, Pace::Climbing { restart, .. } if restart > 0.0),
+        "pause exceeding RESTART_AFTER must arm restart: {:?}",
+        t.pace
+    );
+}
+
+#[test]
+fn mount_boost_smoothsteps_and_shrinking_rewrap_ramps_accel_with_j_brake() {
+    assert!((pace::mount_boost(0.0, 2.5) - 2.5).abs() < 1e-6);
+    assert!((pace::mount_boost(24.0, 2.5) - 2.5).abs() < 1e-6);
+    assert!((pace::mount_boost(36.0, 2.5) - 1.25).abs() < 1e-6);
+    assert!(pace::mount_boost(48.0, 2.5).abs() < 1e-6);
+    assert!(pace::mount_boost(80.0, 2.5).abs() < 1e-6);
+    let diff_40 = (pace::mount_boost(39.99, 2.5) - pace::mount_boost(40.01, 2.5)).abs();
+    assert!(diff_40 < 0.01, "mount_boost stepped across 40 pt: {diff_40}");
+
+    let mut t = GrowTrack::settled(40.0);
+    t.set_kind(true, false, None);
+    t.retarget(160.0);
+    for _ in 0..6 {
+        t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    }
+    let a_before = t.a;
+    assert!(a_before > 50.0, "expected positive climbing acceleration, got {a_before}");
+    t.retarget(t.h - 24.0);
+    t.step_by(SUBSTEP, GROWTH, &edge::FEATHER, false, false);
+    let max_drop = pace::J_BRAKE * SUBSTEP + 1e-3;
+    assert!(
+        t.a > 0.0 && (a_before - t.a) <= max_drop,
+        "shrinking rewrap snapped acceleration ({a_before} -> {}, max_drop={max_drop})",
+        t.a
+    );
+}

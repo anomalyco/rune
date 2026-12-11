@@ -267,6 +267,9 @@ impl RuntimeCore {
         st.offset += delta;
         st.note_anchor_shift(delta);
         st.max = st.max.max(st.offset);
+        if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode {
+            *to = (*to + delta).max(0.0);
+        }
         let Some(&ri) = self.tree.node_index.get(&row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
             if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }

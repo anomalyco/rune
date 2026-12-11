@@ -32,7 +32,7 @@ pub(crate) struct MotionState {
     pub(in crate::runtime) flying: Vec<(NodeId, MRect)>,
     pub(super) flights: Vec<TextFlight>,
     caught_up: f32,
-    slack_dt: f32,
+    slack_dt: Option<f32>,
     /// Opt-in wake-rate cap (Hz) when `El::reveal` word fades are the only active animation (`0.0` = display rate).
     reveal_fps: f32,
     /// Why the last frame was animating, as [`AnimSource`] bits, for traces.
@@ -108,7 +108,7 @@ impl MotionState {
             flying: Vec::new(),
             flights: Vec::new(),
             caught_up: 0.0,
-            slack_dt: 0.0,
+            slack_dt: None,
             reveal_fps: 0.0,
             anim_sources: 0,
             loops_active: false,
@@ -322,7 +322,7 @@ impl MotionState {
 
     #[inline]
     pub(in crate::runtime) fn begin_slack_step(&mut self, step: f32) {
-        self.slack_dt = std::mem::take(&mut self.caught_up) + step;
+        self.slack_dt = Some(std::mem::take(&mut self.caught_up) + step);
     }
 
     #[inline]

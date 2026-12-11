@@ -43,13 +43,23 @@ impl GrowthRun {
     /// still stand together in `order`. Otherwise it breaks, and each row carries on alone from
     /// where it is, the row at the edge with the block's speed.
     fn commit(&mut self, order: &[NodeId], grows: &mut HashMap<NodeId, GrowTrack>) -> bool {
-        let GrowthRun::Formed { rows, targets, track, .. } = self else { return false };
-        let aims = rows.iter().zip(&*targets).all(|(id, &t)| grows.get(id).is_none_or(|g| (g.target - t).abs() < 1e-4));
+        let GrowthRun::Formed { rows, extents, targets, track } = self else { return false };
+        let aims = rows.iter().zip(&*targets).all(|(id, &t)| {
+            if t > 1e-4 {
+                grows.get(id).is_some_and(|g| (g.target - t).abs() < 1e-4) && order.contains(id)
+            } else {
+                grows.get(id).is_none_or(|g| (g.target - t).abs() < 1e-4)
+            }
+        });
         let present: Vec<usize> = rows.iter().filter_map(|id| order.iter().position(|o| o == id)).collect();
-        if aims && present.windows(2).all(|w| w[1] == w[0] + 1) { return true; }
+        if aims && !present.is_empty() && present.windows(2).all(|w| w[1] == w[0] + 1) { return true; }
         let speed = track.v;
-        for id in rows.iter() {
-            if let Some(g) = grows.get_mut(id) && g.h > 1e-4 && g.h < g.target.max(g.h) - 1e-4 {
+        for (id, &extent) in rows.iter().zip(&*extents) {
+            if let Some(g) = grows.get_mut(id)
+                && g.h > 1e-4
+                && g.h < extent - 1e-4
+                && (g.h - g.target).abs() > 1e-4
+            {
                 g.v = speed;
             }
         }
@@ -138,12 +148,15 @@ impl tracks::MotionState {
         stack.runs.retain_mut(|run| {
             rows.extend(run.rows().iter().map(|&id| (id, grows.get(&id).is_some_and(|g| g.h <= 1e-4))));
             let waiting_on_paced = matches!(run, GrowthRun::Formed { rows: r, track, .. }
-                if track.h <= 1e-4 && track.target > 0.0 && r.first().is_some_and(|&first| {
-                    order.iter().take_while(|&&id| id != first).any(|id| {
-                        !closing.contains_key(id)
-                            && grows.get(id).is_some_and(|g| !g.streaming && g.paced() && g.h + 1.0 < g.target)
-                    })
-                }));
+                if track.h <= 1e-4 && track.target > 0.0
+                    && r.first()
+                        .and_then(|&first| order.iter().position(|&id| id == first))
+                        .is_some_and(|pos| {
+                            order[..pos].iter().any(|id| {
+                                !closing.contains_key(id)
+                                    && grows.get(id).is_some_and(|g| !g.streaming && g.paced() && g.h + 1.0 < g.target)
+                            })
+                        }));
             if waiting_on_paced {
                 return true;
             }

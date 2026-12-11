@@ -362,7 +362,7 @@ impl RuntimeCore {
             within && (self.scene.store().is_animating(n.id, prop::FRAME)
                 || self.scene.store().is_animating(n.id, prop::TRAVEL)
                 || self.motion.grows.get(&n.id).is_some_and(|g| g.moving())
-                || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.moving()))
+                || self.scroll.scrolls.get(&n.id).is_some_and(|st| st.slack.height() != 0.0 || st.slack.moving()))
         });
         let gliding = |viewport: &str| self.tree.path_ids.get(viewport)
             .and_then(|id| self.scroll.scrolls.get(id))

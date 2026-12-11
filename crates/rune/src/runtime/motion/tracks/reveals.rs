@@ -19,9 +19,15 @@ impl MotionState {
         !self.reveals.is_empty() && self.reveals.get(&id).is_some_and(RevealPhase::fading)
     }
 
+    #[cfg(test)]
     #[inline]
     pub(in crate::runtime) fn reveal_caught_up(&self, id: NodeId, len: usize) -> bool {
         self.reveals.get(&id).is_some_and(|r| r.caught_up(len))
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn reveal_caught_up_content(&self, id: NodeId, content: &str) -> bool {
+        self.reveals.get(&id).is_some_and(|r| r.caught_up_content(content))
     }
 
     #[inline]
@@ -42,6 +48,35 @@ impl MotionState {
     #[inline]
     pub(in crate::runtime) fn set_reveal_fps(&mut self, fps: f32) {
         self.reveal_fps = crate::app::RuntimeConfig::<()>::normalize_reveal_fps(fps);
+    }
+
+    /// Largest remaining reveal fade fraction (`0.0..=1.0`) among running reveals in `ri`'s subtree.
+    pub(in crate::runtime) fn subtree_reveal_remaining(
+        &self,
+        nodes: &[Node],
+        scene: &Scene,
+        time_scale: f32,
+        ri: usize,
+    ) -> f32 {
+        if self.reveals.is_empty() || time_scale <= 0.0 {
+            return 0.0;
+        }
+        let store = scene.store();
+        let mut rem = 0.0_f32;
+        let mut j = ri;
+        while j < nodes.len() && (j == ri || nodes[j].parent().is_some_and(|p| p >= ri)) {
+            let nid = nodes[j].id;
+            if let Some(fade) = self.reveal_fade(nid)
+                && store.node_time_scale(nid) > 0.0
+            {
+                rem = rem.max(fade.remaining(store.node_time(nid)));
+                if rem >= 0.999 {
+                    return 1.0;
+                }
+            }
+            j += 1;
+        }
+        rem
     }
 
     /// Whether any reveal still has fading words on a running clock.
@@ -94,13 +129,16 @@ impl MotionState {
             Entry::Occupied(st) => (st.into_mut(), false),
             Entry::Vacant(st) => {
                 let shown = if mounted_late { 0 } else { content.len() };
-                (st.insert(RevealPhase::Idle { shown }), true)
+                let prefix_hash = reveal_phase::prefix_hash(&content.as_bytes()[..shown]);
+                (st.insert(RevealPhase::Idle { shown, prefix_hash }), true)
             }
         };
+        let shown = st.shown();
         let arrival = if snapped
             || (!was_present && virtual_mount)
-            || content.len() < st.shown()
-            || !content.is_char_boundary(st.shown())
+            || content.len() < shown
+            || !content.is_char_boundary(shown)
+            || (!vacant && reveal_phase::prefix_hash(&content.as_bytes()[..shown]) != st.prefix_hash())
         {
             Arrival::Replaced
         } else if !vacant {

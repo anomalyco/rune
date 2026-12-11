@@ -205,3 +205,49 @@ fn fold_leading_top_header_computes_sticky_top_showing_tail_inset_and_glides_cle
         .collect();
     assert!(bad.is_empty(), "{bad:#?}");
 }
+
+#[test]
+fn restore_above_shifts_active_glide_destination_with_offset() {
+    use crate::runtime::scroll::mode::Hand;
+
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let stack = col()
+            .key("stack")
+            .w_full()
+            .growth(GrowthSpec::default())
+            .child(el().key("fold").w_full().h(200.0))
+            .child(el().key("tail").w_full().h(800.0));
+        col().key("scroll").size(300.0, 200.0).scroll(ScrollSpec { stick_bottom: false }).child(stack)
+    }
+
+    let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
+    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let stack_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("stack")).unwrap();
+    let fold_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fold")).unwrap().id;
+
+    {
+        let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();
+        st.offset = 120.0;
+        st.max = 800.0;
+        st.mode = ScrollMode::Glide {
+            v: 150.0,
+            to: GlideTo::Offset(300.0),
+            direct: false,
+            hand: Hand::default(),
+        };
+    }
+
+    rt.core_mut().restore_above(stack_idx, fold_id, 95.0);
+
+    let st = &rt.scroll.scrolls[&scroll_id];
+    assert!((st.offset - 215.0).abs() < 1e-6, "offset shifted by +95 pt: {}", st.offset);
+    match st.mode {
+        ScrollMode::Glide { to: GlideTo::Offset(to), .. } => {
+            assert!((to - 395.0).abs() < 1e-6, "Glide destination shifted by +95 pt: {to}");
+        }
+        other => panic!("expected shifted GlideMode, got {other:?}"),
+    }
+}
