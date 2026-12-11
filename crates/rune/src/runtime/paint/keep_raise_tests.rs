@@ -224,14 +224,14 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     assert!(copy.core().paint.keep.last_kept >= 5, "non-raised siblings must keep when .raise() is mounted, got {}", copy.core().paint.keep.last_kept);
 
     for r in [&mut strict, &mut copy, &mut fresh] {
-        r.update(|s, _| s.layer_on_last = true);
+        r.update(|s, tx| { s.layer_on_last = true; tx.instant(); });
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 1");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 2");
     assert!(copy.core().paint.keep.last_kept >= 5, "rightmost Pass-0 layer subtree itself should also keep cleanly");
 
     for r in [&mut strict, &mut copy, &mut fresh] {
-        r.update(|s, _| s.show_extra_child = false);
+        r.update(|s, tx| { s.show_extra_child = false; tx.instant(); });
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child unmounted");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer last child steady");

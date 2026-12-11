@@ -366,6 +366,9 @@ impl GrowTrack {
                     if fresh_mount {
                         self.rate = self.raw_rate.min(220.0);
                     }
+                    if let Pace::Climbing { quiet, .. } = &mut self.pace {
+                        *quiet = 0.0;
+                    }
                 }
                 if restart && let Pace::Climbing { restart: r, active, .. } = &mut self.pace {
                     *r = pace::RESTART_DECAY;
@@ -572,7 +575,7 @@ impl GrowTrack {
             match &mut self.pace {
                 Pace::Rest => {
                     let restart = if self.h <= 1e-4 { pace::RESTART_DECAY } else { 0.0 };
-                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, superseded: false };
+                    self.pace = Pace::Climbing { ended: 0.0, restart, active: 0.0, quiet: 0.0, superseded: false };
                 }
                 Pace::Climbing { superseded, .. } => *superseded = false,
             }
@@ -630,7 +633,10 @@ impl GrowTrack {
             self.a = 0.0;
             // Time still passes while a paced row rests, so a word after a pause can tell the
             // pause from a steady stream's next word; a retarget at rest clears it.
-            if self.paced() { self.age += dt; }
+            if let Pace::Climbing { quiet, .. } = &mut self.pace {
+                self.age += dt;
+                *quiet = (*quiet + dt).min(10.0);
+            }
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem > 0.0 {
             self.climb(dt, edge, superseded);
         } else if matches!(self.pace, Pace::Climbing { .. }) && rem <= 0.0 {

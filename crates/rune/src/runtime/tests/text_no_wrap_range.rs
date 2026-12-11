@@ -580,9 +580,8 @@ fn text_input_no_wrap_ranges_mutation_invalidates_layout_and_memo() {
     }
     fn view(s: &App, _: &mut Cx<App>) -> El {
         col().w(s.box_w).gap(8.0)
-            .child(crate::memo("single-memo", &s.ranges, || {
+            .child(crate::memo("single", &s.ranges, || {
                 text_input(&s.single, s.style)
-                    .key("single")
                     .w(s.box_w)
                     .wrap_anywhere()
                     .no_wrap_ranges(s.ranges.clone())

@@ -871,7 +871,7 @@ fn active_long_press_drag_rebinds_path_across_unkeyed_sibling_shift() {
                     }),
             ),
         )
-        .child(el().key("bg").absolute(120.0, 0.0).size(80.0, 260.0).cursor(Cursor::Pointer))
+        .child(el().key("bg").absolute(120.0, 0.0).size(80.0, 260.0).hit().cursor(Cursor::Pointer))
     }
 
     let mut rt = Runtime::new(S::default(), view, (200.0, 260.0), Env::new(true, 1.0));
