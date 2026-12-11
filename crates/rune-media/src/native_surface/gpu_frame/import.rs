@@ -20,17 +20,19 @@ impl GpuFrame {
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
-            let _ = (frame_id, orient);
+            drop((frame_id, orient));
             match self.handle {}
         }
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         ))]
         {
         let GpuFrame { handle, fence, orient: _, color, hdr_peak_nits, release } = self;
@@ -92,6 +94,20 @@ impl GpuFrame {
                     resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || buffer.hdr_peak_nits());
                 Ok(Frame::from_source(frame_id, Source::HardwareBuffer(buffer), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
             }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            GpuFrameHandle::WebExternalImage(mut image) => {
+                let size = image.size();
+                if web::validate_web_external_size(size).is_err() {
+                    return Err(crate::frame::FrameError::InvalidCodedSize(size));
+                }
+                if let Some(color) = color {
+                    image = image.with_color(color);
+                }
+                let (format, color) = (image.format(), image.color());
+                let hdr_peak_nits =
+                    resolve_hdr_peak_nits(color.transfer, hdr_peak_nits, || image.hdr_peak_nits());
+                Ok(Frame::from_source(frame_id, Source::WebExternal(image), size, format, color, hdr_peak_nits, orient, crate::frame::FrameStorageKind::Gpu))
+            }
         }
         }
     }
@@ -106,7 +122,8 @@ fn attach_sync(
         target_os = "macos",
         target_os = "linux",
         target_os = "windows",
-        target_os = "android"
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     )))]
     {
         drop(fence);
@@ -117,7 +134,8 @@ fn attach_sync(
         target_os = "macos",
         target_os = "linux",
         target_os = "windows",
-        target_os = "android"
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     ))]
     {
         let handle = match fence {
@@ -136,6 +154,11 @@ fn attach_sync(
                 #[cfg(target_os = "android")]
                 GpuFrameHandle::HardwareBuffer(b) => {
                     GpuFrameHandle::HardwareBuffer(b.with_producer_fence(fence))
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+                GpuFrameHandle::WebExternalImage(image) => {
+                    drop(fence);
+                    GpuFrameHandle::WebExternalImage(image)
                 }
             },
         };
@@ -160,6 +183,11 @@ fn attach_sync(
             GpuFrameHandle::HardwareBuffer(buffer) => {
                 buffer.set_release_guard(guard);
                 GpuFrameHandle::HardwareBuffer(buffer)
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            GpuFrameHandle::WebExternalImage(mut image) => {
+                image.set_release_guard(guard);
+                GpuFrameHandle::WebExternalImage(image)
             }
         }
     }

@@ -24,7 +24,8 @@ use super::*;
 /// | Linux | `linux::Dmabuf` (Vulkan explicit DRM modifier) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `Dmabuf::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | ARGB8888, ABGR8888, XRGB8888, XBGR8888, ARGB2101010, XRGB2101010, ABGR2101010, XBGR2101010, ABGR16161616F, XBGR16161616F, NV12, P010 |
 /// | Windows | `windows::SharedTexture` (named, unnamed NT `OwnedHandle`, `ID3D11Texture2D`, `ID3D12Resource`, or `D3d11FrameBridge`) | 1 GPU copy into 3-slot pool | Fires once after copy completes, error, drop, `clear`, or skip | Named `ID3D12Fence` via `windows::SharedTexture::release_fence` (drawn frames only) | Named or NT-handle `ID3D12Fence` + value (`ProducerFence::from_d3d12_*`, `SharedTexture::acquire_fence`) | BGRA8, RGBA16F, NV12, P010 (including array slices) |
 /// | Android | `android::HardwareBuffer` (`AHardwareBuffer` via `VK_ANDROID_external_memory_android_hardware_buffer`) | None (direct-sampled in place, cached by AHB identity) for linear-filterable `SAMPLED_IMAGE` RGB formats including `RGBX8`; 1 GPU copy or cached-source `VkSamplerYcbcrConversion` blit into 3-slot pool for `TRANSFER_SRC`-only / YCbCr / vendor external formats | Fires once after sampling or copy/blit completes and `AHardwareBuffer_release`, error, drop, `clear`, or skip | None | `sync_file` fd (`ProducerFence::from_sync_file`, `HardwareBuffer::acquire_fence`; GPU wait with `VK_KHR_external_semaphore_fd`, off-thread `poll` fallback) | RGBA8, RGBX8, RGBA16F, R10G10B10A2, Y8Cb8Cr8_420, P010, and vendor external MediaCodec YUV |
-/// | Other (`ios`, `wasm32`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
+/// | Web (`wasm32-unknown-unknown` + `web-video`) | `web::WebExternalImage` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement`) | 1 GPU copy via `Queue::copy_external_image_to_texture` (zero WASM linear-memory copy; WebGL2 stages `VideoFrame`/`OffscreenCanvas` through a reusable 2D canvas) | Fires once after `VideoFrame::close()` / JS handle drop, error, `clear`, or skip | None | None | RGBA8 (browser-managed color conversion) |
+/// | Other (`ios`, WASI, `wasm32` without `web-video`, …) | Unsupported (`GpuFrameHandle` is uninhabited) | — | — | — | — | Use [`ByteFrame`] |
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct GpuFrameContract {
@@ -84,7 +85,19 @@ impl GpuFrameContract {
         producer_acquire_fence: true,
     };
 
-    /// Contract for targets without external GPU frame import (`ios`, `wasm32`, …).
+    /// Contract for browser `wasm32` with `web-video` enabled (`VideoFrame`, `ImageBitmap`,
+    /// `HTMLCanvasElement`, `OffscreenCanvas`, `HTMLVideoElement` via
+    /// `Queue::copy_external_image_to_texture`).
+    pub const WEB: Self = Self {
+        supported: true,
+        zero_copy: false,
+        release_callback_on_skip: true,
+        gpu_release_fence: false,
+        oriented: true,
+        producer_acquire_fence: false,
+    };
+
+    /// Contract for targets without external GPU frame import (`ios`, WASI, `wasm32` without `web-video`, …).
     pub const UNSUPPORTED: Self = Self {
         supported: false,
         zero_copy: false,
@@ -112,11 +125,16 @@ impl GpuFrameContract {
         {
             Self::ANDROID
         }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            Self::WEB
+        }
         #[cfg(not(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
             Self::UNSUPPORTED
@@ -144,6 +162,10 @@ pub enum GpuFrameHandle {
     /// Retained Android `AHardwareBuffer` imported via Vulkan external memory.
     #[cfg(target_os = "android")]
     HardwareBuffer(android::HardwareBuffer),
+    /// Browser external image (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`,
+    /// `OffscreenCanvas`, or `HTMLVideoElement`) uploaded via `copyExternalImageToTexture`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    WebExternalImage(web::WebExternalImage),
 }
 
 /// One completed frame from an external GPU producer (an `IOSurface` / `CVPixelBuffer` on macOS,
@@ -308,6 +330,51 @@ impl GpuFrame {
             .map(Self::from_shared_texture)
     }
 
+    /// Wraps a browser [`web::WebExternalImage`] (`VideoFrame`, `ImageBitmap`,
+    /// `HTMLCanvasElement`, `OffscreenCanvas`, or `HTMLVideoElement`) on `wasm32`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_external_image(image: web::WebExternalImage) -> Self {
+        Self::new(GpuFrameHandle::WebExternalImage(image))
+    }
+
+    /// Wraps a WebCodecs `VideoFrame` with automatic `close()` on drop and safe dimension
+    /// validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_video_frame(frame: web_sys::VideoFrame) -> Result<Self, String> {
+        web::WebExternalImage::from_video_frame(frame).map(Self::from_web_external_image)
+    }
+
+    /// Wraps a browser `ImageBitmap` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_image_bitmap(bitmap: web_sys::ImageBitmap) -> Result<Self, String> {
+        web::WebExternalImage::from_image_bitmap(bitmap).map(Self::from_web_external_image)
+    }
+
+    /// Wraps an on-screen `HTMLCanvasElement` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_html_canvas(canvas: web_sys::HtmlCanvasElement) -> Result<Self, String> {
+        web::WebExternalImage::from_html_canvas(canvas).map(Self::from_web_external_image)
+    }
+
+    /// Wraps an `OffscreenCanvas` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_offscreen_canvas(canvas: web_sys::OffscreenCanvas) -> Result<Self, String> {
+        web::WebExternalImage::from_offscreen_canvas(canvas).map(Self::from_web_external_image)
+    }
+
+    /// Wraps a decoded `HTMLVideoElement` with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_html_video(video: web_sys::HtmlVideoElement) -> Result<Self, String> {
+        web::WebExternalImage::from_html_video(video).map(Self::from_web_external_image)
+    }
+
+    /// Classifies a JS `Object` (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`,
+    /// `OffscreenCanvas`, or `HTMLVideoElement`) with safe dimension validation (`1..=8192`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    pub fn from_web_js_object(object: js_sys::Object) -> Result<Self, String> {
+        web::WebExternalImage::from_js_object(object).map(Self::from_web_external_image)
+    }
+
     /// Sets the quarter-turn rotation and/or flip applied while sampling. Validated when pushed;
     /// see [`Orient`].
     pub fn with_orient(mut self, orient: Orient) -> Self {
@@ -383,7 +450,7 @@ impl GpuFrame {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", test))]
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "android", all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"), test))]
 pub(super) fn resolve_hdr_peak_nits(
     transfer: Transfer,
     override_nits: Option<f32>,

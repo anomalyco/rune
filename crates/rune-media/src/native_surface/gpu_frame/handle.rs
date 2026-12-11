@@ -8,17 +8,19 @@ impl std::fmt::Debug for GpuFrameHandle {
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         {
-            let _ = f;
+            drop(f);
             match *self {}
         }
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         ))]
         match self {
             #[cfg(target_os = "macos")]
@@ -29,6 +31,8 @@ impl std::fmt::Debug for GpuFrameHandle {
             Self::SharedTexture(shared) => f.debug_tuple("SharedTexture").field(shared).finish(),
             #[cfg(target_os = "android")]
             Self::HardwareBuffer(ahb) => f.debug_tuple("HardwareBuffer").field(ahb).finish(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            Self::WebExternalImage(image) => f.debug_tuple("WebExternalImage").field(image).finish(),
         }
     }
 }
@@ -58,6 +62,13 @@ impl From<windows::SharedTexture> for GpuFrameHandle {
 impl From<android::HardwareBuffer> for GpuFrameHandle {
     fn from(buffer: android::HardwareBuffer) -> Self {
         Self::HardwareBuffer(buffer)
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+impl From<web::WebExternalImage> for GpuFrameHandle {
+    fn from(image: web::WebExternalImage) -> Self {
+        Self::WebExternalImage(image)
     }
 }
 
@@ -95,6 +106,13 @@ impl From<android::HardwareBuffer> for GpuFrame {
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+impl From<web::WebExternalImage> for GpuFrame {
+    fn from(image: web::WebExternalImage) -> Self {
+        Self::from_web_external_image(image)
+    }
+}
+
 impl GpuFrame {
     /// True if a producer acquire fence is attached either via [`Self::with_producer_fence`] or
     /// directly on the wrapped platform handle.
@@ -106,14 +124,16 @@ impl GpuFrame {
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         match self.handle {}
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         ))]
         match &self.handle {
             #[cfg(target_os = "macos")]
@@ -124,6 +144,8 @@ impl GpuFrame {
             GpuFrameHandle::SharedTexture(texture) => texture.has_producer_fence(),
             #[cfg(target_os = "android")]
             GpuFrameHandle::HardwareBuffer(buffer) => buffer.has_producer_fence(),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            GpuFrameHandle::WebExternalImage(_) => false,
         }
     }
 
@@ -135,14 +157,16 @@ impl GpuFrame {
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         )))]
         match self.handle {}
         #[cfg(any(
             target_os = "macos",
             target_os = "linux",
             target_os = "windows",
-            target_os = "android"
+            target_os = "android",
+            all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
         ))]
         match &self.handle {
             #[cfg(target_os = "macos")]
@@ -153,6 +177,8 @@ impl GpuFrame {
             GpuFrameHandle::SharedTexture(texture) => Some(texture.size()),
             #[cfg(target_os = "android")]
             GpuFrameHandle::HardwareBuffer(buffer) => Some(buffer.size()),
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            GpuFrameHandle::WebExternalImage(image) => Some(image.size()),
         }
     }
 

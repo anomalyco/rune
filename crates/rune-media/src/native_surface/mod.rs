@@ -59,6 +59,13 @@ mod transfer_tests;
 mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod vk_sync_fd;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+pub mod web;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))))]
+#[path = "web/state.rs"]
+mod web_state;
+#[cfg(test)]
+mod web_tests;
 #[cfg(all(test, not(target_os = "windows")))]
 #[path = "windows/format.rs"]
 mod win_format;

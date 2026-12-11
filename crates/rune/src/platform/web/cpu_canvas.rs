@@ -61,6 +61,9 @@ pub(super) struct CpuCanvas {
     last_degraded: bool,
     /// Once-per-reason console warning mask for `NeedsGpu` degradation or hold events.
     logged_needs_gpu: NeedsGpuLogMask,
+    /// True when the previous CPU frame composited one or more `NativeSurface` draws onto `ctx`.
+    #[cfg(all(target_os = "unknown", feature = "web-video"))]
+    had_surfaces: bool,
 }
 
 /// What a CPU frame cost, for a page that asks (`globalThis.__runeCpuFrames`, an array a
@@ -113,6 +116,8 @@ impl CpuCanvas {
             image: None,
             last_degraded: false,
             logged_needs_gpu: NeedsGpuLogMask::default(),
+            #[cfg(all(target_os = "unknown", feature = "web-video"))]
+            had_surfaces: false,
         })
     }
 
@@ -430,6 +435,26 @@ impl CpuCanvas {
             self.last_degraded = false;
             self.painter.forget();
             return Err(NeedsGpu::Target);
+        }
+        #[cfg(all(target_os = "unknown", feature = "web-video"))]
+        {
+            let surfaces = match &scaled {
+                Some(s) => s.surfaces.as_slice(),
+                None => rt.surfaces.as_slice(),
+            };
+            let mut drew_any = false;
+            for draw in surfaces {
+                if draw.surface.draw_to_canvas_2d(&self.ctx, draw).unwrap_or(false) {
+                    drew_any = true;
+                }
+            }
+            if drew_any || self.had_surfaces {
+                // Composited surfaces live on `self.ctx` rather than `self.buffer`; reset tile
+                // hashes so the next CPU frame refreshes pixels cleanly beneath moved or cleared
+                // surfaces without ghosting.
+                self.painter.forget();
+            }
+            self.had_surfaces = drew_any;
         }
         rt.record_presented_damage_u32_at_scale(plan.present_rects, effective_scale);
         let end = crate::time::Instant::now();

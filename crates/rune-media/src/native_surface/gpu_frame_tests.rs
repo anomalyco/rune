@@ -42,6 +42,13 @@ fn contract_table_matches_target_semantics() {
     assert!(GpuFrameContract::ANDROID.oriented);
     assert!(GpuFrameContract::ANDROID.producer_acquire_fence);
 
+    assert!(GpuFrameContract::WEB.supported);
+    assert!(!GpuFrameContract::WEB.zero_copy);
+    assert!(GpuFrameContract::WEB.release_callback_on_skip);
+    assert!(!GpuFrameContract::WEB.gpu_release_fence);
+    assert!(GpuFrameContract::WEB.oriented);
+    assert!(!GpuFrameContract::WEB.producer_acquire_fence);
+
     assert!(!GpuFrameContract::UNSUPPORTED.supported);
     assert!(!GpuFrameContract::UNSUPPORTED.zero_copy);
     assert!(!GpuFrameContract::UNSUPPORTED.release_callback_on_skip);
@@ -57,11 +64,14 @@ fn contract_table_matches_target_semantics() {
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::WINDOWS);
     #[cfg(target_os = "android")]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::ANDROID);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    assert_eq!(GpuFrameContract::current(), GpuFrameContract::WEB);
     #[cfg(not(any(
         target_os = "macos",
         target_os = "linux",
         target_os = "windows",
-        target_os = "android"
+        target_os = "android",
+        all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
     )))]
     assert_eq!(GpuFrameContract::current(), GpuFrameContract::UNSUPPORTED);
 }
@@ -70,7 +80,8 @@ fn contract_table_matches_target_semantics() {
     target_os = "macos",
     target_os = "linux",
     target_os = "windows",
-    target_os = "android"
+    target_os = "android",
+    all(target_arch = "wasm32", target_os = "unknown", feature = "web-video")
 )))]
 #[test]
 fn unsupported_targets_have_zero_sized_option_gpu_frame() {

@@ -27,6 +27,8 @@ mod input;
 mod islands;
 mod lifecycle;
 mod location;
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+mod native_surfaces;
 mod network;
 mod page;
 mod page_fonts;
@@ -46,6 +48,8 @@ pub(crate) use windows::notify_opened;
 pub use crate::IslandHandle;
 pub use crate::prefs::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 pub use islands::mount_island;
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+pub use native_surfaces::{WebSurfaceHandle, register_surface};
 pub use wasm_worker::{WasmWorker, WasmWorkerConfig, WasmWorkerError, WasmWorkerExports, WasmWorkerStatus, WireError, WireFrame, WireKind};
 pub(crate) use islands::{PendingIsland, pending_from_app as pending_island_from_app};
 

@@ -131,6 +131,15 @@ fn wake_url_sync() {
     }
 }
 
+/// Wakes the active web event loop so a newly pushed external surface frame draws promptly.
+#[cfg(all(target_os = "unknown", feature = "web-video"))]
+pub(super) fn wake_app() {
+    let proxy = PAGE.with_borrow(|page| page.url_wake.clone());
+    if let Some(proxy) = proxy {
+        proxy.send_event(super::Wake::App).ok();
+    }
+}
+
 /// Registers a live web host's (primary app or sibling island) URL sync hook so programmatic
 /// `rune::web::push_url` / `rune::web::replace_url` calls synchronize every mounted view.
 pub(super) fn register_url_sync(
