@@ -152,6 +152,7 @@ pub(super) struct ScrollPoseY {
 pub(super) fn resolve_scroll_pose_y(
     scene: &rune_motion::Scene,
     id: rune_motion::NodeId,
+    exact_override: Option<rune_motion::Rect>,
     r_exact: [f32; 4],
     raw_edges_px: [f32; 4],
     dxy: [f32; 2],
@@ -196,8 +197,11 @@ pub(super) fn resolve_scroll_pose_y(
     if !want_scroll && !want_off {
         return fallback();
     }
-    let Some(exact) = scene.exact_rect(id) else { return fallback() };
-    let y0_raw = scene.exact_y_f64(id).unwrap_or_else(|| f64::from(exact.y));
+    let Some(exact) = exact_override.or_else(|| scene.exact_rect(id)) else { return fallback() };
+    let y0_raw = exact_override
+        .map(|r| f64::from(r.y))
+        .or_else(|| scene.exact_y_f64(id))
+        .unwrap_or_else(|| f64::from(exact.y));
     let h_raw = if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) };
     if !want_scroll {
         if !unscaled {

@@ -89,25 +89,29 @@ impl RuntimeCore {
 
         let layout = {
             let spec = self.tree.nodes[i].text()?;
-            let mut mask_input = spec.as_text_input_unkeyed(&mask_text, base_style);
-            mask_input.blocks = &[];
-            mask_input.pills = &[];
-            mask_input.span_boxes = &[];
-            mask_input.inline_boxes = &[];
-            mask_input.line_widgets = &[];
-            mask_input.no_wrap_ranges = &[];
-            mask_input.span_styles = &[];
-            mask_input.line_layouts = &[];
-            mask_input.text_indent = 0.0;
-            mask_input.hanging_indent = crate::text::HangingIndent::None;
-            mask_input.wrap_anywhere = false;
-            mask_input.pretty = false;
-            mask_input.total_fit = false;
-            mask_input.redacted = true;
-            mask_input.masked_display = false;
-            mask_input.by_line = false;
-            mask_input.by_paragraph = false;
-            self.text.layout_for_spec(&mask_input, s, None, line_alignment(spec))
+            if mask_text.is_empty() {
+                let mut mask_input = spec.as_text_input_unkeyed(&mask_text, base_style);
+                mask_input.blocks = &[];
+                mask_input.pills = &[];
+                mask_input.span_boxes = &[];
+                mask_input.inline_boxes = &[];
+                mask_input.line_widgets = &[];
+                mask_input.no_wrap_ranges = &[];
+                mask_input.span_styles = &[];
+                mask_input.line_layouts = &[];
+                mask_input.text_indent = 0.0;
+                mask_input.hanging_indent = crate::text::HangingIndent::None;
+                mask_input.wrap_anywhere = false;
+                mask_input.pretty = false;
+                mask_input.total_fit = false;
+                mask_input.redacted = true;
+                mask_input.masked_display = false;
+                mask_input.by_line = false;
+                mask_input.by_paragraph = false;
+                self.text.layout_for_spec(&mask_input, s, None, line_alignment(spec))
+            } else {
+                layout_masked_secure_snapshot(&mut self.text, spec, s)
+            }
         };
 
         Some(MaskedSnapshotLayout { text: mask_text, layout })

@@ -58,11 +58,16 @@ impl RuntimeCore {
             if n.material.is_some() { self.paint.has_materials = true; }
             if n.vis.has_surface() { self.paint.fast.had_any_surface = true; }
             let Some(mut p) = self.scene.presented(n.id) else { continue };
-            let presented_y = p.rect.y;
+            let masked_pose = self.paint.fast.snapshot.as_deref().and_then(|rec| rec.masked_pose(i));
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+            if let Some(mp) = masked_pose {
+                p.rect = if snap_disabled { mp.exact } else { mp.snapped };
+                p.anchor = mp.anchor;
+                p.flags &= !(rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED);
+            } else if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
                 p.rect = exact;
             }
+            let presented_y = p.rect.y;
             let parent_cold = pinh.cold;
             if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 self.skip_hidden_paint_node(i, pinh);
@@ -449,7 +454,7 @@ impl RuntimeCore {
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold.in_scroll);
             let sz = [n.local.w * size_frac[0].unwrap_or(1.0), n.local.h * size_frac[1].unwrap_or(1.0)];
             let sp = scroll_pose::resolve_scroll_pose_y(
-                &self.scene, n.id, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
+                &self.scene, n.id, masked_pose.map(|mp| mp.exact), r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
                 n.vis.origin, size_frac, sz, off_d_rest, &pinh, &pcold, rigid[1],
                 self.paint.pixel_snap.layer_rigid_y(pcold.snap_layer), own_sc, sc, unscaled, snap_disabled, is_flight, s,
             );

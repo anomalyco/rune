@@ -17,7 +17,7 @@ use crate::{
     text_input,
 };
 
-const INTER: &[u8] = include_bytes!("../../../../../assets/Inter-Regular.ttf");
+pub(super) const INTER: &[u8] = include_bytes!("../../../../../assets/Inter-Regular.ttf");
 
 struct RecordingGridMeasurer {
     cell_w: f32,
@@ -66,7 +66,7 @@ fn text_system_with(m: Rc<dyn TextMeasurer>) -> TextSystem {
     TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false).measurer(m))
 }
 
-fn runs_for<'a>(snap: &'a FrameSnapshot, key: &str) -> Vec<&'a PaintTextRun> {
+pub(super) fn runs_for<'a>(snap: &'a FrameSnapshot, key: &str) -> Vec<&'a PaintTextRun> {
     snap.commands
         .iter()
         .filter_map(|c| match c {
@@ -82,7 +82,7 @@ fn color_json(c: Color) -> serde_json::Value {
 
 /// Serializes the complete [`FrameSnapshot`] (every command, text run, cluster, link URL,
 /// diagnostic, caret, fill, icon, and image metadata) to JSON for exhaustive zero-leak assertions.
-fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
+pub(super) fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
     let commands: Vec<serde_json::Value> = snap
         .commands
         .iter()
@@ -194,7 +194,7 @@ fn snapshot_to_json(snap: &FrameSnapshot) -> serde_json::Value {
     })
 }
 
-fn assert_valid_masked_run(run: &PaintTextRun, expected_mask: &str) {
+pub(super) fn assert_valid_masked_run(run: &PaintTextRun, expected_mask: &str) {
     assert!(run.redacted, "expected redacted=true on {run:?}");
     assert!(!run.placeholder, "expected placeholder=false on {run:?}");
     assert_eq!(run.link_url, None, "redacted run must never carry link_url");
@@ -212,7 +212,7 @@ fn assert_valid_masked_run(run: &PaintTextRun, expected_mask: &str) {
     assert_eq!(cursor, expected_mask.len());
 }
 
-fn assert_zero_leak(snap: &FrameSnapshot, seen: &[String], secrets: &[&str]) {
+pub(super) fn assert_zero_leak(snap: &FrameSnapshot, seen: &[String], secrets: &[&str]) {
     let serialized = serde_json::to_string(&snapshot_to_json(snap)).expect("snapshot JSON serialization");
     let debug_repr = format!("{snap:?}");
     for secret in secrets {

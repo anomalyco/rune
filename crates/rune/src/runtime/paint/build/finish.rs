@@ -237,7 +237,11 @@ impl RuntimeCore {
                 let id = n.id;
                 let commit_gen = self.commit.commit_gen();
                 let needs = st.snap_phase.needs_sample(commit_gen, pinned, s);
-                let phase_triple = self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s);
+                let phase_triple = if self.paint.is_masked_snapshot_pass() {
+                    (0.0, 0.0, 0)
+                } else {
+                    self.step_scroll_snap(i, id, commit_gen, drawn, exact_f64, pinned, held, hold, needs, s)
+                };
                 if wide {
                     scroll_pose::add_f64_err(&mut dy, &mut next_cold.scroll_dy_err, -drawn);
                     scroll_pose::add_f64_err(&mut next_rigid[1], &mut next_cold.scroll_rigid_err, -drawn);
@@ -254,10 +258,18 @@ impl RuntimeCore {
             }
             let n = &self.tree.nodes[i];
             let (mut scale, mut anchor, mut anchor_to, mut dx) = (sc, anchor, anchor_to, pinh.dx);
-            if n.scroll_axes.x() && let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
-                st.drawn_x = grid(st.x.shift() as f32, s);
-                dx -= st.drawn_x;
-                next_rigid[0] -= st.drawn_x;
+            if n.scroll_axes.x() {
+                if self.paint.is_masked_snapshot_pass() {
+                    if let Some(st) = self.scroll.scrolls.get(&self.tree.nodes[i].id) {
+                        let drawn_x = grid(st.x.shift() as f32, s);
+                        dx -= drawn_x;
+                        next_rigid[0] -= drawn_x;
+                    }
+                } else if let Some(st) = self.scroll.scrolls.get_mut(&self.tree.nodes[i].id) {
+                    st.drawn_x = grid(st.x.shift() as f32, s);
+                    dx -= st.drawn_x;
+                    next_rigid[0] -= st.drawn_x;
+                }
             }
             if open_cache && sc > 1e-4 {
                 dx += (r_exact[0] / s - rect_pt[0]) / sc;
@@ -369,17 +381,21 @@ impl RuntimeCore {
             let (hit_opacity, hit_rect) = if effective_opacity > 0.001 { (effective_opacity, rect_pt) }
                 else if group_hidden { (hit_opacity, intersect(rect_pt, pcold.group_rect)) }
                 else { (hit_opacity, rect_pt) };
-            self.register_node_hits(i, pinh.clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+            if !self.paint.is_masked_snapshot_pass() {
+                self.register_node_hits(i, pinh.clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+            }
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);
             }
-            if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
-                self.paint.fast.had_unkeepable_image = true;
+            if !self.paint.is_masked_snapshot_pass() {
+                if matches!(self.paint.node_image, paint_keep::NodeImage::Unkeepable) {
+                    self.paint.fast.had_unkeepable_image = true;
+                }
+                // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
+                // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
+                // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
+                self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             }
-            // Do not keep nodes inside an `El::rotate` layer: `Inh::turn` hashes a per-frame
-            // `turn_scratch` index (not its affine matrix), and `keep_copy` does not restore
-            // `unturned_drawn`. Mirrors `!opens_snap_layer && snap_layer == 0`.
-            self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_layer == 0 && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised, Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity }));
             if (!self.paint.keep.recording || self.paint.keep.in_lifted)
                 && self.tree.has_retained_layer
                 && let Some(bridge) = self.paint.present.as_deref_mut()

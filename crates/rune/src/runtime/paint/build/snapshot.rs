@@ -5,6 +5,7 @@
 //! `PaintFastState::snapshot` as `None` and pay zero snapshot allocation or dispatch cost.
 
 mod layers;
+mod masked_layout;
 mod node;
 mod text;
 
@@ -18,6 +19,8 @@ mod metadata_tests;
 mod provenance_tests;
 #[cfg(test)]
 mod rtl_ime_trailing_tests;
+#[cfg(test)]
+mod secure_auto_size_tests;
 #[cfg(test)]
 mod secure_redaction_tests;
 #[cfg(test)]
@@ -276,6 +279,11 @@ pub(in crate::runtime::paint) struct SnapshotRecorder {
     pub(super) node_round_mask: Option<(usize, [f32; 4])>,
     /// Active device-pixel fallback edges for open `NO_CLIP` axes on the current node.
     pub(super) node_open_bounds_px: [f32; 4],
+    /// Whether `build()` is currently running the scratch masked-layout snapshot pass.
+    pub(super) masked_pass: bool,
+    /// Per-node masked layout poses computed by [`RuntimeCore::rebuild_masked_snapshot`] for
+    /// `0..present_len` (empty outside a masked snapshot rebuild).
+    pub(super) masked_poses: Vec<masked_layout::MaskedNodePose>,
 }
 
 #[derive(Clone, Copy)]
@@ -295,6 +303,11 @@ impl SnapshotRecorder {
         self.node_cmd_start = 0;
         self.node_round_mask = None;
         self.node_open_bounds_px = [0.0; 4];
+    }
+
+    #[inline]
+    pub(in crate::runtime::paint::build) fn masked_pose(&self, i: usize) -> Option<masked_layout::MaskedNodePose> {
+        self.masked_poses.get(i).copied()
     }
 
     #[inline]
@@ -461,6 +474,12 @@ impl paint_state::PaintState {
         self.fast.snapshot.is_some()
     }
 
+    /// Whether `build()` is currently running the scratch masked-layout snapshot rebuild.
+    #[inline(always)]
+    pub(in crate::runtime::paint::build) fn is_masked_snapshot_pass(&self) -> bool {
+        self.fast.snapshot.as_deref().is_some_and(|rec| rec.masked_pass)
+    }
+
     #[inline]
     pub(in crate::runtime::paint) fn snapshot_reset_pass(&mut self, n_nodes: usize) {
         if let Some(rec) = self.fast.snapshot.as_deref_mut() {
@@ -551,6 +570,9 @@ impl RuntimeCore {
         self.paint.fast.snapshot = Some(Box::default());
         let guard = Guard { core: self };
         let animating = guard.core.frame(app, dt);
+        if guard.core.has_unmasked_secure_text() {
+            guard.core.rebuild_masked_snapshot();
+        }
         let mut rec = guard.core.paint.fast.snapshot.take().unwrap_or_default();
         while let Some(scope) = rec.scopes.pop() {
             rec.pop_scope(scope);
