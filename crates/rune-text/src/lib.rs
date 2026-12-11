@@ -95,6 +95,23 @@ pub use fonts::families::normalize_emoji_family;
 #[doc(hidden)]
 pub use fonts::families::resolved_family_of;
 #[doc(hidden)]
+pub use fonts::family_features::FamilyFeatureMap;
+#[doc(hidden)]
+pub use fonts::family_features::build_family_feature_map;
+#[doc(hidden)]
+pub use fonts::family_features::choose_all_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_feature_list;
+#[doc(hidden)]
+pub use fonts::family_features::choose_family_features;
+pub use fonts::family_features::clear_family_features;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_family_feature_key;
+#[doc(hidden)]
+pub use fonts::family_features::normalize_feature_list;
+pub use fonts::family_features::set_all_family_features;
+pub use fonts::family_features::set_family_features;
+#[doc(hidden)]
 pub use fonts::full_faces;
 pub use fonts::full_faces::add_font;
 pub use fonts::full_faces::add_static_font;
@@ -199,6 +216,8 @@ pub use layout::hash::directed;
 pub use layout::hash::elide_key;
 #[doc(hidden)]
 pub use layout::hash::mix_element_features;
+#[doc(hidden)]
+pub use layout::hash::mix_family_features;
 #[doc(hidden)]
 pub use layout::hash::mix_inline_boxes;
 #[doc(hidden)]
@@ -501,6 +520,17 @@ pub struct TextSystem {
     script_fallbacks: fonts::script_fonts::ScriptFallbackMap,
     /// The `set_script_fonts` / `choose_script_fallback` epoch this text system last followed.
     script_fonts_epoch: u64,
+    /// Per-font-family default OpenType features (`Self::set_family_features`, `set_family_features`),
+    /// scoped strictly to runs resolved to each matching family.
+    family_features: fonts::family_features::FamilyFeatureMap,
+    /// Precomputed 64-bit hash of `family_features` (`0` when empty, keeping plain keys unchanged).
+    family_features_hash: u64,
+    /// The `set_family_features` / `choose_family_features` epoch this text system last followed.
+    family_features_epoch: u64,
+    /// Predicted primary font's per-family default OpenType features per `(Family, weight, italic)`.
+    primary_family_features: FxHashMap<(Family, u32, bool), Option<Rc<[([u8; 4], u16)]>>>,
+    /// Resolved font face `(blob_id, face_index)` -> per-family default OpenType features cache.
+    family_feature_blobs: FxHashMap<(u64, u32), Option<Rc<[([u8; 4], u16)]>>>,
     /// The installed math families, once a text has needed them.
     math: Option<Vec<&'static str>>,
     /// The installed monospace families with Arabic and Hebrew (`fallback::MONO_SCRIPT_FAMILIES`),

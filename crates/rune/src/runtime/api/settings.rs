@@ -109,6 +109,8 @@ impl<S: 'static> Runtime<S> {
         pub fn emoji_family() -> Option<&str>;
         /// Registered fallback family names for ISO 15924 `script` on this runtime (empty when none).
         pub fn script_fallback(script: impl Into<crate::ScriptTag>) -> &[String];
+        /// Registered default OpenType `(tag, value)` features for `family` on this runtime (empty when none).
+        pub fn family_features(family: impl AsRef<str>) -> &[([u8; 4], u16)];
         /// Whether this runtime blends colours in sRGB-encoded space (`true` by default).
         pub fn srgb_blend() -> bool;
         /// Requested wide-color drawable depth ([`crate::WideColorDepth::Float16`] by default).
@@ -367,6 +369,13 @@ impl<S: 'static> Runtime<S> {
         /// Sets or clears a per-script fallback font family across every runtime on this thread
         /// (matching [`Tx::set_script_fallback`](crate::Tx::set_script_fallback)).
         pub fn set_script_fallback(script: impl Into<crate::ScriptTag>, family: Option<&str>);
+        /// Sets (or clears when `css` parses to no features) the default OpenType features for
+        /// `family` across every runtime on this thread (matching
+        /// [`Tx::set_family_features`](crate::Tx::set_family_features)).
+        pub fn set_family_features(family: impl AsRef<str>, css: impl AsRef<str>);
+        /// Clears any default OpenType features registered for `family` across every runtime on
+        /// this thread (matching [`Tx::clear_family_features`](crate::Tx::clear_family_features)).
+        pub fn clear_family_features(family: impl AsRef<str>);
         /// Invalidates cached text layouts, memos, and leaf measurements when an external
         /// [`TextMeasurer`](crate::text::TextMeasurer) changes its metrics (for example cell size or
         /// zoom), triggering a full rebuild and relayout on the next frame.
@@ -599,5 +608,17 @@ impl<S: 'static> Runtime<S> {
         F: AsRef<str>,
     {
         self.core_mut().set_script_fallback_map(crate::text::build_script_map(entries));
+    }
+
+    /// Sets (or clears when `features` is empty) the default OpenType `(tag, value)` features for
+    /// `family` across every runtime on this thread (matching
+    /// [`Tx::set_family_feature_list`](crate::Tx::set_family_feature_list)).
+    #[inline(always)]
+    pub fn set_family_feature_list(
+        &mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) {
+        self.core_mut().set_family_feature_list(family, features);
     }
 }

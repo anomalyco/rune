@@ -17,7 +17,7 @@ impl TextSystem {
     /// taking the stale budget from views that may be shown again.
     #[doc(hidden)]
     pub fn supersede(&mut self, shape: u64) {
-        self.superseded.insert(shape);
+        self.superseded.insert(super::super::hash::mix_family_features_hash(shape, self.family_features_hash));
     }
 
     /// Drops replaced layouts this commit didn't use, then keeps layouts used in the last two
@@ -153,6 +153,14 @@ impl TextSystem {
             self.primary_axes.clear();
         }
         shrink_map(&mut self.primary_axes, 32);
+        if self.primary_family_features.len() > 64 {
+            self.primary_family_features.clear();
+        }
+        shrink_map(&mut self.primary_family_features, 32);
+        if self.family_feature_blobs.len() > 64 {
+            self.family_feature_blobs.clear();
+        }
+        shrink_map(&mut self.family_feature_blobs, 32);
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }

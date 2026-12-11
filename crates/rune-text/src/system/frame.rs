@@ -128,6 +128,8 @@ impl TextSystem {
         self.tabular.release();
         self.primary_traks = Default::default();
         self.primary_axes = Default::default();
+        self.primary_family_features = Default::default();
+        self.family_feature_blobs = Default::default();
         self.layout_ids = Default::default();
         self.layout_cx.reset();
         parley_engine::trim_thread_caches();

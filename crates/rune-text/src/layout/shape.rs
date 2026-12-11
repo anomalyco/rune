@@ -367,6 +367,7 @@ impl TextSystem {
             (spec.shape_key, spec.content, spec.spans, spec.blocks, spec.text_indent, spec.hanging_indent, spec.pills, spec.span_boxes, spec.inline_boxes, spec.no_wrap_ranges, spec.span_styles, spec.element_features, spec.style, spec.wrap_anywhere, spec.pretty, spec.base());
         self.follow_language();
         self.follow_script_fonts();
+        self.follow_family_features();
         self.follow_lazy_pua_registration();
         let cache = keep == Keep::Cached;
         let shared = (keep == Keep::Secret).then(|| std::mem::replace(&mut *self.layout_cx, LayoutContext::new()));
@@ -387,6 +388,7 @@ impl TextSystem {
                 let k = hash::mix_line_height_mode(k, spec.line_height_mode);
                 hash::byte_ordered(hash::directed(k, base), byte_order)
             });
+            let sk = hash::mix_family_features_hash(sk, self.family_features_hash);
             let sk = if fit { sk ^ justify::KEY } else { sk };
             let k = hash::mix_line_layouts(hash::mix_code_block(hash::break_key(sk, max_width, align, has_indented_blocks.then_some(blocks), text_indent, hanging_indent), spec.code_block, has_indented_blocks.then_some(blocks)), spec.line_layouts) ^ if pretty { 0x7072_6574_7479_0001 } else { 0 };
             (sk, k)
@@ -555,7 +557,7 @@ impl TextSystem {
             fallback::strip_keyboard_routes(&mut scratch.routes, &scratch.named_excluded);
         }
         let (language, lang_overrides) = language::paragraph_languages(text, self.language);
-        let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty()) {
+        let mono_spans = if has_mono_span && (!text.is_ascii() || !flat_styles.is_empty() || !self.family_features.is_empty()) {
             SpanMap::new(spans.iter().filter(|s| s.mono).map(|s| (s.start as usize..s.end as usize, ())))
         } else {
             SpanMap::empty()
@@ -760,10 +762,12 @@ impl TextSystem {
         let resized_ranges = super::shape_styles::resized_span_ranges(text, spans, &flat_styles);
         let given_map = SpanMap::new(spans.iter().zip(&scratch.span_spacing).filter_map(|(s, &v)| v.map(|v| (span_range(s), v))));
         let span_ls = super::shape_styles::SpanLetterSpacings::new(&scratch.resolved_styles.letter_spacings, |at| given_map.get(at).map_or(base_trak, |v| v.1));
+        let predicted_family_feats = self.primary_family_features(style.family, style.weight, style.italic);
+        let mono_span_feats = crate::fonts::family_features::mono_span_features(mono_style, features, unligated.as_ref(), predicted_family_feats.as_deref());
         let break_lines = |layout: &mut Layout<Ink>| line_break::break_new(layout, orig_text, blocks, spec.code_block, text_indent, hanging_indent, spec.line_layouts, indented, style.size, scale, max_width, wrap_anywhere, pretty, &scratch.no_wrap, fit.then_some(-justify::BASE_EM * style.size * scale));
         // `exact` overrides the predicted spacing with each run's own, by byte range.
         type Spacings = [(std::ops::Range<usize>, f32)];
-        let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, font_scales: &Spacings, bold: &[(std::ops::Range<usize>, u32)], mono_quant: &super::mono_cells::MonoQuant| {
+        let build_into = |layout: &mut Layout<Ink>, lcx: &mut LayoutContext<Ink>, fcx: &mut FontContext, exact: &Spacings, widen: &Spacings, weights: &Spacings, fits: &Spacings, font_scales: &Spacings, bold: &[(std::ops::Range<usize>, u32)], family_overrides: &[crate::fonts::family_features::FamilyFeatureOverride], mono_quant: &super::mono_cells::MonoQuant| {
             let mut b = lcx.ranged_builder(fcx, text, scale, true);
             b.set_base_direction(base);
             // Lines break where Chromium breaks them: after every run of spaces, even before a
@@ -785,17 +789,7 @@ impl TextSystem {
             // Parley turns optional ligatures off under letter spacing; Core Text's tracking
             // keeps them, so spacing that only corrects `trak` turns them back on.
             let corrected = base_spacing != 0.0 || scratch.span_spacing.iter().flatten().any(|&(v, _)| v != 0.0) || exact.iter().any(|&(_, v)| v != 0.0);
-            if mono_style {
-                b.push_default(StyleProperty::FontFeatures(unligated.as_ref().into()));
-            } else if style.tracking == 0.0 && corrected {
-                let feats: std::borrow::Cow<'_, [parley::FontFeature]> = match ligated_features {
-                    Some(slice) => std::borrow::Cow::Borrowed(slice),
-                    None => std::borrow::Cow::Owned(super::span::LIGATURES_ON.iter().chain(features.iter()).copied().collect()),
-                };
-                b.push_default(StyleProperty::FontFeatures(parley::FontFeatures::List(feats)));
-            } else if stripped || !style.features.is_empty() {
-                b.push_default(StyleProperty::FontFeatures(features.into()));
-            }
+            crate::fonts::family_features::push_default_features(&mut b, mono_style, style.tracking == 0.0 && corrected, stripped || !style.features.is_empty(), features, ligated_features, unligated.as_ref(), predicted_family_feats.as_deref());
             match variations(style, style.size, &base_axes) {
                 (Some(one), _) => b.push_default(parley::FontVariations::List(std::borrow::Cow::Borrowed(&[one]))),
                 (None, settings) if !settings.is_empty() => b.push_default(parley::FontVariations::List(std::borrow::Cow::Owned(settings))),
@@ -837,7 +831,7 @@ impl TextSystem {
                 b.push(StyleProperty::Brush(Ink(brush)), r.clone());
                 if s.mono {
                     b.push(FontFamily::from(mono), r.clone());
-                    b.push(StyleProperty::FontFeatures(unligated.as_ref().into()), r.clone());
+                    b.push(StyleProperty::FontFeatures(mono_span_feats.as_ref().into()), r.clone());
                 }
                 if let Some(w) = s.weight {
                     b.push(StyleProperty::FontWeight(FontWeight::new(w)), r.clone());
@@ -883,6 +877,7 @@ impl TextSystem {
                     b.push(StyleProperty::FontFeatures(feats.as_slice().into()), range.clone());
                 }
             }
+            crate::fonts::family_features::push_family_overrides(&mut b, family_overrides, style.tracking == 0.0 && corrected);
             super::shape_styles::push_span_line_height_modes(&mut b, text, &flat_styles, &resized_ranges, line_height_mode, line_px, rel_ratio);
             for (range, stack) in &scratch.resolved_styles.scripts {
                 b.push(FontFamily::from(stack.as_slice()), range.clone());
@@ -1031,9 +1026,10 @@ impl TextSystem {
         };
         let mut layout = Layout::default();
         let no_quant = super::mono_cells::MonoQuant::EMPTY;
-        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &[], &pre_bold, &no_quant);
+        build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &[], &pre_bold, &[], &no_quant);
         // On Windows, verify system faces match DirectWrite's pick and optical scales after Pass 1.
         let font_scales = self.optical_scale_corrections(&layout, text, scale, style.family, &flat_styles, &mono_spans, &script_runs);
+        let family_overrides = self.family_feature_overrides(&layout, text, mono_style, &mono_spans, &flat_styles, features, &scratch.resolved_styles.features, predicted_family_feats.as_deref());
         let mut weight_corr = if system {
             system_weight::corrections(&mut self.system_faces, &mut self.font_cx, &self.font_files, &layout, wanted)
         } else {
@@ -1075,9 +1071,9 @@ impl TextSystem {
                 }
             }
         }
-        if !weight_corr.is_empty() || !font_scales.is_empty() {
+        if !weight_corr.is_empty() || !font_scales.is_empty() || !family_overrides.is_empty() {
             weights.extend(weight_corr);
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &font_scales, &pre_bold, &no_quant);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &pre_fits, &font_scales, &pre_bold, &family_overrides, &no_quant);
         }
         // Verify inline-code padding fits and synthetic bold against the shaped runs; re-shape
         // only when a dynamic fallback or optical scale produced a different result than Pass 1.
@@ -1095,7 +1091,7 @@ impl TextSystem {
             Vec::new()
         };
         if fits != pre_fits || bold != pre_bold {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &font_scales, &bold, &no_quant);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &[], &widen, &weights, &fits, &font_scales, &bold, &family_overrides, &no_quant);
         }
         // The spacing each run got, against the spacing its own font needs.
         let mut exact = span_ls.exact_spacings(
@@ -1110,13 +1106,13 @@ impl TextSystem {
             span_ls.given_at(at, given_map.get(at).map_or(base_spacing, |v| v.0))
         });
         if !exact.is_empty() {
-            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &no_quant);
+            build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &family_overrides, &no_quant);
         }
         let has_mono_range = mono_style || has_mono_span || flat_styles.iter().any(|s| s.span_family().is_some_and(crate::SpanFamily::is_mono));
         if has_mono_range && !text.is_ascii() {
             let mono_quant = self.mono_cell_quantization(&layout, text, spans, &flat_styles, style, scale, mono_style, &mono_spans, base_spacing, &given_map, &span_ls, &exact, &bold);
             if !mono_quant.is_empty() {
-                build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &mono_quant);
+                build_into(&mut layout, &mut self.layout_cx, &mut self.font_cx, &exact, &widen, &weights, &fits, &font_scales, &bold, &family_overrides, &mono_quant);
             }
         }
         layout.align(align, justify::alignment(fit));

@@ -400,3 +400,83 @@ fn span_baseline_offset_exports_css() {
         "expand_line_height(true) should omit line-height:0: {html}",
     );
 }
+
+#[test]
+fn family_features_on_app_tx_and_runtime_scope_to_family_and_rebuild_memos() {
+    let _guard = crate::text::with_families("Inter", "IBM Plex Mono");
+    crate::text::clear_family_features();
+    const INTER_FULL: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const TEST_FONTS: &[&[u8]] = &[INTER_FULL, PLEX];
+    thread_local! {
+        static BUILDS: Cell<u32> = const { Cell::new(0) };
+    }
+    BUILDS.set(0);
+
+    let mut spec = AppSpec::new("FamilyFeaturesTest", (320.0, 120.0), || (), |_: &(), _: &mut Cx<()>| {
+        crate::memo("memo-ff", 1u32, || {
+            BUILDS.set(BUILDS.get() + 1);
+            col().child(text("30").key("t").font(TextStyle::new(16.0, 400.0))).child(
+                text("30")
+                    .key("override")
+                    .font(TextStyle::new(16.0, 400.0))
+                    .span_feature(0..1, *b"ss01", 0),
+            )
+        })
+    });
+    spec.fonts = TEST_FONTS;
+    spec.families = ("Inter", "IBM Plex Mono");
+
+    let mut rt = App::new(spec)
+        .family_features("Inter", "'ss01' 1, 'zero' 1")
+        .headless_runtime((320.0, 120.0), Env::default());
+
+    assert_eq!(rt.family_features("Inter"), &[(*b"ss01", 1), (*b"zero", 1)]);
+    rt.frame(0.0);
+    let b0 = BUILDS.get();
+    assert_eq!(b0, 1);
+
+    let inter_ss01_3 = glyph_ids_in(single_layout(&rt, "t"), 0..1);
+    let inter_zero_0 = glyph_ids_in(single_layout(&rt, "t"), 1..2);
+    let inter_plain_3 = glyph_ids_in(single_layout(&rt, "override"), 0..1);
+    assert_ne!(inter_ss01_3, inter_plain_3, "Inter family default ss01=1 must apply while span ss01=0 overrides it");
+    assert_eq!(
+        glyph_ids_in(single_layout(&rt, "override"), 1..2),
+        inter_zero_0,
+        "Inter family default zero=1 must stay active alongside span ss01=0",
+    );
+
+    // Switching sans family via Tx to IBM Plex Mono rebuilds memos and shapes without Inter's defaults.
+    let switched = rt.update_if(|_, tx| {
+        tx.set_font_families("IBM Plex Mono", "IBM Plex Mono");
+        false
+    });
+    assert!(switched, "switching families must mark runtime stale");
+    rt.frame(0.016);
+    assert_eq!(BUILDS.get(), b0 + 1);
+    assert_eq!(families_in(single_layout(&rt, "t"), 0..2), vec!["IBM Plex Mono"]);
+    let plex_0_without_inter_default = glyph_ids_in(single_layout(&rt, "t"), 1..2);
+
+    // Enabling zero=1 on IBM Plex Mono via Tx::set_family_features updates IBM Plex Mono and rebuilds memos.
+    let updated = rt.update_if(|_, tx| {
+        tx.set_family_features("IBM Plex Mono", "'zero' 1");
+        false
+    });
+    assert!(updated, "Tx::set_family_features must mark runtime stale");
+    assert_eq!(rt.family_features("IBM Plex Mono"), &[(*b"zero", 1)]);
+    rt.frame(0.032);
+    assert_eq!(BUILDS.get(), b0 + 2, "Tx::set_family_features must rebuild memoized subtrees");
+    let plex_0_with_own_default = glyph_ids_in(single_layout(&rt, "t"), 1..2);
+    assert_ne!(
+        plex_0_without_inter_default,
+        plex_0_with_own_default,
+        "Inter's zero=1 must not have leaked onto IBM Plex Mono before IBM Plex Mono set its own default",
+    );
+
+    // Clearing family features via Runtime restores plain glyph and rebuilds memos.
+    rt.clear_family_features("IBM Plex Mono");
+    assert!(rt.family_features("IBM Plex Mono").is_empty());
+    rt.frame(0.048);
+    assert_eq!(BUILDS.get(), b0 + 3);
+    assert_eq!(glyph_ids_in(single_layout(&rt, "t"), 1..2), plex_0_without_inter_default);
+    crate::text::clear_family_features();
+}

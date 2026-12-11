@@ -321,6 +321,38 @@ impl<S: 'static> App<S> {
         self
     }
 
+    /// Registers default OpenType features (CSS `font-feature-settings`, for example
+    /// `"'ss05' 1, 'zero' 1"`) for `family` at launch.
+    ///
+    /// Features apply **only** to runs shaped with a face of `family`, layered under explicit
+    /// `TextStyle::features`, `El::font_features`, and `SpanStyle` features, so stylistic sets
+    /// never leak onto fallback fonts or a user-selected system font. Passing an empty string
+    /// clears any earlier launch default for `family`. Switch or clear at runtime with
+    /// [`Tx::set_family_features`] or
+    /// [`Runtime::set_family_features`](crate::Runtime::set_family_features).
+    pub fn family_features(mut self, family: impl AsRef<str>, css: impl AsRef<str>) -> Self {
+        let feats = crate::text::parse_css_features(css.as_ref());
+        self.family_feature_list(family, feats)
+    }
+
+    /// Registers default OpenType `(tag, value)` features for `family` at launch (see
+    /// [`Self::family_features`]).
+    pub fn family_feature_list(
+        mut self,
+        family: impl AsRef<str>,
+        features: impl IntoIterator<Item = ([u8; 4], u16)>,
+    ) -> Self {
+        if let Some(key) = crate::text::normalize_family_feature_key(family.as_ref()) {
+            let feats = crate::text::normalize_feature_list(features);
+            if feats.is_empty() {
+                self.runtime.family_features.remove(&key);
+            } else {
+                self.runtime.family_features.insert(key, feats);
+            }
+        }
+        self
+    }
+
     /// Defers static embedded Private Use Area (PUA) font slices (such as Nerd Font icon faces)
     /// until text shaping first encounters a PUA codepoint (`U+E000..=U+F8FF`,
     /// `U+F0000..=U+FFFFD`, or `U+100000..=U+10FFFD`).

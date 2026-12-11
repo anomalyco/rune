@@ -390,6 +390,9 @@ impl<S: 'static> App<S> {
             if spec.runtime.script_fallbacks.is_empty() {
                 spec.runtime.script_fallbacks = self.runtime.script_fallbacks.clone();
             }
+            if spec.runtime.family_features.is_empty() {
+                spec.runtime.family_features = self.runtime.family_features.clone();
+            }
             let defaults = crate::overlay::AppOverlayDefaults {
                 font_smoothing: self.runtime.font_smoothing,
                 wheel_glide: self.runtime.wheel_glide,
@@ -423,6 +426,7 @@ impl<S: 'static> App<S> {
             families: self.spec.families,
             emoji_family: self.runtime.emoji_family.clone(),
             script_fallbacks: self.runtime.script_fallbacks.clone(),
+            family_features: self.runtime.family_features.clone(),
             font_smoothing: self.runtime.font_smoothing,
             wheel_glide: self.runtime.wheel_glide,
             wheel_curve: self.runtime.wheel_curve,

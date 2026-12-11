@@ -336,6 +336,8 @@ tx_cold_fields! {
             script_fallbacks: Option<crate::text::ScriptFallbackMap>,
             /// `Tx::set_script_fallback`: pending `(script, Option<family>)` updates in order.
             script_fallback_updates: Vec<(crate::ScriptTag, Option<String>)>,
+            /// `Tx::set_family_features` / `clear_family_features`: pending `(family, features)` updates in order.
+            family_feature_updates: Vec<(String, Vec<([u8; 4], u16)>)>,
             /// `Tx::select_text`, `Tx::select_all_text` and `Tx::clear_text_selection`; the last wins.
             select: Option<SelectRequest>,
             /// `select` came from an `El::on_selection_change` handler, so applying it must not queue
@@ -400,6 +402,7 @@ impl TxCold {
             minimize_order,
             script_fallbacks,
             script_fallback_updates,
+            family_feature_updates,
             select,
             select_from_change,
         } = one;
@@ -444,6 +447,7 @@ impl TxCold {
             self.script_fallback_updates.clear();
         }
         self.script_fallback_updates.extend(script_fallback_updates);
+        self.family_feature_updates.extend(family_feature_updates);
         if select.is_some() {
             self.select = select;
             self.select_from_change = select_from_change;

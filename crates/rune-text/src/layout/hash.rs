@@ -181,6 +181,24 @@ pub fn mix_element_features(key: u64, features: &[([u8; 4], u16)]) -> u64 {
     h.finish()
 }
 
+/// Mixes per-font-family default OpenType features into a [`shape_key`]. Returns `key` unchanged
+/// when empty, keeping plain text keys bit-identical.
+#[doc(hidden)]
+pub fn mix_family_features(key: u64, features: &crate::fonts::family_features::FamilyFeatureMap) -> u64 {
+    mix_family_features_hash(key, crate::fonts::family_features::family_features_map_hash(features))
+}
+
+/// Mixes a precomputed per-family feature map hash (`0` when empty) into `key`.
+#[inline]
+pub(crate) fn mix_family_features_hash(key: u64, map_hash: u64) -> u64 {
+    if map_hash == 0 {
+        return key;
+    }
+    let mut h = KeyHasher::default();
+    (key, map_hash).hash(&mut h);
+    h.finish()
+}
+
 /// Mixes a non-default monospace tab stop width into a [`shape_key`]. Returns `key` unchanged
 /// when `tab_columns` equals [`crate::DEFAULT_MONO_TAB_COLUMNS`], keeping plain text keys
 /// bit-identical.
