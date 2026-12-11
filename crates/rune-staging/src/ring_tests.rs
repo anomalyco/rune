@@ -328,7 +328,9 @@ fn late_burst_return_after_small_active_drops_immediately_without_parking_in_ret
 }
 
 /// In `SmallActive`, neither `trim_active_free` nor `insert_free` may retain chunks above
-/// `SMALL_ACTIVE_CHUNK_MAX` (512 KiB) or evict warm smaller chunks in favor of larger ones.
+/// `SMALL_ACTIVE_CHUNK_MAX` (512 KiB) or let rejected burst/duplicate returns evict warm chunks,
+/// while `insert_free` evicts larger chunks for smaller returns and lets active `<= 512 KiB`
+/// chunks displace stale smaller chunks.
 #[test]
 fn small_active_preserves_warm_small_chunks_over_larger_active_and_late_returns() {
     let Some((device, _queue)) = crate::tests::gpu() else { return };

@@ -529,7 +529,8 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
     text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
     let style = TextStyle::new(16.0, 400.0);
     let layout = text.layout_rich("Hello DirectWrite", &[], style, 1.0, None);
-    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref drops on rest.
+    // Grab the font blob used by the layout so we can prove DirectWrite's Owner COM ref stays warm
+    // across rest (<= 64 faces) and drops cleanly on release_hidden().
     let font_blob = layout
         .lines()
         .flat_map(|line| line.items())
@@ -546,30 +547,38 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
 
     let (initial_faces, initial_sources) = text.windows.direct_write_cached_counts();
     let initial_files = text.windows.direct_write_loader_file_count();
-    assert!(initial_faces > 0 && initial_sources > 0 && initial_files > 0);
+    assert!(initial_faces > 0 && initial_faces <= 64 && initial_sources > 0 && initial_files > 0);
     assert!(
         font_blob.strong_count() > baseline_refs,
         "DirectWrite loader holds an Owner reference to the font blob while active",
     );
 
-    // Soft trim_unused() keeps active COM handles and loader warm during sustained drawing.
+    // Active trim_unused() and idle rest() both preserve <= 64 warm COM faces and the loader.
     text.trim_unused();
     assert_eq!(text.windows.direct_write_cached_counts(), (initial_faces, initial_sources));
     assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
 
-    // Across 3 rest -> redraw cycles, retiring the loader drops GetFileCount() to 0 and releases
-    // DirectWrite's Owner blob references without leaking across cycles.
     for cycle in 0..3 {
         text.rest();
+        assert_eq!(
+            text.windows.direct_write_cached_counts(),
+            (initial_faces, initial_sources),
+            "cycle {cycle}: rest preserves warm <= 64 DirectWrite faces/sources",
+        );
+        assert_eq!(text.windows.direct_write_loader_file_count(), initial_files);
+        assert!(font_blob.strong_count() > baseline_refs);
+
+        // release_hidden() unconditionally retires the loader and releases Owner blob references.
+        text.release_hidden();
         assert_eq!(text.windows.direct_write_cached_counts(), (0, 0), "cycle {cycle}: caches cleared");
         assert_eq!(text.windows.direct_write_loader_file_count(), 0, "cycle {cycle}: loader retired");
         assert_eq!(
             font_blob.strong_count(),
             baseline_refs,
-            "cycle {cycle}: DirectWrite Owner blob reference must drop on rest",
+            "cycle {cycle}: DirectWrite Owner blob reference must drop on release_hidden",
         );
 
-        text.release_masks();
+        text.set_glyph_inks(rune_core::color::Color::WHITE, &[]);
         quads.clear();
         text.glyphs_in_band(&layout, [0.0, 0.0], 1.0, false, 0.0..100.0, &mut quads);
         assert!(!quads.is_empty());
@@ -577,12 +586,13 @@ fn rest_releases_direct_write_faces_and_sources_and_reloads_lazily() {
         assert_eq!(
             text.windows.direct_write_loader_file_count(),
             initial_files,
-            "cycle {cycle}: GetFileCount() must not grow across rest -> redraw cycles",
+            "cycle {cycle}: GetFileCount() must not grow across release_hidden -> redraw cycles",
         );
         assert!(font_blob.strong_count() > baseline_refs);
     }
 
-    text.rest();
+    text.release_hidden();
+    assert_eq!(text.windows.direct_write_cached_counts(), (0, 0));
     assert_eq!(text.windows.direct_write_loader_file_count(), 0);
     assert_eq!(font_blob.strong_count(), baseline_refs);
 }

@@ -73,6 +73,16 @@ impl Rasterizer {
         let _ = idle_rest;
     }
 
+    /// Frees per-ink luminance buckets and unconditionally retires cached DirectWrite faces,
+    /// sources, and the registered in-memory font file loader (`TextSystem::release_hidden`).
+    pub(crate) fn release(&mut self) {
+        self.inks = Vec::new();
+        #[cfg(target_os = "windows")]
+        if let Some(Some(dw)) = self.direct_write.as_mut() {
+            dw.clear();
+        }
+    }
+
     /// The luminance bucket glyphs in `ink` rasterise for.
     pub(crate) fn bucket(&self, ink: u32) -> u8 {
         self.inks.get(ink as usize).or(self.inks.first()).copied().unwrap_or(0)
