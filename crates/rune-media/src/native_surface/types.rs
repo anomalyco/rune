@@ -6,6 +6,8 @@ use super::android;
 use super::linux;
 #[cfg(target_os = "macos")]
 use super::macos;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+use super::web;
 #[cfg(target_os = "windows")]
 use super::windows;
 use super::release;
@@ -93,6 +95,10 @@ pub(crate) enum Source {
     /// A browser `<video>` frame copied via `Queue::copy_external_image_to_texture`.
     #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
     WebVideo(WebVideoFrame),
+    /// A browser external image (`VideoFrame`, `ImageBitmap`, `HTMLCanvasElement`,
+    /// `OffscreenCanvas`, or `HTMLVideoElement`) copied via `Queue::copy_external_image_to_texture`.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    WebExternal(web::WebExternalImage),
 }
 
 #[doc(hidden)]

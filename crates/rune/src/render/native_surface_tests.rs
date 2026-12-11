@@ -586,3 +586,47 @@ fn build_surfaces_precompiles_extra_formats_off_thread_and_handles_late_formats_
     assert_eq!(sdr.uploads.surface_format_compiles, 0);
     assert!(sdr.surfaces.as_ref().expect("sdr surface renderer").has_format(wgpu::TextureFormat::Bgra8Unorm));
 }
+
+#[test]
+fn native_surface_preserves_el_and_node_size_and_wakes_on_push() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(
+            std::mem::size_of::<crate::runtime::Node>(),
+            144,
+            "Node must remain 144 bytes"
+        );
+    }
+
+    let surface = NativeSurface::new();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let w = wakes.clone();
+    surface.set_waker(Arc::new(move || {
+        w.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }));
+
+    let mut rt = Runtime::new(
+        surface.clone(),
+        |s: &NativeSurface, _: &mut Cx<NativeSurface>| {
+            el().size(64.0, 36.0).native_surface(s, SurfaceFit::Fit)
+        },
+        (64.0, 36.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.surfaces.len(), 1);
+    assert_eq!(rt.surfaces[0].surface.key(), surface.key());
+
+    let rev_before = surface.revision();
+    let frame = ByteFrame {
+        width: 8,
+        height: 4,
+        format: Format::Bgra,
+        color: ColorInfo::default(),
+        planes: [vec![0xff; 8 * 4 * 4], Vec::new()],
+    };
+    surface.push_bytes(frame, 1).expect("valid frame push");
+    assert!(surface.revision() > rev_before);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}

@@ -59,6 +59,8 @@ pub struct SurfaceImporter {
     linux: Option<linux::Importer>,
     #[cfg(target_os = "android")]
     android: Option<android::Importer>,
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+    web_staging: Option<web::WebStagingCanvas>,
 }
 
 impl Drop for SurfaceImporter {
@@ -103,6 +105,8 @@ impl SurfaceImporter {
             linux: None,
             #[cfg(target_os = "android")]
             android: None,
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            web_staging: None,
         }
     }
 
@@ -135,6 +139,10 @@ impl SurfaceImporter {
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.clear();
         self.cache.clear();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+        {
+            self.web_staging = None;
+        }
         let pending = std::mem::take(&mut *self.pending_submit.lock().unwrap_or_else(|e| e.into_inner()));
         drop(pending);
         #[cfg(not(target_arch = "wasm32"))]

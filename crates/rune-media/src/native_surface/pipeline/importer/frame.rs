@@ -113,6 +113,77 @@ impl SurfaceImporter {
                 );
                 ([tex.clone(), tex], true, None)
             }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-video"))]
+            Source::WebExternal(img) => {
+                let live_size = img.current_size()?;
+                if live_size != frame.size {
+                    return Err("web external image dimensions changed before upload".into());
+                }
+                let cached = self.cache.get(&surface);
+                let existing_size = cached
+                    .map(|entry| [entry.imported.textures[0].width(), entry.imported.textures[0].height()]);
+                let existing_exported = cached.is_some_and(|entry| entry.exported);
+                let existing_matches = cached.is_some_and(|entry| {
+                    matches!(
+                        entry.imported.frame.source,
+                        Source::WebExternal(_) | Source::WebVideo(_)
+                    )
+                });
+                let action = web::plan_texture_slot(
+                    existing_size,
+                    existing_exported,
+                    existing_matches,
+                    live_size,
+                    max_dim,
+                )?;
+                let [width, height] = live_size;
+                let source = match web::plan_gpu_upload_path(
+                    img.kind(),
+                    device.as_webgpu().is_some(),
+                    img.flip_y(),
+                    img.premultiplied_alpha(),
+                ) {
+                    web::WebGpuUploadPath::DirectCopy => img.to_wgpu_source()?,
+                    web::WebGpuUploadPath::StageVia2dCanvas => {
+                        let canvas = web::WebStagingCanvas::stage(&mut self.web_staging, img, live_size)?;
+                        wgpu::ExternalImageSource::HTMLCanvasElement(canvas)
+                    }
+                };
+                let tex = match action {
+                    web::TextureSlotAction::Reuse { .. } => self
+                        .cache
+                        .get(&surface)
+                        .expect("planned reuse requires cached texture")
+                        .imported
+                        .textures[0]
+                        .clone(),
+                    web::TextureSlotAction::Allocate { .. } => {
+                        let mut desc =
+                            super::super::descriptor(width, height, wgpu::TextureFormat::Rgba8Unorm);
+                        // WebGPU requires RENDER_ATTACHMENT alongside COPY_DST for copyExternalImageToTexture.
+                        desc.usage |=
+                            wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::RENDER_ATTACHMENT;
+                        device.create_texture(&desc)
+                    }
+                };
+                queue.copy_external_image_to_texture(
+                    &wgpu::CopyExternalImageSourceInfo {
+                        source,
+                        origin: wgpu::Origin2d::ZERO,
+                        flip_y: img.flip_y(),
+                    },
+                    wgpu::CopyExternalImageDestInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                        color_space: wgpu::PredefinedColorSpace::Srgb,
+                        premultiplied_alpha: img.premultiplied_alpha(),
+                    },
+                    wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                );
+                ([tex.clone(), tex], true, None)
+            }
             #[cfg(target_os = "macos")]
             Source::PixelBuffer(b) => {
                 if self.macos.is_none() {
