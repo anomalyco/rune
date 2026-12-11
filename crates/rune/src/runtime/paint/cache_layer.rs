@@ -208,6 +208,7 @@ impl RuntimeCore {
                 self.text.families(),
                 crate::text::icon::swap_id(),
                 self.host.system_reduced_transparency,
+                self.host.system_invert_colors,
                 self.env.system_dark,
             )
                 .hash(&mut h);

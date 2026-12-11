@@ -76,7 +76,7 @@ pub mod windows;
 
 #[cfg(test)]
 pub(crate) use draw::NO_CLIP;
-pub use draw::SurfaceDraw;
+pub use draw::{SURFACE_FLAG_INVERT, SurfaceDraw};
 #[doc(hidden)]
 pub use draw::SurfaceStamp;
 pub use fence::{FenceWaitMode, ProducerFence};

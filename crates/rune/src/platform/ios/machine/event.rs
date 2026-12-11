@@ -64,6 +64,14 @@ pub(crate) enum Event {
     IncreasedContrastChanged(bool),
     /// `UIAccessibilityReduceTransparencyStatusDidChangeNotification` (or launch/foreground sync).
     ReducedTransparencyChanged(bool),
+    /// `UIAccessibilityBoldTextStatusDidChangeNotification` (or `traitCollectionDidChange:` / sync).
+    BoldTextChanged(bool),
+    /// `UIAccessibilityButtonShapesEnabledStatusDidChangeNotification` (or launch/foreground sync).
+    ButtonShapesChanged(bool),
+    /// `UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification` (or launch/foreground sync).
+    DifferentiateWithoutColorChanged(bool),
+    /// `UIAccessibilityInvertColorsStatusDidChangeNotification` (or launch/foreground sync).
+    InvertColorsChanged(bool),
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
     /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
@@ -128,6 +136,10 @@ pub(crate) enum Effect {
     SetReduceMotion(bool),
     SetIncreasedContrast(bool),
     SetReducedTransparency(bool),
+    SetBoldText(bool),
+    SetButtonShapes(bool),
+    SetDifferentiateWithoutColor(bool),
+    SetInvertColors(bool),
     SetTextScale(f32),
     SetHourCycle(crate::HourCycle),
     SetSafeArea([f32; 4]),

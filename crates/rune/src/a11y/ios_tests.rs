@@ -952,6 +952,10 @@ fn settings_refresh_propagates_increased_contrast_and_reduced_transparency() {
     let mut adapter = IosAdapter::new(waker);
     let _c_guard = test_overrides::set_contrast(None, true);
     let _t_guard = test_overrides::set_reduced_transparency(true);
+    let _b_guard = test_overrides::set_bold_text(true);
+    let _s_guard = test_overrides::set_button_shapes(true);
+    let _d_guard = test_overrides::set_differentiate_without_color(true);
+    let _i_guard = test_overrides::set_invert_colors(true);
 
     adapter.request_settings_refresh();
     assert!(wakes.load(Ordering::SeqCst) >= 1);
@@ -959,12 +963,24 @@ fn settings_refresh_propagates_increased_contrast_and_reduced_transparency() {
     assert!(queued);
     assert!(rt.core().system_increased_contrast());
     assert!(rt.core().host.system_reduced_transparency());
+    assert!(rt.core().bold_text());
+    assert!(rt.core().button_shapes());
+    assert!(rt.core().differentiate_without_color());
+    assert!(rt.core().invert_colors());
 
     rt.frame(0.0);
     let _c_off = test_overrides::set_contrast(None, false);
     let _t_off = test_overrides::set_reduced_transparency(false);
+    let _b_off = test_overrides::set_bold_text(false);
+    let _s_off = test_overrides::set_button_shapes(false);
+    let _d_off = test_overrides::set_differentiate_without_color(false);
+    let _i_off = test_overrides::set_invert_colors(false);
     adapter.request_settings_refresh();
     assert!(adapter.receive(rt.core_mut(), "Settings"));
     assert!(!rt.core().system_increased_contrast());
     assert!(!rt.core().host.system_reduced_transparency());
+    assert!(!rt.core().bold_text());
+    assert!(!rt.core().button_shapes());
+    assert!(!rt.core().differentiate_without_color());
+    assert!(!rt.core().invert_colors());
 }

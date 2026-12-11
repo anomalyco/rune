@@ -85,6 +85,10 @@ pub(super) struct BoxedApp<S: 'static> {
     reduced_motion: bool,
     increased_contrast: bool,
     reduced_transparency: bool,
+    bold_text: bool,
+    button_shapes: bool,
+    differentiate_without_color: bool,
+    invert_colors: bool,
     text_scale: f32,
     hour_cycle: Option<crate::HourCycle>,
     safe_area: [f32; 4],
@@ -154,6 +158,10 @@ impl<S: 'static> BoxedApp<S> {
             reduced_motion: false,
             increased_contrast: false,
             reduced_transparency: false,
+            bold_text: false,
+            button_shapes: false,
+            differentiate_without_color: false,
+            invert_colors: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             hour_cycle: None,
             safe_area: [0.0; 4],
@@ -179,6 +187,10 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_system_reduced_motion(self.reduced_motion);
             rt.set_system_increased_contrast(self.increased_contrast);
             rt.set_system_reduced_transparency(self.reduced_transparency);
+            rt.set_bold_text(self.bold_text);
+            rt.set_button_shapes(self.button_shapes);
+            rt.set_differentiate_without_color(self.differentiate_without_color);
+            rt.set_invert_colors(self.invert_colors);
             rt.set_system_text_scale(self.text_scale);
             if let Some(cycle) = self.hour_cycle { rt.core_mut().sync_os_hour_cycle(cycle); }
             rt.set_safe_area(self.safe_area);
@@ -334,42 +346,19 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         crate::platform::accent::set_ios_accent(accent);
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_accent(accent); }
     }
-    fn set_reduced_motion(&mut self, reduced: bool) {
-        self.reduced_motion = reduced;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_motion(reduced); }
-    }
-    fn set_increased_contrast(&mut self, increased: bool) {
-        self.increased_contrast = increased;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_system_increased_contrast(increased); }
-    }
-    fn set_reduced_transparency(&mut self, reduced: bool) {
-        self.reduced_transparency = reduced;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_transparency(reduced); }
-    }
-    fn set_text_scale(&mut self, scale: f32) {
-        let clean = lifecycle::sanitize_text_scale(scale);
-        self.text_scale = clean;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_system_text_scale(clean); }
-    }
-    fn set_hour_cycle(&mut self, cycle: crate::HourCycle) {
-        self.hour_cycle = Some(cycle);
-        if let Some(host) = &mut self.host { host.runtime_mut().core_mut().sync_os_hour_cycle(cycle); }
-    }
-    fn set_safe_area(&mut self, insets: [f32; 4]) {
-        self.safe_area = insets;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_safe_area(insets); }
-    }
-    fn set_keyboard_inset(&mut self, points: f32) {
-        self.keyboard_inset = points;
-        if let Some(host) = &mut self.host { host.runtime_mut().set_keyboard_inset(points); }
-    }
-    fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) {
-        self.keyboard_inset = target;
-        if let Some(host) = &mut self.host { host.runtime_mut().animate_keyboard_inset(target, duration_secs, curve); }
-    }
-    fn take_keyboard_dismiss_request(&mut self) -> bool {
-        self.host.as_mut().is_some_and(|host| host.runtime_mut().take_keyboard_dismiss_request())
-    }
+    fn set_reduced_motion(&mut self, reduced: bool) { self.reduced_motion = reduced; if let Some(h) = &mut self.host { h.runtime_mut().set_system_reduced_motion(reduced); } }
+    fn set_increased_contrast(&mut self, increased: bool) { self.increased_contrast = increased; if let Some(h) = &mut self.host { h.runtime_mut().set_system_increased_contrast(increased); } }
+    fn set_reduced_transparency(&mut self, reduced: bool) { self.reduced_transparency = reduced; if let Some(h) = &mut self.host { h.runtime_mut().set_system_reduced_transparency(reduced); } }
+    fn set_bold_text(&mut self, enabled: bool) { self.bold_text = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_bold_text(enabled); } }
+    fn set_button_shapes(&mut self, enabled: bool) { self.button_shapes = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_button_shapes(enabled); } }
+    fn set_differentiate_without_color(&mut self, enabled: bool) { self.differentiate_without_color = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_differentiate_without_color(enabled); } }
+    fn set_invert_colors(&mut self, enabled: bool) { self.invert_colors = enabled; if let Some(h) = &mut self.host { h.runtime_mut().set_invert_colors(enabled); } }
+    fn set_text_scale(&mut self, scale: f32) { let clean = lifecycle::sanitize_text_scale(scale); self.text_scale = clean; if let Some(h) = &mut self.host { h.runtime_mut().set_system_text_scale(clean); } }
+    fn set_hour_cycle(&mut self, cycle: crate::HourCycle) { self.hour_cycle = Some(cycle); if let Some(h) = &mut self.host { h.runtime_mut().core_mut().sync_os_hour_cycle(cycle); } }
+    fn set_safe_area(&mut self, insets: [f32; 4]) { self.safe_area = insets; if let Some(h) = &mut self.host { h.runtime_mut().set_safe_area(insets); } }
+    fn set_keyboard_inset(&mut self, points: f32) { self.keyboard_inset = points; if let Some(h) = &mut self.host { h.runtime_mut().set_keyboard_inset(points); } }
+    fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve) { self.keyboard_inset = target; if let Some(h) = &mut self.host { h.runtime_mut().animate_keyboard_inset(target, duration_secs, curve); } }
+    fn take_keyboard_dismiss_request(&mut self) -> bool { self.host.as_mut().is_some_and(|h| h.runtime_mut().take_keyboard_dismiss_request()) }
 
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>) {
         if let Some(host) = &mut self.host {

@@ -32,6 +32,7 @@ fn make_draw(
         continuous: false,
         opacity,
         inert,
+        ignores_invert_colors: true,
         occluders,
         weak: view.downgrade(),
     }

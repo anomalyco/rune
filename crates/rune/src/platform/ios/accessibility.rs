@@ -54,6 +54,10 @@ unsafe extern "C" {
     fn UIAccessibilityPostNotification(notification: u32, argument: *const AnyObject);
     static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
     static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityBoldTextStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: &'static NSString;
+    static UIAccessibilityInvertColorsStatusDidChangeNotification: &'static NSString;
 
     fn UIAccessibilityIsVoiceOverRunning() -> Bool;
     fn UIAccessibilityIsSwitchControlRunning() -> Bool;
@@ -753,14 +757,15 @@ pub(super) unsafe fn register_a11y_observers(
         "UIAccessibilityVoiceOverStatusDidChangeNotification",
         "UIAccessibilitySwitchControlStatusDidChangeNotification",
     ];
-    // SAFETY: immutable, non-null `NSNotificationName` (`NSString * const`) constants exported by
-    // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
-    let setting_names: [&NSString; 2] = unsafe {
-        [
-            UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
-            UIAccessibilityReduceTransparencyStatusDidChangeNotification,
-        ]
-    };
+    // SAFETY: immutable, non-null UIKit `NSNotificationName` globals (iOS 4..14; Rune targets 15+).
+    let setting_names: [&NSString; 6] = unsafe { [
+        UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+        UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+        UIAccessibilityBoldTextStatusDidChangeNotification,
+        UIAccessibilityButtonShapesEnabledStatusDidChangeNotification,
+        UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification,
+        UIAccessibilityInvertColorsStatusDidChangeNotification,
+    ] };
 
     let mut tokens = Vec::with_capacity(status_names.len() + setting_names.len());
     for name in status_names {

@@ -48,6 +48,18 @@ pub(crate) const UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED: &str =
 /// `UIAccessibilityReduceTransparencyStatusDidChangeNotification`.
 pub(crate) const UI_A11Y_REDUCE_TRANSPARENCY_CHANGED: &str =
     "UIAccessibilityReduceTransparencyStatusDidChangeNotification";
+/// `UIAccessibilityBoldTextStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_BOLD_TEXT_CHANGED: &str =
+    "UIAccessibilityBoldTextStatusDidChangeNotification";
+/// `UIAccessibilityButtonShapesEnabledStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_BUTTON_SHAPES_CHANGED: &str =
+    "UIAccessibilityButtonShapesEnabledStatusDidChangeNotification";
+/// `UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification`.
+pub(crate) const UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED: &str =
+    "UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification";
+/// `UIAccessibilityInvertColorsStatusDidChangeNotification`.
+pub(crate) const UI_A11Y_INVERT_COLORS_CHANGED: &str =
+    "UIAccessibilityInvertColorsStatusDidChangeNotification";
 /// `UIContentSizeCategoryDidChangeNotification`.
 pub(crate) const UI_CONTENT_SIZE_CATEGORY_CHANGED: &str =
     "UIContentSizeCategoryDidChangeNotification";
@@ -76,6 +88,10 @@ pub(crate) enum LifecycleNotification {
     ReduceMotionChanged,
     IncreasedContrastChanged,
     ReducedTransparencyChanged,
+    BoldTextChanged,
+    ButtonShapesChanged,
+    DifferentiateWithoutColorChanged,
+    InvertColorsChanged,
     ContentSizeCategoryChanged,
     TimeZoneChanged,
     LocaleChanged,
@@ -94,6 +110,10 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (UI_A11Y_REDUCE_MOTION_CHANGED, LifecycleNotification::ReduceMotionChanged),
     (UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED, LifecycleNotification::IncreasedContrastChanged),
     (UI_A11Y_REDUCE_TRANSPARENCY_CHANGED, LifecycleNotification::ReducedTransparencyChanged),
+    (UI_A11Y_BOLD_TEXT_CHANGED, LifecycleNotification::BoldTextChanged),
+    (UI_A11Y_BUTTON_SHAPES_CHANGED, LifecycleNotification::ButtonShapesChanged),
+    (UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED, LifecycleNotification::DifferentiateWithoutColorChanged),
+    (UI_A11Y_INVERT_COLORS_CHANGED, LifecycleNotification::InvertColorsChanged),
     (UI_CONTENT_SIZE_CATEGORY_CHANGED, LifecycleNotification::ContentSizeCategoryChanged),
     (NS_SYSTEM_TIME_ZONE_DID_CHANGE, LifecycleNotification::TimeZoneChanged),
     (NS_CURRENT_LOCALE_DID_CHANGE, LifecycleNotification::LocaleChanged),

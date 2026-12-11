@@ -42,6 +42,14 @@ pub(crate) struct HostState {
     pub(in crate::runtime) system_text_scale: f32,
     /// What [`Cx::system_reduced_transparency`] reports.
     pub(in crate::runtime) system_reduced_transparency: bool,
+    /// What [`Cx::bold_text`] reports.
+    pub(in crate::runtime) system_bold_text: bool,
+    /// What [`Cx::button_shapes`] reports.
+    pub(in crate::runtime) system_button_shapes: bool,
+    /// What [`Cx::differentiate_without_color`] reports.
+    pub(in crate::runtime) system_differentiate_without_color: bool,
+    /// What [`Cx::invert_colors`] reports.
+    pub(in crate::runtime) system_invert_colors: bool,
     pub(in crate::runtime) scroll_bars: system_settings::ScrollBarHost,
     pub(in crate::runtime) companion: rest::CompanionStore,
     /// Preferred languages set via `Runtime::set_languages`, browser `languagechange`, or Windows `WM_SETTINGCHANGE` (`None`: lazy OS query).
@@ -330,6 +338,10 @@ impl HostState {
             system_increased_contrast: false,
             system_text_scale: crate::platform::text_scale::DEFAULT,
             system_reduced_transparency: false,
+            system_bold_text: false,
+            system_button_shapes: false,
+            system_differentiate_without_color: false,
+            system_invert_colors: false,
             scroll_bars,
             companion,
             system_languages: None,

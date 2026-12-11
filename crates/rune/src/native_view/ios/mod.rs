@@ -414,6 +414,11 @@ impl Backend {
                 let _: () = msg_send![&**clip, setUserInteractionEnabled: next.hit_enabled];
                 let _: () = msg_send![&**clip, setAccessibilityElementsHidden: !next.hit_enabled];
             }
+            if prev.is_none_or(|p| p.ignores_invert_colors != next.ignores_invert_colors) {
+                let ignores = next.ignores_invert_colors;
+                let _: () = msg_send![&**clip, setAccessibilityIgnoresInvertColors: ignores];
+                let _: () = msg_send![&**container, setAccessibilityIgnoresInvertColors: ignores];
+            }
             if prev.is_none_or(|p| p.alpha != next.alpha) {
                 let alpha = next.alpha as CGFloat;
                 let _: () = msg_send![&**clip, setAlpha: alpha];

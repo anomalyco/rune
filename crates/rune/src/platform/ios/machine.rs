@@ -64,6 +64,10 @@ pub(crate) struct SystemPrefs {
     pub(crate) reduced_motion: bool,
     pub(crate) increased_contrast: bool,
     pub(crate) reduced_transparency: bool,
+    pub(crate) bold_text: bool,
+    pub(crate) button_shapes: bool,
+    pub(crate) differentiate_without_color: bool,
+    pub(crate) invert_colors: bool,
     pub(crate) text_scale: f32,
     pub(crate) hour_cycle: Option<crate::HourCycle>,
     /// Hardware safe-area insets `[top, right, bottom, left]` in logical points.
@@ -80,6 +84,10 @@ impl Default for SystemPrefs {
             reduced_motion: false,
             increased_contrast: false,
             reduced_transparency: false,
+            bold_text: false,
+            button_shapes: false,
+            differentiate_without_color: false,
+            invert_colors: false,
             text_scale: lifecycle::DEFAULT_TEXT_SCALE,
             hour_cycle: None,
             safe_area: [0.0; 4],
@@ -98,6 +106,10 @@ impl SystemPrefs {
         out.push(Effect::SetReduceMotion(self.reduced_motion));
         out.push(Effect::SetIncreasedContrast(self.increased_contrast));
         out.push(Effect::SetReducedTransparency(self.reduced_transparency));
+        out.push(Effect::SetBoldText(self.bold_text));
+        out.push(Effect::SetButtonShapes(self.button_shapes));
+        out.push(Effect::SetDifferentiateWithoutColor(self.differentiate_without_color));
+        out.push(Effect::SetInvertColors(self.invert_colors));
         out.push(Effect::SetTextScale(self.text_scale));
         if let Some(cycle) = self.hour_cycle {
             out.push(Effect::SetHourCycle(cycle));
@@ -385,6 +397,10 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         Event::ReduceMotionChanged(v) => if replace_ne(&mut state.prefs.reduced_motion, v) { state.emit_pref(&mut effects, Effect::SetReduceMotion(v)); }
         Event::IncreasedContrastChanged(v) => if replace_ne(&mut state.prefs.increased_contrast, v) { state.emit_pref(&mut effects, Effect::SetIncreasedContrast(v)); }
         Event::ReducedTransparencyChanged(v) => if replace_ne(&mut state.prefs.reduced_transparency, v) { state.emit_pref(&mut effects, Effect::SetReducedTransparency(v)); }
+        Event::BoldTextChanged(v) => if replace_ne(&mut state.prefs.bold_text, v) { state.emit_pref(&mut effects, Effect::SetBoldText(v)); }
+        Event::ButtonShapesChanged(v) => if replace_ne(&mut state.prefs.button_shapes, v) { state.emit_pref(&mut effects, Effect::SetButtonShapes(v)); }
+        Event::DifferentiateWithoutColorChanged(v) => if replace_ne(&mut state.prefs.differentiate_without_color, v) { state.emit_pref(&mut effects, Effect::SetDifferentiateWithoutColor(v)); }
+        Event::InvertColorsChanged(v) => if replace_ne(&mut state.prefs.invert_colors, v) { state.emit_pref(&mut effects, Effect::SetInvertColors(v)); }
         Event::TextScaleChanged(raw) => {
             let v = lifecycle::sanitize_text_scale(raw);
             if std::mem::replace(&mut state.prefs.text_scale, v).to_bits() != v.to_bits() {

@@ -257,6 +257,11 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
         "IMAGE_FLAG_BT2020",
         capture_once(shader_path, "image bt2020 bit", &fs, "let bt2020 = (flags & {}) != 0u;")[0],
     );
+    let image_flag_invert = parse_u32(
+        shader_path,
+        "IMAGE_FLAG_INVERT",
+        capture_once(shader_path, "image invert bit", &fs, "let invert = (flags & {}) != 0u;")[0],
+    );
     let wrap_fn = wgsl_block(shader_path, &shader_code, "fn", "wrap_texel");
     let image_wrap_extend = parse_u32(
         shader_path,
@@ -494,6 +499,7 @@ pub(super) fn parse_shader_consts(src: &WgslSources<'_>) -> String {
     writeln!(out, "pub const IMAGE_FLAG_DISPLAY_P3: u32 = {image_flag_display_p3};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_LINEAR: u32 = {image_flag_linear};").unwrap();
     writeln!(out, "pub const IMAGE_FLAG_BT2020: u32 = {image_flag_bt2020};").unwrap();
+    writeln!(out, "pub const IMAGE_FLAG_INVERT: u32 = {image_flag_invert};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_EXTEND: u32 = {image_wrap_extend};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_REPEAT: u32 = {image_wrap_repeat};").unwrap();
     writeln!(out, "pub const IMAGE_WRAP_MIRROR: u32 = {image_wrap_mirror};").unwrap();

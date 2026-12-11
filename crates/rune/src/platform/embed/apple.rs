@@ -282,6 +282,10 @@ impl<S: 'static> LayerHost<S> {
             rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
             rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
             rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
+            rt.set_bold_text(crate::platform::preferences::bold_text());
+            rt.set_button_shapes(crate::platform::preferences::button_shapes());
+            rt.set_differentiate_without_color(crate::platform::preferences::differentiate_without_color());
+            rt.set_invert_colors(crate::platform::preferences::invert_colors());
             rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
             crate::platform::hour_cycle::follow_waker(hour_cycle_wake);

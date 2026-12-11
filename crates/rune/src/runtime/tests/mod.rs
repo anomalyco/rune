@@ -2,6 +2,7 @@ use super::*;
 use crate::PointerPress;
 use crate::el::{col, el};
 
+mod a11y_visual_traits;
 mod amend_text;
 mod app_ime;
 mod child_exit_motion;

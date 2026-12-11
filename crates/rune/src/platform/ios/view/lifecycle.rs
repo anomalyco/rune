@@ -30,6 +30,10 @@ unsafe extern "C" {
     // UIKit since iOS 8.0 (Rune targets iOS 15.0+).
     static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
     static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityBoldTextStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityButtonShapesEnabledStatusDidChangeNotification: &'static NSString;
+    static UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification: &'static NSString;
+    static UIAccessibilityInvertColorsStatusDidChangeNotification: &'static NSString;
 }
 
 /// Reads the live iOS Reduce Motion setting (`UIAccessibilityIsReduceMotionEnabled`).
@@ -45,6 +49,26 @@ pub(super) fn read_increased_contrast() -> bool {
 /// Reads the live iOS Reduce Transparency setting (`UIAccessibilityIsReduceTransparencyEnabled`).
 pub(super) fn read_reduced_transparency() -> bool {
     crate::platform::preferences::reduced_transparency()
+}
+
+/// Reads the live iOS Bold Text setting (`UIAccessibilityIsBoldTextEnabled`).
+pub(super) fn read_bold_text() -> bool {
+    crate::platform::preferences::bold_text()
+}
+
+/// Reads the live iOS Button Shapes setting (`UIAccessibilityButtonShapesEnabled`).
+pub(super) fn read_button_shapes() -> bool {
+    crate::platform::preferences::button_shapes()
+}
+
+/// Reads the live iOS Differentiate Without Color setting (`UIAccessibilityShouldDifferentiateWithoutColor`).
+pub(super) fn read_differentiate_without_color() -> bool {
+    crate::platform::preferences::differentiate_without_color()
+}
+
+/// Reads the live iOS Invert Colors / Smart Invert setting (`UIAccessibilityIsInvertColorsEnabled`).
+pub(super) fn read_invert_colors() -> bool {
+    crate::platform::preferences::invert_colors()
 }
 
 /// Reads the live iOS 12/24-hour preference (`NSDateFormatter.dateFormatFromTemplate("j", ...)`).
@@ -73,20 +97,32 @@ pub(super) unsafe fn read_view_text_scale(view: &AnyObject) -> f32 {
     lifecycle::sanitize_text_scale(crate::platform::text_scale::current())
 }
 
-/// Re-samples Reduce Motion, Increase Contrast, Reduce Transparency, Dynamic Type, and tint
-/// color for a strongly retained live `RuneView` (called on attach, foreground, and become-active).
+/// Re-samples Reduce Motion, Increase Contrast, Reduce Transparency, Bold Text, Button Shapes,
+/// Differentiate Without Color, Invert Colors, Dynamic Type, and tint color for a strongly
+/// retained live `RuneView` (called on attach, foreground, and become-active).
 pub(super) unsafe fn sync_system_preferences(view: &Retained<AnyObject>) {
     // SAFETY: caller holds a strongly retained live `RuneView` on UIKit's main thread.
     unsafe {
         let reduced = read_reduce_motion();
         let increased_contrast = read_increased_contrast();
         let reduced_transparency = read_reduced_transparency();
+        let bold_text = read_bold_text();
+        let button_shapes = read_button_shapes();
+        let differentiate_without_color = read_differentiate_without_color();
+        let invert_colors = read_invert_colors();
         let text_scale = read_view_text_scale(&**view);
         let hour_cycle = read_hour_cycle();
         let accent = read_view_accent(&**view);
         step_view_retained(view, Event::ReduceMotionChanged(reduced));
         step_view_retained(view, Event::IncreasedContrastChanged(increased_contrast));
         step_view_retained(view, Event::ReducedTransparencyChanged(reduced_transparency));
+        step_view_retained(view, Event::BoldTextChanged(bold_text));
+        step_view_retained(view, Event::ButtonShapesChanged(button_shapes));
+        step_view_retained(
+            view,
+            Event::DifferentiateWithoutColorChanged(differentiate_without_color),
+        );
+        step_view_retained(view, Event::InvertColorsChanged(invert_colors));
         step_view_retained(view, Event::TextScaleChanged(text_scale));
         step_view_retained(view, Event::HourCycleChanged(hour_cycle));
         step_view_retained(view, Event::TintChanged(accent));
@@ -128,6 +164,21 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
                     view,
                     Event::ReducedTransparencyChanged(read_reduced_transparency()),
                 );
+            }
+            LifecycleNotification::BoldTextChanged => {
+                step_view_retained(view, Event::BoldTextChanged(read_bold_text()));
+            }
+            LifecycleNotification::ButtonShapesChanged => {
+                step_view_retained(view, Event::ButtonShapesChanged(read_button_shapes()));
+            }
+            LifecycleNotification::DifferentiateWithoutColorChanged => {
+                step_view_retained(
+                    view,
+                    Event::DifferentiateWithoutColorChanged(read_differentiate_without_color()),
+                );
+            }
+            LifecycleNotification::InvertColorsChanged => {
+                step_view_retained(view, Event::InvertColorsChanged(read_invert_colors()));
             }
             LifecycleNotification::ContentSizeCategoryChanged => {
                 let scale = read_view_text_scale(&**view);
@@ -191,6 +242,22 @@ pub(super) unsafe fn register_observers(
             // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
             LifecycleNotification::ReducedTransparencyChanged => unsafe {
                 UIAccessibilityReduceTransparencyStatusDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
+            LifecycleNotification::BoldTextChanged => unsafe {
+                UIAccessibilityBoldTextStatusDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 14.0+).
+            LifecycleNotification::ButtonShapesChanged => unsafe {
+                UIAccessibilityButtonShapesEnabledStatusDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 13.0+).
+            LifecycleNotification::DifferentiateWithoutColorChanged => unsafe {
+                UIAccessibilityShouldDifferentiateWithoutColorDidChangeNotification
+            },
+            // SAFETY: immutable UIKit `NSNotificationName` global (iOS 4.0+).
+            LifecycleNotification::InvertColorsChanged => unsafe {
+                UIAccessibilityInvertColorsStatusDidChangeNotification
             },
             // SAFETY: immutable Foundation `NSNotificationName` global (runtime string value is
             // `kCFLocaleCurrentLocaleDidChangeNotification`, not the symbol name).

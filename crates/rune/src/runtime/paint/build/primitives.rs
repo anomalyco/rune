@@ -413,10 +413,11 @@ impl RuntimeCore {
                     }
                     *video_signature = crate::video::fold(*video_signature, pulled.generation, surface.key());
                 }
+                let invert_surface = self.host.system_invert_colors && n.ignores_invert_colors();
                 self.surfaces.push(crate::native_surface::SurfaceDraw {
                     surface: surface.clone(), fit: *fit, place: n.vis.surface_place, filter: n.vis.image_filter, before_instance: self.instances.len() as u32,
                     rect: [r[0], r[1], w, h], radii, clip, fade: crate::render::pack_fade(fade, fade_origin, clip), opacity: o,
-                });
+                }.with_invert_colors(invert_surface));
             }
             #[cfg(not(feature = "media"))]
             let _ = (now, fade_origin, video_clock, video_signature);

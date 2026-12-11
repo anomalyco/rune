@@ -44,6 +44,10 @@ pub(in crate::platform::ios) trait IosApp {
     fn set_reduced_motion(&mut self, reduced: bool);
     fn set_increased_contrast(&mut self, increased: bool);
     fn set_reduced_transparency(&mut self, reduced: bool);
+    fn set_bold_text(&mut self, enabled: bool);
+    fn set_button_shapes(&mut self, enabled: bool);
+    fn set_differentiate_without_color(&mut self, enabled: bool);
+    fn set_invert_colors(&mut self, enabled: bool);
     fn set_text_scale(&mut self, scale: f32);
     fn set_hour_cycle(&mut self, cycle: crate::HourCycle);
     fn set_safe_area(&mut self, insets: [f32; 4]);

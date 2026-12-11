@@ -505,15 +505,16 @@ fn sanitizes_dynamic_type_text_scale_bounds_and_invalid_values() {
 fn decodes_all_observed_uikit_lifecycle_notifications() {
     use super::lifecycle::{
         LifecycleNotification, NS_CURRENT_LOCALE_DID_CHANGE, NS_SYSTEM_CLOCK_DID_CHANGE,
-        NS_SYSTEM_TIME_ZONE_DID_CHANGE,
-        OBSERVED_NOTIFICATIONS, UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED,
+        NS_SYSTEM_TIME_ZONE_DID_CHANGE, OBSERVED_NOTIFICATIONS, UI_A11Y_BOLD_TEXT_CHANGED,
+        UI_A11Y_BUTTON_SHAPES_CHANGED, UI_A11Y_DARKER_SYSTEM_COLORS_CHANGED,
+        UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED, UI_A11Y_INVERT_COLORS_CHANGED,
         UI_A11Y_REDUCE_MOTION_CHANGED, UI_A11Y_REDUCE_TRANSPARENCY_CHANGED,
         UI_APP_DID_BECOME_ACTIVE, UI_APP_DID_ENTER_BACKGROUND, UI_APP_DID_RECEIVE_MEMORY_WARNING,
         UI_APP_SIGNIFICANT_TIME_CHANGE, UI_APP_WILL_ENTER_FOREGROUND, UI_APP_WILL_RESIGN_ACTIVE,
         UI_APP_WILL_TERMINATE, UI_CONTENT_SIZE_CATEGORY_CHANGED, notification_from_name,
     };
 
-    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 14);
+    assert_eq!(OBSERVED_NOTIFICATIONS.len(), 18);
     assert_eq!(
         notification_from_name(UI_APP_WILL_RESIGN_ACTIVE),
         Some(LifecycleNotification::WillResignActive)
@@ -549,6 +550,22 @@ fn decodes_all_observed_uikit_lifecycle_notifications() {
     assert_eq!(
         notification_from_name(UI_A11Y_REDUCE_TRANSPARENCY_CHANGED),
         Some(LifecycleNotification::ReducedTransparencyChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_BOLD_TEXT_CHANGED),
+        Some(LifecycleNotification::BoldTextChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_BUTTON_SHAPES_CHANGED),
+        Some(LifecycleNotification::ButtonShapesChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_DIFFERENTIATE_WITHOUT_COLOR_CHANGED),
+        Some(LifecycleNotification::DifferentiateWithoutColorChanged)
+    );
+    assert_eq!(
+        notification_from_name(UI_A11Y_INVERT_COLORS_CHANGED),
+        Some(LifecycleNotification::InvertColorsChanged)
     );
     assert_eq!(
         notification_from_name(UI_CONTENT_SIZE_CATEGORY_CHANGED),

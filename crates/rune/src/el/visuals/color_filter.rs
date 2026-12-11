@@ -98,4 +98,22 @@ impl El {
     pub fn hue_rotate(self, radians: f32) -> Self {
         self.push_color_matrix(ColorMatrix::hue_rotate(radians))
     }
+
+    /// Opt this element into (`true`) or out of (`false`) system Smart Invert exemption
+    /// ([`Cx::invert_colors`](crate::Cx::invert_colors)).
+    ///
+    /// By default (when unset), untinted raster images ([`Self::pixels`], [`Self::pixels_fit`],
+    /// [`Self::pixels_wrap`], [`Self::pixels_tile`] without [`Self::pixels_tint`]), video /
+    /// native surfaces ([`Self::video`], [`Self::native_surface`]), and hosted native views
+    /// ([`Self::native_view`]) are automatically exempted so photos, avatars, and media keep true
+    /// colours under iOS Smart Invert while UI chrome inverts. Pass `true` to exempt a custom
+    /// container or artwork, or `false` to let an image or native view invert with the UI.
+    ///
+    /// While `Cx::invert_colors()` is `true`, Rune pre-inverts exempted elements so system Smart
+    /// Invert cancels out, and sets `UIView.accessibilityIgnoresInvertColors` on iOS hosted
+    /// [`Self::native_view`] containers.
+    pub fn ignores_invert_colors(mut self, ignore: bool) -> Self {
+        self.vis.cold_mut().ignores_invert_colors = Some(ignore);
+        self
+    }
 }
