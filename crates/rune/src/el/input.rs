@@ -94,6 +94,7 @@ pub fn text_input(edit: &TextEdit, style: TextStyle) -> El {
         spellcheck_skip: Vec::new(),
         reveal_caret_on_focus: false,
         select_all_on_focus: false,
+        drag_selection: true,
         read_only: false,
         local_only: false,
         selection_style: None,
@@ -209,6 +210,11 @@ impl El {
         /// Select all text on keyboard focus (`Tab`), `autofocus`, or programmatic focus; off by default.
         /// Pointer clicks still place the caret where clicked.
         [input(i)] select_all_on_focus(on: bool) => i.select_all_on_focus = on;
+        /// Whether pressing inside an existing non-empty selection and dragging past the drag
+        /// threshold starts a text drag to move or copy text within this field, into another
+        /// editable text field, or out to another application. On by default (`true`); secure
+        /// fields never drag selected text, and read-only fields only copy/drag out.
+        [input(i)] drag_selection(on: bool) => i.drag_selection = on;
         /// Called after a focused field's text changes, with the updated model available.
         /// Use [`TextEdit::amend_text`](crate::TextEdit::amend_text) here to shape or filter the
         /// edited text while keeping the field's undo history, active IME composition, and caret.

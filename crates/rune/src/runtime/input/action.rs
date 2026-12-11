@@ -139,6 +139,8 @@ pub(in crate::runtime) enum Action {
     FieldMenu(String, (f32, f32), Option<(f32, f32)>),
     /// A native touch selection handle drag step queued by edge scroll for a focused text field.
     HandleDrag(f32, f32),
+    /// An in-window text selection drag-and-drop commit (same-field or cross-field move/copy).
+    TextDrag(Box<crate::runtime::selection::drag::TextDragDrop>),
     Blur,
     /// What assistive technology asked of an element (`a11y/actions.rs`).
     A11y(String, crate::a11y::actions::A11yAct),
@@ -346,7 +348,7 @@ fn reads_text_layout(action: &Action) -> bool {
         },
         Action::Physical(_, Some(fb), _) if fb.has_commands() => true,
         Action::EditCommands(_) => true,
-        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) => true,
+        Action::Press(..) | Action::DoublePress(..) | Action::MiddlePress(..) | Action::ModifiedPress(..) | Action::SecondaryPress(..) | Action::SecondaryRepost { .. } | Action::LongPress(..) | Action::LongPressDrag(..) | Action::Drag(..) | Action::DragStart(..) | Action::TextDrag(..) => true,
         _ => false,
     }
 }

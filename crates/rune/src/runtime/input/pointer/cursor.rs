@@ -177,6 +177,12 @@ impl RuntimeCore {
         if drag_out.is_some_and(|threshold| crate::drag_out::past_threshold(at, (x, y), threshold)) && self.start_drag_out(app, path) {
             return;
         }
+        if self.edit.text_drag.is_engaged() {
+            if drag_move {
+                self.step_text_drag_move(x, y, true);
+            }
+            return;
+        }
         let claimed = drag_move && self.try_claim_mouse_drag(x, y);
         if claimed {
             self.pointer.long_press.disarm_mouse();
@@ -260,6 +266,7 @@ impl RuntimeCore {
         let prev_link = self.hovered_link();
         let prev_link_pressed = self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside());
         let prev_sel = self.selection_drag_snapshot();
+        let prev_drop_caret = self.edit.text_drag.drop_caret().cloned();
         let prev_edge = self.edit.selectable.edge.running();
         let prev_drag_edge = self.scroll.drag_edge.running();
         let prev_autoscroll = self.pointer.autoscroll_armed();
@@ -272,6 +279,7 @@ impl RuntimeCore {
             || self.hovered_link() != prev_link
             || self.pointer.press_held().is_some_and(|h| h.link.is_some() && !h.moved && h.inside()) != prev_link_pressed
             || self.selection_drag_snapshot() != prev_sel
+            || self.edit.text_drag.drop_caret() != prev_drop_caret.as_ref()
             || (!prev_edge && self.edit.selectable.edge.running())
             || (!prev_drag_edge && self.scroll.drag_edge.running())
             || (!prev_autoscroll && self.pointer.autoscroll_armed())
@@ -388,6 +396,12 @@ impl RuntimeCore {
     pub fn pointer_leave(&mut self) {
         if self.pointer_position_locked() { return; }
         self.pointer.moved_for_frame = false;
+        if self.edit.text_drag.is_active() {
+            let at = self.pointer.pos.unwrap_or((0.0, 0.0));
+            if self.handoff_text_drag_to_drag_out(at) {
+                return;
+            }
+        }
         self.pointer.cursor_override = None;
         self.pointer.hook_pointer = None;
         self.pointer.long_press.disarm_mouse();
@@ -520,7 +534,9 @@ impl RuntimeCore {
             && (self.tree.nodes[i].input.is_some() || self.tree.nodes[i].role() == "textbox")
             && !self.disabled_textbox(i)
         {
-            let c = if self.input_pointer_cursor(i, x, y) {
+            let c = if let Some(dc) = self.input_selection_drag_cursor(i, x, y) {
+                dc
+            } else if self.input_pointer_cursor(i, x, y) {
                 crate::el::Cursor::Pointer
             } else {
                 crate::el::Cursor::Text

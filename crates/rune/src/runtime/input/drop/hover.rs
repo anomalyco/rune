@@ -179,9 +179,46 @@ impl RuntimeCore {
     pub(super) fn hover_files(&mut self, app: &mut dyn AppDriver, id: FileDragId, payload: &DragPayload, at: Option<(f32, f32)>, meta: DragMeta, force_move: bool, tx: &mut Tx) -> bool {
         let mut ran = self.notify_file_drag_enter(app, id, payload, meta, tx);
         let chain = self.drop_hit_chain(at);
-        let target_info = self.drop_target_in_chain(&chain, Some(app.states_ref()), payload);
+        let text_input_target = match payload {
+            DragPayload::Text => self.input_text_drop_target_in_chain(&chain),
+            DragPayload::PathsAndText(paths) => {
+                if self.path_target_in_chain(&chain, Some(app.states_ref()), paths).is_none() {
+                    self.input_text_drop_target_in_chain(&chain)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let target_info = if text_input_target.is_some() {
+            None
+        } else {
+            self.drop_target_in_chain(&chain, Some(app.states_ref()), payload)
+        };
         let target = target_info.as_ref().map(|t| self.target_aim(t));
-        let base_feedback = self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta);
+        let base_feedback = if let Some(ji) = text_input_target {
+            let caret = at.and_then(|(x, y)| {
+                self.input_drop_caret_at(ji, x, y).map(|(byte, side)| {
+                    crate::runtime::selection::drag::DropCaret {
+                        path: self.tree.nodes[ji].path.to_string(),
+                        byte,
+                        side,
+                    }
+                })
+            });
+            self.edit.text_drag.set_external_caret(caret);
+            let op = if meta.allowed.contains(DragOperation::Copy) {
+                Some(DragOperation::Copy)
+            } else if meta.allowed.contains(DragOperation::Move) {
+                Some(DragOperation::Move)
+            } else {
+                None
+            };
+            DropFeedback::new(op)
+        } else {
+            self.edit.text_drag.set_external_caret(None);
+            self.evaluate_target_feedback(app.states_ref(), target_info.as_ref(), id, payload.paths_slice(), at, meta)
+        };
         let observes_within = self.payload_observes_within(&chain, payload);
         let within = if observes_within { self.chain_drop_cbs(&chain, |d| d.on_hover_within.clone()) } else { Vec::new() };
         // Compare the previous aim by borrow: no `Aim` clone just to test for a change.

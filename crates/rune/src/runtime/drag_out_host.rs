@@ -35,7 +35,8 @@ impl RuntimeCore {
             && (0..self.tree.nodes.len()).any(|i| {
                 !self.subtree_exiting(i)
                     && self.allowed(i)
-                    && self.tree.nodes[i].handlers.get().is_some_and(|h| h.drag_out.is_some())
+                    && (self.tree.nodes[i].handlers.get().is_some_and(|h| h.drag_out.is_some())
+                        || self.can_drag_selection_out(i))
             })
     }
 

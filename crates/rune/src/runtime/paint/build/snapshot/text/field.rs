@@ -420,6 +420,15 @@ impl RuntimeCore {
             }
         }
 
+        if !departing
+            && let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
+        {
+            let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
+            *active_caret = Some(Self::caret_rect_for_flow(
+                flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+            ));
+        }
+
         // Spellcheck markers (emit flat underline rect with `role: "spelling"`).
         if !is_secure
             && let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes)

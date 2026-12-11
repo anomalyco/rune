@@ -132,6 +132,26 @@ impl RuntimeCore {
         })
     }
 
+    /// Whether an explicit `El::on_drop_text` target sits under window point `(x, y)`.
+    pub(in crate::runtime) fn has_explicit_text_drop_at(&self, x: f32, y: f32) -> bool {
+        let chain = self.drop_hit_chain(Some((x, y)));
+        self.text_target_in_chain(&chain).is_some()
+    }
+
+    /// Innermost editable `text_input` in `chain` that takes built-in plain-text drops, yielding
+    /// to any explicit `El::on_drop_text` target at or inside it.
+    pub(super) fn input_text_drop_target_in_chain(&self, chain: &[usize]) -> Option<usize> {
+        for &i in chain {
+            if self.tree.nodes[i].handlers.drop.as_ref().is_some_and(|d| d.takes_text_drop()) {
+                return None;
+            }
+            if let Some(ji) = self.textbox_input(i) && self.can_drop_text_into_input(ji) {
+                return Some(ji);
+            }
+        }
+        None
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn run_drop_text(
         &mut self,
@@ -145,7 +165,21 @@ impl RuntimeCore {
         tx: &mut Tx,
     ) -> bool {
         self.cancel_pending_ask();
+        self.edit.text_drag.set_external_caret(None);
         let chain = self.drop_hit_chain(at);
+        if let Some(ji) = self.input_text_drop_target_in_chain(&chain) {
+            let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);
+            ran |= self.set_drop_hover_within(app, Vec::new(), None, tx);
+            let inserted = self.run_external_text_drop_into_input(app, ji, &text, at, tx);
+            if operation == Some(DragOperation::Ask) {
+                self.pointer.file_drag.pending_ask_id = None;
+                self.pointer.file_drag.pending_drop_finishes.push((id, None));
+            }
+            self.pointer.file_drag.last_drop_claimed = inserted;
+            ran |= inserted;
+            ran |= self.notify_file_drag_leave(app, tx);
+            return ran;
+        }
         let target = self.text_target_in_chain(&chain);
         let base_feedback = self.evaluate_target_feedback(app.states_ref(), target.as_ref(), id, &[], at, meta);
         let (mut ran, _, _) = self.set_drop_hover(app, None, None, tx);

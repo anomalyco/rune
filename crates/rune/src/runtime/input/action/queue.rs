@@ -109,6 +109,7 @@ impl RuntimeCore {
             }
             Action::GestureArena(ev) => self.path_local_only(&ev.path),
             Action::HandleDrag(..) => self.focused_input_local_only(),
+            Action::TextDrag(d) => self.path_local_only(&d.source_path) && self.path_local_only(&d.target_path),
             _ => false,
         }
     }
@@ -240,6 +241,7 @@ impl Action {
             | Action::Focus(..)
             | Action::FieldMenu(..)
             | Action::HandleDrag(..)
+            | Action::TextDrag(..)
             | Action::Blur
             | Action::A11y(..) => true,
         }
@@ -574,6 +576,7 @@ pub(super) fn handler_name(action: &Action) -> &'static str {
         Action::SubtreeCapture(..) => "a `capture_subtree` callback",
         Action::FieldMenu(..) => "a field menu",
         Action::HandleDrag(..) => "a selection handle drag",
+        Action::TextDrag(..) => "a text selection drag",
         Action::A11y(..) => "an accessibility action",
         Action::WindowFocus(_)
         | Action::DrawnLayout(..)

@@ -120,6 +120,7 @@ impl RuntimeCore {
             && !self.dragging_files()
             && self.pointer.drag_out_request.is_none()
             && self.host.titlebar.action.is_none()
+            && self.edit.text_drag.drop_caret().is_none()
             && crate::app_drag::peek_global().is_none()
     }
 
@@ -182,6 +183,14 @@ impl RuntimeCore {
         }
         self.pointer.hash_help_paint_state(&mut h);
         self.edit.link_focus().hash(&mut h);
+        if let Some(dc) = self.edit.text_drag.drop_caret() {
+            h.write_u8(1);
+            dc.path.hash(&mut h);
+            dc.byte.hash(&mut h);
+            matches!(dc.side, parley::Affinity::Upstream).hash(&mut h);
+        } else {
+            h.write_u8(0);
+        }
         matches!(self.edit.selectable.affinity, parley::Affinity::Upstream).hash(&mut h);
         if let Some(sel) = self.edit.selectable.phase.selection() {
             h.write_u8(1);

@@ -171,6 +171,14 @@ impl RuntimeCore {
         let any_in_clip = caret.is_some_and(|r| Self::caret_rect_in_clip(r, clip))
             || self.paint.extra_carets_scratch.iter().copied().any(|r| Self::caret_rect_in_clip(r, clip));
         if !any_in_clip { self.paint.extra_carets_scratch.clear(); return None; }
+        if self.edit.text_drag.drop_caret_for(&self.tree.nodes[i].path).is_some() {
+            let Some(inp) = &self.tree.nodes[i].input else {
+                self.paint.extra_carets_scratch.clear();
+                return None;
+            };
+            let c = if inp.caret_inked { inp.caret } else { color };
+            return Some((c, 1.0, inp.caret_style));
+        }
         let (c, target, allow_blink, style) = {
             let n = &self.tree.nodes[i];
             let Some(spec) = &n.text() else { self.paint.extra_carets_scratch.clear(); return None; };
@@ -300,6 +308,14 @@ impl RuntimeCore {
                     }
                 }
             }
+        }
+        if !departing
+            && let Some((byte, side)) = self.edit.text_drag.drop_caret_for(&n.path)
+        {
+            let display_byte = e.display_index(byte).min(spec.display_str(Some(inp)).len());
+            leaf.caret = Some(Self::caret_rect_for_flow(
+                flow, spec, display_byte, side, inp.caret_style, origin, r[0], tk, s, gliding,
+            ));
         }
         // Misspelled words (`El::spellcheck`), but the one the caret is typing.
         if let Some((found, caret, shown_a, shown_b)) = self.field_misspelled_ranges(i, read_only, departing, shown_bytes) {
@@ -490,6 +506,7 @@ impl RuntimeCore {
     ) {
         if self.paint.is_snapshot()
             || self.paint.is_capturing_retained()
+            || self.edit.text_drag.drop_caret().is_some()
             || self.paint.keep.cycles.open.is_some()
             || self.paint.keep.cycles.has_open_cycle()
             || !opacity.is_finite()

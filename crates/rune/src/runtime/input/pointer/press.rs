@@ -483,9 +483,19 @@ impl RuntimeCore {
             let _ = super::claim::step_claim(&mut held.claim, super::claim::ClaimEvent::Settle);
         }
         let moved = self.pointer.pos != Some((x, y));
-        if moved || !self.pointer.left() {
+        let text_drag_engaged = self.edit.text_drag.is_engaged();
+        if text_drag_engaged {
+            self.pointer.pos = Some((x, y));
+            if self.in_viewport(x, y) {
+                self.pointer.set_left(false);
+            }
+            if moved || !self.pointer.left() {
+                self.step_text_drag_move(x, y, false);
+            }
+        } else if moved || !self.pointer.left() {
             self.move_pointer(app, x, y, moved, !self.pointer.is_touch_input());
         }
+        self.finish_text_drag_on_release(x, y);
         // A drag that selected text is a selection, not a press.
         let selected = self.selected_by_drag();
         self.select_step(selectable::phase::Event::Release);
