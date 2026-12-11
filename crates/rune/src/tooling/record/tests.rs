@@ -235,6 +235,7 @@ fn high_depth_hevc_prores_vp9_and_hdr_metadata_argv() {
     assert!(arg_value(&webm_10, "-vf").contains("format=yuv420p10le"));
 }
 
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
 #[test]
 fn video_option_parsers_and_validation_reject_invalid_and_injection_inputs() {
     assert_eq!(parse_video_codec("h264"), Ok(VideoCodec::H264));

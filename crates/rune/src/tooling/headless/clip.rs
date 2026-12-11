@@ -105,6 +105,6 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "clip_tests.rs"]
 mod tests;

@@ -131,6 +131,7 @@ pub struct Args {
     /// host when paired with `--realtime`, `--duration`, or `--max-duration`.
     pub(crate) inspect_socket: Option<PathBuf>,
     /// `--inspect-background`: keep driven real windows non-activating in the background.
+    #[cfg_attr(all(target_arch = "wasm32", not(feature = "tooling")), allow(dead_code))]
     pub(crate) inspect_background: bool,
     /// `--cpu-boot DIR`: also paint the `--snap` frame on the CPU (`render::cpu_boot`), on
     /// `--cpu-boot-threads N` threads (6 by default).

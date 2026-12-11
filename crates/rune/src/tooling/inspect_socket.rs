@@ -30,7 +30,7 @@ mod windows;
 #[cfg_attr(target_os = "android", allow(dead_code))]
 pub(crate) mod writer;
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 mod background_tests;
 #[cfg(test)]
 mod hardening_tests;

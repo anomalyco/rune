@@ -685,17 +685,52 @@ pub(crate) mod test_alloc;
 #[cfg(test)]
 #[path = "tooling/app_id_tests.rs"]
 mod app_id_tests;
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/args_tests.rs"]
 mod args_tests;
+#[cfg(all(test, target_arch = "wasm32", not(feature = "tooling")))]
+mod wasm_args_tests {
+    use std::sync::OnceLock;
+
+    use super::app_args::{ExtraArgsGuard, extra_args_in, set_extra_args_in};
+    use super::args::Args;
+    use super::flags::flags;
+
+    #[test]
+    fn stripped_wasm_passes_args_through_and_sets_extra_args() {
+        let _: fn(Vec<String>) = crate::tooling::set_extra_args;
+        let raw = vec![
+            "--snap".to_owned(),
+            "out.png".to_owned(),
+            "--server".to_owned(),
+            "http://127.0.0.1:4096".to_owned(),
+        ];
+        let (parsed, extra) =
+            Args::try_parse_from(raw.clone()).expect("stripped wasm try_parse_from never fails");
+        assert!(!parsed.headless());
+        assert!(parsed.snap.is_none());
+        assert_eq!(parsed.fps, 60.0);
+        assert_eq!(extra, raw);
+        assert!(flags().is_empty());
+        assert!(Args::flags().is_empty());
+
+        let slot = OnceLock::new();
+        set_extra_args_in(&slot, raw.clone());
+        set_extra_args_in(&slot, vec!["--ignored".to_owned()]);
+        assert_eq!(extra_args_in(&slot), raw.as_slice());
+
+        let _guard = ExtraArgsGuard::push(vec!["--scoped".to_owned()]);
+        assert_eq!(crate::extra_args(), ["--scoped"].as_slice());
+    }
+}
 #[cfg(test)]
 #[path = "tooling/window_tests.rs"]
 mod window_tests;
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/tests.rs"]
 mod tests;
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", not(feature = "tooling")))))]
 #[path = "tooling/tree_at_drag_tests.rs"]
 mod tree_at_drag_tests;
 #[cfg(test)]

@@ -361,6 +361,7 @@ mod tests {
         assert_eq!(labels(&mut k, 0.0), ["␣"]);
     }
 
+    #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
     #[test]
     fn corners_and_themes_parse() {
         assert_eq!(Corner::parse("top-right"), Some(Corner::TopRight));
