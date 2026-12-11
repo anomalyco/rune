@@ -427,11 +427,12 @@ impl Glides {
     }
 
     /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
-    /// advancing `frame` or pruning glide tracks.
+    /// advancing `frame`, pruning glide tracks, or clearing `snapped_y_this_frame` (so a retry
+    /// still observes scrollports that snapped on this frame).
     #[inline]
     pub(in crate::runtime) fn reset_pass(&mut self) {
         self.now.clear();
-        (self.easing, self.snapped_y_this_frame) = (false, false);
+        self.easing = false;
     }
 
     pub(in crate::runtime) fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {

@@ -508,7 +508,7 @@ impl RuntimeCore {
                     id,
                     raw,
                     [false, stack_moving],
-                    [false, !stack_moving],
+                    [true, !stack_moving],
                     stack_moving,
                 );
                 if gliding[1] {
@@ -537,10 +537,10 @@ mod tests {
             child,
             NodeSpec::new(Rect::new(4.0, 12.25, 80.0, 20.0))
                 .parent(parent)
-                .presence(
+                .transition(Transition::asymmetric(
                     Transition::scale_anchor(0.92, custom_anchor),
                     Transition::scale_anchor(0.95, Vec2::new(0.5, 0.5)),
-                ),
+                )),
             Mount::Initial,
         );
         scene.frame_at(0.0);

@@ -609,7 +609,7 @@ fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
                 el().key("sticky-hdr")
                     .w_full()
                     .h(20.0)
-                    .fill(Color::rgba(0.2, 0.25, 0.35, 1.0))
+                    .fill(Color { r: 0.2, g: 0.25, b: 0.35, a: 1.0 })
                     .sticky_top(0.0)
                     .child(text("Section")),
             );
@@ -620,7 +620,7 @@ fn keep_begin_same_topo_and_consolidated_keep_copy_match_fresh_paint() {
                     .w_full()
                     .h(22.0)
                     .clip_rounded(4.0)
-                    .fill(Color::rgba(0.12, 0.14, 0.18, 1.0))
+                    .fill(Color { r: 0.12, g: 0.14, b: 0.18, a: 1.0 })
                     .child(el().key(format!("swatch-{k}")).size(10.0, 10.0).fill(Color::WHITE))
                     .child(text(format!("Card {k}"))),
             );

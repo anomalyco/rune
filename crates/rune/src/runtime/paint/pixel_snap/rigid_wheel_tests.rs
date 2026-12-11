@@ -597,7 +597,7 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
 #[test]
 fn growth_track_motion_still_settles_smoothly_while_idle_growth_ignores_ancestor_jumps() {
     // 1. Direct `Glides::rigid_glide` contract for `.growth()` stacks:
-    //    `reflow_only = [false, !stack_moving]`, `wake_direct = stack_moving`.
+    //    `reflow_only = [true, !stack_moving]`, `wake_direct = stack_moving`.
     {
         let mut g = super::Glides::default();
         let scroll_id = rune_motion::NodeId(801);
@@ -605,15 +605,18 @@ fn growth_track_motion_still_settles_smoothly_while_idle_growth_ignores_ancestor
 
         g.begin_frame(0.0, [800.0, 600.0]);
         let _ = g.rigid_glide(scroll_id, [0.0, 0.0], [false, false], [false, false], true);
-        let _ = g.rigid_glide(growth_id, [0.0, 0.0], [false, false], [false, true], false);
+        let _ = g.rigid_glide(growth_id, [0.0, 0.0], [false, false], [true, true], false);
 
-        // Ancestor snapped wheel jump while growth stack is idle: stays at Rest with zero easing.
+        // Ancestor snapped wheel jump (and horizontal notch on X) while growth stack is idle:
+        // stays at Rest on both axes with zero easing, and survives a same-frame `reset_pass()`.
         g.snap_rigid_y(scroll_id);
         g.begin_frame(1.0 / 60.0, [800.0, 600.0]);
         let (_, gl_s) = g.rigid_glide(scroll_id, [0.0, -133.34375], [false, false], [false, false], true);
         assert_eq!(gl_s, [false, false]);
         assert!(g.any_snapped_y_this_frame() && g.snapped_y_this_frame(scroll_id));
-        let (_, gl_g) = g.rigid_glide(growth_id, [0.0, -133.34375], [false, false], [false, true], false);
+        g.reset_pass();
+        assert!(g.any_snapped_y_this_frame() && g.snapped_y_this_frame(scroll_id));
+        let (_, gl_g) = g.rigid_glide(growth_id, [-42.34375, -133.34375], [false, false], [true, true], false);
         assert_eq!(gl_g, [false, false]);
         assert!(!g.easing(), "idle growth stack must not wake easing on ancestor scroll jump");
         assert!(!g.has_active_rigid(growth_id));
@@ -622,26 +625,26 @@ fn growth_track_motion_still_settles_smoothly_while_idle_growth_ignores_ancestor
         // smoothly once `stack_moving` returns to `false`.
         g.begin_frame(2.0 / 60.0, [800.0, 600.0]);
         assert!(!g.any_snapped_y_this_frame());
-        let (_, gl_move) = g.rigid_glide(growth_id, [0.0, -150.5], [false, true], [false, false], true);
+        let (_, gl_move) = g.rigid_glide(growth_id, [-42.34375, -150.5], [false, true], [true, false], true);
         assert_eq!(gl_move, [false, true]);
         assert!(g.has_active_rigid(growth_id));
 
         g.begin_frame(3.0 / 60.0, [800.0, 600.0]);
-        let (_, gl_settle0) = g.rigid_glide(growth_id, [0.0, -150.5], [false, false], [false, true], false);
+        let (_, gl_settle0) = g.rigid_glide(growth_id, [-42.34375, -150.5], [false, false], [true, true], false);
         assert_eq!(gl_settle0, [false, true], "finished GrowTrack must enter RIGID_SETTLE");
         assert!(g.easing());
 
         g.begin_frame(3.0 / 60.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
-        let (c_mid, gl_mid) = g.rigid_glide(growth_id, [0.0, -150.5], [false, false], [false, true], false);
+        let (c_mid, gl_mid) = g.rigid_glide(growth_id, [-42.34375, -150.5], [false, false], [true, true], false);
         assert_eq!(gl_mid, [false, true]);
-        let shift_mid = super::rigid_shift_px([0.0, -150.5], c_mid, gl_mid)[1];
+        let shift_mid = super::rigid_shift_px([-42.34375, -150.5], c_mid, gl_mid)[1];
         assert!(!whole(shift_mid), "GrowTrack settle must ease through fractional pixels: {shift_mid}");
 
         // If an ancestor scroll snaps Y while the growth stack is settling, snapping the growth
         // stack lands it immediately at Rest with zero remaining settle frames.
         g.snap_rigid_y(growth_id);
         g.begin_frame(3.0 / 60.0 + super::RIGID_SETTLE * 0.6, [800.0, 600.0]);
-        let (_, gl_snapped) = g.rigid_glide(growth_id, [0.0, -283.84375], [false, false], [false, true], false);
+        let (_, gl_snapped) = g.rigid_glide(growth_id, [-42.34375, -283.84375], [false, false], [true, true], false);
         assert_eq!(gl_snapped, [false, false]);
         assert!(!g.easing());
         assert!(!g.has_active_rigid(growth_id));

@@ -370,10 +370,10 @@ fn exact_scroll_pose_and_exact_rest_with_y_f64_match_individual_queries() {
         anchored_child,
         NodeSpec::new(Rect::new(4.0, 48.6667, 80.0, 24.0))
             .parent(parent)
-            .presence(
+            .transition(Transition::asymmetric(
                 Transition::scale_anchor(0.92, custom_anchor),
                 Transition::scale_anchor(0.95, Vec2::new(0.9, 0.1)),
-            ),
+            )),
         Mount::Initial,
     );
 

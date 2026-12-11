@@ -225,7 +225,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
         smart_invert_exempt: true,
         cover: [2.0, -3.0],
         pressed: 0.25,
-        press_to: Some(Color::rgba(0.2, 0.4, 0.6, 0.8)),
+        press_to: Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.8 }),
         group_rect: [0.0, 0.0, 120.0, 40.0],
         group_hidden: true,
         still: (1.25, [4.0, 5.0], [6.0, 7.0]),
@@ -293,7 +293,7 @@ fn inh_cold_eq_sans_clip_spill_matches_inh_keys_and_handles_signed_zero_nan_and_
     assert!(!rich.eq_sans_clip_spill(&diff_cm));
 
     let mut diff_press = rich;
-    diff_press.press_to = Some(Color::rgba(0.2, 0.4, 0.6, 0.9));
+    diff_press.press_to = Some(Color { r: 0.2, g: 0.4, b: 0.6, a: 0.9 });
     assert!(!rich.eq_sans_clip_spill(&diff_press));
 
     let mut diff_rounded = rich;

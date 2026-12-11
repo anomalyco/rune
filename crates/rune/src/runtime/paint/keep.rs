@@ -619,6 +619,7 @@ impl RuntimeCore {
             #[cfg(debug_assertions)]
             let (prev, end) = (&k.prev, &k.end);
             for i in (0..n).rev() {
+                #[cfg(debug_assertions)]
                 debug_assert_eq!(prev[i].end, end[i]);
                 if (flags[i] & SCAN_CLEAN) == 0
                     && let Some(p) = nodes[i].parent()
