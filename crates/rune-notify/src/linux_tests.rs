@@ -512,3 +512,108 @@ fn linux_dbus_hints_errors_and_portal_vardict_behave_as_expected() {
     assert_eq!(portal_activation_token(&params).as_deref(), Some("xdg-tok-1"));
     assert_eq!(portal_activation_token(&[]), None);
 }
+
+#[test]
+fn fdo_urgency_and_portal_priority_and_category_map_cleanly() {
+    assert_eq!(fdo_urgency(Urgency::Low), 0);
+    assert_eq!(fdo_urgency(Urgency::Normal), 1);
+    assert_eq!(fdo_urgency(Urgency::TimeSensitive), 2);
+    assert_eq!(fdo_urgency(Urgency::Critical), 2);
+
+    assert_eq!(fdo_sound_for(true, Urgency::Low), FdoSound::Suppress);
+    assert_eq!(fdo_sound_for(true, Urgency::Normal), FdoSound::Name(FDO_SOUND_NAME));
+    assert_eq!(fdo_sound_for(false, Urgency::Critical), FdoSound::Suppress);
+
+    assert_eq!(portal_priority(Urgency::Low), "low");
+    assert_eq!(portal_priority(Urgency::Normal), "normal");
+    assert_eq!(portal_priority(Urgency::TimeSensitive), "high");
+    assert_eq!(portal_priority(Urgency::Critical), "urgent");
+
+    assert_eq!(portal_category(1, Some("chat.im")), None);
+    assert_eq!(portal_category(2, Some("chat.im")), Some("chat.im"));
+    assert_eq!(portal_category(2, Some("")), None);
+    assert_eq!(portal_category(2, None), None);
+
+    let note = Notification::new("n-u", "Alert")
+        .group("team.builds")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    let p1 = portal_payload(&note, 1);
+    assert_eq!(p1.priority, "high");
+    assert_eq!(p1.category, None);
+    assert_eq!(p1.sound, None);
+
+    let p2 = portal_payload(&note, 2);
+    assert_eq!(p2.priority, "high");
+    assert_eq!(p2.category, Some("team.builds"));
+    assert_eq!(p2.sound, Some("default"));
+
+    let low = Notification::new("n-l", "Quiet")
+        .urgency(Urgency::Low)
+        .sound(true);
+    assert_eq!(portal_payload(&low, 2).sound, Some("silent"));
+}
+
+#[test]
+fn fdo_and_portal_shown_list_delivered_and_remove_by_group() {
+    let mut fdo = FdoShown::with_cap(8);
+    fdo.record_with_meta("n-1".into(), 10, Some("g-1".into()), "One".into(), Vec::new());
+    fdo.record_with_meta("n-2".into(), 20, Some("g-1".into()), "Two".into(), Vec::new());
+    fdo.record_with_meta("n-3".into(), 30, None, "Three".into(), Vec::new());
+    assert_eq!(
+        fdo.delivered(),
+        vec![
+            DeliveredNotification { id: "n-1".into(), group: Some("g-1".into()), title: "One".into() },
+            DeliveredNotification { id: "n-2".into(), group: Some("g-1".into()), title: "Two".into() },
+            DeliveredNotification { id: "n-3".into(), group: None, title: "Three".into() },
+        ]
+    );
+    assert_eq!(fdo.remove_group("g-1"), vec![10, 20]);
+    assert_eq!(fdo.len(), 1);
+    assert_eq!(fdo.delivered()[0].id, "n-3");
+
+    let mut portal = PortalShown::with_cap(8);
+    portal.record_with_meta("p-1".into(), Some("g-a".into()), "Alpha".into(), Vec::new());
+    portal.record_with_meta("p-2".into(), Some("g-b".into()), "Beta".into(), Vec::new());
+    assert_eq!(portal.delivered().len(), 2);
+    assert_eq!(portal.remove_group("g-a"), vec!["p-1".to_owned()]);
+    assert_eq!(
+        portal.delivered(),
+        vec![DeliveredNotification { id: "p-2".into(), group: Some("g-b".into()), title: "Beta".into() }]
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_dbus_hints_and_portal_vardict_include_urgency_and_group() {
+    use crate::linux::{fdo_hints, portal_notification};
+
+    let grouped = Notification::new("n-g", "Deploy")
+        .group("ci.builds")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    let hints = fdo_hints(&grouped, None);
+    assert_eq!(u8::try_from(hints.get("urgency").unwrap()), Ok(2));
+    assert_eq!(<&str>::try_from(hints.get("category").unwrap()), Ok("ci.builds"));
+    assert_eq!(
+        <&str>::try_from(hints.get("x-canonical-private-synchronous").unwrap()),
+        Ok("ci.builds")
+    );
+
+    let low = Notification::new("n-low", "Info")
+        .urgency(Urgency::Low)
+        .sound(true);
+    let low_hints = fdo_hints(&low, None);
+    assert_eq!(u8::try_from(low_hints.get("urgency").unwrap()), Ok(0));
+    assert_eq!(bool::try_from(low_hints.get("suppress-sound").unwrap()), Ok(true));
+    assert!(!low_hints.contains_key("category"));
+    assert!(!low_hints.contains_key("x-canonical-private-synchronous"));
+
+    let v1 = portal_notification(&grouped, 1);
+    assert_eq!(<&str>::try_from(v1.get("priority").unwrap()), Ok("high"));
+    assert!(!v1.contains_key("category"));
+
+    let v2 = portal_notification(&grouped, 2);
+    assert_eq!(<&str>::try_from(v2.get("priority").unwrap()), Ok("high"));
+    assert_eq!(<&str>::try_from(v2.get("category").unwrap()), Ok("ci.builds"));
+}

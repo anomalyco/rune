@@ -298,7 +298,7 @@ pub(super) fn post_with_env(env: Env<'_>, n: &Notification) -> bool {
         ) else {
             return false;
         };
-        let Some(ch_j) = env.to_jstring(android_format::default_channel_id(n.sound)) else {
+        let Some(ch_j) = env.to_jstring(android_format::channel_id_for(n.sound, n.urgency)) else {
             return false;
         };
         // SAFETY: `ctx` is an `android.content.Context` from `promote_app_context`; `ch_j` is a `jstring`.
@@ -360,8 +360,21 @@ pub(super) fn post_with_env(env: Env<'_>, n: &Notification) -> bool {
         // SAFETY: `set_auto` takes `(Z)` on `Notification.Builder`.
         drop(unsafe { env.call_object_method(&builder, set_auto, &[jvalue { z: JNI_TRUE }]) });
     }
+    if let Some(group) = &n.group
+        && android_format::supports_notification_groups(api)
+        && let Some(set_group) = env.get_method_id(
+            &b_cls,
+            c"setGroup",
+            c"(Ljava/lang/String;)Landroid/app/Notification$Builder;",
+        )
+        && let Some(group_j) = env.to_jstring(group)
+    {
+        // SAFETY: `set_group` takes `(String)` on `Notification.Builder`; `group_j` is a live `jstring`.
+        drop(unsafe { env.call_object_method(&builder, set_group, &[jvalue { l: group_j.obj() }]) });
+    }
     if !android_format::needs_notification_channel(api) {
-        let prio = android_format::ChannelPriority::from_sound(n.sound).legacy_priority();
+        let prio = android_format::ChannelPriority::from_sound_and_urgency(n.sound, n.urgency)
+            .legacy_priority();
         if let Some(set_prio) = env.get_method_id(
             &b_cls,
             c"setPriority",
@@ -370,16 +383,16 @@ pub(super) fn post_with_env(env: Env<'_>, n: &Notification) -> bool {
             // SAFETY: `set_prio` takes `(I)` on `Notification.Builder`.
             drop(unsafe { env.call_object_method(&builder, set_prio, &[jvalue { i: prio }]) });
         }
+        let defs = android_format::legacy_defaults_for(n.sound, n.urgency);
         if let Some(set_def) = env.get_method_id(
             &b_cls,
             c"setDefaults",
             c"(I)Landroid/app/Notification$Builder;",
         ) {
-            let defs = android_format::legacy_defaults(n.sound);
             // SAFETY: `set_def` takes `(I)` on `Notification.Builder`.
             drop(unsafe { env.call_object_method(&builder, set_def, &[jvalue { i: defs }]) });
         }
-        if !n.sound
+        if defs == android_format::DEFAULT_NONE
             && let Some(set_snd) = env.get_method_id(
                 &b_cls,
                 c"setSound",

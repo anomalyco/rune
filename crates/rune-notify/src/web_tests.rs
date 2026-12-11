@@ -2,7 +2,7 @@ use crate::web_format::{
     MAX_TRACKED_NOTIFICATIONS, WebNotificationOptions, WebTracker, click_from_notification,
     is_app_focused, is_available, permission_from_str, should_post_for_permission,
 };
-use crate::{Notification, Permission};
+use crate::{DeliveredNotification, Notification, Permission, Urgency};
 
 #[test]
 fn web_availability_requires_secure_window_and_notification_ctor() {
@@ -46,6 +46,7 @@ fn web_notification_options_maps_title_body_tag_and_silent() {
             body: Some("All checks passed"),
             tag: Some("n-1"),
             silent: true,
+            require_interaction: false,
         }
     );
 
@@ -57,6 +58,7 @@ fn web_notification_options_maps_title_body_tag_and_silent() {
             body: None,
             tag: None,
             silent: false,
+            require_interaction: false,
         }
     );
 }
@@ -199,4 +201,96 @@ fn web_tracker_retire_closes_evicted_257th_and_keeps_replaced_open() {
     assert_eq!(tracker.len(), MAX_TRACKED_NOTIFICATIONS);
     assert!(!tracker.contains_id("note-1"));
     assert!(tracker.contains_id(&format!("note-{next}")));
+}
+
+#[test]
+fn web_notification_options_maps_group_to_tag_and_urgency_to_silent_and_require_interaction() {
+    let grouped = Notification::new("msg-1", "New message")
+        .group("thread-42")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    assert_eq!(
+        WebNotificationOptions::from_notification(&grouped),
+        WebNotificationOptions {
+            title: "New message",
+            body: None,
+            tag: Some("thread-42"),
+            silent: false,
+            require_interaction: true,
+        }
+    );
+
+    let low_audible = Notification::new("msg-2", "Background sync")
+        .urgency(Urgency::Low)
+        .sound(true);
+    assert_eq!(
+        WebNotificationOptions::from_notification(&low_audible),
+        WebNotificationOptions {
+            title: "Background sync",
+            body: None,
+            tag: Some("msg-2"),
+            silent: true,
+            require_interaction: false,
+        }
+    );
+
+    let critical = Notification::new("msg-3", "Alert").urgency(Urgency::Critical);
+    let opts = WebNotificationOptions::from_notification(&critical);
+    assert!(opts.silent);
+    assert!(opts.require_interaction);
+}
+
+#[test]
+fn web_tracker_lists_delivered_and_removes_by_group() {
+    let mut tracker = WebTracker::new(MAX_TRACKED_NOTIFICATIONS);
+    let s1 = tracker.alloc_seq();
+    tracker.insert_with_meta(
+        s1,
+        "m-1".into(),
+        Some("chat-a".into()),
+        "Hello".into(),
+        Some("chat-a".into()),
+        1u32,
+    );
+    let s2 = tracker.alloc_seq();
+    // Different id in the same group shares `tag = "chat-a"`, replacing `m-1` in place.
+    let out = tracker.insert_with_meta(
+        s2,
+        "m-2".into(),
+        Some("chat-a".into()),
+        "Follow-up".into(),
+        Some("chat-a".into()),
+        2u32,
+    );
+    assert_eq!(out.replaced, vec![1]);
+
+    let s3 = tracker.alloc_seq();
+    tracker.insert_with_meta(
+        s3,
+        "m-3".into(),
+        Some("chat-b".into()),
+        "Other".into(),
+        Some("chat-b".into()),
+        3u32,
+    );
+
+    assert_eq!(
+        tracker.delivered(),
+        vec![
+            DeliveredNotification {
+                id: "m-2".into(),
+                group: Some("chat-a".into()),
+                title: "Follow-up".into(),
+            },
+            DeliveredNotification {
+                id: "m-3".into(),
+                group: Some("chat-b".into()),
+                title: "Other".into(),
+            },
+        ]
+    );
+
+    assert_eq!(tracker.remove_group("chat-a"), vec![2]);
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(tracker.delivered()[0].id, "m-3");
 }

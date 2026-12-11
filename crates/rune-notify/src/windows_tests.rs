@@ -463,3 +463,76 @@ fn event_token_detaches_exactly_once_across_replace_remove_and_evict() {
     }
     assert_eq!(*detached.borrow(), vec![101, 102, 104]);
 }
+
+#[test]
+fn toast_key_and_group_preserve_short_keys_and_hash_overlong_keys_deterministically() {
+    assert_eq!(toast_key("short-id"), "short-id");
+    assert_eq!(toast_group(None), DEFAULT_GROUP);
+    assert_eq!(toast_group(Some("")), DEFAULT_GROUP);
+    assert_eq!(toast_group(Some("chat-42")), "chat-42");
+
+    assert_eq!(group_from_toast(""), None);
+    assert_eq!(group_from_toast(DEFAULT_GROUP), None);
+    assert_eq!(group_from_toast("chat-42"), Some("chat-42".to_owned()));
+
+    let exact_64 = "a".repeat(TOAST_KEY_MAX);
+    assert_eq!(toast_key(&exact_64), exact_64);
+
+    let over_64 = "b".repeat(TOAST_KEY_MAX + 1);
+    let hashed = toast_key(&over_64);
+    assert_eq!(hashed.len(), 16);
+    assert_eq!(hashed, toast_key(&over_64));
+    assert_eq!(toast_group(Some(&over_64)), hashed);
+}
+
+#[test]
+fn format_toast_xml_maps_urgency_scenario_audio_and_xml_escaping() {
+    let normal_silent = Notification::new("n-1", "Normal & <Quiet>").body("Line\u{FFFE}1");
+    let xml = format_toast_xml(&normal_silent, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+    assert!(xml.contains("<text>Normal &amp; &lt;Quiet&gt;</text>"));
+    assert!(xml.contains("<text>Line1</text>"));
+
+    let normal_sound = Notification::new("n-2", "Normal Sound").sound(true);
+    let xml = format_toast_xml(&normal_sound, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(!xml.contains("<audio silent=\"true\"/>"));
+
+    let low_sound = Notification::new("n-3", "Low Priority")
+        .sound(true)
+        .urgency(Urgency::Low);
+    let xml = format_toast_xml(&low_sound, None, false);
+    assert!(!xml.contains("scenario="));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+
+    let urgent = Notification::new("n-4", "Deadline")
+        .urgency(Urgency::TimeSensitive)
+        .sound(true);
+    let xml = format_toast_xml(&urgent, Some("myapp"), false);
+    assert!(xml.starts_with("<toast scenario=\"urgent\" activationType=\"protocol\" "));
+    assert!(!xml.contains("<audio silent=\"true\"/>"));
+
+    let critical_silent = Notification::new("n-5", "Critical").urgency(Urgency::Critical);
+    let xml = format_toast_xml(&critical_silent, None, true);
+    assert!(xml.starts_with("<toast scenario=\"urgent\" launch=\""));
+    assert!(xml.contains("<audio silent=\"true\"/>"));
+}
+
+#[test]
+fn posted_tracker_tracks_groups_and_removes_whole_group() {
+    let mut tracker = PostedTracker::new();
+    tracker.insert_grouped("id-1".into(), "t1".into(), "grp-a".into(), 1i64);
+    tracker.insert_grouped("id-2".into(), "t2".into(), "grp-a".into(), 2i64);
+    tracker.insert_grouped("id-3".into(), "t3".into(), "grp-b".into(), 3i64);
+    assert_eq!(tracker.len(), 3);
+
+    let removed = tracker.remove_group("grp-a");
+    assert_eq!(
+        removed.iter().map(|e| e.handle).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(tracker.len(), 1);
+    assert_eq!(tracker.id_for_tag("t3"), Some("id-3"));
+    assert!(tracker.remove_group("missing").is_empty());
+}

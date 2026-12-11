@@ -4,10 +4,19 @@
 //! and in tests on every host so logic runs deterministically without WinRT or registry mutation.
 
 use std::collections::VecDeque;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::marker::PhantomData;
 
-use super::{DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Permission};
+use super::{Action, DEFAULT_CLICK_RETENTION, Identity, MAX_CLICK_RETENTION, Notification, Permission, Urgency};
+
+/// Default Windows toast group for notifications without an explicit [`Notification::group`].
+pub(crate) const DEFAULT_GROUP: &str = "rune";
+/// Windows caps both `ToastNotification.Tag` and `ToastNotification.Group` at 64 characters.
+pub(crate) const TOAST_KEY_MAX: usize = 64;
+/// The host of a protocol-activated notification link.
+pub(crate) const LINK_HOST: &str = "notification";
+/// The user-info key a button's arguments carry the notification's id under.
+pub(crate) const ARG_ID: &str = "rune.id";
 
 /// Win32/COM `S_OK` (`0x0000_0000`).
 pub(crate) const HRESULT_S_OK: i32 = 0;
@@ -191,9 +200,175 @@ impl fmt::Display for XmlEscaped<'_> {
 /// (`U+007F..=U+009F`), while preserving `\t`, `\n`, and `\r`.
 #[cfg(test)]
 pub(crate) fn escape_xml(s: &str) -> String {
-    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
     write!(out, "{}", XmlEscaped(s)).ok();
+    out
+}
+
+/// Deterministic Windows toast tag or group key: returns `raw` verbatim when it is at most
+/// [`TOAST_KEY_MAX`] characters, otherwise returns a 16-character 64-bit FNV-1a hex digest so keys
+/// stay valid across process restarts.
+pub(crate) fn toast_key(raw: &str) -> String {
+    if raw.len() <= TOAST_KEY_MAX || raw.chars().nth(TOAST_KEY_MAX).is_none() {
+        return raw.to_owned();
+    }
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    for &b in raw.as_bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+/// Maps an optional [`Notification::group`] to the Windows `ToastNotification.Group` string
+/// (falling back to [`DEFAULT_GROUP`] when unset or empty).
+pub(crate) fn toast_group(group: Option<&str>) -> String {
+    match group.filter(|g| !g.is_empty()) {
+        Some(g) => toast_key(g),
+        None => DEFAULT_GROUP.to_owned(),
+    }
+}
+
+/// Maps a Windows `ToastNotification.Group` string read from `ToastNotificationHistory` back to
+/// an optional group key (treating empty and [`DEFAULT_GROUP`] as ungrouped).
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn group_from_toast(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw == DEFAULT_GROUP {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+/// Maps [`Urgency`] to the Windows Toast XML `<toast scenario="...">` attribute value, or `None`
+/// for the default scenario.
+pub(crate) const fn toast_scenario(urgency: Urgency) -> Option<&'static str> {
+    match urgency {
+        Urgency::Low | Urgency::Normal => None,
+        Urgency::TimeSensitive | Urgency::Critical => Some("urgent"),
+    }
+}
+
+/// Whether a Windows toast emits `<audio silent="true"/>`.
+pub(crate) const fn toast_is_silent(sound: bool, urgency: Urgency) -> bool {
+    matches!(urgency, Urgency::Low) || !sound
+}
+
+fn push_percent(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+}
+
+/// Appends user info as `key=value&key=value`, each part percent-encoded.
+pub(crate) fn encode_args_into(out: &mut String, info: &[(String, String)], extra: &[(&str, &str)]) {
+    let mut first = true;
+    for (k, v) in info
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(extra.iter().copied())
+    {
+        if !first {
+            out.push('&');
+        }
+        first = false;
+        push_percent(out, k);
+        out.push('=');
+        push_percent(out, v);
+    }
+}
+
+fn write_protocol_link(out: &mut String, scheme: &str, n: &Notification) {
+    out.push_str(scheme);
+    out.push_str("://");
+    out.push_str(LINK_HOST);
+    out.push('/');
+    push_percent(out, &n.id);
+    out.push('?');
+    encode_args_into(out, &n.info, &[]);
+}
+
+/// Builds Windows Toast XML for `n`, setting `scenario="urgent"` for time-sensitive/critical
+/// notifications and `<audio silent="true"/>` when silent or low urgency.
+pub(crate) fn format_toast_xml(n: &Notification, scheme: Option<&str>, has_activator: bool) -> String {
+    let mut out = String::with_capacity(224 + n.title.len() + n.body.len() + n.actions.len() * 128);
+    let mut scratch = String::new();
+    out.push_str("<toast ");
+    if let Some(scenario) = toast_scenario(n.urgency) {
+        write!(out, "scenario="{scenario}" ").ok();
+    }
+    match scheme {
+        Some(scheme) => {
+            write_protocol_link(&mut scratch, scheme, n);
+            write!(out, "activationType="protocol" launch="{}"", XmlEscaped(&scratch)).ok();
+        }
+        None => {
+            encode_args_into(&mut scratch, &n.info, &[]);
+            write!(out, "launch="{}"", XmlEscaped(&scratch)).ok();
+        }
+    }
+    write!(out, "><visual><binding template="ToastGeneric"><text>{}</text>", XmlEscaped(&n.title)).ok();
+    if !n.body.is_empty() {
+        write!(out, "<text>{}</text>", XmlEscaped(&n.body)).ok();
+    }
+    out.push_str("</binding></visual>");
+    if !n.actions.is_empty() {
+        let activation = if has_activator { "background" } else { "foreground" };
+        out.push_str("<actions>");
+        // Inputs come before buttons in the schema.
+        for a in n.actions.iter().take(5) {
+            if let Action::Reply { id, placeholder, .. } = a {
+                write!(
+                    out,
+                    "<input id="{}" type="text" placeHolderContent="{}"/>",
+                    XmlEscaped(id),
+                    XmlEscaped(placeholder),
+                )
+                .ok();
+            }
+        }
+        for a in n.actions.iter().take(5) {
+            match a {
+                Action::Button { id, label } => {
+                    scratch.clear();
+                    encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
+                    write!(
+                        out,
+                        "<action content="{}" arguments="{}" activationType="{activation}"/>",
+                        XmlEscaped(label),
+                        XmlEscaped(&scratch),
+                    )
+                    .ok();
+                }
+                Action::Reply { id, label, .. } => {
+                    scratch.clear();
+                    encode_args_into(&mut scratch, &n.info, &[(crate::ACTION, id.as_str()), (ARG_ID, n.id.as_str())]);
+                    write!(
+                        out,
+                        "<action content="{}" arguments="{}" activationType="{activation}" hint-inputId="{}"/>",
+                        XmlEscaped(label),
+                        XmlEscaped(&scratch),
+                        XmlEscaped(id),
+                    )
+                    .ok();
+                }
+            }
+        }
+        out.push_str("</actions>");
+    }
+    if toast_is_silent(n.sound, n.urgency) {
+        out.push_str("<audio silent="true"/>");
+    }
+    out.push_str("</toast>");
     out
 }
 
@@ -233,11 +408,12 @@ impl EventToken {
     }
 }
 
-/// One tracked Windows toast handle paired with its notification id and Windows toast tag.
+/// One tracked Windows toast handle paired with its notification id, tag, and group.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct TrackedToast<T> {
     pub(crate) id: String,
     pub(crate) tag: String,
+    pub(crate) group: String,
     pub(crate) handle: T,
 }
 
@@ -287,14 +463,27 @@ impl<T> PostedTracker<T> {
     ///
     /// Returns every displaced entry (replaced same-tag entries first, then oldest evicted
     /// entries) for post-lock detachment.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert(&mut self, id: String, tag: String, handle: T) -> Vec<TrackedToast<T>> {
+        self.insert_grouped(id, tag, DEFAULT_GROUP.to_owned(), handle)
+    }
+
+    /// Inserts a newly posted toast with its Windows `group`, replacing any existing entry with
+    /// the same `tag` before enforcing the retention cap.
+    pub(crate) fn insert_grouped(
+        &mut self,
+        id: String,
+        tag: String,
+        group: String,
+        handle: T,
+    ) -> Vec<TrackedToast<T>> {
         let mut displaced = self.remove_tag(&tag);
         while self.entries.len() >= self.limit {
             if let Some(old) = self.entries.pop_front() {
                 displaced.push(old);
             }
         }
-        self.entries.push_back(TrackedToast { id, tag, handle });
+        self.entries.push_back(TrackedToast { id, tag, group, handle });
         displaced
     }
 
@@ -304,6 +493,22 @@ impl<T> PostedTracker<T> {
         let mut idx = 0;
         while idx < self.entries.len() {
             if self.entries[idx].tag == tag {
+                if let Some(old) = self.entries.remove(idx) {
+                    removed.push(old);
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    /// Removes and returns all tracked entries matching `group`.
+    pub(crate) fn remove_group(&mut self, group: &str) -> Vec<TrackedToast<T>> {
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.entries.len() {
+            if self.entries[idx].group == group {
                 if let Some(old) = self.entries.remove(idx) {
                     removed.push(old);
                 }

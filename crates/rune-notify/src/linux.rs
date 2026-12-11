@@ -15,9 +15,11 @@ mod session;
 
 use crate::linux_format::{
     BackendStatus, DbusErrorKind, FdoSound, apply_status_transition, classify_dbus_error_name,
-    fdo_sound, portal_payload, resolve_fdo_app_icon,
+    fdo_sound_for, fdo_urgency, portal_payload, resolve_fdo_app_icon,
 };
-use crate::{Identity, Notification, Permission, caught, deliver_permission};
+use crate::{
+    DeliveredNotification, Identity, Notification, Permission, caught, deliver_permission,
+};
 use async_channel::{Sender, unbounded};
 use futures_lite::FutureExt;
 use std::borrow::Cow;
@@ -61,9 +63,13 @@ struct Post {
     desktop_entry: Option<String>,
 }
 
+type DeliveredCallback = Box<dyn FnOnce(Vec<DeliveredNotification>) + Send + 'static>;
+
 enum Command {
     Post(Post),
     Remove(Vec<String>),
+    RemoveGroup(String),
+    Delivered(DeliveredCallback),
 }
 
 type PermissionCallback = Box<dyn FnOnce(Permission) + Send + 'static>;
@@ -224,6 +230,30 @@ pub(crate) fn remove(ids: &[&str]) {
     }
 }
 
+pub(crate) fn remove_group(group: &str) {
+    if group.is_empty() {
+        return;
+    }
+    if let Some(commands) = ensure_started() {
+        drop(commands.try_send(Command::RemoveGroup(group.to_owned())));
+    }
+}
+
+pub(crate) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    let Some(commands) = ensure_started() else {
+        caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        return;
+    };
+    if let Err(err) = commands.try_send(Command::Delivered(Box::new(cb))) {
+        let cmd = match err {
+            async_channel::TrySendError::Full(cmd) | async_channel::TrySendError::Closed(cmd) => cmd,
+        };
+        if let Command::Delivered(cb) = cmd {
+            caught("a delivered-notifications callback", (), || cb(Vec::new()));
+        }
+    }
+}
+
 /// The executable's file name, for a process that never called `register`.
 fn program_name() -> String {
     std::env::args_os()
@@ -268,17 +298,22 @@ pub(crate) fn classify_zbus_error(err: &zbus::Error) -> DbusErrorKind {
 
 /// Builds the FDO `Notify` hints dictionary for `n`.
 pub(crate) fn fdo_hints<'a>(
-    n: &Notification,
+    n: &'a Notification,
     desktop_entry: Option<&'a str>,
 ) -> HashMap<&'static str, Value<'a>> {
     let mut hints: HashMap<&'static str, Value<'a>> = HashMap::new();
-    match fdo_sound(n.sound) {
+    hints.insert("urgency", Value::from(fdo_urgency(n.urgency)));
+    match fdo_sound_for(n.sound, n.urgency) {
         FdoSound::Suppress => {
             hints.insert("suppress-sound", Value::from(true));
         }
         FdoSound::Name(name) => {
             hints.insert("sound-name", Value::from(name));
         }
+    }
+    if let Some(group) = n.group.as_deref().filter(|g| !g.is_empty()) {
+        hints.insert("category", Value::from(group));
+        hints.insert("x-canonical-private-synchronous", Value::from(group));
     }
     if let Some(entry) = desktop_entry {
         hints.insert("desktop-entry", Value::from(entry));
@@ -298,6 +333,7 @@ pub(crate) fn portal_notification<'a>(
     if let Some(body) = payload.body {
         map.insert("body", Value::from(body));
     }
+    map.insert("priority", Value::from(payload.priority));
     map.insert("default-action", Value::from(payload.default_action));
     if !payload.buttons.is_empty() {
         let buttons: Vec<HashMap<&'static str, Value<'a>>> = payload
@@ -318,6 +354,9 @@ pub(crate) fn portal_notification<'a>(
     }
     if let Some(sound) = payload.sound {
         map.insert("sound", Value::from(sound));
+    }
+    if let Some(category) = payload.category {
+        map.insert("category", Value::from(category));
     }
     map
 }

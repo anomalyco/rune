@@ -17,7 +17,12 @@ use super::android_format::{
     sanitize_channel_name, supports_are_notifications_enabled, supports_intent_identifier,
     tap_dedup_key, tap_intent_flags,
 };
-use super::{ACTION, Click, Permission};
+use super::android_format::{
+    API_ACTIVE_NOTIFICATIONS, API_NOTIFICATION_GROUPS, CHANNEL_ID_URGENT, CHANNEL_ID_URGENT_SILENT,
+    channel_id_for, legacy_defaults_for, supports_active_notifications,
+    supports_notification_groups,
+};
+use super::{ACTION, Click, Permission, Urgency};
 
 #[test]
 fn channel_id_and_priority_mapping() {
@@ -438,4 +443,56 @@ fn android_contract_constants_are_distinct_and_non_empty() {
             assert_ne!(a, b);
         }
     }
+}
+
+#[test]
+fn urgency_maps_android_channels_legacy_priority_and_group_api_gates() {
+    assert_eq!(channel_id_for(false, Urgency::Low), CHANNEL_ID_SILENT);
+    assert_eq!(channel_id_for(true, Urgency::Low), CHANNEL_ID_SILENT);
+    assert_eq!(channel_id_for(false, Urgency::Normal), CHANNEL_ID_SILENT);
+    assert_eq!(channel_id_for(true, Urgency::Normal), CHANNEL_ID_DEFAULT);
+    assert_eq!(channel_id_for(false, Urgency::TimeSensitive), CHANNEL_ID_URGENT_SILENT);
+    assert_eq!(channel_id_for(true, Urgency::TimeSensitive), CHANNEL_ID_URGENT);
+    assert_eq!(channel_id_for(false, Urgency::Critical), CHANNEL_ID_URGENT_SILENT);
+    assert_eq!(channel_id_for(true, Urgency::Critical), CHANNEL_ID_URGENT);
+
+    assert_eq!(
+        ChannelPriority::from_sound_and_urgency(true, Urgency::Low),
+        ChannelPriority::Low
+    );
+    assert_eq!(
+        ChannelPriority::from_sound_and_urgency(false, Urgency::Normal),
+        ChannelPriority::Low
+    );
+    assert_eq!(
+        ChannelPriority::from_sound_and_urgency(true, Urgency::Normal),
+        ChannelPriority::Default
+    );
+    assert_eq!(
+        ChannelPriority::from_sound_and_urgency(false, Urgency::TimeSensitive),
+        ChannelPriority::High
+    );
+    assert_eq!(
+        ChannelPriority::from_sound_and_urgency(true, Urgency::Critical),
+        ChannelPriority::High
+    );
+
+    assert_eq!(legacy_defaults_for(true, Urgency::Low), DEFAULT_NONE);
+    assert_eq!(legacy_defaults_for(true, Urgency::Normal), DEFAULT_SOUND);
+    assert_eq!(legacy_defaults_for(false, Urgency::Critical), DEFAULT_NONE);
+    assert_eq!(legacy_defaults_for(true, Urgency::Critical), DEFAULT_SOUND);
+
+    let channels = default_channels(Some("Rune"));
+    assert_eq!(channels.len(), 4);
+    assert_eq!(channels[2].id, CHANNEL_ID_URGENT);
+    assert_eq!(channels[2].priority, ChannelPriority::High);
+    assert!(channels[2].sound);
+    assert_eq!(channels[3].id, CHANNEL_ID_URGENT_SILENT);
+    assert_eq!(channels[3].priority, ChannelPriority::High);
+    assert!(!channels[3].sound);
+
+    assert!(!supports_notification_groups(API_NOTIFICATION_GROUPS - 1));
+    assert!(supports_notification_groups(API_NOTIFICATION_GROUPS));
+    assert!(!supports_active_notifications(API_ACTIVE_NOTIFICATIONS - 1));
+    assert!(supports_active_notifications(API_ACTIVE_NOTIFICATIONS));
 }

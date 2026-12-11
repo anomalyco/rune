@@ -15,7 +15,7 @@ mod payload;
 mod toast;
 
 pub(super) use payload::{click_from_url, decode, xml};
-pub(super) use toast::{post, remove, set_click_retention};
+pub(super) use toast::{delivered, post, remove, remove_group, set_click_retention};
 
 use std::sync::Mutex;
 
@@ -44,7 +44,7 @@ static APP_ID: Mutex<Option<String>> = Mutex::new(None);
 /// `Identity::activation`'s scheme, lowercased.
 static SCHEME: Mutex<Option<String>> = Mutex::new(None);
 /// The user-info key a button's arguments carry the notification's id under.
-const ID: &str = "rune.id";
+const ID: &str = windows_format::ARG_ID;
 
 fn app_id() -> Option<String> {
     APP_ID.lock().unwrap_or_else(|e| e.into_inner()).clone()

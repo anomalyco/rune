@@ -16,7 +16,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 
 use super::web_format::{self, MAX_TRACKED_NOTIFICATIONS, WebNotificationOptions, WebTracker};
-use super::{Notification, Permission};
+use super::{DeliveredNotification, Notification, Permission};
 
 struct WebNotificationHandle {
     instance: JsValue,
@@ -155,6 +155,12 @@ fn build_options(opts: &WebNotificationOptions<'_>) -> Object {
         &JsValue::from_bool(opts.silent),
     )
     .ok();
+    Reflect::set(
+        &obj,
+        &JsValue::from_str("requireInteraction"),
+        &JsValue::from_bool(opts.require_interaction),
+    )
+    .ok();
     obj
 }
 
@@ -259,7 +265,17 @@ pub(super) fn post(n: &Notification) -> bool {
         _on_error: on_error,
     };
 
-    let outcome = TRACKED.with(|tracked| tracked.borrow_mut().insert(seq, n.id.clone(), handle));
+    let tag = opts.tag.map(str::to_owned);
+    let outcome = TRACKED.with(|tracked| {
+        tracked.borrow_mut().insert_with_meta(
+            seq,
+            n.id.clone(),
+            n.group.clone(),
+            n.title.clone(),
+            tag,
+            handle,
+        )
+    });
     // Replaced same-tag handles detach only (`close = false`) so the browser's replacement stays
     // visible; capacity-evicted handles detach and call `handle.close()` (`close = true`) so they
     // do not stay orphaned and unclosable on screen.
@@ -272,6 +288,109 @@ pub(super) fn remove(ids: &[&str]) {
     for handle in removed {
         retire_handle(handle, true);
     }
+}
+
+fn service_worker_registration_promise() -> Option<Promise> {
+    let global = js_sys::global();
+    let nav = Reflect::get(&global, &JsValue::from_str("navigator")).ok()?;
+    if nav.is_null() || nav.is_undefined() || !nav.is_object() {
+        return None;
+    }
+    let sw = Reflect::get(&nav, &JsValue::from_str("serviceWorker")).ok()?;
+    if sw.is_null() || sw.is_undefined() || !sw.is_object() {
+        return None;
+    }
+    let get_reg = Reflect::get(&sw, &JsValue::from_str("getRegistration"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    get_reg.call0(&sw).ok()?.dyn_into::<Promise>().ok()
+}
+
+pub(super) fn remove_group(group: &str) {
+    if group.is_empty() {
+        return;
+    }
+    let removed = TRACKED.with(|tracked| tracked.borrow_mut().remove_group(group));
+    for handle in removed {
+        retire_handle(handle, true);
+    }
+    if let Some(reg_promise) = service_worker_registration_promise() {
+        let tag_filter = group.to_owned();
+        spawn_local(async move {
+            let Ok(reg) = JsFuture::from(reg_promise).await else {
+                return;
+            };
+            if reg.is_null() || reg.is_undefined() || !reg.is_object() {
+                return;
+            }
+            let Ok(get_notifs) = Reflect::get(&reg, &JsValue::from_str("getNotifications"))
+                .and_then(JsCast::dyn_into::<Function>)
+            else {
+                return;
+            };
+            let filter = Object::new();
+            Reflect::set(&filter, &JsValue::from_str("tag"), &JsValue::from_str(&tag_filter)).ok();
+            let Ok(promise) = get_notifs.call1(&reg, &filter).and_then(JsCast::dyn_into::<Promise>) else {
+                return;
+            };
+            let Ok(list_val) = JsFuture::from(promise).await else {
+                return;
+            };
+            let Ok(list) = list_val.dyn_into::<Array>() else {
+                return;
+            };
+            for i in 0..list.length() {
+                let item = list.get(i);
+                if let Ok(close_fn) = Reflect::get(&item, &JsValue::from_str("close"))
+                    .and_then(JsCast::dyn_into::<Function>)
+                {
+                    close_fn.call0(&item).ok();
+                }
+            }
+        });
+    }
+}
+
+pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'static) {
+    let mut list = TRACKED.with(|tracked| tracked.borrow().delivered());
+    let Some(reg_promise) = service_worker_registration_promise() else {
+        crate::caught("a delivered-notifications callback", (), || cb(list));
+        return;
+    };
+    spawn_local(async move {
+        if let Ok(reg) = JsFuture::from(reg_promise).await
+            && !reg.is_null()
+            && !reg.is_undefined()
+            && reg.is_object()
+            && let Ok(get_notifs) = Reflect::get(&reg, &JsValue::from_str("getNotifications"))
+                .and_then(JsCast::dyn_into::<Function>)
+            && let Ok(promise) = get_notifs.call0(&reg).and_then(JsCast::dyn_into::<Promise>)
+            && let Ok(arr_val) = JsFuture::from(promise).await
+            && let Ok(arr) = arr_val.dyn_into::<Array>()
+        {
+            for i in 0..arr.length() {
+                let item = arr.get(i);
+                let tag = Reflect::get(&item, &JsValue::from_str("tag"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .filter(|s| !s.is_empty());
+                let title = Reflect::get(&item, &JsValue::from_str("title"))
+                    .ok()
+                    .and_then(|v| v.as_string())
+                    .unwrap_or_default();
+                let id = tag.clone().unwrap_or_default();
+                let already_tracked = !id.is_empty()
+                    && list.iter().any(|existing| {
+                        existing.id == id || existing.group.as_deref() == Some(id.as_str())
+                    });
+                if !already_tracked {
+                    list.push(DeliveredNotification { id, group: tag, title });
+                }
+            }
+        }
+        crate::caught("a delivered-notifications callback", (), || cb(list));
+    });
 }
 
 pub(super) fn app_focused() -> bool {

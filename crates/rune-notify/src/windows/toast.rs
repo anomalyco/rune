@@ -1,4 +1,4 @@
-//! Post, track and remove this process's WinRT toast notifications.
+//! Post, track, list, and remove this process's WinRT toast notifications.
 
 use std::sync::Mutex;
 
@@ -8,13 +8,8 @@ use windows::UI::Notifications::{ToastActivatedEventArgs, ToastNotification, Toa
 use windows::core::{HSTRING, IInspectable, Interface, Ref};
 
 use super::{SCHEME, app_id, decode, enter_winrt_apartment, notifier_permission, xml};
-use crate::windows_format::{self, EventToken, PostedTracker, TrackedToast};
-use crate::{Click, Notification};
-
-/// Every toast this process posts goes in one group, so `remove` finds it by its tag.
-const GROUP: &str = "rune";
-/// Windows caps a toast's tag at 64 characters.
-const TAG_MAX: usize = 64;
+use crate::windows_format::{self, DEFAULT_GROUP, EventToken, PostedTracker, TrackedToast};
+use crate::{Click, DeliveredNotification, Notification};
 
 struct ToastHandle {
     /// Held so its `Activated` handler stays wired until detached.
@@ -65,12 +60,13 @@ pub(crate) fn set_click_retention(max: usize) -> usize {
 pub(crate) fn post(n: &Notification) -> bool {
     let Some(app) = app_id() else { return false };
     let Some(_apartment) = enter_winrt_apartment() else { return false };
-    let tag = tag(&n.id);
-    match show(&app, n, &tag) {
+    let tag = windows_format::toast_key(&n.id);
+    let group = windows_format::toast_group(n.group.as_deref());
+    match show(&app, n, &tag, &group) {
         Ok(Some(handle)) => {
             let displaced = {
                 let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
-                posted.insert(n.id.clone(), tag, handle)
+                posted.insert_grouped(n.id.clone(), tag, group, handle)
             };
             detach_all(displaced);
             true
@@ -79,7 +75,7 @@ pub(crate) fn post(n: &Notification) -> bool {
     }
 }
 
-fn show(app: &str, n: &Notification, tag: &str) -> windows::core::Result<Option<ToastHandle>> {
+fn show(app: &str, n: &Notification, tag: &str, group: &str) -> windows::core::Result<Option<ToastHandle>> {
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app))?;
     if !windows_format::should_post_for_permission(notifier_permission(&notifier)) {
         return Ok(None);
@@ -89,7 +85,7 @@ fn show(app: &str, n: &Notification, tag: &str) -> windows::core::Result<Option<
     doc.LoadXml(&HSTRING::from(xml(n, scheme.as_deref())))?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetTag(&HSTRING::from(tag))?;
-    toast.SetGroup(&HSTRING::from(GROUP))?;
+    toast.SetGroup(&HSTRING::from(group))?;
     // With a scheme the body's click comes back as a link; a button's still comes here, unless
     // the install's activator takes it (`serve`).
     let links = scheme.is_some();
@@ -136,30 +132,105 @@ pub(crate) fn remove(ids: &[&str]) {
     let Some(app) = app_id() else { return };
     let Some(_apartment) = enter_winrt_apartment() else { return };
     let Ok(history) = ToastNotificationManager::History() else { return };
-    let group = HSTRING::from(GROUP);
     let app_h = HSTRING::from(&app);
+    let mut known_pairs: Vec<(String, String)> = Vec::new();
+    let mut unresolved_tags: Vec<String> = Vec::new();
     let removed = {
         let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         for id in ids {
-            let tag = tag(id);
-            history.RemoveGroupedTagWithId(&HSTRING::from(&tag), &group, &app_h).ok();
-            out.extend(posted.remove_tag(&tag));
+            let tag = windows_format::toast_key(id);
+            let entries = posted.remove_tag(&tag);
+            if entries.is_empty() {
+                unresolved_tags.push(tag);
+            } else {
+                for entry in &entries {
+                    known_pairs.push((entry.tag.clone(), entry.group.clone()));
+                }
+                out.extend(entries);
+            }
         }
         out
     };
     detach_all(removed);
+
+    for (tag, group) in &known_pairs {
+        history
+            .RemoveGroupedTagWithId(&HSTRING::from(tag), &HSTRING::from(group), &app_h)
+            .ok();
+    }
+
+    if !unresolved_tags.is_empty() {
+        let default_group = HSTRING::from(DEFAULT_GROUP);
+        for tag in &unresolved_tags {
+            history
+                .RemoveGroupedTagWithId(&HSTRING::from(tag), &default_group, &app_h)
+                .ok();
+        }
+        // Toasts posted with a custom group before a process restart are not in `POSTED`; scan
+        // `ToastNotificationHistory` once to find their actual Windows group.
+        if let Ok(list) = history.GetHistoryWithId(&app_h) {
+            let count = list.Size().unwrap_or(0);
+            for i in 0..count {
+                let Ok(toast) = list.GetAt(i) else { continue };
+                let Ok(tag) = toast.Tag() else { continue };
+                let tag_str = tag.to_string_lossy();
+                if unresolved_tags.iter().any(|target| target == &tag_str)
+                    && let Ok(group) = toast.Group()
+                {
+                    history.RemoveGroupedTagWithId(&tag, &group, &app_h).ok();
+                }
+            }
+        }
+    }
 }
 
-/// A tag Windows accepts for `id`: the id itself, or a hash of a longer one.
-fn tag(id: &str) -> String {
-    // At most `TAG_MAX` bytes is at most `TAG_MAX` chars; past that, stop counting at the first
-    // char beyond the limit instead of walking the whole id.
-    if id.len() <= TAG_MAX || id.chars().nth(TAG_MAX).is_none() {
-        return id.to_owned();
+pub(crate) fn remove_group(group: &str) {
+    if group.is_empty() {
+        return;
     }
-    use std::hash::{Hash, Hasher};
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    id.hash(&mut h);
-    format!("{:016x}", h.finish())
+    let Some(app) = app_id() else { return };
+    let Some(_apartment) = enter_winrt_apartment() else { return };
+    let group_key = windows_format::toast_group(Some(group));
+    if let Ok(history) = ToastNotificationManager::History() {
+        history
+            .RemoveGroupWithId(&HSTRING::from(&group_key), &HSTRING::from(&app))
+            .ok();
+    }
+    let removed = {
+        let mut posted = POSTED.lock().unwrap_or_else(|e| e.into_inner());
+        posted.remove_group(&group_key)
+    };
+    detach_all(removed);
+}
+
+pub(crate) fn delivered() -> Vec<DeliveredNotification> {
+    let Some(app) = app_id() else { return Vec::new() };
+    let Some(_apartment) = enter_winrt_apartment() else { return Vec::new() };
+    let Ok(history) = ToastNotificationManager::History() else { return Vec::new() };
+    let Ok(list) = history.GetHistoryWithId(&HSTRING::from(&app)) else { return Vec::new() };
+    let count = list.Size().unwrap_or(0);
+    let mut out = Vec::with_capacity(count as usize);
+    let text_tag = HSTRING::from("text");
+    for i in 0..count {
+        let Ok(toast) = list.GetAt(i) else { continue };
+        let tag = toast.Tag().map(|h| h.to_string_lossy()).unwrap_or_default();
+        let id = POSTED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .id_for_tag(&tag)
+            .map_or(tag, str::to_owned);
+        let raw_group = toast.Group().map(|h| h.to_string_lossy()).unwrap_or_default();
+        let group = windows_format::group_from_toast(&raw_group);
+        let title = toast
+            .Content()
+            .ok()
+            .and_then(|doc| doc.GetElementsByTagName(&text_tag).ok())
+            .and_then(|nodes| nodes.Item(0).ok())
+            .and_then(|node| node.InnerText().ok())
+            .map(|h| h.to_string_lossy())
+            .unwrap_or_default();
+        out.push(DeliveredNotification { id, group, title });
+    }
+    out
 }

@@ -1,8 +1,10 @@
 //! Connects to the notification portal or FDO daemon and sends notification requests.
 
 use super::{
-    PROBE_TIMEOUT, Post, classify_zbus_error, fdo_hints, portal_notification, publish_status, timeout,
+    DeliveredCallback, PROBE_TIMEOUT, Post, classify_zbus_error, fdo_hints, portal_notification,
+    publish_status, timeout,
 };
+use crate::caught;
 use crate::linux_format::{
     BackendStatus, Caps, DbusErrorKind, FdoShown, PortalProbeFallback, PortalShown, actions_for,
     body_for, portal_probe_fallback, status_from_error_kind,
@@ -120,11 +122,14 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
     let outcome = match active {
         ActiveBackend::None => return,
         ActiveBackend::Portal { proxy, version, shown, .. } => {
-            let notification = portal_notification(&post.n, *version);
-            let args = (post.n.id.as_str(), notification);
-            match timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await {
+            let res = {
+                let notification = portal_notification(&post.n, *version);
+                let args = (post.n.id.as_str(), notification);
+                timeout(RPC_TIMEOUT, proxy.call::<_, _, ()>("AddNotification", &args)).await
+            };
+            match res {
                 Some(Ok(())) => {
-                    shown.record(post.n.id, post.n.info);
+                    shown.record_with_meta(post.n.id, post.n.group, post.n.title, post.n.info);
                     Some(Ok(()))
                 }
                 Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
@@ -132,23 +137,32 @@ pub(super) async fn handle_post(active: &mut ActiveBackend, post: Post) {
             }
         }
         ActiveBackend::Fdo { proxy, caps, shown, .. } => {
-            let replaces = shown.replaces_id(&post.n.id);
-            let actions = actions_for(&post.n, *caps);
-            let body = body_for(&post.n.body, *caps);
-            let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
-            let args = (
-                post.app_name.as_str(),
-                replaces,
-                post.app_icon.as_str(),
-                post.n.title.as_str(),
-                body.as_str(),
-                actions,
-                hints,
-                -1i32,
-            );
-            match timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await {
+            let res = {
+                let replaces = shown.replaces_id(&post.n.id);
+                let actions = actions_for(&post.n, *caps);
+                let body = body_for(&post.n.body, *caps);
+                let hints = fdo_hints(&post.n, post.desktop_entry.as_deref());
+                let args = (
+                    post.app_name.as_str(),
+                    replaces,
+                    post.app_icon.as_str(),
+                    post.n.title.as_str(),
+                    body.as_str(),
+                    actions,
+                    hints,
+                    -1i32,
+                );
+                timeout(RPC_TIMEOUT, proxy.call::<_, _, u32>("Notify", &args)).await
+            };
+            match res {
                 Some(Ok(server)) => {
-                    shown.record(post.n.id, server, post.n.info);
+                    shown.record_with_meta(
+                        post.n.id,
+                        server,
+                        post.n.group,
+                        post.n.title,
+                        post.n.info,
+                    );
                     Some(Ok(()))
                 }
                 Some(Err(err)) => Some(Err(classify_zbus_error(&err))),
@@ -205,4 +219,55 @@ pub(super) async fn handle_remove(active: &mut ActiveBackend, ids: Vec<String>) 
     if let Some(kind) = rpc_err {
         apply_rpc_error(active, kind);
     }
+}
+
+pub(super) async fn handle_remove_group(active: &mut ActiveBackend, group: String) {
+    let mut rpc_err = None;
+    match active {
+        ActiveBackend::None => return,
+        ActiveBackend::Portal { proxy, shown, .. } => {
+            for id in shown.remove_group(&group) {
+                if let Some(Err(err)) = timeout(
+                    RPC_TIMEOUT,
+                    proxy.call::<_, _, ()>("RemoveNotification", &(id.as_str(),)),
+                )
+                .await
+                {
+                    let kind = classify_zbus_error(&err);
+                    if kind != DbusErrorKind::Other {
+                        rpc_err = Some(kind);
+                        break;
+                    }
+                }
+            }
+        }
+        ActiveBackend::Fdo { proxy, shown, .. } => {
+            for server in shown.remove_group(&group) {
+                if let Some(Err(err)) = timeout(
+                    RPC_TIMEOUT,
+                    proxy.call::<_, _, ()>("CloseNotification", &(server,)),
+                )
+                .await
+                {
+                    let kind = classify_zbus_error(&err);
+                    if kind != DbusErrorKind::Other {
+                        rpc_err = Some(kind);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(kind) = rpc_err {
+        apply_rpc_error(active, kind);
+    }
+}
+
+pub(super) fn handle_delivered(active: &ActiveBackend, cb: DeliveredCallback) {
+    let list = match active {
+        ActiveBackend::None => Vec::new(),
+        ActiveBackend::Portal { shown, .. } => shown.delivered(),
+        ActiveBackend::Fdo { shown, .. } => shown.delivered(),
+    };
+    caught("a delivered-notifications callback", (), || cb(list));
 }

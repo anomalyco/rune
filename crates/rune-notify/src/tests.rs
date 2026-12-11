@@ -606,3 +606,46 @@ fn pending_generations_stays_bounded_under_many_unique_and_repeated_ids() {
     assert!(single.complete("same-id", last));
     assert_eq!(single.len(), 0);
 }
+
+#[test]
+fn notification_group_and_urgency_defaults_and_builder_methods() {
+    let default_note = Notification::new("n-1", "Hello");
+    assert_eq!(default_note.group, None);
+    assert_eq!(default_note.urgency, Urgency::Normal);
+
+    let grouped = default_note
+        .clone()
+        .group("channel:builds")
+        .urgency(Urgency::TimeSensitive);
+    assert_eq!(grouped.group.as_deref(), Some("channel:builds"));
+    assert_eq!(grouped.urgency, Urgency::TimeSensitive);
+
+    // Passing an empty group string clears the group.
+    let cleared = grouped.group("").urgency(Urgency::Low);
+    assert_eq!(cleared.group, None);
+    assert_eq!(cleared.urgency, Urgency::Low);
+
+    let critical = Notification::new("n-2", "Outage").urgency(Urgency::Critical);
+    assert_eq!(critical.urgency, Urgency::Critical);
+}
+
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+#[test]
+fn apple_interruption_level_maps_all_urgency_variants() {
+    assert_eq!(model::un_interruption_level(Urgency::Low), 0);
+    assert_eq!(model::un_interruption_level(Urgency::Normal), 1);
+    assert_eq!(model::un_interruption_level(Urgency::TimeSensitive), 2);
+    assert_eq!(model::un_interruption_level(Urgency::Critical), 3);
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn unavailable_process_returns_empty_delivered_and_ignores_remove_group() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    delivered(move |list| {
+        tx.send(list).ok();
+    });
+    assert_eq!(rx.recv(), Ok(Vec::new()));
+    remove_group("chat-1");
+    remove_group("");
+}

@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use super::{Click, Notification, Permission};
+use super::{Click, DeliveredNotification, Notification, Permission, Urgency};
 
 /// Maximum number of active browser `Notification` handles kept alive for `onclick` dispatch and
 /// `remove` lookup before evicting, detaching, and closing the oldest entry.
@@ -61,15 +61,22 @@ pub(crate) struct WebNotificationOptions<'a> {
     pub(crate) body: Option<&'a str>,
     pub(crate) tag: Option<&'a str>,
     pub(crate) silent: bool,
+    pub(crate) require_interaction: bool,
 }
 
 impl<'a> WebNotificationOptions<'a> {
     pub(crate) fn from_notification(n: &'a Notification) -> Self {
+        let tag = n
+            .group
+            .as_deref()
+            .filter(|g| !g.is_empty())
+            .or_else(|| (!n.id.is_empty()).then_some(n.id.as_str()));
         Self {
             title: n.title.as_str(),
             body: (!n.body.is_empty()).then_some(n.body.as_str()),
-            tag: (!n.id.is_empty()).then_some(n.id.as_str()),
-            silent: !n.sound,
+            tag,
+            silent: matches!(n.urgency, Urgency::Low) || !n.sound,
+            require_interaction: matches!(n.urgency, Urgency::TimeSensitive | Urgency::Critical),
         }
     }
 }
@@ -85,6 +92,9 @@ pub(crate) fn click_from_notification(n: &Notification) -> Click {
 struct TrackedEntry<H> {
     seq: u64,
     id: String,
+    group: Option<String>,
+    title: String,
+    tag: Option<String>,
     handle: H,
 }
 
@@ -143,7 +153,23 @@ impl<H> WebTracker<H> {
 
     /// Tracks `(seq, id, handle)`, returning any earlier handles with the same non-empty `id`
     /// under `replaced` and any oldest handles evicted over capacity under `evicted`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn insert(&mut self, seq: u64, id: String, handle: H) -> InsertOutcome<H> {
+        let tag = (!id.is_empty()).then(|| id.clone());
+        self.insert_with_meta(seq, id, None, String::new(), tag, handle)
+    }
+
+    /// Tracks a posted notification with its `group`, `title`, and browser `tag`, displacing any
+    /// earlier entry with the same non-empty `id` or `tag` (which the browser replaced in place).
+    pub(crate) fn insert_with_meta(
+        &mut self,
+        seq: u64,
+        id: String,
+        group: Option<String>,
+        title: String,
+        tag: Option<String>,
+        handle: H,
+    ) -> InsertOutcome<H> {
         if self.cap == 0 {
             return InsertOutcome {
                 replaced: Vec::new(),
@@ -151,19 +177,22 @@ impl<H> WebTracker<H> {
             };
         }
         let mut replaced = Vec::new();
-        if !id.is_empty() {
-            let mut i = 0;
-            while i < self.entries.len() {
-                if self.entries[i].id == id {
-                    if let Some(old) = self.entries.remove(i) {
-                        replaced.push(old.handle);
-                    }
-                } else {
-                    i += 1;
+        let mut i = 0;
+        while i < self.entries.len() {
+            let same_id = !id.is_empty() && self.entries[i].id == id;
+            let same_tag = tag
+                .as_deref()
+                .filter(|t| !t.is_empty())
+                .is_some_and(|t| self.entries[i].tag.as_deref() == Some(t));
+            if same_id || same_tag {
+                if let Some(old) = self.entries.remove(i) {
+                    replaced.push(old.handle);
                 }
+            } else {
+                i += 1;
             }
         }
-        self.entries.push_back(TrackedEntry { seq, id, handle });
+        self.entries.push_back(TrackedEntry { seq, id, group, title, tag, handle });
         let mut evicted = Vec::new();
         while self.entries.len() > self.cap {
             if let Some(old) = self.entries.pop_front() {
@@ -187,6 +216,34 @@ impl<H> WebTracker<H> {
             }
         }
         removed
+    }
+
+    /// Removes and returns all tracked handles whose `group` matches `group`.
+    pub(crate) fn remove_group(&mut self, group: &str) -> Vec<H> {
+        let mut removed = Vec::new();
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].group.as_deref() == Some(group) {
+                if let Some(entry) = self.entries.remove(i) {
+                    removed.push(entry.handle);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+
+    /// Lists currently tracked active browser notifications.
+    pub(crate) fn delivered(&self) -> Vec<DeliveredNotification> {
+        self.entries
+            .iter()
+            .map(|e| DeliveredNotification {
+                id: e.id.clone(),
+                group: e.group.clone(),
+                title: e.title.clone(),
+            })
+            .collect()
     }
 
     /// Removes and returns the handle for exact generation `seq`, if still tracked.
