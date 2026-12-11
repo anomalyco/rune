@@ -150,6 +150,8 @@ pub use rune_render::CLIP_WGSL;
 pub(crate) use rune_render::CONTINUOUS_K;
 #[doc(hidden)]
 pub use rune_render::DXBC_PINNED_KINDS;
+#[doc(hidden)]
+pub use rune_render::variant::{DXBC_PINNED, pinned_spec_wgsl_blake3};
 pub use rune_render::ELEMENT_SHADER_PRELUDE_WGSL;
 pub use rune_render::EffectBackdropHook;
 pub use rune_render::EffectHook;
@@ -193,6 +195,9 @@ pub use rune_render::pinned_wgsl_blake3;
 pub use rune_render::precompiled_misses;
 #[cfg(feature = "frame-profile")]
 pub(crate) use rune_render::report_pinned;
+#[cfg(target_os = "windows")]
+#[doc(hidden)]
+pub use rune_render::draw::compact_glyph::glyph_compact_abi_hash;
 #[cfg(target_os = "windows")]
 #[doc(hidden)]
 pub use rune_render::uber_shader_identity;

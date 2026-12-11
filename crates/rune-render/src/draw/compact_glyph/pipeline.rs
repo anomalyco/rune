@@ -80,7 +80,8 @@ pub(super) fn get_or_build_base_cancellable(
     let base = CompactGlyphBase {
         style_bgl,
         pipeline_layout,
-        module: None,
+        shaders: None,
+        shaders_precompiled: false,
     };
     if publish_cache && let Some(c) = &device_cache {
         c.put_compact_glyph_base(uber_key, base.clone());
@@ -117,48 +118,71 @@ pub(super) fn get_or_build_pipeline_cancellable(
     {
         return Some(pipeline);
     }
-    let mut created_module: Option<crate::dxbc::TrackedShader> = None;
-    let built = shader_check::checked_sync(device, || {
-        let module: &crate::dxbc::TrackedShader = match base.module.as_ref() {
-            Some(m) => m,
-            None => created_module.insert(crate::dxbc::TrackedShader::from_wgsl(
+    let make = |shaders: &crate::dxbc::Shaders| {
+        build_pipeline(device, &base.pipeline_layout, shaders, format)
+    };
+    let compile_wgsl = || {
+        shader_check::checked_sync(device, || {
+            let shaders = crate::dxbc::Shaders::from_wgsl(
                 device,
                 Some("compact glyph"),
                 uber_wgsl::glyph_compact(),
-            )),
+            );
+            let pipeline = make(&shaders);
+            (shaders, pipeline)
+        })
+        .ok()
+    };
+    let mut created_shaders: Option<(crate::dxbc::Shaders, bool)> = None;
+    let built = if let Some(shaders) = base.shaders.as_ref() {
+        #[cfg(target_os = "windows")]
+        let cached_try = if base.shaders_precompiled {
+            crate::dxbc::checked(device, "compact glyph", crate::dxbc::WGSL, || make(shaders))
+        } else {
+            shader_check::checked_sync(device, || make(shaders)).ok()
         };
-        let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = module.create_render_pipeline(
-            device,
-            &crate::dxbc::RenderPipelineSpec {
-                label: Some("compact glyph"),
-                layout: Some(&base.pipeline_layout),
-                vertex_entry: Some("vs_glyph_compact"),
-                vertex_buffers: &[Some(compact_glyph_vertex_layout())],
-                primitive: metallib::uber_primitive(),
-                fragment_entry: Some("fs_glyph_compact"),
-                fragment_constants: &[],
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(blend_state(Blend::SourceOver)),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                cache: pipeline_cache.as_deref(),
-            },
-        );
-        cache::note_pipeline_compiled(device);
-        pipeline
-    })
-    .ok()?;
+        #[cfg(not(target_os = "windows"))]
+        let cached_try = shader_check::checked_sync(device, || make(shaders)).ok();
+        if let Some(pipeline) = cached_try {
+            pipeline
+        } else if base.shaders_precompiled {
+            if is_cancelled() {
+                return None;
+            }
+            let (shaders, pipeline) = compile_wgsl()?;
+            created_shaders = Some((shaders, false));
+            pipeline
+        } else {
+            return None;
+        }
+    } else {
+        #[cfg(target_os = "windows")]
+        let precompiled = if matches!(uber_key, UberKey::Windfoil { precompiled: true }) {
+            crate::dxbc::glyph_compact(device, uber_wgsl::glyph_compact(), &make)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let precompiled: Option<(crate::dxbc::Shaders, wgpu::RenderPipeline)> = None;
+        if let Some((shaders, pipeline)) = precompiled {
+            created_shaders = Some((shaders, true));
+            pipeline
+        } else {
+            let (shaders, pipeline) = compile_wgsl()?;
+            created_shaders = Some((shaders, false));
+            pipeline
+        }
+    };
     if is_cancelled() {
         return None;
     }
-    if let Some(m) = created_module {
-        base.module = Some(m);
+    if let Some((shaders, precompiled)) = created_shaders {
+        base.shaders = Some(shaders);
+        base.shaders_precompiled = precompiled;
     }
     if publish_cache {
         if let Some(c) = &device_cache {
-            if base.module.is_some() {
+            if base.shaders.is_some() {
                 c.put_compact_glyph_base(uber_key, base.clone());
             }
             c.put_compact_glyph_pipeline(uber_key, format, built.clone());
@@ -166,6 +190,92 @@ pub(super) fn get_or_build_pipeline_cancellable(
         cache::flush_pipeline_cache_async(device);
     }
     Some(built)
+}
+
+fn build_pipeline(
+    device: &wgpu::Device,
+    pipeline_layout: &wgpu::PipelineLayout,
+    shaders: &crate::dxbc::Shaders,
+    format: wgpu::TextureFormat,
+) -> wgpu::RenderPipeline {
+    let pipeline_cache = cache::borrow_pipeline_cache(device);
+    let pipeline = shaders.create_render_pipeline(
+        device,
+        &crate::dxbc::RenderPipelineSpec {
+            label: Some("compact glyph"),
+            layout: Some(pipeline_layout),
+            vertex_entry: Some("vs_glyph_compact"),
+            vertex_buffers: &[Some(compact_glyph_vertex_layout())],
+            primitive: metallib::uber_primitive(),
+            fragment_entry: Some("fs_glyph_compact"),
+            fragment_constants: &[],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(blend_state(Blend::SourceOver)),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            cache: pipeline_cache.as_deref(),
+        },
+    );
+    cache::note_pipeline_compiled(device);
+    pipeline
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn new_base_for_test(
+    device: &wgpu::Device,
+    uber_bgl: &wgpu::BindGroupLayout,
+    shaders: crate::dxbc::Shaders,
+    shaders_precompiled: bool,
+) -> CompactGlyphBase {
+    let style_bgl = CompactGlyphGpu::style_bgl(device);
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("compact glyph test"),
+        bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
+        immediate_size: 0,
+    });
+    CompactGlyphBase {
+        style_bgl,
+        pipeline_layout,
+        shaders: Some(shaders),
+        shaders_precompiled,
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn build_pipeline_with_base_for_test(
+    device: &wgpu::Device,
+    uber_key: UberKey,
+    base: &mut CompactGlyphBase,
+    format: wgpu::TextureFormat,
+) -> Option<wgpu::RenderPipeline> {
+    get_or_build_pipeline_cancellable(device, uber_key, base, format, false, &|| false)
+}
+
+/// Compiles `glyph_compact.wgsl` directly from WGSL against `uber_bgl`, bypassing precompiled
+/// DXBC and `DevicePipelineCache`, so `regen_dxbc` and `pass_dxbc_is_fresh` capture wgpu's HLSL.
+pub(crate) fn compile_wgsl_now(
+    device: &wgpu::Device,
+    uber_bgl: &wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+) -> Option<wgpu::RenderPipeline> {
+    let style_bgl = CompactGlyphGpu::style_bgl(device);
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("compact glyph"),
+        bind_group_layouts: &[Some(uber_bgl), Some(&style_bgl)],
+        immediate_size: 0,
+    });
+    shader_check::checked_sync(device, || {
+        let shaders = crate::dxbc::Shaders::from_wgsl(
+            device,
+            Some("compact glyph"),
+            uber_wgsl::glyph_compact(),
+        );
+        build_pipeline(device, &pipeline_layout, &shaders, format)
+    })
+    .ok()
 }
 
 /// Publishes background-built compact-glyph base/pipelines into `DevicePipelineCache` strictly on
@@ -181,7 +291,12 @@ pub(super) fn publish_compact_glyph_build(
     if let Some(c) = cache::for_device(device) {
         let should_put_base = match c.get_compact_glyph_base(uber_key) {
             None => true,
-            Some(existing) => existing.module.is_none() && base.module.is_some(),
+            Some(existing) => {
+                (existing.shaders.is_none() && base.shaders.is_some())
+                    || (existing.shaders_precompiled
+                        && !base.shaders_precompiled
+                        && base.shaders.is_some())
+            }
         };
         if should_put_base {
             c.put_compact_glyph_base(uber_key, base.clone());

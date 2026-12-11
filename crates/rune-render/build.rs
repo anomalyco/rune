@@ -20,10 +20,16 @@ mod wgsl_minify;
 /// shader.wgsl's atlas glyph branch, which Windfoil puts the outline branch before.
 const GLYPH_BRANCH: &str = "        if i.uv.z > 0.0 || rotated {";
 const OUTLINE_BRANCH: &str = "        if i.radii.w > 0.0 {\n            cov = outline_glyph(i, screen);\n        } else if i.radii.x > 0.5 && !(i.uv.z > 0.0 || rotated) {\n            cov = lcd_mask(i, screen);\n        } else if i.uv.z > 0.0 || rotated {";
-/// Primitive kinds with dedicated precompiled DX12 fragments (`Rect`, `Shadow`, `Glyph`,
-/// `Triangle`); cross-checked against `rune_paint::Kind` and `variant::DXBC_PINNED` in
-/// `src/render/variant.rs`.
-const DXBC_PINNED_KINDS: [u8; 4] = [0, 1, 2, 6];
+/// Primitive fragments with dedicated precompiled DX12 bytecode in `variant::DXBC_PINNED` order:
+/// `(kind, classic_outline_free, filename_tag)`. Cross-checked against `rune_paint::Kind` and
+/// `variant::DXBC_PINNED` in `src/variant.rs` and `src/dxbc.rs`.
+const DXBC_PINNED_SPECS: [(u8, bool, &str); 5] = [
+    (0, false, "k0"),
+    (1, false, "k1"),
+    (2, false, "k2"),
+    (6, false, "k6"),
+    (2, true, "k2-atlas"),
+];
 
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
@@ -84,21 +90,21 @@ fn main() {
     // nothing is hashed at run time, and a fragment left from another shader, another wgpu or another vertex stage
     // isn't used.
     let pinned_off = parse_pinned_kind_decl(&shader_wgsl);
-    let pinned_wgsl: Vec<String> = DXBC_PINNED_KINDS
+    let pinned_wgsl: Vec<String> = DXBC_PINNED_SPECS
         .iter()
-        .map(|kind| {
+        .map(|&(kind, classic_src, _)| {
+            let base = if classic_src { &classic } else { &windfoil };
             assert!(
-                windfoil.matches(pinned_off.as_str()).count() == 1,
+                base.matches(pinned_off.as_str()).count() == 1,
                 "src/shaders/shader.wgsl must hold `{pinned_off}` exactly once"
             );
             blake3::hash(
-                windfoil
-                    .replacen(
-                        pinned_off.as_str(),
-                        &format!("const PINNED_KIND: f32 = {kind}.0;"),
-                        1,
-                    )
-                    .as_bytes(),
+                base.replacen(
+                    pinned_off.as_str(),
+                    &format!("const PINNED_KIND: f32 = {kind}.0;"),
+                    1,
+                )
+                .as_bytes(),
             )
             .to_hex()
             .to_string()
@@ -110,17 +116,21 @@ fn main() {
             .to_hex()
             .to_string()
     };
-    let mut pinned_fs = Vec::with_capacity(DXBC_PINNED_KINDS.len());
-    let mut pinned_bytes = Vec::with_capacity(DXBC_PINNED_KINDS.len());
-    for &kind in &DXBC_PINNED_KINDS {
-        let path = format!("shaders/dxbc/uber.fs-k{kind}.dxbc");
+    let mut pinned_fs = Vec::with_capacity(DXBC_PINNED_SPECS.len());
+    let mut pinned_bytes = Vec::with_capacity(DXBC_PINNED_SPECS.len());
+    for &(_, _, tag) in &DXBC_PINNED_SPECS {
+        let path = format!("shaders/dxbc/uber.fs-{tag}.dxbc");
         println!("cargo::rerun-if-changed={path}");
         match std::fs::read(&path) {
-            Ok(bytes) => {
+            Ok(bytes) if !bytes.is_empty() => {
                 pinned_fs.push(blake3::hash(&bytes).to_hex().to_string());
                 pinned_bytes.push(format!(
                     "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
                 ));
+            }
+            Ok(_) => {
+                pinned_fs.push(String::new());
+                pinned_bytes.push("b\"\"".to_owned());
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 pinned_fs.push(String::new());
@@ -129,6 +139,25 @@ fn main() {
             Err(e) => panic!("{path}: {e}"),
         }
     }
+    let opt_dxbc = |path: &str| {
+        println!("cargo::rerun-if-changed={path}");
+        match std::fs::read(path) {
+            Ok(bytes) if !bytes.is_empty() => (
+                blake3::hash(&bytes).to_hex().to_string(),
+                format!(
+                    "include_bytes!(concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/{path}\"))"
+                ),
+            ),
+            Ok(_) => (String::new(), "b\"\"".to_owned()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), "b\"\"".to_owned()),
+            Err(e) => panic!("{path}: {e}"),
+        }
+    };
+    let (glyph_compact_vs_hash, glyph_compact_vs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact.vs.dxbc");
+    let (glyph_compact_fs_hash, glyph_compact_fs_bytes) =
+        opt_dxbc("shaders/dxbc/glyph_compact.fs.dxbc");
+    let glyph_compact_wgsl_hash = blake3::hash(glyph_compact_wgsl.as_bytes()).to_hex();
     let pinned_vs = file("shaders/dxbc/uber.vs.dxbc");
     // What regen_dxbc recorded, in `DXBC_PINNED` order: a list's quoted entries, in place.
     let recorded_list = |name: &str| {
@@ -150,20 +179,20 @@ fn main() {
         recorded_list("UBER_DXBC_PINNED_FS_BLAKE3"),
     );
     let recorded_vs = recorded("src/uber/dxbc_pinned_hash.rs", "UBER_DXBC_PINNED_VS_BLAKE3");
-    let stale_kinds: Vec<u8> = DXBC_PINNED_KINDS
+    let stale_tags: Vec<&str> = DXBC_PINNED_SPECS
         .iter()
         .enumerate()
-        .filter_map(|(at, &kind)| {
+        .filter_map(|(at, &(_, _, tag))| {
             let stale = pinned_fs[at].is_empty()
                 || recorded_wgsl.get(at) != Some(&pinned_wgsl[at])
                 || recorded_fs.get(at) != Some(&pinned_fs[at])
                 || recorded_vs != pinned_vs;
-            stale.then_some(kind)
+            stale.then_some(tag)
         })
         .collect();
-    if !stale_kinds.is_empty() {
+    if !stale_tags.is_empty() {
         println!(
-            "cargo::warning=The precompiled DX12 fragments pinned to kinds {stale_kinds:?} (uber.fs-k*.dxbc) weren't compiled from this \
+            "cargo::warning=The precompiled DX12 fragments pinned to {stale_tags:?} (uber.fs-*.dxbc) weren't compiled from this \
             shader beside this uber.vs.dxbc, or aren't the files regen_dxbc wrote, so they aren't used: Windows scrolling draws on the slow \
             path (the general shader) until `cargo run -p rune --example regen_dxbc` is run on Windows"
         );
@@ -266,16 +295,26 @@ fn main() {
          /// BLAKE3 of the WGSL of each fragment pinned to a kind (render/variant.rs `pinned_wgsl`, `DXBC_PINNED` order).\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n\
-         /// BLAKE3 of the shipped `uber.fs-k0/k1/k2/k6.dxbc`, and of the `uber.vs.dxbc` they draw beside.\n\
+         /// BLAKE3 of the shipped `uber.fs-*.dxbc`, and of the `uber.vs.dxbc` they draw beside.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_FS_BLAKE3: [&str; {pinned_n}] = [{pinned_fs_lit}];\n\
          /// Embedded DXBC bytes for each pinned fragment (`DXBC_PINNED` order; empty slice if not yet generated).\n\
          #[cfg(target_os = \"windows\")]\n\
          pub(crate) const PINNED_FS_BYTES: [&[u8]; {pinned_n}] = [{pinned_bytes_lit}];\n\
+         /// Embedded DXBC bytes for `glyph_compact.wgsl` (`vs_glyph_compact`, `fs_glyph_compact`; empty slices if not yet generated).\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_DXBC_BYTES: [&[u8]; 2] = [{glyph_compact_vs_bytes}, {glyph_compact_fs_bytes}];\n\
+         /// BLAKE3 of raw `glyph_compact.wgsl` and of the shipped `glyph_compact.{{vs,fs}}.dxbc` stages.\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_WGSL_BLAKE3: &str = \"{glyph_compact_wgsl_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_VS_BLAKE3: &str = \"{glyph_compact_vs_hash}\";\n\
+         #[cfg(target_os = \"windows\")]\n\
+         pub(crate) const GLYPH_COMPACT_FS_BLAKE3: &str = \"{glyph_compact_fs_hash}\";\n\
          /// BLAKE3 of the shipped `uber.vs.dxbc`.\n\
          #[cfg_attr(not(target_os = \"windows\"), allow(dead_code))]\n\
          pub(crate) const PINNED_VS_BLAKE3: &str = \"{pinned_vs}\";\n",
-            pinned_n = DXBC_PINNED_KINDS.len(),
+            pinned_n = DXBC_PINNED_SPECS.len(),
             pinned_wgsl_lit = pinned_wgsl
                 .iter()
                 .map(|h| format!("\"{h}\""))

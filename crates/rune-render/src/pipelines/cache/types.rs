@@ -288,5 +288,6 @@ pub struct ElementShaderBase {
 pub struct CompactGlyphBase {
     pub style_bgl: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<dxbc::TrackedShader>,
+    pub shaders: Option<dxbc::Shaders>,
+    pub shaders_precompiled: bool,
 }

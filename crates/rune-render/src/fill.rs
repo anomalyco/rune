@@ -28,12 +28,21 @@ pub struct FillBindings<'a> {
 
 impl FillPass {
     pub fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
-        super::pipelines::fullscreen::fullscreen_pipeline(
-            device,
-            super::pipelines::fullscreen::FullscreenPipeline::shaders(
-                "atlas fill", layout, shader, wgpu::TextureFormat::R8Unorm,
-            ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
-        )
+        let make = |s: &dxbc::Shaders| {
+            super::pipelines::fullscreen::fullscreen_pipeline(
+                device,
+                super::pipelines::fullscreen::FullscreenPipeline::shaders(
+                    "atlas fill", layout, s, wgpu::TextureFormat::R8Unorm,
+                ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
+            )
+        };
+        // Prefer the Windfoil `Kind::Glyph`-pinned DXBC fragment (`uber.fs-k2.dxbc`) when fresh
+        // so atlas fill avoids monolithic `uber.fs` register pressure and PSO compile cost.
+        #[cfg(target_os = "windows")]
+        if let Some((_, pipeline)) = dxbc::uber_pinned_slot(device, variant::PINNED_SLOT_GLYPH, &make) {
+            return pipeline;
+        }
+        make(shader)
     }
 
     pub fn new(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders, bindings: FillBindings<'_>) -> FillPass {

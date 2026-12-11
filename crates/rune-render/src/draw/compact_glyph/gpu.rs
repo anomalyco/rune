@@ -112,16 +112,7 @@ impl CompactGlyphGpu {
     pub(super) fn style_bgl(device: &wgpu::Device) -> wgpu::BindGroupLayout {
         device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("compact glyph styles"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: true,
-                    min_binding_size: NonZeroU64::new(COMPACT_STYLE_BLOCK_BYTES),
-                },
-                count: None,
-            }],
+            entries: &super::compact_glyph_style_bind_entries(),
         })
     }
 

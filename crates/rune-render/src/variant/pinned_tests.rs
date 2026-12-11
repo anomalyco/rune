@@ -177,22 +177,31 @@ fn scatter_dxbc_slots_places_triangle_by_slot_not_raw_kind() {
         PINNED_SLOT_LAYER, PINNED_SLOT_RECT, PINNED_SLOT_SHADOW, PINNED_SLOT_TRIANGLE, PINNED_SLOTS,
     };
 
-    let full = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), Some("tri")]);
+    let full = super::scatter_dxbc_slots(vec![
+        Some("rect"),
+        Some("shadow"),
+        Some("glyph"),
+        Some("tri"),
+        Some("glyph_atlas"),
+    ]);
     assert_eq!(full.len(), PINNED_SLOTS);
     assert_eq!(full[PINNED_SLOT_RECT], Some("rect"));
     assert_eq!(full[PINNED_SLOT_SHADOW], Some("shadow"));
     assert_eq!(full[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(full[PINNED_SLOT_GLYPH_ATLAS], Some("glyph_atlas"));
     assert_eq!(full[PINNED_SLOT_TRIANGLE], Some("tri"));
     // Non-DX12 slots (including slot 6 = Layer != kind 6 = Triangle) remain `None`.
     assert_eq!(full[PINNED_SLOT_IMAGE], None);
     assert_eq!(full[PINNED_SLOT_IMAGE_FAST], None);
-    assert_eq!(full[PINNED_SLOT_GLYPH_ATLAS], None);
     assert_eq!(full[PINNED_SLOT_LAYER], None);
 
-    // Cold/stale triangle slot leaves slot 7 `None` while preserving core slots.
-    let stale_tri = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), None]);
-    assert_eq!(stale_tri[PINNED_SLOT_RECT], Some("rect"));
-    assert_eq!(stale_tri[PINNED_SLOT_TRIANGLE], None);
+    // Cold/stale triangle and outline-free glyph-atlas slots leave slots 7 and 5 `None` while
+    // preserving core slots.
+    let stale = super::scatter_dxbc_slots(vec![Some("rect"), Some("shadow"), Some("glyph"), None, None]);
+    assert_eq!(stale[PINNED_SLOT_RECT], Some("rect"));
+    assert_eq!(stale[PINNED_SLOT_GLYPH], Some("glyph"));
+    assert_eq!(stale[PINNED_SLOT_GLYPH_ATLAS], None);
+    assert_eq!(stale[PINNED_SLOT_TRIANGLE], None);
 }
 
 #[test]

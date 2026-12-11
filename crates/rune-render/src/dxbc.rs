@@ -35,18 +35,24 @@ pub const FRAGMENT: &[u8] = include_bytes!("../shaders/dxbc/uber.fs.dxbc");
 pub const VERTEX_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.vs-dual.dxbc");
 #[cfg(target_os = "windows")]
 pub const FRAGMENT_DUAL: &[u8] = include_bytes!("../shaders/dxbc/uber.fs-dual.dxbc");
-/// The fragment stage pinned to one kind each (render/variant.rs `pinned_wgsl`, `DXBC_PINNED`),
-/// beside the shared vertex stage: the frame pass's pipelines for rects, shadows, glyphs and triangles.
+/// The fragment stage pinned to one kind each (render/variant.rs `DXBC_PINNED`), beside the shared
+/// vertex stage: rects, shadows, Windfoil glyphs, triangles, and outline-free atlas glyphs.
 #[cfg(target_os = "windows")]
 pub const FRAGMENT_PINNED: [&[u8]; super::variant::DXBC_PINNED.len()] = super::uber_wgsl::PINNED_FS_BYTES;
-// `FRAGMENT_PINNED` is in `DXBC_PINNED`'s order and its files are named by kind: the two must agree.
+// `FRAGMENT_PINNED` is in `DXBC_PINNED`'s order and its files are named by tag: the two must agree.
 #[cfg(target_os = "windows")]
 const _: () = assert!(
     super::variant::DXBC_PINNED[0].kind == 0
+        && !super::variant::DXBC_PINNED[0].classic
         && super::variant::DXBC_PINNED[1].kind == 1
+        && !super::variant::DXBC_PINNED[1].classic
         && super::variant::DXBC_PINNED[2].kind == 2
-        && super::variant::DXBC_PINNED[3].kind == 6,
-    "render/variant.rs DXBC_PINNED changed: match build.rs DXBC_PINNED_KINDS and run regen_dxbc",
+        && !super::variant::DXBC_PINNED[2].classic
+        && super::variant::DXBC_PINNED[3].kind == 6
+        && !super::variant::DXBC_PINNED[3].classic
+        && super::variant::DXBC_PINNED[4].kind == 2
+        && super::variant::DXBC_PINNED[4].classic,
+    "render/variant.rs DXBC_PINNED changed: match build.rs DXBC_PINNED_SPECS and run regen_dxbc",
 );
 
 // The built-in passes besides the uber shader, compiled by regen_dxbc from their WGSL as wgpu
@@ -78,6 +84,10 @@ pub const LAYER_BLUR_FRAGMENTS: [&[u8]; 5] = [
     include_bytes!("../shaders/dxbc/layer_blur.fs3.dxbc"),
     include_bytes!("../shaders/dxbc/layer_blur.fs4.dxbc"),
 ];
+/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): `[vs_glyph_compact, fs_glyph_compact]`,
+/// empty slices until `regen_dxbc` generates `glyph_compact.vs.dxbc` / `glyph_compact.fs.dxbc`.
+#[cfg(target_os = "windows")]
+pub const GLYPH_COMPACT: [&[u8]; 2] = super::uber_wgsl::GLYPH_COMPACT_DXBC_BYTES;
 
 /// Callback returned by patched `wgpu-hal` Vulkan to release captured `NagaShader` IR.
 pub(crate) type IrReleaser = Box<dyn FnOnce() -> usize + Send + Sync>;
@@ -425,9 +435,9 @@ pub fn pinned_spec_index(slot: usize) -> Option<usize> {
 #[cfg(target_os = "windows")]
 pub fn uber_pinned_slot<T>(device: &wgpu::Device, slot: usize, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
     let at = pinned_spec_index(slot)?;
-    let kind = super::variant::DXBC_PINNED[at].kind;
+    let spec = super::variant::DXBC_PINNED[at];
     let fragment = Some(FRAGMENT_PINNED[at]).filter(|f| !f.is_empty())?;
-    load(device, (VERTEX, fragment), "pinned uber", || uber_fresh() && pinned_fresh(at, kind), "the general shader draws that kind", make_pipeline)
+    load(device, (VERTEX, fragment), "pinned uber", || uber_fresh() && pinned_fresh(at, spec), "the general shader draws that kind", make_pipeline)
 }
 
 /// Pure freshness predicate for pinned fragment slot `at`: requires a non-empty fragment hash,
@@ -489,22 +499,23 @@ fn emit_precompiled_fallback(message: &str) {
     );
 }
 
-/// [`PINNED_FRESH`] for the fragment at `at`; says once for each stale kind (build.rs warns too).
+/// [`PINNED_FRESH`] for the fragment at `at`; says once for each stale slot (build.rs warns too).
 #[cfg(target_os = "windows")]
-fn pinned_fresh(at: usize, kind: u32) -> bool {
+fn pinned_fresh(at: usize, spec: super::variant::DxbcPinnedSpec) -> bool {
     if !PINNED_FRESH[at] {
-        static STALE: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+        static STALE: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         let first = {
             let mut said = STALE.lock().unwrap_or_else(|e| e.into_inner());
-            if !said.contains(&kind) {
-                said.push(kind);
+            if !said.contains(&at) {
+                said.push(at);
                 true
             } else {
                 false
             }
         };
         if first {
-            let msg = format!("the precompiled DX12 fragment pinned to kind {kind} (uber.fs-k{kind}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+            let tag = spec.tag;
+            let msg = format!("the precompiled DX12 fragment pinned to {tag} (uber.fs-{tag}.dxbc) wasn't compiled from this shader beside this vertex stage, so the general shader draws that kind (scrolling on the slow path); rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
             eprintln!("rune: {msg}");
             emit_precompiled_fallback(&msg);
         }
@@ -620,6 +631,76 @@ pub fn layer_blur<T>(device: &wgpu::Device, wgsl: &str, make_pipelines: impl FnO
         (LAYER_BLUR_FRAGMENTS[3], "fs"), (LAYER_BLUR_FRAGMENTS[4], "fs")];
     load_modules(device, &blobs, "layer gaussian", || compiled_from(wgsl, LAYER_BLUR_DXBC_WGSL_BLAKE3, "layer gaussian"), WGSL, make_pipelines)
 }
+
+/// Whether the shipped `glyph_compact` DXBC matches compact-glyph's own pipeline ABI
+/// (Windfoil group 0 + dynamic 4 KiB style group 1 + 24 B `CompactGlyphInstance` vertex layout).
+#[cfg(target_os = "windows")]
+pub const GLYPH_COMPACT_ABI_MATCHES: bool =
+    super::draw::compact_glyph::glyph_compact_abi_hash() == GLYPH_COMPACT_DXBC_ABI_FNV64;
+
+/// Compile-time freshness of `glyph_compact.{vs,fs}.dxbc` against WGSL, stage hashes, and ABI.
+#[cfg(target_os = "windows")]
+pub const GLYPH_COMPACT_FRESH: bool = {
+    use super::uber_wgsl::same;
+    glyph_compact_ready(GLYPH_COMPACT[0], GLYPH_COMPACT[1], GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64)
+        && GLYPH_COMPACT_ABI_MATCHES
+        && same(super::uber_wgsl::GLYPH_COMPACT_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_WGSL_BLAKE3)
+        && same(super::uber_wgsl::GLYPH_COMPACT_VS_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3)
+        && same(super::uber_wgsl::GLYPH_COMPACT_FS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3)
+};
+
+/// Pure presence predicate for precompiled `glyph_compact.wgsl` DXBC blobs and recorded metadata.
+#[cfg(target_os = "windows")]
+pub const fn glyph_compact_ready(vs: &[u8], fs: &[u8], recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
+    !vs.is_empty() && !fs.is_empty() && !recorded_wgsl.is_empty() && !recorded_vs.is_empty() && !recorded_fs.is_empty() && recorded_abi != 0
+}
+
+/// Pure freshness predicate verifying non-empty blobs/metadata, compact ABI, WGSL, and both stage hashes.
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+pub fn glyph_compact_fresh_for(vs: &[u8], fs: &[u8], wgsl: &str, abi_now: u64, recorded_wgsl: &str, recorded_vs: &str, recorded_fs: &str, recorded_abi: u64) -> bool {
+    if !glyph_compact_ready(vs, fs, recorded_wgsl, recorded_vs, recorded_fs, recorded_abi) || abi_now != recorded_abi { return false; }
+    let lf: std::borrow::Cow<'_, str> = if wgsl.contains('\r') { wgsl.replace("\r\n", "\n").into() } else { wgsl.into() };
+    blake3::hash(lf.as_bytes()).to_hex().as_str() == recorded_wgsl
+        && blake3::hash(vs).to_hex().as_str() == recorded_vs
+        && blake3::hash(fs).to_hex().as_str() == recorded_fs
+}
+
+#[cfg(target_os = "windows")]
+fn stage_matches(blob: &[u8], recorded: &str, what: &str) -> bool {
+    let now = blake3::hash(blob).to_hex();
+    if now.as_str() == recorded { return true; }
+    let msg = format!("the precompiled DX12 {what} bytecode doesn't match its recorded hash (blake3 {recorded}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
+    eprintln!("rune: {msg}");
+    emit_precompiled_fallback(&msg);
+    false
+}
+
+/// The 24 B compact gray-glyph pass (`shaders/glyph_compact.wgsl`): from precompiled DXBC when
+/// present, matching both stage hashes, `wgsl`, and compact-glyph's own ABI, and accepted by the driver.
+#[cfg(target_os = "windows")]
+pub fn glyph_compact<T>(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&Shaders) -> T) -> Option<(Shaders, T)> {
+    let [vs, fs] = GLYPH_COMPACT;
+    if !glyph_compact_ready(vs, fs, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, GLYPH_COMPACT_DXBC_VS_BLAKE3, GLYPH_COMPACT_DXBC_FS_BLAKE3, GLYPH_COMPACT_DXBC_ABI_FNV64) {
+        return None;
+    }
+    let fresh = || {
+        if !GLYPH_COMPACT_ABI_MATCHES {
+            let msg = format!("the precompiled DX12 compact glyph shader was built for another pipeline layout (abi {GLYPH_COMPACT_DXBC_ABI_FNV64:#018x}, now {:#018x}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows", super::draw::compact_glyph::glyph_compact_abi_hash());
+            eprintln!("rune: {msg}");
+            emit_precompiled_fallback(&msg);
+            return false;
+        }
+        compiled_from(wgsl, GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "compact glyph")
+            && stage_matches(vs, GLYPH_COMPACT_DXBC_VS_BLAKE3, "compact glyph vertex")
+            && stage_matches(fs, GLYPH_COMPACT_DXBC_FS_BLAKE3, "compact glyph fragment")
+    };
+    load_modules(device, &[(vs, "vs_glyph_compact"), (fs, "fs_glyph_compact")], "compact glyph", fresh, WGSL, |m| {
+        let shaders = Shaders { vertex: TrackedShader::untracked(m[0].clone()), fragment: TrackedShader::untracked(m[1].clone()) };
+        let pipeline = make_pipeline(&shaders);
+        (shaders, pipeline)
+    })
+}
 /// Whether the uber bytecode matches this build's Windfoil WGSL and layout; says why once when not.
 #[cfg(target_os = "windows")]
 fn uber_fresh() -> bool {
@@ -664,6 +745,13 @@ pub fn enabled() -> bool {
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
 pub fn is_forced_off() -> bool {
     FORCE.with(std::cell::Cell::get) == Some(false)
+}
+
+/// Current thread-local override from [`with_dxbc_enabled`], propagated into `variant::beside`
+/// scoped worker threads on Windows so tests disabling DXBC never observe it enabled off-thread.
+#[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]
+pub(crate) fn forced_override() -> Option<bool> {
+    FORCE.with(std::cell::Cell::get)
 }
 
 #[cfg(all(any(test, feature = "test-hooks"), target_os = "windows"))]

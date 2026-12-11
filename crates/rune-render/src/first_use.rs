@@ -12,6 +12,13 @@ impl Renderer {
         BackdropBlur::new(device, &self.bind_layout, self.uber_key, self.layer_format()).ensure_composite(device, self.format);
     }
 
+    /// Makes and drops the 24 B compact gray-glyph pipeline from WGSL against this renderer's
+    /// group 0 bind layout, for `regen_dxbc`.
+    #[doc(hidden)]
+    pub fn make_compact_glyph(&self, device: &wgpu::Device) {
+        drop(super::draw::compact_glyph::pipeline::compile_wgsl_now(device, &self.bind_layout, self.format));
+    }
+
     /// Makes, times and drops what a first backdrop blur, layer blur, video frame and transparent
     /// window build, in milliseconds each.
     #[doc(hidden)]

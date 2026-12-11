@@ -263,3 +263,36 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
         check_webgl2_shader(label, source, constants).unwrap_or_else(|err| panic!("{err}"));
     }
 }
+
+#[test]
+fn outline_rgb_subpixel_translates_to_valid_webgl2_glsl_and_naga() {
+    // Structural guard: fused `outline_rgb` must not regress to calling `outline_coverage` 3x.
+    let rgb_start = uber_wgsl::OUTLINE
+        .find("fn outline_rgb(")
+        .expect("outline.wgsl defines outline_rgb");
+    let rgb_tail = &uber_wgsl::OUTLINE[rgb_start..];
+    let rgb_end = rgb_tail.find("\nfn ").unwrap_or(rgb_tail.len());
+    let rgb_body = &rgb_tail[..rgb_end];
+    assert!(
+        !rgb_body.contains("outline_coverage("),
+        "outline_rgb must stay fused in a single curve loop instead of calling outline_coverage",
+    );
+
+    // Activate `OUTLINE_SUBPIXEL = true` without `dual_source_blending` so Naga's GLSL ES 3.00
+    // WebGL2 backend validates and emits `outline_rgb`, `outline_roots2`, and `outline_integrate_x`.
+    let subpixel_live = uber_wgsl::windfoil().replacen(
+        super::instance::shader_consts::OUTLINE_SUBPIXEL_OFF_DECL,
+        "const OUTLINE_SUBPIXEL: bool = true;",
+        1,
+    );
+    check_webgl2_shader("windfoil_subpixel_outline_rgb", &subpixel_live, &[])
+        .unwrap_or_else(|err| panic!("{err}"));
+
+    // Also validate the full dual-source subpixel shader (`variant::dual_wgsl`) through Naga.
+    let dual = variant::dual_wgsl().expect("dual_wgsl");
+    let module = wgsl::parse_str(&dual)
+        .unwrap_or_else(|e| panic!("dual_wgsl parse failed:\n{}", e.emit_to_string(&dual)));
+    Validator::new(ValidationFlags::all(), Capabilities::all())
+        .validate(&module)
+        .unwrap_or_else(|e| panic!("dual_wgsl Naga validation failed: {e}"));
+}
