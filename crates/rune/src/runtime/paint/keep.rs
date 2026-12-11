@@ -373,17 +373,17 @@ impl RuntimeCore {
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
         // Reserve quantized 1.125× headroom across twin buffers (never stale peak capacity).
-        swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true);
-        swap_twin(&mut self.hit.hits, &mut k.hits, false);
-        swap_twin(&mut self.hit.wheel_hits, &mut k.wheel, false);
-        swap_twin(&mut self.hit.overlay_hits, &mut k.overlay, false);
-        swap_twin(&mut self.hit.help_hits, &mut k.help, false);
-        swap_twin(&mut self.hit.drop_hits, &mut k.drop, false);
-        swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true);
-        swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true);
-        swap_twin(&mut k.pages, &mut k.prev_pages, true);
-        swap_twin(&mut k.images, &mut k.prev_images, true);
-        swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true);
+        swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true, 64);
+        swap_twin(&mut self.hit.hits, &mut k.hits, false, 64);
+        swap_twin(&mut self.hit.wheel_hits, &mut k.wheel, false, 32);
+        swap_twin(&mut self.hit.overlay_hits, &mut k.overlay, false, 32);
+        swap_twin(&mut self.hit.help_hits, &mut k.help, false, 32);
+        swap_twin(&mut self.hit.drop_hits, &mut k.drop, false, 32);
+        swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
+        swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
+        swap_twin(&mut k.pages, &mut k.prev_pages, true, 64);
+        swap_twin(&mut k.images, &mut k.prev_images, true, 64);
+        swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true, 16);
         let n_nodes = self.tree.nodes.len();
         k.recs.clear();
         reserve_twin_headroom(&mut k.recs, n_nodes, 64);
@@ -675,10 +675,10 @@ pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(
 /// Swaps `now` and `was`, optionally clears `now`, and reserves quantized `1.125×` headroom for
 /// `was`'s live length (never copying stale peak `was.capacity()`, and avoiding 2× `RawVec`
 /// doubling on `+1` streamed growth).
-fn swap_twin<T>(now: &mut Vec<T>, was: &mut Vec<T>, clear: bool) {
+fn swap_twin<T>(now: &mut Vec<T>, was: &mut Vec<T>, clear: bool, floor: usize) {
     std::mem::swap(now, was);
     if clear { now.clear(); }
-    reserve_twin_headroom(now, was.len(), 64);
+    reserve_twin_headroom(now, was.len(), floor);
 }
 
 #[cfg(test)]

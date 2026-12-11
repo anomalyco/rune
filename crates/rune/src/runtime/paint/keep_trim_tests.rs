@@ -143,7 +143,7 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     let mut cur: Vec<u32> = Vec::with_capacity(16_384);
     cur.resize(500, 1);
     let mut prev: Vec<u32> = Vec::with_capacity(64);
-    swap_twin(&mut cur, &mut prev, true);
+    swap_twin(&mut cur, &mut prev, true, 64);
     assert_eq!(prev.len(), 500);
     assert_eq!(cur.len(), 0);
     assert!(

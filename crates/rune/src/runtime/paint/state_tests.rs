@@ -537,7 +537,7 @@ fn u32_paint_order_scratch_uses_four_byte_indices() {
 fn smooth_scroll_100_steps_keeps_inh_clips_bounded() {
     use crate::{Color, ScrollSpec, row};
 
-    const DT: f32 = 1.0 / 600.0;
+    const DT: f64 = 1.0 / 600.0;
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let sidebar = col()
             .key("sidebar")

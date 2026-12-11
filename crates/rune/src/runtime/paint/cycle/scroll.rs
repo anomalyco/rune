@@ -440,7 +440,9 @@ impl RuntimeCore {
             if (has_inner_or_layer
                 && (self.paint.inh_clips.len().saturating_add(end - v) >= inh::CLIP_OVERFLOW as usize
                     || self.paint.inh_scratch[v + 1..end].iter().any(|h| h.clip_id == inh::CLIP_OVERFLOW)))
-                || (self.tree.has_sticky && self.scroll.sticky_frame.has_overflow())
+                || (self.tree.has_sticky
+                    && (self.scroll.sticky_frame.has_overflow()
+                        || self.scroll.sticky_frame.frames_len().saturating_add(end - v) >= u16::MAX as usize))
             {
                 continue;
             }
