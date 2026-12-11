@@ -605,6 +605,11 @@ impl RuntimeCore {
             let cx = rect[0] + rect[2] * 0.5;
             rec.push(PaintCommand::PushTransform([-1.0, 0.0, 0.0, 1.0, 2.0 * cx, 0.0]));
         }
+        // `PushTransform(MirrorX)` wraps the icon outside its local rotation: since
+        // `MirrorX * R(-turn) == R(turn) * MirrorX`, negate `rotation` when mirrored so
+        // snapshot consumers match GPU `paint_leaf_icon` (which mirrors first via
+        // `Facing::Mirrored` and rotates second by `turn`).
+        let rotation = if mirror && rotation != 0.0 { -rotation } else { rotation };
         rec.push(PaintCommand::Icon {
             element_index: Some(i),
             rect,

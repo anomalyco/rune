@@ -260,6 +260,8 @@ impl RuntimeCore {
                     press: 0.0,
                     parent: Some(i),
                     caret: None,
+                    preedit_range: None,
+                    single_line_scroll: 0.0,
                     selected: None,
                     level: None,
                     expanded: None,

@@ -266,19 +266,17 @@ impl RuntimeCore {
             // read apart, as Chromium draws them (`CompositionMarkerPainter`).
             if e.preedit().is_some() {
                 let pa = e.display_preedit_start();
+                let is_custom = matches!(flow, crate::text::TextFlow::Custom(_));
                 for clause in e.preedit_clauses() {
                     let (a, b, thick) = (pa + clause.range().start, pa + clause.range().end, if clause.is_target() { 2.0 } else { 1.0 });
                     for (bb, _) in flow.range_boxes(a, b, false) {
                         let (x0, x1) = (origin[0] + bb.x0 as f32 * tk, origin[0] + bb.x1 as f32 * tk);
-                        let inset = if x1 - x0 > 4.0 * s { s } else { 0.0 };
+                        let inset = if !is_custom && x1 - x0 > 4.0 * s { s } else { 0.0 };
                         let h = thick * s;
-                        self.instances.push(rect_inst(
-                            [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, x1 - x0 - 2.0 * inset, h],
-                            premul(color, o, srgb),
-                            0.0,
-                            clip,
-                            fade,
-                        ));
+                        let rect = [x0 + inset, origin[1] + bb.y1 as f32 * tk - h, (x1 - x0 - 2.0 * inset).max(0.0), h];
+                        if rect[2] > 0.0 {
+                            self.instances.push(rect_inst(rect, premul(color, o, srgb), 0.0, clip, fade));
+                        }
                     }
                 }
             }

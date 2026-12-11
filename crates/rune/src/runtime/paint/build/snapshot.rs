@@ -17,6 +17,8 @@ mod metadata_tests;
 #[cfg(test)]
 mod provenance_tests;
 #[cfg(test)]
+mod rtl_ime_trailing_tests;
+#[cfg(test)]
 mod tests;
 
 use super::*;
