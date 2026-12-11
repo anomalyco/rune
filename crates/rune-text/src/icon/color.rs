@@ -275,8 +275,9 @@ impl TextSystem {
 
     /// The colour image of `icon` at `px` device pixels square when its body names its own
     /// colours, its `currentColor` parts in `color`; None for a monochrome icon, which draws
-    /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature every icon draws
-    /// monochrome.
+    /// from the alpha atlas ([`Self::icon_quad`]). Without Rune's `svg` feature native builds
+    /// draw every icon monochrome, while browser `wasm32` rasterizes restricted colour icons
+    /// synchronously via Canvas 2D.
     ///
     /// With `one` (`El::icon_one_color`) the image is the icon's silhouette in `color`: its own
     /// colours drawn as their coverage only, as an SVG mask filled with `currentColor` draws it.
@@ -423,7 +424,20 @@ fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, str
     Some(pixels)
 }
 
-#[cfg(not(feature = "svg"))]
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(feature = "svg")))]
+fn rasterize(icon: IconData<'_>, px: u32, current: &str, one: Option<Color>, stroke_scale: f32) -> Option<Pixels> {
+    let mut rgba = super::color_canvas::rasterize_web(icon, px, current, stroke_scale)?;
+    // One colour: the drawing's coverage in it; its alpha comes from the instance.
+    if let Some(c) = one {
+        let rgb = [c.r, c.g, c.b].map(|v| (rune_core::color::srgb_encode(v) * 255.0).round() as u8);
+        rgba.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&rgb));
+    }
+    let pixels = Pixels::new();
+    pixels.set(px, px, rgba);
+    Some(pixels)
+}
+
+#[cfg(all(not(feature = "svg"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
 fn rasterize(_: IconData<'_>, _: u32, _: &str, _: Option<Color>, _: f32) -> Option<Pixels> {
     None
 }

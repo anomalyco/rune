@@ -1,0 +1,1 @@
+- Added browser-native SVG/SVGZ image decoding (`<img>` + Canvas 2D with pure-Rust header probing) in `rune-image` and synchronous Canvas 2D (`Path2D`) colour SVG icon rasterization in `rune-text` when built for browser `wasm32` (`wasm32-unknown-unknown`) without the `svg` (`resvg`) feature.
