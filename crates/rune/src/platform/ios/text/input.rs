@@ -247,7 +247,7 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                 };
                 if let Some(responder) = responder {
                     let became: Bool = unsafe { msg_send![&*responder, becomeFirstResponder] };
-                    drop(became);
+                    _ = became;
                 }
             }
             SessionEffect::DismissResponder { id } => {
@@ -264,7 +264,7 @@ pub(in crate::platform::ios) unsafe fn apply_effects(
                     let was_first: Bool = unsafe { msg_send![&*responder, isFirstResponder] };
                     if was_first.as_bool() {
                         let resigned: Bool = unsafe { msg_send![&*responder, resignFirstResponder] };
-                        drop(resigned);
+                        _ = resigned;
                         if allow_reclaim_view_responder {
                             let window: *mut AnyObject = unsafe { msg_send![view, window] };
                             if !window.is_null() {

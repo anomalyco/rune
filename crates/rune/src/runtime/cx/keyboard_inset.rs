@@ -369,7 +369,7 @@ impl KeyboardInsetTracker {
             } else {
                 DEFAULT_KEYBOARD_ANIM_SECS * frac
             };
-            drop(self.animate_to(0.0, dur, KeyboardCurve::IosKeyboard, reduced_motion));
+            _ = self.animate_to(0.0, dur, KeyboardCurve::IosKeyboard, reduced_motion);
             InteractiveEndOutcome::Dismissed
         } else {
             let remaining = (drag.base_inset - drag.current_inset).max(0.0);
@@ -383,7 +383,7 @@ impl KeyboardInsetTracker {
             } else {
                 DEFAULT_KEYBOARD_ANIM_SECS * frac
             };
-            drop(self.animate_to(drag.base_inset, dur, KeyboardCurve::IosKeyboard, reduced_motion));
+            _ = self.animate_to(drag.base_inset, dur, KeyboardCurve::IosKeyboard, reduced_motion);
             InteractiveEndOutcome::Restored
         }
     }
@@ -530,7 +530,7 @@ impl RuntimeCore {
             KeyboardDismissMode::OnDrag => self.trigger_keyboard_dismiss_on_drag(),
             KeyboardDismissMode::Interactive => {
                 if !horizontal {
-                    drop(self.host.keyboard_inset.begin_interactive(origin.1, down_time));
+                    _ = self.host.keyboard_inset.begin_interactive(origin.1, down_time);
                 }
             }
         }
