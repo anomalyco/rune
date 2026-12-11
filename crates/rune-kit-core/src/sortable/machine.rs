@@ -203,6 +203,9 @@ impl SortableState {
                 let Some([left, right]) = bounds else {
                     return false;
                 };
+                if !left.is_finite() || !right.is_finite() || right <= left {
+                    return true;
+                }
                 pointer_x < left - margin || pointer_x > right + margin
             }
         }

@@ -74,6 +74,7 @@ impl SortableLayout {
     /// Combines measured group/item horizontal bounds with [`Self::viewport_rect`] (intersecting
     /// them when both are present) so container-bounds horizontal cancel checks work accurately
     /// for standalone lists, narrow lists inside wider viewports, and horizontally scrolled lists.
+    /// Returns an empty/disjoint span (`right <= left`) when both are present without overlapping.
     pub fn horizontal_bounds(&self) -> Option<[f32; 2]> {
         let mut min_x = f32::INFINITY;
         let mut max_x = f32::NEG_INFINITY;
@@ -111,7 +112,9 @@ pub(crate) fn intersect_x_bounds(list_x: Option<[f32; 2]>, viewport_x: Option<[f
         (Some([l0, l1]), Some([v0, v1])) => {
             let left = l0.max(v0);
             let right = l1.min(v1);
-            if left < right { Some([left, right]) } else { Some([v0, v1]) }
+            // When list and viewport do not overlap horizontally (`right <= left`), preserve the
+            // empty/disjoint span rather than falling back to the full viewport or `None`.
+            Some([left, right])
         }
         (Some(l), None) => Some(l),
         (None, Some(v)) => Some(v),

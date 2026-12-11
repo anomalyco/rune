@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use rune::{El, Live, ScrollPos};
+use rune::{El, LayoutHandler, Live, ScrollPos};
 
 use super::ghost::{GhostOptions, PendingGhost, clamp_ghost_window_pos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
@@ -59,6 +59,7 @@ pub(crate) struct SortableMeasure {
     ghost_locked_x: Cell<Option<f32>>,
     ghost_fallback_size: Cell<[f32; 2]>,
     ghost_last_clamped_size: Cell<[f32; 2]>,
+    ghost_last_clamp_bounds: Cell<Option<[f32; 4]>>,
     ghost_options: Cell<GhostOptions>,
     ghost_is_custom: Cell<bool>,
     detached_ghost: RefCell<Option<PendingGhost>>,
@@ -129,6 +130,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         ghost_locked_x: Cell::new(None),
         ghost_fallback_size: Cell::new([0.0; 2]),
         ghost_last_clamped_size: Cell::new([0.0; 2]),
+        ghost_last_clamp_bounds: Cell::new(None),
         ghost_options: Cell::new(GhostOptions::default()),
         ghost_is_custom: Cell::new(false),
         detached_ghost: RefCell::new(None),
@@ -178,10 +180,17 @@ pub fn watch_ghost_host(host: El, list_key: &str) -> El {
 pub(crate) fn watch_scroll_inner(scroll: El, m: &Rc<SortableMeasure>) -> El {
     m.has_viewport.set(true);
     let rect = m.viewport_rect.clone();
-    let shared = m.clone();
-    scroll.drawn_rect_into(&rect).chain_scroll_offset(move |at| {
-        shared.on_scroll_offset(at);
-    })
+    let scroll_shared = m.clone();
+    let layout_shared = m.clone();
+    scroll
+        .drawn_rect_into(&rect)
+        .chain_scroll_offset(move |at| {
+            scroll_shared.on_scroll_offset(at);
+        })
+        .chain_on_drawn_layout_handler(LayoutHandler::any(move |_, tx| {
+            layout_shared.refresh_clamped_ghost_if_resized();
+            tx.live_only();
+        }))
 }
 
 impl SortableMeasure {
@@ -312,8 +321,10 @@ impl SortableMeasure {
         let ghost_size = if opts.clamp_to_viewport {
             let size = self.current_ghost_size();
             self.ghost_last_clamped_size.set(size);
+            self.ghost_last_clamp_bounds.set(clamp_bounds);
             size
         } else {
+            self.ghost_last_clamp_bounds.set(None);
             [0.0, 0.0]
         };
         let [gx, gy] = clamp_ghost_window_pos(raw, locked_x, clamp_bounds, ghost_size, opts);
@@ -321,8 +332,10 @@ impl SortableMeasure {
         self.ghost_offset.set([gx - host[0] + adj_x, gy - host[1] + adj_y]);
     }
 
-    /// Recomputes [`Self::ghost_offset`] if viewport clamping is active and the rendered ghost
-    /// dimensions changed since the previous clamp (such as after a custom ghost's first paint).
+    /// Recomputes [`Self::ghost_offset`] if viewport clamping is active and either the rendered
+    /// ghost dimensions or the active clamp bounds rect (`viewport_rect` / `list_rect`) changed
+    /// since the previous clamp (such as after a custom ghost's first paint, or when the viewport
+    /// shrinks or moves under a stationary pointer during drag).
     pub(crate) fn refresh_clamped_ghost_if_resized(&self) {
         if !self.ghost_options.get().clamp_to_viewport {
             return;
@@ -330,9 +343,22 @@ impl SortableMeasure {
         let Some(raw) = self.ghost_raw_pos.get() else {
             return;
         };
-        let cur = self.current_ghost_size();
-        let prev = self.ghost_last_clamped_size.get();
-        if (cur[0] - prev[0]).abs() > 0.5 || (cur[1] - prev[1]).abs() > 0.5 {
+        let cur_size = self.current_ghost_size();
+        let prev_size = self.ghost_last_clamped_size.get();
+        let size_changed = (cur_size[0] - prev_size[0]).abs() > 0.5 || (cur_size[1] - prev_size[1]).abs() > 0.5;
+        let cur_bounds = self.clamp_bounds_rect();
+        let prev_bounds = self.ghost_last_clamp_bounds.get();
+        let bounds_changed = match (cur_bounds, prev_bounds) {
+            (Some(a), Some(b)) => {
+                (a[0] - b[0]).abs() > 1e-3
+                    || (a[1] - b[1]).abs() > 1e-3
+                    || (a[2] - b[2]).abs() > 1e-3
+                    || (a[3] - b[3]).abs() > 1e-3
+            }
+            (None, None) => false,
+            _ => true,
+        };
+        if size_changed || bounds_changed {
             let (adj_x, adj_y) = self.scroll_compensation();
             self.apply_ghost_offset(raw, self.ghost_locked_x.get(), adj_x, adj_y);
         }
@@ -408,6 +434,7 @@ impl SortableMeasure {
         self.ghost_rect.set([0.0; 4]);
         self.ghost_fallback_size.set([0.0; 2]);
         self.ghost_last_clamped_size.set([0.0; 2]);
+        self.ghost_last_clamp_bounds.set(None);
         self.ghost_is_custom.set(false);
     }
 

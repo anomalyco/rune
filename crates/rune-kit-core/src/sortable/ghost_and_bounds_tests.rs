@@ -722,3 +722,52 @@ fn runtime_right_edge_handle_with_cancel_outside_bounds_x_allows_full_width_and_
     settle(&mut rt);
     assert_eq!(rt.state.items, ["b", "c", "a"], "release past right container margin must cancel");
 }
+
+#[test]
+fn disjoint_list_and_viewport_horizontal_bounds_cancels_cleanly() {
+    let mut right_disjoint = flat_layout_at(300.0, 200.0);
+    right_disjoint.viewport_rect = Some([0.0, 0.0, 200.0, 120.0]);
+    right_disjoint.max_scroll = 200.0;
+    assert_eq!(right_disjoint.horizontal_bounds(), Some([300.0, 200.0]));
+
+    let mut left_disjoint = flat_layout_at(-250.0, 200.0);
+    left_disjoint.viewport_rect = Some([0.0, 0.0, 200.0, 120.0]);
+    assert_eq!(left_disjoint.horizontal_bounds(), Some([0.0, -50.0]));
+
+    let mut touching = flat_layout_at(200.0, 200.0);
+    touching.viewport_rect = Some([0.0, 0.0, 200.0, 120.0]);
+    assert_eq!(touching.horizontal_bounds(), Some([200.0, 200.0]));
+
+    let mut overlapping = flat_layout_at(10.0, 200.0);
+    overlapping.viewport_rect = Some([10.0, 0.0, 200.0, 120.0]);
+    let mut st = SortableState::new()
+        .auto_scroll(AutoScrollConfig::new().edge_zone(30.0))
+        .cancel_outside_bounds_x(50.0);
+    st.step(
+        SortableEvent::PointerDown {
+            item_id: "a".into(),
+            item_label: "Alpha".into(),
+            group: None,
+            index: 0,
+            point: [40.0, 18.0],
+            grab_offset: [30.0, 18.0],
+        },
+        &overlapping,
+    );
+    st.step(SortableEvent::PointerMove { point: [40.0, 70.0], dt_secs: 0.0, repeat: false }, &overlapping);
+    assert!(st.target().is_some());
+
+    // Once list and viewport no longer overlap horizontally, even a pointer inside the viewport
+    // or at a touching edge cancels target and auto-scroll rather than inheriting viewport bounds.
+    let fx: Vec<_> = st
+        .step(SortableEvent::PointerMove { point: [100.0, 115.0], dt_secs: 0.016, repeat: false }, &right_disjoint)
+        .into_iter()
+        .collect();
+    assert_eq!(st.target(), None);
+    assert!(fx.is_empty(), "auto-scroll must stop when list and viewport are horizontally disjoint");
+    st.step(SortableEvent::PointerMove { point: [200.0, 70.0], dt_secs: 0.0, repeat: false }, &touching);
+    assert_eq!(st.target(), None, "touching zero-width overlap must also cancel cleanly");
+    let up_fx: Vec<_> = st.step(SortableEvent::PointerUp { cancelled: false }, &right_disjoint).into_iter().collect();
+    assert!(up_fx.is_empty());
+    assert_eq!(st.phase(), &SortablePhase::Idle);
+}

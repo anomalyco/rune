@@ -428,3 +428,76 @@ fn idle_wheel_scroll_without_active_drag_causes_zero_view_rebuilds_and_wakes() {
     assert_eq!(rt.wake_deadline(), None, "post-drag idle wheel scroll must leave no pending wake");
     assert!(!rt.frame(1.0 / 60.0), "list must rest after post-drag idle wheel scroll");
 }
+
+#[test]
+fn runtime_viewport_shrink_and_move_reclamps_ghost_under_stationary_pointer() {
+    struct ResizeClampApp {
+        items: Vec<String>,
+        sortable: SortableState,
+        vp_x: f32,
+        vp_y: f32,
+        vp_w: f32,
+    }
+    fn view(s: &ResizeClampApp, _: &mut Cx<ResizeClampApp>) -> El {
+        let k = Kit::neutral(true);
+        let list = SortableList::new("rc")
+            .items(s.items.iter().map(|id| SortableItem::new(id, id, el().w_full().h(32.0).child(text(id)))))
+            .gap(4.0)
+            .scrollable(true)
+            .drag_presentation(SortableDragPresentation::ghost())
+            .ghost_clamp_to_viewport(true)
+            .state(&s.sortable, |s: &mut ResizeClampApp| &mut s.sortable)
+            .build(&k);
+        el().w_full().h_full().child(el().pin(Some(s.vp_x), Some(s.vp_y), None, Some(10.0)).w(s.vp_w).child(list))
+    }
+
+    let app = ResizeClampApp {
+        items: (0..8).map(|i| format!("r{i}")).collect(),
+        sortable: SortableState::new().auto_scroll(AutoScrollConfig::disabled()),
+        vp_x: 40.0,
+        vp_y: 30.0,
+        vp_w: 180.0,
+    };
+    let mut rt = Runtime::new(app, view, (400.0, 180.0), Env::new(true, 1.0));
+    settle(&mut rt);
+
+    // Drag past bottom-right of [40, 30, 180, 140]: ghost clamps to bottom 170.
+    let r0 = rect_of(&rt, &item_key("rc", "r0"));
+    rt.pointer_move(r0[0] + 20.0, r0[1] + 10.0);
+    rt.pointer_down(r0[0] + 20.0, r0[1] + 10.0);
+    rt.pointer_move(320.0, 260.0);
+    settle(&mut rt);
+    let g0 = find_el(&rt, &drag_ghost_key("rc")).expect("ghost mounted");
+    assert!(g0.rect[1] + g0.rect[3] <= 170.5 && g0.rect[1] >= 137.0, "initial bottom clamp: {:?}", g0.rect);
+
+    // 1. Shrink window height (viewport [40, 30, 180, 140] -> [40, 30, 180, 90]) without moving pointer.
+    rt.set_viewport((400.0, 130.0), 1.0);
+    settle(&mut rt);
+    let g1 = find_el(&rt, &drag_ghost_key("rc")).expect("ghost remains mounted after viewport shrink");
+    assert!(
+        g1.rect[1] >= 29.5 && g1.rect[1] + g1.rect[3] <= 120.5 && g1.rect[1] >= 87.0,
+        "viewport shrink must re-clamp ghost to new bottom 120: {:?}",
+        g1.rect
+    );
+
+    // 2. Move viewport origin and resize width/height -> [90, 60, 120, 90] under stationary pointer.
+    rt.update(|s, tx| {
+        s.vp_x = 90.0;
+        s.vp_y = 60.0;
+        s.vp_w = 120.0;
+        tx.instant();
+    });
+    rt.set_viewport((400.0, 160.0), 1.0);
+    settle(&mut rt);
+    let g2 = find_el(&rt, &drag_ghost_key("rc")).expect("ghost remains mounted after viewport move");
+    assert!(
+        (g2.rect[0] - 90.0).abs() < 0.5
+            && g2.rect[1] >= 117.0
+            && g2.rect[1] + g2.rect[3] <= 150.5,
+        "moved viewport [90, 60, 120, 90] must re-clamp ghost to left 90 / bottom 150: {:?}",
+        g2.rect
+    );
+
+    rt.pointer_up(320.0, 260.0);
+    settle(&mut rt);
+}
