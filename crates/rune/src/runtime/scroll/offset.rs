@@ -177,7 +177,8 @@ impl RuntimeCore {
                 self.interrupt_scroll_coast(Some((id, false)));
             }
             let (view_w, view_h) = (f64::from(self.tree.nodes[i].local.w), f64::from(self.tree.nodes[i].local.h));
-            let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get(&id).map(|st| {
+            let Some((base_x, max_x, base_y, max_y)) = self.scroll.scrolls.get_mut(&id).map(|st| {
+                if r.relative && r.y.is_some_and(f64::is_finite) && axes.y() { st.fold_slack(); }
                 let bx = match st.x.motion {
                     XMotion::Glide { aim, .. } => clamp_axis_offset(aim, st.x.max),
                     _ => jumps.iter().rev().find(|&&(jid, h, ..)| jid == id && h)
@@ -191,24 +192,24 @@ impl RuntimeCore {
                 (bx, st.x.max, by, st.max)
             }) else { continue };
             let snap_x = r.x.filter(|_| axes.x()).and_then(|x| {
-                let raw = if r.relative {
+                if r.relative {
                     let next = base_x + x;
                     if !next.is_finite() { return None; }
-                    clamp_axis_offset(next, max_x)
+                    let raw = clamp_axis_offset(next, max_x);
+                    Some(self.snap_step_target(i, true, base_x, raw, max_x, (raw - base_x).signum(), raw != base_x))
                 } else {
-                    x.max(0.0)
-                };
-                Some(self.snap_offset_target(i, true, raw, max_x))
+                    Some(self.snap_offset_target(i, true, x.max(0.0), max_x))
+                }
             });
             let snap_y = r.y.filter(|_| axes.y()).and_then(|y| {
-                let raw = if r.relative {
+                if r.relative {
                     let next = base_y + y;
                     if !next.is_finite() { return None; }
-                    clamp_axis_offset(next, max_y)
+                    let raw = clamp_axis_offset(next, max_y);
+                    Some(self.snap_step_target(i, false, base_y, raw, max_y, (raw - base_y).signum(), raw != base_y))
                 } else {
-                    y.max(0.0)
-                };
-                Some(self.snap_offset_target(i, false, raw, max_y))
+                    Some(self.snap_offset_target(i, false, y.max(0.0), max_y))
+                }
             });
             let Some(st) = self.scroll.scrolls.get_mut(&id) else { continue };
             let glide = r.glide.filter(|_| animate);

@@ -761,3 +761,7 @@ fn edit(
 #[cfg(test)]
 #[path = "scroll_actions_tests.rs"]
 mod scroll_tests;
+
+#[cfg(test)]
+#[path = "scroll_actions_snap_tests.rs"]
+mod scroll_snap_tests;
