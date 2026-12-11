@@ -8,22 +8,67 @@ use crate::android_format;
 use crate::{Notification, NotificationImage};
 
 fn decode_bitmap<'a>(env: Env<'a>, img: &NotificationImage) -> Option<LocalRef<'a>> {
-    let (_, bytes) = crate::image::read_validated_bytes(img)?;
+    let (fmt, bytes) = crate::image::read_validated_bytes(img)?;
+    // Reject compressed decompression bombs in Rust before allocating JNI memory or touching
+    // `BitmapFactory`.
+    crate::image::validate_encoded_dimensions(fmt, &bytes)?;
     let len = jint::try_from(bytes.len()).ok()?;
     let arr = env.new_byte_array(&bytes)?;
     let bf_cls = env.find_class(c"android/graphics/BitmapFactory")?;
-    let decode = env.get_static_method_id(
+    let opts_cls = env.find_class(c"android/graphics/BitmapFactory$Options")?;
+    let opts_ctor = env.get_method_id(&opts_cls, c"<init>", c"()V")?;
+    // SAFETY: `opts_ctor` is the zero-arg constructor of `BitmapFactory.Options`.
+    let opts = unsafe { env.new_object(&opts_cls, opts_ctor, &[]) }?;
+    let in_just_bounds = env.get_field_id(&opts_cls, c"inJustDecodeBounds", c"Z")?;
+    let out_width_field = env.get_field_id(&opts_cls, c"outWidth", c"I")?;
+    let out_height_field = env.get_field_id(&opts_cls, c"outHeight", c"I")?;
+    let decode_opts = env.get_static_method_id(
         &bf_cls,
         c"decodeByteArray",
-        c"([BII)Landroid/graphics/Bitmap;",
+        c"([BIILandroid/graphics/BitmapFactory$Options;)Landroid/graphics/Bitmap;",
     )?;
-    // SAFETY: `decode` is `BitmapFactory.decodeByteArray(byte[], int, int)Bitmap`; `arr` is a
-    // live `jbyteArray` of length `len`, so offset `0` and length `len` are in bounds.
+    // Defense in depth: probe decoded bounds via `inJustDecodeBounds = true` before pixel decode.
+    // SAFETY: `in_just_bounds` is a `Z` field on `BitmapFactory.Options`.
+    if !unsafe { env.set_boolean_field(&opts, in_just_bounds, true) } {
+        return None;
+    }
+    // SAFETY: `decode_opts` is `BitmapFactory.decodeByteArray(byte[], int, int, Options)Bitmap`;
+    // `arr` is a live `jbyteArray` of length `len` and `opts` is a live `BitmapFactory.Options`.
+    drop(unsafe {
+        env.call_static_object_method(
+            &bf_cls,
+            decode_opts,
+            &[
+                jvalue { l: arr.obj() },
+                jvalue { i: 0 },
+                jvalue { i: len },
+                jvalue { l: opts.obj() },
+            ],
+        )
+    });
+    // SAFETY: `out_width_field` is an `I` field on `BitmapFactory.Options`.
+    let out_width = unsafe { env.get_int_field(&opts, out_width_field) }?;
+    // SAFETY: `out_height_field` is an `I` field on `BitmapFactory.Options`.
+    let out_height = unsafe { env.get_int_field(&opts, out_height_field) }?;
+    if !android_format::bitmap_bounds_within_limit(out_width, out_height) {
+        return None;
+    }
+    // SAFETY: `in_just_bounds` is a `Z` field on `BitmapFactory.Options`.
+    if !unsafe { env.set_boolean_field(&opts, in_just_bounds, false) } {
+        return None;
+    }
+    // SAFETY: `decode_opts` is `BitmapFactory.decodeByteArray(byte[], int, int, Options)Bitmap`;
+    // `arr` is a live `jbyteArray` of length `len` and `opts` has verified pixel bounds.
     unsafe {
         env.call_static_object_method(
             &bf_cls,
-            decode,
-            &[jvalue { l: arr.obj() }, jvalue { i: 0 }, jvalue { i: len }],
+            decode_opts,
+            &[
+                jvalue { l: arr.obj() },
+                jvalue { i: 0 },
+                jvalue { i: len },
+                jvalue { l: opts.obj() },
+            ],
         )
     }
 }

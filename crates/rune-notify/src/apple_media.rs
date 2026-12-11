@@ -157,9 +157,14 @@ pub(crate) fn schedule_expiry(
     if queue.is_null() {
         return;
     }
-    let seq = expiry_tracker().lock().unwrap_or_else(|e| e.into_inner()).arm(id);
-    if seq == 0 {
-        return;
+    let ttl = Duration::from_nanos(delta_ns as u64);
+    let (seq, expired) = {
+        let mut tracker = expiry_tracker().lock().unwrap_or_else(|e| e.into_inner());
+        tracker.arm(id, ttl)
+    };
+    if !expired.is_empty() {
+        let refs: Vec<&str> = expired.iter().map(String::as_str).collect();
+        remove_fn(&refs);
     }
     let ctx = Box::into_raw(Box::new(ExpiryContext {
             id: id.to_owned(),

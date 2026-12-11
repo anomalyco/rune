@@ -19,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+use std::time::Instant;
 
 /// Maximum byte size accepted for an encoded notification image, local image file, or RGBA buffer
 /// (8 MiB).
@@ -35,7 +37,8 @@ const MAX_IMAGE_PATH_LEN: usize = 4096;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_TEMP_FILES: usize = 64;
 
-/// Maximum number of active per-ID expiry generations tracked by [`ExpiryTracker`].
+/// Entry threshold at which [`ExpiryTracker`] sweeps already-expired deadlines on `arm`.
+/// Active (unexpired) entries are never evicted.
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub(crate) const EXPIRY_TRACKER_MAX: usize = 512;
 
@@ -204,6 +207,139 @@ pub(crate) fn validate_local_path(path: &Path) -> Option<ImageFormat> {
 pub(crate) fn validate_encoded(mime: &str, bytes: &[u8]) -> Option<ImageFormat> {
     let fmt = ImageFormat::from_mime(mime)?;
     (!bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES).then_some(fmt)
+}
+
+fn probe_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let ihdr_len = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    if ihdr_len != 13 || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn probe_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 10 || (&bytes[0..6] != b"GIF87a" && &bytes[0..6] != b"GIF89a") {
+        return None;
+    }
+    let width = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+    let height = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+    Some((width, height))
+}
+
+fn probe_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i < bytes.len() {
+        if bytes[i] != 0xFF {
+            return None;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[i];
+        i += 1;
+        match marker {
+            // Stuffed byte, TEM, RST0..=RST7, or redundant SOI: no length field.
+            0x00 | 0x01 | 0xD0..=0xD8 => continue,
+            // EOI or SOS before any SOF frame header.
+            0xD9 | 0xDA => return None,
+            _ => {}
+        }
+        if i + 2 > bytes.len() {
+            return None;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i.checked_add(seg_len).is_none_or(|end| end > bytes.len()) {
+            return None;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) {
+            if seg_len < 7 {
+                return None;
+            }
+            let height = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let width = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return Some((width, height));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 16 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" => {
+            if bytes.len() < 30 {
+                return None;
+            }
+            let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            if chunk_size < 10 {
+                return None;
+            }
+            let w = (u32::from(bytes[24])
+                | (u32::from(bytes[25]) << 8)
+                | (u32::from(bytes[26]) << 16))
+                .checked_add(1)?;
+            let h = (u32::from(bytes[27])
+                | (u32::from(bytes[28]) << 8)
+                | (u32::from(bytes[29]) << 16))
+                .checked_add(1)?;
+            Some((w, h))
+        }
+        b"VP8L" => {
+            if bytes.len() < 25 || bytes[20] != 0x2F {
+                return None;
+            }
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            Some((w, h))
+        }
+        b"VP8 " => {
+            if bytes.len() < 30 || (bytes[20] & 1) != 0 || &bytes[23..26] != b"\x9D\x01\x2A" {
+                return None;
+            }
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3FFF);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3FFF);
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+/// Probes the declared pixel `(width, height)` from an encoded raster image header without
+/// decompressing pixel data.
+#[allow(dead_code)]
+pub(crate) fn probe_encoded_dimensions(fmt: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    match fmt {
+        ImageFormat::Png => probe_png_dimensions(bytes),
+        ImageFormat::Jpeg => probe_jpeg_dimensions(bytes),
+        ImageFormat::Gif => probe_gif_dimensions(bytes),
+        ImageFormat::Webp => probe_webp_dimensions(bytes),
+    }
+}
+
+/// Validates that an encoded raster image's header declares non-zero dimensions within
+/// [`MAX_IMAGE_DIMENSION`], blocking compressed decompression bombs before OS bitmap decoding.
+#[allow(dead_code)]
+pub(crate) fn validate_encoded_dimensions(fmt: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    let (w, h) = probe_encoded_dimensions(fmt, bytes)?;
+    (w > 0 && h > 0 && w <= MAX_IMAGE_DIMENSION && h <= MAX_IMAGE_DIMENSION).then_some((w, h))
 }
 
 /// Validates RGBA image dimensions and byte length against [`MAX_IMAGE_DIMENSION`] and
@@ -525,25 +661,37 @@ pub(crate) fn expiration_universal_time(now_filetime_100ns: i64, ttl: Option<Dur
     Some(now_filetime_100ns.saturating_add(ticks))
 }
 
-/// Bounded per-notification-ID monotonic generation tracker used to cancel stale expiry timers
-/// when a notification is replaced or removed before its deadline fires.
+#[cfg(any(target_os = "ios", target_os = "macos", test))]
+#[derive(Clone, Copy, Debug)]
+struct ExpiryEntry {
+    seq: u64,
+    expires_at: Option<Instant>,
+}
+
+/// Per-notification-ID monotonic generation tracker used to cancel stale expiry timers when a
+/// notification is replaced or removed before its deadline fires.
+///
+/// Active (unexpired) entries are never evicted regardless of how many notifications are armed
+/// concurrently, ensuring every live notification expires cleanly. Once tracked entries exceed
+/// `sweep_threshold`, any entries whose deadline has already elapsed are swept and returned for
+/// removal.
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct ExpiryTracker {
-    cap: usize,
+    sweep_threshold: usize,
     next_seq: u64,
-    by_id: HashMap<Arc<str>, u64>,
-    by_seq: BTreeMap<u64, Arc<str>>,
+    by_id: HashMap<Arc<str>, ExpiryEntry>,
+    by_deadline: BTreeMap<(Instant, u64), Arc<str>>,
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 impl ExpiryTracker {
-    pub(crate) fn new(cap: usize) -> Self {
+    pub(crate) fn new(sweep_threshold: usize) -> Self {
         Self {
-            cap,
+            sweep_threshold,
             next_seq: 1,
             by_id: HashMap::new(),
-            by_seq: BTreeMap::new(),
+            by_deadline: BTreeMap::new(),
         }
     }
 
@@ -556,41 +704,73 @@ impl ExpiryTracker {
         seq
     }
 
-    /// Arms a fresh expiry generation for `id`, superseding any previous timer for `id`.
-    pub(crate) fn arm(&mut self, id: &str) -> u64 {
-        if self.cap == 0 {
-            return 0;
-        }
+    /// Arms a fresh expiry generation for `id` expiring after `ttl`, superseding any previous
+    /// timer for `id` and sweeping already-expired entries once tracked count exceeds
+    /// `sweep_threshold`. Never evicts live (unexpired) entries.
+    pub(crate) fn arm(&mut self, id: &str, ttl: Duration) -> (u64, Vec<String>) {
+        self.arm_at(id, Instant::now(), ttl)
+    }
+
+    /// Deterministic variant of [`Self::arm`] anchored at `now` for unit testing.
+    pub(crate) fn arm_at(&mut self, id: &str, now: Instant, ttl: Duration) -> (u64, Vec<String>) {
         let seq = self.alloc_seq();
+        let expires_at = now.checked_add(ttl);
         let key: Arc<str> = Arc::from(id);
-        if let Some(old) = self.by_id.insert(Arc::clone(&key), seq) {
-            self.by_seq.remove(&old);
+        if let Some(old) = self.by_id.insert(Arc::clone(&key), ExpiryEntry { seq, expires_at })
+            && let Some(old_deadline) = old.expires_at
+        {
+            self.by_deadline.remove(&(old_deadline, old.seq));
         }
-        self.by_seq.insert(seq, key);
-        while self.by_id.len() > self.cap {
-            let Some((_, oldest_id)) = self.by_seq.pop_first() else {
+        if let Some(deadline) = expires_at {
+            self.by_deadline.insert((deadline, seq), key);
+        }
+        let expired = if self.by_id.len() > self.sweep_threshold {
+            self.sweep_expired_at(now, seq)
+        } else {
+            Vec::new()
+        };
+        (seq, expired)
+    }
+
+    fn sweep_expired_at(&mut self, now: Instant, keep_seq: u64) -> Vec<String> {
+        let mut expired = Vec::new();
+        while let Some((&(deadline, seq), _)) = self.by_deadline.first_key_value() {
+            if deadline > now || seq == keep_seq {
+                break;
+            }
+            let Some((_, id)) = self.by_deadline.pop_first() else {
                 break;
             };
-            self.by_id.remove(&oldest_id);
+            if self.by_id.get(&id).is_some_and(|e| e.seq == seq) {
+                self.by_id.remove(&id);
+                expired.push(id.to_string());
+            }
         }
-        seq
+        expired
     }
 
     /// Cancels any active expiry timer for `id`.
     pub(crate) fn cancel(&mut self, id: &str) {
-        if let Some(old) = self.by_id.remove(id) {
-            self.by_seq.remove(&old);
+        if let Some(old) = self.by_id.remove(id)
+            && let Some(old_deadline) = old.expires_at
+        {
+            self.by_deadline.remove(&(old_deadline, old.seq));
         }
     }
 
     /// Consumes `(id, seq)` if it is still the active generation, returning `true` when the
     /// expiry callback should remove `id`.
     pub(crate) fn complete(&mut self, id: &str, seq: u64) -> bool {
-        if seq == 0 || self.by_id.get(id) != Some(&seq) {
+        let Some(entry) = self.by_id.get(id).copied() else {
+            return false;
+        };
+        if seq == 0 || entry.seq != seq {
             return false;
         }
         self.by_id.remove(id);
-        self.by_seq.remove(&seq);
+        if let Some(deadline) = entry.expires_at {
+            self.by_deadline.remove(&(deadline, seq));
+        }
         true
     }
 

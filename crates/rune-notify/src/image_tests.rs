@@ -1,12 +1,13 @@
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::image::{materialize_temp_file, read_validated_bytes, resolve_local_file_path};
 use crate::image::{
-    ExpiryTracker, ImageFormat, adler32, crc32, encode_rgba_as_png, expiration_universal_time,
-    expiry_millis_i32, expiry_millis_i64, expiry_millis_u32, expiry_nanos_i64, path_to_file_uri,
-    resolve_in_memory_encoded, validate_encoded, validate_local_path, validate_rgba,
+    EXPIRY_TRACKER_MAX, ExpiryTracker, ImageFormat, adler32, crc32, encode_rgba_as_png,
+    expiration_universal_time, expiry_millis_i32, expiry_millis_i64, expiry_millis_u32,
+    expiry_nanos_i64, path_to_file_uri, probe_encoded_dimensions, resolve_in_memory_encoded,
+    validate_encoded, validate_encoded_dimensions, validate_local_path, validate_rgba,
 };
 use crate::{MAX_IMAGE_BYTES, MAX_IMAGE_DIMENSION, Notification, NotificationImage};
 
@@ -163,25 +164,202 @@ fn expiry_clamping_handles_zero_sub_ms_and_overflow() {
     );
 }
 
+fn minimal_png_header(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24);
+    out.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    out.extend_from_slice(&13u32.to_be_bytes());
+    out.extend_from_slice(b"IHDR");
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&height.to_be_bytes());
+    out
+}
+
+fn minimal_jpeg_header(sof_marker: u8, width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::new();
+    // SOI
+    out.extend_from_slice(&[0xFF, 0xD8]);
+    // Preceding APP0 segment (length 4 = 2 length bytes + 2 payload bytes)
+    out.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00]);
+    // Extra 0xFF fill bytes before SOF marker, then SOF segment (length 11: P, Y, X, Nf, 1 comp)
+    out.extend_from_slice(&[0xFF, 0xFF, sof_marker, 0x00, 0x0B, 0x08]);
+    out.extend_from_slice(&height.to_be_bytes());
+    out.extend_from_slice(&width.to_be_bytes());
+    out.extend_from_slice(&[0x01, 0x01, 0x11, 0x00]);
+    out
+}
+
+fn minimal_gif_header(width: u16, height: u16) -> Vec<u8> {
+    let mut out = Vec::with_capacity(10);
+    out.extend_from_slice(b"GIF89a");
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out
+}
+
+fn minimal_webp_vp8x_header(width: u32, height: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(30);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&22u32.to_le_bytes());
+    out.extend_from_slice(b"WEBP");
+    out.extend_from_slice(b"VP8X");
+    out.extend_from_slice(&10u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 4]);
+    let w = width - 1;
+    let h = height - 1;
+    out.extend_from_slice(&[(w & 0xFF) as u8, ((w >> 8) & 0xFF) as u8, ((w >> 16) & 0xFF) as u8]);
+    out.extend_from_slice(&[(h & 0xFF) as u8, ((h >> 8) & 0xFF) as u8, ((h >> 16) & 0xFF) as u8]);
+    out
+}
+
 #[test]
-fn expiry_tracker_cancels_supersedes_and_bounds_entries() {
-    let mut tracker = ExpiryTracker::new(2);
-    let g1 = tracker.arm("a");
-    let g2 = tracker.arm("a");
+fn encoded_dimension_probe_accepts_valid_and_rejects_oversized_headers() {
+    // PNG: valid bounds, generated RGBA PNG, oversized bomb, zero, truncated, and mismatched format.
+    let valid_png = minimal_png_header(MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION);
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Png, &valid_png),
+        Some((MAX_IMAGE_DIMENSION, MAX_IMAGE_DIMENSION))
+    );
+    let encoded_rgba = encode_rgba_as_png(3, 2, &[0u8; 24]).expect("3x2 RGBA encodes to PNG");
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Png, &encoded_rgba), Some((3, 2)));
+
+    let bomb_png = minimal_png_header(65_535, 65_535);
+    assert_eq!(probe_encoded_dimensions(ImageFormat::Png, &bomb_png), Some((65_535, 65_535)));
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Png, &bomb_png), None);
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Png, &minimal_png_header(MAX_IMAGE_DIMENSION + 1, 1)),
+        None
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Png, &minimal_png_header(1, MAX_IMAGE_DIMENSION + 1)),
+        None
+    );
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Png, &minimal_png_header(0, 16)), None);
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Png, b"\x89PNG\r\n\x1a\n"), None);
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Jpeg, &valid_png), None);
+
+    // JPEG: baseline SOF0 (0xC0) & progressive SOF2 (0xC2), oversized bomb, zero, SOS-before-SOF.
+    let valid_jpg = minimal_jpeg_header(0xC0, 1920, 1080);
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Jpeg, &valid_jpg), Some((1920, 1080)));
+    let valid_prog_jpg = minimal_jpeg_header(0xC2, MAX_IMAGE_DIMENSION as u16, 512);
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Jpeg, &valid_prog_jpg),
+        Some((MAX_IMAGE_DIMENSION, 512))
+    );
+    let bomb_jpg = minimal_jpeg_header(0xC0, (MAX_IMAGE_DIMENSION + 1) as u16, 64);
+    assert_eq!(
+        probe_encoded_dimensions(ImageFormat::Jpeg, &bomb_jpg),
+        Some((MAX_IMAGE_DIMENSION + 1, 64))
+    );
+    assert_eq!(validate_encoded_dimensions(ImageFormat::Jpeg, &bomb_jpg), None);
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Jpeg, &minimal_jpeg_header(0xC2, 64, 5000)),
+        None
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Jpeg, &minimal_jpeg_header(0xC0, 0, 64)),
+        None
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Jpeg, &[0xFF, 0xD8, 0xFF, 0xDA, 0x00, 0x02]),
+        None
+    );
+
+    // GIF & WebP: valid and oversized headers.
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Gif, &minimal_gif_header(640, 480)),
+        Some((640, 480))
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Gif, &minimal_gif_header(5000, 64)),
+        None
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Webp, &minimal_webp_vp8x_header(800, 600)),
+        Some((800, 600))
+    );
+    assert_eq!(
+        validate_encoded_dimensions(ImageFormat::Webp, &minimal_webp_vp8x_header(10_000, 10_000)),
+        None
+    );
+}
+
+#[test]
+fn expiry_tracker_cancels_and_supersedes_generations() {
+    let mut tracker = ExpiryTracker::default();
+    let (g1, exp1) = tracker.arm("a", Duration::from_secs(30));
+    assert!(exp1.is_empty());
+    let (g2, exp2) = tracker.arm("a", Duration::from_secs(60));
+    assert!(exp2.is_empty());
     assert_ne!(g1, g2);
     assert!(!tracker.complete("a", g1));
     assert!(tracker.complete("a", g2));
     assert!(!tracker.complete("a", g2));
 
-    let ga = tracker.arm("a");
-    let gb = tracker.arm("b");
-    assert_eq!(tracker.len(), 2);
-    let gc = tracker.arm("c");
-    assert_eq!(tracker.len(), 2);
-    assert!(!tracker.complete("a", ga));
+    let (gb, _) = tracker.arm("b", Duration::MAX);
+    assert_eq!(tracker.len(), 1);
     tracker.cancel("b");
     assert!(!tracker.complete("b", gb));
-    assert!(tracker.complete("c", gc));
+    assert_eq!(tracker.len(), 0);
+}
+
+#[test]
+fn expiry_tracker_preserves_over_512_active_timers_and_sweeps_only_expired() {
+    let mut tracker = ExpiryTracker::default();
+    let base = Instant::now();
+    let total = EXPIRY_TRACKER_MAX + 88;
+
+    // Arm >512 concurrently active timers; none may be evicted while still live.
+    let mut armed = Vec::with_capacity(total);
+    for i in 0..total {
+        let id = format!("live-{i}");
+        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(60));
+        assert!(expired.is_empty(), "live timers must never be swept before their deadline");
+        armed.push((id, seq));
+    }
+    assert_eq!(tracker.len(), total);
+
+    // Every single active timer — including the earliest IDs (0..88) — must still expire cleanly.
+    for (id, seq) in armed {
+        assert!(tracker.complete(&id, seq), "active notification {id} must not be evicted");
+    }
+    assert_eq!(tracker.len(), 0);
+
+    // Now verify past-deadline entries ARE swept once over EXPIRY_TRACKER_MAX without touching
+    // still-live entries or a re-armed ID.
+    let mut short_lived = Vec::with_capacity(EXPIRY_TRACKER_MAX);
+    for i in 0..EXPIRY_TRACKER_MAX {
+        let id = format!("short-{i}");
+        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(5));
+        assert!(expired.is_empty());
+        short_lived.push((id, seq));
+    }
+    let mut long_lived = Vec::with_capacity(10);
+    for i in 0..10 {
+        let id = format!("long-{i}");
+        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(60));
+        assert!(expired.is_empty());
+        long_lived.push((id, seq));
+    }
+
+    // Re-arm one already-past-deadline ID ("short-0") at base + 10s: it must NOT appear in
+    // `expired` (which would cancel the brand-new post), while the other 511 overdue entries are
+    // swept and the 10 still-live long timers stay intact.
+    let after_short = base + Duration::from_secs(10);
+    let (rearmed_seq, swept) = tracker.arm_at("short-0", after_short, Duration::from_secs(60));
+    assert_eq!(swept.len(), EXPIRY_TRACKER_MAX - 1);
+    assert!(!swept.iter().any(|id| id.as_str() == "short-0"));
+    assert_eq!(tracker.len(), 11);
+
+    // Late callbacks for swept entries must not trigger duplicate removals.
+    for (id, seq) in short_lived {
+        assert!(!tracker.complete(&id, seq));
+    }
+    // Re-armed entry and all 10 long-lived entries still complete cleanly.
+    assert!(tracker.complete("short-0", rearmed_seq));
+    for (id, seq) in long_lived {
+        assert!(tracker.complete(&id, seq));
+    }
+    assert_eq!(tracker.len(), 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

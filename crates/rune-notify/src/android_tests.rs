@@ -512,3 +512,19 @@ fn android_timeout_after_is_api_26_gated_and_clamped() {
     assert_eq!(timeout_after_ms(Some(Duration::from_secs(45))), Some(45_000));
     assert_eq!(timeout_after_ms(Some(Duration::MAX)), Some(i64::MAX));
 }
+
+#[test]
+fn android_bitmap_bounds_within_limit_rejects_zero_negative_and_oversized() {
+    use super::android_format::bitmap_bounds_within_limit;
+    use super::MAX_IMAGE_DIMENSION;
+
+    let max = MAX_IMAGE_DIMENSION as i32;
+    assert!(bitmap_bounds_within_limit(1, 1));
+    assert!(bitmap_bounds_within_limit(max, max));
+    assert!(!bitmap_bounds_within_limit(0, 10));
+    assert!(!bitmap_bounds_within_limit(10, 0));
+    assert!(!bitmap_bounds_within_limit(-1, -1));
+    assert!(!bitmap_bounds_within_limit(max + 1, 1));
+    assert!(!bitmap_bounds_within_limit(1, max + 1));
+    assert!(!bitmap_bounds_within_limit(i32::MAX, i32::MAX));
+}

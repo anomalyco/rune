@@ -44,6 +44,15 @@ pub(crate) const fn supports_timeout_after(api: i32) -> bool {
 pub(crate) fn timeout_after_ms(expires_after: Option<Duration>) -> Option<i64> {
     crate::image::expiry_millis_i64(expires_after)
 }
+
+/// Returns whether `BitmapFactory.Options` `outWidth` and `outHeight` are positive and within
+/// [`MAX_IMAGE_DIMENSION`](crate::MAX_IMAGE_DIMENSION).
+pub(crate) const fn bitmap_bounds_within_limit(out_width: i32, out_height: i32) -> bool {
+    out_width > 0
+        && out_height > 0
+        && (out_width as u32) <= crate::MAX_IMAGE_DIMENSION
+        && (out_height as u32) <= crate::MAX_IMAGE_DIMENSION
+}
 /// Android 13 (Tiramisu): `android.permission.POST_NOTIFICATIONS` runtime permission introduced.
 pub(crate) const API_POST_NOTIFICATIONS: i32 = 33;
 

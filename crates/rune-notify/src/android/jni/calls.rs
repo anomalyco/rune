@@ -2,11 +2,36 @@
 
 use std::ptr;
 
-use jni_sys::{JNI_FALSE, jbyte, jfieldID, jint, jmethodID, jsize, jvalue};
+use jni_sys::{JNI_FALSE, JNI_TRUE, jbyte, jfieldID, jint, jmethodID, jsize, jvalue};
 
 use super::{Env, LocalClass, LocalRef, args_ptr};
 
 impl<'a> Env<'a> {
+    /// Writes an instance `boolean` (`Z`) field on `obj`, returning `true` when no Java exception
+    /// was thrown.
+    ///
+    /// # Safety
+    /// `field` must be a valid instance field ID of type `Z` belonging to `obj`'s runtime class
+    /// (or a superclass thereof).
+    pub(in super::super) unsafe fn set_boolean_field(
+        self,
+        obj: &LocalRef<'a>,
+        field: jfieldID,
+        value: bool,
+    ) -> bool {
+        if field.is_null() {
+            return false;
+        }
+        let Some(set) = self.table.SetBooleanField else {
+            return false;
+        };
+        let raw = if value { JNI_TRUE } else { JNI_FALSE };
+        // SAFETY: `self` is attached with no pending exception, `obj` is live, and `field` is a
+        // matching instance `Z` field ID per caller contract.
+        unsafe { set(self.as_ptr(), obj.obj(), field, raw) };
+        !self.clear_exception()
+    }
+
     /// Reads an instance `int` (`I`) field from `obj`.
     ///
     /// # Safety
