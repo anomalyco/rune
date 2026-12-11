@@ -4,7 +4,7 @@ use std::ops::Range;
 use rune::TextStyle;
 
 use super::{resolve_gutter_digits, resolve_gutter_width_with_folds, visual_rows_per_logical_line};
-use crate::code_editor::fold::{FoldMap, FoldMarker, map_source_to_display_byte, resolve_line_starts};
+use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
 
 /// Inputs controlling line-number formatting, width, and wrap measurement for [`GutterPlan`].
 #[derive(Clone, Copy)]
@@ -69,7 +69,7 @@ impl GutterPlan {
         style: TextStyle,
         opts: GutterOptions<'_>,
     ) -> GutterPlan {
-        Self::build_with_folds(display_text, display_text, line_count, style, opts, None)
+        Self::build_with_folds(display_text, display_text, line_count, style, opts, None, None)
     }
 
     /// Like [`Self::build_with`], projecting collapsed [`FoldMap`] lines out of `display_text`
@@ -81,6 +81,7 @@ impl GutterPlan {
         style: TextStyle,
         opts: GutterOptions<'_>,
         folds: Option<&FoldMap>,
+        byte_map: Option<&FoldByteMap>,
     ) -> GutterPlan {
         if !opts.format_numbers && opts.active_line.is_none() {
             return GutterPlan::default();
@@ -102,12 +103,19 @@ impl GutterPlan {
         let projected_starts: Option<Vec<usize>> = match (folds, line_starts, vis_sources.as_ref()) {
             (Some(fm), Some(ls), Some(vs)) if fm.has_collapsed() && opts.wrap_width.is_some() => {
                 let starts = resolve_line_starts(authored_source, Some(ls));
-                let concealed = fm.concealed_byte_ranges_with_starts(authored_source, &starts);
+                let owned_map;
+                let map = match byte_map {
+                    Some(bm) => bm,
+                    None => {
+                        owned_map = fm.byte_map_with_starts(authored_source, &starts);
+                        &owned_map
+                    }
+                };
                 Some(
                     vs.iter()
                         .map(|&src| {
                             let s = starts.get(src).copied().unwrap_or(authored_source.len());
-                            map_source_to_display_byte(&concealed, s)
+                            map.source_to_display_byte(s)
                         })
                         .collect(),
                 )

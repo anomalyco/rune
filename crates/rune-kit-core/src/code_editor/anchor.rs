@@ -6,12 +6,11 @@ mod snapshot;
 
 use std::cell::RefCell;
 use std::fmt;
-use std::ops::Range;
 use std::rc::Rc;
 
 use rune::{TextStyle, Tx};
 
-use super::fold::{FoldMap, FoldRange};
+use super::fold::{FoldByteMap, FoldMap, FoldRange};
 
 /// Converts an authored UTF-8 `byte` offset in `source` to a 0-based `(line, col)` pair where
 /// `col` is a UTF-8 byte offset within `line` (clamped to a valid char boundary).
@@ -169,7 +168,6 @@ impl<'a> CodeLayoutOptions<'a> {
 /// over the fold-projected text.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CodeLayoutSnapshot {
-    source_len: usize,
     first_line: usize,
     pad_y: f32,
     line_height: f32,
@@ -178,7 +176,7 @@ pub struct CodeLayoutSnapshot {
     line_starts: Box<[usize]>,
     line_ends: Box<[usize]>,
     folds: FoldMap,
-    concealed: Box<[Range<usize>]>,
+    byte_map: FoldByteMap,
     visible_lines: Box<[VisibleLineMetrics]>,
     visual_rows: Box<[VisualRow]>,
     total_height: f32,

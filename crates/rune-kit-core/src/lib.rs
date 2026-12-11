@@ -70,8 +70,8 @@ pub use ansi_log::{
 pub use chart::{BarChart, LineChart};
 #[cfg(feature = "studio")]
 pub use code_editor::{
-    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldMap, FoldRange,
-    IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
+    CodeEditor, CodeLayoutHandle, CodeLayoutOptions, CodeLayoutSnapshot, CodeView, FOLD_LANE_WIDTH, FoldByteMap,
+    FoldMap, FoldRange, IndentStyle, LineNumberGutter, SourceAnchor, VisibleLineMetrics, VisualRow,
 };
 pub use containers::accordion::Accordion;
 pub use containers::accordion::AccordionItem;

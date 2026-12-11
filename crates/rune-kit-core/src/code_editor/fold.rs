@@ -1,6 +1,7 @@
-//! Line-fold ranges ([`FoldRange`]), sanitized fold projection ([`FoldMap`]), byte-range
-//! concealment helpers for [`El::conceal`](rune::El::conceal), and accessible gutter disclosure
-//! controls shared by [`CodeView`](super::CodeView), [`CodeEditor`](super::CodeEditor), and
+//! Line-fold ranges ([`FoldRange`]), sanitized fold projection ([`FoldMap`]), precomputed
+//! `O(log F)` byte-offset mapping ([`FoldByteMap`]), byte-range concealment helpers for
+//! [`El::conceal`](rune::El::conceal), and accessible gutter disclosure controls shared by
+//! [`CodeView`](super::CodeView), [`CodeEditor`](super::CodeEditor), and
 //! [`LineNumberGutter`](super::LineNumberGutter).
 
 use std::borrow::Cow;
@@ -388,6 +389,45 @@ impl FoldMap {
         out
     }
 
+    /// Precomputes an allocation-free `O(log F)` byte-offset index ([`FoldByteMap`]) between
+    /// `source` and its fold-projected display text.
+    ///
+    /// Build once per source or fold revision and reuse across pointer, selection, and layout
+    /// lookups instead of calling [`Self::source_to_display_byte`] or
+    /// [`Self::display_to_source_byte`] repeatedly.
+    pub fn byte_map(&self, source: &str, line_starts: Option<&[usize]>) -> FoldByteMap {
+        if self.hidden.is_empty() || source.is_empty() {
+            return FoldByteMap::empty(source.len());
+        }
+        let starts = resolve_line_starts(source, line_starts);
+        self.byte_map_with_starts(source, &starts)
+    }
+
+    pub(super) fn byte_map_with_starts(&self, source: &str, starts: &[usize]) -> FoldByteMap {
+        if self.hidden.is_empty() || source.is_empty() || starts.len() < 2 {
+            return FoldByteMap::empty(source.len());
+        }
+        let max_line = starts.len() - 1;
+        let mut spans = Vec::with_capacity(self.hidden.len());
+        let mut hidden_after = 0usize;
+        for h in &self.hidden {
+            if h.start == 0 || h.start > max_line {
+                continue;
+            }
+            let h_end_incl = (h.end - 1).min(max_line);
+            if h_end_incl < h.start {
+                continue;
+            }
+            let source_start = line_content_end(source, starts, h.start - 1);
+            let source_end = line_content_end(source, starts, h_end_incl);
+            if source_start < source_end {
+                hidden_after += source_end - source_start;
+                spans.push(FoldByteSpan { source_start, source_end, hidden_after });
+            }
+        }
+        FoldByteMap { source_len: source.len(), spans: spans.into_boxed_slice() }
+    }
+
     /// Projects `source` with all collapsed fold byte ranges omitted, matching the displayed text
     /// shaped by [`El::conceal`](rune::El::conceal). Borrows `source` zero-copy when no folds are
     /// collapsed.
@@ -395,14 +435,14 @@ impl FoldMap {
         if !self.has_collapsed() {
             return Cow::Borrowed(source);
         }
-        let starts = resolve_line_starts(source, line_starts);
-        let concealed = self.concealed_byte_ranges_with_starts(source, &starts);
-        strip_byte_ranges(source, &concealed)
+        self.byte_map(source, line_starts).display_text(source)
     }
 
     /// Maps an authored UTF-8 `byte` offset in `source` to its displayed UTF-8 byte offset.
     ///
     /// Offsets inside a collapsed fold body snap to the end of the enclosing visible header line.
+    /// For repeated lookups (such as pointer or selection mapping), build a [`FoldByteMap`] once
+    /// via [`Self::byte_map`] to avoid reallocating concealed byte ranges on each call.
     pub fn source_to_display_byte(&self, source: &str, line_starts: Option<&[usize]>, byte: usize) -> usize {
         let clamped = source.floor_char_boundary(byte.min(source.len()));
         if !self.has_collapsed() {
@@ -416,7 +456,9 @@ impl FoldMap {
     /// `source`.
     ///
     /// At a collapsed fold boundary (`header_end`), returns the end of the visible header line
-    /// rather than jumping across the concealed body.
+    /// rather than jumping across the concealed body. For repeated lookups (such as pointer or
+    /// selection mapping), build a [`FoldByteMap`] once via [`Self::byte_map`] to avoid
+    /// reallocating concealed byte ranges on each call.
     pub fn display_to_source_byte(&self, source: &str, line_starts: Option<&[usize]>, display_byte: usize) -> usize {
         if !self.has_collapsed() {
             return source.floor_char_boundary(display_byte.min(source.len()));
@@ -427,28 +469,200 @@ impl FoldMap {
     }
 }
 
-pub(super) fn strip_byte_ranges<'a>(source: &'a str, concealed: &[Range<usize>]) -> Cow<'a, str> {
-    if concealed.is_empty() {
-        return Cow::Borrowed(source);
-    }
-    let hidden_bytes: usize = concealed.iter().map(|r| r.end.saturating_sub(r.start)).sum();
-    let mut out = String::with_capacity(source.len().saturating_sub(hidden_bytes));
-    let mut cursor = 0usize;
-    for r in concealed {
-        let s = r.start.min(source.len());
-        let e = r.end.min(source.len());
-        if cursor < s {
-            out.push_str(&source[cursor..s]);
-        }
-        cursor = cursor.max(e);
-    }
-    if cursor < source.len() {
-        out.push_str(&source[cursor..]);
-    }
-    Cow::Owned(out)
+/// One concealed byte span in a [`FoldByteMap`] paired with its cumulative concealed byte prefix
+/// sum so both directions map in `O(log F)` without heap allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FoldByteSpan {
+    source_start: usize,
+    source_end: usize,
+    hidden_after: usize,
 }
 
-pub(super) fn map_source_to_display_byte(concealed: &[Range<usize>], source_byte: usize) -> usize {
+impl FoldByteSpan {
+    /// Displayed UTF-8 byte offset where this concealed span collapses
+    /// (`source_start - hidden_before == source_end - hidden_after`).
+    #[inline]
+    const fn display_start(self) -> usize {
+        self.source_end - self.hidden_after
+    }
+}
+
+/// Precomputed byte-offset projection between an authored source buffer and its fold-projected
+/// display text.
+///
+/// Built once per source or fold revision via [`FoldMap::byte_map`] (or
+/// [`FoldByteMap::from_concealed`]) and reused across pointer, selection, and layout queries so
+/// [`Self::display_to_source_byte`] and [`Self::source_to_display_byte`] run in `O(log F)` with
+/// zero heap allocations.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FoldByteMap {
+    source_len: usize,
+    spans: Box<[FoldByteSpan]>,
+}
+
+impl FoldByteMap {
+    /// Creates an identity [`FoldByteMap`] with no concealed spans for a source of `source_len`
+    /// UTF-8 bytes.
+    pub fn empty(source_len: usize) -> Self {
+        Self { source_len, spans: Box::default() }
+    }
+
+    /// Builds a [`FoldByteMap`] for a document of `source_len` UTF-8 bytes from `concealed` byte
+    /// ranges.
+    ///
+    /// Empty or out-of-bounds ranges are ignored; ranges extending past `source_len` are clamped;
+    /// unsorted, overlapping, or touching ranges are normalized into sorted, disjoint spans.
+    pub fn from_concealed(source_len: usize, concealed: &[Range<usize>]) -> Self {
+        if concealed.is_empty() || source_len == 0 {
+            return Self::empty(source_len);
+        }
+        let mut prev_end = 0usize;
+        let mut canonical = true;
+        for (idx, r) in concealed.iter().enumerate() {
+            if r.start >= r.end || r.end > source_len || (idx > 0 && r.start <= prev_end) {
+                canonical = false;
+                break;
+            }
+            prev_end = r.end;
+        }
+        if canonical {
+            let mut hidden_after = 0usize;
+            let spans: Box<[FoldByteSpan]> = concealed
+                .iter()
+                .map(|r| {
+                    hidden_after += r.end - r.start;
+                    FoldByteSpan { source_start: r.start, source_end: r.end, hidden_after }
+                })
+                .collect();
+            return Self { source_len, spans };
+        }
+
+        let mut normalized: Vec<Range<usize>> = concealed
+            .iter()
+            .filter_map(|r| {
+                let s = r.start.min(source_len);
+                let e = r.end.min(source_len);
+                (s < e).then_some(s..e)
+            })
+            .collect();
+        if normalized.is_empty() {
+            return Self::empty(source_len);
+        }
+        normalized.sort_unstable_by_key(|r| (r.start, r.end));
+        let mut spans: Vec<FoldByteSpan> = Vec::with_capacity(normalized.len());
+        let mut hidden_after = 0usize;
+        for r in normalized {
+            if let Some(last) = spans.last_mut()
+                && r.start <= last.source_end
+            {
+                if r.end > last.source_end {
+                    hidden_after += r.end - last.source_end;
+                    last.source_end = r.end;
+                    last.hidden_after = hidden_after;
+                }
+            } else {
+                hidden_after += r.end - r.start;
+                spans.push(FoldByteSpan { source_start: r.start, source_end: r.end, hidden_after });
+            }
+        }
+        Self { source_len, spans: spans.into_boxed_slice() }
+    }
+
+    /// Authored source length in UTF-8 bytes.
+    pub const fn source_len(&self) -> usize {
+        self.source_len
+    }
+
+    /// Total concealed UTF-8 byte count across all collapsed fold spans.
+    pub fn hidden_byte_count(&self) -> usize {
+        self.spans.last().map_or(0, |s| s.hidden_after)
+    }
+
+    /// Displayed text length in UTF-8 bytes (`source_len - hidden_byte_count`).
+    pub fn display_len(&self) -> usize {
+        self.source_len.saturating_sub(self.hidden_byte_count())
+    }
+
+    /// Number of sorted, disjoint concealed byte spans indexed by this map.
+    pub fn span_count(&self) -> usize {
+        self.spans.len()
+    }
+
+    /// Returns `true` when no bytes are concealed (every mapping is the clamped identity).
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Iterates over the sorted, disjoint concealed UTF-8 byte ranges in ascending order without
+    /// heap allocation.
+    pub fn concealed_ranges(&self) -> impl ExactSizeIterator<Item = Range<usize>> + DoubleEndedIterator + '_ {
+        self.spans.iter().map(|s| s.source_start..s.source_end)
+    }
+
+    /// Projects `source` with all concealed spans omitted, borrowing `source` zero-copy when no
+    /// bytes are concealed.
+    pub fn display_text<'a>(&self, source: &'a str) -> Cow<'a, str> {
+        if self.spans.is_empty() {
+            return Cow::Borrowed(source);
+        }
+        let mut out = String::with_capacity(source.len().saturating_sub(self.hidden_byte_count()));
+        let mut cursor = 0usize;
+        for span in self.spans.iter() {
+            let s = source.floor_char_boundary(span.source_start.min(source.len()));
+            let e = source.floor_char_boundary(span.source_end.min(source.len()));
+            if cursor < s {
+                out.push_str(&source[cursor..s]);
+            }
+            cursor = cursor.max(e);
+        }
+        if cursor < source.len() {
+            out.push_str(&source[cursor..]);
+        }
+        Cow::Owned(out)
+    }
+
+    /// Maps an authored UTF-8 `source_byte` offset (clamped to [`Self::source_len`]) to its
+    /// displayed UTF-8 byte offset in `O(log F)` without heap allocation.
+    ///
+    /// Offsets strictly inside a concealed span snap to the end of the enclosing visible header
+    /// line. Valid UTF-8 char boundaries map identically to [`FoldMap::source_to_display_byte`].
+    pub fn source_to_display_byte(&self, source_byte: usize) -> usize {
+        let clamped = source_byte.min(self.source_len);
+        if self.spans.is_empty() {
+            return clamped;
+        }
+        let idx = self.spans.partition_point(|s| s.source_end <= clamped);
+        let hidden_before = if idx == 0 { 0 } else { self.spans[idx - 1].hidden_after };
+        if let Some(span) = self.spans.get(idx)
+            && clamped > span.source_start
+        {
+            return span.display_start();
+        }
+        clamped.saturating_sub(hidden_before)
+    }
+
+    /// Maps a displayed UTF-8 `display_byte` offset back to its authored UTF-8 byte offset
+    /// (clamped to [`Self::source_len`]) in `O(log F)` without heap allocation.
+    ///
+    /// At a collapsed fold boundary (`header_end`), returns the end of the visible header line
+    /// rather than jumping across the concealed body. Valid UTF-8 char boundaries map identically
+    /// to [`FoldMap::display_to_source_byte`].
+    pub fn display_to_source_byte(&self, display_byte: usize) -> usize {
+        if self.spans.is_empty() {
+            return display_byte.min(self.source_len);
+        }
+        let idx = self.spans.partition_point(|s| s.display_start() < display_byte);
+        let hidden = if idx == 0 { 0 } else { self.spans[idx - 1].hidden_after };
+        display_byte.saturating_add(hidden).min(self.source_len)
+    }
+}
+
+/// Maps an authored UTF-8 `source_byte` offset to its displayed UTF-8 byte offset across sorted,
+/// disjoint `concealed` byte ranges without heap allocation.
+///
+/// Runs in `O(F)` over `concealed`. For repeated lookups on large folded buffers, build a
+/// [`FoldByteMap`] once via [`FoldMap::byte_map`] for `O(log F)` lookups.
+pub fn map_source_to_display_byte(concealed: &[Range<usize>], source_byte: usize) -> usize {
     let mut hidden = 0usize;
     for c in concealed {
         if source_byte <= c.start {
@@ -462,7 +676,12 @@ pub(super) fn map_source_to_display_byte(concealed: &[Range<usize>], source_byte
     source_byte.saturating_sub(hidden)
 }
 
-pub(super) fn map_display_to_source_byte(concealed: &[Range<usize>], display_byte: usize, source_len: usize) -> usize {
+/// Maps a displayed UTF-8 `display_byte` offset back to its authored UTF-8 byte offset (clamped
+/// to `source_len`) across sorted, disjoint `concealed` byte ranges without heap allocation.
+///
+/// Runs in `O(F)` over `concealed`. For repeated lookups on large folded buffers, build a
+/// [`FoldByteMap`] once via [`FoldMap::byte_map`] for `O(log F)` lookups.
+pub fn map_display_to_source_byte(concealed: &[Range<usize>], display_byte: usize, source_len: usize) -> usize {
     let mut hidden = 0usize;
     for c in concealed {
         if display_byte.saturating_add(hidden) <= c.start {

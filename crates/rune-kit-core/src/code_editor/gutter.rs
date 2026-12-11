@@ -370,8 +370,11 @@ impl<'a> LineNumberGutter<'a> {
             line_starts.map_or_else(|| self.source.bytes().filter(|&b| b == b'\n').count() + 1, <[usize]>::len);
         let fold_map =
             (!self.folds.is_empty()).then(|| FoldMap::new(line_count, &self.folds)).filter(FoldMap::has_folds);
-        let display_text =
-            fold_map.as_ref().map_or(Cow::Borrowed(self.source), |fm| fm.display_text(self.source, line_starts));
+        let byte_map = fold_map
+            .as_ref()
+            .filter(|fm| fm.has_collapsed())
+            .map(|fm| fm.byte_map(self.source, line_starts));
+        let display_text = byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
         let plan = GutterPlan::build_with_folds(
             self.source,
             &display_text,
@@ -388,6 +391,7 @@ impl<'a> LineNumberGutter<'a> {
                 format_numbers: true,
             },
             fold_map.as_ref(),
+            byte_map.as_ref(),
         );
         let active_bg = self.active_line.map(|_| active_line_bg(k));
         build_gutter(k, &plan, style, self.pad_y, self.min_inner_height, active_bg, self.on_fold_toggle.as_ref(), false)

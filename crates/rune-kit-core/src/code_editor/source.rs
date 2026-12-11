@@ -2,13 +2,12 @@
 //! [`CodeEditor`](super::CodeEditor)'s line-number gutter and cached syntax highlighting.
 
 use std::borrow::Cow;
-use std::ops::Range;
 use std::panic::Location;
 
 use rune::{El, TextHighlight, col, rich, text};
 
 use super::anchor::{CodeLayoutOptions, CodeLayoutSnapshot};
-use super::fold::{FoldMap, resolve_line_starts, strip_byte_ranges};
+use super::fold::{FoldMap, resolve_line_starts};
 use super::gutter::{GutterOptions, GutterPlan, active_line_bg, gutter_caches_slot};
 use super::highlight::HighlightSource;
 use super::view::{SurfaceBody, attach_layout_observer, build_surface_content};
@@ -180,12 +179,9 @@ impl<'a> CodeView<'a> {
         let has_folds = fold_map.has_folds();
         let resolved_starts = (fold_map.has_collapsed() || self.surface.layout_handle.is_some())
             .then(|| resolve_line_starts(self.source, line_starts));
-        let concealed: Vec<Range<usize>> = if fold_map.has_collapsed() {
-            let starts = resolved_starts.as_deref().unwrap_or(&[]);
-            fold_map.concealed_byte_ranges_with_starts(self.source, starts)
-        } else {
-            Vec::new()
-        };
+        let byte_map = fold_map
+            .has_collapsed()
+            .then(|| fold_map.byte_map_with_starts(self.source, resolved_starts.as_deref().unwrap_or(&[])));
 
         let gutter_slot = (self.wrap && explicit_wrap_width.is_none()).then(gutter_caches_slot);
         let cached_w = gutter_slot.as_ref().and_then(|s| s.borrow().wrap_width(site_key));
@@ -200,11 +196,8 @@ impl<'a> CodeView<'a> {
         };
 
         let plan = if self.surface.line_numbers || self.active_line.is_some() {
-            let display_text = if concealed.is_empty() {
-                Cow::Borrowed(self.source)
-            } else {
-                strip_byte_ranges(self.source, &concealed)
-            };
+            let display_text =
+                byte_map.as_ref().map_or(Cow::Borrowed(self.source), |bm| bm.display_text(self.source));
             GutterPlan::build_with_folds(
                 self.source,
                 &display_text,
@@ -221,29 +214,11 @@ impl<'a> CodeView<'a> {
                     format_numbers: self.surface.line_numbers,
                 },
                 has_folds.then_some(&fold_map),
+                byte_map.as_ref(),
             )
         } else {
             GutterPlan::default()
         };
-
-        if let Some(handle) = &self.surface.layout_handle {
-            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
-            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
-            let snapshot = CodeLayoutSnapshot::build_with_folds(
-                self.source,
-                starts,
-                fold_map,
-                CodeLayoutOptions {
-                    style,
-                    first_line: self.surface.first_line,
-                    pad_y,
-                    wrap_width,
-                    wrap_anywhere: self.wrap_anywhere,
-                    line_starts,
-                },
-            );
-            handle.publish_snapshot(snapshot, wrap_settled);
-        }
 
         let spans = self.surface.take_merged_shared_spans(
             k,
@@ -281,8 +256,30 @@ impl<'a> CodeView<'a> {
         if !self.text_highlights.is_empty() {
             code = code.text_highlights(self.text_highlights);
         }
-        if !concealed.is_empty() {
-            code = code.conceal(concealed);
+        if let Some(bm) = &byte_map
+            && !bm.is_empty()
+        {
+            code = code.conceal(bm.concealed_ranges());
+        }
+
+        if let Some(handle) = &self.surface.layout_handle {
+            let starts = resolved_starts.unwrap_or_else(|| resolve_line_starts(self.source, line_starts));
+            let wrap_settled = !self.wrap || explicit_wrap_width.is_some() || cached_w.is_some();
+            let snapshot = CodeLayoutSnapshot::build_with_folds(
+                self.source,
+                starts,
+                fold_map,
+                byte_map,
+                CodeLayoutOptions {
+                    style,
+                    first_line: self.surface.first_line,
+                    pad_y,
+                    wrap_width,
+                    wrap_anywhere: self.wrap_anywhere,
+                    line_starts,
+                },
+            );
+            handle.publish_snapshot(snapshot, wrap_settled);
         }
 
         let content = build_surface_content(
