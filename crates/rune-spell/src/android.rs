@@ -529,7 +529,7 @@ pub(crate) fn is_in_flight(key: u64) -> bool {
 
 #[cfg(test)]
 pub(crate) fn session_pending_len() -> usize {
-    with_session(SessionState::pending_len)
+    with_session(|s| s.pending_len())
 }
 
 /// Cold `wake: None` query when `text` is not yet in `CHECKED`: Android's `SpellCheckerSession`
