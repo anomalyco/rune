@@ -518,8 +518,8 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
                     h.scale,
                     h.dx,
                     h.dy,
-                    h.clip,
-                    h.paint_clip,
+                    rt.core().paint.inh_clip_of(h),
+                    rt.core().paint.inh_paint_clip_of(h),
                     h.cold,
                     h.turn,
                     h.rigid,
@@ -594,10 +594,10 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     //    its masked snapshot bottom by > 20pt).
     let masked_row_rect = surface_fill_rect(&snap_long, "secret_row");
     let masked_row_bottom = masked_row_rect[1] + masked_row_rect[3];
+    let restored_clip_bot = rt_long.core().paint.inh_clip_of(&rt_long.core().paint.inh_scratch[row_l])[3];
     assert!(
-        rt_long.core().paint.inh_scratch[row_l].clip[3] - masked_row_bottom > 20.0,
-        "expected restored live inh_scratch clip bottom ({}) to exceed masked snapshot bottom ({masked_row_bottom})",
-        rt_long.core().paint.inh_scratch[row_l].clip[3]
+        restored_clip_bot - masked_row_bottom > 20.0,
+        "expected restored live inh_scratch clip bottom ({restored_clip_bot}) to exceed masked snapshot bottom ({masked_row_bottom})",
     );
     assert_eq!(rt_long.core().paint.row_h, before_row_h_l, "live row_h must be restored");
     assert_eq!(rt_long.core().paint.row_dy, before_row_dy_l, "live row_dy must be restored");

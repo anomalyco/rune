@@ -89,6 +89,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_geom: Vec<(MRect, [f32; 4], [f32; 4])>,
     saved_text: Vec<SavedNodeText>,
     saved_inh: Vec<Inh>,
+    saved_inh_clips: Vec<([f32; 4], [f32; 4])>,
     saved_inh_cold: Vec<InhCold>,
     saved_turn_scratch: Vec<Turn>,
     saved_self_origin_delta: Vec<([f32; 2], [f32; 2])>,
@@ -108,7 +109,7 @@ struct MaskedSnapshotGuard<'a> {
     saved_last_anchors: HashMap<NodeId, ([f32; 4], f32, [f32; 4])>,
     saved_text_rows: HashMap<NodeId, (f32, f32)>,
     saved_stuck: Vec<[f32; 2]>,
-    saved_sticky_frame: Vec<[f32; 8]>,
+    saved_sticky_frame: inh::StickyFrameTable,
     saved_sticky_bands: Vec<(usize, f32)>,
     saved_ime: (Option<[f32; 4]>, crate::OptionAsAlt, crate::ImePurpose),
     saved_input_scroll: HashMap<String, f32>,
@@ -136,6 +137,7 @@ impl Drop for MaskedSnapshotGuard<'_> {
             }
         }
         self.core.paint.inh_scratch = std::mem::take(&mut self.saved_inh);
+        self.core.paint.inh_clips = std::mem::take(&mut self.saved_inh_clips);
         self.core.paint.inh_cold = std::mem::take(&mut self.saved_inh_cold);
         self.core.paint.turn_scratch = std::mem::take(&mut self.saved_turn_scratch);
         self.core.paint.self_origin_delta = std::mem::take(&mut self.saved_self_origin_delta);
@@ -328,6 +330,7 @@ impl RuntimeCore {
             .map(|n| (n.local, n.target, self.tree.tables.node_inset(n)))
             .collect();
         let saved_inh = std::mem::take(&mut self.paint.inh_scratch);
+        let saved_inh_clips = std::mem::take(&mut self.paint.inh_clips);
         let saved_inh_cold = std::mem::take(&mut self.paint.inh_cold);
         let saved_turn_scratch = std::mem::take(&mut self.paint.turn_scratch);
         let saved_self_origin_delta = std::mem::take(&mut self.paint.self_origin_delta);
@@ -360,6 +363,7 @@ impl RuntimeCore {
             saved_geom,
             saved_text: Vec::new(),
             saved_inh,
+            saved_inh_clips,
             saved_inh_cold,
             saved_turn_scratch,
             saved_self_origin_delta,

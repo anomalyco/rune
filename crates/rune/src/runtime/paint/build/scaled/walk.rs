@@ -66,8 +66,10 @@ struct IsolatedNode<'a> {
     subtree_key: Option<&'a str>,
     p: rune_motion::Presented,
     pinh: Inh,
+    pinh_clips: ([f32; 4], [f32; 4]),
     pcold: InhCold,
     parent_cold: u32,
+    parent_clip_id: u16,
     kids_fade: f32,
     snap_disabled: bool,
     is_flight: bool,
@@ -153,6 +155,7 @@ impl RuntimeCore {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;
+            let parent_clip_id = pinh.clip_id;
             if self.tree.nodes[i].hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 if is_sub_root {
                     return Err(invalid(format_args!("element {subtree_key:?} is hidden")));
@@ -163,6 +166,7 @@ impl RuntimeCore {
                 self.paint.seen.set(i, false);
                 continue;
             }
+            let mut pinh_clips = if is_sub_root { (NO_CLIP, NO_CLIP) } else { self.paint.inh_clips_of(&pinh) };
 
             if !is_sub_root && parent_cold != 0 {
                 let first_fade = self.paint.inh_cold_of(&pinh).first_fade;
@@ -229,11 +233,11 @@ impl RuntimeCore {
             }
 
             let kids_fade = if !is_sub_root && self.tree.has_sticky {
-                let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pcold_buf, &pass.layers);
+                let kf = self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &pass.layers);
                 if let Some(ratio) = mode.ratio().filter(|&r| r != 1.0)
                     && let Some(&(_, top)) = self.scroll.sticky_bands.iter().find(|b| Some(b.0) == node_parent)
                 {
-                    pinh.paint_clip[1] = top * ratio;
+                    pinh_clips.1[1] = top * ratio;
                 }
                 kf
             } else {
@@ -242,7 +246,7 @@ impl RuntimeCore {
 
             if raised {
                 let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(&pinh));
-                self.reopen_raised_layers(node_parent, subtree_root, &mut pinh, &mut pc, &mut pass.layers, s);
+                self.reopen_raised_layers(node_parent, subtree_root, &mut pinh, &mut pinh_clips, &mut pc, &mut pass.layers, s);
                 pcold_buf = Some(pc);
             }
 
@@ -251,7 +255,7 @@ impl RuntimeCore {
                 let (root_dy, target_y) = (self.root_y_offset(), self.tree.nodes[i].target[1]);
                 let dest = self.motion.flight_inh(
                     &self.tree.nodes, &self.paint, &self.scene, self.commit.commit_gen(), node_id,
-                    node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pc,
+                    node_parent, !is_sub_root && !flight_in_place, presented_y, target_y, root_dy, s, mode.target_scale(s), self.viewport, false, &mut pinh, &mut pinh_clips, &mut pc,
                 );
                 pcold_buf = Some(pc);
                 dest
@@ -263,7 +267,7 @@ impl RuntimeCore {
             let node = IsolatedNode {
                 index: i,
                 subtree_key: is_sub_root.then_some(subtree_key),
-                p, pinh, pcold, parent_cold, kids_fade, snap_disabled, is_flight, flight_dest,
+                p, pinh, pinh_clips, pcold, parent_cold, parent_clip_id, kids_fade, snap_disabled, is_flight, flight_dest,
             };
             self.paint_isolated_node(&mut pass, &mut target, node, order.get(pos + 1).copied())?;
         }

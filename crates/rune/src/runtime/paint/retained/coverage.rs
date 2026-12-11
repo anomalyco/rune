@@ -234,8 +234,7 @@ impl RuntimeCore {
         };
         self.paint.keep.cycles.begin_retained_capture();
         if open_child_clip && let Some(inh) = self.paint.inh_scratch.get_mut(node_index) {
-            inh.clip = NO_CLIP;
-            inh.paint_clip = NO_CLIP;
+            inh.clip_id = inh::CLIP_DEFAULT;
         }
     }
 
@@ -370,7 +369,7 @@ impl RuntimeCore {
             let parent_clip = node
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
-                .map_or(NO_CLIP, |inh| inh.paint_clip);
+                .map_or(NO_CLIP, |inh| self.paint.inh_paint_clip_of(inh));
             let eff_px = intersect(rect_px, parent_clip);
             if eff_px[2] > eff_px[0] && eff_px[3] > eff_px[1] {
                 tracker.note_unpainted_px(eff_px);

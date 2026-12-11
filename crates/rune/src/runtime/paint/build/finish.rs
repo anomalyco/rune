@@ -2,6 +2,7 @@
 use super::*;
 
 mod frame;
+pub(in crate::runtime) use frame::StickyFrameTable;
 
 #[cfg(feature = "media")]
 pub(super) type VideoClock = crate::video::Clock;
@@ -33,8 +34,10 @@ pub(super) struct NodeFinish<'a> {
     pub(super) s: f32,
     pub(super) p: &'a rune_motion::Presented,
     pub(super) pinh: &'a Inh,
+    pub(super) pinh_clip: [f32; 4],
     pub(super) pcold: &'a InhCold,
     pub(super) parent_cold: u32,
+    pub(super) parent_clip_id: u16,
     pub(super) first_instance: usize,
     pub(super) primitive_start: usize,
     pub(super) surface_start: usize,
@@ -113,7 +116,7 @@ impl RuntimeCore {
     #[inline(always)]
     pub(super) fn finish_node_paint(&mut self, d: NodeFinish<'_>) {
         let NodeFinish {
-            i, n_nodes, s, p, pinh, pcold, parent_cold, first_instance, primitive_start,
+            i, n_nodes, s, p, pinh, pinh_clip, pcold, parent_cold, parent_clip_id, first_instance, primitive_start,
             surface_start, faded_slot, text_start, glyphs_clear, r, r_exact, r_paint_exact, rect_pt,
             screen_r, sc, scale_target, scale_lands_at_one, p_scale_tracked, unscaled, can_snap, gliding, pos_gliding, steps,
             snap_disabled, opens_snap_layer, snap_layer, snap_rest, off_d_rest, un_snapped_offset,
@@ -294,7 +297,7 @@ impl RuntimeCore {
                 dy += rect_pt[1] - p.rect.y - pinh.dy + c[1] / k;
                 (scale, anchor, anchor_to) = (k, [rect_pt[0], rect_pt[1]], [rect_pt[0], rect_pt[1]]);
                 cover_offset = [dx - plain[0], dy - plain[1]];
-                outer = Some([pinh.clip, pcold.fade, pcold.fade_origin]);
+                outer = Some([pinh_clip, pcold.fade, pcold.fade_origin]);
             }
             if self.paint.is_snapshot() { self.paint.snapshot_push_child_clip(i, n.key.as_deref(), pre_child_clip, clip, own_child_fade, skip_paint, effective_opacity, s); }
             let full_clip = intersect(hit_clip, clip);
@@ -362,6 +365,7 @@ impl RuntimeCore {
                             self.tree.node_index.get(&eid).is_some_and(|&ci| self.tree.nodes[ci].parent() == Some(i))
                         }))
             });
+            let clip_id = self.paint.store_inh_clips(parent_clip_id, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(parent_cold, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity,
@@ -370,8 +374,6 @@ impl RuntimeCore {
                 scale,
                 dx,
                 dy,
-                clip: full_clip,
-                paint_clip: clip,
                 group,
                 mark,
                 turn: turn_index,
@@ -388,6 +390,7 @@ impl RuntimeCore {
                     steps,
                     pinh.snap_shifted() || un_snapped_offset,
                 ),
+                clip_id,
             };
             // Shown only under its group's hover, it takes presses where the pointer hovers the
             // group: a press in the same frame as the move that reveals it finds it, as a page's
@@ -396,7 +399,7 @@ impl RuntimeCore {
                 else if group_hidden { (hit_opacity, intersect(rect_pt, pcold.group_rect)) }
                 else { (hit_opacity, rect_pt) };
             if !self.paint.is_masked_snapshot_pass() {
-                self.register_node_hits(i, pinh.clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
+                self.register_node_hits(i, pinh_clip, (hit_opacity, visible), hit_rect, (press_k, press_anchor, hit_press_off));
             }
             if self.tree.has_sticky {
                 self.fade_below_header(i, s);

@@ -10,7 +10,7 @@ use super::super::*;
 impl RuntimeCore {
     pub(super) fn snapshot_node_box(&mut self, node: primitives::NodePaint<'_>) {
         let primitives::NodePaint {
-            i, s, now, pinh, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
+            i, s, now, pinh, pinh_clip, pcold, r, r_exact, raw_edges, shape: (snaps, _, shape_size),
             radii, w, h, sc, o, effective_opacity, m, clip, hit_clip,
             vp, pressed, press_to, loop_value, effect_emitted, cover, scale_motion,
             scale_lands_at_one, snap_rest, default_ring, turn_index, direct_shape_turn,
@@ -458,7 +458,7 @@ impl RuntimeCore {
         if self.tree.nodes[i].vis.cold.get().is_some_and(|c| c.web_image.is_some()) {
             let web_inset = if border_visible { padding_px } else { [0.0; 4] };
             self.record_web_image(
-                i, r, radii, web_inset, effective_opacity, pinh.clip, content_clip, turn_index,
+                i, r, radii, web_inset, effective_opacity, pinh_clip, content_clip, turn_index,
             );
             self.paint.snapshot_warn("web_image", key_arc.as_deref());
         }

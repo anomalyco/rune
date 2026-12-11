@@ -158,8 +158,8 @@ impl RuntimeCore {
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
         let len = k.end[r] as usize - r;
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
-        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_cold)) { differ.push("inherited state"); }
-        if self.tree.has_sticky && self.scroll.sticky_frame[r..r + len] != k.sticky_frame[o..o + len] { differ.push("sticky frames"); }
+        if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
+        if self.tree.has_sticky && (0..len).any(|d| self.scroll.sticky_frame[r + d] != k.sticky_frame[o + d]) { differ.push("sticky frames"); }
         if self.hit.overlay_hits[range(now.overlay(&k.rec_extras))] != *prev.overlay { differ.push("overlay hits"); }
         self.check_kept_common_tails(r, now, was, &mut differ, false, true);
     }

@@ -50,6 +50,7 @@ pub(crate) struct PaintCarry<'a> {
     animated_icons_shown: bool,
     node_animated_icon: bool,
     icon_anim_wake: Option<f64>,
+    inh_clips_len: usize,
     inh_cold_len: usize,
     turn_scratch_len: usize,
     offset_snap_now: Vec<Option<[f32; 2]>>,
@@ -116,6 +117,7 @@ impl Drop for PaintCarry<'_> {
         paint.animated_icons_shown = self.animated_icons_shown;
         paint.node_animated_icon = self.node_animated_icon;
         paint.icon_anim_wake = self.icon_anim_wake;
+        paint.inh_clips.truncate(self.inh_clips_len);
         paint.inh_cold.truncate(self.inh_cold_len);
         paint.turn_scratch.truncate(self.turn_scratch_len);
         paint.offset_snap_now = std::mem::take(&mut self.offset_snap_now);
@@ -169,6 +171,7 @@ impl RuntimeCore {
             animated_icons_shown: self.paint.animated_icons_shown,
             node_animated_icon: self.paint.node_animated_icon,
             icon_anim_wake: self.paint.icon_anim_wake,
+            inh_clips_len: self.paint.inh_clips.len(),
             inh_cold_len: self.paint.inh_cold.len(),
             turn_scratch_len: self.paint.turn_scratch.len(),
             offset_snap_now: std::mem::take(&mut self.paint.offset_snap_now),

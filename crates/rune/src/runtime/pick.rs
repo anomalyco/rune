@@ -253,7 +253,7 @@ impl RuntimeCore {
         } else {
             let n = self.tree.nodes.len();
             let order = self.paint.layer_paint_order();
-            let at = |k: usize| if order.is_empty() { k } else { order[k] };
+            let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
             let count = if order.is_empty() { n } else { order.len() };
             (0..count).rev().map(at).find(|&i| {
                 scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
@@ -316,7 +316,7 @@ impl RuntimeCore {
         } else {
             let n = self.tree.nodes.len();
             let order = self.paint.layer_paint_order();
-            let at = |k: usize| if order.is_empty() { k } else { order[k] };
+            let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
             let count = if order.is_empty() { n } else { order.len() };
             for i in (0..count).rev().map(at) {
                 if scope.is_none_or(|scope| self.tree.is_descendant(i, scope))
@@ -494,7 +494,7 @@ impl RuntimeCore {
             rank.clear();
             rank.resize(n_nodes, 0);
             for (pos, &node_i) in order.iter().enumerate() {
-                if let Some(slot) = rank.get_mut(node_i) {
+                if let Some(slot) = rank.get_mut(node_i as usize) {
                     *slot = pos as u32;
                 }
             }
@@ -547,7 +547,7 @@ impl RuntimeCore {
             let count = if order.is_empty() { self.tree.nodes.len() } else { order.len() };
             let mut leaves = Vec::new();
             for rev in (0..count).rev() {
-                let i = if order.is_empty() { rev } else { order[rev] };
+                let i = if order.is_empty() { rev } else { order[rev] as usize };
                 if self.tree.nodes[i].key.is_some() && self.node_visually_contains(i, x, y) {
                     self.push_hover_leaf_index(&mut leaves, i);
                 }

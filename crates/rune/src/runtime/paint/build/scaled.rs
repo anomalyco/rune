@@ -299,7 +299,7 @@ impl RuntimeCore {
         }
 
         let order: Vec<usize> = if !self.paint.layer_paint_order.is_empty() {
-            self.paint.layer_paint_order.clone()
+            self.paint.layer_paint_order.iter().map(|&idx| idx as usize).collect()
         } else {
             (0..self.tree.nodes.len()).collect()
         };

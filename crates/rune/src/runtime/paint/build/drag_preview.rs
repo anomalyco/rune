@@ -536,17 +536,19 @@ impl RuntimeCore {
             let Some(p) = self.scene.presented(node_id) else { continue };
             let mut pinh = if is_root {
                 let mut h = self.root_inh();
-                (h.dx, h.dy, h.clip, h.paint_clip) = (origin[0], origin[1], NO_CLIP, NO_CLIP);
+                (h.dx, h.dy, h.clip_id) = (origin[0], origin[1], inh::CLIP_DEFAULT);
                 h
             } else {
                 node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr])
             };
             let parent_cold = pinh.cold;
+            let parent_clip_id = pinh.clip_id;
             if pinh.anchor_hidden() || super::super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, i) {
                 pinh.set_anchor_hidden(true);
                 self.paint.inh_scratch[i] = pinh;
                 continue;
             }
+            let mut pinh_clips = if is_root { (NO_CLIP, NO_CLIP) } else { self.paint.inh_clips_of(&pinh) };
             let pcold = *self.paint.inh_cold_of(&pinh);
             let n = &self.tree.nodes[i];
             let own = p.opacity;
@@ -562,7 +564,7 @@ impl RuntimeCore {
                             || n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode).is_some_and(|sh| sh.overlaps())
                             || (n.vis.layer_opacity < 1.0 && own_paints(n) + usize::from(n.vis.shadows.is_empty() && self.motion.has_retreating_shadows(n.id)) >= 2))));
             let (mut clip, mut fade, mut fade_origin, mut rounded) =
-                (pinh.paint_clip, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
+                (pinh_clips.1, pcold.paint_fade, pcold.paint_fade_origin, pcold.rounded);
 
             let screen_units = n.vis.resolve_screen_units(pcold.screen_units);
             let (_, own_sc, sc, _) = pose::resolve_screen_text_scale(
@@ -611,7 +613,7 @@ impl RuntimeCore {
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)
             } else {
-                let mut outer_clip = intersect(pinh.clip, clip);
+                let mut outer_clip = intersect(pinh_clips.0, clip);
                 if let Some((mask, _)) = rounded { outer_clip = intersect(outer_clip, mask); }
                 compose_turn(&mut self.paint.turn_scratch, pinh.turn, own_turn, ([r[0], r[1], w, h], outer_clip))
             };
@@ -627,7 +629,7 @@ impl RuntimeCore {
                 } else {
                     (clip, fade, fade_origin, rounded) = (NO_CLIP, [0.0; 4], NO_CLIP, None);
                 }
-                pinh.clip = NO_CLIP;
+                pinh_clips.0 = NO_CLIP;
             }
             self.paint.drawn[i] = [screen_r[0] / s, screen_r[1] / s, (screen_r[2] - screen_r[0]) / s, (screen_r[3] - screen_r[1]) / s];
             self.paint.set_drawn_scale(i, sc, self.tree.nodes.len());
@@ -642,7 +644,7 @@ impl RuntimeCore {
                 o, skip_paint, in_cache, blur_hole, effect_emitted, glyphs_clear, hit_clip,
                 mut hit_fade, mut hit_origin, primitive_start, surface_start, layer_round, ..
             } = self.open_node_layers(layers::NodeLayers {
-                i, s, now, p: &p, pinh: &pinh, pcold: &pcold, r, r_exact, radii, w, h, sc,
+                i, s, now, p: &p, pinh: &pinh, pinh_clips, pcold: &pcold, r, r_exact, radii, w, h, sc,
                 scale_target: None, m, base_own: 1.0, base_opacity: effective_opacity, effective_opacity, paint_own, loop_value: None, loop_vis: false, hairline_alpha, mark: 0, visible,
                 dissolve: false, additive_parent: false, is_flight: false, allow_cache: false, own_turn, turned_layer_idx,
                 node_turn: node_turn.as_ref(), next, scale_motion: ScaleMotion::Still, vp,
@@ -655,7 +657,7 @@ impl RuntimeCore {
             let painted = !skip_paint && effective_opacity > 0.001 && o > 0.001 && visible;
             let (faded_slot, text_start) = if painted {
                 self.paint_node_box(primitives::NodePaint {
-                    i, s, now, pinh: &pinh, pcold: &pcold, r, r_exact, raw_edges,
+                    i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold: &pcold, r, r_exact, raw_edges,
                     shape: (can_snap, [rect_pt[0], rect_pt[1]], shape_size), radii, w, h, sc, scale_ratio: 1.0,
                     o: o * hairline_alpha, base_own: 1.0, hairline_alpha, effective_opacity, base_opacity: effective_opacity,
                     draw: p.draw, m, clip, hit_clip, fade, fade_origin, vp, pressed: 0.0, press_to: None,
@@ -693,12 +695,14 @@ impl RuntimeCore {
             let mut next_cold = pcold;
             (next_cold.fade, next_cold.fade_origin, next_cold.paint_fade, next_cold.paint_fade_origin) = (hit_fade, hit_origin, fade, fade_origin);
             (next_cold.rounded, next_cold.anchor, next_cold.anchor_to, next_cold.blur, next_cold.screen_units) = (rounded, anchor, anchor_to, blur, screen_units);
+            let clip_id = self.paint.store_inh_clips(if is_root { inh::CLIP_DEFAULT } else { parent_clip_id }, full_clip, clip, &mut next_cold);
             let cold_idx = self.paint.store_inh_cold(if is_root { 0 } else { parent_cold }, next_cold);
             self.paint.inh_scratch[i] = Inh {
                 opacity: effective_opacity, paint_opacity: o, hit_opacity: 0.0, scale: sc,
-                dx: pinh.dx, dy: pinh.dy, clip: full_clip, paint_clip: clip, group: 0.0, mark: 0,
+                dx: pinh.dx, dy: pinh.dy, group: 0.0, mark: 0,
                 turn: turn_index, cold: cold_idx, rigid: pinh.rigid, scale_motion: ScaleMotion::Still,
                 flags: Inh::pack_flags(false, false, false, skip_paint, false, snap_disabled || turn_index != 0, false, false),
+                clip_id,
             };
         }
 

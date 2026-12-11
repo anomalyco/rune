@@ -85,8 +85,8 @@ fn idle_links_keep_and_active_link_hover_press_focus_blur_unmount_repaint_cleanl
     };
     for k in ["card-0", "link-text-0", "card-1", "link-text-1", "card-2", "link-text-2"] {
         let i = idx_of(&copy, k);
-        assert!(copy.core().paint.keep.fits[i], "{k} must pass static_ok");
-        assert!(copy.core().paint.keep.clean[i], "{k} must be clean while idle");
+        assert!(copy.core().paint.keep.scan_flag(i, SCAN_FITS), "{k} must pass static_ok");
+        assert!(copy.core().paint.keep.scan_flag(i, SCAN_CLEAN), "{k} must be clean while idle");
     }
     let idle_kept = copy.core().paint.keep.last_kept;
     assert!(idle_kept >= 6, "expected all 3 link cards kept while idle, got {idle_kept}");

@@ -26,6 +26,14 @@ pub(super) fn current_epoch() -> u32 { EPOCH.load(Ordering::Relaxed) }
 
 const NONE: u32 = u32::MAX;
 
+/// Per-node bitflags packed into `PaintKeep::scan_flags` (`6 Vec<bool> -> 1 Vec<u8>`).
+pub(in crate::runtime::paint) const SCAN_MOVED: u8 = 1 << 0;
+pub(in crate::runtime::paint) const SCAN_CLEAN: u8 = 1 << 1;
+pub(in crate::runtime::paint) const SCAN_FITS: u8 = 1 << 2;
+pub(in crate::runtime::paint) const SCAN_RANGED: u8 = 1 << 3;
+pub(in crate::runtime::paint) const SCAN_KEEP: u8 = 1 << 4;
+pub(in crate::runtime::paint) const SCAN_LIFTED_EXCL: u8 = 1 << 5;
+
 /// `PaintRec::flags` bits.
 const REC_FLAG_FITS: u8 = 1 << 0;
 const REC_FLAG_OWN_HIT: u8 = 1 << 1;
@@ -116,8 +124,9 @@ pub(in crate::runtime) struct PaintKeep {
     pub(in crate::runtime::paint) drawn_scale: Vec<f32>,
     pub(in crate::runtime::paint) seen: super::state::BitVec,
     inh: Vec<Inh>,
+    inh_clips: Vec<([f32; 4], [f32; 4])>,
     inh_cold: Vec<InhCold>,
-    sticky_frame: Vec<[f32; 8]>,
+    sticky_frame: inh::StickyFrameTable,
     pages: Vec<(u16, u32)>,
     prev_pages: Vec<(u16, u32)>,
     pub(in crate::runtime) images: Vec<crate::pixels::Held>,
@@ -126,7 +135,6 @@ pub(in crate::runtime) struct PaintKeep {
     pub(super) prev_dot_cycles: Vec<cycle::dot_cycle::KeptDotCycle>,
     /// Nodes presented again since the last paint.
     pub(in crate::runtime) moved: Vec<NodeId>,
-    moved_at: Vec<bool>,
     /// The window's shared paint state at the last paint, when it could be kept from.
     key: Option<u64>,
     /// Focus state at the last recorded paint, used to dirty only affected nodes instead of
@@ -156,18 +164,14 @@ pub(in crate::runtime) struct PaintKeep {
     /// subtree is as it was.
     pub(in crate::runtime::paint) old: Vec<u32>,
     end: Vec<u32>,
-    clean: Vec<bool>,
-    fits: Vec<bool>,
+    /// Bitpacked per-node scan flags (`SCAN_MOVED`, `SCAN_CLEAN`, `SCAN_FITS`, `SCAN_RANGED`,
+    /// `SCAN_KEEP`, `SCAN_LIFTED_EXCL`) replacing 6 separate `Vec<bool>` buffers.
+    pub(in crate::runtime::paint) scan_flags: Vec<u8>,
     pub(super) fits_stamp: Option<(u64, u32, usize)>,
     pub(super) base_cache: Option<(scan::InhBaseKey, u64)>,
-    /// Nodes a selection or text mark covers this paint.
-    ranged: Vec<bool>,
-    /// What `keep_begin` found for each node while copying is on: its own key and whether it
-    /// may be copied, so `keep_open` doesn't ask again.
+    /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
+    /// doesn't ask again.
     own_at: Vec<u64>,
-    keep_at: Vec<bool>,
-    /// Raised/lifted subtrees and their ancestors excluded from Pass-0 keep and recording.
-    lifted_excl: Vec<bool>,
     /// One past the highest node recorded this paint: the records a layer's backpatch can touch.
     pub(in crate::runtime::paint) hi: usize,
     open: Vec<usize>,
@@ -226,6 +230,8 @@ pub(super) struct PrevHitGeom<'a> {
     pub(super) drawn: &'a [[f32; 4]],
     pub(super) drawn_scale: &'a [f32],
     pub(super) inh: &'a [Inh],
+    pub(super) inh_clips: &'a [([f32; 4], [f32; 4])],
+    pub(super) inh_cold: &'a [InhCold],
 }
 
 impl PrevHitGeom<'_> {
@@ -233,9 +239,25 @@ impl PrevHitGeom<'_> {
     pub(super) fn drawn_scale_at(&self, i: usize) -> f32 {
         self.drawn_scale.get(i).copied().unwrap_or(1.0)
     }
+
+    #[inline(always)]
+    pub(super) fn inh_clip_at(&self, i: usize) -> [f32; 4] {
+        inh::resolve_inh_clips(&self.inh[i], self.inh_clips, self.inh_cold).0
+    }
 }
 
 impl PaintKeep {
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn scan_flag(&self, i: usize, bit: u8) -> bool {
+        self.scan_flags.get(i).is_some_and(|&f| f & bit != 0)
+    }
+
+
+    #[inline(always)]
+    pub(in crate::runtime::paint) fn prev_inh_clips_of(&self, h: &Inh) -> ([f32; 4], [f32; 4]) {
+        inh::resolve_inh_clips(h, &self.inh_clips, &self.inh_cold)
+    }
+
     /// Read-only view of the previous paint frame's swapped hit/help/drawn/inherited buffers.
     #[inline]
     pub(super) fn prev_hit_geom(&self) -> PrevHitGeom<'_> {
@@ -246,6 +268,8 @@ impl PaintKeep {
             drawn: &self.drawn,
             drawn_scale: &self.drawn_scale,
             inh: &self.inh,
+            inh_clips: &self.inh_clips,
+            inh_cold: &self.inh_cold,
         }
     }
 
@@ -327,15 +351,16 @@ impl RuntimeCore {
         k.has_outlines = false;
         k.cycles.begin(self.commit.commits);
         std::mem::swap(&mut self.instances, &mut k.instances);
-        // Reserve the live frame length rather than copying stale peak capacity across both
-        // swap buffers (which would immediately undo rest-time shrinking).
+        // Reserve quantized 1.125× headroom (via `reserve_exact` when slack drops below ~3.125%)
+        // so `+1` streamed glyphs never trigger `RawVec` 2× doubling across both twins while never
+        // copying stale peak capacity across swaps.
         self.instances.clear();
-        self.instances.reserve(k.instances.len());
+        reserve_twin_headroom(&mut self.instances, k.instances.len(), 64);
         use std::mem::swap;
         if self.track_marks {
             swap(&mut self.marks, &mut k.marks);
             self.marks.clear();
-            self.marks.reserve(k.marks.len());
+            reserve_twin_headroom(&mut self.marks, k.marks.len(), 64);
         } else {
             if self.marks.capacity() > 0 { self.marks = Vec::new(); }
             if k.marks.capacity() > 0 { k.marks = Vec::new(); }
@@ -347,20 +372,25 @@ impl RuntimeCore {
         swap(&mut self.scroll.sticky_frame, &mut k.sticky_frame);
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
-        // Reserve only the previous frame's live length across twin buffers (never stale peak
-        // capacity, which would undo rest/trim shrinking across ping-pong swaps).
+        // Reserve quantized 1.125× headroom across twin buffers (never stale peak capacity).
         swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true);
         swap_twin(&mut self.hit.hits, &mut k.hits, false);
         swap_twin(&mut self.hit.wheel_hits, &mut k.wheel, false);
         swap_twin(&mut self.hit.overlay_hits, &mut k.overlay, false);
         swap_twin(&mut self.hit.help_hits, &mut k.help, false);
         swap_twin(&mut self.hit.drop_hits, &mut k.drop, false);
+        swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true);
         swap_twin(&mut k.pages, &mut k.prev_pages, true);
         swap_twin(&mut k.images, &mut k.prev_images, true);
         swap_twin(&mut k.dot_cycles, &mut k.prev_dot_cycles, true);
-        k.recs.clear(); k.recs.resize(self.tree.nodes.len(), PaintRec::default());
-        k.shift.clear(); k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        let n_nodes = self.tree.nodes.len();
+        k.recs.clear();
+        reserve_twin_headroom(&mut k.recs, n_nodes, 64);
+        k.recs.resize(n_nodes, PaintRec::default());
+        k.shift.clear();
+        reserve_twin_headroom(&mut k.shift, n_nodes, 64);
+        k.shift.resize(n_nodes, shift::ShiftRec::default());
         k.open.clear();
         k.open_starts.clear();
         k.has_lifted = false;
@@ -452,12 +482,19 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
+        let fits_stamp = (self.tree.nodes_gen(), current_epoch(), n);
+        if k.fits_stamp == Some(fits_stamp) && k.scan_flags.len() == n {
+            for f in &mut k.scan_flags { *f &= SCAN_FITS; }
+        } else {
+            k.scan_flags.clear();
+            reserve_twin_headroom(&mut k.scan_flags, n, 64);
+            k.scan_flags.resize(n, 0);
+            k.fits_stamp = None;
+        }
         let has_ranged = !sel.is_empty() || !marks.is_empty();
-        k.ranged.clear();
         if has_ranged {
-            k.ranged.resize(n, false);
             for r in sel.iter().chain(marks) {
-                if let Some(at) = k.ranged.get_mut(r.0) { *at = true; }
+                if let Some(at) = k.scan_flags.get_mut(r.0) { *at |= SCAN_RANGED; }
             }
         }
         if has_lifted { scan::prepare_lifted(self, tree_order); }
@@ -471,37 +508,36 @@ impl RuntimeCore {
             k.prev_link_nodes = cur_links;
             return;
         }
-        k.moved_at.clear(); k.moved_at.resize(n, false);
         for id in &k.moved {
-            if let Some(&i) = self.tree.node_index.get(id) && i < n { k.moved_at[i] = true; }
+            if let Some(&i) = self.tree.node_index.get(id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
         }
         scan::mark_focus_dirty(&self.tree, k, self.kbd.focus.path(), cur_focus_flags, cur_default_ring);
         scan::mark_links_dirty(&self.tree, k, cur_links);
         // One past each subtree, and whether each node is as it was.
-        k.end.clear(); k.end.resize(n, n as u32);
-        k.clean.clear(); k.clean.resize(n, false);
-        k.open.clear(); k.own_at.clear(); k.keep_at.clear();
+        k.end.clear(); reserve_twin_headroom(&mut k.end, n, 64); k.end.resize(n, n as u32);
+        k.open.clear(); k.own_at.clear(); reserve_twin_headroom(&mut k.own_at, n, 64);
         let scan_ctx = scan::ScanCtx::new(self, has_ranged);
         for i in 0..n {
             let parent = self.tree.nodes[i].parent();
             let (own, fit) = scan::own_and_dynamic(self, &scan_ctx, i);
             let k = &mut self.paint.keep;
             k.own_at.push(own);
-            k.keep_at.push(fit);
+            if fit { k.scan_flags[i] |= SCAN_KEEP; }
             while let Some(&r) = k.open.last() && parent.is_none_or(|p| r > p) {
                 k.end[r] = i as u32;
                 k.open.pop();
             }
             k.open.push(i);
             let o = k.old[i];
+            let moved = (k.scan_flags[i] & SCAN_MOVED) != 0;
             if logging() {
-                let why = if !fit { 0 } else if o == NONE { 1 } else if k.moved_at[i] { 2 } else if k.prev[o as usize].epoch != self.tree.nodes[i].epoch { 3 } else if k.prev[o as usize].own != own { 4 } else { 5 };
+                let why = if !fit { 0 } else if o == NONE { 1 } else if moved { 2 } else if k.prev[o as usize].epoch != self.tree.nodes[i].epoch { 3 } else if k.prev[o as usize].own != own { 4 } else { 5 };
                 k.why[why] += 1;
                 if (why == 2 || why == 3) && log_level() == 2 {
                     eprintln!("rune: paint keep:   {} {}", if why == 2 { "moved" } else { "rebuilt" }, self.tree.nodes[i].path);
                 }
             }
-            k.clean[i] = fit && o != NONE && !k.moved_at[i] && {
+            let is_clean = fit && o != NONE && !moved && {
                 let r = &k.prev[o as usize];
                 let up = parent.map_or(0, |p| (i - p) as u32);
                 r.epoch == self.tree.nodes[i].epoch && r.own == own
@@ -514,13 +550,14 @@ impl RuntimeCore {
                             && (r.up == up || self.tree.nodes[p].looping.is_none())
                     })
             };
+            if is_clean { k.scan_flags[i] |= SCAN_CLEAN; }
         }
         let k = &mut self.paint.keep;
         k.open.clear();
         for i in (0..n).rev() {
             let o = k.old[i];
-            if k.clean[i] && k.prev[o as usize].end - o != k.end[i] - i as u32 {
-                k.clean[i] = false;
+            if (k.scan_flags[i] & SCAN_CLEAN) != 0 && k.prev[o as usize].end - o != k.end[i] - i as u32 {
+                k.scan_flags[i] &= !SCAN_CLEAN;
             }
             if let Some(p) = self.tree.nodes[i].parent() {
                 let up = (i - p) as u32;
@@ -529,8 +566,8 @@ impl RuntimeCore {
                     && k.old[p] != NONE
                     && o >= up
                     && o - up == k.old[p];
-                if !k.clean[i] || !same_slot {
-                    k.clean[p] = false;
+                if (k.scan_flags[i] & SCAN_CLEAN) == 0 || !same_slot {
+                    k.scan_flags[p] &= !SCAN_CLEAN;
                 }
             }
         }
@@ -555,7 +592,7 @@ impl RuntimeCore {
             let k = &mut self.paint.keep;
             k.recs[i].id = self.tree.nodes[i].id;
             k.recs[i].epoch = self.tree.nodes[i].epoch;
-            k.recs[i].set_fits(k.fits[i]);
+            k.recs[i].set_fits((k.scan_flags[i] & SCAN_FITS) != 0);
             return;
         }
         self.paint.keep.node_missed = self.text.atlas.missed();
@@ -582,7 +619,7 @@ impl RuntimeCore {
             glyphs: 0,
             extra_base: NONE,
             range_mask: 0,
-            flags: if self.paint.keep.fits[i] { REC_FLAG_FITS } else { 0 },
+            flags: if (self.paint.keep.scan_flags[i] & SCAN_FITS) != 0 { REC_FLAG_FITS } else { 0 },
             keep,
             capture_slot,
         };
@@ -606,19 +643,42 @@ mod reclip;
 mod shift;
 #[path = "slide.rs"]
 mod slide;
-pub(in crate::runtime::paint) use reclip::{rest_paint_state, shrink_tight_clear, shrink_tight_vec};
+pub(in crate::runtime) use reclip::shrink_live_vec;
+pub(in crate::runtime::paint) use reclip::{
+    headroom_1_125, rest_paint_state, shrink_tight_clear, shrink_tight_vec,
+};
 pub(in crate::runtime::paint) use scan::NodeImage;
 pub(in crate::runtime) use shift::ShiftNode;
 
-/// Swaps `now` and `was`, optionally clears `now`, and reserves only for `was`'s live length
-/// (never copying stale peak `was.capacity()`, which would undo rest/trim shrinking across twins).
+/// Ensures `now` has room for `was_len` plus refill slack without hitting `RawVec`'s 2× doubling:
+/// when remaining capacity drops below `was_len + max(was_len >> 5, 16)`, allocates exact `1.125×`
+/// quantized headroom via `reserve_exact`.
+#[inline]
+pub(in crate::runtime::paint) fn reserve_twin_headroom<T>(
+    now: &mut Vec<T>,
+    was_len: usize,
+    floor: usize,
+) {
+    if was_len == 0 {
+        return;
+    }
+    let low_water = was_len.saturating_add((was_len >> 5).max(16));
+    if now.capacity() < low_water {
+        let target = headroom_1_125(was_len, floor);
+        let add = target.saturating_sub(now.len());
+        if add > 0 {
+            now.reserve_exact(add);
+        }
+    }
+}
+
+/// Swaps `now` and `was`, optionally clears `now`, and reserves quantized `1.125×` headroom for
+/// `was`'s live length (never copying stale peak `was.capacity()`, and avoiding 2× `RawVec`
+/// doubling on `+1` streamed growth).
 fn swap_twin<T>(now: &mut Vec<T>, was: &mut Vec<T>, clear: bool) {
     std::mem::swap(now, was);
     if clear { now.clear(); }
-    let need = was.len();
-    if now.capacity() < need {
-        now.reserve(need.saturating_sub(now.len()));
-    }
+    reserve_twin_headroom(now, was.len(), 64);
 }
 
 #[cfg(test)]

@@ -280,7 +280,7 @@ impl RuntimeCore {
         let press_parent = self.tree.nodes[press_idx].parent();
         let press_clip_px = press_parent
             .and_then(|p| self.paint.inh_scratch.get(p))
-            .map_or(NO_CLIP, |h| h.clip);
+            .map_or(NO_CLIP, |h| self.paint.inh_clip_of(h));
         let hit_clip_pt = press_clip_px.map(|v| v / s);
         let arm_logical_scroll_y = st.offset as f32;
 

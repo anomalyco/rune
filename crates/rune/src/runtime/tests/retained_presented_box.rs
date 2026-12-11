@@ -582,8 +582,8 @@ fn assert_bottom_edge_scroll_and_nested_card_clip(clip_root: bool) {
 
     if clip_root {
         assert!(
-            rt.core().paint.inh_scratch[scroller_i].clip[3] <= 200.5
-                && rt.core().paint.inh_scratch[rich4_i].clip[3] <= 200.5,
+            rt.core().paint.inh_clip_of(&rt.core().paint.inh_scratch[scroller_i])[3] <= 200.5
+                && rt.core().paint.inh_clip_of(&rt.core().paint.inh_scratch[rich4_i])[3] <= 200.5,
             "clip_root test must exercise inherited viewport clip on scroll root and descendants"
         );
     }

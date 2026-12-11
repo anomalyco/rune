@@ -352,7 +352,7 @@ impl RuntimeCore {
                     let parent_clip_top = self.screen_clip_of_parent(n.parent())[1];
                     let parent_paint_top = n.parent()
                         .and_then(|p| self.paint.inh_scratch.get(p))
-                        .map_or(parent_clip_top, |h| h.paint_clip[1].max(parent_clip_top));
+                        .map_or(parent_clip_top, |h| self.paint.inh_paint_clip_of(h)[1].max(parent_clip_top));
                     if self.motion.launches().source_top(n.id).is_some_and(|st| st * s >= parent_paint_top - 1.0) {
                         clip[1] = clip[1].max(parent_paint_top);
                     }

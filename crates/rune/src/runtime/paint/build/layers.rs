@@ -57,6 +57,7 @@ pub(super) struct NodeLayers<'a> {
     pub(super) now: f64,
     pub(super) p: &'a rune_motion::Presented,
     pub(super) pinh: &'a Inh,
+    pub(super) pinh_clips: ([f32; 4], [f32; 4]),
     pub(super) pcold: &'a InhCold,
     pub(super) r: [f32; 4],
     pub(super) r_exact: [f32; 4],
@@ -165,7 +166,7 @@ impl RuntimeCore {
         let focus_keyboard = self.kbd.focus.keyboard();
         let focus_path = self.kbd.focus.path();
         for index in 0..if self.tree.has_dissolve { n_nodes } else { 0 } {
-            let i = self.paint.layer_paint_order.get(index).copied().unwrap_or(index);
+            let i = self.paint.layer_paint_order.get(index).map_or(index, |&idx| idx as usize);
             let n = &self.tree.nodes[i];
             let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_scratch[p].group);
             self.paint.inh_scratch[i].group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
@@ -205,7 +206,7 @@ impl RuntimeCore {
     pub(super) fn open_node_layers(&mut self, node: NodeLayers<'_>) -> LayerScope {
         if self.paint.is_snapshot() { return self.snapshot_open_node_layers(node); }
         let NodeLayers {
-            i, s, now, p, pinh, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
+            i, s, now, p, pinh, pinh_clips, pcold, r, r_exact, radii, w, h, sc, scale_target, m,
             base_own, base_opacity, effective_opacity, paint_own, loop_value, loop_vis, hairline_alpha, mark, visible, dissolve,
             additive_parent, is_flight, allow_cache, own_turn, turned_layer_idx, node_turn, next, scale_motion, vp,
             paint_state_hash, glyph_count, clip, fade, fade_origin, rounded, isolate,
@@ -275,7 +276,7 @@ impl RuntimeCore {
                     && est_bounds[3] >= clip[1].max(vp[1]) - m
                     && est_bounds[1] <= clip[3].min(vp[3]) + m,
                 Some(t) => !t.is_singular() && {
-                    let lc = intersect(pinh.clip, *clip);
+                    let lc = intersect(pinh_clips.0, *clip);
                     let sb = t.bbox(est_bounds);
                     let oc = t.outer_clip;
                     lc[2] > lc[0] && lc[3] > lc[1] && oc[2] > oc[0] && oc[3] > oc[1]
@@ -318,7 +319,7 @@ impl RuntimeCore {
             });
             (mask_r, radii)
         });
-        let mut hit_clip = intersect(pinh.clip, *clip);
+        let mut hit_clip = intersect(pinh_clips.0, *clip);
         if let Some((rect, _)) = own_round { hit_clip = intersect(hit_clip, rect); }
         let (mut hit_fade, mut hit_origin) = (pcold.fade, pcold.fade_origin);
         inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
@@ -755,30 +756,11 @@ impl RuntimeCore {
             if src_size.0 == 0 || src_size.1 == 0 {
                 continue;
             }
-            let (drawn_rect, crop) = crate::pixels::fit_in_exact(
-                tex.fit(),
-                surface_place,
-                el_rect,
-                exact_size,
-                src_size,
-                snap_u,
-            );
+            let (drawn_rect, crop) = crate::pixels::fit_in_exact(tex.fit(), surface_place, el_rect, exact_size, src_size, snap_u);
             let span = [crop[2] - crop[0], crop[3] - crop[1]];
-            let mip_size = if span[0] > 0.0 && span[1] > 0.0 {
-                [drawn_rect[2] / span[0], drawn_rect[3] / span[1]]
-            } else {
-                [0.0; 2]
-            };
-            if drawn_rect[2] > 0.0
-                && drawn_rect[3] > 0.0
-                && span[0] > 0.0
-                && span[1] > 0.0
-                && let Some((image, next, _held)) = self.images.place_at_filtered_held(
-                    tex.pixels(),
-                    mip_size,
-                    Some(now),
-                    image_filter,
-                )
+            let mip_size = if span[0] > 0.0 && span[1] > 0.0 { [drawn_rect[2] / span[0], drawn_rect[3] / span[1]] } else { [0.0; 2] };
+            if drawn_rect[2] > 0.0 && drawn_rect[3] > 0.0 && span[0] > 0.0 && span[1] > 0.0
+                && let Some((image, next, _held)) = self.images.place_at_filtered_held(tex.pixels(), mip_size, Some(now), image_filter)
             {
                 if let Some(at) = next {
                     self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
@@ -796,12 +778,7 @@ impl RuntimeCore {
                 out[slot_idx] = crate::render::ElementShaderTexture {
                     page: Some(image.page as u32),
                     atlas_uv: [ax + ox, ay + oy, sw, sh],
-                    place_rect: [
-                        drawn_rect[0] - el_rect[0],
-                        drawn_rect[1] - el_rect[1],
-                        drawn_rect[2],
-                        drawn_rect[3],
-                    ],
+                    place_rect: [drawn_rect[0] - el_rect[0], drawn_rect[1] - el_rect[1], drawn_rect[2], drawn_rect[3]],
                     size: [src_size.0 as f32, src_size.1 as f32],
                     flags,
                     content_tag,

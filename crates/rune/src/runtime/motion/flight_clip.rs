@@ -153,11 +153,11 @@ impl FlightClips {
         clip_scale: f32,
         viewport: (f32, f32),
         live: bool,
-        pinh: &mut Inh,
+        pinh_clips: &mut ([f32; 4], [f32; 4]),
         pcold: &mut InhCold,
     ) {
         let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else { return };
-        let dest_px = pinh.clip;
+        let dest_px = pinh_clips.0;
         let dest_pt = clip_px_to_pt(dest_px, clip_scale);
         let blended_pt = blend_clip(entry.from, dest_pt, travel, viewport);
         if live {
@@ -171,8 +171,7 @@ impl FlightClips {
         adjust_edge_fade(&mut pcold.fade, &mut pcold.fade_origin, dest_px, blended_px, travel);
         pcold.paint_fade = pcold.fade;
         pcold.paint_fade_origin = pcold.fade_origin;
-        pinh.clip = blended_px;
-        pinh.paint_clip = blended_px;
+        *pinh_clips = (blended_px, blended_px);
     }
 
     pub(super) fn rest(&mut self) {

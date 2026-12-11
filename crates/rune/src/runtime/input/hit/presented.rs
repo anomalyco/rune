@@ -205,7 +205,7 @@ impl RuntimeCore {
         };
         if root_idx == Some(i) { return crate::runtime::intersect(shift(clip_pt, root_t), outer); }
         let Some(root) = root_idx else { return crate::runtime::intersect(shift(clip_pt, d), outer); };
-        let root_clip = self.paint.inh_scratch.get(root).map_or(crate::render::NO_CLIP, |h| h.clip).map(|v| v / self.env.scale);
+        let root_clip = self.paint.inh_scratch.get(root).map_or(crate::render::NO_CLIP, |h| self.paint.inh_clip_of(h)).map(|v| v / self.env.scale);
         let mut res = crate::runtime::intersect(shift(root_clip, root_t), outer);
         if root_clip.iter().all(|v| v.abs() >= open) { return crate::runtime::intersect(shift(clip_pt, d), res); }
         let mut cur = if include_self { Some(i) } else { self.tree.nodes[i].parent() };

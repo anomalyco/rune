@@ -275,7 +275,7 @@ impl RuntimeCore {
         let n_nodes = self.tree.nodes.len();
         let order = self.paint.layer_paint_order();
         let count = if order.is_empty() { n_nodes } else { order.len() };
-        let at = |k: usize| if order.is_empty() { k } else { order[k] };
+        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
         let Some(target_pos) = (0..count).find(|&k| at(k) == target_idx) else {
             return Vec::new();
         };

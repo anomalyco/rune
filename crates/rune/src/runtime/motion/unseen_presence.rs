@@ -187,6 +187,8 @@ impl RuntimeCore {
             let nodes = &self.tree.nodes;
             let drawn = &self.paint.drawn;
             let inh = &self.paint.inh_scratch;
+            let inh_clips = &self.paint.inh_clips;
+            let inh_cold = &self.paint.inh_cold;
             let turns = &self.paint.turn_scratch;
             v.entering.retain(|key| {
                 let Some(&id) = path_ids.get(node_path(path, Some(key), 0).as_str()) else { return false };
@@ -198,7 +200,7 @@ impl RuntimeCore {
                 if rh <= 1e-4 && grows.get(&id).is_some_and(|g| g.h <= 1e-4 && g.target > 1e-4) {
                     return true;
                 }
-                let clip = screen_clip_of(nodes[i].parent(), inh, turns);
+                let clip = screen_clip_of(nodes[i].parent(), inh, inh_clips, inh_cold, turns);
                 let shows = (x + rw).min(clip[2] / s).min(w) > x.max(clip[0] / s).max(0.0)
                     && (y + rh).min(clip[3] / s).min(h) > y.max(clip[1] / s).max(0.0);
                 if !shows { land.push(id); }

@@ -5,10 +5,10 @@ use super::*;
 impl RuntimeCore {
     /// Node `i` inherits `pinh`: copies its subtree from the last paint when that's what it would
     /// paint, and returns how many nodes it holds.
-    pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
+    pub(in crate::runtime) fn keep_or_paint(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, glyph_count: &mut usize) -> Option<usize> {
         // Only a node that can be copied needs what it inherits.
         if !self.paint.keep.recording || self.paint.keep.in_lifted || !self.paint.keep.recs[i].keep { return None; }
-        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pcold_buf);
+        let (inh, inh_base) = scan::cached_inh_keys(&mut self.paint.keep.base_cache, &self.paint.inh_cold, &self.paint.pixel_snap, &self.tree.nodes, self.tree.has_sticky, &self.scroll.sticky_frame, i, pinh, pinh_clips, pcold_buf);
         self.paint.keep.recs[i].inh = inh;
         let sr = &mut self.paint.keep.shift[i];
         sr.inh_base = inh_base;
@@ -16,7 +16,7 @@ impl RuntimeCore {
         let atlas_stamp = self.keep_atlas_stamp();
         if self.paint.keep.on && self.paint.keep.atlas_stamp != atlas_stamp { self.paint.keep.on = false; }
         let k = &self.paint.keep;
-        if !k.on || !k.clean[i] { return None; }
+        if !k.on || !k.scan_flag(i, SCAN_CLEAN) { return None; }
         let o = k.old[i] as usize;
         let r = k.prev[o];
         let end = k.end[i] as usize;
@@ -41,7 +41,7 @@ impl RuntimeCore {
             }
             None
         } else {
-            Some(shift::plan(self, i, o, pinh, pcold, inh, inh_base)?)
+            Some(shift::plan(self, i, o, pinh, pinh_clips, pcold, inh, inh_base)?)
         };
         if r.capture_slot != 0 {
             let sr = self.paint.keep.prev_shift[o];
@@ -124,7 +124,32 @@ impl RuntimeCore {
                 }
             }
         }
-        if self.tree.has_sticky { self.scroll.sticky_frame[i..end].copy_from_slice(&paint.keep.sticky_frame[o..o + len]); }
+        if !paint.keep.inh_clips.is_empty() {
+            let mut last = (0u16, 0u16);
+            for d in 0..len {
+                let idx = i + d;
+                let old_cid = paint.inh_scratch[idx].clip_id;
+                if old_cid != inh::CLIP_DEFAULT && old_cid != inh::CLIP_OVERFLOW {
+                    if old_cid == last.0 {
+                        paint.inh_scratch[idx].clip_id = last.1;
+                    } else {
+                        let (c, pc) = paint.keep.inh_clips[(old_cid - 1) as usize];
+                        let parent_cid = self.tree.nodes[idx].parent().map_or(inh::CLIP_DEFAULT, |pr| paint.inh_scratch[pr].clip_id);
+                        let mut cur_cold = *paint.inh_cold_of(&paint.inh_scratch[idx]);
+                        let new_cid = inh::store_inh_clips_into(&mut paint.inh_clips, parent_cid, c, pc, &mut cur_cold);
+                        paint.inh_scratch[idx].clip_id = new_cid;
+                        if new_cid == inh::CLIP_OVERFLOW {
+                            let cur_c = paint.inh_scratch[idx].cold;
+                            let new_cold = paint.store_inh_cold(cur_c, cur_cold);
+                            paint.inh_scratch[idx].cold = new_cold;
+                        } else {
+                            last = (old_cid, new_cid);
+                        }
+                    }
+                }
+            }
+        }
+        if self.tree.has_sticky { self.scroll.sticky_frame.copy_range_from(i, o, len, &paint.keep.sticky_frame); }
         // Records for the next paint, as if it had painted them here.
         let k = &mut paint.keep;
         k.shift[i..end].copy_from_slice(&k.prev_shift[o..o + len]);

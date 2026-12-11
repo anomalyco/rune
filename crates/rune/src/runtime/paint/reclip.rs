@@ -9,6 +9,7 @@ use crate::runtime::rect::intersect;
 #[path = "reclip/rest.rs"]
 mod rest;
 
+pub(in crate::runtime) use rest::{headroom_1_125, shrink_live_vec};
 pub(in crate::runtime::paint) use rest::{rest_paint_state, shrink_tight_clear, shrink_tight_vec};
 
 /// Clip edge magnitude at or past which an edge represents open `NO_CLIP` and never shifts.

@@ -215,7 +215,8 @@ pub(super) fn note_painted(rt: &mut RuntimeCore, i: usize, info: ShiftNode) {
                 && info.r == info.screen_r
                 && {
                     let h = &rt.paint.inh_scratch[i];
-                    !(h.paint_clip[2] > h.paint_clip[0] && h.paint_clip[3] > h.paint_clip[1]) && rt.paint.inh_cold_of(h).rounded.is_none()
+                    let pc = rt.paint.inh_paint_clip_of(h);
+                    !(pc[2] > pc[0] && pc[3] > pc[1]) && rt.paint.inh_cold_of(h).rounded.is_none()
                 }));
 
     if info.visible
@@ -324,11 +325,13 @@ pub(super) fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: Pain
 
 /// Decides whether clean subtree `i` (previously at `o`) can be reused by shifting its last
 /// paint by the rigid scroll delta in `pinh`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
     rt: &RuntimeCore,
     i: usize,
     o: usize,
     pinh: &Inh,
+    pinh_clips: ([f32; 4], [f32; 4]),
     pcold: &InhCold,
     inh_full: u64,
     inh_base: u64,
@@ -382,15 +385,17 @@ pub(super) fn plan(
         return None;
     }
     let old_parent = rt.tree.nodes[i].parent().map(|p| k.old[p] as usize);
+    let (pinh_clip, pinh_paint_clip) = pinh_clips;
     let (old_outer_clip, old_outer_paint_clip, old_group_rect, old_fade_origin, old_paint_fade_origin) = match old_parent {
         Some(po) => {
             let ph = k.inh[po];
+            let (pc_c, pc_pc) = k.prev_inh_clips_of(&ph);
             let oc = ph.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-            (ph.clip, ph.paint_clip, oc.group_rect, oc.fade_origin, oc.paint_fade_origin)
+            (pc_c, pc_pc, oc.group_rect, oc.fade_origin, oc.paint_fade_origin)
         }
-        None => (pinh.clip, pinh.paint_clip, inh::DEFAULT_GROUP_RECT, crate::render::NO_CLIP, crate::render::NO_CLIP),
+        None => (pinh_clip, pinh_paint_clip, inh::DEFAULT_GROUP_RECT, crate::render::NO_CLIP, crate::render::NO_CLIP),
     };
-    let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh.clip, old_outer_paint_clip, pinh.paint_clip);
+    let clip_axes = super::reclip::changed_axes(old_outer_clip, pinh_clip, old_outer_paint_clip, pinh_paint_clip);
     let clip_changed = clip_axes != 0;
     let fade_axes = super::reclip::fade_origin_changed_axes(old_fade_origin, pcold.fade_origin, old_paint_fade_origin, pcold.paint_fade_origin);
     let fade_origin_changed = fade_axes != 0;
@@ -494,7 +499,7 @@ pub(super) fn plan(
     }
 
     let vp = rt.paint.retained_capture_cull_px().unwrap_or(k.vp);
-    let vis_clip = pinh.paint_clip;
+    let vis_clip = pinh_paint_clip;
     let mode = if (sr.flags & ANY_SEEN) == 0 {
         if (sr.flags & SHIFT_OFF) == 0
             || (fade_origin_changed && (sr.flags & INNER_CLIP) != 0)
@@ -525,7 +530,7 @@ pub(super) fn plan(
             || (has_scroll_err && (sr.flags & HAS_UNBOXED_SHAPE) != 0)
             || ((sr.flags & INNER_ROUND) != 0 && (sr.flags & HAS_TEXT_FADE) != 0)
             || ((clip_changed || fade_origin_changed)
-                && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh.clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
+                && (super::reclip::blocked_by_mask_or_fade(pcold, (old_outer_clip, pinh_clip), (old_outer_paint_clip, vis_clip), (old_fade_origin, old_paint_fade_origin), no_inner_clip_or_layer)
                     || (clip_changed && (sr.flags & (HAS_LAYER | INNER_ROUND)) != 0 && layers::has_open_edge(old_outer_paint_clip))))
         {
             return None;
@@ -541,7 +546,7 @@ pub(super) fn plan(
                 return None;
             }
         }
-        let mut safe = intersect(intersect(pinh.clip, vis_clip), vp);
+        let mut safe = intersect(intersect(pinh_clip, vis_clip), vp);
         if clip_changed {
             safe = super::reclip::safe_with_old(safe, old_outer_clip, old_outer_paint_clip);
         }
@@ -599,7 +604,7 @@ pub(super) fn plan(
         recompute_drawn_y,
         old_outer_clip,
         old_outer_paint_clip,
-        outer_clip: pinh.clip,
+        outer_clip: pinh_clip,
         outer_paint_clip: vis_clip,
         clip_changed,
         outer_group_rect: pcold.group_rect,

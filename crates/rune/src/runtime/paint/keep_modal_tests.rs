@@ -172,8 +172,8 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
                 "{tag} edit-{k}: expected background cards ({card_nodes}) + modal header (3) copied, got {}",
                 rt_copy.core().paint.keep.last_kept,
             );
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-0")], "{tag} edit-{k}: background card-0 must be clean");
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "header")], "{tag} edit-{k}: unchanged modal header must be clean");
+            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "{tag} edit-{k}: background card-0 must be clean");
+            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag} edit-{k}: unchanged modal header must be clean");
             assert!(!rt_copy.core().hit.hits.iter().any(|(id, _)| *id == card0_id), "{tag} edit-{k}: copied background must emit no hits");
             assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == close_btn_id), "{tag} edit-{k}: copied modal header keeps its hit");
         }
@@ -190,10 +190,10 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
             rt.update(|s, tx| { s.card_ver[2] += 1; tx.instant(); });
         }
         step(&mut rt_dbg, &mut rt_copy, &mut rt_fresh, 1.0 / 60.0, "bg-mutate-under-modal");
-        assert!(!rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-2")], "{tag}: mutated card-2 must repaint");
-        assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "header")], "{tag}: unchanged modal header stays clean");
+        assert!(!rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-2"), SCAN_CLEAN), "{tag}: mutated card-2 must repaint");
+        assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "header"), SCAN_CLEAN), "{tag}: unchanged modal header stays clean");
         if matches!(kind, GridKind::Memo) {
-            assert!(rt_copy.core().paint.keep.clean[idx_of(&rt_copy, "card-0")], "memo: untouched card-0 stays clean");
+            assert!(rt_copy.core().paint.keep.scan_flag(idx_of(&rt_copy, "card-0"), SCAN_CLEAN), "memo: untouched card-0 stays clean");
             assert!(rt_copy.core().paint.keep.last_kept >= 19 * 3 + 3, "memo: 19 untouched cards + header copied");
         }
         assert_ne!(

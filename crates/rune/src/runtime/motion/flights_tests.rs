@@ -356,7 +356,8 @@ fn tall_upward_launch_clips_below_sticky_scroll_header() {
             // Effective clip (accounting for soft_fade_isolate moving paint_clip to BeginLayer)
             // and ElementInfo::visible must stay below the 48 pt sticky header.
             let inh = rt.paint.inh_scratch[idx];
-            let effective_top = inh.clip[1].max(inh.paint_clip[1]);
+            let (inh_clip, inh_pclip) = rt.paint.inh_clips_of(&inh);
+            let effective_top = inh_clip[1].max(inh_pclip[1]);
             assert!(
                 effective_top >= 47.5,
                 "frame {f}: airborne tall launch effective clip top ({effective_top}) crossed sticky header (48.0)"

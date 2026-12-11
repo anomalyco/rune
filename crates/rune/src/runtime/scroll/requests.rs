@@ -22,7 +22,7 @@ pub(crate) struct ScrollTables {
     /// Per node, what its children stick within: the nearest vertical viewport's top and
     /// bottom, then the node's own content box top and bottom (unscaled points), while
     /// `has_sticky`.
-    pub(in crate::runtime) sticky_frame: Vec<[f32; 8]>,
+    pub(in crate::runtime) sticky_frame: crate::runtime::paint::inh::StickyFrameTable,
     /// Sections whose rows fade under their stuck header this frame (`ScrollFade::below_sticky`),
     /// with the paint clip top the header keeps.
     pub(in crate::runtime) sticky_bands: Vec<(usize, f32)>,
@@ -64,7 +64,7 @@ impl ScrollTables {
     pub(in crate::runtime) fn new() -> Self {
         Self {
             stuck: Vec::new(),
-            sticky_frame: Vec::new(),
+            sticky_frame: crate::runtime::paint::inh::StickyFrameTable::new(),
             sticky_bands: Vec::new(),
             fold_sections: HashMap::default(),
             scrolls: HashMap::default(),
