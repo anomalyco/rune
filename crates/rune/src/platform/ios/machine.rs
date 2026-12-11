@@ -115,6 +115,7 @@ pub(crate) struct State {
     pub(crate) wake_timer: Option<Attempt>,
     wake_seq: Seq,
     pub(crate) prefs: SystemPrefs,
+    pub(crate) keyboard_inset_animating: bool,
     pub(crate) display_features: Vec<crate::DisplayFeature>,
     pub(crate) touches: TouchTracker,
     pub(crate) hovering: bool,
@@ -140,6 +141,7 @@ impl Default for State {
             wake_timer: None,
             wake_seq: Seq::default(),
             prefs: SystemPrefs::default(),
+            keyboard_inset_animating: false,
             display_features: Vec::new(),
             touches: TouchTracker::default(),
             hovering: false,
@@ -214,6 +216,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                             state.surface = Surface::Attached { viewport: vp, scale };
                             effects.push(Effect::ResizeSurface { viewport: vp, scale });
                         }
+                        state.keyboard_inset_animating = false;
                         state.prefs.push_env(&mut effects);
                         if state.foreground && !state.visible {
                             state.visible = true;
@@ -323,7 +326,11 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::KeyboardInsetChanged(raw) => {
             let v = insets::sanitize_keyboard_inset(raw);
-            if replace_ne(&mut state.prefs.keyboard_inset, v) { state.emit_pref(&mut effects, Effect::SetKeyboardInset(v)); }
+            let target_changed = replace_ne(&mut state.prefs.keyboard_inset, v);
+            let was_animating = std::mem::replace(&mut state.keyboard_inset_animating, false);
+            if target_changed || was_animating {
+                state.emit_pref(&mut effects, Effect::SetKeyboardInset(v));
+            }
         }
         Event::KeyboardInsetAnimated { begin, end, duration_secs, curve } => {
             let begin = insets::sanitize_keyboard_inset(begin);
@@ -331,12 +338,14 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             let duration_secs = super::keyboard::sanitize_animation_duration(f64::from(duration_secs));
             let target_changed = replace_ne(&mut state.prefs.keyboard_inset, end);
             let animate = duration_secs > 0.0 && !state.prefs.reduced_motion;
-            if target_changed || (animate && begin != end) {
+            let snap_in_flight = !animate && state.keyboard_inset_animating;
+            if target_changed || snap_in_flight || (animate && begin != end) {
                 let effect = if animate {
                     Effect::AnimateKeyboardInset { target: end, duration_secs, curve }
                 } else {
                     Effect::SetKeyboardInset(end)
                 };
+                state.keyboard_inset_animating = animate && matches!(state.surface, Surface::Attached { .. });
                 state.emit_pref(&mut effects, effect);
             }
         }
@@ -377,6 +386,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             animating,
             wake_after_secs,
         } => {
+            if !animating {
+                state.keyboard_inset_animating = false;
+            }
             if !state.can_draw() {
                 ensure_link_stopped(state, &mut effects);
                 return effects;

@@ -181,6 +181,125 @@ fn ios_machine_emits_animated_keyboard_inset_and_snaps_under_reduced_motion_or_z
 }
 
 #[test]
+fn ios_machine_zero_duration_same_target_snaps_active_keyboard_inset_animation() {
+    let mut s = State::default();
+    _ = step(
+        &mut s,
+        Event::WindowAttached {
+            viewport: (393.0, 852.0),
+            scale: 3.0,
+            dark: true,
+            safe_area: [59.0, 0.0, 34.0, 0.0],
+        },
+    );
+    _ = step(&mut s, Event::FrameDone { animating: false, wake_after_secs: None });
+
+    // Start an animated show toward 312 pt.
+    let anim: Vec<_> = step(
+        &mut s,
+        Event::KeyboardInsetAnimated {
+            begin: 0.0,
+            end: 312.0,
+            duration_secs: 0.25,
+            curve: KeyboardCurve::IosKeyboard,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        anim,
+        vec![
+            Effect::AnimateKeyboardInset {
+                target: 312.0,
+                duration_secs: 0.25,
+                curve: KeyboardCurve::IosKeyboard,
+            },
+            Effect::StartDisplayLink,
+        ]
+    );
+    assert!(s.keyboard_inset_animating);
+
+    // Still animating after a mid-flight frame.
+    assert!(step(&mut s, Event::FrameDone { animating: true, wake_after_secs: None }).is_empty());
+    assert!(s.keyboard_inset_animating);
+
+    // A zero-duration event with the SAME target must snap immediately instead of being dropped.
+    let snap: Vec<_> = step(
+        &mut s,
+        Event::KeyboardInsetAnimated {
+            begin: 312.0,
+            end: 312.0,
+            duration_secs: 0.0,
+            curve: KeyboardCurve::IosKeyboard,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(snap, vec![Effect::SetKeyboardInset(312.0)]);
+    assert!(!s.keyboard_inset_animating);
+
+    // Once snapped, a duplicate zero-duration event with the same target is deduplicated.
+    assert!(step(
+        &mut s,
+        Event::KeyboardInsetAnimated {
+            begin: 312.0,
+            end: 312.0,
+            duration_secs: 0.0,
+            curve: KeyboardCurve::IosKeyboard,
+        },
+    )
+    .is_empty());
+
+    // Direct immediate inset update with the same target while an animated hide is in flight
+    // must also snap and stop animating.
+    let hide: Vec<_> = step(
+        &mut s,
+        Event::KeyboardInsetAnimated {
+            begin: 312.0,
+            end: 0.0,
+            duration_secs: 0.25,
+            curve: KeyboardCurve::IosKeyboard,
+        },
+    )
+    .into_iter()
+    .collect();
+    assert_eq!(
+        hide,
+        vec![Effect::AnimateKeyboardInset {
+            target: 0.0,
+            duration_secs: 0.25,
+            curve: KeyboardCurve::IosKeyboard,
+        }]
+    );
+    assert!(s.keyboard_inset_animating);
+
+    let snap_hide: Vec<_> = step(&mut s, Event::KeyboardInsetChanged(0.0)).into_iter().collect();
+    assert_eq!(snap_hide, vec![Effect::SetKeyboardInset(0.0)]);
+    assert!(!s.keyboard_inset_animating);
+    assert!(step(&mut s, Event::KeyboardInsetChanged(0.0)).is_empty());
+
+    // Runtime-side sanity: applying the emitted SetKeyboardInset(312.0) mid-flight snaps
+    // immediately and stops animating.
+    let mut rt = crate::Runtime::new(
+        (),
+        |_: &(), cx: &mut crate::Cx<()>| {
+            _ = cx.keyboard_inset();
+            crate::el().size(393.0, 852.0)
+        },
+        (393.0, 852.0),
+        crate::Env::default(),
+    );
+    assert!(!rt.frame(0.0));
+    rt.animate_keyboard_inset(312.0, 0.25, KeyboardCurve::Linear);
+    assert!(rt.frame(0.05));
+    assert!(rt.keyboard_inset() > 0.0 && rt.keyboard_inset() < 312.0);
+    rt.set_keyboard_inset(312.0);
+    assert_eq!(rt.keyboard_inset(), 312.0);
+    assert_eq!(rt.keyboard_inset_target(), 312.0);
+    assert!(!rt.frame(0.0));
+}
+
+#[test]
 fn session_manager_dismiss_active_resigns_once_and_reopens_on_field_tap() {
     struct FieldState {
         field: crate::edit::TextEdit,

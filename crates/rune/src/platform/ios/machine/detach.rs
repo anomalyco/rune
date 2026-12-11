@@ -103,6 +103,7 @@ pub(super) fn detach_everything(state: &mut State, effects: &mut Effects<Effect>
     }
     if attached {
         state.surface = Surface::Detached;
+        state.keyboard_inset_animating = false;
         effects.push(Effect::DetachSurface);
     }
 }
@@ -114,6 +115,7 @@ pub(super) fn attach_surface(
     effects: &mut Effects<Effect>,
 ) {
     state.surface = Surface::Attached { viewport, scale };
+    state.keyboard_inset_animating = false;
     effects.push(Effect::AttachSurface { viewport, scale });
     state.prefs.push_env(effects);
     if !state.display_features.is_empty() { effects.push(Effect::SetDisplayFeatures(state.display_features.clone())); }
