@@ -138,7 +138,7 @@ pub use tx::{PressActivation, ScrollGlide, Shell, Tx, WakeKey};
 pub use tx::{FocusKind, FocusRequest, KeyedWakeKind, KeyedWakeRequest, Requested, RevealRequest};
 pub use virtual_list::ScrollAnchor;
 pub use virtual_rows::{GridSection, GridSectionItem};
-pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, VisualColdSlot, VisualFlags};
+pub(crate) use visual::{ClipAxes, DEFAULT_PERSPECTIVE_PT, PaintContain, PassiveShapeMode, ShapeBuilder, SubtreeTransform, Transform3d, VisualColdSlot, VisualFlags};
 pub use visual::{Visual, VisualCold, VisualRare};
 pub(crate) use visuals::{GradientGeometry, LinearMask, RadialGradient, ScreenUnitOverride};
 pub use visuals::{DotCycle, DotCycleDot, Outline, RadialRadius, ScaleMode, ScreenScale, Shadow, lottie, lottie_fit, lottie_static};
@@ -703,6 +703,11 @@ impl El {
         /// smoothed [`Live::smooth`](crate::Live::smooth) binding, or a [`Tween<f32>`](crate::Tween).
         /// Non-finite values normalize to `0.0`.
         live_rotate_y(f32 => RotateY);
+        /// Bind perspective rotation about the horizontal axis (`rotateX`) in radians about
+        /// [`origin`](Self::origin), without rebuilding or laying out the view. Positive angles
+        /// tip the top edge away and the bottom edge nearer using [`El::perspective`]; faces at or
+        /// past ±90° are culled. Non-finite values normalize to `0.0`.
+        live_rotate_x(f32 => RotateX);
         /// Bind the [start, end] span of a shape's strokes that draws, as fractions (0 to 1) of
         /// their combined length, as [`Shape::trimmed`](crate::Shape::trimmed) cuts them. A
         /// [`Tween`](crate::Tween) runs a countdown ring or a travelling dash without rebuilding.

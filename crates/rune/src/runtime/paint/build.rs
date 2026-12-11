@@ -247,12 +247,13 @@ impl RuntimeCore {
             let presence_anim = store.is_animating(n.id, prop::PRESENCE);
             let presence_scales = presence_anim && self.scene.presence_scales(n.id);
             let prop_scale_anim = store.is_animating(n.id, prop::SCALE);
-            let own_rotate_y = presented_rotate_y(&self.scene, n);
+            let (own_rotate_x, own_rotate_y) = (presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n));
+            let own_has_3d = own_rotate_x != 0.0 || own_rotate_y != 0.0 || n.vis.has_transform_3d();
             let other_scale_active = prop_scale_anim || own_scale_anim || scale_settling || has_live_scale
                 || (static_k - 1.0).abs() > 1e-5 || (press_k - 1.0).abs() > 1e-5 || loop_scale.is_some();
             let gpu_presence_k = gpu_presence_scale(
                 &self.tree.nodes, self.commit.memo.present_len, i, &p, &pinh, &pcold, self.host.renderer_kind.is_cpu(), self.paint.is_snapshot(),
-                isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_rotate_y,
+                isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_has_3d,
             );
             let (own_sc_rest, own_sc, cpu_presence_scales, cpu_pres_scale) = if gpu_presence_k.is_some() {
                 (1.0, 1.0, false, 1.0)
@@ -373,7 +374,7 @@ impl RuntimeCore {
                 pose::flight_cover(self.motion.launches(), node_id, n, rect_pt, sc)
             } else { None };
             let mut r_exact = if snap_disabled { rect_pt.map(|v| v * s) } else { rect_pt.map(snap_px) };
-            let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && own_rotate_y == 0.0 && !n.vis.has_layer_affine();
+            let base_can_snap = !snap_disabled && p.transform.rotate == 0.0 && !own_has_3d && !n.vis.has_layer_affine();
             let counter_slide_parent = has_loops.then(|| paint_state::PaintState::slide_counter_parent(&self.tree.nodes, &self.motion, i)).flatten();
             let can_snap = base_can_snap && !(counter_slide_parent.is_some()
                 && paint_state::PaintState::slide_glides(&self.tree.nodes, &self.motion, self.reduced_motion, i)
@@ -561,7 +562,7 @@ impl RuntimeCore {
             if flight_dest.is_none() && let Some(py) = sp.pivot_y_px { turn_pivot[1] = py; }
             let own_turn = match gpu_presence_k {
                 Some(k) => resolve_presence_scale_turn(k, turn_pivot),
-                None => resolve_own_turn(p.transform.rotate, own_rotate_y, &n.vis, turn_pivot, sc * s),
+                None => resolve_own_turn(p.transform.rotate, own_rotate_x, own_rotate_y, &n.vis, turn_pivot, sc * s),
             };
             let (node_turn, turn_index) = if pinh.turn == 0 && own_turn.is_none() {
                 (None, 0)

@@ -73,6 +73,7 @@ pub(in crate::runtime) fn prop_name(id: u16) -> &'static str {
         109 => "motion-blur-affine",
         110 => "conic-angle",
         111 => "dash-phase",
+        112 => "rotate-x",
         _ => "custom",
     }
 }
@@ -102,6 +103,8 @@ pub(in crate::runtime) const P_LIVE_W: Prop<f32> = Prop::custom(103, PropClass::
 pub(in crate::runtime) const P_LIVE_H: Prop<f32> = Prop::custom(104, PropClass::Shape);
 /// `El::rotate_y` / `El::live_rotate_y`'s presented perspective rotation about Y, in radians.
 pub(in crate::runtime) const P_ROTATE_Y: Prop<f32> = Prop::custom(107, PropClass::Rotation);
+/// `El::rotate_x` / `El::live_rotate_x`'s presented perspective rotation about X, in radians.
+pub(in crate::runtime) const P_ROTATE_X: Prop<f32> = Prop::custom(112, PropClass::Rotation);
 /// `El::live_motion_blur`'s presented directional smear `[dx, dy]` in logical points.
 pub(in crate::runtime) const P_MOTION_BLUR: Prop<rune_motion::Vec2> = Prop::custom(108, PropClass::Other);
 /// `El::live_motion_blur_affine`'s presented affine smear `[dx, dy, d_angle, d_scale]`.

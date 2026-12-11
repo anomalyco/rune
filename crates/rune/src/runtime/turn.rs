@@ -9,15 +9,9 @@ use crate::render::{
 
 use super::*;
 
-/// Cosine threshold at or below which `El::rotate_y` faces are culled as edge-on (`±90°`) or
-/// back-facing (`cos(radians) <= 1e-6`).
-const BACKFACE_COS_EPS: f64 = 1e-6;
-
-/// True when `rotate_y` (in radians) turns the element's face edge-on or away from the viewer.
-#[inline]
-pub(in crate::runtime) fn is_rotate_y_culled(rotate_y: f32) -> bool {
-    rotate_y.is_finite() && rotate_y != 0.0 && f64::from(rotate_y).cos() <= BACKFACE_COS_EPS
-}
+mod perspective;
+pub(in crate::runtime) use perspective::is_3d_culled_or_singular;
+use perspective::resolve_perspective_turn;
 
 /// Presented `El::rotate_y` / `El::live_rotate_y` angle in radians (`0.0` when unset or
 /// non-finite). Reads `P_ROTATE_Y` from `scene` with fallback to the node's cold authored angle.
@@ -25,6 +19,21 @@ pub(in crate::runtime) fn is_rotate_y_culled(rotate_y: f32) -> bool {
 pub(in crate::runtime) fn presented_rotate_y(scene: &Scene, n: &Node) -> f32 {
     let v = scene.get(n.id, P_ROTATE_Y).unwrap_or(n.vis.rotate_y);
     if v.is_finite() && v != 0.0 { v } else { 0.0 }
+}
+
+/// Presented `El::rotate_x` / `El::live_rotate_x` angle in radians (`0.0` when unset or
+/// non-finite). Reads `P_ROTATE_X` from `scene` with fallback to the node's cold authored angle.
+#[inline]
+pub(in crate::runtime) fn presented_rotate_x(scene: &Scene, n: &Node) -> f32 {
+    let v = scene.get(n.id, P_ROTATE_X).unwrap_or(n.vis.rotate_x);
+    if v.is_finite() && v != 0.0 { v } else { 0.0 }
+}
+
+/// True when any 3D rotation (`rotate_x`, `rotate_y`, `rotate_3d`) or 4×4 matrix
+/// (`transform_4x4`) is active on node `n`.
+#[inline]
+pub(in crate::runtime) fn has_presented_3d(scene: &Scene, n: &Node) -> bool {
+    presented_rotate_y(scene, n) != 0.0 || presented_rotate_x(scene, n) != 0.0 || n.vis.has_transform_3d()
 }
 
 /// A composed 3×3 row-major projective homography in device pixels,
@@ -62,14 +71,17 @@ pub(super) struct Turn {
 #[inline]
 pub(super) fn resolve_own_turn(
     rotate: f32,
+    rotate_x: f32,
     rotate_y: f32,
     vis: &Visual,
     pivot: [f32; 2],
     px_per_pt: f32,
 ) -> Option<LayerTransform> {
     let angle = if rotate.is_finite() && rotate.abs() > 1e-6 { rotate } else { 0.0 };
-    if rotate_y.is_finite() && rotate_y != 0.0 {
-        return resolve_perspective_turn(angle, rotate_y, vis, pivot, px_per_pt);
+    let rx = if rotate_x.is_finite() && rotate_x != 0.0 { rotate_x } else { 0.0 };
+    let ry = if rotate_y.is_finite() && rotate_y != 0.0 { rotate_y } else { 0.0 };
+    if rx != 0.0 || ry != 0.0 || vis.has_transform_3d() {
+        return resolve_perspective_turn(angle, rx, ry, vis, pivot, px_per_pt);
     }
     let Some(affine) = vis.layer_affine() else {
         return (angle != 0.0).then_some(LayerTransform::Rotate { angle, pivot });
@@ -159,87 +171,6 @@ fn resolve_affine_turn(
     Some(LayerTransform::Affine(mat))
 }
 
-#[cold]
-#[inline(never)]
-fn resolve_perspective_turn(
-    angle: f32,
-    rotate_y: f32,
-    vis: &Visual,
-    pivot: [f32; 2],
-    px_per_pt: f32,
-) -> Option<LayerTransform> {
-    let (sin_y, cos_y) = f64::from(rotate_y).sin_cos();
-    // Cull edge-on (±90°) and back-facing surfaces.
-    if !sin_y.is_finite() || !cos_y.is_finite() || cos_y <= BACKFACE_COS_EPS {
-        return Some(LayerTransform::Perspective([0.0; 9]));
-    }
-    // Full turns (e.g. ±2π) are front-facing and upright; reuse the cheaper 2D path.
-    if sin_y.abs() <= 1e-6 {
-        return match vis.layer_affine() {
-            Some(affine) => resolve_affine_turn(angle, affine, pivot, px_per_pt),
-            None => (angle != 0.0).then_some(LayerTransform::Rotate { angle, pivot }),
-        };
-    }
-
-    let px = f64::from(pivot[0]);
-    let py = f64::from(pivot[1]);
-    let k_scale = f64::from(if px_per_pt.is_finite() && px_per_pt > 0.0 { px_per_pt } else { 1.0 });
-    let d_px = f64::from(vis.perspective_pt()) * k_scale;
-    let persp_k = if d_px.is_finite() && d_px > 0.0 { sin_y / d_px } else { 0.0 };
-    if !persp_k.is_finite() {
-        return Some(LayerTransform::Perspective([0.0; 9]));
-    }
-
-    let (m00, m01, m10, m11, tx, ty) = local_affine_2x3(vis.layer_affine(), k_scale);
-    let (sin_z, cos_z) = if angle != 0.0 { f64::from(angle).sin_cos() } else { (0.0, 1.0) };
-
-    // CSS `perspective(d) * rotateZ(angle) * rotateY(rotate_y) * affine` about origin:
-    //   x1 = cos_y * u1,  y1 = v1,  z1 = -sin_y * u1
-    //   x2 = cos_z * x1 - sin_z * y1,  y2 = sin_z * x1 + cos_z * y1
-    //   w  = 1 - z1 / d = 1 + (sin_y / d) * u1
-    let c_zy = cos_z * cos_y;
-    let s_zy = sin_z * cos_y;
-    let l00 = c_zy * m00 - sin_z * m10;
-    let l01 = c_zy * m01 - sin_z * m11;
-    let l02 = c_zy * tx - sin_z * ty;
-    let l10 = s_zy * m00 + cos_z * m10;
-    let l11 = s_zy * m01 + cos_z * m11;
-    let l12 = s_zy * tx + cos_z * ty;
-    let l20 = persp_k * m00;
-    let l21 = persp_k * m01;
-    let l22 = 1.0 + persp_k * tx;
-
-    // Conjugate about `pivot`: u = x - px, v = y - py; sx = px * w + x2, sy = py * w + y2.
-    let h20 = l20;
-    let h21 = l21;
-    let h22 = l22 - l20 * px - l21 * py;
-    let h00 = l00 + px * h20;
-    let h01 = l01 + px * h21;
-    let h02 = l02 - l00 * px - l01 * py + px * h22;
-    let h10 = l10 + py * h20;
-    let h11 = l11 + py * h21;
-    let h12 = l12 - l10 * px - l11 * py + py * h22;
-
-    if h20 == 0.0 && h21 == 0.0 && (h22 - 1.0).abs() <= 1e-12 {
-        // Effectively infinite perspective distance reduces cleanly to a 2×3 affine squash.
-        let mat = [h00 as f32, h01 as f32, h10 as f32, h11 as f32, h02 as f32, h12 as f32];
-        return Some(if mat.iter().all(|v| v.is_finite()) {
-            LayerTransform::Affine(mat)
-        } else {
-            LayerTransform::Affine([0.0; 6])
-        });
-    }
-
-    let hom = [
-        h00 as f32, h01 as f32, h02 as f32,
-        h10 as f32, h11 as f32, h12 as f32,
-        h20 as f32, h21 as f32, h22 as f32,
-    ];
-    if !hom.iter().all(|v| v.is_finite()) {
-        return Some(LayerTransform::Perspective([0.0; 9]));
-    }
-    Some(LayerTransform::Perspective(hom))
-}
 
 #[inline]
 fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
@@ -319,7 +250,7 @@ pub(super) fn gpu_presence_scale(
     dissolve: bool,
     additive_parent: bool,
     is_flight: bool,
-    own_rotate_y: f32,
+    has_3d_turn: bool,
 ) -> Option<f32> {
     let n = &nodes[i];
     let k = p.transform.scale.x;
@@ -341,7 +272,7 @@ pub(super) fn gpu_presence_scale(
         || pinh.skip_paint()
         || !p.mask.is_none()
         || p.transform.rotate != 0.0
-        || own_rotate_y != 0.0
+        || has_3d_turn
         || n.vis.has_layer_affine()
         || !n.vis.cutouts.is_empty()
         || !n.vis.blend_mode().is_normal()
@@ -587,6 +518,10 @@ mod affine_tests;
 #[cfg(test)]
 #[path = "paint/build/perspective_tests.rs"]
 mod perspective_tests;
+
+#[cfg(test)]
+#[path = "paint/build/perspective_3d_tests.rs"]
+mod perspective_3d_tests;
 
 #[cfg(test)]
 #[path = "paint/build/presence_scale_tests.rs"]

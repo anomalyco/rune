@@ -85,7 +85,7 @@ impl RuntimeCore {
                 if (p.transform.scale.x * static_k).abs() <= 1e-6
                     || (p.transform.scale.y * static_k).abs() <= 1e-6
                     || n.vis.cold.get().and_then(|c| c.affine.as_deref()).is_some_and(crate::el::SubtreeTransform::is_singular)
-                    || is_rotate_y_culled(presented_rotate_y(&self.scene, n))
+                    || is_3d_culled_or_singular(presented_rotate_x(&self.scene, n), presented_rotate_y(&self.scene, n), &n.vis)
                 {
                     return true;
                 }

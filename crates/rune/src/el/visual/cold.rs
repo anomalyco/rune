@@ -9,7 +9,7 @@ use crate::el::{LinearMask, Outline, RadialGradient, Shadow};
 use crate::shape::Shape;
 use crate::text::IconSource;
 
-use super::{ClipAxes, PaintContain, ShapeBuilder, SubtreeTransform};
+use super::{ClipAxes, PaintContain, ShapeBuilder, SubtreeTransform, Transform3d};
 
 /// Common visual extras kept inline (`<= 128 B` on 64-bit) behind `Cold<VisualCold>` so icons,
 /// clips, group-opacity elements, and hover/press fill overrides avoid allocating the ~600 B
@@ -183,6 +183,8 @@ pub struct VisualRare {
     pub(crate) rotate_motion: Option<Box<Anim>>,
     /// The curve `El::rotate_y` changes on.
     pub(crate) rotate_y_motion: Option<Box<Anim>>,
+    /// The curve `El::rotate_x` changes on.
+    pub(crate) rotate_x_motion: Option<Box<Anim>>,
     /// `El::child_exit`: how children removed in a commit leave, in place of their own.
     pub(crate) child_exit: Option<Box<Transition>>,
     /// `El::child_exit_motion`: explicit exit curve override for children removed in a commit.
@@ -259,6 +261,8 @@ pub struct VisualRare {
     pub(crate) rotate: f32,
     /// `El::rotate_y`, in radians right-handed about the vertical axis through `origin`.
     pub(crate) rotate_y: f32,
+    /// `El::rotate_x`, in radians about the horizontal axis through `origin`.
+    pub(crate) rotate_x: f32,
     /// `El::perspective` distance in logical points (`0.0` means default `1000.0` pt).
     pub(crate) perspective: f32,
     /// Tangent of `El::slant`'s horizontal box lean (`tan(radians)`), positive leaning the top
@@ -266,6 +270,8 @@ pub struct VisualRare {
     pub(crate) slant: f32,
     /// Cold 2D affine subtree transform (`El::scale_xy`, `El::skew_xy`, `El::transform_matrix`).
     pub(crate) affine: Option<Box<SubtreeTransform>>,
+    /// Cold 3D subtree transform (`El::rotate_3d`, `El::transform_4x4`).
+    pub(crate) transform_3d: Option<Box<Transform3d>>,
     /// Cold linear-gradient alpha mask over the subtree (`El::mask_linear`, `mask_fade_x`, `mask_fade_y`).
     pub(crate) mask: Option<Box<LinearMask>>,
     /// Cold shutter motion-blur configuration (`El::motion_blur`, `live_motion_blur`).
@@ -324,6 +330,7 @@ impl VisualRare {
             .saturating_add(opt_box_bytes(&self.scale_motion))
             .saturating_add(opt_box_bytes(&self.rotate_motion))
             .saturating_add(opt_box_bytes(&self.rotate_y_motion))
+            .saturating_add(opt_box_bytes(&self.rotate_x_motion))
             .saturating_add(opt_box_bytes(&self.child_exit))
             .saturating_add(opt_box_bytes(&self.child_exit_motion))
             .saturating_add(opt_box_bytes(&self.child_exit_opacity_motion))
@@ -331,6 +338,7 @@ impl VisualRare {
             .saturating_add(opt_box_bytes(&self.backdrop_color_matrix))
             .saturating_add(opt_box_bytes(&self.color_matrix))
             .saturating_add(opt_box_bytes(&self.affine))
+            .saturating_add(opt_box_bytes(&self.transform_3d))
             .saturating_add(opt_box_bytes(&self.mask))
             .saturating_add(opt_box_bytes(&self.motion_blur))
     }
@@ -411,6 +419,7 @@ impl Empty for VisualRare {
         origin: None,
         rotate_motion: None,
         rotate_y_motion: None,
+        rotate_x_motion: None,
         child_exit: None,
         child_exit_motion: None,
         child_exit_opacity_motion: None,
@@ -446,9 +455,11 @@ impl Empty for VisualRare {
         blur: 0.0,
         rotate: 0.0,
         rotate_y: 0.0,
+        rotate_x: 0.0,
         perspective: 0.0,
         slant: 0.0,
         affine: None,
+        transform_3d: None,
         mask: None,
         motion_blur: None,
         mark: 0,
