@@ -319,7 +319,7 @@ pub(crate) const TYPE_SELECT_PAUSE: f64 = 1.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum FocusRequest {
     Blur,
-    Focus(String, bool, crate::el::FocusAsk),
+    Focus(Option<String>, String, bool, crate::el::FocusAsk),
 }
 
 /// A list's type-select: nothing typed, or a prefix and when its last letter arrived.
@@ -474,8 +474,8 @@ pub(crate) struct KeyboardState {
     pub(in crate::runtime) focus_before_commit: Option<String>,
     /// `Tx::focus*` or `Tx::blur`: the focus change the next commit applies.
     pub(in crate::runtime) focus_request: Option<FocusRequest>,
-    /// `Tx::focus_when_shown` still waiting for its element: the key and whether its ring shows.
-    pub(in crate::runtime) focus_owed: Option<(String, bool)>,
+    /// `Tx::focus_when_shown*` still waiting for its element: optional ancestor scope key, target key, and whether its ring shows.
+    pub(in crate::runtime) focus_owed: Option<(Option<String>, String, bool)>,
     /// Focused text fields that unmounted without being blurred: while another field holds focus,
     /// remounting one with its old `focused = true` flag does not steal focus back.
     pub(super) unmounted_focused: Vec<std::sync::Weak<crate::edit::History>>,

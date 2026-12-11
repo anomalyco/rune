@@ -155,7 +155,7 @@ fn return_focus_keeps_a_focus_already_asked() {
     assert!(tx.cold.is_some());
     tx.focus("picked", true);
     tx.return_focus("trigger", false);
-    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some(("picked".into(), true, FocusAsk::Focus)));
+    assert_eq!(tx.cold().and_then(|cold| cold.focus_to.clone()), Some((None, "picked".into(), true, FocusAsk::Focus)));
 }
 
 #[test]

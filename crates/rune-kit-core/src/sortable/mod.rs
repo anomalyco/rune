@@ -26,6 +26,8 @@ mod virtual_rows;
 #[cfg(test)]
 mod description_tests;
 #[cfg(test)]
+mod drag_handle_tests;
+#[cfg(test)]
 mod drop_indicator_tests;
 #[cfg(test)]
 mod drop_onto_tests;
@@ -56,8 +58,9 @@ pub use layout::{
     KeyboardStep, SortableGroupLayout, SortableItemLayout, SortableLayout, resolve_pointer_target, step_keyboard_target,
 };
 pub use list::{
-    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableItem,
-    SortableList, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_key, scroll_viewport_key,
+    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableHandle,
+    SortableItem, SortableList, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_handle_key,
+    item_key, scroll_viewport_key,
 };
 pub use machine::{
     SortableDropOnto, SortableEffect, SortableEvent, SortableKeyboardMode, SortableMove, SortableMultiMove,

@@ -6,12 +6,15 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use rune::machine::Effects;
-use rune::{Drag, El, KeyEvent, LiveRegion, Phase, Tx};
+use rune::{Color, Drag, El, KeyEvent, LiveRegion, Phase, Tx};
 
 use super::super::handlers::{
     DragHandlers, DragTurnOutcome, LiftedKey, alt_arrow_step, decode_lifted_key, is_lift_trigger,
 };
-use super::super::items::{SortableDragPresentation, apply_slot_focus_ring, item_key};
+use super::super::items::{
+    SortableDragPresentation, SortableHandle, apply_slot_focus_ring, apply_slot_focus_ring_color, item_handle_key,
+    item_key,
+};
 use super::super::labels::{SortableLabel, resolve as resolve_label};
 use super::super::layout::KeyboardStep;
 use super::super::machine::{PointerCommit, SLOP, SortableKeyboardMode, SortablePhase, SortableState};
@@ -107,12 +110,16 @@ fn collect_virtual_selected<S>(
     (ids.len() > 1).then_some((indices, ids))
 }
 
-fn reveal_and_focus_item(list_key: &str, item_id: &str, tx: &mut Tx) {
-    let key = item_key(list_key, item_id);
-    tx.scroll_into_view(key.clone());
-    tx.focus_when_shown(key, true);
+fn reveal_and_focus_item(list_key: &str, item_id: &str, focus_key: Option<&str>, tx: &mut Tx) {
+    let slot_key = item_key(list_key, item_id);
+    tx.scroll_into_view(slot_key.clone());
+    match focus_key {
+        Some(fk) => tx.focus_when_shown_in(slot_key, fk, true),
+        None => tx.focus_when_shown(slot_key, true),
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_virtual_direct<S: 'static>(
     s: &mut S,
     ctx: &VirtualCtx<S>,
@@ -120,6 +127,7 @@ fn exec_virtual_direct<S: 'static>(
     live_index: usize,
     count: usize,
     up: bool,
+    focus_key: Option<&str>,
     tx: &mut Tx,
 ) {
     let next_index = if up { live_index.saturating_sub(1) } else { (live_index + 1).min(count.saturating_sub(1)) };
@@ -132,7 +140,7 @@ fn exec_virtual_direct<S: 'static>(
         ctx.core.labels.as_ref(),
     ) {
         ctx.core.emit_move(s, mv, tx);
-        reveal_and_focus_item(&ctx.core.list_key, &item.item_id, tx);
+        reveal_and_focus_item(&ctx.core.list_key, &item.item_id, focus_key, tx);
         tx.announce(msg, LiveRegion::Polite);
     }
 }
@@ -162,7 +170,8 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
         }
         Some(LiftedKey::Cancel) => {
             if let Some((item_id, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
-                reveal_and_focus_item(&ctx.core.list_key, &item_id, tx);
+                let fk = vm.take_lifted_focus_key(&item_id);
+                reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
                 tx.announce(msg, LiveRegion::Polite);
             }
             return true;
@@ -174,7 +183,8 @@ fn handle_lifted_key<S: 'static>(s: &mut S, ev: &KeyEvent, ctx: &VirtualCtx<S>, 
                 if let Some(mv) = maybe_mv {
                     ctx.core.emit_move(s, mv, tx);
                 }
-                reveal_and_focus_item(&ctx.core.list_key, &item_id, tx);
+                let fk = vm.take_lifted_focus_key(&item_id);
+                reveal_and_focus_item(&ctx.core.list_key, &item_id, fk.as_deref(), tx);
                 tx.announce(msg, LiveRegion::Polite);
             }
             return true;
@@ -245,11 +255,171 @@ pub(crate) fn wire_virtual_container_handlers<S: 'static>(
                 return;
             }
             if let Some((_, msg)) = ctx.access(s).keyboard_cancel_virtual(ctx.core.labels.as_ref()) {
+                ctx.core.measure.virtual_measure().clear_lifted_focus_key();
                 tx.announce(msg, LiveRegion::Polite);
             }
         });
     }
     list
+}
+
+/// Attaches a post-paint scroll-resync observer to a virtual row slot while a pointer drag is active.
+pub(crate) fn wire_virtual_slot_scroll_resync<S: 'static>(slot: El, ctx: &Rc<VirtualCtx<S>>) -> El {
+    let ctx = ctx.clone();
+    slot.chain_on_drawn_layout_tx(move |s: &mut S, _, tx: &mut Tx| {
+        if !ctx.core.measure.take_scroll_resync_pending() {
+            tx.live_only();
+            return;
+        }
+        resync_virtual_drag_on_scroll(s, tx, &ctx);
+    })
+}
+
+/// Attaches only the lost-release pointer guard to a virtual row slot while a drag is held.
+pub(crate) fn wire_virtual_handle_slot_guard<S: 'static>(slot: El, ctx: &Rc<VirtualCtx<S>>) -> El {
+    let ctx = ctx.clone();
+    slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
+        let st = ctx.access(s);
+        let before = st.is_held();
+        st.observe_pointer([p.window_x, p.window_y]);
+        if before && !st.is_held() {
+            ctx.core.measure.reset_scroll_resync();
+            let vm = ctx.core.measure.virtual_measure();
+            vm.clear_drag_indices();
+            vm.clear_drag_content();
+            tx.animated();
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
+fn attach_virtual_keyboard_and_a11y<S: 'static>(
+    mut target: El,
+    ctx: &Rc<VirtualCtx<S>>,
+    item: &Rc<VirtualItemRef>,
+    index: usize,
+    count: usize,
+    focus_key: Option<String>,
+) -> El {
+    target = target.focusable(true);
+    let focus_key: Option<Rc<str>> = focus_key.map(Rc::from);
+
+    {
+        let ctx = ctx.clone();
+        let item = item.clone();
+        let focus_key = focus_key.clone();
+        target = target.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if ctx.access(s).keyboard_lifted_id() == Some(item.item_id.as_str()) {
+                return handle_lifted_key(s, ev, &ctx, tx);
+            }
+            let count = ctx.core.measure.virtual_measure().count();
+            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
+                return false;
+            };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return false;
+            }
+            if let Some(step) = alt_arrow_step(ev) {
+                exec_virtual_direct(
+                    s,
+                    &ctx,
+                    &item,
+                    live_index,
+                    count,
+                    step == KeyboardStep::Up,
+                    focus_key.as_deref(),
+                    tx,
+                );
+                return true;
+            }
+            if is_lift_trigger(ev, ctx.core.keyboard_mode, tx.key_repeat()) {
+                let msg = ctx.access(s).keyboard_lift_virtual(
+                    item.item_id.clone(),
+                    item.item_label.clone(),
+                    live_index,
+                    count,
+                    ctx.core.labels.as_ref(),
+                );
+                ctx.core.measure.virtual_measure().set_lifted_focus_key(&item.item_id, focus_key.as_deref());
+                tx.focus(ctx.core.list_key.clone(), true);
+                tx.announce(msg, LiveRegion::Polite);
+                return true;
+            }
+            false
+        });
+    }
+
+    for (up, action, label_kind) in
+        [(true, "move-up", SortableLabel::MoveUp), (false, "move-down", SortableLabel::MoveDown)]
+    {
+        let can_step = if up { index > 0 } else { index + 1 < count };
+        if !can_step {
+            continue;
+        }
+        let label = resolve_label(ctx.core.labels.as_ref(), label_kind);
+        let ctx = ctx.clone();
+        let item = item.clone();
+        let focus_key = focus_key.clone();
+        target = target.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
+            let count = ctx.core.measure.virtual_measure().count();
+            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
+                return;
+            };
+            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
+                return;
+            }
+            exec_virtual_direct(s, &ctx, &item, live_index, count, up, focus_key.as_deref(), tx);
+        });
+    }
+
+    target
+}
+
+/// Builds a [`SortableHandle`] binder for one mounted virtual row's dedicated drag handle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_virtual_item_handle<S: 'static>(
+    ctx: &Rc<VirtualCtx<S>>,
+    index: usize,
+    count: usize,
+    item_id: String,
+    item_label: String,
+    selected: bool,
+    draggable: bool,
+    border_focus: Color,
+) -> SortableHandle {
+    let ctx = ctx.clone();
+    let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
+    SortableHandle::new(move |mut handle: El| {
+        let focus_key = match handle.key_ref() {
+            Some(existing) if !existing.is_empty() => existing.to_owned(),
+            _ => {
+                let default_key = item_handle_key(&ctx.core.list_key, &item.item_id);
+                handle = handle.key(default_key.clone());
+                default_key
+            }
+        };
+        if handle.label_ref().is_none() && !item.item_label.trim().is_empty() {
+            handle = handle.label(item.item_label.clone());
+        }
+        if !draggable {
+            return handle;
+        }
+        {
+            let ctx = ctx.clone();
+            let item = item.clone();
+            handle = handle.claims_drag_axis(false).drag_threshold(SLOP).on_drag(
+                move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+                    handle_virtual_drag(s, d, tx, &ctx, &item, true);
+                },
+            );
+        }
+        if ctx.core.keyboard_mode == SortableKeyboardMode::Disabled {
+            return handle;
+        }
+        handle = apply_slot_focus_ring_color(handle, border_focus);
+        attach_virtual_keyboard_and_a11y(handle, &ctx, &item, index, count, Some(focus_key))
+    })
 }
 
 /// Attaches pointer-drag, lost-release guard, idle per-row keyboard lift / `Alt+Arrow` direct
@@ -270,32 +440,11 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
     let item = Rc::new(VirtualItemRef { index, item_id, item_label, selected });
 
     if is_pointer_dragging {
-        let ctx = ctx.clone();
-        slot = slot.chain_on_drawn_layout_tx(move |s: &mut S, _, tx: &mut Tx| {
-            if !ctx.core.measure.take_scroll_resync_pending() {
-                tx.live_only();
-                return;
-            }
-            resync_virtual_drag_on_scroll(s, tx, &ctx);
-        });
+        slot = wire_virtual_slot_scroll_resync(slot, ctx);
     }
 
     if held {
-        let ctx = ctx.clone();
-        slot = slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
-            let st = ctx.access(s);
-            let before = st.is_held();
-            st.observe_pointer([p.window_x, p.window_y]);
-            if before && !st.is_held() {
-                ctx.core.measure.reset_scroll_resync();
-                let vm = ctx.core.measure.virtual_measure();
-                vm.clear_drag_indices();
-                vm.clear_drag_content();
-                tx.animated();
-            } else {
-                tx.live_only();
-            }
-        });
+        slot = wire_virtual_handle_slot_guard(slot, ctx);
     }
 
     if !draggable {
@@ -310,7 +459,7 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
         let item = item.clone();
         slot =
             slot.claims_drag_axis(false).drag_threshold(SLOP).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                handle_virtual_drag(s, d, tx, &ctx, &item);
+                handle_virtual_drag(s, d, tx, &ctx, &item, false);
             });
     }
 
@@ -318,68 +467,17 @@ pub(crate) fn wire_virtual_item_handlers<S: 'static>(
         return slot;
     }
 
-    slot = slot.focusable(true);
-
-    {
-        let ctx = ctx.clone();
-        let item = item.clone();
-        slot = slot.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
-            if ctx.access(s).keyboard_lifted_id() == Some(item.item_id.as_str()) {
-                return handle_lifted_key(s, ev, &ctx, tx);
-            }
-            let count = ctx.core.measure.virtual_measure().count();
-            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
-                return false;
-            };
-            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
-                return false;
-            }
-            if let Some(step) = alt_arrow_step(ev) {
-                exec_virtual_direct(s, &ctx, &item, live_index, count, step == KeyboardStep::Up, tx);
-                return true;
-            }
-            if is_lift_trigger(ev, ctx.core.keyboard_mode, tx.key_repeat()) {
-                let msg = ctx.access(s).keyboard_lift_virtual(
-                    item.item_id.clone(),
-                    item.item_label.clone(),
-                    live_index,
-                    count,
-                    ctx.core.labels.as_ref(),
-                );
-                tx.focus(ctx.core.list_key.clone(), true);
-                tx.announce(msg, LiveRegion::Polite);
-                return true;
-            }
-            false
-        });
-    }
-
-    for (up, action, label_kind) in
-        [(true, "move-up", SortableLabel::MoveUp), (false, "move-down", SortableLabel::MoveDown)]
-    {
-        let can_step = if up { index > 0 } else { index + 1 < count };
-        if !can_step {
-            continue;
-        }
-        let label = resolve_label(ctx.core.labels.as_ref(), label_kind);
-        let ctx = ctx.clone();
-        let item = item.clone();
-        slot = slot.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
-            let count = ctx.core.measure.virtual_measure().count();
-            let Some(live_index) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn) else {
-                return;
-            };
-            if ctx.draggable.as_ref().is_some_and(|p| !p(s, live_index)) {
-                return;
-            }
-            exec_virtual_direct(s, &ctx, &item, live_index, count, up, tx);
-        });
-    }
-
-    slot
+    attach_virtual_keyboard_and_a11y(slot, ctx, &item, index, count, None)
 }
 
-fn handle_virtual_drag<S: 'static>(s: &mut S, d: &mut Drag, tx: &mut Tx, ctx: &VirtualCtx<S>, item: &VirtualItemRef) {
+fn handle_virtual_drag<S: 'static>(
+    s: &mut S,
+    d: &mut Drag,
+    tx: &mut Tx,
+    ctx: &VirtualCtx<S>,
+    item: &VirtualItemRef,
+    use_item_rect_grab: bool,
+) {
     let vm = ctx.core.measure.virtual_measure();
     let count = vm.count();
     let turn = match d.phase {
@@ -395,13 +493,22 @@ fn handle_virtual_drag<S: 'static>(s: &mut S, d: &mut Drag, tx: &mut Tx, ctx: &V
             let snap = ctx.snapshot(live_index, &item.item_id);
             let st = ctx.access(s);
             let was_held = st.is_held();
+            let wp = d.window_point();
+            let grab_offset = if use_item_rect_grab {
+                match snap.dragged_rect {
+                    Some(r) if r[2] > 0.0 && r[3] > 0.0 => [wp[0] - r[0], wp[1] - r[1]],
+                    _ => [d.start_x, d.start_y],
+                }
+            } else {
+                [d.start_x, d.start_y]
+            };
             st.begin_pointer_down(
                 item.item_id.clone(),
                 item.item_label.clone(),
                 None,
                 live_index,
-                d.window_point(),
-                [d.start_x, d.start_y],
+                wp,
+                grab_offset,
                 snap.dragged_rect,
                 snap.scroll_offset,
             );
@@ -450,7 +557,7 @@ fn handle_virtual_drag<S: 'static>(s: &mut S, d: &mut Drag, tx: &mut Tx, ctx: &V
         && !vm.has_cached_drag_content(&item.item_id)
         && let Some(idx) = resolve_live_index(s, count, item.index, &item.item_id, &ctx.id_fn)
     {
-        vm.cache_drag_content(&item.item_id, (ctx.build_row)(s, idx).content);
+        vm.cache_drag_content(&item.item_id, (ctx.build_row)(s, idx).content.into_el(SortableHandle::inert()));
     }
 
     ctx.core.finish_drag_turn(s, tx, turn, true, true);

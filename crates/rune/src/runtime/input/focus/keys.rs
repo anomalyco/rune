@@ -39,8 +39,7 @@ impl RuntimeCore {
     /// Runs for focused text fields too (including one scrolled out of a virtual list), stops at
     /// an active modal or inert boundary, and never runs on key-up.
     pub(in crate::runtime) fn element_key_preview(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let focused = self.focused_index();
-        let i = match focused {
+        let i = match self.focused_index() {
             Some(i) if self.can_focus(i) || (self.is_active_modal(i) && self.reachable(i)) => i,
             None if self.focused_input().is_some() => {
                 let Some(path) = self.kbd.focus.path() else { return false };
@@ -54,21 +53,38 @@ impl RuntimeCore {
             }
             _ => return false,
         };
-        // Step through a portal root's logical owner so `on_key_preview` aligns with `key_layer`
-        // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+        self.dispatch_element_keys(app, i, ev, tx, layer_scope, true)
+    }
+
+    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
+    /// focused text field's keys stay its own.
+    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
+        let Some(i) = self.focused_index() else { return false };
+        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
+        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
+        let took = self.dispatch_element_keys(app, i, ev, tx, layer_scope, false);
+        tx.key_rtl = rtl;
+        took
+    }
+
+    // Step through a portal root's logical owner so element key dispatch aligns with `key_layer`
+    // and `focus_within`, stopping at modal (`allowed`), exiting, or `layer_scope` boundaries.
+    fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.nodes.len();
         let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.nodes.get(j)?.parent())
                 .filter(|&p| p < len)
         })
-            .take(len)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key_preview.clone()?)))
-            .collect();
-        handlers.reverse();
-        let can_target = focused == Some(i)
-            && self.focused_input().is_none()
+        .take(len)
+        .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
+        .filter_map(|j| {
+            let f = if preview { &self.tree.nodes[j].focus.key_preview } else { &self.tree.nodes[j].focus.key };
+            Some((j, f.clone()?))
+        })
+        .collect();
+        if preview { handlers.reverse(); }
+        let can_target = (!preview || (self.focused_index() == Some(i) && self.focused_input().is_none()))
             && self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
         let prev_on_focused = tx.key_on_focused;
         let mut took = false;
@@ -81,38 +97,6 @@ impl RuntimeCore {
             }
         }
         tx.key_on_focused = prev_on_focused;
-        took
-    }
-
-    /// `El::on_key` handlers on the focused element and its ancestors, innermost first. A
-    /// focused text field's keys stay its own.
-    pub(in crate::runtime) fn element_key(&mut self, app: &mut dyn AppDriver, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>) -> bool {
-        let Some(i) = self.focused_index() else { return false };
-        if !self.can_focus(i) || self.focused_input().is_some() { return false; }
-        let len = self.tree.nodes.len();
-        let handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
-            crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                .or_else(|| self.tree.nodes.get(j)?.parent())
-                .filter(|&p| p < len)
-        })
-            .take(len)
-            .take_while(|&j| self.allowed(j) && !self.subtree_exiting(j) && layer_scope.is_none_or(|l| self.node_inside_layer(j, l)))
-            .filter_map(|j| Some((j, self.tree.nodes[j].focus.key.clone()?)))
-            .collect();
-        let rtl = std::mem::replace(&mut tx.key_rtl, self.tree.nodes[i].flow() == crate::el::Flow::Rtl);
-        let can_target = self.edit.focused_link_id(&self.tree.nodes[i]).is_none();
-        let prev_on_focused = tx.key_on_focused;
-        let mut took = false;
-        for (j, f) in handlers {
-            tx.key_on_focused = can_target && j == i;
-            if Tx::took(f(app.states(), ev, tx), tx) {
-                if self.is_node_local_only(j) { tx.local_only = true; }
-                took = true;
-                break;
-            }
-        }
-        tx.key_on_focused = prev_on_focused;
-        tx.key_rtl = rtl;
         took
     }
 
@@ -421,8 +405,11 @@ impl RuntimeCore {
             let redirected = (cb_asked_focus || self.kbd.focus_request != prev_req)
                 && match &self.kbd.focus_request {
                     Some(focus_machine::FocusRequest::Blur) => true,
-                    Some(focus_machine::FocusRequest::Focus(to, ..)) => {
-                        to != &path && key.as_deref() != Some(to.as_str())
+                    Some(focus_machine::FocusRequest::Focus(scope, to, ..)) => {
+                        let out_of_scope = scope.as_deref().is_some_and(|s| {
+                            s.is_empty() || !self.tree.nodes.get(target).and_then(|n| n.parent()).is_some_and(|p| crate::runtime::element_path::in_scope(&self.tree.nodes[p].path, Some(s)))
+                        });
+                        out_of_scope || (to != &path && key.as_deref() != Some(to.as_str()))
                     }
                     None => false,
                 };

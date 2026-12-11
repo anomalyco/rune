@@ -1,7 +1,7 @@
 //! Item, group, drag-presentation builders, stable key helpers, and shared slot styling for
 //! [`SortableList`](super::SortableList).
 
-use rune::{Anim, El, IntoPressHandler, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
+use rune::{Anim, Color, El, IntoPressHandler, LayoutHandler, MotionIntent, Spring, Transition, Tx, TxHandler, el, text};
 
 use super::machine::{SortableState, SortableTarget};
 use super::measure::SortableMeasure;
@@ -79,6 +79,15 @@ pub fn item_key(list_key: &str, item_id: &str) -> String {
     format!("{list_key}-item-{item_id}")
 }
 
+/// Stable element key for the default drag handle of a [`SortableItem::with_handle`] item keyed
+/// `item_id` inside a [`SortableList`](super::SortableList) keyed `list_key`.
+///
+/// Assigned automatically by [`SortableHandle::bind`] when the bound handle element does not
+/// already carry a non-empty [`El::key`].
+pub fn item_handle_key(list_key: &str, item_id: &str) -> String {
+    format!("{list_key}-handle-{item_id}")
+}
+
 /// Stable element key for a group container inside a [`SortableList`](super::SortableList) keyed `list_key`.
 pub fn group_key(list_key: &str, group_id: &str) -> String {
     format!("{list_key}-group-{group_id}")
@@ -106,12 +115,65 @@ pub fn drag_count_badge_key(list_key: &str) -> String {
     format!("{list_key}-drag-count")
 }
 
+/// Dedicated drag-handle binder passed to [`SortableItem::with_handle`]'s content closure.
+///
+/// Call [`Self::bind`] on the element inside the item that should act as the drag and
+/// keyboard-reorder handle. Pointer drag capture, keyboard lift/move/drop and `Alt+Arrow`
+/// handlers, focusability, the kit focus ring, and `"Move up"` / `"Move down"` accessibility
+/// actions attach strictly to that bound element instead of the outer item slot.
+pub struct SortableHandle {
+    binder: Option<Box<dyn FnOnce(El) -> El>>,
+}
+
+impl SortableHandle {
+    /// Returns an inert binder that leaves elements unchanged (for read-only lists without
+    /// `.state(...)` or cached drag-preview snapshots).
+    pub(crate) fn inert() -> Self {
+        Self { binder: None }
+    }
+
+    /// Creates a handle binder backed by `bind`.
+    pub(crate) fn new(bind: impl FnOnce(El) -> El + 'static) -> Self {
+        Self { binder: Some(Box::new(bind)) }
+    }
+
+    /// Attaches sortable pointer drag capture, keyboard reorder handlers, focusability, the kit
+    /// focus ring, and reorder accessibility actions onto `handle`.
+    ///
+    /// Preserves any non-empty [`El::key`] and [`El::label`] already set on `handle`; otherwise
+    /// assigns [`item_handle_key`] and falls back to the item's accessible label.
+    pub fn bind(self, handle: El) -> El {
+        match self.binder {
+            Some(bind) => bind(handle),
+            None => handle,
+        }
+    }
+}
+
+pub(crate) enum SortableItemContent {
+    Direct(El),
+    WithHandle(Box<dyn FnOnce(SortableHandle) -> El>),
+}
+
+impl SortableItemContent {
+    pub(crate) fn has_handle(&self) -> bool {
+        matches!(self, Self::WithHandle(_))
+    }
+
+    pub(crate) fn into_el(self, handle: SortableHandle) -> El {
+        match self {
+            Self::Direct(el) => el,
+            Self::WithHandle(build) => build(handle),
+        }
+    }
+}
+
 /// One sortable item wrapping any arbitrary [`El`] (of any height).
 pub struct SortableItem {
     pub(crate) id: String,
     pub(crate) label: String,
     pub(crate) description: Option<String>,
-    pub(crate) content: El,
+    pub(crate) content: SortableItemContent,
     pub(crate) selected: bool,
     pub(crate) draggable: bool,
     pub(crate) allow_drop_onto: Option<bool>,
@@ -127,10 +189,26 @@ impl SortableItem {
     /// announcements and `El::label`), and arbitrary `content` element.
     #[inline]
     pub fn new(id: impl Into<String>, label: impl Into<String>, content: El) -> Self {
-        Self::new_inner(id.into(), label.into(), content)
+        Self::new_inner(id.into(), label.into(), SortableItemContent::Direct(content))
     }
 
-    fn new_inner(id: String, label: String, content: El) -> Self {
+    /// Creates a sortable item whose pointer drag capture, keyboard reorder handlers, focus, and
+    /// `"Move up"` / `"Move down"` accessibility actions attach strictly to the element bound via
+    /// [`SortableHandle::bind`] inside `build`, rather than the entire item slot.
+    ///
+    /// Dragging inside the rest of the item body does not start a reorder drag, and the outer
+    /// `listitem` / `treeitem` slot is not made `.focusable(true)` unless [`Self::on_press`] is
+    /// set.
+    #[inline]
+    pub fn with_handle(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        build: impl FnOnce(SortableHandle) -> El + 'static,
+    ) -> Self {
+        Self::new_inner(id.into(), label.into(), SortableItemContent::WithHandle(Box::new(build)))
+    }
+
+    fn new_inner(id: String, label: String, content: SortableItemContent) -> Self {
         Self {
             id,
             label,
@@ -277,10 +355,15 @@ pub(crate) fn apply_item_slot_a11y(
     slot
 }
 
+/// Applies the kit's inset focus ring (matching `ListRow`) using `border_focus`.
+pub(crate) fn apply_slot_focus_ring_color(slot: El, border_focus: Color) -> El {
+    slot.focus_ring(SLOT_FOCUS_RING_WIDTH, SLOT_FOCUS_RING_OFFSET, border_focus)
+}
+
 /// Applies the kit's inset focus ring (matching `ListRow`) to a focusable sortable slot or
 /// keyboard-lifted virtual container so keyboard focus stays visible inside clipped viewports.
 pub(crate) fn apply_slot_focus_ring(slot: El, k: &Kit) -> El {
-    k.focus_ring(slot, SLOT_FOCUS_RING_WIDTH, SLOT_FOCUS_RING_OFFSET)
+    apply_slot_focus_ring_color(slot, k.c.border_focus)
 }
 
 /// Attaches optional slot-level press and double-press handlers while keeping the slot's

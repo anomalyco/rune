@@ -6,11 +6,12 @@ use rune::{El, LayoutHandler, Live, ScrollSpec, Spring, Tx, col, el, text};
 
 use super::handlers::{
     CanDropOntoFn, DragHandlers, DragStartHandler, DropOntoHandler, ItemBindCtx, MoveHandler, MultiMoveHandler,
-    StateAccess, wire_item_handlers, wire_scroll_resync_handler,
+    StateAccess, build_item_handle, wire_handle_slot_guard, wire_item_handlers, wire_scroll_resync_handler,
 };
 pub use super::items::{
-    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableItem,
-    drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_key, scroll_viewport_key,
+    DEFAULT_GHOST_OPACITY, DEFAULT_GHOST_SOURCE_OPACITY, SortableDragPresentation, SortableGroup, SortableHandle,
+    SortableItem, drag_count_badge_key, drag_ghost_key, group_header_key, group_key, item_handle_key, item_key,
+    scroll_viewport_key,
 };
 use super::items::{
     DROP_TARGET_BORDER_WIDTH, DROP_TARGET_FILL_ALPHA, ItemStyleCtx, ScrollWrapOptions, apply_item_slot_a11y,
@@ -597,12 +598,50 @@ impl<S: 'static> SortableList<S> {
                 && self.snapshot.is_drop_onto_target(group_id, &item.id);
             let is_kbd_lifted = lifted_kbd_id == Some(item.id.as_str());
 
+            let has_handle = item.content.has_handle();
+            let handle = if has_handle {
+                if let Some(ref access) = self.access {
+                    let drag_ids = if item.selected { selected_ids.clone() } else { None };
+                    build_item_handle(
+                        ItemBindCtx {
+                            list_key: &self.key,
+                            group_id: group_id.map(str::to_owned),
+                            index,
+                            item_id: item.id.clone(),
+                            item_label: item.label.clone(),
+                            drag_ids,
+                            draggable: item.draggable,
+                            held,
+                            is_kbd_lifted,
+                            keyboard_mode: self.keyboard_mode,
+                            presentation: self.presentation,
+                            access,
+                            on_move: &self.on_move,
+                            on_move_multi: &self.on_move_multi,
+                            on_drop_onto: &self.on_drop_onto,
+                            can_drop_onto: &self.can_drop_onto,
+                            on_drag_start: &self.on_drag_start,
+                            labels: &self.labels,
+                            measure,
+                            scroll_key,
+                            static_layout,
+                        },
+                        k.c.border_focus,
+                    )
+                } else {
+                    SortableHandle::inert()
+                }
+            } else {
+                SortableHandle::inert()
+            };
+            let content = item.content.into_el(handle);
+
             if is_pointer_dragged && matches!(self.presentation, SortableDragPresentation::Ghost { .. }) {
-                *ghost_content = Some(item.content.clone());
+                *ghost_content = Some(content.clone());
             }
 
             let inner = style_item_inner(
-                item.content,
+                content,
                 ItemStyleCtx {
                     list_key: &self.key,
                     item_id: &item.id,
@@ -641,7 +680,7 @@ impl<S: 'static> SortableList<S> {
                 slot,
                 item.on_press,
                 item.on_double_press,
-                self.access.is_some() && self.keyboard_mode != SortableKeyboardMode::Disabled,
+                !has_handle && self.access.is_some() && self.keyboard_mode != SortableKeyboardMode::Disabled,
                 k,
             );
 
@@ -650,33 +689,39 @@ impl<S: 'static> SortableList<S> {
             }
 
             if let Some(ref access) = self.access {
-                let drag_ids = if item.selected { selected_ids.clone() } else { None };
-                slot = wire_item_handlers(
-                    slot,
-                    ItemBindCtx {
-                        list_key: &self.key,
-                        group_id: group_id.map(str::to_owned),
-                        index,
-                        item_id: item.id,
-                        item_label: item.label,
-                        drag_ids,
-                        draggable: item.draggable,
-                        held,
-                        is_kbd_lifted,
-                        keyboard_mode: self.keyboard_mode,
-                        presentation: self.presentation,
-                        access,
-                        on_move: &self.on_move,
-                        on_move_multi: &self.on_move_multi,
-                        on_drop_onto: &self.on_drop_onto,
-                        can_drop_onto: &self.can_drop_onto,
-                        on_drag_start: &self.on_drag_start,
-                        labels: &self.labels,
-                        measure,
-                        scroll_key,
-                        static_layout,
-                    },
-                );
+                if has_handle {
+                    if held {
+                        slot = wire_handle_slot_guard(slot, access, measure);
+                    }
+                } else {
+                    let drag_ids = if item.selected { selected_ids.clone() } else { None };
+                    slot = wire_item_handlers(
+                        slot,
+                        ItemBindCtx {
+                            list_key: &self.key,
+                            group_id: group_id.map(str::to_owned),
+                            index,
+                            item_id: item.id,
+                            item_label: item.label,
+                            drag_ids,
+                            draggable: item.draggable,
+                            held,
+                            is_kbd_lifted,
+                            keyboard_mode: self.keyboard_mode,
+                            presentation: self.presentation,
+                            access,
+                            on_move: &self.on_move,
+                            on_move_multi: &self.on_move_multi,
+                            on_drop_onto: &self.on_drop_onto,
+                            can_drop_onto: &self.can_drop_onto,
+                            on_drag_start: &self.on_drag_start,
+                            labels: &self.labels,
+                            measure,
+                            scroll_key,
+                            static_layout,
+                        },
+                    );
+                }
             }
 
             children.push(slot);

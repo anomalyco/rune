@@ -122,6 +122,7 @@ impl RuntimeCore {
     /// used by `--script`'s `focus_key` event and `rune::scene_focus`.
     pub(crate) fn script_focus_key(&mut self, key: String, ring: bool) {
         self.kbd.focus_request = Some(focus_machine::FocusRequest::Focus(
+            None,
             key,
             ring,
             crate::el::FocusAsk::Focus,

@@ -14,8 +14,9 @@ use rune::{El, Live, ScrollPos};
 use super::layout::{SortableGroupLayout, SortableItemLayout, SortableLayout};
 use super::virtual_rows::VirtualMeasure;
 
-/// Upper bound on cached list entries across views; once exceeded, unreferenced entries are
-/// dropped first, clearing the map only if `KEPT` live entries are still held.
+/// Initial threshold for sweeping unreferenced list entries across views. Once reached, only dead
+/// entries (`Rc::strong_count == 1`) are pruned and the next threshold grows with the surviving
+/// live count so live sortable lists are never evicted.
 const KEPT: usize = 64;
 
 pub(crate) struct MeasuredItem {
@@ -62,8 +63,24 @@ pub(crate) struct SortableMeasure {
     virtual_state: VirtualMeasure,
 }
 
-#[derive(Default)]
-struct MeasureMap(HashMap<String, Rc<SortableMeasure>>);
+struct MeasureMap {
+    entries: HashMap<String, Rc<SortableMeasure>>,
+    next_prune_at: usize,
+}
+
+impl Default for MeasureMap {
+    fn default() -> Self {
+        Self { entries: HashMap::new(), next_prune_at: KEPT }
+    }
+}
+
+#[cfg(test)]
+impl MeasureMap {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.next_prune_at = KEPT;
+    }
+}
 
 fn measure_map() -> Rc<RefCell<MeasureMap>> {
     rune::runtime_slot(MeasureMap::default, None)
@@ -74,14 +91,15 @@ fn measure_map() -> Rc<RefCell<MeasureMap>> {
 pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
     let slot = measure_map();
     let mut guard = slot.borrow_mut();
-    let map = &mut guard.0;
-    if let Some(existing) = map.get(list_key) {
+    let map = &mut *guard;
+    if let Some(existing) = map.entries.get(list_key) {
         return Rc::clone(existing);
     }
-    if map.len() >= KEPT {
-        map.retain(|_, measure| Rc::strong_count(measure) > 1);
-        if map.len() >= KEPT {
-            map.clear();
+    if map.entries.len() >= map.next_prune_at {
+        map.entries.retain(|_, measure| Rc::strong_count(measure) > 1);
+        map.next_prune_at = map.entries.len().saturating_mul(2).max(KEPT);
+        if map.entries.capacity() > map.next_prune_at.saturating_mul(2) {
+            map.entries.shrink_to(map.next_prune_at);
         }
     }
     let measure = Rc::new(SortableMeasure {
@@ -100,7 +118,7 @@ pub(crate) fn for_list(list_key: &str) -> Rc<SortableMeasure> {
         cache: RefCell::new(SnapshotCache::default()),
         virtual_state: VirtualMeasure::new(),
     });
-    map.insert(list_key.to_owned(), Rc::clone(&measure));
+    map.entries.insert(list_key.to_owned(), Rc::clone(&measure));
     measure
 }
 
@@ -449,9 +467,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn measures_retains_live_handles_before_falling_back_to_clear() {
+    fn measures_prunes_only_dead_handles_and_preserves_live_entries_past_cap() {
         let map = measure_map();
-        map.borrow_mut().0.clear();
+        map.borrow_mut().clear();
+
+        // Stale unreferenced entries are swept at the threshold while live handles survive.
         let live = for_list("live-list");
         for i in 0..KEPT {
             let stale = for_list(&format!("stale-{i}"));
@@ -462,17 +482,58 @@ mod tests {
             "live watched SortableMeasure handle must survive stale eviction"
         );
         assert!(
-            map.borrow().0.len() < KEPT,
+            map.borrow().entries.len() < KEPT,
             "stale unreferenced entries should be pruned"
         );
 
-        // When KEPT live handles are held simultaneously, fall back to clear() to stay bounded.
-        map.borrow_mut().0.clear();
-        let held: Vec<Rc<SortableMeasure>> = (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        // When more than KEPT live handles are held simultaneously, none are evicted (so a
+        // rebuild during a keyboard lift never loses lifted_focus_key on a live list).
+        map.borrow_mut().clear();
+        let held: Vec<Rc<SortableMeasure>> =
+            (0..KEPT).map(|i| for_list(&format!("held-{i}"))).collect();
+        held[0].virtual_measure().set_lifted_focus_key("row-0", Some("handle-0"));
+
         let overflow = for_list("overflow-list");
-        assert_eq!(map.borrow().0.len(), 1);
+        assert_eq!(map.borrow().entries.len(), KEPT + 1);
         assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
-        assert!(!Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        for (i, handle) in held.iter().enumerate() {
+            assert!(
+                Rc::ptr_eq(&for_list(&format!("held-{i}")), handle),
+                "live handle held-{i} must not be evicted past KEPT ({KEPT})"
+            );
+        }
+        assert_eq!(
+            for_list("held-0").virtual_measure().take_lifted_focus_key("row-0").as_deref(),
+            Some("handle-0"),
+            "lifted_focus_key on a live list must survive past KEPT live lists"
+        );
+
+        // Stale entries created above KEPT are still swept on the amortized threshold without
+        // evicting any live handle.
+        let prune_at = map.borrow().next_prune_at;
+        let extra_stale = prune_at.saturating_sub(map.borrow().entries.len()) + 1;
+        for i in 0..extra_stale {
+            let stale = for_list(&format!("stale-over-cap-{i}"));
+            drop(stale);
+        }
+        assert_eq!(
+            map.borrow().entries.len(),
+            KEPT + 2,
+            "dead entries past KEPT should be pruned while all live handles remain"
+        );
+        assert!(Rc::ptr_eq(&for_list("held-0"), &held[0]));
+        assert!(Rc::ptr_eq(&for_list("overflow-list"), &overflow));
+
+        // Once all live handles drop, the next sweep reclaims them and resets the threshold.
         drop(held);
+        drop(overflow);
+        let prune_after_drop = map.borrow().next_prune_at;
+        let trigger_sweep = prune_after_drop.saturating_sub(map.borrow().entries.len()) + 1;
+        for i in 0..trigger_sweep {
+            let stale = for_list(&format!("stale-reclaim-{i}"));
+            drop(stale);
+        }
+        assert_eq!(map.borrow().entries.len(), 1);
+        assert_eq!(map.borrow().next_prune_at, KEPT);
     }
 }

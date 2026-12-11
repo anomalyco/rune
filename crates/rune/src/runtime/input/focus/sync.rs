@@ -172,15 +172,18 @@ impl RuntimeCore {
         }
         // A `Tx::focus_when_shown` still owed stands until the user's own input or another ask,
         // whatever focus did meanwhile (a closing palette leaves it nowhere, then on the prompt).
-        let owed = self.kbd.focus_owed.take().map(|(key, ring)| (key, ring, crate::el::FocusAsk::WhenShown));
+        let owed = self.kbd.focus_owed.take().map(|(scope, key, ring)| (scope, key, ring, crate::el::FocusAsk::WhenShown));
         let request = self.kbd.focus_request.take();
         let blurred = matches!(request, Some(focus_machine::FocusRequest::Blur));
         let asked = match request {
-            Some(focus_machine::FocusRequest::Focus(key, ring, ask)) => Some((key, ring, ask)),
+            Some(focus_machine::FocusRequest::Focus(scope, key, ring, ask)) => Some((scope, key, ring, ask)),
             Some(focus_machine::FocusRequest::Blur) | None => owed,
         };
         if blurred { self.kbd.focus_before_commit = None; }
-        let waits = asked.as_ref().filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown).map(|(key, ring, _)| (key.clone(), *ring));
+        let waits = asked
+            .as_ref()
+            .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
+            .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
         self.kbd.record_unmounted_focused(
             &self.tree.nodes,
             summary_ready.then(|| (self.commit.prev_summary_inputs(), old_present_len)),
@@ -197,9 +200,19 @@ impl RuntimeCore {
         let first_link = |j: usize| {
             (nodes[j].input.is_none() && links::link_count(&nodes[j]) > 0).then_some(0)
         };
-        let link_target = |key: &str| {
+        let in_focus_scope = |j: usize, scope: Option<&str>| match scope {
+            None => true,
+            Some(s) if s.is_empty() => false,
+            Some(s) => nodes[j]
+                .parent()
+                .is_some_and(|p| crate::runtime::element_path::in_scope(&nodes[p].path, Some(s))),
+        };
+        let link_target = |scope: Option<&str>, key: &str| {
             (0..nodes.len()).find_map(|j| {
                 if nodes[j].input.is_some() { return None; }
+                if !scope.is_none_or(|s| !s.is_empty() && crate::runtime::element_path::in_scope(&nodes[j].path, Some(s))) {
+                    return None;
+                }
                 let k = nodes[j].text()?.cold.links.iter().position(|l| l.id == key)?;
                 if !self.locally_focusable(&nodes[j]) || !shown(j) || ancestor_disabled(nodes, j) { return None; }
                 Some((j, k))
@@ -240,7 +253,7 @@ impl RuntimeCore {
                         .or_else(|| candidates.into_iter().next())
                         .map(|j| (j, first_link(j)))
                 });
-                let (j, link) = by_key.or_else(|| link_target(key).map(|(j, k)| (j, Some(k))))?;
+                let (j, link) = by_key.or_else(|| link_target(None, key).map(|(j, k)| (j, Some(k))))?;
                 if pointer_return_blocked(j) {
                     restore_suppressed = true;
                     return None;
@@ -279,14 +292,16 @@ impl RuntimeCore {
         // `Tx::focus`: the first shown element with the key, or its first focusable child,
         // else a shown text's `Link` with that id.
         let mut return_suppressed = false;
-        let asked = asked.and_then(|(key, ring, ask)| {
-            let by_key = (0..nodes.len()).find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j))
+        let asked = asked.and_then(|(scope, key, ring, ask)| {
+            let scope_ref = scope.as_deref();
+            let by_key = (0..nodes.len())
+                .find(|&j| nodes[j].key.as_deref() == Some(key.as_str()) && shown(j) && in_focus_scope(j, scope_ref))
                 .and_then(|anchor| {
                     (anchor..nodes.len()).take_while(|&j| node_in_subtree(nodes, j, anchor))
                         .find(|&j| within(&nodes[j].path, &nodes[anchor].path) && self.locally_focusable(&nodes[j]) && shown(j) && !ancestor_disabled(nodes, j))
                         .map(|j| (j, first_link(j)))
                 });
-            let (j, link) = by_key.or_else(|| link_target(key.as_str()).map(|(j, k)| (j, Some(k))))?;
+            let (j, link) = by_key.or_else(|| link_target(scope_ref, key.as_str()).map(|(j, k)| (j, Some(k))))?;
             if ask == crate::el::FocusAsk::Return && !ring && pointer_return_blocked(j) {
                 return_suppressed = true;
                 return None;

@@ -108,6 +108,8 @@ pub enum FocusKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct FocusRequest<'a> {
+    /// Ancestor key scoping the target, if requested via [`Tx::focus_in`] or [`Tx::focus_when_shown_in`].
+    pub scope: Option<&'a str>,
     /// The element focus moves to.
     pub key: &'a str,
     /// Whether its focus ring shows.
@@ -206,7 +208,8 @@ impl<'a> Requested<'a> {
     /// Where focus moves: the last [`Tx::focus`] or [`Tx::focus_when_shown`], else the last
     /// [`Tx::return_focus`] (unless [`Tx::blur`] was called first).
     pub fn focus(&self) -> Option<FocusRequest<'a>> {
-        self.0.cold().and_then(|c| c.focus_to.as_ref()).map(|(key, ring, ask)| FocusRequest {
+        self.0.cold().and_then(|c| c.focus_to.as_ref()).map(|(scope, key, ring, ask)| FocusRequest {
+            scope: scope.as_deref(),
             key: key.as_str(),
             ring: *ring,
             kind: match ask {
