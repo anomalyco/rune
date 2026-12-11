@@ -19,8 +19,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
-#[cfg(any(target_os = "ios", target_os = "macos", test))]
-use std::time::Instant;
 
 /// Maximum byte size accepted for an encoded notification image, local image file, or RGBA buffer
 /// (8 MiB).
@@ -37,7 +35,7 @@ const MAX_IMAGE_PATH_LEN: usize = 4096;
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_TEMP_FILES: usize = 64;
 
-/// Entry threshold at which [`ExpiryTracker`] sweeps already-expired deadlines on `arm`.
+/// Entry threshold at which [`ExpiryTracker`] sweeps already-expired deadlines on `arm_at`.
 /// Active (unexpired) entries are never evicted.
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
 pub(crate) const EXPIRY_TRACKER_MAX: usize = 512;
@@ -665,7 +663,7 @@ pub(crate) fn expiration_universal_time(now_filetime_100ns: i64, ttl: Option<Dur
 #[derive(Clone, Copy, Debug)]
 struct ExpiryEntry {
     seq: u64,
-    expires_at: Option<Instant>,
+    expires_at_ms: Option<u64>,
 }
 
 /// Per-notification-ID monotonic generation tracker used to cancel stale expiry timers when a
@@ -681,7 +679,7 @@ pub(crate) struct ExpiryTracker {
     sweep_threshold: usize,
     next_seq: u64,
     by_id: HashMap<Arc<str>, ExpiryEntry>,
-    by_deadline: BTreeMap<(Instant, u64), Arc<str>>,
+    by_deadline: BTreeMap<(u64, u64), Arc<str>>,
 }
 
 #[cfg(any(target_os = "ios", target_os = "macos", test))]
@@ -704,38 +702,39 @@ impl ExpiryTracker {
         seq
     }
 
-    /// Arms a fresh expiry generation for `id` expiring after `ttl`, superseding any previous
-    /// timer for `id` and sweeping already-expired entries once tracked count exceeds
-    /// `sweep_threshold`. Never evicts live (unexpired) entries.
-    pub(crate) fn arm(&mut self, id: &str, ttl: Duration) -> (u64, Vec<String>) {
-        self.arm_at(id, Instant::now(), ttl)
-    }
-
-    /// Deterministic variant of [`Self::arm`] anchored at `now` for unit testing.
-    pub(crate) fn arm_at(&mut self, id: &str, now: Instant, ttl: Duration) -> (u64, Vec<String>) {
+    /// Arms a fresh expiry generation for `id` anchored at monotonic millisecond timestamp
+    /// `now_ms` expiring after `ttl`, superseding any previous timer for `id` and sweeping
+    /// already-expired entries once tracked count exceeds `sweep_threshold`. Never evicts live
+    /// (unexpired) entries.
+    pub(crate) fn arm_at(&mut self, id: &str, now_ms: u64, ttl: Duration) -> (u64, Vec<String>) {
         let seq = self.alloc_seq();
-        let expires_at = now.checked_add(ttl);
+        let ttl_ms = if ttl.is_zero() {
+            Some(0)
+        } else {
+            u64::try_from(ttl.as_millis().max(1)).ok()
+        };
+        let expires_at_ms = ttl_ms.and_then(|ms| now_ms.checked_add(ms));
         let key: Arc<str> = Arc::from(id);
-        if let Some(old) = self.by_id.insert(Arc::clone(&key), ExpiryEntry { seq, expires_at })
-            && let Some(old_deadline) = old.expires_at
+        if let Some(old) = self.by_id.insert(Arc::clone(&key), ExpiryEntry { seq, expires_at_ms })
+            && let Some(old_deadline) = old.expires_at_ms
         {
             self.by_deadline.remove(&(old_deadline, old.seq));
         }
-        if let Some(deadline) = expires_at {
+        if let Some(deadline) = expires_at_ms {
             self.by_deadline.insert((deadline, seq), key);
         }
         let expired = if self.by_id.len() > self.sweep_threshold {
-            self.sweep_expired_at(now, seq)
+            self.sweep_expired_at(now_ms, seq)
         } else {
             Vec::new()
         };
         (seq, expired)
     }
 
-    fn sweep_expired_at(&mut self, now: Instant, keep_seq: u64) -> Vec<String> {
+    fn sweep_expired_at(&mut self, now_ms: u64, keep_seq: u64) -> Vec<String> {
         let mut expired = Vec::new();
         while let Some((&(deadline, seq), _)) = self.by_deadline.first_key_value() {
-            if deadline > now || seq == keep_seq {
+            if deadline > now_ms || seq == keep_seq {
                 break;
             }
             let Some((_, id)) = self.by_deadline.pop_first() else {
@@ -752,7 +751,7 @@ impl ExpiryTracker {
     /// Cancels any active expiry timer for `id`.
     pub(crate) fn cancel(&mut self, id: &str) {
         if let Some(old) = self.by_id.remove(id)
-            && let Some(old_deadline) = old.expires_at
+            && let Some(old_deadline) = old.expires_at_ms
         {
             self.by_deadline.remove(&(old_deadline, old.seq));
         }
@@ -768,7 +767,7 @@ impl ExpiryTracker {
             return false;
         }
         self.by_id.remove(id);
-        if let Some(deadline) = entry.expires_at {
+        if let Some(deadline) = entry.expires_at_ms {
             self.by_deadline.remove(&(deadline, seq));
         }
         true

@@ -19,6 +19,12 @@ const DISPATCH_TIME_NOW: u64 = 0;
 // QOS_CLASS_UTILITY (0x11)
 const QOS_CLASS_UTILITY: isize = 0x11;
 
+#[repr(C)]
+struct MachTimebaseInfo {
+    numer: u32,
+    denom: u32,
+}
+
 unsafe extern "C" {
     fn dispatch_time(when: u64, delta: i64) -> u64;
     fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *const c_void;
@@ -28,6 +34,26 @@ unsafe extern "C" {
         context: *mut c_void,
         work: extern "C" fn(*mut c_void),
     );
+    fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+    fn mach_absolute_time() -> u64;
+}
+
+fn monotonic_now_ms() -> u64 {
+    static TIMEBASE: OnceLock<(u32, u32)> = OnceLock::new();
+    let (numer, denom) = *TIMEBASE.get_or_init(|| {
+        let mut info = MachTimebaseInfo { numer: 0, denom: 0 };
+        // SAFETY: `info` is a live, writable `MachTimebaseInfo` struct.
+        let rc = unsafe { mach_timebase_info(&mut info) };
+        if rc == 0 {
+            (info.numer.max(1), info.denom.max(1))
+        } else {
+            (1, 1)
+        }
+    });
+    // SAFETY: `mach_absolute_time` is an infallible thread-safe monotonic clock read.
+    let ticks = unsafe { mach_absolute_time() };
+    let nanos = ticks as u128 * numer as u128 / denom as u128;
+    (nanos / 1_000_000) as u64
 }
 
 unsafe fn ns_string(s: &str) -> *mut AnyObject {
@@ -158,9 +184,10 @@ pub(crate) fn schedule_expiry(
         return;
     }
     let ttl = Duration::from_nanos(delta_ns as u64);
+    let now_ms = monotonic_now_ms();
     let (seq, expired) = {
         let mut tracker = expiry_tracker().lock().unwrap_or_else(|e| e.into_inner());
-        tracker.arm(id, ttl)
+        tracker.arm_at(id, now_ms, ttl)
     };
     if !expired.is_empty() {
         let refs: Vec<&str> = expired.iter().map(String::as_str).collect();

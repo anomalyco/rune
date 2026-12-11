@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::image::{materialize_temp_file, read_validated_bytes, resolve_local_file_path};
@@ -286,16 +286,16 @@ fn encoded_dimension_probe_accepts_valid_and_rejects_oversized_headers() {
 #[test]
 fn expiry_tracker_cancels_and_supersedes_generations() {
     let mut tracker = ExpiryTracker::default();
-    let (g1, exp1) = tracker.arm("a", Duration::from_secs(30));
+    let (g1, exp1) = tracker.arm_at("a", 1_000, Duration::from_secs(30));
     assert!(exp1.is_empty());
-    let (g2, exp2) = tracker.arm("a", Duration::from_secs(60));
+    let (g2, exp2) = tracker.arm_at("a", 2_000, Duration::from_secs(60));
     assert!(exp2.is_empty());
     assert_ne!(g1, g2);
     assert!(!tracker.complete("a", g1));
     assert!(tracker.complete("a", g2));
     assert!(!tracker.complete("a", g2));
 
-    let (gb, _) = tracker.arm("b", Duration::MAX);
+    let (gb, _) = tracker.arm_at("b", 3_000, Duration::MAX);
     assert_eq!(tracker.len(), 1);
     tracker.cancel("b");
     assert!(!tracker.complete("b", gb));
@@ -305,14 +305,14 @@ fn expiry_tracker_cancels_and_supersedes_generations() {
 #[test]
 fn expiry_tracker_preserves_over_512_active_timers_and_sweeps_only_expired() {
     let mut tracker = ExpiryTracker::default();
-    let base = Instant::now();
+    let base_ms: u64 = 1_000;
     let total = EXPIRY_TRACKER_MAX + 88;
 
     // Arm >512 concurrently active timers; none may be evicted while still live.
     let mut armed = Vec::with_capacity(total);
     for i in 0..total {
         let id = format!("live-{i}");
-        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(60));
+        let (seq, expired) = tracker.arm_at(&id, base_ms, Duration::from_secs(60));
         assert!(expired.is_empty(), "live timers must never be swept before their deadline");
         armed.push((id, seq));
     }
@@ -329,23 +329,23 @@ fn expiry_tracker_preserves_over_512_active_timers_and_sweeps_only_expired() {
     let mut short_lived = Vec::with_capacity(EXPIRY_TRACKER_MAX);
     for i in 0..EXPIRY_TRACKER_MAX {
         let id = format!("short-{i}");
-        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(5));
+        let (seq, expired) = tracker.arm_at(&id, base_ms, Duration::from_secs(5));
         assert!(expired.is_empty());
         short_lived.push((id, seq));
     }
     let mut long_lived = Vec::with_capacity(10);
     for i in 0..10 {
         let id = format!("long-{i}");
-        let (seq, expired) = tracker.arm_at(&id, base, Duration::from_secs(60));
+        let (seq, expired) = tracker.arm_at(&id, base_ms, Duration::from_secs(60));
         assert!(expired.is_empty());
         long_lived.push((id, seq));
     }
 
-    // Re-arm one already-past-deadline ID ("short-0") at base + 10s: it must NOT appear in
+    // Re-arm one already-past-deadline ID ("short-0") at base_ms + 10s: it must NOT appear in
     // `expired` (which would cancel the brand-new post), while the other 511 overdue entries are
     // swept and the 10 still-live long timers stay intact.
-    let after_short = base + Duration::from_secs(10);
-    let (rearmed_seq, swept) = tracker.arm_at("short-0", after_short, Duration::from_secs(60));
+    let after_short_ms = base_ms + 10_000;
+    let (rearmed_seq, swept) = tracker.arm_at("short-0", after_short_ms, Duration::from_secs(60));
     assert_eq!(swept.len(), EXPIRY_TRACKER_MAX - 1);
     assert!(!swept.iter().any(|id| id.as_str() == "short-0"));
     assert_eq!(tracker.len(), 11);
