@@ -125,7 +125,17 @@ fn flush_staged_batch(
         mapped_at_creation: true,
     });
     {
-        let mut view = buffer.slice(..).get_mapped_range_mut();
+        let Ok(mut view) = buffer.slice(..).get_mapped_range_mut() else {
+            staging.clear();
+            copies.clear();
+            for item in publishes.drain(..) {
+                if let Some((_, ctrl, _)) = item.budget_head {
+                    ctrl.release();
+                }
+                item.payload.cancel(device_key);
+            }
+            return;
+        };
         view[..staging.len()].copy_from_slice(staging);
     }
     buffer.unmap();
