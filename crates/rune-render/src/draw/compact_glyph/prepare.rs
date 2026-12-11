@@ -160,7 +160,9 @@ impl Renderer {
         // `pipeline_for(new_format)` stays valid (keeping `Active(cg)` intact on failure so the
         // next `prepare` repairs `wide_skipped` cleanly).
         if !cg.wide_skipped.is_empty() {
-            let _ = cg.promote_format(device, self.uber_key, &self.bind_layout, new_format);
+            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
+                self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
+            }
             return;
         }
         #[cfg(target_arch = "wasm32")]

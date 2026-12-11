@@ -27,7 +27,7 @@ pub fn supports_compact_glyphs(device: &wgpu::Device) -> bool {
     let limits = device.limits();
     limits.max_bind_groups >= 2
         && limits.max_uniform_buffers_per_shader_stage >= MIN_UNIFORM_BUFFERS_PER_STAGE
-        && u64::from(limits.max_uniform_buffer_binding_size) >= COMPACT_STYLE_BLOCK_BYTES
+        && limits.max_uniform_buffer_binding_size >= COMPACT_STYLE_BLOCK_BYTES
 }
 
 #[inline]
