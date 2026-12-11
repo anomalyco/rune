@@ -734,3 +734,64 @@ fn custom_text_field_placeholder_empty_and_non_empty_frame_snapshot() {
     assert_eq!(cleared_runs[0].bytes, 0..10);
     assert!(approx_color(cleared_runs[0].color, PL_COLOR, 1e-4));
 }
+
+#[test]
+fn exact_fit_single_line_input_scrolled_for_caret_emits_inner_clip() {
+    struct State {
+        exact: TextEdit,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col().size(120.0, 40.0).child(
+            text_input(&s.exact, style)
+                .key("exact")
+                .single_line()
+                .color(Color::WHITE)
+                .size(60.0, 24.0)
+                .px(10.0)
+                .on_edit(|st: &mut State| &mut st.exact),
+        )
+    }
+
+    // 4 chars * 10pt = 40pt == inner width (60pt - 2 * 10pt padding).
+    let (m, _) = GridMeasurer::new(10.0, 20.0);
+    let mut exact = TextEdit::new("abcd");
+    exact.focused = true;
+    exact.anchor = 0;
+    exact.focus = 0;
+
+    let mut rt = Runtime::with_text(State { exact }, view, (120.0, 40.0), Env::new(true, 1.0), text_system_with(m));
+    rt.window_focus(true);
+
+    let at_start = rt.frame_snapshot(0.0).snapshot;
+    assert_balanced(&at_start);
+    let start_runs = runs_for(&at_start, "exact");
+    assert_eq!(start_runs.len(), 1);
+    assert!(approx(start_runs[0].baseline_origin[0], 10.0, 1e-3));
+
+    rt.update(|s, _| {
+        s.exact.anchor = 4;
+        s.exact.focus = 4;
+    });
+    let at_end = rt.frame_snapshot(1.0 / 60.0).snapshot;
+    assert_balanced(&at_end);
+    assert!(at_end.diagnostics.is_empty(), "unexpected diagnostics: {:?}", at_end.diagnostics);
+    let end_runs = runs_for(&at_end, "exact");
+    assert_eq!(end_runs.len(), 1);
+    assert!(end_runs[0].baseline_origin[0] < 10.0, "expected left scroll for trailing caret, got x={}", end_runs[0].baseline_origin[0]);
+    let pos = at_end
+        .commands
+        .iter()
+        .position(|c| matches!(c, PaintCommand::Text(r) if r.key.as_deref() == Some("exact")))
+        .expect("exact run");
+    let has_inner_clip = at_end.commands[..pos].iter().rev().any(|c| {
+        matches!(c, PaintCommand::PushClip(rb) if approx(rb.rect[0], 10.0, 0.5) && approx(rb.rect[2], 40.0, 0.5))
+    });
+    assert!(has_inner_clip, "exact-fit scrolled input must emit inner horizontal PushClip: {:?}", &at_end.commands[..pos]);
+
+    rt.frame(2.0 / 60.0);
+    let has_live_inner_clip = rt.core().instances.iter().any(|inst| {
+        approx(inst.clip[0], 10.0, 0.5) && approx(inst.clip[2], 50.0, 0.5)
+    });
+    assert!(has_live_inner_clip, "live GPU paint must apply the same inner horizontal clip [10, 50]");
+}

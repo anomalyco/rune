@@ -480,7 +480,7 @@ impl RuntimeCore {
                     s,
                     (x1 - x0) / tk.max(1e-4),
                 );
-                Some((raw_scroll, flow.full_width() * tk > x1 - x0))
+                Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
             }
