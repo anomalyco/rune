@@ -335,7 +335,8 @@ wgpu = { workspace = true, features = ["gles"] }
 winit = { workspace = true, features = ["android-native-activity"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# AT-SPI over D-Bus on its own async-io thread, started only when the desktop's accessibility bus is on.
+# AT-SPI over D-Bus on its own async-io thread and session-bus connection, started when the
+# window's adapter is made: after its first frame, so launch does not carry either.
 # accesskit_unix as published plus `vendor/accesskit_unix.patch`: a table cell with its row and
 # column reaches AT-SPI as a TableCell (its place, span and table), which Orca reads with a merged
 # cell; the published adapter registers none. Renamed to `rune-accesskit-unix` and depended on by
