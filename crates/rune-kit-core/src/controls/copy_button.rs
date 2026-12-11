@@ -2,10 +2,11 @@
 //!
 //! Renders an [`IconButton`] by default (square icon-only trigger using `k.glyph.copy` at rest
 //! and `k.glyph.check` while copied), or a labeled [`Button`] when [`CopyButton::show_label`] is
-//! enabled. Pressing the enabled button writes its text payload via [`Tx::copy`], optionally
-//! announces the confirmation label via [`Tx::announce`], and advances any bound
-//! [`CopyButtonState`] using the app clock ([`Tx::clock`]) and [`Tx::wake_at`] with zero
-//! wall-clock calls.
+//! enabled. Construct with [`CopyButton::new`] for an eager text payload, [`CopyButton::lazy`] /
+//! [`CopyButton::lazy_any`] to compute or guard the payload on press, or [`CopyButton::deferred`]
+//! / [`CopyButton::on_press_tx`] for caller-owned and async clipboard flows where confirmation
+//! triggers explicitly via [`CopyButtonState::trigger_tx`]. Bound [`CopyButtonState`] timers run
+//! on the app clock ([`Tx::clock`]) and [`Tx::wake_at`] with zero wall-clock calls.
 
 use std::rc::Rc;
 
@@ -19,6 +20,36 @@ use crate::{
 const DEFAULT_COPIED_LABEL: &str = "Copied";
 
 type CopyLens = Rc<dyn for<'a> Fn(StateAccess<'a>) -> Option<&'a mut CopyButtonState>>;
+type CopyProvider = Rc<dyn Fn(StateAccess<'_>) -> Option<String>>;
+
+enum CopySource {
+    Eager(String),
+    Lazy(CopyProvider),
+    Deferred,
+}
+
+fn complete_copy(
+    payload: String,
+    duration: f64,
+    lens: &Option<CopyLens>,
+    announce_label: &Option<String>,
+    on_copy: &Option<TxHandler>,
+    mut state: StateAccess<'_>,
+    tx: &mut Tx,
+) {
+    tx.copy(payload);
+    if let Some(lens) = lens
+        && let Some(copy_state) = lens(state.reborrow())
+    {
+        copy_state.trigger_tx(duration, tx);
+    }
+    if let Some(lbl) = announce_label {
+        tx.announce(lbl.clone(), LiveRegion::Polite);
+    }
+    if let Some(cb) = on_copy {
+        cb.call(state, tx);
+    }
+}
 
 /// Explicit confirmation phase of a [`CopyButtonState`] machine.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -187,7 +218,7 @@ impl CopyButtonState {
 ///     .build(&k);
 /// ```
 pub struct CopyButton {
-    value: String,
+    source: CopySource,
     label: Option<String>,
     copied_label: Option<String>,
     show_label: bool,
@@ -215,12 +246,87 @@ impl CopyButton {
     /// Creates an icon-only copy button that copies `value` to the clipboard when activated.
     #[inline]
     pub fn new(value: impl Into<String>) -> Self {
-        Self::new_inner(value.into())
+        Self::from_source(CopySource::Eager(value.into()))
     }
 
-    fn new_inner(value: String) -> Self {
+    /// Creates an icon-only copy button whose clipboard payload is computed on demand only when
+    /// activated.
+    ///
+    /// `provider` is never invoked during view construction. When pressed, returning `Some(text)`
+    /// writes `text` via [`Tx::copy`], triggers any bound [`CopyButtonState`], politely announces
+    /// the confirmation label when [`Self::announce`] is enabled, and invokes any [`Self::on_copy`]
+    /// callback. Returning `None` skips all of those steps and leaves any bound state unchanged.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune_kit::{CopyButton, CopyButtonState, Kit};
+    ///
+    /// struct App { allowed: bool, body: String, copy: CopyButtonState }
+    ///
+    /// let k = Kit::neutral(true);
+    /// let state = CopyButtonState::new();
+    /// let _btn = CopyButton::lazy(|s: &mut App| s.allowed.then(|| s.body.clone()))
+    ///     .bind(&state, |s: &mut App| &mut s.copy)
+    ///     .build(&k);
+    /// ```
+    #[inline]
+    pub fn lazy<S: 'static>(provider: impl Fn(&mut S) -> Option<String> + 'static) -> Self {
+        let provider: CopyProvider = Rc::new(move |s: StateAccess<'_>| s.cast::<S>().and_then(&provider));
+        Self::from_source(CopySource::Lazy(provider))
+    }
+
+    /// State-independent variant of [`Self::lazy`].
+    #[inline]
+    pub fn lazy_any(provider: impl Fn() -> Option<String> + 'static) -> Self {
+        let provider: CopyProvider = Rc::new(move |_: StateAccess<'_>| provider());
+        Self::from_source(CopySource::Lazy(provider))
+    }
+
+    /// Creates an icon-only copy button whose clipboard write, confirmation transition, and
+    /// assistive announcement are owned by the caller's press callback.
+    ///
+    /// Pressing a deferred button runs only the callback attached via [`Self::on_copy`],
+    /// [`Self::on_copy_any`], or [`Self::on_copy_handler`] (or [`Self::on_press_tx`]) without
+    /// writing to the clipboard, triggering any bound [`CopyButtonState`], or announcing. Use this
+    /// for scope-guarded copies, rich/image/secret clipboard writes, or async flows such as
+    /// [`Tx::copy_then`] where the caller triggers [`CopyButtonState::trigger_tx`] once the write
+    /// succeeds.
+    #[inline]
+    pub fn deferred() -> Self {
+        Self::from_source(CopySource::Deferred)
+    }
+
+    /// Shorthand for [`Self::deferred`] paired with a typed press callback that owns the clipboard
+    /// write and any explicit [`CopyButtonState::trigger_tx`] confirmation.
+    ///
+    /// ```
+    /// # extern crate rune_kit_core as rune_kit;
+    /// use rune::LiveRegion;
+    /// use rune_kit::{CopyButton, CopyButtonState, Kit};
+    ///
+    /// struct App { payload: String, copy: CopyButtonState }
+    ///
+    /// let k = Kit::neutral(true);
+    /// let state = CopyButtonState::new();
+    /// let _btn = CopyButton::on_press_tx(|s: &mut App, tx| {
+    ///     tx.copy_then(s.payload.clone(), |s: &mut App, res, tx| {
+    ///         if res.is_ok() {
+    ///             s.copy.trigger_tx(CopyButton::DEFAULT_DURATION, tx);
+    ///             tx.announce("Copied", LiveRegion::Polite);
+    ///         }
+    ///     });
+    /// })
+    /// .copied(state.is_copied())
+    /// .build(&k);
+    /// ```
+    #[inline]
+    pub fn on_press_tx<S: 'static>(f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
+        Self::deferred().on_copy(f)
+    }
+
+    fn from_source(source: CopySource) -> Self {
         Self {
-            value,
+            source,
             label: None,
             copied_label: None,
             show_label: false,
@@ -347,7 +453,9 @@ impl CopyButton {
     }
 
     /// Binds this button to an app-owned [`CopyButtonState`]. Reads `state.is_copied()` for the
-    /// current build and triggers [`CopyButtonState::trigger_tx`] on press.
+    /// current build; for [`Self::new`] and [`Self::lazy`] (when `Some` is returned), pressing also
+    /// triggers [`CopyButtonState::trigger_tx`]. For [`Self::deferred`] / [`Self::on_press_tx`],
+    /// confirmation remains caller-controlled via [`CopyButtonState::trigger_tx`].
     pub fn bind<S: 'static>(
         mut self,
         state: &CopyButtonState,
@@ -358,7 +466,8 @@ impl CopyButton {
         self
     }
 
-    /// Optional callback invoked after copying the text payload to the clipboard.
+    /// Optional callback invoked after copying the text payload in [`Self::new`] / [`Self::lazy`]
+    /// mode, or as the sole press handler in [`Self::deferred`] mode.
     pub fn on_copy<S: 'static>(mut self, f: impl Fn(&mut S, &mut Tx) + 'static) -> Self {
         self.on_copy = Some(TxHandler::new(f));
         self
@@ -367,6 +476,12 @@ impl CopyButton {
     /// State-independent variant of [`Self::on_copy`].
     pub fn on_copy_any(mut self, f: impl Fn(&mut Tx) + 'static) -> Self {
         self.on_copy = Some(TxHandler::any(f));
+        self
+    }
+
+    /// Type-erased [`TxHandler`] variant of [`Self::on_copy`].
+    pub fn on_copy_handler(mut self, handler: TxHandler) -> Self {
+        self.on_copy = Some(handler);
         self
     }
 
@@ -387,31 +502,33 @@ impl CopyButton {
         let copied_glyph = self.copied_icon.unwrap_or(k.glyph.check);
         let copied_tint = self.copied_color.unwrap_or(k.c.success.icon);
 
-        let payload = self.value;
         let duration = self.duration;
         let lens = self.lens;
         let on_copy = self.on_copy;
-        let press = TxHandler::from_erased(move |mut state: StateAccess<'_>, tx: &mut Tx| {
-            tx.copy(payload.clone());
-            if let Some(lens) = &lens
-                && let Some(copy_state) = lens(state.reborrow())
-            {
-                copy_state.trigger_tx(duration, tx);
-            }
-            if let Some(lbl) = &announce_label {
-                tx.announce(lbl.clone(), LiveRegion::Polite);
-            }
-            if let Some(cb) = &on_copy {
-                cb.call(state, tx);
-            }
-        });
+        let press = match self.source {
+            CopySource::Eager(payload) => Some(TxHandler::from_erased(
+                move |state: StateAccess<'_>, tx: &mut Tx| {
+                    complete_copy(payload.clone(), duration, &lens, &announce_label, &on_copy, state, tx);
+                },
+            )),
+            CopySource::Lazy(provider) => Some(TxHandler::from_erased(
+                move |mut state: StateAccess<'_>, tx: &mut Tx| {
+                    if let Some(payload) = provider(state.reborrow()) {
+                        complete_copy(payload, duration, &lens, &announce_label, &on_copy, state, tx);
+                    }
+                },
+            )),
+            CopySource::Deferred => on_copy,
+        };
 
         if self.show_label {
             let mut btn = Button::new(active_label)
                 .variant(self.variant)
                 .control_size(self.size)
-                .state(self.state)
-                .on_press(press);
+                .state(self.state);
+            if let Some(press) = press {
+                btn = btn.on_press(press);
+            }
             if self.copied {
                 let icon_size = k.button_metrics(self.size).icon;
                 btn = btn.leading(icon(copied_glyph, icon_size).key("icon").color(copied_tint));
@@ -435,8 +552,10 @@ impl CopyButton {
             .variant(self.icon_variant)
             .control_size(self.size)
             .state(self.state)
-            .label(active_label)
-            .on_press(press);
+            .label(active_label);
+            if let Some(press) = press {
+                btn = btn.on_press(press);
+            }
             if let Some(help) = active_help {
                 btn = btn.help(help);
             }
