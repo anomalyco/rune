@@ -113,8 +113,10 @@ pub use wide_color::{WideColorBlend, WideColorDepth};
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use wide_color::{
     apply_wide_color_depth, effective_srgb_blend_for_config, is_wide_color_config,
-    select_surface_format_with, wide_color_space_of,
+    select_surface_format_with,
 };
+#[cfg(any(target_os = "macos", all(test, not(target_arch = "wasm32"))))]
+pub(crate) use wide_color::wide_color_space_of;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(crate) use wide_color::{
     resolve_wide_color_reblend, select_surface_format, supports_wide_color,

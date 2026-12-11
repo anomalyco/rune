@@ -59,6 +59,7 @@ fn is_valid_system_dll_name(name: &str) -> bool {
 
 /// Validates a bare Windows System32 DLL filename (non-empty, no path separators, drive prefixes,
 /// or embedded NULs) and returns its ASCII-lowercased cache key.
+#[cfg(test)]
 pub(crate) fn system_dll_cache_key(name: &str) -> Option<String> {
     if !is_valid_system_dll_name(name) {
         return None;
