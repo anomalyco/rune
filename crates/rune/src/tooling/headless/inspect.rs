@@ -77,6 +77,7 @@ impl HostedWindow {
             && !self.inspect.woken
             && !self.pending()
             && !self.app.overlay_fading()
+            && !self.app.text_idle_owed()
     }
 }
 
@@ -255,6 +256,18 @@ pub(super) fn run(
             break;
         }
         if pool.windows.iter().any(window_needs_immediate_work) {
+            continue;
+        }
+
+        let mut ran_text_idle = false;
+        for win in &mut pool.windows {
+            if !win.finished() && win.inspect.presented_frame > 0 && win.app.text_idle_owed() {
+                let _stages = win.observability.scope_stages(None);
+                let _ = win.app.text_idle_turn();
+                ran_text_idle = true;
+            }
+        }
+        if ran_text_idle {
             continue;
         }
 

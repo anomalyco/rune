@@ -6,6 +6,10 @@ use super::{frame::HeadlessLoop, windows::{HostedWindow, WindowPool}};
 
 pub(super) fn window_idle(window: &HostedWindow) -> bool {
     let rt = window.app.rt();
+    #[cfg(not(target_arch = "wasm32"))]
+    if window.app.text_idle_owed() {
+        return false;
+    }
     window.idle && !rt.has_pending_wakes() && !rt.stale() && !window.pending() && !window.app.overlay_fading()
 }
 
@@ -79,10 +83,11 @@ pub(super) fn finish_snapshot(state: &mut HeadlessLoop<'_>, pool: &mut WindowPoo
         {
             state.shutter_accum.resolve_srgb_rgba8()
         } else {
-            let mut encoder = state.gpu.device.create_command_encoder(&Default::default());
-            state.target.copy(&mut encoder);
-            state.gpu.queue.submit([encoder.finish()]);
-            crate::tooling::record::decode_readback_to_srgb_rgba8(state.target.read(&state.gpu.device), state.target_format, state.alpha.is_none())
+            let g = state.gpu.as_ref().ok_or_else(|| "internal error: --snap requires GPU resources".to_owned())?;
+            let mut encoder = g.gpu.device.create_command_encoder(&Default::default());
+            g.target.copy(&mut encoder);
+            g.gpu.queue.submit([encoder.finish()]);
+            crate::tooling::record::decode_readback_to_srgb_rgba8(g.target.read(&g.gpu.device), g.target_format, g.alpha.is_none())
         };
         if state.args.chrome_overlay
             && let Some(lights) = rt.headless_chrome_current().traffic_light_rects_in(state.size.0, crate::labels::rtl())

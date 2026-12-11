@@ -3,6 +3,7 @@
 //! and the multi-window virtual desktop.
 
 use std::cell::{Cell, RefCell};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 
@@ -140,12 +141,104 @@ pub(super) struct FrameShot {
     pub(super) time_s: f64,
 }
 
-pub(super) struct PreparedHeadlessFrame {
+/// Offscreen GPU device, renderer, target, readback, and overlay resources.
+///
+/// Created upfront when pixel output, a sink, a compositor, or an explicit `App::gpu` is
+/// requested, or lazily on demand if a dynamically opened window or `Tx::capture_frame*`
+/// needs GPU rendering mid-run. Left `None` for `--tree`-only structure runs.
+pub(super) struct HeadlessGpu {
+    pub(super) gpu: Arc<Gpu>,
+    pub(super) target_format: wgpu::TextureFormat,
+    pub(super) renderer: Renderer,
+    pub(super) target: Offscreen,
+    pub(super) readback: Option<crate::tooling::record::Readback<FrameShot>>,
+    pub(super) gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
+    pub(super) in_flight: crate::tooling::record::InFlight,
+    pub(super) alpha: Option<crate::render::surface_alpha::AlphaSurface>,
+    pub(super) overlay: Option<(crate::input::keycaps::Overlay, Renderer)>,
+}
+
+impl HeadlessGpu {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_new(
+        initial_gpu: Option<Arc<Gpu>>,
+        features: wgpu::Features,
+        gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
+        rt_srgb_blend: bool,
+        size: (f32, f32),
+        scale: f32,
+        transparent: bool,
+        args: &Args,
+    ) -> Result<(Self, bool, (u32, u32)), String> {
+        #[cfg(test)]
+        super::run_pool::note_headless_gpu_init();
+
+        let plan = super::gpu_sink::resolve_driver_plan(gpu_sink.as_ref(), rt_srgb_blend);
+        let (target_format, srgb_blend) = (plan.render_format, plan.srgb_blend);
+        let (gpu, mut renderer) = match initial_gpu {
+            Some(gpu) => {
+                if gpu.is_lost() {
+                    return Err("the provided GPU device was lost before headless rendering started".into());
+                }
+                let renderer = Renderer::try_new_classified(&gpu.device, target_format)
+                    .map_err(|e| e.message)?;
+                (gpu, renderer)
+            }
+            None => {
+                let (gpu, renderer) = Gpu::for_headless_setup(features, |gpu| {
+                    Renderer::try_new_classified(&gpu.device, target_format)
+                        .map_err(crate::render::SurfaceSetupError::from_shader)
+                })
+                .map_err(|e| e.message)?;
+                (Arc::new(gpu), renderer)
+            }
+        };
+        renderer.attach_gpu(&gpu);
+        renderer.set_srgb_blend(srgb_blend);
+        let max_dim = gpu.device.limits().max_texture_dimension_2d;
+        let (wp, hp) = super::capture::clamped_dims_px(size, scale, max_dim);
+        let target = super::gpu_sink::make_initial_target(&gpu.device, wp, hp, plan, args);
+        let alpha = transparent.then(|| {
+            crate::render::surface_alpha::AlphaSurface::new(&gpu.device, target_format, (wp, hp))
+        });
+        let overlay = if args.keys.is_some() || args.pointer {
+            let mut ov = crate::input::keycaps::Overlay::try_new(size, scale, args.keys, args.keys_theme, args.pointer)?;
+            ov.set_srgb_blend(srgb_blend);
+            let mut ui = Renderer::try_new(&gpu.device, target_format)?;
+            ui.set_srgb_blend(srgb_blend);
+            Some((ov, ui))
+        } else {
+            None
+        };
+        Ok((
+            Self {
+                gpu,
+                target_format,
+                renderer,
+                target,
+                readback: None,
+                gpu_sink,
+                in_flight: crate::tooling::record::InFlight::new(crate::tooling::record::DEPTH),
+                alpha,
+                overlay,
+            },
+            srgb_blend,
+            (wp, hp),
+        ))
+    }
+}
+
+pub(super) struct PreparedGpuFrame {
     encoder: wgpu::CommandEncoder,
     shot: FrameShot,
     capture: Option<crate::frame::capture::GpuCaptureBatch>,
     gpu_frame: Option<super::gpu_sink::AcquiredGpuFrame>,
     copy_for_implicit_snap: bool,
+}
+
+pub(super) enum PreparedHeadlessFrame {
+    NoGpu,
+    Gpu(PreparedGpuFrame),
 }
 
 /// Persistent offscreen rendering resources and frame-to-frame state owned by `run_headless`.
@@ -160,6 +253,7 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) size: (f32, f32),
     pub(super) wp: u32,
     pub(super) hp: u32,
+    pub(super) transparent: bool,
     pub(super) limits: ((f32, f32), Option<(f32, f32)>),
     pub(super) has_comp: bool,
     pub(super) has_video: bool,
@@ -172,16 +266,8 @@ pub(super) struct HeadlessLoop<'a> {
     pub(super) virtual_clock_s: f64,
     pub(super) shutter_accum: super::shutter::ShutterAccumulator,
     pub(super) desktop: &'a crate::desktop::displays::VirtualDesktop,
-    pub(super) gpu: &'a Gpu,
-    pub(super) target_format: wgpu::TextureFormat,
-    pub(super) renderer: Renderer,
-    pub(super) target: Offscreen,
-    pub(super) readback: Option<crate::tooling::record::Readback<FrameShot>>,
-    pub(super) gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
+    pub(super) gpu: Option<HeadlessGpu>,
     pub(super) gpu_only_frames: usize,
-    pub(super) in_flight: crate::tooling::record::InFlight,
-    pub(super) alpha: Option<crate::render::surface_alpha::AlphaSurface>,
-    pub(super) overlay: Option<(crate::input::keycaps::Overlay, Renderer)>,
     pub(super) reports: crate::frame::encoded::FrameReports,
     pub(super) trace: Option<Trace>,
     pub(super) gate: Option<crate::motion_gate::Sampler>,
@@ -215,7 +301,36 @@ impl HeadlessLoop<'_> {
     }
     #[inline]
     pub(super) fn is_settle_frame(&self, k: usize) -> bool {
-        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video, self.has_sink || self.gpu_sink.is_some())
+        should_settle_frame(k, self.start_frame, self.frames, self.snap_frame, &self.tree_frames, self.args, self.has_video, self.has_sink || self.has_gpu_sink())
+    }
+    pub(super) fn ensure_gpu(
+        &mut self,
+        app: &mut dyn HeadlessApp,
+        initial_gpu: Option<Arc<Gpu>>,
+        gpu_sink: Option<super::gpu_sink::GpuSinkDriver>,
+    ) -> Result<(), String> {
+        if self.gpu.is_some() {
+            return Ok(());
+        }
+        let t0 = crate::time::now();
+        let (g, srgb_blend, (wp, hp)) = HeadlessGpu::try_new(
+            initial_gpu,
+            app.compositor_features(),
+            gpu_sink,
+            app.rt().srgb_blend(),
+            self.size,
+            self.scale,
+            self.transparent,
+            self.args,
+        )?;
+        self.wp = wp;
+        self.hp = hp;
+        let rt = app.rt_mut();
+        rt.set_srgb_blend(srgb_blend);
+        g.renderer.attach_text(&mut rt.text.atlas);
+        self.init_ms += t0.elapsed().as_secs_f64() * 1000.0;
+        self.gpu = Some(g);
+        Ok(())
     }
 }
 

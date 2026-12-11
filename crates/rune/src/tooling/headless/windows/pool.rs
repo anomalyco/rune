@@ -216,6 +216,31 @@ impl WindowPool {
         Ok(capture_place)
     }
 
+    /// Runs pending `Tx::prepare_text` / `Tx::prepare_text_erased` idle warming for live
+    /// windows that have already completed their first frame, matching real window hosts'
+    /// post-frame idle turn (`any_host.rs` / `win32/post_frame.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(in crate::tooling::headless) fn run_text_idle_turns(&mut self, k: usize) -> bool {
+        let mut ran = false;
+        let cap = self.capture;
+        for idx in cap.into_iter().chain((0..self.windows.len()).filter(move |&i| cap != Some(i))) {
+            let w = &mut self.windows[idx];
+            if w.finished() {
+                continue;
+            }
+            let after_first_frame = match w.opened_on_frame {
+                None => k >= 1,
+                Some(opened) => k > opened,
+            };
+            if after_first_frame && w.app.text_idle_owed() {
+                let _stages = w.observability.scope_stages(None);
+                let _ = w.app.text_idle_turn();
+                ran = true;
+            }
+        }
+        ran
+    }
+
     pub(in crate::tooling::headless) fn compositor_features(&self) -> wgpu::Features {
         self.windows.iter().fold(wgpu::Features::empty(), |f, w| f | w.app.compositor_features())
     }
