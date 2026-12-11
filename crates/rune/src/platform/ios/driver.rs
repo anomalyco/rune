@@ -153,6 +153,7 @@ pub(super) struct BoxedApp<S: 'static> {
     edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
     remote_notifications: RemoteNotificationHost<S>,
+    menus: Option<crate::native_menu::MenuGuard>,
 }
 
 impl<S: 'static> BoxedApp<S> {
@@ -173,6 +174,7 @@ impl<S: 'static> BoxedApp<S> {
         let on_quit = app.on_quit;
         let on_edr_headroom = app.on_edr_headroom;
         let (spec, state, shared, runtime_config) = app.into_parts(None);
+        let menus = Some(crate::native_menu::MenuGuard::attach(&shared, false));
         #[cfg(feature = "accessibility")]
         let root_name = spec.title.to_owned();
         Box::new(Self {
@@ -214,6 +216,7 @@ impl<S: 'static> BoxedApp<S> {
             edr_headroom: crate::EdrHeadroom::SDR,
             incoming,
             remote_notifications,
+            menus,
         })
     }
 
@@ -327,6 +330,10 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.shared.set_visible(true);
         self.apply_env(scale);
         self.announce_created();
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
+        crate::native_menu::ios::request_rebuild();
         Ok(())
     }
 
@@ -441,6 +448,11 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     fn set_active(&mut self, active: bool) {
         if let Some(host) = &mut self.host {
             host.runtime_mut().window_focus(active);
+        }
+        if active
+            && let Some(menus) = &mut self.menus
+        {
+            menus.claim();
         }
     }
 
@@ -628,7 +640,13 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         let host = self.host.as_mut()?;
         let _ = host.receive_clipboard();
         let _ = self.remote_notifications.drain(host.runtime_mut());
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
         let _ = self.shared.drain_window(host.runtime_mut(), |_| {});
+        if let Some(menus) = &mut self.menus {
+            menus.drain();
+        }
         let out = host.frame_at(at);
         if out.drew && !self.ready_notified {
             self.ready_notified = true;
@@ -718,6 +736,7 @@ impl<S: 'static> IosApp for BoxedApp<S> {
     }
 
     fn shutdown(&mut self) {
+        self.menus = None;
         self.incoming = Listeners::default();
         self.remote_notifications.shutdown();
         self.cancel_file_dialogs();
