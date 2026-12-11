@@ -18,6 +18,8 @@ pub(crate) const DIMMED_ROW_OPACITY: f32 = 0.45;
 pub(crate) const DROP_TARGET_FILL_ALPHA: f32 = 0.14;
 /// Focus-border width in points for highlighted drop targets (group headers and drop-onto items).
 pub(crate) const DROP_TARGET_BORDER_WIDTH: f32 = 1.5;
+/// Height in points of the drop indicator bar drawn between sortable rows.
+pub(crate) const DROP_INDICATOR_HEIGHT: f32 = 2.0;
 /// Inset focus-ring stroke width in points matching `ListRow`.
 const SLOT_FOCUS_RING_WIDTH: f32 = 2.0;
 /// Inset focus-ring offset in points matching `ListRow` so clipped scroll viewports do not clip
@@ -469,6 +471,19 @@ pub(crate) fn style_item_inner(content: El, ctx: ItemStyleCtx<'_>, k: &Kit) -> E
     inner
 }
 
+/// Computes the vertical pin offset (`top` for `t.gap == index`, `bottom` for `t.gap == count`)
+/// for the 2-point drop indicator bar.
+///
+/// Interior gaps (`0 < gap_index < count`) and list edges with `half_gap >= 1.0` stay centered at
+/// `-1.0 - half_gap`. At the leading (`gap_index == 0`) or trailing (`gap_index == count`) edge,
+/// clamping the pin offset to `0.0` whenever `half_gap < 1.0` keeps the full 2-point bar inside
+/// the slot instead of pushing half of it outside a clipped scroll container.
+pub(crate) fn drop_indicator_pin_offset(gap: f32, is_list_edge: bool) -> f32 {
+    let half_bar = DROP_INDICATOR_HEIGHT * 0.5;
+    let half_gap = gap * 0.5;
+    if is_list_edge && half_gap < half_bar { 0.0 } else { -half_bar - half_gap }
+}
+
 /// Overlays the 2-point drop indicator bar with zero layout shift so measured midpoints never
 /// oscillate.
 pub(crate) fn attach_drop_indicator(
@@ -483,14 +498,13 @@ pub(crate) fn attach_drop_indicator(
     let Some(t) = active_target else {
         return slot;
     };
-    let half_gap = gap * 0.5;
     if t.gap == index {
-        let bar =
-            drop_indicator_bar(list_key, k).pin(Some(0.0), Some(-1.0 - half_gap), Some(0.0), None);
+        let top = drop_indicator_pin_offset(gap, t.gap == 0);
+        let bar = drop_indicator_bar(list_key, k).pin(Some(0.0), Some(top), Some(0.0), None);
         slot = slot.child(bar);
     } else if t.gap == count && index + 1 == count {
-        let bar =
-            drop_indicator_bar(list_key, k).pin(Some(0.0), None, Some(0.0), Some(-1.0 - half_gap));
+        let bottom = drop_indicator_pin_offset(gap, true);
+        let bar = drop_indicator_bar(list_key, k).pin(Some(0.0), None, Some(0.0), Some(bottom));
         slot = slot.child(bar);
     }
     slot
@@ -536,8 +550,8 @@ pub(crate) fn build_ghost_el(
 
 pub(crate) fn drop_indicator_bar(list_key: &str, k: &Kit) -> El {
     el().key(format!("{list_key}-drop-bar"))
-        .h(2.0)
-        .radius(k.radius_xs().min(1.0))
+        .h(DROP_INDICATOR_HEIGHT)
+        .radius(k.radius_xs().min(DROP_INDICATOR_HEIGHT * 0.5))
         .fill(k.c.border_focus)
         .transition(Transition::none())
         .motion_intent(MotionIntent::CUT)
