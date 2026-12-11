@@ -293,7 +293,10 @@ impl Backend for DataControlBoard {
     }
 
     fn is_alive(&self) -> bool {
-        self.worker.as_ref().is_none_or(|w| !w.done.is_done())
+        match &self.worker {
+            Some(w) => !w.done.is_done(),
+            None => has_clipboard(),
+        }
     }
 }
 

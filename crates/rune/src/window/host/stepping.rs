@@ -308,10 +308,13 @@ impl Host {
 
     /// Wayland without data-control (GNOME): holds the display's `wl_data_device` for the clipboard
     /// (`clipboard::wayland`) from `announce_created`, before the first frame and focus, which
-    /// brings the selection. An `x11` build with `DISPLAY` keeps X11's clipboard.
+    /// brings the selection. Native Wayland windows bind this even when XWayland also sets
+    /// `DISPLAY` so GNOME Mutter uses the window's own `wl_data_device` instead of XWayland;
+    /// compositors with data-control return `None` from `hold_clipboard`, and X11 sessions
+    /// (`!self.wayland`) skip it immediately.
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
     pub(in crate::window) fn hold_wayland_clipboard(&mut self) {
-        if !self.wayland || (cfg!(x11) && std::env::var_os("DISPLAY").is_some()) { return; }
+        if !should_hold_wayland_clipboard(self.wayland) { return; }
         let Some(w) = self.win.as_mut().filter(|w| w.native.clipboard_hold.is_none()) else { return };
         let handle = self.native_handle.clone();
         w.native.clipboard_hold = crate::platform::wayland::drop::hold_clipboard(
@@ -724,5 +727,55 @@ impl Host {
         }
         #[cfg(not(target_os = "macos"))]
         let _ = moving;
+    }
+}
+
+/// Whether a window should attempt to bind the display's Wayland `wl_data_device` clipboard
+/// fallback for compositors without data-control (GNOME).
+///
+/// Native Wayland windows (`wayland == true`) always attempt it regardless of whether XWayland
+/// sets `DISPLAY`: `hold_clipboard` is a cached no-op when data-control is advertised, while X11
+/// sessions (`wayland == false`) skip it immediately.
+#[cfg(any(test, all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android"))))]
+const fn should_hold_wayland_clipboard(wayland: bool) -> bool {
+    wayland
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_hold_wayland_clipboard;
+
+    #[test]
+    fn hold_wayland_clipboard_gates_only_on_wayland_window() {
+        assert!(should_hold_wayland_clipboard(true));
+        assert!(!should_hold_wayland_clipboard(false));
+    }
+
+    /// Structural seam guard: native Wayland windows on compositors without data-control (GNOME)
+    /// must still bind `hold_clipboard` even when XWayland also sets `DISPLAY` in an `x11` build.
+    #[test]
+    fn hold_wayland_clipboard_does_not_skip_when_xwayland_sets_display() {
+        let stepping_rs = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/window/host/stepping.rs"
+        ))
+        .expect("read src/window/host/stepping.rs");
+        let body = stepping_rs
+            .split("fn hold_wayland_clipboard(")
+            .nth(1)
+            .and_then(|s| s.split("fn wayland_serial_ready(").next())
+            .expect("Host::hold_wayland_clipboard body");
+        assert!(
+            body.contains("should_hold_wayland_clipboard(self.wayland)"),
+            "hold_wayland_clipboard must gate via should_hold_wayland_clipboard(self.wayland)",
+        );
+        assert!(
+            !body.contains("DISPLAY"),
+            "hold_wayland_clipboard must not skip Wayland windows when XWayland sets DISPLAY",
+        );
+        assert!(
+            !body.contains("cfg!(x11)"),
+            "hold_wayland_clipboard must not gate Wayland windows on cfg!(x11)",
+        );
     }
 }
