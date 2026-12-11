@@ -4,6 +4,21 @@
 use super::*;
 use crate::text::FontSmoothing;
 
+impl state::PaintState {
+    /// Requested wide-color drawable depth (`App::wide_color_depth` / `Tx::set_wide_color_depth`).
+    #[inline]
+    pub(in crate::runtime) fn wide_color_depth(&self) -> crate::WideColorDepth {
+        self.wide_color_depth
+    }
+
+    #[inline]
+    pub(in crate::runtime) fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) -> bool {
+        let changed = self.wide_color_depth != depth;
+        self.wide_color_depth = depth;
+        changed
+    }
+}
+
 impl RuntimeCore {
     /// Enable or disable gamma-space (sRGB) blending for translucent fills, shadows, blurs,
     /// images and video, as `App::srgb_blend` does for a window. On by default: every colour

@@ -22,7 +22,6 @@ pub(crate) struct PaintState {
     pub(crate) drawn: Vec<[f32; 4]>,
     /// Gamma-space (sRGB) blending for translucent fills, shadows and blurs (on by default).
     pub(in crate::runtime) srgb_blend: bool,
-    /// Requested wide-color drawable depth (`App::wide_color_depth` / `Tx::set_wide_color_depth`).
     pub(in crate::runtime) wide_color_depth: crate::WideColorDepth,
     /// The shell shows native views for the first `max_native_materials` of `materials`; their
     /// elements skip their fill and cut their shadows out of their interior.
@@ -223,8 +222,7 @@ impl PaintState {
             inh_clips: Vec::new(),
             inh_cold: Vec::new(),
             drawn: Vec::new(),
-            srgb_blend: true,
-            wide_color_depth: crate::WideColorDepth::Float16,
+            srgb_blend: true, wide_color_depth: crate::WideColorDepth::Float16,
             native_materials: false,
             native_dot_cycles: false,
             wayland_blur_materials: false,
@@ -368,25 +366,11 @@ impl PaintState {
         changed
     }
 
-    #[inline]
-    pub(in crate::runtime) fn wide_color_depth(&self) -> crate::WideColorDepth {
-        self.wide_color_depth
-    }
-
-    #[inline]
-    pub(in crate::runtime) fn set_wide_color_depth(&mut self, depth: crate::WideColorDepth) -> bool {
-        let changed = self.wide_color_depth != depth;
-        self.wide_color_depth = depth;
-        changed
-    }
-
     #[cfg(any(test, target_os = "macos"))]
     #[inline]
     pub(crate) fn native_materials(&self) -> bool {
         self.native_materials
     }
-
-
 
     /// Debug builds: total `PaintKeep` self-check mismatches observed (both unshifted and
     /// scroll-shifted copies). Always `0` in release builds.
