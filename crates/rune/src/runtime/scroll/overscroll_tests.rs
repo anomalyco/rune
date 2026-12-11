@@ -646,11 +646,50 @@ fn anchor_shift_reflow_clamps_flush_under_overscroll_none_on_both_axes() {
     rt.touch_scroll_end(Some(vp), 0.0);
     rt.frame(DT);
 
-    // Coasting with a negative offset clamps flush to 0.0 under None.
+    // Coasting under None clamps both negative and positive overflow flush to [0.0, max].
     *rt.pointer.touch_scroll_mut() = Some(super::touch::TouchScroll::Coasting { id: vp, horizontal: false });
     rt.scroll.scrolls.get_mut(&vp).unwrap().offset = -10.0;
     shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, -20.0, OverscrollBehavior::None);
     assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0);
+
+    // Positive vertical overflow during coasting clamps flush to shifted max (both +delta and -delta).
+    let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+    st.max = 400.0;
+    st.offset = 420.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, 20.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].max, 420.0);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 420.0, "coasting positive overflow (+delta) must clamp flush to max");
+
+    let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+    st.max = 400.0;
+    st.offset = 420.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, -10.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].max, 390.0);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 390.0, "coasting positive overflow (-delta) must clamp flush to max");
+
+    // In-bounds coasting near bottom preserves anchor across positive shift without clipping at stale max.
+    let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+    st.max = 400.0;
+    st.offset = 380.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, 50.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].max, 450.0);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 430.0);
+
+    // Non-scrollable (max == 0.0) positive shift during coasting stays flush at 0.0.
+    let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+    st.max = 0.0;
+    st.offset = 0.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, false, 50.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].offset, 0.0);
+
+    // Positive horizontal overflow during coasting clamps flush to shifted x.max under None.
+    *rt.pointer.touch_scroll_mut() = Some(super::touch::TouchScroll::Coasting { id: vp, horizontal: true });
+    let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
+    st.x.max = 400.0;
+    st.x.offset = 420.0;
+    shift_scroll_anchor(&mut rt.scroll.scrolls, rt.pointer.touch_scroll_mut(), vp, true, 20.0, OverscrollBehavior::None);
+    assert_eq!(rt.scroll.scrolls[&vp].x.max, 420.0);
+    assert_eq!(rt.scroll.scrolls[&vp].x.offset, 420.0, "horizontal coasting positive overflow must clamp flush to max");
     *rt.pointer.touch_scroll_mut() = None;
 
     // Contain still preserves elastic rubber-banding on held anchor-shift reflow.

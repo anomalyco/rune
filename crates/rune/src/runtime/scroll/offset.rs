@@ -672,7 +672,12 @@ fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch
                 (clamped, clamped - old_raw)
             }
         }
-        scroll_touch::TouchHold::Coasting if allow_rubber && before < 0.0 => (before + delta, 0.0),
+        scroll_touch::TouchHold::Coasting if !allow_rubber => {
+            let next_max = if *max > 0.0 { (*max + delta).max(0.0) } else { 0.0 };
+            *max = next_max;
+            ((before + delta).clamp(0.0, next_max), 0.0)
+        }
+        scroll_touch::TouchHold::Coasting if before < 0.0 => (before + delta, 0.0),
         scroll_touch::TouchHold::Coasting | scroll_touch::TouchHold::None => ((before + delta).max(0.0), 0.0),
     }
 }
