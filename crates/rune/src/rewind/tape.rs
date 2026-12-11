@@ -414,7 +414,7 @@ impl Tape {
         }
         let Ok(byte_len) = u32::try_from(self.ring.len() - start) else {
             // Unreachable in practice: 27-bit `MAX_ID` with one entry per ID caps valid frames
-            // below `u32::MAX` (~4.16 GiB), so roll back the tail rather than desyncing `ring`.
+            // below `u32::MAX` (~3.75 GiB for 2^27 * 30 B); roll back rather than desyncing `ring`.
             self.ring.truncate_tail(start);
             self.next_present.clear();
             self.rec.step(RecEvent::MarkNeedsSync);
@@ -679,25 +679,27 @@ impl Tape {
     }
 
     fn push_frame(&mut self, t: f64, byte_len: u32) {
+        let t = self.clock.sanitize(t, self.frames.is_empty());
+        // Fold prior clock-domain frames into `base` on a genuine backwards jump (> 10 us) so
+        // kept timestamps stay strictly monotonic without falsely tripping on sub-us rounding.
+        if !self.frames.is_empty() && t + 1e-5 < self.clock.last_time() {
+            while !self.frames.is_empty() {
+                self.evict_front_frame();
+            }
+        }
         let dt_us = self.clock.push(t, self.frames.is_empty());
         self.frames.push_back(Mark { dt_us, byte_len });
         self.evict(t);
     }
 
     fn evict_front_frame(&mut self) {
-        let Some(mark) = self.frames.pop_front() else {
-            return;
-        };
+        let Some(mark) = self.frames.pop_front() else { return };
         self.evicted_frames = self.evicted_frames.saturating_add(1);
         #[cfg(any(test, not(target_arch = "wasm32")))]
         if mark.byte_len > 0 {
             self.evicted_nonempty_frames = self.evicted_nonempty_frames.saturating_add(1);
         }
-        self.ring.drain_frame_into_base(
-            mark.byte_len as usize,
-            &mut self.base,
-            &mut self.live_base_count,
-        );
+        self.ring.drain_frame_into_base(mark.byte_len as usize, &mut self.base, &mut self.live_base_count);
         self.clock.on_pop_front(self.frames.front_mut());
     }
 
@@ -705,10 +707,8 @@ impl Tape {
         while self.frames.len() > 1 {
             let front_t = self.clock.base_t;
             let expired = now.is_finite()
-                && (!front_t.is_finite() || front_t > now || now - front_t > self.window);
-            if !expired && self.bytes() <= self.max_bytes {
-                break;
-            }
+                && (!front_t.is_finite() || front_t > now + 1e-5 || now - front_t > self.window);
+            if !expired && self.bytes() <= self.max_bytes { break; }
             self.evict_front_frame();
         }
     }
@@ -764,27 +764,16 @@ impl Tape {
 
     #[cfg(test)]
     #[inline]
-    pub(crate) fn gauge_bytes(&self) -> usize {
-        self.lease.bytes()
-    }
-
+    pub(crate) fn gauge_bytes(&self) -> usize { self.lease.bytes() }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn name_heap_bytes(&self) -> usize {
-        self.name_heap_bytes
-    }
-
+    pub(crate) fn name_heap_bytes(&self) -> usize { self.name_heap_bytes }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn live_base_count(&self) -> usize {
-        self.live_base_count
-    }
-
+    pub(crate) fn live_base_count(&self) -> usize { self.live_base_count }
     #[cfg(test)]
     #[inline]
-    pub(crate) fn compact_at(&self) -> usize {
-        self.compact_at
-    }
+    pub(crate) fn compact_at(&self) -> usize { self.compact_at }
 
     /// Decodes a frozen [`Clip`](super::Clip) frame's expanded absolute words into
     /// `(id, mask, values)` entries.

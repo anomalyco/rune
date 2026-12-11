@@ -47,17 +47,18 @@ enum MarkStep {
 
 #[inline]
 fn compute_mark_step(last_anchor_t: f64, since_anchor_us: u64, t: f64) -> MarkStep {
-    if !last_anchor_t.is_finite() || !t.is_finite() {
-        return MarkStep::Anchor;
-    }
     let elapsed_s = t - last_anchor_t;
-    if !elapsed_s.is_finite() || elapsed_s < 0.0 {
+    if !elapsed_s.is_finite() {
         return MarkStep::Anchor;
     }
     let target_us = (elapsed_s * 1_000_000.0).round();
     let delta_us = target_us - (since_anchor_us as f64);
-    if !delta_us.is_finite() || delta_us < 0.0 || delta_us > f64::from(u32::MAX) {
+    if !delta_us.is_finite() || delta_us > f64::from(u32::MAX) {
         MarkStep::Anchor
+    } else if delta_us <= 0.0 {
+        // Clamp duplicate timestamps and sub-10 us quantization jitter to 0; genuine backwards
+        // clock jumps are folded into `base` by `Tape::push_frame` before calling `push`.
+        MarkStep::Delta(0)
     } else {
         MarkStep::Delta(delta_us as u32)
     }
@@ -86,8 +87,28 @@ pub(crate) struct FrameClock {
 }
 
 impl FrameClock {
+    /// Reconstructed finite timestamp (seconds) of the newest kept frame.
+    #[inline]
+    pub(crate) fn last_time(&self) -> f64 {
+        self.last_anchor_t + (self.since_anchor_us as f64) / 1_000_000.0
+    }
+
+    /// Sanitizes non-finite timestamps at ingestion (`0.0` when empty, `last_time()` otherwise)
+    /// so `base_t` and `anchors` never store `NaN` or `Inf`.
+    #[inline]
+    pub(crate) fn sanitize(&self, t: f64, frames_empty: bool) -> f64 {
+        if t.is_finite() {
+            t
+        } else if frames_empty {
+            0.0
+        } else {
+            self.last_time()
+        }
+    }
+
     /// Records timestamp `t` for a newly pushed frame and returns the `dt_us` value for its [`Mark`].
     pub(crate) fn push(&mut self, t: f64, frames_empty: bool) -> u32 {
+        let t = self.sanitize(t, frames_empty);
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         if frames_empty {

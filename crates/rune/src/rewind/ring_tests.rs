@@ -347,29 +347,72 @@ fn mark_is_8_bytes_with_sparse_anchors_for_long_pauses_backwards_clocks_and_nan(
     assert_eq!(back_after.raw_times(), &[1.0, 61.0]);
     assert_eq!(back_after.duration(), 60.0);
 
-    // 4. Non-finite (`NaN`) front frame is evicted on the next finite frame (`1.0`) so `.runecap`
-    //    never sees `null`, and `62.0` evicts `1.0` cleanly while `duration()` stays finite `>= 0`.
+    // 4. Interior backwards jump (`0.0 -> 50.0 -> 1.0`): folds both prior frames into `base`
+    //    so neither front nor interior timestamps can ever be non-monotonic.
+    let mut mid_back = Tape::new(60.0, 8 << 20);
+    mid_back.begin(0.0, (400.0, 300.0));
+    mid_back.sample_tagged(1, q0, false, Some("mid_back"), || unreachable!());
+    mid_back.end_for(1);
+    mid_back.begin(50.0, (400.0, 300.0));
+    mid_back.sample_tagged(1, q1, false, Some("mid_back"), || unreachable!());
+    mid_back.end_for(1);
+    mid_back.begin(1.0, (400.0, 300.0));
+    mid_back.sample_tagged(1, q2, false, Some("mid_back"), || unreachable!());
+    mid_back.end_for(1);
+    let mid_clip = Clip::from_tape(&mid_back);
+    assert_eq!(mid_clip.raw_times(), &[1.0]);
+    assert_eq!(mid_clip.initial_quantized(), &[(0, q1)]);
+    assert_eq!(mid_clip.frame(0), vec![(0, Shot::of(&q2))]);
+    assert!(mid_clip.duration().is_finite() && mid_clip.duration() >= 0.0);
+
+    // 5. Sub-us rounding (`0.0 -> 1.0000006 -> 1.0000007` on a 1 s window): microsecond
+    //    quantization (`1.000001` vs `1.0000007`) must NOT falsely evict or allocate an anchor.
+    let mut sub_us = Tape::new(1.0, 8 << 20);
+    sub_us.begin(0.0, (400.0, 300.0));
+    sub_us.sample_tagged(1, q0, false, Some("sub_us"), || unreachable!());
+    sub_us.end_for(1);
+    sub_us.begin(1.000_000_6, (400.0, 300.0));
+    sub_us.sample_tagged(1, q1, false, Some("sub_us"), || unreachable!());
+    sub_us.end_for(1);
+    sub_us.begin(1.000_000_7, (400.0, 300.0));
+    sub_us.sample_tagged(1, q2, false, Some("sub_us"), || unreachable!());
+    sub_us.end_for(1);
+    assert_eq!(sub_us.clock.anchor_count(), 0);
+    let sub_clip = Clip::from_tape(&sub_us);
+    assert_eq!(sub_clip.raw_times(), &[1.000_001, 1.000_001]);
+    assert_eq!(sub_clip.frame(0), vec![(0, Shot::of(&q1))]);
+    assert_eq!(sub_clip.frame(1), vec![(0, Shot::of(&q2))]);
+
+    // 6. Non-finite timestamps (front `NaN` and interior `0.0 -> NaN -> 1.0`) are sanitized at
+    //    ingestion so every `Clip::raw_times()` / `time(k)` is finite and `.runecap` never sees `null`.
     let mut nan_tape = Tape::new(60.0, 8 << 20);
-    nan_tape.begin(f64::NAN, (400.0, 300.0));
+    nan_tape.begin(0.0, (400.0, 300.0));
     nan_tape.sample_tagged(1, q0, false, Some("nan"), || unreachable!());
     nan_tape.end_for(1);
-    assert_eq!(Clip::from_tape(&nan_tape).duration(), 0.0);
-    nan_tape.begin(1.0, (400.0, 300.0));
+    nan_tape.begin(f64::NAN, (400.0, 300.0));
     nan_tape.sample_tagged(1, q1, false, Some("nan"), || unreachable!());
     nan_tape.end_for(1);
-    let nan_clip1 = Clip::from_tape(&nan_tape);
-    assert_eq!(nan_clip1.raw_times(), &[1.0]);
-    assert!(nan_clip1.duration().is_finite() && nan_clip1.duration() >= 0.0);
-    assert_eq!(nan_clip1.initial_quantized(), &[(0, q0)]);
-    assert_eq!(nan_clip1.frame(0), vec![(0, Shot::of(&q1))]);
-
-    nan_tape.begin(62.0, (400.0, 300.0));
+    nan_tape.begin(1.0, (400.0, 300.0));
     nan_tape.sample_tagged(1, q2, false, Some("nan"), || unreachable!());
     nan_tape.end_for(1);
-    let nan_clip2 = Clip::from_tape(&nan_tape);
-    assert_eq!(nan_clip2.raw_times(), &[62.0]);
-    assert!(nan_clip2.duration().is_finite() && nan_clip2.duration() >= 0.0);
-    assert_eq!(nan_clip2.frame(0), vec![(0, Shot::of(&q2))]);
+    let nan_clip = Clip::from_tape(&nan_tape);
+    assert_eq!(nan_clip.raw_times(), &[0.0, 0.0, 1.0]);
+    assert!(nan_clip.raw_times().iter().all(|t| t.is_finite()));
+    assert_eq!(nan_clip.duration(), 1.0);
+    assert_eq!(nan_clip.frame(0), vec![(0, Shot::of(&q0))]);
+    assert_eq!(nan_clip.frame(1), vec![(0, Shot::of(&q1))]);
+    assert_eq!(nan_clip.frame(2), vec![(0, Shot::of(&q2))]);
+
+    let mut front_nan = Tape::new(60.0, 8 << 20);
+    front_nan.begin(f64::NAN, (400.0, 300.0));
+    front_nan.sample_tagged(1, q0, false, Some("nan0"), || unreachable!());
+    front_nan.end_for(1);
+    front_nan.begin(62.0, (400.0, 300.0));
+    front_nan.sample_tagged(1, q1, false, Some("nan0"), || unreachable!());
+    front_nan.end_for(1);
+    let front_nan_clip = Clip::from_tape(&front_nan);
+    assert_eq!(front_nan_clip.raw_times(), &[62.0]);
+    assert_eq!(front_nan_clip.duration(), 0.0);
 }
 
 #[test]
