@@ -347,7 +347,7 @@ fn make_uniform_slab(
 pub struct MaskPipelines {
     layout: wgpu::PipelineLayout,
     mask_layout: wgpu::BindGroupLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,
@@ -422,39 +422,29 @@ impl MaskPipelines {
         if self.entries.iter().any(|(f, b, _)| *f == format && *b == blend) {
             return;
         }
-        let shader: &wgpu::ShaderModule = self.shader.get_or_insert_with(|| {
+        let shader = self.shader.get_or_insert_with(|| {
             let wgsl = source();
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("linear mask layer composite"),
-                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-            })
+            crate::dxbc::TrackedShader::from_wgsl(device, Some("linear mask layer composite"), &wgsl)
         });
         let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("linear mask layer composite"),
-            layout: Some(&self.layout),
-            vertex: wgpu::VertexState {
-                module: shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(super::super::metallib::uber_vertex_layout())],
-            },
-            primitive: super::super::metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
+        let pipeline = shader.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("linear mask layer composite"),
+                layout: Some(&self.layout),
+                vertex_entry: Some("vs"),
+                vertex_buffers: &[Some(super::super::metallib::uber_vertex_layout())],
+                primitive: super::super::metallib::uber_primitive(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(super::super::blend_mode_state(blend)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
+                cache: pipeline_cache.as_deref(),
+            },
+        );
         super::super::pipelines::cache::note_pipeline_compiled(device);
         self.entries.push((format, blend, pipeline));
     }

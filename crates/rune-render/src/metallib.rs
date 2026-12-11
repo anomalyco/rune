@@ -207,13 +207,6 @@ pub fn fnv1a64(bytes: &[u8]) -> u64 {
     h
 }
 
-fn wgsl_shader(device: &wgpu::Device, wgsl: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("uber"),
-        source: wgpu::ShaderSource::Wgsl(wgsl.into()),
-    })
-}
-
 #[cfg(target_os = "macos")]
 pub fn try_classic_uber<T>(
     device: &wgpu::Device,
@@ -248,7 +241,7 @@ pub fn uber_shader_and_pipeline(
     let wgsl = uber_wgsl();
     // Windows ships bytecode for Windfoil alone (render/dxbc.rs): Classic compiles its WGSL there.
     super::shader_check::checked_sync(device, || {
-        let shaders = super::dxbc::Shaders::one(wgsl_shader(device, wgsl));
+        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let pipeline = make_pipeline(&shaders);
         (shaders, pipeline)
     })

@@ -232,7 +232,7 @@ pub struct BackdropCompositePipelines {
 pub struct DamageBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shader for `pass::blit::BackdropBlit`.
@@ -240,14 +240,14 @@ pub struct DamageBlitBase {
 pub struct BackdropBlitBase {
     pub layout: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable pipeline layout and shader for `damaged::Clear`.
 #[derive(Clone)]
 pub struct DamageClearBase {
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }
 
 /// Immutable bind-group layout, pipeline layout, and shaders for `surface_alpha::AlphaSurface`.
@@ -286,5 +286,5 @@ pub struct ElementShaderBase {
 pub struct CompactGlyphBase {
     pub style_bgl: wgpu::BindGroupLayout,
     pub pipeline_layout: wgpu::PipelineLayout,
-    pub module: Option<wgpu::ShaderModule>,
+    pub module: Option<dxbc::TrackedShader>,
 }

@@ -98,23 +98,21 @@ impl AlphaSurface {
             .as_ref()
             .and_then(|c| c.get_surface_alpha(format, precompiled_flag))
             .unwrap_or_else(|| {
-                let make = |shaders: &super::dxbc::Shaders| super::pipelines::fullscreen::fullscreen_pipeline(
-                    device,
-                    super::pipelines::fullscreen::FullscreenPipeline::new(
-                        "straight alpha", &base.pipeline_layout, &shaders.vertex, &shaders.fragment, format,
-                    ),
-                );
+                let make = |shaders: &super::dxbc::Shaders| {
+                    super::pipelines::fullscreen::fullscreen_pipeline(
+                        device,
+                        super::pipelines::fullscreen::FullscreenPipeline::shaders(
+                            "straight alpha", &base.pipeline_layout, shaders, format,
+                        ),
+                    )
+                };
                 let (shaders, pipeline) = if let Some(shaders) = &base.shaders {
                     (shaders.clone(), make(shaders))
                 } else {
                     // DX12 takes the bytecode regen_dxbc compiled from this WGSL; elsewhere, or when
                     // it's stale or refused, the WGSL compiles here.
                     let compile = || {
-                        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("straight alpha"),
-                            source: wgpu::ShaderSource::Wgsl(WGSL.into()),
-                        });
-                        let shaders = super::dxbc::Shaders::one(module);
+                        let shaders = super::dxbc::Shaders::from_wgsl(device, Some("straight alpha"), WGSL);
                         let pipeline = make(&shaders);
                         (shaders, pipeline)
                     };

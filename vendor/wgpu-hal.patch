@@ -3,13 +3,13 @@ index ac050bc..6e3c74e 100644
 --- a/src/auxil/dxgi/factory.rs
 +++ b/src/auxil/dxgi/factory.rs
 @@ -9,7 +9,7 @@ use super::result::HResult as _;
- 
+
  // We can rely on the presence of DXGI 1.4 since D3D12 requires WDDM 2.0, Windows 10 (1507), and so does DXGI 1.4.
- 
+
 -fn should_keep_adapter(adapter: &Dxgi::IDXGIAdapter1) -> bool {
 +pub(crate) fn should_keep_adapter(adapter: &Dxgi::IDXGIAdapter1) -> bool {
      let desc = unsafe { adapter.GetDesc1() }.unwrap();
- 
+
      // The Intel Haswell family of iGPUs had support for the D3D12 API but it was later
 diff --git a/src/dx12/adapter.rs b/src/dx12/adapter.rs
 index 621eea4..73f87a1 100644
@@ -18,7 +18,7 @@ index 621eea4..73f87a1 100644
 @@ -1096,16 +1096,20 @@ impl crate::Adapter for super::Adapter {
          .into_device_result("Queue idle fence creation")?;
          let idle_event = super::Event::create(false, false)?;
- 
+
 +        let drain = Arc::clone(&device.shared.drain);
 +        let barrier_pool = Mutex::new(super::BarrierPool::new(self.device.clone()));
          Ok(crate::OpenDevice {
@@ -37,7 +37,7 @@ index 621eea4..73f87a1 100644
          })
      }
 diff --git a/src/dx12/command.rs b/src/dx12/command.rs
-index 9e90e26..80be650 100644
+index 9e90e26..6181c7e 100644
 --- a/src/dx12/command.rs
 +++ b/src/dx12/command.rs
 @@ -1,6 +1,7 @@
@@ -45,7 +45,7 @@ index 9e90e26..80be650 100644
 -use core::{mem, ops::Range};
 +use alloc::{sync::Arc, vec::Vec};
 +use core::{fmt, mem, ops::Range};
- 
+
 +use parking_lot::Mutex;
  use windows::{
      core::Interface as _,
@@ -53,7 +53,7 @@ index 9e90e26..80be650 100644
 @@ -19,6 +20,377 @@ use crate::{
      AccelerationStructureEntries, CommandEncoder as _,
  };
- 
+
 +/// Minimum recorded command-list high-water mark before a drop in list count
 +/// can trigger `ID3D12CommandAllocator` recreation. A plain single-pass Rune
 +/// frame emits ~4 lists in `wgpu-core`, so `12` avoids churning routine
@@ -433,12 +433,12 @@ index 9e90e26..80be650 100644
          use crate::CommandEncoder;
          unsafe { self.discard_encoding() }
 +        self.close_deferred_open();
- 
+
          let mut rtv_pool = self.rtv_pool.lock();
          for handle in self.temp_rtv_handles.drain(..) {
 @@ -87,8 +460,186 @@ impl Drop for super::CommandEncoder {
  }
- 
+
  impl super::CommandEncoder {
 +    /// Closes the previous materialized `CommandBuffer`'s list if it was left open on
 +    /// `self.allocator`. D3D12 allows at most one recording list per command allocator.
@@ -630,7 +630,7 @@ index 9e90e26..80be650 100644
          };
 +        self.current_submission.record_commands(1);
      }
- 
+
      unsafe fn end_pass(&mut self) {
 -        let list = self.list.as_ref().unwrap();
 +        let Some(list) = self.encoding.active_list() else {
@@ -642,7 +642,7 @@ index 9e90e26..80be650 100644
              unsafe { list.EndEvent() };
 @@ -115,8 +670,11 @@ impl super::CommandEncoder {
      }
- 
+
      unsafe fn prepare_vertex_buffers(&mut self) {
 +        let Some(list) = self.encoding.active_list() else {
 +            self.pass.dirty_vertex_buffers = 0;
@@ -656,7 +656,7 @@ index 9e90e26..80be650 100644
 @@ -188,8 +746,14 @@ impl super::CommandEncoder {
      fn update_root_elements(&mut self) {
          use super::PassKind as Pk;
- 
+
 +        let Some(list) = self.encoding.active_list() else {
 +            self.pass.dirty_root_elements = 0;
 +            return;
@@ -668,13 +668,13 @@ index 9e90e26..80be650 100644
 -            let list = self.list.as_ref().unwrap();
              let index = self.pass.dirty_root_elements.trailing_zeros();
              self.pass.dirty_root_elements ^= 1 << index;
- 
+
 @@ -383,70 +947,189 @@ impl super::CommandEncoder {
- 
+
          (t, buffer)
      }
 -}
- 
+
 -impl crate::CommandEncoder for super::CommandEncoder {
 -    type A = super::Api;
 +    /// Resets or recreates the encoder's `ID3D12CommandAllocator`.
@@ -699,7 +699,7 @@ index 9e90e26..80be650 100644
 +        self.free_barrier_batches.clear();
 +        self.free_barrier_batches.shrink_to_fit();
 +    }
- 
+
 -    unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
 -        let list = loop {
 -            if let Some(list) = self.free_lists.pop() {
@@ -734,7 +734,7 @@ index 9e90e26..80be650 100644
 -        };
 +            return;
 +        }
- 
+
 -        let list = if let Some(list) = list {
 -            list
 -        } else {
@@ -820,7 +820,7 @@ index 9e90e26..80be650 100644
          }
 +    }
 +}
- 
+
 +impl crate::CommandEncoder for super::CommandEncoder {
 +    type A = super::Api;
 +
@@ -830,7 +830,7 @@ index 9e90e26..80be650 100644
          self.temp.clear();
          self.pass.clear();
          self.end_of_pass_timer_query = None;
- 
+
 -        self.list = Some(list);
 +        // Rune: delay `ID3D12GraphicsCommandList::Reset` / `CreateCommandList` until the first
 +        // non-barrier GPU command so empty passes never pay NVIDIA's 192 KiB per-`Reset` commit.
@@ -900,12 +900,12 @@ index 9e90e26..80be650 100644
 +        // SAFETY: caller satisfies `CommandEncoder::reset_all`'s safety contract.
 +        unsafe { self.reset_all_with(command_buffers, create) };
      }
- 
+
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
 @@ -494,14 +1177,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
- 
+
 -        if !self.temp.barriers.is_empty() {
 -            unsafe {
 -                self.list
@@ -916,12 +916,12 @@ index 9e90e26..80be650 100644
 -        }
 +        self.record_temp_barriers();
      }
- 
+
      unsafe fn transition_textures<'a, T>(&mut self, barriers: T)
 @@ -593,26 +1269,28 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          }
- 
+
 -        if !self.temp.barriers.is_empty() {
 -            unsafe {
 -                self.list
@@ -932,7 +932,7 @@ index 9e90e26..80be650 100644
 -        }
 +        self.record_temp_barriers();
      }
- 
+
      unsafe fn clear_buffer(&mut self, buffer: &super::Buffer, range: crate::MemoryRange) {
 -        let list = self.list.as_ref().unwrap();
 +        if range.start >= range.end {
@@ -954,7 +954,7 @@ index 9e90e26..80be650 100644
          }
 +        self.current_submission.record_commands(copies);
      }
- 
+
      unsafe fn copy_buffer_to_buffer<T>(
 @@ -623,8 +1301,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
@@ -980,14 +980,14 @@ index 9e90e26..80be650 100644
 +            self.current_submission.record_commands(copies);
          }
      }
- 
+
 @@ -646,9 +1332,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
      ) where
          T: Iterator<Item = crate::TextureCopy>,
      {
 -        let list = self.list.as_ref().unwrap();
 +        let mut copies = 0u32;
- 
+
          for r in regions {
 +            if !self.ensure_list() {
 +                return;
@@ -1006,13 +1006,13 @@ index 9e90e26..80be650 100644
 +            self.current_submission.record_commands(copies);
          }
      }
- 
+
 @@ -688,8 +1382,12 @@ impl crate::CommandEncoder for super::CommandEncoder {
          T: Iterator<Item = crate::BufferTextureCopy>,
      {
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
 +        let mut copies = 0u32;
- 
+
          for naive_copy_region in regions {
 +            if !self.ensure_list() {
 +                return;
@@ -1023,10 +1023,10 @@ index 9e90e26..80be650 100644
 @@ -715,7 +1413,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  (intermediate_to_dst_region, intermediate_buf)
              };
- 
+
 -            let list = self.list.as_ref().unwrap();
 +            let list = self.encoding.active_list().unwrap();
- 
+
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
 @@ -744,7 +1442,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
@@ -1037,7 +1037,7 @@ index 9e90e26..80be650 100644
          }
 +        self.current_submission.record_commands(copies);
      }
- 
+
      unsafe fn copy_texture_to_buffer<T>(
 @@ -760,7 +1460,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                              src: &super::Texture,
@@ -1045,7 +1045,7 @@ index 9e90e26..80be650 100644
                              r: crate::BufferTextureCopy| {
 -            let list = this.list.as_ref().unwrap();
 +            let list = this.encoding.active_list().unwrap();
- 
+
              let src_location = Direct3D12::D3D12_TEXTURE_COPY_LOCATION {
                  pResource: unsafe { borrow_interface_temporarily(&src.resource) },
 @@ -781,11 +1481,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
@@ -1054,9 +1054,9 @@ index 9e90e26..80be650 100644
              };
 +            this.current_submission.record_commands(1);
          };
- 
+
          let offset_alignment = self.shared.private_caps.texture_data_placement_alignment();
- 
+
          for r in regions {
 +            if !self.ensure_list() {
 +                return;
@@ -1066,7 +1066,7 @@ index 9e90e26..80be650 100644
                  copy_aligned(self, src, dst, r)
 @@ -816,24 +1520,33 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
- 
+
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
 +        if !self.ensure_list() {
 +            return;
@@ -1138,20 +1138,20 @@ index 9e90e26..80be650 100644
 +        if let EncodingState::Failed(ref err) = self.encoding {
 +            return Err(err.clone());
 +        }
- 
+
          // Start timestamp if any (before all other commands but after debug marker)
          if let Some(timestamp_writes) = desc.timestamp_writes.as_ref() {
 @@ -950,7 +1672,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
- 
+
 -        let list = self.list.as_ref().unwrap();
 +        let list = self.encoding.active_list().unwrap();
          unsafe {
              list.OMSetRenderTargets(
                  desc.color_attachments.len() as u32,
 @@ -1044,7 +1766,10 @@ impl crate::CommandEncoder for super::CommandEncoder {
- 
+
      unsafe fn end_render_pass(&mut self) {
          if !self.pass.resolves.is_empty() {
 -            let list = self.list.as_ref().unwrap();
@@ -1160,11 +1160,11 @@ index 9e90e26..80be650 100644
 +                return;
 +            };
              self.temp.barriers.clear();
- 
+
              // All the targets are expected to be in `COLOR_TARGET` state,
 @@ -1214,29 +1939,40 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
- 
+
      unsafe fn insert_debug_marker(&mut self, label: &str) {
 +        if !self.ensure_list() {
 +            return;
@@ -1200,19 +1200,19 @@ index 9e90e26..80be650 100644
 +        }
 +        unsafe { self.encoding.active_list().unwrap().EndEvent() }
      }
- 
+
      unsafe fn set_render_pipeline(&mut self, pipeline: &super::RenderPipeline) {
 -        let list = self.list.clone().unwrap();
 +        let Some(list) = self.encoding.active_list().cloned() else {
 +            return;
 +        };
- 
+
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
 @@ -1274,7 +2010,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
              Format: auxil::dxgi::conv::map_index_format(format),
          };
- 
+
 -        unsafe { self.list.as_ref().unwrap().IASetIndexBuffer(Some(&ibv)) }
 +        if let Some(list) = self.encoding.active_list() {
 +            unsafe { list.IASetIndexBuffer(Some(&ibv)) }
@@ -1222,7 +1222,7 @@ index 9e90e26..80be650 100644
          &mut self,
 @@ -1288,6 +2026,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
- 
+
      unsafe fn set_viewport(&mut self, rect: &crate::Rect<f32>, depth_range: Range<f32>) {
 +        let Some(list) = self.encoding.active_list() else {
 +            return;
@@ -1272,7 +1272,7 @@ index 9e90e26..80be650 100644
 +            unsafe { list.OMSetBlendFactor(Some(color)) }
 +        }
      }
- 
+
      unsafe fn draw(
 @@ -1332,13 +2070,15 @@ impl crate::CommandEncoder for super::CommandEncoder {
          instance_count: u32,
@@ -1338,7 +1338,7 @@ index 9e90e26..80be650 100644
 @@ -1393,16 +2137,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
- 
+
 +        let Some(list) = self.encoding.active_list() else {
 +            return;
 +        };
@@ -1360,7 +1360,7 @@ index 9e90e26..80be650 100644
 @@ -1432,16 +2179,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              unsafe { self.prepare_draw(0, 0) };
          }
- 
+
 +        let Some(list) = self.encoding.active_list() else {
 +            return;
 +        };
@@ -1465,17 +1465,17 @@ index 9e90e26..80be650 100644
          unsafe {
 @@ -1558,7 +2316,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
      }
- 
+
      unsafe fn set_compute_pipeline(&mut self, pipeline: &super::ComputePipeline) {
 -        let list = self.list.clone().unwrap();
 +        let Some(list) = self.encoding.active_list().cloned() else {
 +            return;
 +        };
- 
+
          if self.pass.layout.signature != pipeline.layout.signature {
              // D3D12 requires full reset on signature change
 @@ -1571,7 +2331,9 @@ impl crate::CommandEncoder for super::CommandEncoder {
- 
+
      unsafe fn dispatch_workgroups(&mut self, count @ [x, y, z]: [u32; 3]) {
          self.prepare_dispatch(count);
 -        unsafe { self.list.as_ref().unwrap().Dispatch(x, y, z) }
@@ -1483,12 +1483,12 @@ index 9e90e26..80be650 100644
 +            unsafe { list.Dispatch(x, y, z) }
 +        }
      }
- 
+
      unsafe fn dispatch_workgroups_indirect(
 @@ -1592,16 +2354,19 @@ impl crate::CommandEncoder for super::CommandEncoder {
              self.prepare_dispatch([0; 3]);
          }
- 
+
 +        let Some(list) = self.encoding.active_list() else {
 +            return;
 +        };
@@ -2434,7 +2434,7 @@ index 46ef3da..035f9bd 100644
                      crate::SurfaceError::Other("Error loading dcomp.dll")
                  })
 diff --git a/src/dx12/descriptor.rs b/src/dx12/descriptor.rs
-index f57ba46..475a9e3 100644
+index f57ba46..6b08c80 100644
 --- a/src/dx12/descriptor.rs
 +++ b/src/dx12/descriptor.rs
 @@ -37,6 +37,10 @@ pub(super) struct GeneralHeap {
@@ -2446,7 +2446,7 @@ index f57ba46..475a9e3 100644
 +    live: wgt::InternalCounter,
 +    peak: wgt::InternalCounter,
  }
- 
+
  impl GeneralHeap {
 @@ -70,6 +74,8 @@ impl GeneralHeap {
              total_handles,
@@ -2456,10 +2456,10 @@ index f57ba46..475a9e3 100644
 +            peak: Default::default(),
          })
      }
- 
+
 @@ -95,10 +101,21 @@ impl GeneralHeap {
      }
- 
+
      pub(super) fn allocate_slice(&self, count: u64) -> Result<DescriptorIndex, crate::DeviceError> {
 -        let range = self.ranges.lock().allocate_range(count).map_err(|err| {
 +        let mut ranges = self.ranges.lock();
@@ -2479,7 +2479,7 @@ index f57ba46..475a9e3 100644
 +        }
          Ok(range.start)
      }
- 
+
 @@ -106,7 +123,9 @@ impl GeneralHeap {
      /// Do not use this with handles not given out by this `DescriptorHeapSlice`.
      pub(crate) fn free_slice(&self, handle: DualHandle) {
@@ -2490,9 +2490,9 @@ index f57ba46..475a9e3 100644
 +        self.live.sub(handle.count as isize);
      }
  }
- 
+
 diff --git a/src/dx12/device.rs b/src/dx12/device.rs
-index 63fb313..37114d6 100644
+index 63fb313..b50d69a 100644
 --- a/src/dx12/device.rs
 +++ b/src/dx12/device.rs
 @@ -1,8 +1,8 @@
@@ -2509,7 +2509,7 @@ index 63fb313..37114d6 100644
 @@ -37,6 +37,22 @@ use crate::{
  // this has to match Naga's HLSL backend, and also needs to be null-terminated
  const NAGA_LOCATION_SEMANTIC: &[u8] = c"LOC".to_bytes();
- 
+
 +// Serialize raw D3D12 Create*PipelineState FFI calls process-wide.
 +//
 +// Microsoft's dxilconv.dll (observed in 101.9.2602.1360, commit a9caaf7fb) converts DXBC
@@ -2532,7 +2532,7 @@ index 63fb313..37114d6 100644
 @@ -118,59 +134,18 @@ impl super::Device {
          // maximum number of CBV/SRV/UAV descriptors in heap for Tier 1
          let capacity_views = limits.max_non_sampler_bindings as u64;
- 
+
 -        let draw_mesh = if features
 -            .features_wgpu
 -            .contains(wgt::FeaturesWGPU::EXPERIMENTAL_MESH_SHADER)
@@ -2604,7 +2604,7 @@ index 63fb313..37114d6 100644
              private_caps,
 +            drain,
          };
- 
+
          let mut rtv_pool =
 @@ -227,11 +203,163 @@ impl super::Device {
              mem_allocator,
@@ -2615,7 +2615,7 @@ index 63fb313..37114d6 100644
              limits: limits.clone(),
          })
      }
- 
+
 +    /// Rune: returns a shared immutable internal sampler index buffer for `sampler_indexes`,
 +    /// reusing a live cached entry when present so repeated bind-group builds (for example blur
 +    /// pyramids) avoid per-bind-group `CreateCommittedResource` latency.
@@ -2773,7 +2773,7 @@ index 63fb313..37114d6 100644
 @@ -256,23 +384,71 @@ impl super::Device {
          signature.ok_or(crate::DeviceError::Unexpected)
      }
- 
+
 +    /// Rune: the highest value `fence` has reached, or None once the device is removed. A
 +    /// removed device's fence reads `u64::MAX` (a GPU reset after a timeout, a driver update, a
 +    /// GPU unplugged), which wgpu-core would take as every submission finished: each pending
@@ -2810,9 +2810,9 @@ index 63fb313..37114d6 100644
 -            return Err(crate::DeviceError::Lost);
 +            return on_removed();
          }
- 
+
          let event = Event::create(false, false)?;
- 
+
          let value = cur_value + 1;
 -        unsafe { self.present_queue.Signal(&self.idler.fence, value) }
 -            .into_device_result("Signal")?;
@@ -2847,12 +2847,11 @@ index 63fb313..37114d6 100644
 +        }
          Ok(())
      }
- 
+
 @@ -454,6 +630,20 @@ impl super::Device {
          Ok(compiled_shader)
      }
--
-+
+
 +    /// Clears cached HLSL source strings and compiled `ID3DBlob`/`IDxcBlob` buffers retained by
 +    /// `shader_cache`, releasing their heap allocations and COM references outside the mutex lock.
 +    /// Already-compiled `ID3D12PipelineState` objects remain valid; subsequent uncached pipeline
@@ -2887,7 +2886,7 @@ index 63fb313..37114d6 100644
              end_of_pass_timer_query: None,
 @@ -1760,41 +1955,7 @@ impl crate::Device for super::Device {
          }
- 
+
          let sampler_index_buffer = if !sampler_indexes.is_empty() {
 -            let buffer_size = (sampler_indexes.len() * size_of::<u32>()) as u64;
 -
@@ -2925,25 +2924,25 @@ index 63fb313..37114d6 100644
 -            // The unmapping is not needed, as all memory is coherent in d3d12, but lets be nice to our address space.
 -            unsafe { buffer.Unmap(0, None) };
 +            let sampler_buffer = self.get_or_create_sampler_index_buffer(&sampler_indexes)?;
- 
+
              let srv_desc = Direct3D12::D3D12_SHADER_RESOURCE_VIEW_DESC {
                  Format: Dxgi::Common::DXGI_FORMAT_UNKNOWN,
 @@ -1816,27 +1977,35 @@ impl crate::Device for super::Device {
- 
+
              unsafe {
                  self.raw
 -                    .CreateShaderResourceView(&buffer, Some(&srv_desc), srv)
 +                    .CreateShaderResourceView(&sampler_buffer.buffer, Some(&srv_desc), srv)
              };
- 
+
              cpu_views.as_mut().unwrap().stage.push(srv);
- 
+
 -            Some(super::SamplerIndexBuffer { buffer, allocation })
 +            Some(sampler_buffer)
          } else {
              None
          };
- 
+
          let handle_views = match cpu_views {
              Some(inner) => {
 -                let dual = unsafe {
@@ -2971,13 +2970,13 @@ index 63fb313..37114d6 100644
          };
 @@ -1856,8 +2025,7 @@ impl crate::Device for super::Device {
          }
- 
+
          if let Some(sampler_buffer) = group.sampler_index_buffer {
 -            suballocation::DeviceAllocationContext::from(self)
 -                .free_resource(sampler_buffer.buffer, sampler_buffer.allocation);
 +            self.release_sampler_index_buffer(sampler_buffer);
          }
- 
+
          self.counters.bind_groups.sub(1);
 @@ -2163,7 +2331,11 @@ impl crate::Device for super::Device {
                  let mut stream = stream_desc.to_stream();
@@ -3006,7 +3005,7 @@ index 63fb313..37114d6 100644
                      })?
                  }
 @@ -2208,6 +2384,7 @@ impl crate::Device for super::Device {
- 
+
          let pair = {
              profiling::scope!("ID3D12Device::CreateComputePipelineState");
 +            let _guard = DX12_PIPELINE_STATE_LOCK.lock();
@@ -3014,9 +3013,9 @@ index 63fb313..37114d6 100644
                  self.raw.CreateComputePipelineState(
                      &Direct3D12::D3D12_COMPUTE_PIPELINE_STATE_DESC {
 @@ -2346,7 +2523,7 @@ impl crate::Device for super::Device {
- 
+
          self.counters.fences.add(1);
- 
+
 -        Ok(super::Fence { raw })
 +        Ok(super::Fence { raw, reached: Default::default() })
      }
@@ -3033,7 +3032,7 @@ index 63fb313..37114d6 100644
          &self,
 @@ -2367,7 +2544,8 @@ impl crate::Device for super::Device {
          let timeout = timeout.unwrap_or(Duration::MAX);
- 
+
          // We first check if the fence has already reached the value we're waiting for.
 -        let mut fence_value = unsafe { fence.raw.GetCompletedValue() };
 +        // A removed device's fence never reaches `value`.
@@ -3042,9 +3041,9 @@ index 63fb313..37114d6 100644
              return Ok(true);
          }
 @@ -2408,17 +2586,23 @@ impl crate::Device for super::Device {
- 
+
              log::trace!("Waiting for fence value {value} for {remaining_wait_duration:?}");
- 
+
 +            // Rune: in slices of at most 100 ms, reading the fence again after each. A fence can
 +            // read `u64::MAX` a moment before D3D12 reports the removal; `reached` then gives the
 +            // last real value, and the auto-reset event, already fired by that `u64::MAX`, never
@@ -3072,14 +3071,14 @@ index 63fb313..37114d6 100644
 @@ -2429,7 +2613,10 @@ impl crate::Device for super::Device {
                  }
              };
- 
+
 -            fence_value = unsafe { fence.raw.GetCompletedValue() };
 +            fence_value = match self.reached(fence) {
 +                Some(value) => value,
 +                None => break Ok(false),
 +            };
              log::trace!("Wait complete! Fence actual value: {fence_value}");
- 
+
              if fence_value >= value {
 @@ -2689,3 +2876,110 @@ impl crate::Device for super::Device {
          Ok(())
@@ -3197,7 +3196,7 @@ index fdb63bc..90f0874 100644
 --- a/src/dx12/instance.rs
 +++ b/src/dx12/instance.rs
 @@ -44,7 +44,8 @@ impl crate::Instance for super::Instance {
- 
+
              match hr {
                  Err(err) => log::warn!("Unable to check for tearing support: {err}"),
 -                Ok(()) => supports_allow_tearing = true,
@@ -3205,7 +3204,7 @@ index fdb63bc..90f0874 100644
 +                Ok(()) => supports_allow_tearing = allow_tearing.as_bool(),
              }
          }
- 
+
 @@ -187,3 +188,51 @@ impl crate::Instance for super::Instance {
              .collect()
      }
@@ -3265,7 +3264,7 @@ index 285d635..a95e221 100644
 @@ -92,7 +92,14 @@ mod suballocation;
  mod types;
  mod view;
- 
+
 -use alloc::{borrow::ToOwned as _, string::String, sync::Arc, vec::Vec};
 +use alloc::{
 +    borrow::ToOwned as _,
@@ -3276,12 +3275,12 @@ index 285d635..a95e221 100644
 +    vec::Vec,
 +};
  use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
- 
+
  use arrayvec::ArrayVec;
 @@ -134,6 +141,22 @@ impl DynLib {
          unsafe { libloading::Library::new(filename) }.map(|inner| Self { inner })
      }
- 
+
 +    // Rune: load Windows system DLLs from System32 only, not the app directory or CWD.
 +    unsafe fn new_system<P>(filename: P) -> Result<Self, libloading::Error>
 +    where
@@ -3302,22 +3301,22 @@ index 285d635..a95e221 100644
          &self,
          symbol: &[u8],
 @@ -164,7 +187,7 @@ pub enum CreateDeviceError {
- 
+
  impl D3D12Lib {
      fn new() -> Result<Self, libloading::Error> {
 -        unsafe { DynLib::new("d3d12.dll").map(|lib| Self { lib }) }
 +        unsafe { DynLib::new_system("d3d12.dll").map(|lib| Self { lib }) }
      }
- 
+
      fn create_device(
 @@ -328,7 +351,7 @@ pub(super) struct DxgiLib {
- 
+
  impl DxgiLib {
      pub fn new() -> Result<Self, libloading::Error> {
 -        unsafe { DynLib::new("dxgi.dll").map(|lib| Self { lib }) }
 +        unsafe { DynLib::new_system("dxgi.dll").map(|lib| Self { lib }) }
      }
- 
+
      /// Will error with crate::DeviceError::Unexpected if DXGI 1.3 is not available.
 @@ -613,8 +636,12 @@ struct SwapChain {
      waitable: Option<Foundation::HANDLE>,
@@ -3330,12 +3329,12 @@ index 285d635..a95e221 100644
 +    /// Rune: what the next present changed (Surface::set_present_rects); empty is all of it.
 +    dirty: Vec<Foundation::RECT>,
  }
- 
+
  enum SurfaceTarget {
 @@ -651,6 +678,15 @@ impl Surface {
          Some(self.swap_chain.read().as_ref()?.raw.clone())
      }
- 
+
 +    /// Rune: the only rectangles the next present changed, in the swap chain's pixels; the rest of
 +    /// the buffer holds what the frame before showed. Cleared by the present.
 +    pub fn set_present_rects(&self, rects: &[Foundation::RECT]) {
@@ -3351,7 +3350,7 @@ index 285d635..a95e221 100644
 @@ -741,6 +777,277 @@ struct Idler {
      fence: Direct3D12::ID3D12Fence,
  }
- 
+
 +/// Rune: GPU-written drain markers on software adapters (WARP) so releasing a removed device
 +/// waits for any queued command lists its CPU worker threads are still executing. After
 +/// `RemoveDevice`, D3D12 sets every fence to `u64::MAX` and rejects `Queue::Signal`, so fences
@@ -3629,7 +3628,7 @@ index 285d635..a95e221 100644
 @@ -749,13 +1056,35 @@ struct CommandSignatures {
      dispatch: Direct3D12::ID3D12CommandSignature,
  }
- 
+
 +/// Rune: the device's own indirect command signatures, made at the first indirect draw or
 +/// dispatch instead of with the device. A driver that has not seen one takes tens of
 +/// milliseconds for each `CreateCommandSignature` (Intel Iris Xe: 28, 15 and 13 ms of a
@@ -3661,7 +3660,7 @@ index 285d635..a95e221 100644
      private_caps: PrivateCapabilities,
 +    drain: Arc<DrainTracker>,
  }
- 
+
  unsafe impl Send for DeviceShared {}
 @@ -781,6 +1110,10 @@ pub struct Device {
      mem_allocator: Allocator,
@@ -3677,7 +3676,7 @@ index 285d635..a95e221 100644
 @@ -802,14 +1135,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
- 
+
 +/// Single-submission command allocator and reusable command-list cache for
 +/// non-absorbable `CommandBufferInner::BarriersOnly` runs flushed inside
 +/// `Queue::submit`. Created lazily only when a submission contains a barrier-only
@@ -3896,7 +3895,7 @@ index 285d635..a95e221 100644
      pending_signals: Mutex<Vec<(Direct3D12::ID3D12Fence, u64)>>,
 +    drain: Arc<DrainTracker>,
  }
- 
+
  impl Queue {
 @@ -861,12 +1403,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
@@ -3905,7 +3904,7 @@ index 285d635..a95e221 100644
 +    /// Reusable debug label buffer staged in `begin_encoding` until lazy materialization.
 +    label: String,
  }
- 
+
  impl Temp {
      fn clear(&mut self) {
          self.marker.clear();
@@ -3913,10 +3912,10 @@ index 285d635..a95e221 100644
 +        self.label.clear();
      }
  }
- 
+
 @@ -991,8 +1536,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
- 
+
      null_rtv_handle: descriptor::Handle,
 -    list: Option<Direct3D12::ID3D12GraphicsCommandList>,
 -    free_lists: Vec<Direct3D12::ID3D12GraphicsCommandList>,
@@ -3941,11 +3940,11 @@ index 285d635..a95e221 100644
 +    current_submission: command::SubmissionStats,
      pass: PassState,
      temp: Temp,
- 
+
 @@ -1015,9 +1577,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
- 
+
 +#[derive(Debug)]
 +enum CommandBufferInner {
 +    /// No commands or non-noop barriers were recorded; zero `Reset()` cost.
@@ -3968,7 +3967,7 @@ index 285d635..a95e221 100644
 -    raw: Direct3D12::ID3D12GraphicsCommandList,
 +    inner: CommandBufferInner,
  }
- 
+
  impl crate::DynCommandBuffer for CommandBuffer {}
 @@ -1209,6 +1788,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
@@ -3977,10 +3976,10 @@ index 285d635..a95e221 100644
 +    /// Rune: the highest value read from it (`Device::reached`).
 +    reached: AtomicU64,
  }
- 
+
  impl crate::DynFence for Fence {}
 @@ -1240,6 +1821,7 @@ enum DynamicBuffer {
- 
+
  #[derive(Debug)]
  struct SamplerIndexBuffer {
 +    key: Box<[sampler::SamplerIndex]>,
@@ -3995,11 +3994,11 @@ index 285d635..a95e221 100644
 +    sampler_index_buffer: Option<Arc<SamplerIndexBuffer>>,
      dynamic_buffers: Vec<DynamicBuffer>,
  }
- 
+
 @@ -1466,6 +2048,47 @@ fn map_surface_color_space(
      }
  }
- 
+
 +/// Rune: checks that `factory` can resolve `adapter_luid` via `EnumAdapterByLuid` before
 +/// swap-chain creation, preventing a Windows 11 `dxgi.dll` null-pointer dereference at
 +/// `CDXGIBaseAdapter::InternalGetAdapterDesc+0x0` (read of `0x2B4`) when `GetDeviceAdapter`
@@ -4043,7 +4042,7 @@ index 285d635..a95e221 100644
 +
  impl crate::Surface for Surface {
      type A = Api;
- 
+
 @@ -1474,16 +2097,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
@@ -4061,13 +4060,13 @@ index 285d635..a95e221 100644
 +        let allow_tearing =
 +            self.supports_allow_tearing && config.present_mode == wgt::PresentMode::Immediate;
 +        let flags = swapchain_flags(self.supports_allow_tearing, config.present_mode);
- 
+
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
 @@ -1500,7 +2116,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
- 
+
 -        let swap_chain = match self.swap_chain.write().take() {
 +        let existing = self.swap_chain.write().take().and_then(|sc| {
 +            if sc.allow_tearing == allow_tearing {
@@ -4151,12 +4150,12 @@ index 285d635..a95e221 100644
              size: config.extent,
 +            dirty: Vec::new(),
          });
- 
+
          Ok(())
 @@ -1768,6 +2411,34 @@ impl crate::Surface for Surface {
      }
  }
- 
+
 +/// Rune: retained `Queue::temp_lists` slot capacity floor after a burst submit.
 +/// Normal frames submit a handful of command lists; a spike above this ceiling shrinks
 +/// with hysteresis once usage drops below a quarter of allocated capacity.
@@ -4187,7 +4186,7 @@ index 285d635..a95e221 100644
 +
  impl crate::Queue for Queue {
      type A = Api;
- 
+
 @@ -1777,12 +2448,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
@@ -4207,7 +4206,7 @@ index 285d635..a95e221 100644
 +            self.drain.mark_removed();
 +            return Err(crate::DeviceError::Lost);
          }
- 
+
 +        let mut temp_lists = self.temp_lists.lock();
 +
          // Drain caller-staged waits before ExecuteCommandLists so the
@@ -4228,7 +4227,7 @@ index 285d635..a95e221 100644
 +                }
              }
          }
- 
+
 -        {
 +        if self.drain.is_removed() {
 +            return Err(crate::DeviceError::Lost);
@@ -4353,7 +4352,7 @@ index 285d635..a95e221 100644
 +            // pointer array synchronously during the call.
              unsafe { self.raw.ExecuteCommandLists(&temp_lists) }
          }
- 
+
 -        unsafe { self.raw.Signal(&signal_fence.raw, signal_value) }
 -            .into_device_result("Signal fence")?;
 +        // Rune: `ExecuteCommandLists` reads the pointer array synchronously during the call;
@@ -4399,7 +4398,7 @@ index 285d635..a95e221 100644
 +            }
 +            return Err(err);
 +        }
- 
+
          // Drain caller-staged signals after our own Signal so each
          // additional fence value publishes once the submit completes.
          {
@@ -4417,10 +4416,10 @@ index 285d635..a95e221 100644
 +                }
              }
          }
- 
+
 @@ -1838,9 +2690,24 @@ impl crate::Queue for Queue {
          };
- 
+
          profiling::scope!("IDXGISwapchain3::Present");
 -        unsafe { sc.raw.Present(interval, flags) }
 -            .ok()
@@ -4443,12 +4442,12 @@ index 285d635..a95e221 100644
 +            r
 +        };
 +        res?;
- 
+
          Ok(())
      }
 @@ -1851,18 +2718,52 @@ impl crate::Queue for Queue {
      }
- 
+
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
 +        let on_removed = || {
 +            self.drain.mark_removed();
@@ -4511,7 +4510,7 @@ index 4b58a0b..bebe3ee 100644
 @@ -107,8 +107,12 @@ impl SamplerHeap {
      ) -> Result<Self, crate::DeviceError> {
          profiling::scope!("SamplerHeap::new");
- 
+
 -        // WARP can report this as 2M or more. We clamp it to 64k to be safe.
 -        const SAMPLER_HEAP_SIZE_CLAMP: u32 = 64 * 1024;
 +        // Rune: clamp to the D3D12 Tier 1-3 baseline ceiling (2048 unique descriptors) instead of
@@ -4520,7 +4519,7 @@ index 4b58a0b..bebe3ee 100644
 +        // heaps (4080..65536 descriptors, up to 4 MiB on WARP) and a 256 KiB Rust freelist on
 +        // `D3D12_OPTIONS19` adapters.
 +        const SAMPLER_HEAP_SIZE_CLAMP: u32 = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
- 
+
          let max_unique_samplers = private_caps
              .max_sampler_descriptor_heap_size
 diff --git a/src/dx12/shader_compilation.rs b/src/dx12/shader_compilation.rs
@@ -4529,22 +4528,22 @@ index ff41e50..dcb167c 100644
 +++ b/src/dx12/shader_compilation.rs
 @@ -17,7 +17,8 @@ pub(super) enum CompilerContainer {
  }
- 
+
  pub(super) struct CompilerFxc {
 -    fxc: FxcLib,
 +    /// Loaded on the first compile: an app whose shaders all come precompiled never loads it.
 +    fxc: std::sync::OnceLock<Result<FxcLib, String>>,
  }
- 
+
  pub(super) struct CompilerDynamicDxc {
 @@ -43,7 +44,7 @@ pub(super) enum GetContainerError {
- 
+
  impl CompilerContainer {
      pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
 -        FxcLib::new_dynamic().map(|fxc| Self::Fxc(CompilerFxc { fxc }))
 +        Ok(Self::Fxc(CompilerFxc { fxc: std::sync::OnceLock::new() }))
      }
- 
+
      pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
 @@ -121,7 +122,9 @@ impl CompilerContainer {
                  raw_ep,
@@ -4558,14 +4557,14 @@ index ff41e50..dcb167c 100644
              CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
              | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
 @@ -164,7 +167,7 @@ impl FxcLib {
- 
+
      fn new_dynamic() -> Result<Self, GetContainerError> {
          unsafe {
 -            let lib = crate::dx12::DynLib::new(Self::PATH)
 +            let lib = crate::dx12::DynLib::new_system(Self::PATH)
                  .map_err(|e| GetContainerError::FailedToLoad(FxcLib::PATH, e))?;
              let d3dcompile_fn: D3DCompileFn = *lib.get::<D3DCompileFn>(c"D3DCompile".to_bytes())?;
- 
+
 diff --git a/src/dx12/suballocation.rs b/src/dx12/suballocation.rs
 index 89c7dc4..f50410e 100644
 --- a/src/dx12/suballocation.rs
@@ -4580,11 +4579,11 @@ index 89c7dc4..f50410e 100644
 +    /// and for host-visible buffers (`CpuToGpu` / `GpuToCpu`).
      Committed { size: u64 },
  }
- 
+
 @@ -61,11 +61,25 @@ impl Allocation {
      }
  }
- 
+
 +/// Returns `true` when a D3D12 allocation should be placed inside a `gpu-allocator` heap.
 +///
 +/// Rune: allocate host-visible buffers (`CpuToGpu` write-combined and `GpuToCpu` write-back)
@@ -4607,13 +4606,13 @@ index 89c7dc4..f50410e 100644
 -    host_memblock_size: u64,
      pub memory_budget_thresholds: wgt::MemoryBudgetThresholds,
  }
- 
+
 @@ -77,7 +91,6 @@ impl Allocator {
      ) -> Result<Self, crate::DeviceError> {
          let allocation_sizes = AllocationSizes::from_memory_hints(memory_hints);
          let device_memblock_size = allocation_sizes.min_device_memblock_size;
 -        let host_memblock_size = allocation_sizes.min_host_memblock_size;
- 
+
          let allocator_desc = gpu_allocator::d3d12::AllocatorCreateDesc {
              device: gpu_allocator::d3d12::ID3D12DeviceVersion::Device(raw.clone()),
 @@ -92,7 +105,6 @@ impl Allocator {
@@ -4627,7 +4626,7 @@ index 89c7dc4..f50410e 100644
 @@ -183,11 +195,12 @@ impl<'a> DeviceAllocationContext<'a> {
          let allocation_info =
              self.error_if_would_oom_on_resource_allocation(&raw_desc, location)?;
- 
+
 -        let (resource, allocation) = if self.shared.private_caps.suballocation_supported {
 -            self.create_placed_buffer(desc, raw_desc, allocation_info, location)?
 -        } else {
@@ -4639,13 +4638,13 @@ index 89c7dc4..f50410e 100644
 +            } else {
 +                self.create_committed_buffer(raw_desc, location)?
 +            };
- 
+
          if let Some(label) = desc.label {
              resource.set_name(label)?;
 @@ -582,13 +595,15 @@ impl<'a> DeviceAllocationContext<'a> {
              .adapter
              .query_video_memory_info(memory_segment_group)?;
- 
+
 -        let memblock_size = match location {
 -            MemoryLocation::Unknown => unreachable!(),
 -            MemoryLocation::GpuOnly => self.mem_allocator.device_memblock_size,
@@ -4662,7 +4661,7 @@ index 89c7dc4..f50410e 100644
 +            } else {
 +                0
 +            };
- 
+
          if info
              .CurrentUsage
 @@ -601,3 +616,18 @@ impl<'a> DeviceAllocationContext<'a> {
@@ -4692,7 +4691,7 @@ index 47b8115..eb04cdd 100644
  use alloc::{borrow::ToOwned as _, format, string::String, sync::Arc, vec, vec::Vec};
 -use core::sync::atomic::AtomicU8;
 +use core::sync::atomic::{AtomicBool, AtomicU8};
- 
+
  use glow::HasContext;
  use parking_lot::Mutex;
 @@ -726,6 +726,12 @@ impl super::Adapter {
@@ -4705,7 +4704,7 @@ index 47b8115..eb04cdd 100644
 +                || extensions.contains("GL_KHR_parallel_shader_compile")
 +                || extensions.contains("GL_ARB_parallel_shader_compile"),
 +        );
- 
+
          // GLSL ES 3.10+ / GLSL 4.30+ natively support coherent/volatile qualifiers
          // on storage buffers. These were introduced alongside storage buffer support.
 @@ -956,6 +962,8 @@ impl super::Adapter {
@@ -4739,7 +4738,7 @@ index 427551c..5cb4b7c 100644
 +++ b/src/gles/command.rs
 @@ -230,14 +230,39 @@ impl super::CommandEncoder {
      }
- 
+
      fn set_pipeline_inner(&mut self, inner: &super::PipelineInner) {
 +        if inner.is_pending() {
 +            let gl = &self.shared.context.lock();
@@ -4755,7 +4754,7 @@ index 427551c..5cb4b7c 100644
 +            }
 +        }
          self.cmd_buffer.commands.push(C::SetProgram(inner.program));
- 
+
 -        self.state
 -            .first_instance_location
 -            .clone_from(&inner.first_instance_location);
@@ -4780,7 +4779,7 @@ index 427551c..5cb4b7c 100644
 +                }
 +            }
 +        }
- 
+
          // rebind textures, if needed
          let mut dirty_textures = 0u32;
 diff --git a/src/gles/device.rs b/src/gles/device.rs
@@ -4790,7 +4789,7 @@ index 1c61cf3..6e348d5 100644
 @@ -242,12 +242,124 @@ impl super::Device {
          }
      }
- 
+
 +    /// Returns whether this GL context exposes `KHR_parallel_shader_compile` /
 +    /// `ARB_parallel_shader_compile`.
 +    pub fn supports_parallel_shader_compile(&self) -> bool {
@@ -4915,7 +4914,7 @@ index 1c61cf3..6e348d5 100644
              naga::ShaderStage::Fragment => glow::FRAGMENT_SHADER,
 @@ -271,22 +383,7 @@ impl super::Device {
          unsafe { gl.compile_shader(raw) };
- 
+
          log::debug!("\tCompiled shader {raw:?}");
 -
 -        let compiled_ok = unsafe { gl.get_shader_compile_status(raw) };
@@ -4935,16 +4934,16 @@ index 1c61cf3..6e348d5 100644
 -        }
 +        raw
      }
- 
+
      fn create_shader(
 @@ -392,7 +489,7 @@ impl super::Device {
              Cow::Owned(output)
          };
- 
+
 -        unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) }
 +        Ok(unsafe { Self::compile_shader(gl, &source, naga_stage, stage.module.label.as_deref()) })
      }
- 
+
      unsafe fn create_pipeline<'a>(
 @@ -425,6 +522,11 @@ impl super::Device {
              .expect("Couldn't acquire program_cache lock");
@@ -4992,12 +4991,12 @@ index 1c61cf3..6e348d5 100644
 +        let mut attached_shaders =
 +            ArrayVec::<(naga::ShaderStage, glow::Shader), { crate::MAX_CONCURRENT_SHADER_STAGES }>::new();
          let mut clip_distance_count = 0;
- 
+
          for &(naga_stage, stage) in &shaders {
 @@ -502,8 +606,16 @@ impl super::Device {
                  clip_distance_count: &mut clip_distance_count,
              };
- 
+
 -            let shader = Self::create_shader(gl, naga_stage, stage, context, program)?;
 -            shaders_to_delete.push(shader);
 +            match Self::create_shader(gl, naga_stage, stage, context, program) {
@@ -5011,7 +5010,7 @@ index 1c61cf3..6e348d5 100644
 +                }
 +            }
          }
- 
+
          // Create empty fragment shader if only vertex shader is present
 @@ -517,45 +629,118 @@ impl super::Device {
                      naga::ShaderStage::Fragment,
@@ -5022,13 +5021,13 @@ index 1c61cf3..6e348d5 100644
 +            };
 +            attached_shaders.push((naga::ShaderStage::Fragment, shader));
          }
- 
+
 -        for &shader in shaders_to_delete.iter() {
 +        for &(_, shader) in attached_shaders.iter() {
              unsafe { gl.attach_shader(program, shader) };
          }
          unsafe { gl.link_program(program) };
- 
+
 -        for shader in shaders_to_delete {
 -            unsafe { gl.delete_shader(shader) };
 +        let pending = super::PendingProgramLink {
@@ -5068,7 +5067,7 @@ index 1c61cf3..6e348d5 100644
 +            }
          }
 +    }
- 
+
 +    pub(super) unsafe fn finalize_program(
 +        gl: &glow::Context,
 +        program: glow::Program,
@@ -5082,7 +5081,7 @@ index 1c61cf3..6e348d5 100644
 +        crate::PipelineError,
 +    > {
          log::debug!("\tLinked program {program:?}");
- 
+
          let linked_ok = unsafe { gl.get_program_link_status(program) };
 -        let msg = unsafe { gl.get_program_info_log(program) };
          if !linked_ok {
@@ -5116,7 +5115,7 @@ index 1c61cf3..6e348d5 100644
 +                log::debug!("\tLink message: {msg}");
 +            }
          }
- 
+
          if !private_caps.contains(PrivateCapabilities::SHADER_BINDING_LAYOUT) {
              // This remapping is only needed if we aren't able to put the binding layout
              // in the shader. We can't remap storage buffers this way.
@@ -5146,18 +5145,18 @@ index 1c61cf3..6e348d5 100644
                          return Err(crate::DeviceError::Lost.into());
                      }
 @@ -569,7 +754,7 @@ impl super::Device {
- 
+
          let mut uniforms = ArrayVec::new();
- 
+
 -        for stage_items in immediates_items {
 +        for stage_items in pending.immediates_items {
              for item in stage_items {
                  let location = unsafe { gl.get_uniform_location(program, &item.access_path) };
- 
+
 @@ -592,20 +777,87 @@ impl super::Device {
              }
          }
- 
+
 -        let first_instance_location = if has_stages.contains(wgt::ShaderStages::VERTEX) {
 +        let first_instance_location = if pending.has_stages.contains(wgt::ShaderStages::VERTEX) {
              // If this returns none (the uniform isn't active), that's fine, we just won't set it.
@@ -5165,7 +5164,7 @@ index 1c61cf3..6e348d5 100644
          } else {
              None
          };
- 
+
 -        Ok(Arc::new(super::PipelineInner {
 -            program,
 -            sampler_map,
@@ -5249,10 +5248,10 @@ index 1c61cf3..6e348d5 100644
 +        }
      }
  }
- 
+
 @@ -1262,6 +1514,7 @@ impl crate::Device for super::Device {
          self.counters.command_encoders.add(1);
- 
+
          Ok(super::CommandEncoder {
 +            shared: Arc::clone(&self.shared),
              cmd_buffer: super::CommandBuffer::default(),
@@ -5265,7 +5264,7 @@ index 1c61cf3..6e348d5 100644
 +            pipeline.inner.delete_pending_shaders(gl);
              unsafe { gl.delete_program(pipeline.inner.program) };
          }
- 
+
 @@ -1641,6 +1895,7 @@ impl crate::Device for super::Device {
                  Ok(ref p) => p.program != pipeline.inner.program,
                  Err(_) => false,
@@ -5273,7 +5272,7 @@ index 1c61cf3..6e348d5 100644
 +            pipeline.inner.delete_pending_shaders(gl);
              unsafe { gl.delete_program(pipeline.inner.program) };
          }
- 
+
 diff --git a/src/gles/mod.rs b/src/gles/mod.rs
 index 24e26c6..54f5498 100644
 --- a/src/gles/mod.rs
@@ -5281,7 +5280,7 @@ index 24e26c6..54f5498 100644
 @@ -113,11 +113,17 @@ use self::wgl::AdapterContext;
  #[cfg(windows)]
  pub use self::wgl::{Instance, Surface};
- 
+
 -use alloc::{boxed::Box, string::String, string::ToString as _, sync::Arc, vec::Vec};
 +use alloc::{
 +    boxed::Box,
@@ -5297,7 +5296,7 @@ index 24e26c6..54f5498 100644
 +    sync::atomic::{AtomicBool, AtomicU32, AtomicU8},
  };
  use parking_lot::Mutex;
- 
+
 @@ -249,6 +255,9 @@ bitflags::bitflags! {
          /// `GL_ARB_shader_image_load_store`; GLES needs `GL_NV_image_formats`
          /// (which itself depends on `GL_EXT_texture_norm16`).
@@ -5307,7 +5306,7 @@ index 24e26c6..54f5498 100644
 +        const PARALLEL_SHADER_COMPILE = 1 << 21;
      }
  }
- 
+
 @@ -295,6 +304,8 @@ struct AdapterShared {
      shading_language_version: naga::back::glsl::Version,
      next_shader_id: AtomicU32,
@@ -5315,7 +5314,7 @@ index 24e26c6..54f5498 100644
 +    defer_program_links: AtomicBool,
 +    deferred_links: Mutex<Vec<Weak<PipelineInner>>>,
      es: bool,
- 
+
      /// Result of `gl.get_parameter_i32(glow::MAX_SAMPLES)`.
 @@ -315,6 +326,8 @@ impl fmt::Debug for AdapterShared {
              shading_language_version,
@@ -5337,7 +5336,7 @@ index 24e26c6..54f5498 100644
 @@ -737,13 +751,54 @@ unsafe impl Send for ImmediateDesc {}
  /// sampler (in this layout) that the texture is used with.
  type SamplerBindMap = [Option<u8>; MAX_TEXTURE_SLOTS];
- 
+
 +/// Outcome of one non-blocking poll of deferred GLES shader program links.
 +#[derive(Clone, Debug, Default, PartialEq, Eq)]
 +pub struct DeferredLinkStatus {
@@ -5389,11 +5388,11 @@ index 24e26c6..54f5498 100644
      clip_distance_count: u32,
 +    link_state: Mutex<ProgramLinkState>,
  }
- 
+
  #[cfg(send_sync)]
 @@ -1125,6 +1180,7 @@ unsafe impl Send for CommandBuffer {}
  // inside the encoder and stays there until `reset_all`.
- 
+
  pub struct CommandEncoder {
 +    shared: Arc<AdapterShared>,
      cmd_buffer: CommandBuffer,
@@ -5441,7 +5440,7 @@ index 09ee3e9..4edbf3b 100644
 --- a/src/gles/wgl.rs
 +++ b/src/gles/wgl.rs
 @@ -455,14 +455,20 @@ impl crate::Instance for Instance {
- 
+
      unsafe fn init(desc: &crate::InstanceDescriptor<'_>) -> Result<Self, crate::InstanceError> {
          profiling::scope!("Init OpenGL (WGL) Backend");
 -        let opengl_module =
@@ -5466,7 +5465,7 @@ index 09ee3e9..4edbf3b 100644
 +                e,
 +            )
 +        })?;
- 
+
          let device = create_instance_device()?;
          let dc = device.dc;
 diff --git a/src/metal/adapter.rs b/src/metal/adapter.rs
@@ -5474,9 +5473,9 @@ index c9c48c3..2e20933 100644
 --- a/src/metal/adapter.rs
 +++ b/src/metal/adapter.rs
 @@ -18,6 +18,21 @@ use crate::metal::QueueShared;
- 
+
  use super::{OsFeatures, TimestampQuerySupport};
- 
+
 +/// Caps the initial MSL version to 3.1 on legacy Metal 2 GPUs
 +/// (`!device.supportsFamily(MTLGPUFamily::Metal3)`). On macOS 15+, Intel/AMD Metal 2 drivers
 +/// (including OpenCore Legacy Patcher stacks) can expose a compiler that only accepts standards
@@ -5500,7 +5499,7 @@ index c9c48c3..2e20933 100644
              MTLLanguageVersion::Version1_0
          };
 +        let msl_version = cap_msl_version_for_device(msl_version, metal3);
- 
+
          Self {
              msl_version,
 diff --git a/src/metal/device.rs b/src/metal/device.rs
@@ -5513,13 +5512,13 @@ index d7287b9..fd9428d 100644
  };
 -use parking_lot::{Condvar, Mutex, RwLock};
 +use parking_lot::{Condvar, Mutex};
- 
+
  use super::{adapter::MAX_BUFFERS, conv, PassthroughShader, ShaderModuleSource};
  use crate::{auxil::map_naga_stage, DropCallback, DropGuard, TlasInstance};
 @@ -158,6 +158,77 @@ const fn convert_vertex_format_to_naga(format: wgt::VertexFormat) -> nt::VertexF
      }
  }
- 
+
 +fn msl_lang_tuple(version: MTLLanguageVersion) -> (u8, u8) {
 +    match version {
 +        #[allow(deprecated)]
@@ -5597,7 +5596,7 @@ index d7287b9..fd9428d 100644
 @@ -188,24 +259,9 @@ impl super::Device {
                      naga::proc::BoundsCheckPolicy::Unchecked
                  };
- 
+
 -                let options = naga::back::msl::Options {
 -                    lang_version: match self.shared.private_caps.msl_version {
 -                        #[allow(deprecated)]
@@ -5625,7 +5624,7 @@ index d7287b9..fd9428d 100644
 @@ -254,40 +310,93 @@ impl super::Device {
                      binding_array_length_map: layout.binding_array_length_map.clone(),
                  };
- 
+
 -                let (source, info) = naga::back::msl::write_string(
 -                    &module,
 -                    &module_info,
@@ -5653,7 +5652,7 @@ index d7287b9..fd9428d 100644
 +                            return Err(crate::PipelineError::Linkage(stage_bit, msg));
 +                        }
 +                    };
- 
+
 -                log::debug!(
 -                    "Naga generated shader for entry point '{}' and stage {:?}\n{}",
 -                    stage.entry_point,
@@ -5666,12 +5665,12 @@ index d7287b9..fd9428d 100644
 +                        naga_stage,
 +                        &source
 +                    );
- 
+
 -                let options = MTLCompileOptions::new();
 -                options.setLanguageVersion(self.shared.private_caps.msl_version);
 +                    let options = MTLCompileOptions::new();
 +                    options.setLanguageVersion(candidate);
- 
+
 -                // https://developer.apple.com/documentation/metal/mtlcompileoptions/preserveinvariance
 -                if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
 -                    options.setPreserveInvariance(true);
@@ -5680,7 +5679,7 @@ index d7287b9..fd9428d 100644
 +                    if available!(macos = 11.0, ios = 13.0, tvos = 14.0, visionos = 1.0) {
 +                        options.setPreserveInvariance(true);
 +                    }
- 
+
 -                let library = self
 -                    .shared
 -                    .device
@@ -5741,7 +5740,7 @@ index d7287b9..fd9428d 100644
 +                        }
 +                    }
 +                };
- 
+
                  let ep_index = module
                      .entry_points
 @@ -2001,8 +2110,7 @@ impl crate::Device for super::Device {
@@ -5756,7 +5755,7 @@ index d7287b9..fd9428d 100644
      }
 @@ -2012,7 +2120,7 @@ impl crate::Device for super::Device {
      }
- 
+
      unsafe fn get_fence_value(&self, fence: &super::Fence) -> DeviceResult<crate::FenceValue> {
 -        Ok(fence.get_latest())
 +        fence.get_latest()
@@ -5766,7 +5765,7 @@ index d7287b9..fd9428d 100644
 @@ -2023,30 +2131,26 @@ impl crate::Device for super::Device {
          let (ref mutex, ref condvar) = *fence.sync;
          let mut lock = mutex.lock();
- 
+
 -        if wait_value <= *lock {
 -            return Ok(true);
 +        if lock.lost {
@@ -5785,7 +5784,7 @@ index d7287b9..fd9428d 100644
 +        if wait_value <= lock.completed {
 +            return Ok(true);
          }
- 
+
 +        let pending = |state: &mut super::FenceState| state.completed < wait_value && !state.lost;
          if let Some(timeout) = timeout {
 -            let result = condvar.wait_while_for(&mut lock, |value| *value < wait_value, timeout);
@@ -5799,20 +5798,20 @@ index d7287b9..fd9428d 100644
 -            condvar.wait_while(&mut lock, |value| *value < wait_value);
 +            condvar.wait_while(&mut lock, pending);
          }
- 
+
 +        if lock.lost {
 +            return Err(crate::DeviceError::Lost);
 +        }
          Ok(true)
      }
- 
+
 diff --git a/src/metal/mod.rs b/src/metal/mod.rs
 index e227590..f764e30 100644
 --- a/src/metal/mod.rs
 +++ b/src/metal/mod.rs
 @@ -29,6 +29,7 @@ mod surface;
  mod time;
- 
+
  use alloc::{
 +    collections::VecDeque,
      string::{String, ToString as _},
@@ -5832,7 +5831,7 @@ index e227590..f764e30 100644
 @@ -415,9 +420,11 @@ impl AdapterShared {
          log::debug!("{private_caps:#?}");
          log::debug!("{private_texture_format_caps:#?}");
- 
+
 +        let effective_msl_version = atomic::AtomicUsize::new(private_caps.msl_version.0);
          Self {
              disabilities: PrivateDisabilities::new(&device),
@@ -5844,7 +5843,7 @@ index e227590..f764e30 100644
 @@ -425,6 +432,23 @@ impl AdapterShared {
          }
      }
- 
+
 +    fn msl_version(&self) -> MTLLanguageVersion {
 +        MTLLanguageVersion(self.effective_msl_version.load(atomic::Ordering::Relaxed))
 +    }
@@ -5901,7 +5900,7 @@ index e227590..f764e30 100644
                      }
 @@ -735,12 +776,6 @@ impl crate::Queue for Queue {
              }
- 
+
              let extra_command_buffer = {
 -                let fence_sync = Arc::clone(&signal_fence.sync);
 -                let block = block2::RcBlock::new(move |_cmd_buf| {
@@ -5928,12 +5927,12 @@ index e227590..f764e30 100644
 -                    .pending_command_buffers
 -                    .write()
 -                    .push((signal_value, raw.clone()));
- 
+
                  if let Some(shared_event) = &signal_fence.shared_event {
                      raw.encodeSignalEvent_value(shared_event.as_ref(), signal_value);
 @@ -782,6 +810,7 @@ impl crate::Queue for Queue {
              };
- 
+
              for cmd_buffer in command_buffers {
 +                signal_fence.attach_completed_handler(&cmd_buffer.raw, signal_value);
                  cmd_buffer.raw.commit();
@@ -5941,7 +5940,7 @@ index e227590..f764e30 100644
                  // "created but not yet submitted" bucket into the submitted
 @@ -794,6 +823,7 @@ impl crate::Queue for Queue {
              }
- 
+
              if let Some(raw) = extra_command_buffer {
 +                signal_fence.attach_completed_handler(&raw, signal_value);
                  raw.commit();
@@ -5950,7 +5949,7 @@ index e227590..f764e30 100644
 @@ -1250,18 +1280,57 @@ impl crate::DynQuerySet for QuerySet {}
  unsafe impl Send for QuerySet {}
  unsafe impl Sync for QuerySet {}
- 
+
 +/// Progress of the submissions signalling a [`Fence`].
 +#[derive(Debug, Default)]
 +struct FenceState {
@@ -5987,7 +5986,7 @@ index e227590..f764e30 100644
 +    sync: Arc<(Mutex<FenceState>, Condvar)>,
      shared_event: Option<Retained<ProtocolObject<dyn MTLSharedEvent>>>,
  }
- 
+
 -type PendingCommandBuffer = (
 -    crate::FenceValue,
 -    Retained<ProtocolObject<dyn MTLCommandBuffer>>,
@@ -6009,12 +6008,12 @@ index e227590..f764e30 100644
 +    );
 +    true
 +}
- 
+
  impl crate::DynFence for Fence {}
- 
+
 @@ -1269,25 +1338,34 @@ unsafe impl Send for Fence {}
  unsafe impl Sync for Fence {}
- 
+
  impl Fence {
 -    fn get_latest(&self) -> crate::FenceValue {
 -        let mut max_value = *self.sync.0.lock();
@@ -6035,7 +6034,7 @@ index e227590..f764e30 100644
          }
 -        max_value
      }
- 
+
 -    fn maintain(&self) {
 -        let latest = self.get_latest();
 -        self.pending_command_buffers
@@ -6061,7 +6060,7 @@ index e227590..f764e30 100644
 +        );
 +        unsafe { cmd_buf.addCompletedHandler(block2::RcBlock::as_ptr(&block)) };
      }
- 
+
      pub fn raw_shared_event(&self) -> Option<&ProtocolObject<dyn MTLSharedEvent>> {
 @@ -1408,3 +1486,133 @@ pub enum OsType {
      Tvos,
@@ -6228,7 +6227,7 @@ index 196daf4..da16cee 100644
 @@ -1331,6 +1338,11 @@ impl PhysicalDeviceProperties {
              extensions.push(khr::swapchain_mutable_format::NAME);
          }
- 
+
 +        // Optional `VK_KHR_incremental_present` (Rune: partial present damage hints via `VkPresentRegionsKHR`)
 +        if self.supports_extension(khr::incremental_present::NAME) {
 +            extensions.push(khr::incremental_present::NAME);
@@ -6240,7 +6239,7 @@ index 196daf4..da16cee 100644
 @@ -1356,6 +1368,30 @@ impl PhysicalDeviceProperties {
              extensions.push(ext::image_drm_format_modifier::NAME);
          }
- 
+
 +        // Optional `VK_EXT_queue_family_foreign` (requires Vulkan 1.1 or `VK_KHR_external_memory`)
 +        if self.device_api_version >= vk::API_VERSION_1_1
 +            && self.supports_extension(ext::queue_family_foreign::NAME)
@@ -6333,7 +6332,7 @@ index 196daf4..da16cee 100644
 +                    .limits
 +                    .max_memory_allocation_count,
 +            ),
- 
+
              texture_identity_factory: super::ResourceIdentityFactory::new(),
              texture_view_identity_factory: super::ResourceIdentityFactory::new(),
 @@ -3549,3 +3616,134 @@ fn query_cooperative_matrix_properties(
@@ -6478,10 +6477,10 @@ index 3ea853e..c962022 100644
 @@ -4,9 +4,109 @@ use ash::vk;
  use core::{mem, ops::Range};
  use hashbrown::hash_map::Entry;
- 
+
 -const ALLOCATION_GRANULARITY: u32 = 16;
  const DST_IMAGE_LAYOUT: vk::ImageLayout = vk::ImageLayout::TRANSFER_DST_OPTIMAL;
- 
+
 +/// Minimum recorded command high-water mark before a drop in command volume can
 +/// trigger `VkCommandPool` recreation on steady buffer-count submissions.
 +const COMMAND_SPIKE_MIN: u32 = 512;
@@ -6663,10 +6662,10 @@ index 3ea853e..c962022 100644
 +        }
 +    }
  }
- 
+
  impl crate::CommandEncoder for super::CommandEncoder {
      type A = super::Api;
- 
+
      unsafe fn begin_encoding(&mut self, label: crate::Label) -> Result<(), crate::DeviceError> {
 -        if self.free.is_empty() {
 -            let vk_info = vk::CommandBufferAllocateInfo::default()
@@ -6698,7 +6697,7 @@ index 3ea853e..c962022 100644
 +                cmd_buf_vec.pop().unwrap()
 +            }
 +        };
- 
+
          // Set the name unconditionally, since there might be a
          // previous name assigned to this.
 @@ -147,6 +323,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
@@ -6706,7 +6705,7 @@ index 3ea853e..c962022 100644
              .map_err(super::map_host_device_oom_err)?;
          self.active = raw;
 +        self.record_commands(1);
- 
+
          Ok(())
      }
 @@ -177,19 +354,11 @@ impl crate::CommandEncoder for super::CommandEncoder {
@@ -6731,11 +6730,11 @@ index 3ea853e..c962022 100644
 -                .reset_command_pool(self.raw, vk::CommandPoolResetFlags::default())
 -        };
      }
- 
+
      unsafe fn transition_buffers<'a, T>(&mut self, barriers: T)
 @@ -218,6 +387,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
- 
+
          if !vk_barriers.is_empty() {
 +            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
              unsafe {
@@ -6748,10 +6747,10 @@ index 3ea853e..c962022 100644
 +            self.record_commands(count);
          }
      }
- 
+
 @@ -266,6 +437,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          }
- 
+
          if !vk_barriers.is_empty() {
 +            let count = u32::try_from(vk_barriers.len()).unwrap_or(u32::MAX);
              unsafe {
@@ -6764,19 +6763,19 @@ index 3ea853e..c962022 100644
 +            self.record_commands(count);
          }
      }
- 
+
 @@ -319,6 +492,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      .cmd_fill_buffer(self.active, buffer.raw, range.start, range_size, 0)
              };
          }
 +        self.record_commands(1);
      }
- 
+
      unsafe fn copy_buffer_to_buffer<T>(
 @@ -335,14 +509,13 @@ impl crate::CommandEncoder for super::CommandEncoder {
              size: r.size.get(),
          });
- 
+
 +        let vk_regions = smallvec::SmallVec::<[vk::BufferCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
 -            self.device.raw.cmd_copy_buffer(
@@ -6791,12 +6790,12 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
- 
+
      unsafe fn copy_texture_to_texture<T>(
 @@ -372,6 +545,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
              }
          });
- 
+
 +        let vk_regions = smallvec::SmallVec::<[vk::ImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
              self.device.raw.cmd_copy_image(
@@ -6811,12 +6810,12 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
- 
+
      unsafe fn copy_buffer_to_texture<T>(
 @@ -394,15 +569,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
      {
          let vk_regions_iter = dst.map_buffer_copies(regions);
- 
+
 +        let vk_regions =
 +            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
@@ -6831,12 +6830,12 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
- 
+
      unsafe fn copy_texture_to_buffer<T>(
 @@ -417,15 +595,18 @@ impl crate::CommandEncoder for super::CommandEncoder {
          let src_layout = conv::derive_image_layout(src_usage, src.format);
          let vk_regions_iter = src.map_buffer_copies(regions);
- 
+
 +        let vk_regions =
 +            smallvec::SmallVec::<[vk::BufferImageCopy; 32]>::from_iter(vk_regions_iter);
          unsafe {
@@ -6851,7 +6850,7 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(u32::try_from(vk_regions.len()).unwrap_or(u32::MAX));
      }
- 
+
      unsafe fn begin_query(&mut self, set: &super::QuerySet, index: u32) {
 @@ -742,6 +923,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  .acceleration_structure
@@ -6859,7 +6858,7 @@ index 3ea853e..c962022 100644
          }
 +        self.record_commands(u32::try_from(descriptor_count).unwrap_or(u32::MAX));
      }
- 
+
      unsafe fn place_acceleration_structure_barrier(
 @@ -770,6 +952,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  &[],
@@ -6867,14 +6866,14 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(1);
      }
- 
+
      unsafe fn set_acceleration_structure_dependencies(
 @@ -907,6 +1090,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
          };
- 
+
          self.bind_point = vk::PipelineBindPoint::GRAPHICS;
 +        self.record_commands(1);
- 
+
          Ok(())
      }
 @@ -944,6 +1128,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
@@ -6891,7 +6890,7 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(1);
      }
- 
+
      unsafe fn insert_debug_marker(&mut self, label: &str) {
 @@ -1087,6 +1273,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                  first_instance,
@@ -6993,9 +6992,9 @@ index 3ea853e..c962022 100644
          }
 +        self.record_commands(1);
      }
- 
+
      // ray tracing
- 
+
      unsafe fn begin_ray_tracing_pass(&mut self, desc: &crate::RayTracingPassDescriptor<'_>) {
          self.bind_point = vk::PipelineBindPoint::RAY_TRACING_KHR;
 +        self.record_commands(1);
@@ -7008,7 +7007,7 @@ index 3ea853e..c962022 100644
          };
 +        self.record_commands(1);
      }
- 
+
      unsafe fn set_ray_tracing_pipeline(&mut self, pipeline: &super::RayTracingPipeline) {
 @@ -1483,6 +1687,7 @@ impl crate::CommandEncoder for super::CommandEncoder {
                      },
@@ -7017,7 +7016,7 @@ index 3ea853e..c962022 100644
 +        self.record_commands(1);
      }
  }
- 
+
 @@ -1493,3 +1698,442 @@ fn check_dst_image_layout() {
          DST_IMAGE_LAYOUT
      );
@@ -7462,10 +7461,88 @@ index 3ea853e..c962022 100644
 +    }
 +}
 diff --git a/src/vulkan/device.rs b/src/vulkan/device.rs
-index 948f77a..6bb3dbf 100644
+index 948f77a..d42f0a6 100644
 --- a/src/vulkan/device.rs
 +++ b/src/vulkan/device.rs
-@@ -299,6 +299,33 @@ impl super::Device {
+@@ -1,5 +1,14 @@
+-use alloc::{borrow::ToOwned as _, collections::BTreeMap, ffi::CString, sync::Arc, vec::Vec};
++use alloc::{
++    borrow::ToOwned as _,
++    boxed::Box,
++    collections::BTreeMap,
++    ffi::CString,
++    string::String,
++    sync::{Arc, Weak},
++    vec::Vec,
++};
+ use core::{
++    cell::RefCell,
+     ffi::CStr,
+     mem::{self, MaybeUninit},
+     num::NonZeroU32,
+@@ -15,6 +24,61 @@ use parking_lot::{Mutex, RwLock};
+ use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
+ use crate::TlasInstance;
+
++type WeakNagaShader = Weak<RwLock<Option<crate::NagaShader>>>;
++
++std::thread_local! {
++    static SHADER_IR_CAPTURES: RefCell<Vec<Vec<WeakNagaShader>>> = const { RefCell::new(Vec::new()) };
++}
++
++struct ShaderIrCaptureGuard {
++    active: bool,
++}
++
++impl ShaderIrCaptureGuard {
++    fn push() -> Self {
++        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().push(Vec::new()));
++        Self { active: true }
++    }
++
++    fn pop(mut self) -> Vec<WeakNagaShader> {
++        self.active = false;
++        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
++    }
++}
++
++impl Drop for ShaderIrCaptureGuard {
++    fn drop(&mut self) {
++        if self.active {
++            SHADER_IR_CAPTURES.with(|stack| {
++                let popped = stack.borrow_mut().pop();
++                drop(popped);
++            });
++        }
++    }
++}
++
++fn record_shader_ir(slot: &Arc<RwLock<Option<crate::NagaShader>>>) {
++    SHADER_IR_CAPTURES.with(|stack| {
++        if let Some(frame) = stack.borrow_mut().last_mut() {
++            frame.push(Arc::downgrade(slot));
++        }
++    });
++}
++
++fn release_shader_ir(captured: Vec<WeakNagaShader>) -> usize {
++    let mut released = 0usize;
++    for weak in captured {
++        if let Some(slot) = weak.upgrade() {
++            let dropped = slot.write().take();
++            if dropped.is_some() {
++                released += 1;
++                drop(dropped);
++            }
++        }
++    }
++    released
++}
++
+ impl super::DeviceShared {
+     /// Set the name of `object` to `name`.
+     ///
+@@ -299,6 +363,33 @@ impl super::Device {
          desc: &crate::TextureDescriptor,
          drop_callback: Option<crate::DropCallback>,
          memory: super::TextureMemory,
@@ -7499,18 +7576,206 @@ index 948f77a..6bb3dbf 100644
      ) -> super::Texture {
          let identity = self.shared.texture_identity_factory.next();
          let drop_guard = crate::DropGuard::from_option(drop_callback);
-@@ -314,6 +341,7 @@ impl super::Device {
+@@ -314,6 +405,7 @@ impl super::Device {
              format: desc.format,
              copy_size: desc.copy_extent(),
              identity,
 +            view_components,
          }
      }
- 
-@@ -1029,32 +1057,85 @@ impl crate::Device for super::Device {
+
+@@ -709,79 +801,88 @@ impl super::Device {
+                 ref naga_shader,
+                 runtime_checks,
+             } => {
+-                let pipeline_options = naga::back::spv::PipelineOptions {
+-                    entry_point: stage.entry_point.to_owned(),
+-                    shader_stage: naga_stage,
+-                };
+-                let needs_temp_options = !runtime_checks.bounds_checks
+-                    || !runtime_checks.force_loop_bounding
+-                    || !runtime_checks.ray_query_initialization_tracking
+-                    || !binding_map.is_empty()
+-                    || naga_shader.debug_source.is_some()
+-                    || !stage.zero_initialize_workgroup_memory
+-                    || !runtime_checks.task_shader_dispatch_tracking
+-                    || !runtime_checks.mesh_shader_primitive_indices_clamp
+-                    || !runtime_checks.int_div_checks;
+-
+-                let mut temp_options;
+-                let options = if needs_temp_options {
+-                    temp_options = self.naga_options.clone();
+-                    if !runtime_checks.bounds_checks {
+-                        temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
+-                            index: naga::proc::BoundsCheckPolicy::Unchecked,
+-                            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+-                            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+-                            binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+-                        };
+-                    }
+-                    if !runtime_checks.force_loop_bounding {
+-                        temp_options.force_loop_bounding = false;
+-                    }
+-                    if !runtime_checks.ray_query_initialization_tracking {
+-                        temp_options.ray_query_initialization_tracking = false;
+-                    }
+-                    if !binding_map.is_empty() {
+-                        temp_options.binding_map = binding_map.clone();
+-                    }
++                let spv = {
++                    let guard = naga_shader.read();
++                    let Some(ref naga_shader) = *guard else {
++                        return Err(crate::PipelineError::Linkage(
++                            stage_flags,
++                            String::from("shader module Naga IR was already released"),
++                        ));
++                    };
++                    let pipeline_options = naga::back::spv::PipelineOptions {
++                        entry_point: stage.entry_point.to_owned(),
++                        shader_stage: naga_stage,
++                    };
++                    let needs_temp_options = !runtime_checks.bounds_checks
++                        || !runtime_checks.force_loop_bounding
++                        || !runtime_checks.ray_query_initialization_tracking
++                        || !binding_map.is_empty()
++                        || naga_shader.debug_source.is_some()
++                        || !stage.zero_initialize_workgroup_memory
++                        || !runtime_checks.task_shader_dispatch_tracking
++                        || !runtime_checks.mesh_shader_primitive_indices_clamp
++                        || !runtime_checks.int_div_checks;
++
++                    let mut temp_options;
++                    let options = if needs_temp_options {
++                        temp_options = self.naga_options.clone();
++                        if !runtime_checks.bounds_checks {
++                            temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
++                                index: naga::proc::BoundsCheckPolicy::Unchecked,
++                                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
++                                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
++                                binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
++                            };
++                        }
++                        if !runtime_checks.force_loop_bounding {
++                            temp_options.force_loop_bounding = false;
++                        }
++                        if !runtime_checks.ray_query_initialization_tracking {
++                            temp_options.ray_query_initialization_tracking = false;
++                        }
++                        if !binding_map.is_empty() {
++                            temp_options.binding_map = binding_map.clone();
++                        }
+
+-                    if let Some(ref debug) = naga_shader.debug_source {
+-                        temp_options.debug_info = Some(naga::back::spv::DebugInfo {
+-                            source_code: &debug.source_code,
+-                            file_name: debug.file_name.as_ref(),
+-                            language: naga::back::spv::SourceLanguage::WGSL,
+-                        })
+-                    }
+-                    if !stage.zero_initialize_workgroup_memory {
+-                        temp_options.zero_initialize_workgroup_memory =
+-                            naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
+-                    }
+-                    if !runtime_checks.task_shader_dispatch_tracking {
+-                        temp_options.task_dispatch_limits = None;
+-                    }
+-                    temp_options.mesh_shader_primitive_indices_clamp =
+-                        runtime_checks.mesh_shader_primitive_indices_clamp;
+-                    temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
++                        if let Some(ref debug) = naga_shader.debug_source {
++                            temp_options.debug_info = Some(naga::back::spv::DebugInfo {
++                                source_code: &debug.source_code,
++                                file_name: debug.file_name.as_ref(),
++                                language: naga::back::spv::SourceLanguage::WGSL,
++                            })
++                        }
++                        if !stage.zero_initialize_workgroup_memory {
++                            temp_options.zero_initialize_workgroup_memory =
++                                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
++                        }
++                        if !runtime_checks.task_shader_dispatch_tracking {
++                            temp_options.task_dispatch_limits = None;
++                        }
++                        temp_options.mesh_shader_primitive_indices_clamp =
++                            runtime_checks.mesh_shader_primitive_indices_clamp;
++                        temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
+
+-                    &temp_options
+-                } else {
+-                    &self.naga_options
+-                };
++                        &temp_options
++                    } else {
++                        &self.naga_options
++                    };
+
+-                let (module, info) = naga::back::pipeline_constants::process_overrides(
+-                    &naga_shader.module,
+-                    &naga_shader.info,
+-                    Some((naga_stage, stage.entry_point)),
+-                    stage.constants,
+-                )
+-                .map_err(|e| {
+-                    crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
+-                })?;
++                    let (module, info) = naga::back::pipeline_constants::process_overrides(
++                        &naga_shader.module,
++                        &naga_shader.info,
++                        Some((naga_stage, stage.entry_point)),
++                        stage.constants,
++                    )
++                    .map_err(|e| {
++                        crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
++                    })?;
+
+-                let spv = {
+-                    profiling::scope!("naga::spv::write_vec");
+-                    naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
+-                }
+-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
++                    {
++                        profiling::scope!("naga::spv::write_vec");
++                        naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
++                    }
++                    .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?
++                };
+                 self.create_shader_module_impl(&spv, &None)?
+             }
+         };
+@@ -831,6 +932,29 @@ impl super::Device {
+         self.shared.physical_device
+     }
+
++    /// Captures weak handles to the Naga IR of any `ShaderModule::Intermediate`
++    /// instances created on the current thread while `f` executes.
++    ///
++    /// Returns `f`'s output together with an optional `Send + Sync` callback that
++    /// frees each still-live captured module's `NagaShader` (`naga::Module` and
++    /// `naga::valid::ModuleInfo`) outside any lock and returns the number of
++    /// modules whose IR was freed. Already-compiled `vk::Pipeline` objects remain
++    /// valid; invoking the callback after the `Device` or pipelines drop is a
++    /// safe no-op.
++    pub fn capture_shader_ir<R>(
++        f: impl FnOnce() -> R,
++    ) -> (R, Option<Box<dyn FnOnce() -> usize + Send + Sync>>) {
++        let guard = ShaderIrCaptureGuard::push();
++        let out = f();
++        let captured = guard.pop();
++        let releaser: Option<Box<dyn FnOnce() -> usize + Send + Sync>> = if captured.is_empty() {
++            None
++        } else {
++            Some(Box::new(move || release_shader_ir(captured)))
++        };
++        (out, releaser)
++    }
++
+     pub fn raw_queue(&self) -> vk::Queue {
+         self.shared.raw_queue
+     }
+@@ -1029,32 +1153,85 @@ impl crate::Device for super::Device {
                  .max(self.shared.private_caps.scratch_buffer_alignment as u64);
          }
- 
+
 -        let allocation = self
 -            .mem_allocator
 -            .lock()
@@ -7544,7 +7809,7 @@ index 948f77a..6bb3dbf 100644
 +                &self.shared.dedicated_host_buffers,
 +                self.shared.dedicated_host_buffer_cap,
 +            );
- 
+
 -        unsafe {
 +        let allocation = {
 +            let mut allocator = self.mem_allocator.lock();
@@ -7610,10 +7875,10 @@ index 948f77a..6bb3dbf 100644
 +            }
 +            return Err(super::map_host_device_oom_and_ioca_err(err));
 +        }
- 
+
          if let Some(label) = desc.label {
              unsafe { self.shared.set_object_name(raw, label) };
-@@ -1066,7 +1147,10 @@ impl crate::Device for super::Device {
+@@ -1066,7 +1243,10 @@ impl crate::Device for super::Device {
          Ok(super::Buffer {
              raw,
              ownership: super::BufferOwnership::Managed(Mutex::new(
@@ -7625,7 +7890,7 @@ index 948f77a..6bb3dbf 100644
              )),
          })
      }
-@@ -1077,11 +1161,17 @@ impl crate::Device for super::Device {
+@@ -1077,11 +1257,17 @@ impl crate::Device for super::Device {
                  let allocation = allocation.into_inner();
                  self.counters.buffer_memory.sub(allocation.size() as isize);
                  match allocation {
@@ -7644,7 +7909,7 @@ index 948f77a..6bb3dbf 100644
                      }
                      super::BufferMemoryBacking::VulkanMemory { memory, .. } => unsafe {
                          self.shared.raw.free_memory(memory, None);
-@@ -1113,7 +1203,10 @@ impl crate::Device for super::Device {
+@@ -1113,7 +1299,10 @@ impl crate::Device for super::Device {
              crate::hal_usage_error("tried to map external buffer")
          };
          let mut allocation = allocation.lock();
@@ -7656,7 +7921,7 @@ index 948f77a..6bb3dbf 100644
              crate::hal_usage_error("tried to map externally created buffer")
          };
          let is_coherent = allocation
-@@ -1267,6 +1360,7 @@ impl crate::Device for super::Device {
+@@ -1267,6 +1456,7 @@ impl crate::Device for super::Device {
              .image(texture.raw)
              .view_type(conv::map_view_dimension(desc.dimension))
              .format(raw_format)
@@ -7664,7 +7929,7 @@ index 948f77a..6bb3dbf 100644
              .subresource_range(subresource_range);
          let layers =
              NonZeroU32::new(subresource_range.layer_count).expect("Unexpected zero layer count");
-@@ -1394,6 +1488,8 @@ impl crate::Device for super::Device {
+@@ -1394,6 +1584,8 @@ impl crate::Device for super::Device {
              temp: super::Temp::default(),
              free: Vec::new(),
              discarded: Vec::new(),
@@ -7673,10 +7938,19 @@ index 948f77a..6bb3dbf 100644
              rpass_debug_marker_active: false,
              end_of_pass_timer_query: None,
              framebuffers: Default::default(),
-@@ -3110,7 +3206,214 @@ impl super::DeviceShared {
+@@ -1865,6 +2057,8 @@ impl crate::Device for super::Device {
+                     .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
+                     || !naga_shader.module.overrides.is_empty() =>
+             {
++                let naga_shader = Arc::new(RwLock::new(Some(naga_shader)));
++                record_shader_ir(&naga_shader);
+                 super::ShaderModule::Intermediate {
+                     naga_shader,
+                     runtime_checks: desc.runtime_checks,
+@@ -3110,7 +3304,293 @@ impl super::DeviceShared {
      }
  }
- 
+
 +/// Rune: minimum memory-requirement size (256 KiB) at which host-visible Vulkan
 +/// buffers (`CpuToGpu` / `GpuToCpu`) use `AllocationScheme::DedicatedBuffer`
 +/// instead of `gpu-allocator` suballocation.
@@ -7888,6 +8162,85 @@ index 948f77a..6bb3dbf 100644
 +        assert_eq!(counter.load(Ordering::Relaxed), 0);
 +    }
 +}
++
++#[cfg(test)]
++mod shader_ir_capture_tests {
++    use super::super::{Device, ShaderModule};
++    use super::record_shader_ir;
++    use alloc::sync::Arc;
++    use parking_lot::RwLock;
++
++    #[test]
++    fn capture_shader_ir_releases_recorded_modules_and_skips_dropped() {
++        let ((), none_releaser) = Device::capture_shader_ir(|| ());
++        assert!(none_releaser.is_none());
++
++        let (kept, releaser) = Device::capture_shader_ir(|| {
++            let live = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
++            let dropped = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
++            record_shader_ir(&live);
++            record_shader_ir(&dropped);
++            drop(dropped);
++            ShaderModule::Intermediate {
++                naga_shader: live,
++                runtime_checks: wgt::ShaderRuntimeChecks::checked(),
++            }
++        });
++        let releaser = releaser.expect("captured modules must return a releaser");
++        let ShaderModule::Intermediate { ref naga_shader, .. } = kept else {
++            panic!("expected Intermediate shader module");
++        };
++        assert!(
++            naga_shader.read().is_some(),
++            "IR stays live until releaser runs"
++        );
++        assert_eq!(releaser(), 1, "only the still-live module should be freed");
++        assert!(
++            naga_shader.read().is_none(),
++            "IR must be cleared after release"
++        );
++        drop(kept);
++    }
++
++    #[test]
++    fn capture_shader_ir_isolates_nested_scopes_and_unwinds_on_panic() {
++        let ((outer_slot, inner_slot, inner_rel), outer_rel) = Device::capture_shader_ir(|| {
++            let outer_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
++            record_shader_ir(&outer_slot);
++            let (inner_slot, inner_rel) = Device::capture_shader_ir(|| {
++                let inner_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
++                record_shader_ir(&inner_slot);
++                inner_slot
++            });
++            (outer_slot, inner_slot, inner_rel)
++        });
++        let inner_rel = inner_rel.expect("inner scope captured inner slot");
++        let outer_rel = outer_rel.expect("outer scope captured outer slot");
++
++        assert_eq!(inner_rel(), 1);
++        assert!(inner_slot.read().is_none());
++        assert!(
++            outer_slot.read().is_some(),
++            "inner release must not clear outer scope"
++        );
++        assert_eq!(outer_rel(), 1);
++        assert!(outer_slot.read().is_none());
++
++        let panicked = std::panic::catch_unwind(|| {
++            let outcome = Device::capture_shader_ir(|| -> () {
++                let slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
++                record_shader_ir(&slot);
++                panic!("simulated shader capture panic");
++            });
++            drop(outcome);
++        });
++        assert!(panicked.is_err());
++
++        // Thread-local stack must have unwound cleanly so subsequent captures remain isolated.
++        let ((), after_panic) = Device::capture_shader_ir(|| ());
++        assert!(after_panic.is_none());
++    }
++}
 diff --git a/src/vulkan/instance.rs b/src/vulkan/instance.rs
 index 1775875..0ca614f 100644
 --- a/src/vulkan/instance.rs
@@ -7898,7 +8251,7 @@ index 1775875..0ca614f 100644
          let instance_extensions = Self::enumerate_instance_extension_properties(entry, None)?;
 +        Ok(Self::filter_desired_extensions(&instance_extensions, flags))
 +    }
- 
+
 +    /// Rune: intersects wgpu-hal's desired instance extensions with `instance_extensions`.
 +    fn filter_desired_extensions(
 +        instance_extensions: &[vk::ExtensionProperties],
@@ -7906,7 +8259,7 @@ index 1775875..0ca614f 100644
 +    ) -> Vec<&'static CStr> {
          // Check our extensions against the available extensions
          let mut extensions: Vec<&'static CStr> = Vec::new();
- 
+
 @@ -298,7 +305,7 @@ impl super::Instance {
                  false
              }
@@ -7914,7 +8267,7 @@ index 1775875..0ca614f 100644
 -        Ok(extensions)
 +        extensions
      }
- 
+
      /// # Safety
 @@ -325,6 +332,38 @@ impl super::Instance {
          memory_budget_thresholds: wgt::MemoryBudgetThresholds,
@@ -7954,7 +8307,7 @@ index 1775875..0ca614f 100644
 +        #[cfg(target_os = "linux")] direct_drivers: Vec<libloading::Library>,
      ) -> Result<Self, crate::InstanceError> {
          log::debug!("Instance version: 0x{instance_api_version:x}");
- 
+
 @@ -380,6 +419,8 @@ impl super::Instance {
                  has_nv_optimus,
                  instance_api_version,
@@ -7967,7 +8320,7 @@ index 1775875..0ca614f 100644
 @@ -454,7 +495,12 @@ impl super::Instance {
                  .display(display)
                  .surface(surface);
- 
+
 -            unsafe { w_loader.create_wayland_surface(&info, None) }.expect("WaylandSurface failed")
 +            unsafe { w_loader.create_wayland_surface(&info, None) }.map_err(|e| {
 +                crate::InstanceError::with_source(
@@ -7976,12 +8329,12 @@ index 1775875..0ca614f 100644
 +                )
 +            })?
          };
- 
+
          Ok(self.create_surface_from_vk_surface_khr(surface, None))
 @@ -625,6 +671,30 @@ impl super::Instance {
                  },
              );
- 
+
 +        #[cfg(target_os = "linux")]
 +        let direct_drivers = if callback.is_none()
 +            && !desc.flags.intersects(
@@ -8008,11 +8361,11 @@ index 1775875..0ca614f 100644
 +        #[cfg(not(target_os = "linux"))]
          let mut extensions = Self::desired_extensions(&entry, instance_api_version, desc.flags)?;
          let mut create_info = vk::InstanceCreateInfo::default();
- 
+
 @@ -830,6 +900,17 @@ impl super::Instance {
                  create_info = create_info.push_next(&mut validation_features);
              }
- 
+
 +            #[cfg(target_os = "linux")]
 +            let mut direct_driver_list = direct_drivers.as_ref().map(|loaded| {
 +                vk::DirectDriverLoadingListLUNARG::default()
@@ -8030,7 +8383,7 @@ index 1775875..0ca614f 100644
 @@ -842,8 +923,13 @@ impl super::Instance {
              })?
          };
- 
+
 +        #[cfg(target_os = "linux")]
 +        let direct_driver_libs = direct_drivers
 +            .map(|loaded| loaded.libraries)
@@ -8252,7 +8605,7 @@ index 1775875..0ca614f 100644
 +    }
 +}
 diff --git a/src/vulkan/mod.rs b/src/vulkan/mod.rs
-index 51e7414..2ba3068 100644
+index 51e7414..8767508 100644
 --- a/src/vulkan/mod.rs
 +++ b/src/vulkan/mod.rs
 @@ -167,6 +167,13 @@ pub struct InstanceShared {
@@ -8307,7 +8660,7 @@ index 51e7414..2ba3068 100644
 +            .is_some_and(swapchain::NativeSwapchain::presents_rects)
 +    }
  }
- 
+
  #[derive(Debug)]
 @@ -323,6 +356,9 @@ struct DeviceExtensionFunctions {
      debug_utils: Option<ext::debug_utils::Device>,
@@ -8328,7 +8681,7 @@ index 51e7414..2ba3068 100644
 +    /// (core Vulkan 1.1+ on both instance and device, or `VK_KHR_dedicated_allocation` enabled).
 +    dedicated_allocation: bool,
  }
- 
+
  bitflags::bitflags!(
 @@ -520,6 +560,10 @@ struct DeviceShared {
      render_passes: Mutex<FastHashMap<RenderPassKey, vk::RenderPass>>,
@@ -8338,7 +8691,7 @@ index 51e7414..2ba3068 100644
 +    /// `dedicated_host_buffer_cap` to stay well below `maxMemoryAllocationCount`.
 +    dedicated_host_buffers: core::sync::atomic::AtomicU32,
 +    dedicated_host_buffer_cap: u32,
- 
+
      /// Because we have cached framebuffers which are not deleted from until
      /// the device is destroyed, if the implementation of vulkan re-uses handles
 @@ -685,7 +729,11 @@ impl Drop for Queue {
@@ -8384,13 +8737,13 @@ index 51e7414..2ba3068 100644
 +    /// Rune: component swizzle applied when creating `VkImageView`s for this texture
 +    /// (default `IDENTITY`; used to force alpha = `ONE` for direct-sampled Android `RGBX8` AHBs).
 +    view_components: vk::ComponentMapping,
- 
+
      // The `drop_guard` field must be the last field of this struct so it is dropped last.
      // Do not add new fields after it.
 @@ -1072,6 +1123,13 @@ pub struct CommandEncoder {
      /// These could be in any Vulkan state except "pending".
      discarded: Vec<vk::CommandBuffer>,
- 
+
 +    /// Rune: spike-cooldown state machine that recreates bloated `TRANSIENT` command pools
 +    /// even when buffer count remains steady (e.g. a single-buffer command spike).
 +    pool_trim: command::PoolTrimState,
@@ -8401,18 +8754,27 @@ index 51e7414..2ba3068 100644
      /// If this is true, the active renderpass enabled a debug span,
      /// and needs to be disabled on renderpass close.
      rpass_debug_marker_active: bool,
+@@ -1147,7 +1205,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
+ pub enum ShaderModule {
+     Raw(vk::ShaderModule),
+     Intermediate {
+-        naga_shader: crate::NagaShader,
++        naga_shader: Arc<RwLock<Option<crate::NagaShader>>>,
+         runtime_checks: wgt::ShaderRuntimeChecks,
+     },
+ }
 diff --git a/src/vulkan/swapchain/native.rs b/src/vulkan/swapchain/native.rs
 index 218b9ef..8e5d4b5 100644
 --- a/src/vulkan/swapchain/native.rs
 +++ b/src/vulkan/swapchain/native.rs
 @@ -285,9 +285,21 @@ impl Surface for NativeSurface {
              .collect::<Result<Vec<_>, _>>()?;
- 
+
          let present_semaphores = (0..images.len())
 -            .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(i))))
 +            .map(|i| Arc::new(Mutex::new(SwapchainPresentSemaphores::new(&device.shared, i))))
              .collect::<Vec<_>>();
- 
+
 +        let incremental_present = device
 +            .shared
 +            .enabled_extensions
@@ -8435,7 +8797,7 @@ index 218b9ef..8e5d4b5 100644
 +            present_rects,
          }))
      }
- 
+
 @@ -365,6 +378,9 @@ pub(crate) struct NativeSwapchain {
      /// This must only be set if [`wgt::Features::VULKAN_GOOGLE_DISPLAY_TIMING`] is enabled, and
      /// so the VK_GOOGLE_display_timing extension is present.
@@ -8444,12 +8806,12 @@ index 218b9ef..8e5d4b5 100644
 +    /// Rune: pending `VK_KHR_incremental_present` rectangles for the next present.
 +    present_rects: PresentRects,
  }
- 
+
  impl Drop for NativeSwapchain {
 @@ -395,24 +411,15 @@ impl Swapchain for NativeSwapchain {
              unsafe { device.shared.raw.destroy_fence(fence, None) }
          }
- 
+
 -        // We cannot take this by value, as the function returns `self`.
 -        for semaphore in self.acquire_semaphores.drain(..) {
 -            let arc_removed = Arc::into_inner(semaphore).expect(
@@ -8478,7 +8840,7 @@ index 218b9ef..8e5d4b5 100644
 +        self.acquire_semaphores.clear();
 +        self.present_semaphores.clear();
      }
- 
+
      unsafe fn acquire(
 @@ -420,6 +427,7 @@ impl Swapchain for NativeSwapchain {
          timeout: Option<core::time::Duration>,
@@ -8504,9 +8866,9 @@ index 218b9ef..8e5d4b5 100644
 +        self.present_rects.on_discard();
          Ok(())
      }
- 
+
 @@ -588,14 +597,14 @@ impl Swapchain for NativeSwapchain {
- 
+
          let swapchains = [self.raw];
          let image_indices = [texture.index];
 -        let vk_info = vk::PresentInfoKHR::default()
@@ -8514,7 +8876,7 @@ index 218b9ef..8e5d4b5 100644
              .swapchains(&swapchains)
              .image_indices(&image_indices)
              .wait_semaphores(&wait_semaphores);
- 
+
          let mut display_timing;
          let present_times;
 -        let vk_info = if let Some(present_time) = self.next_present_time.take() {
@@ -8532,7 +8894,7 @@ index 218b9ef..8e5d4b5 100644
 -        };
 +            vk_info = vk_info.push_next(&mut display_timing);
 +        }
- 
+
 -        let suboptimal = {
 +        let present_rects = self.present_rects.take_for_present();
 +        let present_region;
@@ -8573,7 +8935,7 @@ index 218b9ef..8e5d4b5 100644
 @@ -647,6 +666,14 @@ impl NativeSwapchain {
          self.raw
      }
- 
+
 +    pub(crate) fn set_present_rects(&mut self, rects: &[[i32; 4]]) {
 +        self.present_rects.set(rects);
 +    }
@@ -8587,7 +8949,7 @@ index 218b9ef..8e5d4b5 100644
          if self.device.features.contains(features) {
 @@ -681,8 +708,8 @@ impl NativeSwapchain {
  }
- 
+
  /// Semaphore used to acquire a swapchain image.
 -#[derive(Debug)]
  struct SwapchainAcquireSemaphore {
@@ -8597,7 +8959,7 @@ index 218b9ef..8e5d4b5 100644
      /// When [`vkAcquireNextImageKHR`] returns the index of the next swapchain
 @@ -730,8 +757,9 @@ struct SwapchainAcquireSemaphore {
  }
- 
+
  impl SwapchainAcquireSemaphore {
 -    fn new(device: &DeviceShared, index: usize) -> Result<Self, crate::DeviceError> {
 +    fn new(device: &Arc<DeviceShared>, index: usize) -> Result<Self, crate::DeviceError> {
@@ -8609,7 +8971,7 @@ index 218b9ef..8e5d4b5 100644
 @@ -766,15 +794,28 @@ impl SwapchainAcquireSemaphore {
          self.should_wait_for_acquire = true;
      }
- 
+
 -    unsafe fn destroy(&self, device: &ash::Device) {
 +}
 +
@@ -8631,7 +8993,7 @@ index 218b9ef..8e5d4b5 100644
          }
      }
  }
- 
+
 -#[derive(Debug)]
  struct SwapchainPresentSemaphores {
 +    device: Arc<DeviceShared>,
@@ -8640,7 +9002,7 @@ index 218b9ef..8e5d4b5 100644
      /// The first [`present_index`] semaphores in this vector are:
 @@ -821,8 +862,9 @@ struct SwapchainPresentSemaphores {
  }
- 
+
  impl SwapchainPresentSemaphores {
 -    pub fn new(frame_index: usize) -> Self {
 +    pub fn new(device: &Arc<DeviceShared>, frame_index: usize) -> Self {
@@ -8652,7 +9014,7 @@ index 218b9ef..8e5d4b5 100644
 @@ -876,10 +918,23 @@ impl SwapchainPresentSemaphores {
          self.present[0..self.present_index].to_vec()
      }
- 
+
 -    unsafe fn destroy(&self, device: &ash::Device) {
 +}
 +

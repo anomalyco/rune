@@ -466,35 +466,37 @@ pub fn build_pipeline(
     full.push_str(ELEMENT_SHADER_PRELUDE_WGSL);
     full.push('\n');
     full.push_str(spec.source());
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("element shader"),
-        source: wgpu::ShaderSource::Wgsl(full.into()),
-    });
-    let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
-    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("element shader"),
-        layout: Some(pipeline_layout),
-        vertex: wgpu::VertexState {
-            module: &module,
-            entry_point: Some("rune_vs_main"),
-            compilation_options: Default::default(),
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module: &module,
-            entry_point: Some(spec.entry_point()),
-            compilation_options: Default::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format,
-                blend: None,
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
-        }),
-        multiview_mask: None,
-        cache: pipeline_cache.as_deref(),
+    let pipeline = crate::dxbc::release_vulkan_ir_after(|| {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("element shader"),
+            source: wgpu::ShaderSource::Wgsl(full.into()),
+        });
+        let pipeline_cache = super::super::pipelines::cache::borrow_pipeline_cache(device);
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("element shader"),
+            layout: Some(pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("rune_vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some(spec.entry_point()),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: pipeline_cache.as_deref(),
+        })
     });
     super::super::pipelines::cache::note_pipeline_compiled(device);
     pipeline

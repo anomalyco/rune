@@ -347,7 +347,7 @@ const _: () = {
 pub struct MotionBlurPipelines {
     layout: wgpu::PipelineLayout,
     mb_layout: wgpu::BindGroupLayout,
-    shader: Option<wgpu::ShaderModule>,
+    shader: Option<crate::dxbc::TrackedShader>,
     entries: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     stride: u32,
     capacity: usize,

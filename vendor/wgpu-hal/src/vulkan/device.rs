@@ -1,5 +1,14 @@
-use alloc::{borrow::ToOwned as _, collections::BTreeMap, ffi::CString, sync::Arc, vec::Vec};
+use alloc::{
+    borrow::ToOwned as _,
+    boxed::Box,
+    collections::BTreeMap,
+    ffi::CString,
+    string::String,
+    sync::{Arc, Weak},
+    vec::Vec,
+};
 use core::{
+    cell::RefCell,
     ffi::CStr,
     mem::{self, MaybeUninit},
     num::NonZeroU32,
@@ -14,6 +23,61 @@ use parking_lot::{Mutex, RwLock};
 
 use super::{conv, descriptor::DescriptorCounts, RawTlasInstance};
 use crate::TlasInstance;
+
+type WeakNagaShader = Weak<RwLock<Option<crate::NagaShader>>>;
+
+std::thread_local! {
+    static SHADER_IR_CAPTURES: RefCell<Vec<Vec<WeakNagaShader>>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ShaderIrCaptureGuard {
+    active: bool,
+}
+
+impl ShaderIrCaptureGuard {
+    fn push() -> Self {
+        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().push(Vec::new()));
+        Self { active: true }
+    }
+
+    fn pop(mut self) -> Vec<WeakNagaShader> {
+        self.active = false;
+        SHADER_IR_CAPTURES.with(|stack| stack.borrow_mut().pop().unwrap_or_default())
+    }
+}
+
+impl Drop for ShaderIrCaptureGuard {
+    fn drop(&mut self) {
+        if self.active {
+            SHADER_IR_CAPTURES.with(|stack| {
+                let popped = stack.borrow_mut().pop();
+                drop(popped);
+            });
+        }
+    }
+}
+
+fn record_shader_ir(slot: &Arc<RwLock<Option<crate::NagaShader>>>) {
+    SHADER_IR_CAPTURES.with(|stack| {
+        if let Some(frame) = stack.borrow_mut().last_mut() {
+            frame.push(Arc::downgrade(slot));
+        }
+    });
+}
+
+fn release_shader_ir(captured: Vec<WeakNagaShader>) -> usize {
+    let mut released = 0usize;
+    for weak in captured {
+        if let Some(slot) = weak.upgrade() {
+            let dropped = slot.write().take();
+            if dropped.is_some() {
+                released += 1;
+                drop(dropped);
+            }
+        }
+    }
+    released
+}
 
 impl super::DeviceShared {
     /// Set the name of `object` to `name`.
@@ -737,79 +801,88 @@ impl super::Device {
                 ref naga_shader,
                 runtime_checks,
             } => {
-                let pipeline_options = naga::back::spv::PipelineOptions {
-                    entry_point: stage.entry_point.to_owned(),
-                    shader_stage: naga_stage,
-                };
-                let needs_temp_options = !runtime_checks.bounds_checks
-                    || !runtime_checks.force_loop_bounding
-                    || !runtime_checks.ray_query_initialization_tracking
-                    || !binding_map.is_empty()
-                    || naga_shader.debug_source.is_some()
-                    || !stage.zero_initialize_workgroup_memory
-                    || !runtime_checks.task_shader_dispatch_tracking
-                    || !runtime_checks.mesh_shader_primitive_indices_clamp
-                    || !runtime_checks.int_div_checks;
-
-                let mut temp_options;
-                let options = if needs_temp_options {
-                    temp_options = self.naga_options.clone();
-                    if !runtime_checks.bounds_checks {
-                        temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
-                            index: naga::proc::BoundsCheckPolicy::Unchecked,
-                            buffer: naga::proc::BoundsCheckPolicy::Unchecked,
-                            image_load: naga::proc::BoundsCheckPolicy::Unchecked,
-                            binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
-                        };
-                    }
-                    if !runtime_checks.force_loop_bounding {
-                        temp_options.force_loop_bounding = false;
-                    }
-                    if !runtime_checks.ray_query_initialization_tracking {
-                        temp_options.ray_query_initialization_tracking = false;
-                    }
-                    if !binding_map.is_empty() {
-                        temp_options.binding_map = binding_map.clone();
-                    }
-
-                    if let Some(ref debug) = naga_shader.debug_source {
-                        temp_options.debug_info = Some(naga::back::spv::DebugInfo {
-                            source_code: &debug.source_code,
-                            file_name: debug.file_name.as_ref(),
-                            language: naga::back::spv::SourceLanguage::WGSL,
-                        })
-                    }
-                    if !stage.zero_initialize_workgroup_memory {
-                        temp_options.zero_initialize_workgroup_memory =
-                            naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
-                    }
-                    if !runtime_checks.task_shader_dispatch_tracking {
-                        temp_options.task_dispatch_limits = None;
-                    }
-                    temp_options.mesh_shader_primitive_indices_clamp =
-                        runtime_checks.mesh_shader_primitive_indices_clamp;
-                    temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
-
-                    &temp_options
-                } else {
-                    &self.naga_options
-                };
-
-                let (module, info) = naga::back::pipeline_constants::process_overrides(
-                    &naga_shader.module,
-                    &naga_shader.info,
-                    Some((naga_stage, stage.entry_point)),
-                    stage.constants,
-                )
-                .map_err(|e| {
-                    crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
-                })?;
-
                 let spv = {
-                    profiling::scope!("naga::spv::write_vec");
-                    naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
-                }
-                .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?;
+                    let guard = naga_shader.read();
+                    let Some(ref naga_shader) = *guard else {
+                        return Err(crate::PipelineError::Linkage(
+                            stage_flags,
+                            String::from("shader module Naga IR was already released"),
+                        ));
+                    };
+                    let pipeline_options = naga::back::spv::PipelineOptions {
+                        entry_point: stage.entry_point.to_owned(),
+                        shader_stage: naga_stage,
+                    };
+                    let needs_temp_options = !runtime_checks.bounds_checks
+                        || !runtime_checks.force_loop_bounding
+                        || !runtime_checks.ray_query_initialization_tracking
+                        || !binding_map.is_empty()
+                        || naga_shader.debug_source.is_some()
+                        || !stage.zero_initialize_workgroup_memory
+                        || !runtime_checks.task_shader_dispatch_tracking
+                        || !runtime_checks.mesh_shader_primitive_indices_clamp
+                        || !runtime_checks.int_div_checks;
+
+                    let mut temp_options;
+                    let options = if needs_temp_options {
+                        temp_options = self.naga_options.clone();
+                        if !runtime_checks.bounds_checks {
+                            temp_options.bounds_check_policies = naga::proc::BoundsCheckPolicies {
+                                index: naga::proc::BoundsCheckPolicy::Unchecked,
+                                buffer: naga::proc::BoundsCheckPolicy::Unchecked,
+                                image_load: naga::proc::BoundsCheckPolicy::Unchecked,
+                                binding_array: naga::proc::BoundsCheckPolicy::Unchecked,
+                            };
+                        }
+                        if !runtime_checks.force_loop_bounding {
+                            temp_options.force_loop_bounding = false;
+                        }
+                        if !runtime_checks.ray_query_initialization_tracking {
+                            temp_options.ray_query_initialization_tracking = false;
+                        }
+                        if !binding_map.is_empty() {
+                            temp_options.binding_map = binding_map.clone();
+                        }
+
+                        if let Some(ref debug) = naga_shader.debug_source {
+                            temp_options.debug_info = Some(naga::back::spv::DebugInfo {
+                                source_code: &debug.source_code,
+                                file_name: debug.file_name.as_ref(),
+                                language: naga::back::spv::SourceLanguage::WGSL,
+                            })
+                        }
+                        if !stage.zero_initialize_workgroup_memory {
+                            temp_options.zero_initialize_workgroup_memory =
+                                naga::back::spv::ZeroInitializeWorkgroupMemoryMode::None;
+                        }
+                        if !runtime_checks.task_shader_dispatch_tracking {
+                            temp_options.task_dispatch_limits = None;
+                        }
+                        temp_options.mesh_shader_primitive_indices_clamp =
+                            runtime_checks.mesh_shader_primitive_indices_clamp;
+                        temp_options.emit_int_div_checks = runtime_checks.int_div_checks;
+
+                        &temp_options
+                    } else {
+                        &self.naga_options
+                    };
+
+                    let (module, info) = naga::back::pipeline_constants::process_overrides(
+                        &naga_shader.module,
+                        &naga_shader.info,
+                        Some((naga_stage, stage.entry_point)),
+                        stage.constants,
+                    )
+                    .map_err(|e| {
+                        crate::PipelineError::PipelineConstants(stage_flags, format!("{e}"))
+                    })?;
+
+                    {
+                        profiling::scope!("naga::spv::write_vec");
+                        naga::back::spv::write_vec(&module, &info, options, Some(&pipeline_options))
+                    }
+                    .map_err(|e| crate::PipelineError::Linkage(stage_flags, format!("{e}")))?
+                };
                 self.create_shader_module_impl(&spv, &None)?
             }
         };
@@ -857,6 +930,29 @@ impl super::Device {
 
     pub fn raw_physical_device(&self) -> vk::PhysicalDevice {
         self.shared.physical_device
+    }
+
+    /// Captures weak handles to the Naga IR of any `ShaderModule::Intermediate`
+    /// instances created on the current thread while `f` executes.
+    ///
+    /// Returns `f`'s output together with an optional `Send + Sync` callback that
+    /// frees each still-live captured module's `NagaShader` (`naga::Module` and
+    /// `naga::valid::ModuleInfo`) outside any lock and returns the number of
+    /// modules whose IR was freed. Already-compiled `vk::Pipeline` objects remain
+    /// valid; invoking the callback after the `Device` or pipelines drop is a
+    /// safe no-op.
+    pub fn capture_shader_ir<R>(
+        f: impl FnOnce() -> R,
+    ) -> (R, Option<Box<dyn FnOnce() -> usize + Send + Sync>>) {
+        let guard = ShaderIrCaptureGuard::push();
+        let out = f();
+        let captured = guard.pop();
+        let releaser: Option<Box<dyn FnOnce() -> usize + Send + Sync>> = if captured.is_empty() {
+            None
+        } else {
+            Some(Box::new(move || release_shader_ir(captured)))
+        };
+        (out, releaser)
     }
 
     pub fn raw_queue(&self) -> vk::Queue {
@@ -1961,6 +2057,8 @@ impl crate::Device for super::Device {
                     .contains(super::Workarounds::SEPARATE_ENTRY_POINTS)
                     || !naga_shader.module.overrides.is_empty() =>
             {
+                let naga_shader = Arc::new(RwLock::new(Some(naga_shader)));
+                record_shader_ir(&naga_shader);
                 super::ShaderModule::Intermediate {
                     naga_shader,
                     runtime_checks: desc.runtime_checks,
@@ -3415,5 +3513,84 @@ mod host_buffer_allocation_scheme_tests {
             release_dedicated_host_slot(&counter);
         }
         assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[cfg(test)]
+mod shader_ir_capture_tests {
+    use super::super::{Device, ShaderModule};
+    use super::record_shader_ir;
+    use alloc::sync::Arc;
+    use parking_lot::RwLock;
+
+    #[test]
+    fn capture_shader_ir_releases_recorded_modules_and_skips_dropped() {
+        let ((), none_releaser) = Device::capture_shader_ir(|| ());
+        assert!(none_releaser.is_none());
+
+        let (kept, releaser) = Device::capture_shader_ir(|| {
+            let live = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            let dropped = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            record_shader_ir(&live);
+            record_shader_ir(&dropped);
+            drop(dropped);
+            ShaderModule::Intermediate {
+                naga_shader: live,
+                runtime_checks: wgt::ShaderRuntimeChecks::checked(),
+            }
+        });
+        let releaser = releaser.expect("captured modules must return a releaser");
+        let ShaderModule::Intermediate { ref naga_shader, .. } = kept else {
+            panic!("expected Intermediate shader module");
+        };
+        assert!(
+            naga_shader.read().is_some(),
+            "IR stays live until releaser runs"
+        );
+        assert_eq!(releaser(), 1, "only the still-live module should be freed");
+        assert!(
+            naga_shader.read().is_none(),
+            "IR must be cleared after release"
+        );
+        drop(kept);
+    }
+
+    #[test]
+    fn capture_shader_ir_isolates_nested_scopes_and_unwinds_on_panic() {
+        let ((outer_slot, inner_slot, inner_rel), outer_rel) = Device::capture_shader_ir(|| {
+            let outer_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+            record_shader_ir(&outer_slot);
+            let (inner_slot, inner_rel) = Device::capture_shader_ir(|| {
+                let inner_slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+                record_shader_ir(&inner_slot);
+                inner_slot
+            });
+            (outer_slot, inner_slot, inner_rel)
+        });
+        let inner_rel = inner_rel.expect("inner scope captured inner slot");
+        let outer_rel = outer_rel.expect("outer scope captured outer slot");
+
+        assert_eq!(inner_rel(), 1);
+        assert!(inner_slot.read().is_none());
+        assert!(
+            outer_slot.read().is_some(),
+            "inner release must not clear outer scope"
+        );
+        assert_eq!(outer_rel(), 1);
+        assert!(outer_slot.read().is_none());
+
+        let panicked = std::panic::catch_unwind(|| {
+            let outcome = Device::capture_shader_ir(|| -> () {
+                let slot = Arc::new(RwLock::new(Some(crate::NagaShader::default())));
+                record_shader_ir(&slot);
+                panic!("simulated shader capture panic");
+            });
+            drop(outcome);
+        });
+        assert!(panicked.is_err());
+
+        // Thread-local stack must have unwound cleanly so subsequent captures remain isolated.
+        let ((), after_panic) = Device::capture_shader_ir(|| ());
+        assert!(after_panic.is_none());
     }
 }
