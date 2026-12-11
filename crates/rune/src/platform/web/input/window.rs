@@ -35,6 +35,10 @@ impl Running {
                 }
             }
             WindowEvent::MouseInput { button, state, .. } if !self.app.rt().touching() => {
+                let _drained = self.drain_native_view_focus();
+                if *state == ElementState::Pressed && self.native_views.has_hosted_first_responder() {
+                    self.native_views.schedule_reclaim_on_rune_press();
+                }
                 immediate = true;
                 let mapped_button = crate::window::pointer_button(*button);
                 // Off the pointer map's plane, or with no pointer, only a release is handled.
@@ -159,6 +163,7 @@ impl Running {
             self.commit_requests(window);
             let focus = web_math::focus_policy::should_activate_web_for_policy(activate, self.app.rt(), self.input.preserve_host_focus);
             self.sync_input(focus);
+            self.sync_native_views();
             let rt = self.app.rt();
             if !rt.pointer_locked() {
                 self.cursor.apply(window, rt.cursor(), rt.pointer().is_some());

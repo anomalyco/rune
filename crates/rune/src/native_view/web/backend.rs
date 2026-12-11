@@ -1,0 +1,162 @@
+//! Per-slot browser (`wasm32`) DOM host owning an outer clip `<div>` and an inner app-facing
+//! container `<div>` exposed via [`NativeView::html_element`](super::super::NativeView::html_element)
+//! and [`HasWindowHandle`](winit::raw_window_handle::HasWindowHandle) (`WebWindowHandle`).
+
+#![allow(unsafe_code)]
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use wasm_bindgen::JsCast;
+use winit::raw_window_handle::{HandleError, RawWindowHandle, WebWindowHandle, WindowHandle};
+
+use super::super::NativeViewId;
+
+static NEXT_WEB_HANDLE_ID: AtomicU32 = AtomicU32::new(1);
+
+fn next_raw_handle_id() -> u32 {
+    loop {
+        let id = NEXT_WEB_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn create_dom_pair(id: NativeViewId, raw_handle_id: u32) -> Option<(web_sys::HtmlElement, web_sys::HtmlElement)> {
+    let doc = web_sys::window()?.document()?;
+    let clip_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
+    clip_el.set_attribute("data-rune-native-view-id", &id.get().to_string()).ok()?;
+    clip_el.style().set_css_text(
+        "position:absolute;display:none;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:none;",
+    );
+
+    let container_el: web_sys::HtmlElement = doc.create_element("div").ok()?.dyn_into().ok()?;
+    container_el.set_attribute("data-rune-native-view-container", "").ok()?;
+    container_el.set_attribute("data-raw-handle", &raw_handle_id.to_string()).ok()?;
+    container_el.style().set_css_text(
+        "position:absolute;left:0;top:0;width:0;height:0;overflow:hidden;box-sizing:border-box;margin:0;padding:0;border:0;pointer-events:auto;",
+    );
+    clip_el.append_child(&container_el).ok()?;
+    Some((clip_el, container_el))
+}
+
+/// Per-slot browser DOM RAII wrapper owning `(clip_el, container_el)` on the main thread.
+///
+/// While unmounted or behind a modal, `clip_el` stays attached to its canvas's
+/// `[data-rune-native-views]` layer with `display: none` so embedded `<iframe>` state and
+/// [`NativeView::in_window`](super::super::NativeView::in_window) survive across conditional
+/// unmounts. Dropping the last clone removes `clip_el` from the DOM cleanly.
+pub(crate) struct Backend {
+    raw_handle_id: u32,
+    clip_el: Option<web_sys::HtmlElement>,
+    container_el: Option<web_sys::HtmlElement>,
+    attached_host: Cell<u64>,
+}
+
+impl Backend {
+    pub(crate) fn new(id: NativeViewId) -> Self {
+        let raw_handle_id = next_raw_handle_id();
+        let (clip_el, container_el) = match create_dom_pair(id, raw_handle_id) {
+            Some((clip, container)) => (Some(clip), Some(container)),
+            None => (None, None),
+        };
+        Self {
+            raw_handle_id,
+            clip_el,
+            container_el,
+            attached_host: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_backed(&self) -> bool {
+        self.clip_el.is_some() && self.container_el.is_some()
+    }
+
+    #[inline]
+    pub(crate) fn in_window(&self) -> bool {
+        self.attached_host.get() != 0
+            && self.clip_el.as_ref().is_some_and(|el| el.parent_element().is_some())
+    }
+
+    #[inline]
+    pub(crate) fn has_subviews(&self) -> bool {
+        self.container_el.as_ref().is_some_and(|el| el.child_element_count() > 0)
+    }
+
+    pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawWindowHandle::Web(WebWindowHandle::new(self.raw_handle_id));
+        // SAFETY: `self` owns the live `container_el` DOM element carrying
+        // `data-raw-handle="<raw_handle_id>"` for at least the lifetime of `&self`.
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    /// Returns a cloned handle to the inner host container `<div>`, if backed.
+    #[inline]
+    pub(crate) fn html_element(&self) -> Option<web_sys::HtmlElement> {
+        self.container_el.clone()
+    }
+
+    /// Appends `element` as a direct child of the inner host container `<div>`.
+    pub(crate) fn attach_element(&self, element: &web_sys::Element) -> bool {
+        let Some(container) = self.container_el.as_ref() else {
+            return false;
+        };
+        container.append_child(element).is_ok()
+    }
+
+    /// Detaches `element` if it is currently a direct child of this slot's inner host container.
+    pub(crate) fn detach_element(&self, element: &web_sys::Element) -> bool {
+        let Some(container) = self.container_el.as_ref() else {
+            return false;
+        };
+        let Some(parent) = element.parent_element() else {
+            return false;
+        };
+        let container_el: &web_sys::Element = container.as_ref();
+        if parent != *container_el {
+            return false;
+        }
+        container.remove_child(element).is_ok()
+    }
+
+    #[inline]
+    pub(super) fn dom_pair(&self) -> Option<(&web_sys::HtmlElement, &web_sys::HtmlElement)> {
+        self.clip_el.as_ref().zip(self.container_el.as_ref())
+    }
+
+    #[inline]
+    pub(super) fn is_attached_to(&self, host_id: u64) -> bool {
+        self.attached_host.get() == host_id
+            && self.clip_el.as_ref().is_some_and(|el| el.parent_element().is_some())
+    }
+
+    #[inline]
+    pub(super) fn set_attached_host(&self, host_id: u64) {
+        self.attached_host.set(host_id);
+    }
+
+    pub(super) fn detach_from_host(&self, host_id: u64) {
+        if self.attached_host.get() != host_id {
+            return;
+        }
+        if let Some(clip) = self.clip_el.as_ref() {
+            clip.remove();
+        }
+        self.attached_host.set(0);
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if let Some(clip) = self.clip_el.take() {
+            clip.remove();
+        }
+        self.container_el = None;
+        self.attached_host.set(0);
+    }
+}

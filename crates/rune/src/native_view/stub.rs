@@ -1,5 +1,5 @@
 //! Cross-platform unbacked `NativeView` stub for targets without native view hosting yet
-//! (Linux, Android, web). Allows application code to hold, clone, lay out, and test
+//! (Linux, Android). Allows application code to hold, clone, lay out, and test
 //! `NativeView` without `#[cfg]` clutter.
 
 use winit::raw_window_handle::{HandleError, WindowHandle};

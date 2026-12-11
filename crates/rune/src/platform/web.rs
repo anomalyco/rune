@@ -405,6 +405,7 @@ struct Running {
     shortcuts: crate::shortcuts::Guard,
     input: input::Bridge,
     web_images: web_images::WebImagesSync,
+    native_views: crate::native_view::web::NativeViews,
     clipboard: crate::clipboard::Client,
     frame_capture: crate::frame::capture::CaptureClient,
     in_canvas: windows::WebWindows,
@@ -439,6 +440,7 @@ impl Running {
     /// then destroys the GPU device, which the WebGPU backend doesn't destroy on drop.
     fn close(mut self) {
         self.flush_on_quit();
+        self.native_views.detach_all();
         self.shutdown_retained_present();
         self.in_canvas.shutdown();
         self.shared.set_visible(false);
@@ -760,6 +762,9 @@ impl Browser {
         input::configure_runtime_policies(app.rt_mut());
         let input = input::Bridge::new(&window.canvas().unwrap(), Rc::downgrade(&self.running), window.clone(),
             input::Mode { embedded: self.embedded, fit_height, document, test_id_attr: app.rt().test_id_attribute(), automation: app.rt().host.web_automation, click_through_empty: self.click_through_empty, preserve_host_focus: self.preserve_host_focus });
+        let native_views = crate::native_view::web::NativeViews::new(input.handle.clone());
+        let nv_proxy = self.proxy.clone();
+        native_views.set_wake(Rc::new(move || { nv_proxy.send_event(Wake::App).ok(); }));
         if keep_awake { input::sync_keep_awake(&input.handle, true); }
         let lifecycle = lifecycle::Guard::install(confirm_leave, Rc::downgrade(&self.running));
         #[cfg(debug_assertions)]
@@ -779,7 +784,7 @@ impl Browser {
             initial_in_canvas,
             initial_overlays,
         );
-        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), clipboard, frame_capture, in_canvas,
+        *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
             clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
