@@ -59,7 +59,7 @@ impl Renderer<'_> {
                 trailing_end: top_level,
                 trailing_row: top_level,
                 in_item: false,
-                open_tail: self.streaming || self.reveal_lines.is_some(),
+                open_tail: self.streaming || self.reveal_lines.is_some() || self.settled_greedy_tail,
                 allow_memo: true,
                 idx: 0,
                 prev_mb: 0.0,
@@ -80,7 +80,7 @@ impl Renderer<'_> {
         let frame = RenderFrame::Blocks {
             blocks: &blocks[range.clone()], pre: Some(&pre[range.clone()]), maps: map_slice,
             names: Vec::new(), base_idx: range.start, top_level: true, trailing_end: is_final,
-            trailing_row: false, in_item: false, open_tail: is_final && (self.streaming || self.reveal_lines.is_some()),
+            trailing_row: false, in_item: false, open_tail: is_final && (self.streaming || self.reveal_lines.is_some() || self.settled_greedy_tail),
             allow_memo, idx: 0, prev_mb: cursor.prev_mb, after_heading: cursor.after_heading,
             last_dir: cursor.last_dir, col: col().w_full(), pending: None,
         };
@@ -166,8 +166,11 @@ impl Renderer<'_> {
         }
     }
 
-    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool) -> El {
+    fn leaf_block(&self, b: &Block, pre: Option<&memo::PreBlock>, map: &BlockMap, top_level: bool, open_tail: bool, block_key: &str) -> El {
         let s = &self.s;
+        if open_tail && (self.streaming || self.settled_greedy_tail) && !matches!(b, Block::Para(_)) {
+            super::inline::clear_streamed_greedy_doc(self.doc_id);
+        }
         // The width a code block or equation actually gets: the text width, less the prose
         // measure where a block is capped by it (top-level under `prose_center`, or inside a
         // top-level quote or list, which `prose_width` always caps).
@@ -188,7 +191,7 @@ impl Renderer<'_> {
             _ => None,
         };
         match b {
-            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, inl_map)),
+            Block::Para(inl) => self.para(InlineBlockKind::Paragraph, inl, inl_map, s.body, self.flow.get().ink.unwrap_or(s.text), self.para_justify(open_tail, block_key, inl_map, &inl.text)),
             Block::Heading(l, inl) => self
                 .para(
                     InlineBlockKind::Heading(*l),

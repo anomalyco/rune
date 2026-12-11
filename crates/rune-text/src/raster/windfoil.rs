@@ -341,11 +341,10 @@ impl TextSystem {
     /// The coverage function the shader integrates for this mode's glyphs (`outline.wgsl`).
     fn coverage_fn(&self) -> u32 {
         let cov = self.smoothing.look().map_or(0, |l| l.coverage as u32);
-        // `outline.wgsl`'s `outline_rgb` (mode 2) hardcodes RGB offsets (-1/3, 0, +1/3); on BGR
-        // displays draw grayscale box coverage while scaling so moving text never flashes inverted
-        // fringes, then land on BGR-swapped atlas masks at rest.
+        // `outline.wgsl`'s `outline_rgb` supports RGB (mode 2: -1/3, 0, +1/3) and BGR
+        // (mode 4: +1/3, 0, -1/3), keeping moving outline glyphs matched with BGR atlas masks.
         if cov == coretext_match::Coverage::Rgb as u32 && self.subpixel_order().is_bgr() {
-            coretext_match::Coverage::Box as u32
+            coretext_match::Coverage::Bgr as u32
         } else {
             cov
         }

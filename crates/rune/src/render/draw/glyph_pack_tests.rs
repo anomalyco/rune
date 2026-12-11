@@ -291,11 +291,27 @@ fn lcd_subpixel_glyphs_are_rejected_under_subpixel_lcd_bucket() {
         },
     );
 
-    // Windfoil outline RGB glyph (`OUTLINE_MODE_RGB`) also lands in `subpixel_lcd`.
+    // Windfoil outline RGB (`OUTLINE_MODE_RGB`) and BGR (`OUTLINE_MODE_BGR`) glyphs both classify
+    // as LCD glyphs and land in `subpixel_lcd`.
     let rgb_outline = [outline_glyph(0.0, shader_consts::OUTLINE_MODE_RGB as f32)];
     let stats_rgb = emit_and_record(&rgb_outline, Some(pinned_dx12()), true, true, 0);
     assert_eq!(
         stats_rgb.reject_reasons.subpixel_lcd,
+        GlyphPackReasonBucket {
+            draws: 1,
+            glyphs: 1
+        }
+    );
+    let bgr = shader_consts::OUTLINE_MODE_BGR as f32;
+    assert!(!outline_glyph(0.0, bgr - 0.51).is_lcd_glyph());
+    assert!(outline_glyph(0.0, bgr - 0.5).is_lcd_glyph());
+    assert!(outline_glyph(0.0, bgr).is_lcd_glyph());
+    assert!(outline_glyph(0.0, bgr + 0.49).is_lcd_glyph());
+    assert!(!outline_glyph(0.0, bgr + 0.5).is_lcd_glyph());
+    let bgr_outline = [outline_glyph(0.0, bgr)];
+    let stats_bgr = emit_and_record(&bgr_outline, Some(pinned_dx12()), true, true, 0);
+    assert_eq!(
+        stats_bgr.reject_reasons.subpixel_lcd,
         GlyphPackReasonBucket {
             draws: 1,
             glyphs: 1

@@ -140,8 +140,8 @@ impl Renderer<'_> {
         let body = self.with_reveal(body).copy_breaks(2, 2);
         // `.highlights`' `border: 0.5px` takes its device pixel each side, inside which the padding sits.
         // Code reads left to right in any document, as `markdown.css` isolates it.
-        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
-        let frame = if self.has_streaming_motion() { frame.clip_rounded(s.code_block_radius).growth_card(0.0, 36.0) } else { frame };
+        let frame = col().role("code").dir(rune::Direction::Ltr).w_full().radius(s.code_block_radius).clip_rounded(s.code_block_radius).fill(fill).border(0.5, border).border_layout();
+        let frame = if self.has_streaming_motion() { frame.growth_card(0.0, 36.0) } else { frame };
         if self.scroll_wide {
             // Keep `frame -> scroll -> pad -> body` in both states so toggling wrap keeps `body`'s
             // `NodeId` (preventing word-reveal replay and selection loss), while leaving the

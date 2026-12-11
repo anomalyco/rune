@@ -251,9 +251,12 @@ pub(crate) struct Look {
 pub(crate) enum Coverage {
     Box = 0,
     Slug = 1,
-    /// The box over each subpixel: three coverages a pixel. A mask's fill takes 3, one subpixel
-    /// a texel.
+    /// The box over each subpixel in RGB order: three coverages a pixel. A mask's fill takes 3,
+    /// one subpixel a texel.
     Rgb = 2,
+    /// The box over each subpixel in BGR order: three coverages a pixel with flipped horizontal
+    /// subpixel offsets (`+1/3, 0, -1/3`).
+    Bgr = 4,
 }
 
 /// What moves an outline onto the pixel grid before its coverage.

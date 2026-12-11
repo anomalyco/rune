@@ -305,8 +305,8 @@ impl Painter<'_, '_> {
     }
 
     /// A glyph drawn from its outline (text whose scale moves): outline.wgsl's `outline_glyph`,
-    /// Windfoil's box (coverage 0), or one box about each subpixel (2), blended by channel
-    /// over the window where the frame's text is subpixel.
+    /// Windfoil's box (coverage 0), or one box about each subpixel in RGB (2) or BGR (4) order,
+    /// blended by channel over the window where the frame's text is subpixel.
     fn outline(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
         let Some(store) = self.scene.outlines else { return };
         let z = i.radii[3];
@@ -314,7 +314,8 @@ impl Painter<'_, '_> {
         let hw = 0.5 / z;
         let across = if mode == shader_consts::OUTLINE_MODE_SUBPIXEL_MASK { shader_consts::OUTLINE_SUBPIXEL_STRIDE } else { 1.0 };
         let e = i.params[3];
-        let rgb = mode == shader_consts::OUTLINE_MODE_RGB && self.scene.lcd && self.depth == 0;
+        let bgr = mode == shader_consts::OUTLINE_MODE_BGR;
+        let subpixel = (mode == shader_consts::OUTLINE_MODE_RGB || bgr) && self.scene.lcd && self.depth == 0;
         let cover = |local: [f32; 2]| crate::text::outline::coverage(store, rec, hint, local, i.radii[2], radius, hw);
         let segs = self.segments(r, None, clip);
         for (y, seg) in row_segments(&segs, r[1]..r[3]) {
@@ -324,8 +325,9 @@ impl Painter<'_, '_> {
                 let px = x as f32 + 0.5;
                 let local = [(px - i.radii[0]) / across / z, (i.radii[1] - py) / z];
                 let a = if px >= whole.0 && px <= whole.1 { 1.0 } else { clip.alpha([px, py]) };
-                if rgb {
-                    let third = 2.0 * hw / shader_consts::OUTLINE_SUBPIXEL_STRIDE;
+                if subpixel {
+                    let dir = if bgr { -1.0 } else { 1.0 };
+                    let third = dir * 2.0 * hw / shader_consts::OUTLINE_SUBPIXEL_STRIDE;
                     let c3 = [cover([local[0] - third, local[1]]), cover(local), cover([local[0] + third, local[1]])];
                     let mean = ((c3[0] + c3[1] + c3[2]) / shader_consts::OUTLINE_SUBPIXEL_STRIDE).powf(e);
                     if mean < LCD_MEAN_EPSILON { continue; }
@@ -407,5 +409,112 @@ mod tests {
         pow.trim_rest();
         assert!(pow.len() <= POW_REST_CAP);
         assert!(pow.spare_lcd.is_none());
+    }
+
+    #[test]
+    fn cpu_boot_outline_bgr_matches_swapped_rgb_and_bgr_atlas() {
+        use super::super::super::{CpuPainter, Scene, Target};
+        use crate::TextStyle;
+        use crate::pixels::ImageAtlas;
+        use crate::render::{KIND_GLYPH, NO_CLIP};
+        use crate::text::{FontSmoothing, SubpixelOrder, TextSystem, note_dual_source, outline};
+
+        note_dual_source(true);
+        let mut text = TextSystem::default();
+        text.set_respect_user_font_smoothing(false);
+        text.atlas.outlines.set_support(outline::Support::Drawn);
+        text.set_font_smoothing(FontSmoothing::WindfoilRgb);
+        text.set_emit(outline::Emit::Outline);
+
+        let style = TextStyle::new(16.0, 400.0);
+        let mut rgb_quads = Vec::new();
+        text.glyphs("Hemp", style, 1.0, [4.0, 22.0], &mut rgb_quads);
+        assert!(!rgb_quads.is_empty());
+
+        assert!(text.set_subpixel_order(SubpixelOrder::Bgr));
+        let mut bgr_quads = Vec::new();
+        text.glyphs("Hemp", style, 1.0, [4.0, 22.0], &mut bgr_quads);
+        assert_eq!(bgr_quads.len(), rgb_quads.len());
+
+        text.set_emit(outline::Emit::Atlas);
+        let mut atlas_quads = Vec::new();
+        text.glyphs("Hemp", style, 1.0, [4.0, 22.0], &mut atlas_quads);
+        assert_eq!(atlas_quads.len(), bgr_quads.len());
+
+        let to_outline_insts = |quads: &[crate::text::GlyphQuad]| -> Vec<Instance> {
+            quads
+                .iter()
+                .map(|q| {
+                    let o = q.outline.expect("outline quad");
+                    Instance {
+                        rect: q.rect,
+                        radii: [o.pen[0], o.pen[1], o.scale, o.zoom],
+                        fill: [1.0, 1.0, 1.0, 1.0],
+                        border: [o.record as f32, o.hint as f32, o.radius, o.coverage as f32],
+                        params: [0.0, KIND_GLYPH, 0.0, 1.0],
+                        uv: [0.0; 4],
+                        clip: NO_CLIP,
+                        fade: [0; 4],
+                    }
+                })
+                .collect()
+        };
+        let to_atlas_insts = |quads: &[crate::text::GlyphQuad]| -> Vec<Instance> {
+            quads
+                .iter()
+                .map(|q| {
+                    let uv = q.atlas_uv();
+                    Instance {
+                        rect: q.rect,
+                        radii: [q.lcd as u8 as f32, 0.0, 0.0, 0.0],
+                        fill: [1.0, 1.0, 1.0, 1.0],
+                        border: [0.0; 4],
+                        params: [0.0, KIND_GLYPH, q.atlas_page() as f32, 1.0],
+                        uv: [uv[0], uv[1], 0.0, 0.0],
+                        clip: NO_CLIP,
+                        fade: [0; 4],
+                    }
+                })
+                .collect()
+        };
+
+        let size = (96u32, 36u32);
+        let clear = [0.0, 0.0, 0.0, 1.0];
+        let images = ImageAtlas::default();
+        let render = |insts: &[Instance]| -> Vec<u8> {
+            let mut painter = CpuPainter::new(1);
+            let mut buf = vec![0u8; (size.0 * size.1 * 4) as usize];
+            let scene = Scene::new(insts, &text.atlas, &images, size, clear);
+            painter.paint(&scene, &mut Target::new(&mut buf, size.0, size.1)).expect("cpu_boot paint");
+            buf
+        };
+
+        let rgb_px = render(&to_outline_insts(&rgb_quads));
+        let bgr_px = render(&to_outline_insts(&bgr_quads));
+        let atlas_px = render(&to_atlas_insts(&atlas_quads));
+
+        let mut saw_asymmetric = false;
+        for ((r, b), a) in rgb_px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(bgr_px.as_chunks::<4>().0)
+            .zip(atlas_px.as_chunks::<4>().0)
+        {
+            // Target buffer is BGRA: [0]=B, [1]=G, [2]=R, [3]=A.
+            assert_eq!(b[2], r[0], "BGR outline R must equal RGB outline B");
+            assert_eq!(b[1], r[1], "BGR outline G must equal RGB outline G");
+            assert_eq!(b[0], r[2], "BGR outline B must equal RGB outline R");
+            for ch in 0..3 {
+                assert!(
+                    b[ch].abs_diff(a[ch]) <= 1,
+                    "BGR outline {b:?} must match resting BGR atlas {a:?} within 8-bit quantization",
+                );
+            }
+            if b[0].abs_diff(b[2]) >= 16 {
+                saw_asymmetric = true;
+            }
+        }
+        assert!(saw_asymmetric, "expected asymmetric LCD subpixel edges in rendered BGR outline");
     }
 }

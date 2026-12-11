@@ -647,6 +647,21 @@ impl Hasher for PairHasher {
     }
 }
 
+/// Returns `(scope_hash, virtual_row)` for the active non-verifying memo build scope,
+/// matching the exact scope identity used by [`cached`]. Returns `None` outside a view build
+/// or during a debug stale-memo verification probe.
+#[inline]
+#[doc(hidden)]
+pub fn build_scope() -> Option<(u64, u64)> {
+    SCOPES.with_borrow(|scopes| {
+        let s = scopes.last().filter(|s| !s.verifying)?;
+        Some((
+            current_scope_hash(&s.path, s.retained_region),
+            s.virtual_row,
+        ))
+    })
+}
+
 #[doc(hidden)]
 pub fn digest(input: &(impl Hash + ?Sized)) -> (u64, u64) {
     let mut h = PairHasher::new();
