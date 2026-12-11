@@ -691,7 +691,9 @@ fn quiet_repaint_shifting_splice_declines_with_kept_dot_cycles_without_underflow
             (180.0, 80.0),
             Env::new(true, 1.0),
         );
-        rt.set_system_reduced_motion(false);
+        // Reduced motion keeps the GPU dot non-waking (`had_painted_loop == false`) while still
+        // recording `KeptDotKind::Gpu`, isolating `!keep.dot_cycles.is_empty()` for both backends.
+        rt.set_system_reduced_motion(!native_ca);
         rt.core_mut().paint.set_native_dot_cycles(native_ca);
         rt.core_mut().set_paint_keep_force_copy(true);
         rt.frame(0.0);
