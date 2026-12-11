@@ -383,7 +383,7 @@ pub struct PickerButtonState<'a> {
 pub(crate) fn decorate_segment(
     mut seg: El,
     key: String,
-    label: &'static str,
+    label: &str,
     a11y_value: String,
     range: Option<(f64, f64, f64, f64)>,
     invalid: bool,
@@ -393,11 +393,13 @@ pub(crate) fn decorate_segment(
     seg = seg
         .key(key)
         .role("spinbutton")
-        .label(label)
         .a11y_value(a11y_value)
         .invalid(invalid)
         .read_only(read_only)
         .disabled(disabled);
+    if seg.label_ref().is_none_or(|l| l.trim().is_empty()) {
+        seg = seg.label(label);
+    }
     if let Some((val, min, max, step)) = range {
         seg = seg.range_value(val, min, max).range_step(step);
     }
@@ -411,6 +413,7 @@ pub(crate) fn decorate_segment(
 pub(crate) fn decorate_picker_button(
     mut btn: El,
     key: String,
+    label: &str,
     open: bool,
     controls: Option<String>,
     disabled: bool,
@@ -418,10 +421,12 @@ pub(crate) fn decorate_picker_button(
     btn = btn
         .key(key)
         .role("button")
-        .label("Choose date")
         .has_popup(HasPopup::Dialog)
         .expanded(open)
         .disabled(disabled);
+    if btn.label_ref().is_none_or(|l| l.trim().is_empty()) {
+        btn = btn.label(label);
+    }
     if let Some(ctrl) = controls.filter(|s| !s.is_empty()) {
         btn = btn.controls(ctrl);
     }

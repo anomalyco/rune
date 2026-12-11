@@ -118,6 +118,7 @@ pub use controls::date_picker::CalendarDay;
 pub use controls::date_picker::CalendarMonth;
 pub use controls::date_picker::DateField;
 pub use controls::date_picker::DateFieldState;
+pub use controls::date_picker::DateLabels;
 pub use controls::date_picker::DatePicker;
 pub use controls::date_picker::DatePickerEffect;
 pub use controls::date_picker::DatePickerEvent;

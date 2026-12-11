@@ -1,5 +1,6 @@
 //! State container and segment-editing operations for [`TimeField`](super::TimeField).
 
+use super::labels::DateLabels;
 use super::machine::{
     Change, FormattedSegment, SegmentEditEvent, SegmentEditPhase, TimeSegment, TimeSpec,
     apply_no_effect, next_field_id, step_segment,
@@ -341,6 +342,7 @@ impl TimeFieldState {
         seg: TimeSegment,
         cycle: HourCycle,
         typing: Option<(u32, u8)>,
+        labels: Option<&DateLabels>,
     ) -> FormattedSegment {
         let typed = typing.map(|(buf, _)| buf);
         match seg {
@@ -355,17 +357,31 @@ impl TimeFieldState {
                     }
                 });
                 let (lo, hi) = hour_bounds(cycle);
-                numeric_segment(typed.or(shown.map(u32::from)), f64::from(lo), f64::from(hi))
+                numeric_segment(typed.or(shown.map(u32::from)), f64::from(lo), f64::from(hi), labels)
             }
-            TimeSegment::Minute => numeric_segment(typed.or(self.minute.map(u32::from)), 0.0, 59.0),
-            TimeSegment::Second => numeric_segment(typed.or(self.second.map(u32::from)), 0.0, 59.0),
+            TimeSegment::Minute => {
+                numeric_segment(typed.or(self.minute.map(u32::from)), 0.0, 59.0, labels)
+            }
+            TimeSegment::Second => {
+                numeric_segment(typed.or(self.second.map(u32::from)), 0.0, 59.0, labels)
+            }
             TimeSegment::Period => {
-                let text = self.pm.map(|pm| if pm { "PM" } else { "AM" });
+                let period = self.pm.map(|pm| {
+                    if pm {
+                        labels.map_or("PM", DateLabels::pm_label)
+                    } else {
+                        labels.map_or("AM", DateLabels::am_label)
+                    }
+                });
                 FormattedSegment {
-                    display: text.unwrap_or("--").to_owned(),
-                    placeholder: text.is_none(),
+                    display: period
+                        .unwrap_or_else(|| labels.map_or("--", DateLabels::time_placeholder_text))
+                        .to_owned(),
+                    placeholder: period.is_none(),
                     range: None,
-                    a11y_value: text.unwrap_or("empty").to_owned(),
+                    a11y_value: period
+                        .unwrap_or_else(|| labels.map_or("empty", DateLabels::empty_value))
+                        .to_owned(),
                 }
             }
         }
@@ -428,7 +444,12 @@ const fn hour_bounds(cycle: HourCycle) -> (u32, u32) {
 }
 
 /// Formats a two-digit numeric segment (`shown`), or a `--` placeholder when empty.
-fn numeric_segment(shown: Option<u32>, min: f64, max: f64) -> FormattedSegment {
+fn numeric_segment(
+    shown: Option<u32>,
+    min: f64,
+    max: f64,
+    labels: Option<&DateLabels>,
+) -> FormattedSegment {
     match shown {
         Some(n) => {
             let disp = format!("{n:02}");
@@ -440,10 +461,10 @@ fn numeric_segment(shown: Option<u32>, min: f64, max: f64) -> FormattedSegment {
             }
         }
         None => FormattedSegment {
-            display: "--".to_owned(),
+            display: labels.map_or("--", DateLabels::time_placeholder_text).to_owned(),
             placeholder: true,
             range: Some((min, min, max, 1.0)),
-            a11y_value: "empty".to_owned(),
+            a11y_value: labels.map_or("empty", DateLabels::empty_value).to_owned(),
         },
     }
 }

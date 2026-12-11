@@ -192,6 +192,7 @@ impl TimeField {
                 seg,
                 spec.cycle,
                 self.common.state.phase.typing_for(seg),
+                self.common.labels.as_ref(),
             );
             let seg_el = self.common.build_segment(
                 wire.as_ref(),

@@ -13,6 +13,7 @@ use super::calendar::{
     CalendarDay, CalendarMonth, DateConstraints, DisabledDateFn, MonthGrid, day_key,
 };
 use super::keys::picker_key_event;
+use super::labels::DateLabels;
 use super::picker_state::{DatePickerEffect, DatePickerEvent, DatePickerState};
 use super::value::{DateValue, Weekday};
 use crate::{Dismiss, Lens, Notify, OptionalLens, Placement, Popover, nonblank, pin_opt_lens};
@@ -247,6 +248,7 @@ impl DatePickerPopover {
 pub(crate) struct DatePickerEmbed {
     pub key: String,
     pub label: Option<String>,
+    pub labels: Option<DateLabels>,
     pub today: Option<DateValue>,
     pub min: Option<DateValue>,
     pub max: Option<DateValue>,
@@ -263,6 +265,7 @@ pub struct DatePicker {
     state: DatePickerState,
     key: Option<String>,
     label: Option<String>,
+    labels: Option<DateLabels>,
     today: Option<DateValue>,
     min: Option<DateValue>,
     max: Option<DateValue>,
@@ -291,6 +294,7 @@ impl DatePicker {
             state: state.clone(),
             key: None,
             label: None,
+            labels: None,
             today: None,
             min: None,
             max: None,
@@ -317,6 +321,7 @@ impl DatePicker {
         let mut p = DatePicker::new(state);
         p.key = Some(embed.key);
         p.label = embed.label.and_then(nonblank);
+        p.labels = embed.labels;
         p.today = embed.today;
         p.min = embed.min;
         p.max = embed.max;
@@ -339,6 +344,18 @@ impl DatePicker {
     pub fn label(mut self, label: impl Into<String>) -> Self {
         self.label = nonblank(label);
         self
+    }
+
+    /// Supplies localized display names and accessible labels for months, weekdays, navigation
+    /// buttons, day cells, and the default calendar grid name.
+    pub fn labels(mut self, labels: DateLabels) -> Self {
+        self.labels = Some(labels);
+        self
+    }
+
+    /// Reference to the configured [`DateLabels`], if any.
+    pub fn labels_ref(&self) -> Option<&DateLabels> {
+        self.labels.as_ref()
     }
 
     /// Highlights `date` as today (`aria-current="date"`).
@@ -496,8 +513,12 @@ impl DatePicker {
             })
             .flatten();
 
+        let labels = self.labels.as_ref();
+        let heading_title = labels.map_or_else(|| month.title(), |l| l.month_title(month));
+
         let make_nav = |action: CalendarNavAction, enabled: bool| {
             let active = enabled && !disabled;
+            let nav_label = labels.map_or(action.label(), |l| l.nav_label(action));
             let info = CalendarNavState {
                 action,
                 label: action.label(),
@@ -512,8 +533,10 @@ impl DatePicker {
             let mut btn = visual
                 .key([prefix.as_str(), "-", action.key_suffix()].concat())
                 .role("button")
-                .label(action.label())
                 .disabled(!active);
+            if btn.label_ref().is_none_or(|l| l.trim().is_empty()) {
+                btn = btn.label(nav_label);
+            }
             if active {
                 btn = btn.focusable(true).hit();
                 if let Some(w) = &wire {
@@ -525,7 +548,7 @@ impl DatePicker {
 
         let heading_visual = match &self.render_heading {
             Some(f) => f(month),
-            None => row().child(text(month.title()).unselectable()),
+            None => row().child(text(heading_title.clone()).unselectable()),
         };
         let heading = heading_visual
             .key([prefix.as_str(), "-heading"].concat())
@@ -541,8 +564,10 @@ impl DatePicker {
             .child(make_nav(CalendarNavAction::NextMonth, constraints.can_go_next_month(month)))
             .child(make_nav(CalendarNavAction::NextYear, constraints.can_go_next_year(month)));
 
-        let grid_label =
-            self.label.unwrap_or_else(|| ["Calendar, ", month.title().as_str()].concat());
+        let has_explicit_label = self.label.is_some();
+        let grid_label = self.label.unwrap_or_else(|| {
+            labels.map_or_else(|| ["Calendar, ", heading_title.as_str()].concat(), |l| l.grid_label(month))
+        });
         let mut weekday_row = self
             .weekdays_row
             .unwrap_or_else(row)
@@ -552,18 +577,21 @@ impl DatePicker {
         for (col_idx, wd) in grid.weekdays.into_iter().enumerate() {
             let info =
                 CalendarWeekdayState { weekday: wd, col_index: col_idx, aria_col_index: col_idx + 1 };
+            let wd_short = labels.map_or(wd.short_name(), |l| l.weekday_short(wd));
+            let wd_full = labels.map_or(wd.full_name(), |l| l.weekday_full(wd));
             let visual = match &self.render_weekday {
                 Some(f) => f(info),
-                None => row().child(text(wd.short_name()).unselectable().a11y_hidden()),
+                None => row().child(text(wd_short.to_owned()).unselectable().a11y_hidden()),
             };
-            weekday_row = weekday_row.child(
-                visual
-                    .key(format!("{prefix}-wd-{col_idx}"))
-                    .role("columnheader")
-                    .label(wd.full_name())
-                    .row_index(1)
-                    .column_index(col_idx + 1),
-            );
+            let mut col_hdr = visual
+                .key(format!("{prefix}-wd-{col_idx}"))
+                .role("columnheader")
+                .row_index(1)
+                .column_index(col_idx + 1);
+            if col_hdr.label_ref().is_none_or(|l| l.trim().is_empty()) {
+                col_hdr = col_hdr.label(wd_full);
+            }
+            weekday_row = weekday_row.child(col_hdr);
         }
 
         let mut grid_col = self
@@ -571,10 +599,12 @@ impl DatePicker {
             .unwrap_or_else(col)
             .key([prefix.as_str(), "-grid"].concat())
             .role("grid")
-            .label(grid_label)
             .row_count(7)
             .column_count(7)
             .child(weekday_row);
+        if has_explicit_label || grid_col.label_ref().is_none_or(|l| l.trim().is_empty()) {
+            grid_col = grid_col.label(grid_label);
+        }
 
         for (week_idx, week) in grid.weeks.into_iter().enumerate() {
             let a11y_row = week_idx + 2;
@@ -617,10 +647,13 @@ impl DatePicker {
                 let mut cell_el = visual
                     .key(day_key(&prefix, day.date))
                     .role("gridcell")
-                    .label(day.date.full_label())
                     .row_index(a11y_row)
                     .column_index(col_idx + 1)
                     .focus_selected(is_selected);
+                if cell_el.label_ref().is_none_or(|l| l.trim().is_empty()) {
+                    let day_label = labels.map_or_else(|| day.date.full_label(), |l| l.day_label(day.date));
+                    cell_el = cell_el.label(day_label);
+                }
                 if is_today {
                     cell_el = cell_el.current(Current::Date);
                 }

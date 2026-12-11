@@ -26,6 +26,13 @@ impl El {
         };
     }
 
+    /// The explicit accessible label set by [`El::label`], [`El::set_label`], or
+    /// [`El::label_static`], or `None` if none was set.
+    #[inline]
+    pub fn label_ref(&self) -> Option<&str> {
+        self.cold.label.as_deref()
+    }
+
     el_cold_setters! {
         /// A longer explanation than the label, read after it (ARIA `aria-description`): what a
         /// setting does, or the shortcut a button has. The label stays short. Without one, an
