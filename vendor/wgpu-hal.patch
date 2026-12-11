@@ -3258,7 +3258,7 @@ index fdb63bc..90f0874 100644
 +    }
 +}
 diff --git a/src/dx12/mod.rs b/src/dx12/mod.rs
-index 285d635..a95e221 100644
+index 285d635..7f15d27 100644
 --- a/src/dx12/mod.rs
 +++ b/src/dx12/mod.rs
 @@ -92,7 +92,14 @@ mod suballocation;
@@ -3277,7 +3277,7 @@ index 285d635..a95e221 100644
  use core::{ffi, fmt, mem, ops::Deref, sync::atomic::AtomicU64};
 
  use arrayvec::ArrayVec;
-@@ -134,6 +141,22 @@ impl DynLib {
+@@ -134,6 +141,42 @@ impl DynLib {
          unsafe { libloading::Library::new(filename) }.map(|inner| Self { inner })
      }
 
@@ -3297,10 +3297,30 @@ index 285d635..a95e221 100644
 +        })
 +    }
 +
++    // Rune: load an explicit absolute DLL path (such as dxcompiler.dll) resolving sibling
++    // dependencies (such as dxil.dll) from the DLL's own directory, the application directory,
++    // or System32 — never from the current working directory or PATH.
++    unsafe fn new_from_path<P>(filename: P) -> Result<Self, libloading::Error>
++    where
++        P: AsRef<std::ffi::OsStr>,
++    {
++        unsafe {
++            libloading::os::windows::Library::load_with_flags(
++                filename,
++                libloading::os::windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
++                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_APPLICATION_DIR
++                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
++            )
++        }
++        .map(|inner| Self {
++            inner: inner.into(),
++        })
++    }
++
      unsafe fn get<T>(
          &self,
          symbol: &[u8],
-@@ -164,7 +187,7 @@ pub enum CreateDeviceError {
+@@ -164,7 +207,7 @@ pub enum CreateDeviceError {
 
  impl D3D12Lib {
      fn new() -> Result<Self, libloading::Error> {
@@ -3309,7 +3329,7 @@ index 285d635..a95e221 100644
      }
 
      fn create_device(
-@@ -328,7 +351,7 @@ pub(super) struct DxgiLib {
+@@ -328,7 +371,7 @@ pub(super) struct DxgiLib {
 
  impl DxgiLib {
      pub fn new() -> Result<Self, libloading::Error> {
@@ -3318,7 +3338,7 @@ index 285d635..a95e221 100644
      }
 
      /// Will error with crate::DeviceError::Unexpected if DXGI 1.3 is not available.
-@@ -613,8 +636,12 @@ struct SwapChain {
+@@ -613,8 +656,12 @@ struct SwapChain {
      waitable: Option<Foundation::HANDLE>,
      acquired_count: usize,
      present_mode: wgt::PresentMode,
@@ -3331,7 +3351,7 @@ index 285d635..a95e221 100644
  }
 
  enum SurfaceTarget {
-@@ -651,6 +678,15 @@ impl Surface {
+@@ -651,6 +698,15 @@ impl Surface {
          Some(self.swap_chain.read().as_ref()?.raw.clone())
      }
 
@@ -3347,7 +3367,7 @@ index 285d635..a95e221 100644
      /// Returns the waitable handle associated with this swap chain, if any.
      /// Handle is only valid while the swap chain is alive.
      pub unsafe fn waitable_handle(&self) -> Option<Foundation::HANDLE> {
-@@ -741,6 +777,277 @@ struct Idler {
+@@ -741,6 +797,277 @@ struct Idler {
      fence: Direct3D12::ID3D12Fence,
  }
 
@@ -3625,7 +3645,7 @@ index 285d635..a95e221 100644
  #[derive(Debug, Clone)]
  struct CommandSignatures {
      draw: Direct3D12::ID3D12CommandSignature,
-@@ -749,13 +1056,35 @@ struct CommandSignatures {
+@@ -749,13 +1076,35 @@ struct CommandSignatures {
      dispatch: Direct3D12::ID3D12CommandSignature,
  }
 
@@ -3662,7 +3682,7 @@ index 285d635..a95e221 100644
  }
 
  unsafe impl Send for DeviceShared {}
-@@ -781,6 +1110,10 @@ pub struct Device {
+@@ -781,6 +1130,10 @@ pub struct Device {
      mem_allocator: Allocator,
      compiler_container: Arc<shader_compilation::CompilerContainer>,
      shader_cache: Mutex<ShaderCache>,
@@ -3673,7 +3693,7 @@ index 285d635..a95e221 100644
      counters: Arc<wgt::HalCounters>,
      limits: wgt::Limits,
  }
-@@ -802,14 +1135,223 @@ impl Drop for Device {
+@@ -802,14 +1155,223 @@ impl Drop for Device {
  unsafe impl Send for Device {}
  unsafe impl Sync for Device {}
 
@@ -3897,7 +3917,7 @@ index 285d635..a95e221 100644
  }
 
  impl Queue {
-@@ -861,12 +1403,15 @@ unsafe impl Sync for Queue {}
+@@ -861,12 +1423,15 @@ unsafe impl Sync for Queue {}
  struct Temp {
      marker: Vec<u16>,
      barriers: Vec<Direct3D12::D3D12_RESOURCE_BARRIER>,
@@ -3913,7 +3933,7 @@ index 285d635..a95e221 100644
      }
  }
 
-@@ -991,8 +1536,25 @@ pub struct CommandEncoder {
+@@ -991,8 +1556,25 @@ pub struct CommandEncoder {
      intermediate_copy_bufs: Vec<Buffer>,
 
      null_rtv_handle: descriptor::Handle,
@@ -3941,7 +3961,7 @@ index 285d635..a95e221 100644
      pass: PassState,
      temp: Temp,
 
-@@ -1015,9 +1577,26 @@ impl fmt::Debug for CommandEncoder {
+@@ -1015,9 +1597,26 @@ impl fmt::Debug for CommandEncoder {
      }
  }
 
@@ -3969,7 +3989,7 @@ index 285d635..a95e221 100644
  }
 
  impl crate::DynCommandBuffer for CommandBuffer {}
-@@ -1209,6 +1788,8 @@ unsafe impl Sync for QuerySet {}
+@@ -1209,6 +1808,8 @@ unsafe impl Sync for QuerySet {}
  #[derive(Debug)]
  pub struct Fence {
      raw: Direct3D12::ID3D12Fence,
@@ -3978,7 +3998,7 @@ index 285d635..a95e221 100644
  }
 
  impl crate::DynFence for Fence {}
-@@ -1240,6 +1821,7 @@ enum DynamicBuffer {
+@@ -1240,6 +1841,7 @@ enum DynamicBuffer {
 
  #[derive(Debug)]
  struct SamplerIndexBuffer {
@@ -3986,7 +4006,7 @@ index 285d635..a95e221 100644
      buffer: Direct3D12::ID3D12Resource,
      allocation: suballocation::Allocation,
  }
-@@ -1247,7 +1829,7 @@ struct SamplerIndexBuffer {
+@@ -1247,7 +1849,7 @@ struct SamplerIndexBuffer {
  #[derive(Debug)]
  pub struct BindGroup {
      handle_views: Option<descriptor::DualHandle>,
@@ -3995,7 +4015,7 @@ index 285d635..a95e221 100644
      dynamic_buffers: Vec<DynamicBuffer>,
  }
 
-@@ -1466,6 +2048,47 @@ fn map_surface_color_space(
+@@ -1466,6 +2068,47 @@ fn map_surface_color_space(
      }
  }
 
@@ -4043,7 +4063,7 @@ index 285d635..a95e221 100644
  impl crate::Surface for Surface {
      type A = Api;
 
-@@ -1474,16 +2097,9 @@ impl crate::Surface for Surface {
+@@ -1474,16 +2117,9 @@ impl crate::Surface for Surface {
          device: &Device,
          config: &crate::SurfaceConfiguration,
      ) -> Result<(), crate::SurfaceError> {
@@ -4063,7 +4083,7 @@ index 285d635..a95e221 100644
 
          // While `configure`s contract ensures that no work on the GPU's main queues
          // are in flight, we still need to wait for the present queue to be idle.
-@@ -1500,7 +2116,17 @@ impl crate::Surface for Surface {
+@@ -1500,7 +2136,17 @@ impl crate::Surface for Surface {
          // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
          let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
 
@@ -4082,7 +4102,7 @@ index 285d635..a95e221 100644
              //Note: this path doesn't properly re-initialize all of the things
              Some(sc) => {
                  let raw = unsafe { sc.release_resources() };
-@@ -1535,13 +2161,23 @@ impl crate::Surface for Surface {
+@@ -1535,13 +2181,23 @@ impl crate::Surface for Surface {
                      BufferUsage: Dxgi::DXGI_USAGE_RENDER_TARGET_OUTPUT,
                      BufferCount: swap_chain_buffer,
                      Scaling: Dxgi::DXGI_SCALING_STRETCH,
@@ -4107,7 +4127,7 @@ index 285d635..a95e221 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForComposition");
                          unsafe {
                              self.factory.CreateSwapChainForComposition(
-@@ -1555,19 +2191,24 @@ impl crate::Surface for Surface {
+@@ -1555,19 +2211,24 @@ impl crate::Surface for Surface {
                          profiling::scope!(
                              "IDXGIFactoryMedia::CreateSwapChainForCompositionSurfaceHandle"
                          );
@@ -4141,7 +4161,7 @@ index 285d635..a95e221 100644
                          profiling::scope!("IDXGIFactory2::CreateSwapChainForHwnd");
                          unsafe {
                              self.factory.CreateSwapChainForHwnd(
-@@ -1700,8 +2341,10 @@ impl crate::Surface for Surface {
+@@ -1700,8 +2361,10 @@ impl crate::Surface for Surface {
              waitable,
              acquired_count: 0,
              present_mode: config.present_mode,
@@ -4152,7 +4172,7 @@ index 285d635..a95e221 100644
          });
 
          Ok(())
-@@ -1768,6 +2411,34 @@ impl crate::Surface for Surface {
+@@ -1768,6 +2431,34 @@ impl crate::Surface for Surface {
      }
  }
 
@@ -4187,7 +4207,7 @@ index 285d635..a95e221 100644
  impl crate::Queue for Queue {
      type A = Api;
 
-@@ -1777,12 +2448,20 @@ impl crate::Queue for Queue {
+@@ -1777,12 +2468,20 @@ impl crate::Queue for Queue {
          _surface_textures: &[&Texture],
          (signal_fence, signal_value): (&Fence, crate::FenceValue),
      ) -> Result<(), crate::DeviceError> {
@@ -4212,7 +4232,7 @@ index 285d635..a95e221 100644
          // Drain caller-staged waits before ExecuteCommandLists so the
          // GPU queue blocks on each foreign signal before running our
          // command lists. D3D12 queue commands are FIFO - Wait calls
-@@ -1790,25 +2469,198 @@ impl crate::Queue for Queue {
+@@ -1790,25 +2489,198 @@ impl crate::Queue for Queue {
          {
              let mut waits = self.pending_waits.lock();
              for (fence, value) in waits.drain(..) {
@@ -4417,7 +4437,7 @@ index 285d635..a95e221 100644
              }
          }
 
-@@ -1838,9 +2690,24 @@ impl crate::Queue for Queue {
+@@ -1838,9 +2710,24 @@ impl crate::Queue for Queue {
          };
 
          profiling::scope!("IDXGISwapchain3::Present");
@@ -4445,7 +4465,7 @@ index 285d635..a95e221 100644
 
          Ok(())
      }
-@@ -1851,18 +2718,52 @@ impl crate::Queue for Queue {
+@@ -1851,18 +2738,52 @@ impl crate::Queue for Queue {
      }
 
      unsafe fn wait_for_idle(&self) -> Result<(), crate::DeviceError> {
@@ -4523,20 +4543,38 @@ index 4b58a0b..bebe3ee 100644
          let max_unique_samplers = private_caps
              .max_sampler_descriptor_heap_size
 diff --git a/src/dx12/shader_compilation.rs b/src/dx12/shader_compilation.rs
-index ff41e50..dcb167c 100644
+index ff41e50..139ad00 100644
 --- a/src/dx12/shader_compilation.rs
 +++ b/src/dx12/shader_compilation.rs
-@@ -17,7 +17,8 @@ pub(super) enum CompilerContainer {
+@@ -17,7 +17,26 @@ pub(super) enum CompilerContainer {
  }
 
  pub(super) struct CompilerFxc {
 -    fxc: FxcLib,
 +    /// Loaded on the first compile: an app whose shaders all come precompiled never loads it.
-+    fxc: std::sync::OnceLock<Result<FxcLib, String>>,
++    /// Failed loads are not latched so transient loader failures never permanently poison FXC.
++    fxc: std::sync::OnceLock<FxcLib>,
++}
++
++impl CompilerFxc {
++    fn get_or_load(&self) -> Result<&FxcLib, String> {
++        if let Some(fxc) = self.fxc.get() {
++            return Ok(fxc);
++        }
++        let loaded = FxcLib::new_dynamic().map_err(|e| format!("{e}"))?;
++        // If two threads race on the first compile, release the losing library handle
++        // outside any lock and return the winner stored in the OnceLock.
++        if let Err(duplicate) = self.fxc.set(loaded) {
++            drop(duplicate);
++        }
++        self.fxc
++            .get()
++            .ok_or_else(|| String::from("FXC compiler initialization raced unexpectedly"))
++    }
  }
 
  pub(super) struct CompilerDynamicDxc {
-@@ -43,7 +44,7 @@ pub(super) enum GetContainerError {
+@@ -43,7 +62,7 @@ pub(super) enum GetContainerError {
 
  impl CompilerContainer {
      pub(super) fn new_fxc() -> Result<Self, GetContainerError> {
@@ -4545,18 +4583,41 @@ index ff41e50..dcb167c 100644
      }
 
      pub(super) fn new_dynamic_dxc(dxc_path: PathBuf) -> Result<Self, GetContainerError> {
-@@ -121,7 +122,9 @@ impl CompilerContainer {
+@@ -53,10 +72,11 @@ impl CompilerContainer {
+         let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
+
+         let (mut major, mut minor) = (1, 0);
+-        // DXC 1.0 didn't support this. If the cast fails assume it is DXC 1.0.
++        // DXC 1.0 didn't support this. If the cast or version query fails assume it is DXC 1.0.
+         if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
+-            unsafe {
+-                version_info.GetVersion(&mut major, &mut minor).unwrap();
++            if unsafe { version_info.GetVersion(&mut major, &mut minor) }.is_err() {
++                major = 1;
++                minor = 0;
+             }
+         }
+
+@@ -114,14 +134,16 @@ impl CompilerContainer {
+         full_stage: &str,
+     ) -> Result<super::CompiledShader, crate::PipelineError> {
+         match self {
+-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
++            CompilerContainer::Fxc(compiler_fxc) => compile_fxc(
+                 device,
+                 source,
+                 source_name,
                  raw_ep,
                  stage_bit,
                  full_stage,
 -                fxc,
-+                fxc.get_or_init(|| FxcLib::new_dynamic().map_err(|e| format!("{e}")))
-+                    .as_ref()
-+                    .map_err(|e| crate::PipelineError::Linkage(stage_bit, e.clone()))?,
++                compiler_fxc
++                    .get_or_load()
++                    .map_err(|e| crate::PipelineError::Linkage(stage_bit, e))?,
              ),
              CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
              | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
-@@ -164,7 +167,7 @@ impl FxcLib {
+@@ -164,7 +186,7 @@ impl FxcLib {
 
      fn new_dynamic() -> Result<Self, GetContainerError> {
          unsafe {
@@ -4565,6 +4626,23 @@ index ff41e50..dcb167c 100644
                  .map_err(|e| GetContainerError::FailedToLoad(FxcLib::PATH, e))?;
              let d3dcompile_fn: D3DCompileFn = *lib.get::<D3DCompileFn>(c"D3DCompile".to_bytes())?;
 
+@@ -293,7 +315,15 @@ struct DxcLib {
+
+ impl DxcLib {
+     fn new_dynamic(lib_path: PathBuf) -> Result<Self, libloading::Error> {
+-        unsafe { crate::dx12::DynLib::new(lib_path).map(|lib| Self { lib }) }
++        // Rune: for an explicit absolute dxcompiler.dll path, resolve sibling dependencies
++        // (such as dxil.dll) from the DLL's directory, the app directory, or System32 — never
++        // CWD or PATH.
++        let lib = if lib_path.is_absolute() {
++            unsafe { crate::dx12::DynLib::new_from_path(lib_path)? }
++        } else {
++            unsafe { crate::dx12::DynLib::new(lib_path)? }
++        };
++        Ok(Self { lib })
+     }
+
+     pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {
 diff --git a/src/dx12/suballocation.rs b/src/dx12/suballocation.rs
 index 89c7dc4..f50410e 100644
 --- a/src/dx12/suballocation.rs

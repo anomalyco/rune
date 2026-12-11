@@ -365,3 +365,16 @@ fn failed_adapter_picks_invoke_diagnostic_hook_outside_gpu_init_lock() {
         Gpu::pick_software_adapter(&empty_instance(), None).is_err()
     });
 }
+
+#[cfg(target_os = "windows")]
+#[test]
+fn windows_dx12_instances_do_not_require_gpu_init_lock() {
+    // Holding `GPU_INIT` on the current thread proves neither `Gpu::wgpu_instance` nor
+    // `Gpu::wgpu_dx12_hwnd_instance` acquires `GPU_INIT` on Windows, so a re-entrant `log`
+    // subscriber or diagnostic hook invoked during DX12 init cannot deadlock on `GPU_INIT`.
+    let _serial = super::super::device::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let main = Gpu::wgpu_instance();
+    let hwnd = Gpu::wgpu_dx12_hwnd_instance();
+    assert!(crate::gpu::dx12_compiler::instance_has_dx12(&main));
+    assert!(crate::gpu::dx12_compiler::instance_has_dx12(&hwnd));
+}

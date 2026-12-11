@@ -18,7 +18,25 @@ pub(super) enum CompilerContainer {
 
 pub(super) struct CompilerFxc {
     /// Loaded on the first compile: an app whose shaders all come precompiled never loads it.
-    fxc: std::sync::OnceLock<Result<FxcLib, String>>,
+    /// Failed loads are not latched so transient loader failures never permanently poison FXC.
+    fxc: std::sync::OnceLock<FxcLib>,
+}
+
+impl CompilerFxc {
+    fn get_or_load(&self) -> Result<&FxcLib, String> {
+        if let Some(fxc) = self.fxc.get() {
+            return Ok(fxc);
+        }
+        let loaded = FxcLib::new_dynamic().map_err(|e| format!("{e}"))?;
+        // If two threads race on the first compile, release the losing library handle
+        // outside any lock and return the winner stored in the OnceLock.
+        if let Err(duplicate) = self.fxc.set(loaded) {
+            drop(duplicate);
+        }
+        self.fxc
+            .get()
+            .ok_or_else(|| String::from("FXC compiler initialization raced unexpectedly"))
+    }
 }
 
 pub(super) struct CompilerDynamicDxc {
@@ -54,10 +72,11 @@ impl CompilerContainer {
         let compiler = dxc.create_instance::<Dxc::IDxcCompiler3>()?;
 
         let (mut major, mut minor) = (1, 0);
-        // DXC 1.0 didn't support this. If the cast fails assume it is DXC 1.0.
+        // DXC 1.0 didn't support this. If the cast or version query fails assume it is DXC 1.0.
         if let Ok(version_info) = compiler.cast::<Dxc::IDxcVersionInfo>() {
-            unsafe {
-                version_info.GetVersion(&mut major, &mut minor).unwrap();
+            if unsafe { version_info.GetVersion(&mut major, &mut minor) }.is_err() {
+                major = 1;
+                minor = 0;
             }
         }
 
@@ -115,16 +134,16 @@ impl CompilerContainer {
         full_stage: &str,
     ) -> Result<super::CompiledShader, crate::PipelineError> {
         match self {
-            CompilerContainer::Fxc(CompilerFxc { fxc }) => compile_fxc(
+            CompilerContainer::Fxc(compiler_fxc) => compile_fxc(
                 device,
                 source,
                 source_name,
                 raw_ep,
                 stage_bit,
                 full_stage,
-                fxc.get_or_init(|| FxcLib::new_dynamic().map_err(|e| format!("{e}")))
-                    .as_ref()
-                    .map_err(|e| crate::PipelineError::Linkage(stage_bit, e.clone()))?,
+                compiler_fxc
+                    .get_or_load()
+                    .map_err(|e| crate::PipelineError::Linkage(stage_bit, e))?,
             ),
             CompilerContainer::DynamicDxc(CompilerDynamicDxc { compiler, .. })
             | CompilerContainer::StaticDxc(CompilerStaticDxc { compiler, .. }) => compile_dxc(
@@ -296,7 +315,15 @@ struct DxcLib {
 
 impl DxcLib {
     fn new_dynamic(lib_path: PathBuf) -> Result<Self, libloading::Error> {
-        unsafe { crate::dx12::DynLib::new(lib_path).map(|lib| Self { lib }) }
+        // Rune: for an explicit absolute dxcompiler.dll path, resolve sibling dependencies
+        // (such as dxil.dll) from the DLL's directory, the app directory, or System32 — never
+        // CWD or PATH.
+        let lib = if lib_path.is_absolute() {
+            unsafe { crate::dx12::DynLib::new_from_path(lib_path)? }
+        } else {
+            unsafe { crate::dx12::DynLib::new(lib_path)? }
+        };
+        Ok(Self { lib })
     }
 
     pub fn create_instance<T: DxcObj>(&self) -> Result<T, crate::DeviceError> {

@@ -139,6 +139,65 @@ pub fn cached_instance<K: PartialEq, I: Clone>(
     fresh
 }
 
+/// Looks up a cached instance in `cache` matching `key` (and requiring `!is_direct` when
+/// `require_non_direct` is set), releasing the mutex across `create` and across dropping any
+/// replaced or redundant instance.
+///
+/// Releasing the cache mutex before calling `create` guarantees that callbacks triggered during
+/// instance construction (such as `wgpu-hal` `log::*` hooks during `wgpu::Instance::new`) never
+/// execute while the cache lock is held, preventing self-deadlock on re-entrant cache access.
+///
+/// Strictly inside the insertion mutex, `current_gen()` is compared against `expected_gen` before
+/// storing the newly created instance. If teardown advanced the generation while `create` ran
+/// (for example a Linux display-handle change and eviction), the fresh instance is returned
+/// cleanly without caching a stale entry. If another thread or re-entrant call already installed a
+/// current entry while the lock was released, the already-cached entry is returned and the
+/// redundant fresh instance is dropped outside the lock so all callers still share one instance.
+pub fn cached_instance_unlocked<K: PartialEq, I: Clone>(
+    cache: &std::sync::Mutex<Vec<(K, bool, I)>>,
+    key: K,
+    require_non_direct: bool,
+    is_current: impl Fn(&I) -> bool,
+    expected_gen: u64,
+    current_gen: impl Fn() -> u64,
+    create: impl FnOnce() -> (I, bool),
+) -> I {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, inst)) = guard
+            .iter()
+            .find(|(k, is_direct, _)| *k == key && (!require_non_direct || !*is_direct))
+            && is_current(inst)
+        {
+            return inst.clone();
+        }
+    }
+
+    let (fresh, is_direct) = create();
+
+    let (chosen, retired) = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if current_gen() != expected_gen {
+            (fresh, None)
+        } else if let Some(index) = guard
+            .iter()
+            .position(|(k, entry_direct, _)| *k == key && (!require_non_direct || !*entry_direct))
+        {
+            if is_current(&guard[index].2) {
+                (guard[index].2.clone(), Some(fresh))
+            } else {
+                let prev = std::mem::replace(&mut guard[index], (key, is_direct, fresh.clone()));
+                (fresh, Some(prev.2))
+            }
+        } else {
+            guard.push((key, is_direct, fresh.clone()));
+            (fresh, None)
+        }
+    };
+    drop(retired);
+    chosen
+}
+
 /// Errors captured by pushing `Validation`, `OutOfMemory`, and `Internal` error scopes around
 /// a synchronous `wgpu` operation and popping all three in reverse (LIFO) order.
 #[derive(Debug)]

@@ -322,8 +322,22 @@ pub(crate) fn reopen_prewarm() {
 
 /// Process-wide cache of native `wgpu::Instance`s keyed by `(backends, display_gen)` and whether
 /// the instance is a Linux direct-driver Vulkan instance.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced,
+/// redundant, or evicted `wgpu::Instance`, so `wgpu-hal` `log::*` callbacks never execute under
+/// this mutex.
 #[cfg(not(target_arch = "wasm32"))]
 static MADE_INSTANCES: std::sync::Mutex<Vec<((wgpu::Backends, u64), bool, wgpu::Instance)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Process-wide cache of Windows DX12 `DxgiFromHwnd` `wgpu::Instance`s used when automatic
+/// `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+///
+/// Lock invariant: never held across `wgpu::Instance::new` or across dropping a replaced/redundant
+/// `wgpu::Instance`, and `Gpu::wgpu_dx12_hwnd_instance` never holds `GPU_INIT`, so `wgpu-hal`
+/// `log::*` callbacks and diagnostic hooks can never deadlock on re-entry.
+#[cfg(target_os = "windows")]
+static MADE_DX12_HWND_INSTANCES: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Active Linux `winit` display handle (Wayland or X11) registered for the lifetime of an
@@ -335,16 +349,32 @@ static LINUX_DISPLAY: std::sync::Mutex<(u64, Option<winit::event_loop::OwnedDisp
 
 /// Registers or clears the active Linux windowing display handle for GLES/EGL instance creation,
 /// evicting any display-bound cached `wgpu::Instance`s so handles are never retained past exit.
+///
+/// Evicted `wgpu::Instance`s are moved out of `MADE_INSTANCES` and dropped strictly after the
+/// cache mutex is released so `wgpu-hal` `log::*` callbacks never run under the lock.
 #[cfg(target_os = "linux")]
 pub(crate) fn set_linux_display_handle(handle: Option<winit::event_loop::OwnedDisplayHandle>) {
-    {
+    let prev_handle = {
         let mut slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
         let next = slot.0.wrapping_add(1);
         slot.0 = if next == 0 { 1 } else { next };
-        slot.1 = handle;
-    }
-    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-    made.retain(|((_, display_gen), _, _)| *display_gen == 0);
+        std::mem::replace(&mut slot.1, handle)
+    };
+    let evicted = {
+        let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut evicted = Vec::new();
+        let mut i = 0;
+        while i < made.len() {
+            if made[i].0.1 != 0 {
+                evicted.push(made.remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        evicted
+    };
+    drop(evicted);
+    drop(prev_handle);
 }
 
 #[cfg(target_os = "linux")]
@@ -358,6 +388,23 @@ fn linux_display_handle() -> Option<winit::event_loop::OwnedDisplayHandle> {
 pub(super) fn linux_display_gen() -> u64 {
     let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
     if slot.1.is_some() { slot.0 } else { 0 }
+}
+
+/// Monotonic epoch incremented on every [`set_linux_display_handle`] transition (both registration
+/// and teardown), preventing stale cache inserts even across a `0 -> N -> 0` transition while
+/// `wgpu::Instance::new` was in flight.
+#[cfg(target_os = "linux")]
+fn linux_display_epoch() -> u64 {
+    LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).0
+}
+
+/// Atomically snapshots `(display_gen, epoch)` from `LINUX_DISPLAY` so the cache key's
+/// `display_gen` and the insertion-time `expected_gen` validation come from the same state.
+#[cfg(target_os = "linux")]
+fn linux_display_state() -> (u64, u64) {
+    let slot = LINUX_DISPLAY.lock().unwrap_or_else(|e| e.into_inner());
+    let display_gen = if slot.1.is_some() { slot.0 } else { 0 };
+    (display_gen, slot.0)
 }
 
 /// Whether `instance` is one of Rune's cached Linux `Backends::VULKAN`-only instances (excluding
@@ -404,6 +451,10 @@ pub(super) fn base_instance_descriptor(backends: wgpu::Backends) -> wgpu::Instan
 /// Looks up or creates a cached native `wgpu::Instance`, scoping Linux GL-capable instances to
 /// the active display handle generation so Vulkan-only and lazy GL instances never collide,
 /// windowed apps bind to Wayland/X11 EGL, and headless work uses surfaceless EGL.
+///
+/// Releases `MADE_INSTANCES` before invoking `create` (and before dropping any retired instance)
+/// so `wgpu-hal` `log::*` hooks triggered during `wgpu::Instance::new` never run under the cache
+/// lock.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn cached_wgpu_instance(
     backends: wgpu::Backends,
@@ -411,15 +462,27 @@ pub(super) fn cached_wgpu_instance(
     create: impl FnOnce() -> (wgpu::Instance, bool),
 ) -> wgpu::Instance {
     #[cfg(target_os = "linux")]
-    let display_gen = if backends.contains(wgpu::Backends::GL) { linux_display_gen() } else { 0 };
+    let gl_display = backends.contains(wgpu::Backends::GL);
+    #[cfg(target_os = "linux")]
+    let (display_gen, expected_gen) = if gl_display { linux_display_state() } else { (0, 0) };
     #[cfg(not(target_os = "linux"))]
-    let display_gen = 0u64;
-    let mut made = MADE_INSTANCES.lock().unwrap_or_else(|e| e.into_inner());
-    crate::gpu::health::cached_instance(
-        &mut made,
+    let (display_gen, expected_gen) = (0u64, 0u64);
+    crate::gpu::health::cached_instance_unlocked(
+        &MADE_INSTANCES,
         (backends, display_gen),
         unlimited_vulkan,
         crate::gpu::health::instance_is_current,
+        expected_gen,
+        || {
+            #[cfg(target_os = "linux")]
+            {
+                if gl_display { linux_display_epoch() } else { 0 }
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                0
+            }
+        },
         create,
     )
 }
@@ -449,25 +512,41 @@ impl super::Gpu {
 
     /// Cached DX12 `wgpu::Instance` configured with `Dx12SwapchainKind::DxgiFromHwnd`, used on
     /// Windows when automatic `Cpu -> Gpu` handover (or opaque `Software` reattach) lands on WARP.
+    ///
+    /// Lock invariant: holds neither `GPU_INIT` nor `MADE_DX12_HWND_INSTANCES` across
+    /// `create_with_fxc_fallback` / `wgpu::Instance::new`, across dropping a replaced/redundant
+    /// instance, or across `flush_fallback_notice`. Windows DX12 instance creation never touches
+    /// Vulkan loaders or D3D12 device-removal serialization, and `wgpu-hal` emits `log::*` calls
+    /// during DX12 init, so keeping both locks unheld prevents re-entrant `log` subscribers and
+    /// diagnostic hooks from deadlocking.
     #[cfg(target_os = "windows")]
     pub(crate) fn wgpu_dx12_hwnd_instance() -> wgpu::Instance {
-        let _serial = super::GPU_INIT.lock().unwrap_or_else(|e| e.into_inner());
-        static MADE: std::sync::Mutex<Vec<(wgpu::Backends, bool, wgpu::Instance)>> =
-            std::sync::Mutex::new(Vec::new());
         let backends = Self::default_backends();
-        let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
-        crate::gpu::health::cached_instance(
-            &mut made,
+        let instance = crate::gpu::health::cached_instance_unlocked(
+            &MADE_DX12_HWND_INSTANCES,
             backends,
             false,
             crate::gpu::health::instance_is_current,
+            0,
+            || 0,
             || {
-                let mut desc = Self::instance_descriptor(backends, false);
-                desc.backend_options.dx12.presentation_system =
-                    wgpu::Dx12SwapchainKind::DxgiFromHwnd;
-                (wgpu::Instance::new(desc), false)
+                let instance = crate::gpu::dx12_compiler::create_with_fxc_fallback(
+                    Self::dx12_compiler(),
+                    |compiler| {
+                        let mut desc = Self::instance_descriptor(backends, false);
+                        desc.backend_options.dx12.presentation_system =
+                            wgpu::Dx12SwapchainKind::DxgiFromHwnd;
+                        desc.backend_options.dx12.shader_compiler = compiler;
+                        wgpu::Instance::new(desc)
+                    },
+                    crate::gpu::dx12_compiler::instance_has_dx12,
+                    crate::gpu::dx12_compiler::latch_fxc_fallback,
+                );
+                (instance, false)
             },
-        )
+        );
+        crate::gpu::dx12_compiler::flush_fallback_notice();
+        instance
     }
 
     /// Whether `self.instance` borrows the same DX12 `IDXGIFactory4` instance as `other`.

@@ -157,6 +157,26 @@ impl DynLib {
         })
     }
 
+    // Rune: load an explicit absolute DLL path (such as dxcompiler.dll) resolving sibling
+    // dependencies (such as dxil.dll) from the DLL's own directory, the application directory,
+    // or System32 — never from the current working directory or PATH.
+    unsafe fn new_from_path<P>(filename: P) -> Result<Self, libloading::Error>
+    where
+        P: AsRef<std::ffi::OsStr>,
+    {
+        unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                filename,
+                libloading::os::windows::LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                    | libloading::os::windows::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        }
+        .map(|inner| Self {
+            inner: inner.into(),
+        })
+    }
+
     unsafe fn get<T>(
         &self,
         symbol: &[u8],
