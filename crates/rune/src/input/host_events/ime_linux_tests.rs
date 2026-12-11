@@ -1,9 +1,42 @@
 use super::{
-    ImeOp, ImeOutcome, ImeStep, ImeSync, ime_core, ime_event_core, ime_ops, ime_sync_step,
-    ime_sync_step_with_compose,
+    ImeOp, ImeOutcome, ImeStep, ImeSync, ime_core, ime_event_core, ime_event_core_for, ime_ops,
+    ime_sync_step, ime_sync_step_with_compose,
 };
 use crate::platform::layer_shell_machine::text_input::{self, CursorRect, Effect, Event};
 use crate::{Cx, El, Env, Ime, Runtime, TextEdit, TextStyle, col, el, text_input};
+
+#[derive(Default)]
+struct TwoFields {
+    first: TextEdit,
+    second: TextEdit,
+}
+
+fn two_field_runtime() -> (Runtime<TwoFields>, ImeSync) {
+    fn view(s: &TwoFields, _: &mut Cx<TwoFields>) -> El {
+        let st = TextStyle::new(14.0, 400.0);
+        col()
+            .size(240.0, 120.0)
+            .child(
+                text_input(&s.first, st)
+                    .key("first")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut TwoFields| &mut s.first),
+            )
+            .child(
+                text_input(&s.second, st)
+                    .key("second")
+                    .size(200.0, 32.0)
+                    .on_edit(|s: &mut TwoFields| &mut s.second),
+            )
+    }
+    let mut first = TextEdit::new("");
+    first.focused = true;
+    let mut rt = Runtime::new(TwoFields { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
+    rt.frame(0.0);
+    let mut ime = ImeSync::default();
+    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+    (rt, ime)
+}
 
 #[test]
 fn idle_field_switch_and_session_remount_do_not_toggle_ime_allowed_on_desktop() {
@@ -122,35 +155,7 @@ fn idle_field_switch_and_session_remount_do_not_toggle_ime_allowed_on_desktop() 
 fn dead_key_focus_move_cancels_compose_without_toggling_ime_allowed() {
     use winit::keyboard::{Key as WKey, NamedKey};
 
-    #[derive(Default)]
-    struct S {
-        first: TextEdit,
-        second: TextEdit,
-    }
-    fn view(s: &S, _: &mut Cx<S>) -> El {
-        let st = TextStyle::new(14.0, 400.0);
-        col()
-            .size(240.0, 120.0)
-            .child(
-                text_input(&s.first, st)
-                    .key("first")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.first),
-            )
-            .child(
-                text_input(&s.second, st)
-                    .key("second")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.second),
-            )
-    }
-
-    let mut first = TextEdit::new("");
-    first.focused = true;
-    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
-    rt.frame(0.0);
-    let mut ime = ImeSync::default();
-    let _ = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let (mut rt, mut ime) = two_field_runtime();
 
     assert!(!ime.step_dead_key_parts(&WKey::Dead(Some('\'')), None, true, false));
     let (sx, sy) = rt.find("second").unwrap();
@@ -262,39 +267,11 @@ fn secure_field_non_field_blur_and_window_focus_loss_disable_ime_strictly() {
 
 #[test]
 fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_clears_on_end() {
-    #[derive(Default)]
-    struct S {
-        first: TextEdit,
-        second: TextEdit,
-    }
-    fn view(s: &S, _: &mut Cx<S>) -> El {
-        let st = TextStyle::new(14.0, 400.0);
-        col()
-            .size(240.0, 120.0)
-            .child(
-                text_input(&s.first, st)
-                    .key("first")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.first),
-            )
-            .child(
-                text_input(&s.second, st)
-                    .key("second")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.second),
-            )
-    }
-
-    let mut first = TextEdit::new("");
-    first.focused = true;
-    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
-    rt.frame(0.0);
-    let mut ime = ImeSync::default();
-    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+    let (mut rt, mut ime) = two_field_runtime();
 
     // X11 ImeEvent::Start emits Preedit("", Some((0, 0))) before the first non-empty draw callback.
     let start = Ime::Preedit(String::new(), Some((0, 0)), Vec::new());
-    let outcome = ime_event_core(rt.core_mut(), false, &mut ime, None, start.clone());
+    let outcome = ime_event_core_for(rt.core_mut(), false, &mut ime, None, start.clone(), true);
     assert_eq!(outcome, ImeOutcome { redraw: false, sync_area: false });
     assert!(rt.core().edit.ime_empty_preedit);
 
@@ -327,11 +304,11 @@ fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_cle
 
     // Start followed immediately by End (Preedit("", None)) clears the session cleanly so a later
     // idle field switch does NOT toggle SetAllowed on desktop.
-    let _ = ime_event_core(rt.core_mut(), false, &mut ime, None, start.clone());
+    let _ = ime_event_core_for(rt.core_mut(), false, &mut ime, None, start.clone(), true);
     assert!(rt.core().edit.ime_empty_preedit);
     let end = Ime::Preedit(String::new(), None, Vec::new());
     assert_eq!(
-        ime_event_core(rt.core_mut(), false, &mut ime, None, end),
+        ime_event_core_for(rt.core_mut(), false, &mut ime, None, end, true),
         ImeOutcome { redraw: false, sync_area: false },
     );
     assert!(!rt.core().edit.ime_empty_preedit);
@@ -360,35 +337,7 @@ fn x11_preedit_start_before_first_nonempty_update_resets_on_field_switch_and_cle
 
 #[test]
 fn wayland_empty_preedit_with_zero_cursor_clears_to_idle_without_redundant_ime_reset() {
-    #[derive(Default)]
-    struct S {
-        first: TextEdit,
-        second: TextEdit,
-    }
-    fn view(s: &S, _: &mut Cx<S>) -> El {
-        let st = TextStyle::new(14.0, 400.0);
-        col()
-            .size(240.0, 120.0)
-            .child(
-                text_input(&s.first, st)
-                    .key("first")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.first),
-            )
-            .child(
-                text_input(&s.second, st)
-                    .key("second")
-                    .size(200.0, 32.0)
-                    .on_edit(|s: &mut S| &mut s.second),
-            )
-    }
-
-    let mut first = TextEdit::new("");
-    first.focused = true;
-    let mut rt = Runtime::new(S { first, ..Default::default() }, view, (240.0, 120.0), Env::default());
-    rt.frame(0.0);
-    let mut ime = ImeSync::default();
-    assert_eq!(ime_sync_step(rt.core_mut(), &mut ime, true).set_allowed, Some(true));
+    let (mut rt, mut ime) = two_field_runtime();
 
     // 1. Wayland preedit "ni" -> frame -> Wayland preedit-clearing `Preedit("", Some((0, 0)))`
     //    must clear composition cleanly to idle (never arm `ime_empty_preedit`), so a subsequent
@@ -465,9 +414,10 @@ fn wayland_empty_preedit_with_zero_cursor_clears_to_idle_without_redundant_ime_r
         );
     }
 
-    // 3. Direct `ImeSync::note_ime` (layer-shell path): "ni" -> `Preedit("", Some((0, 0)))`
-    //    clears composing back to idle so a focus switch does not emit a redundant reset.
+    // 3. Direct `ImeSync::note_ime` (layer-shell path): "ni" -> two `Preedit("", Some((0, 0)))`
+    //    clears keep composing idle so a focus switch does not emit a redundant reset.
     ime.note_ime(&preedit_ni);
+    ime.note_ime(&clear_zero);
     ime.note_ime(&clear_zero);
     rt.update(|_, tx| tx.focus("second", false));
     rt.frame(0.0);
@@ -476,6 +426,84 @@ fn wayland_empty_preedit_with_zero_cursor_clears_to_idle_without_redundant_ime_r
         assert!(!step.cancel);
         assert_eq!(step.set_allowed, None);
     }
+}
+
+#[test]
+fn wayland_consecutive_empty_preedit_clears_stay_idle_while_x11_arms_start() {
+    let (mut rt, mut ime) = two_field_runtime();
+    let preedit_ni = Ime::Preedit("ni".into(), Some((2, 2)), Vec::new());
+    let clear_zero = Ime::Preedit(String::new(), Some((0, 0)), Vec::new());
+
+    // Wayland (non-X11): active preedit followed by two consecutive `Preedit("", Some((0, 0)))`
+    // clears must clear on the first and stay idle on the second (never mistaking it for X11 Start).
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, preedit_ni),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    rt.frame(0.0);
+    let _ = ime_sync_step(rt.core_mut(), &mut ime, true);
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, clear_zero.clone()),
+        ImeOutcome { redraw: true, sync_area: false },
+    );
+    assert_eq!(
+        ime_event_core(rt.core_mut(), false, &mut ime, None, clear_zero.clone()),
+        ImeOutcome::default(),
+    );
+    assert!(!rt.core().edit.ime_empty_preedit);
+    assert!(!rt.core().has_active_or_queued_ime_composition());
+    rt.frame(0.0);
+    let _ = ime_sync_step(rt.core_mut(), &mut ime, true);
+
+    // Two consecutive Wayland `Preedit("", Some((0, 0)))` clears while already idle stay idle.
+    for _ in 0..2 {
+        assert_eq!(
+            ime_event_core_for(rt.core_mut(), false, &mut ime, None, clear_zero.clone(), false),
+            ImeOutcome::default(),
+        );
+    }
+    assert!(!rt.core().edit.ime_empty_preedit);
+
+    // Idle field switch after the consecutive Wayland clears emits ZERO redundant `ime_reset`.
+    rt.update(|_, tx| tx.focus("second", false));
+    rt.frame(0.0);
+    if !cfg!(target_os = "android") {
+        assert!(!rt.core().edit.ime_reset, "consecutive Wayland clears must not set ime_reset");
+    }
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let second_area = step.cursor_area.expect("second cursor area");
+    if !cfg!(target_os = "android") {
+        assert!(!step.cancel);
+        assert_eq!(step.set_allowed, None);
+        assert_eq!(
+            ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+            vec![ImeOp::SetCursorArea(second_area)],
+        );
+    }
+
+    // X11 `Preedit("", Some((0, 0)))` while idle still marks active compose and resets on switch.
+    assert_eq!(
+        ime_event_core_for(rt.core_mut(), false, &mut ime, None, clear_zero, true),
+        ImeOutcome::default(),
+    );
+    assert!(rt.core().edit.ime_empty_preedit);
+    assert!(rt.core().has_active_or_queued_ime_composition());
+    rt.update(|_, tx| tx.focus("first", false));
+    rt.frame(0.0);
+    assert!(rt.core().edit.ime_reset, "X11 Start must set ime_reset on field switch");
+    let was = ime.is_enabled();
+    let step = ime_sync_step(rt.core_mut(), &mut ime, true);
+    let first_area = step.cursor_area.expect("first cursor area");
+    assert_eq!(
+        ime_ops(was, step).into_iter().collect::<Vec<_>>(),
+        vec![
+            ImeOp::Cancel,
+            ImeOp::SetAllowed(false),
+            ImeOp::SetAllowed(true),
+            ImeOp::SetCursorArea(first_area),
+        ],
+    );
 }
 
 #[test]

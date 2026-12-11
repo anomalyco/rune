@@ -237,13 +237,7 @@ impl ImeSync {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn note_ime(&mut self, ime: &Ime) {
         match ime {
-            Ime::Preedit(s, ..) if !s.is_empty() => self.set_composing(true),
-            Ime::Preedit(_, cur, ..) => {
-                // Only treat `Preedit("", Some((0, 0)))` as composition start when transitioning
-                // from idle (X11 `ImeEvent::Start`); while already composing, an empty preedit
-                // (such as Wayland's preedit-clearing `Preedit("", Some((0, 0)))`) clears to idle.
-                self.set_composing(!self.composing() && *cur == Some((0, 0)));
-            }
+            Ime::Preedit(s, ..) => self.set_composing(!s.is_empty()),
             Ime::Commit(_) | Ime::Disabled => self.set_composing(false),
             Ime::Enabled | Ime::Select(_) => {}
         }
@@ -369,6 +363,48 @@ pub(crate) fn should_take_select(ime: &WIme) -> bool {
     matches!(ime, WIme::Preedit(s, _) | WIme::Commit(s) if !s.is_empty())
 }
 
+/// Whether `window` is backed by X11 (`Xlib` or `Xcb`), where winit translates `ImeEvent::Start`
+/// into `Preedit("", Some((0, 0)))`. Wayland, macOS, and Windows never use `Some((0, 0))` as a
+/// composition-start marker (Wayland may emit repeated `Preedit("", Some((0, 0)))` clears).
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+fn is_x11_window(window: &Window) -> bool {
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        matches!(
+            window.window_handle().map(|h| h.as_raw()),
+            Ok(RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+        )
+    }
+    #[cfg(not(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    )))]
+    {
+        let _ = window;
+        false
+    }
+}
+
+/// Routes a host-neutral IME event into `rt` for a non-X11 host (Wayland, macOS, Windows, etc.).
+#[cfg(test)]
+pub(crate) fn ime_event_core(
+    rt: &mut RuntimeCore,
+    has_on_ime: bool,
+    ime_state: &mut ImeSync,
+    select: Option<Range<usize>>,
+    event: Ime,
+) -> ImeOutcome {
+    ime_event_core_for(rt, has_on_ime, ime_state, select, event, false)
+}
+
 /// Routes a host-neutral IME event into `rt`, returning whether the host must wake/redraw or
 /// resend its cursor area.
 ///
@@ -377,25 +413,28 @@ pub(crate) fn should_take_select(ime: &WIme) -> bool {
 ///   queued (such as Wayland `zwp_text_input_v3::done` acknowledgements while idle), and
 /// - steady repeated `Ime::Enabled` / `Ime::Disabled` notifications that neither flip the tracked
 ///   platform IME state nor close an open composition.
+///
+/// When `is_x11` is true, an idle `Ime::Preedit("", Some((0, 0)))` marks an open X11
+/// `ImeEvent::Start` session before the first non-empty preedit arrives.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-pub(crate) fn ime_event_core(
+pub(crate) fn ime_event_core_for(
     rt: &mut RuntimeCore,
     has_on_ime: bool,
     ime_state: &mut ImeSync,
     select: Option<Range<usize>>,
     event: Ime,
+    is_x11: bool,
 ) -> ImeOutcome {
     let visible_composing = rt.has_visible_or_queued_ime_composition();
     let composing = ime_state.composing() || rt.has_active_or_queued_ime_composition();
     let was_composing = visible_composing || (ime_state.composing() && !rt.edit.ime_empty_preedit);
     match &event {
         Ime::Preedit(s, cur, ..) if s.is_empty() && select.is_none() => {
-            if *cur == Some((0, 0)) && !was_composing {
+            if is_x11 && *cur == Some((0, 0)) && !was_composing {
                 // X11 `ImeEvent::Start` signals composition start via `Preedit("", Some((0, 0)))`
-                // before any non-empty preedit text arrives; keep it armed only when transitioning
-                // from non-composing (or still awaiting the first non-empty update), whereas an
-                // empty preedit while already composing (such as Wayland's preedit-clearing
-                // `Preedit("", Some((0, 0)))`) clears composition cleanly to idle.
+                // before any non-empty preedit text arrives; restrict this marker strictly to X11
+                // so repeated Wayland (or macOS/Windows) `Preedit("", Some((0, 0)))` clears while
+                // idle never arm composition or trigger a redundant `ime_reset`.
                 ime_state.set_composing(true);
                 rt.edit.ime_empty_preedit = true;
                 return ImeOutcome::default();
@@ -518,7 +557,14 @@ pub(crate) fn ime(
         WIme::Enabled => Ime::Enabled,
         WIme::Disabled => Ime::Disabled,
     };
-    let outcome = ime_event_core(rt, has_on_ime, ime_state, select, event);
+    let outcome = ime_event_core_for(
+        rt,
+        has_on_ime,
+        ime_state,
+        select,
+        event,
+        is_x11_window(window),
+    );
     #[cfg(all(
         unix,
         not(target_os = "macos"),
