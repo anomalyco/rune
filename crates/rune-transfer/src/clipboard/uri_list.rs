@@ -215,11 +215,14 @@ pub const MAX_URL_TITLE_BYTES: usize = 1024;
 /// control characters, embedded whitespace, and local-file or script schemes (`file:`,
 /// `javascript:`, `vbscript:`).
 pub fn sanitize_url(raw: &str) -> Option<&str> {
-    let trimmed = raw.trim();
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim_matches(' ');
     if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES || trimmed.starts_with("//") {
         return None;
     }
-    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+    if trimmed.chars().any(char::is_whitespace) {
         return None;
     }
     let colon = trimmed.find([':', '/', '?', '#'])?;
