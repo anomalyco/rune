@@ -143,6 +143,7 @@ fn shipped_shaders_translate_to_valid_webgl2_glsl_es_300() {
         cases.push((format!("uber_pinned_classic_k{kind}"), csrc, Vec::new()));
     }
     cases.push(("image_fast.wgsl".into(), variant::image_fast_wgsl().into(), Vec::new()));
+    cases.push(("inline_cutout.wgsl".into(), layers::cutout::source(), Vec::new()));
     cases.push(("glyph_compact.wgsl".into(), uber_wgsl::glyph_compact().into(), Vec::new()));
     for (i, &(mode, additive)) in layer_blur::MODES.iter().enumerate() {
         cases.push((

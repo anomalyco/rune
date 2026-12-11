@@ -126,12 +126,26 @@ impl Planner {
                 || matches!(
                     parent,
                     Some(
-                        Disposition::Skip | Disposition::Cached { .. } | Disposition::Tiled { .. }
+                        Disposition::Skip
+                            | Disposition::Cached { .. }
+                            | Disposition::Tiled { .. }
+                            | Disposition::InlineCutout(_)
                     )
                 )
             {
                 self.dispositions[index] = Disposition::Skip;
                 continue;
+            }
+            match layer.inline_cutout {
+                super::super::cutout::InlineCutout::Root(slot) => {
+                    self.dispositions[index] = Disposition::InlineCutout(slot);
+                    continue;
+                }
+                super::super::cutout::InlineCutout::Child => {
+                    self.dispositions[index] = Disposition::Skip;
+                    continue;
+                }
+                super::super::cutout::InlineCutout::None => {}
             }
             if !isolate {
                 // Without isolation (`breaker`), every group draws straight into its parent.
@@ -285,7 +299,7 @@ impl Planner {
         for (index, layer) in plan.iter().enumerate() {
             let (bounds, is_cached) = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
-                Disposition::Skip | Disposition::Inline | Disposition::ScrollFadeBlur { .. } => {
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::ScrollFadeBlur { .. } => {
                     if self.park_slot_untrimmed(index, pools) {
                         parked_needs_trim = true;
                     }
@@ -594,6 +608,7 @@ mod tests {
             hw_bilinear: false,
             frame: rect,
             hole: [0.0; 4],
+            inline_cutout: super::super::cutout::InlineCutout::None,
         }
     }
 

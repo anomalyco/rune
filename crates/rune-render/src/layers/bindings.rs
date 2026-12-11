@@ -327,8 +327,9 @@ impl Layers {
     }
 
     /// Records the exact image and secondary glyph atlas pages drawn directly into each
-    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children and
-    /// skipping `Render`, `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
+    /// `Disposition::Render` target's own pass (descending into `Disposition::Inline` children,
+    /// recording leaf images for `Disposition::InlineCutout` children, and skipping `Render`,
+    /// `Cached`, and `Skip` subtrees). Clears `needed_*` for `Cached` targets.
     ///
     /// Runs in O(plan.len() + instances inside `Render` layers) with zero steady-state allocations.
     pub fn record_pages(&mut self, instances: &[Instance]) {
@@ -362,6 +363,17 @@ impl Layers {
                         // Inline child draws straight into this target's pass.
                         cursor = cursor.max((c.begin as usize + 1).min(range_end));
                         child += 1;
+                    }
+                    Disposition::InlineCutout(slot) => {
+                        // Inline cutout draws its single leaf directly into this target's pass,
+                        // absorbing any nested inner cutout layers (`Disposition::Skip`).
+                        if let Some(draw) = self.inline_cutouts.get(slot as usize)
+                            && draw.leaf_is_image
+                        {
+                            record_page(draw.image_page as usize, &mut t.needed_images, &mut pb.image_bits);
+                        }
+                        cursor = cursor.max((c.end as usize + 1).min(range_end));
+                        child = pb.skip_to[child];
                     }
                     Disposition::Render { .. } | Disposition::Cached { .. } | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } | Disposition::Skip => {
                         // Isolated/cached child composites its own texture; skipped child draws nothing.
@@ -462,12 +474,24 @@ impl Layers {
                         record_slice(&instances[cursor..c_begin], &mut t.needed_images, &mut t.needed_glyphs, &mut pb.image_bits, &mut pb.glyph_bits);
                     }
                     let disp = self.planner.dispositions.get(child).copied().unwrap_or(Disposition::Skip);
-                    if disp == Disposition::Inline {
-                        cursor = cursor.max((c.begin as usize + 1).min(range_end));
-                        child += 1;
-                    } else {
-                        cursor = cursor.max((c.end as usize + 1).min(range_end));
-                        child = pb.skip_to[child];
+                    match disp {
+                        Disposition::Inline => {
+                            cursor = cursor.max((c.begin as usize + 1).min(range_end));
+                            child += 1;
+                        }
+                        Disposition::InlineCutout(slot) => {
+                            if let Some(draw) = self.inline_cutouts.get(slot as usize)
+                                && draw.leaf_is_image
+                            {
+                                record_page(draw.image_page as usize, &mut t.needed_images, &mut pb.image_bits);
+                            }
+                            cursor = cursor.max((c.end as usize + 1).min(range_end));
+                            child = pb.skip_to[child];
+                        }
+                        _ => {
+                            cursor = cursor.max((c.end as usize + 1).min(range_end));
+                            child = pb.skip_to[child];
+                        }
                     }
                 }
                 if cursor < range_end {

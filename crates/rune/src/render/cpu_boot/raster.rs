@@ -4,6 +4,7 @@
 //! result rounded back to 8 bits after every instance. A layer drawn to its own target draws into
 //! a scratch tile holding what an `Rgba16Float` texel holds, composited at its end.
 
+mod cutout;
 mod exec;
 mod fp16;
 mod glyph;
@@ -335,6 +336,7 @@ impl Painter<'_, '_> {
             Some(Kind::LayerEnd) => match self.bins.scope.get(&n).copied() {
                 Some(p) if self.bins.layers[p as usize].turn.is_some() => self.turned(p as usize, r),
                 Some(p) if self.bins.layers[p as usize].cache_ref.is_some() => self.cached_layer(p as usize, r),
+                Some(p) if matches!(self.bins.layers[p as usize].show, super::bin::Show::InlineCutout(_)) => self.inline_cutout(p as usize, r),
                 _ => self.close(i, r),
             },
             Some(Kind::Glyph) => { let clip = Clip::of_stops(i, self.scene.fade_stops); self.glyph(i, r, &clip); }

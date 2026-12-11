@@ -27,6 +27,33 @@ const TILE_HASH_CHUNK: usize = 16;
 #[inline]
 fn mix(h: u64, w: u64) -> u64 { (h.rotate_left(5) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95) }
 
+/// Mixes a layer's [`Show`] discriminant and inline cutout hole payload into `h`.
+#[inline]
+fn mix_show(mut h: u64, bins: &Bins, show: Show) -> u64 {
+    match show {
+        Show::Hidden => mix(h, 0),
+        Show::Flat => mix(h, 1),
+        Show::InlineCutout(slot) => {
+            h = mix(h, 2);
+            if let Some(spec) = bins.inline_cutouts.get(slot as usize) {
+                let count = usize::from(spec.hole_count).min(spec.holes.len());
+                h = mix(h, u64::from(spec.hole_count));
+                for &hole in &spec.holes[..count] {
+                    let b = hole.map(f32::to_bits);
+                    h = mix(
+                        mix(h, u64::from(b[0]) | (u64::from(b[1]) << 32)),
+                        u64::from(b[2]) | (u64::from(b[3]) << 32),
+                    );
+                }
+            } else {
+                h = mix(h, u64::from(slot));
+            }
+            h
+        }
+        Show::Render => mix(h, 3),
+    }
+}
+
 #[inline]
 fn base_hash(scene: &Scene<'_>) -> u64 {
     let clear = scene.clear.map(f32::to_bits);
@@ -78,9 +105,9 @@ pub(super) fn hashes(
             }
         }
     }
-    // A turned layer's contents draw only through its end (`raster::turn`): its end stands for
-    // all of them.
-    for l in bins.layers.iter().filter(|l| l.turn.is_some() && l.show == Show::Render) {
+    // Turned layers (`raster::turn`) and inline leaf cutouts (`raster::cutout`) draw only
+    // through their end: their end stands for their whole scope.
+    for l in bins.layers.iter().filter(|l| (l.turn.is_some() && l.show == Show::Render) || matches!(l.show, Show::InlineCutout(_))) {
         let end = l.end as usize;
         let mut h = each[end];
         for k in l.begin as usize..end {
@@ -184,7 +211,7 @@ fn instance_base(scene: &Scene<'_>, bins: &Bins, n: usize) -> u64 {
                 let l = &bins.layers[p as usize];
                 let b = l.bounds;
                 h = mix(mix(h, (b[0] as u32 as u64) | (b[1] as u32 as u64) << 32), (b[2] as u32 as u64) | (b[3] as u32 as u64) << 32);
-                h = mix(h, l.show as u64);
+                h = mix_show(h, bins, l.show);
             }
         }
         Some(Kind::Glyph) => { h = mix(h, scene.atlas_resets); }

@@ -112,6 +112,7 @@ impl Renderer {
             let (disp_tag, disp_rect) = match disp {
                 Disposition::Skip => (0u32, [0.0; 4]),
                 Disposition::Inline => (1u32, [0.0; 4]),
+                Disposition::InlineCutout(_) => (5u32, [0.0; 4]),
                 Disposition::Render { rect, cache: None } => (2u32, rect),
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { .. }

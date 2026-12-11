@@ -591,7 +591,9 @@ fn is_safe_leaf_kind(kind: Option<Kind>) -> bool {
 #[inline]
 fn in_turned_or_cached_layer(layers: &[Layer], cursor: &mut usize, n: u32) -> bool {
     while *cursor < layers.len()
-        && ((layers[*cursor].turn.is_none() && layers[*cursor].cache_ref.is_none())
+        && ((layers[*cursor].turn.is_none()
+            && layers[*cursor].cache_ref.is_none()
+            && !matches!(layers[*cursor].show, super::super::bin::Show::InlineCutout(_)))
             || layers[*cursor].end <= n)
     {
         *cursor += 1;

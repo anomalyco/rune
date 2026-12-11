@@ -47,7 +47,9 @@ impl Renderer {
         let had_unclosed = !self.layers.stack.is_empty();
         debug_assert!(!use_scoped || !had_unclosed, "scoped layer scan encountered unclosed layer");
         hide_unclosed(&mut self.layers.plan, &mut self.layers.stack, instances.len());
+        self.detect_inline_cutouts(instances);
         let (isolate, shader_waiting_isolation) = self.check_layer_features(device);
+        self.ensure_inline_cutout_pipelines(device);
         let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
@@ -109,6 +111,7 @@ impl Renderer {
             self.update_layer_render_reuse(instances, &staging);
             self.paint_layers(device, &staging);
             self.upload_layer_masks(device, &staging);
+            self.upload_inline_cutouts(device, &staging);
             self.upload_layer_motion_blurs(device, &staging);
             self.prepare_scroll_fade_blurs(device, &staging, instances);
             self.prepare_drop_shadows(device, &staging, instances);
@@ -345,7 +348,7 @@ impl Renderer {
         for index in 0..self.layers.plan.len() {
             let l = self.layers.plan[index];
             match self.layers.planner.dispositions[index] {
-                Disposition::Skip | Disposition::Inline | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
+                Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Tiled { .. } | Disposition::ScrollFadeBlur { .. } => {}
                 Disposition::Cached { rect, cache } => {
                     let t = self.layers.targets[index].as_mut().expect("a claimed cache has its target");
                     t.cache = cache;

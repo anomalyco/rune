@@ -4,6 +4,7 @@ use super::*;
 
 pub mod affine;
 pub mod bindings;
+pub mod cutout;
 pub mod descriptor;
 pub mod encode;
 pub mod drop_shadow;
@@ -40,6 +41,8 @@ pub struct Layers {
     pub stack: Vec<usize>,
     pub pipelines: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>, pub blend_pipelines: Vec<(wgpu::TextureFormat, BlendMode, wgpu::RenderPipeline)>,
     pub affine: Option<affine::AffinePipelines>, pub mask: Option<mask::MaskPipelines>,
+    pub cutout: Option<cutout::InlineCutoutPipelines>,
+    pub inline_cutouts: Vec<cutout::InlineCutoutDraw>,
     pub motion_blur: Option<motion_blur::MotionBlurPipelines>,
     pub scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState,
     pub drop_shadow: drop_shadow::DropShadowState,
@@ -120,6 +123,7 @@ impl Layers {
     pub fn drop_effect_shader_modules(&mut self) {
         if let Some(a) = &mut self.affine { a.drop_shader_module(); }
         if let Some(m) = &mut self.mask { m.drop_shader_module(); }
+        if let Some(c) = &mut self.cutout { c.drop_shader_module(); }
         if let Some(mb) = &mut self.motion_blur { mb.drop_shader_module(); }
         if let Some(sfb) = &mut self.scroll_fade_blur.pipelines { sfb.drop_shader_modules(); }
         if let Some(ds) = &mut self.drop_shadow.pipelines { ds.drop_shader_modules(); }
@@ -156,7 +160,7 @@ impl Layers {
     /// bounds cover (`Renderer::redraws_in_place`).
     pub fn in_place(&self) -> bool {
         self.plan.iter().enumerate().all(|(i, l)| match self.planner.dispositions.get(i) {
-            Some(Disposition::Inline | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
+            Some(Disposition::Inline | Disposition::InlineCutout(_) | Disposition::Skip | Disposition::Tiled { .. }) | None => true,
             Some(Disposition::ScrollFadeBlur { .. }) => false,
             Some(Disposition::Render { .. } | Disposition::Cached { .. }) => {
                 l.turn.is_none() && !l.free && l.blur == 0.0 && l.shader.is_none() && l.mask.is_none() && l.motion_blur.is_none() && l.drop_shadow.is_none()
@@ -261,6 +265,8 @@ impl Default for Layers {
             blend_pipelines: Vec::new(),
             affine: None,
             mask: None,
+            cutout: None,
+            inline_cutouts: Vec::new(),
             motion_blur: None,
             scroll_fade_blur: scroll_fade_blur::ScrollFadeBlurState::default(),
             drop_shadow: drop_shadow::DropShadowState::default(),
@@ -441,6 +447,9 @@ impl Renderer {
     /// Whether layer `index` needs a target of its own to draw as asked, while planning.
     pub fn isolates(&self, index: usize) -> bool {
         let l = &self.layers.plan[index];
+        if l.inline_cutout != cutout::InlineCutout::None {
+            return false;
+        }
         let additive_parent = l.parent.is_some_and(|p| self.layers.plan[p].blend == Blend::PlusLighter);
         !l.blend_mode.is_normal() || spec_isolates(l.cache.is_some(), l.shader.is_some() || l.mask.is_some() || l.motion_blur.is_some() || l.scroll_fade_blur.is_some() || l.drop_shadow.is_some() || l.fade_stops.is_some(), l.opacity, l.blend, additive_parent, l.blur, l.fade, l.clip, l.turn.is_some(), l.hole)
     }
@@ -465,6 +474,7 @@ impl Renderer {
         self.layers.pipelines.push((format, pipeline));
         if let Some(a) = &mut self.layers.affine { a.ensure_for_format(device, format); }
         if let Some(m) = &mut self.layers.mask { m.ensure_for_format(device, format); }
+        if let Some(c) = &mut self.layers.cutout { c.ensure_for_format(device, format); }
         if let Some(mb) = &mut self.layers.motion_blur { mb.ensure_for_format(device, format); }
         if let Some(sfb) = &mut self.layers.scroll_fade_blur.pipelines { sfb.ensure_for_format(device, format); }
         if let Some(ds) = &mut self.layers.drop_shadow.pipelines { ds.ensure_for_format(device, format); }
