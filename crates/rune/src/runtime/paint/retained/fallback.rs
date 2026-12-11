@@ -3,6 +3,9 @@
 
 use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
 
+mod fresh_paint;
+pub(in crate::runtime::paint) use fresh_paint::BakedRetainedFallback;
+
 use super::RetainedOpenArgs;
 use super::virtual_window::has_non_visible_rows_observer;
 use crate::present::{
@@ -10,6 +13,7 @@ use crate::present::{
     PresentRect, intersect_instance_clip,
 };
 use crate::runtime::RuntimeCore;
+use crate::runtime::paint::pixel_snap;
 
 impl RuntimeCore {
     /// Scans the subtree rooted at `root_idx` in a single pass for static/runtime Phase 1
@@ -217,36 +221,55 @@ impl RuntimeCore {
         let dx_pt = pose.translation.x - pose.scroll_delta.x;
         let dy_pt = pose.translation.y - pose.scroll_delta.y;
         let inst_start = cap.inst_start.min(self.instances.len());
-        // Match `shift.rs` and `cycle/scroll.rs`: reject fractional translation when the
-        // fallback slice contains integer-baked atlas glyph masks (`Kind::Glyph` with
-        // `radii[3] == 0.0`) or unboxed shapes (`Segment`/`Triangle`), or during active
-        // `RigidGlide` landing, so fallback replay never translates integer masks fractionally
-        // and then snaps on settle.
-        let has_integer_baked = self.instances[inst_start..].iter().any(|inst| {
-            matches!(inst.kind(), Some(Kind::Segment | Kind::Triangle))
-                || (matches!(inst.kind(), Some(Kind::Glyph)) && inst.radii[3] == 0.0)
-        });
-        let raw_dx_px = dx_pt * s;
-        let raw_dy_px = dy_pt * s;
-        let subpx_motion = pose.has_active_motion
-            && !has_integer_baked
-            && !self.paint.pixel_snap.easing()
-            && ((raw_dx_px - raw_dx_px.round()).abs() >= crate::runtime::paint::pixel_snap::RIGID_EPS
-                || (raw_dy_px - raw_dy_px.round()).abs() >= crate::runtime::paint::pixel_snap::RIGID_EPS);
-        let (dx_px, dy_px) = if subpx_motion {
-            (raw_dx_px, raw_dy_px)
+        let baked_gliding = self
+            .paint
+            .present
+            .as_deref_mut()
+            .and_then(|b| b.open_fallback_baked.take())
+            .filter(|&(node_idx, _, _, _)| node_idx == cap.node_index)
+            .map(|(_, gliding, _, _)| gliding);
+        let (dx_px, dy_px, subpx_motion, shifted_bounds) = if let Some(gliding) = baked_gliding {
+            // Pose translation/scroll was freshly painted through `RigidGlide` in `build()`:
+            // keep true eased coordinates intact without post-hoc slice translation or rounding.
+            (0.0, 0.0, gliding, cap.base_bounds)
         } else {
-            (raw_dx_px.round(), raw_dy_px.round())
+            let has_integer_baked = self.instances[inst_start..].iter().any(|inst| {
+                matches!(inst.kind(), Some(Kind::Segment | Kind::Triangle))
+                    || (matches!(inst.kind(), Some(Kind::Glyph)) && inst.radii[3] == 0.0)
+            });
+            let raw_dx_px = dx_pt * s;
+            let raw_dy_px = dy_pt * s;
+            let is_frac = (raw_dx_px - raw_dx_px.round()).abs() >= pixel_snap::RIGID_EPS
+                || (raw_dy_px - raw_dy_px.round()).abs() >= pixel_snap::RIGID_EPS;
+            // Match `shift.rs` and `cycle/scroll.rs`: when the fallback slice contains an atlas
+            // mask / unboxed shape or `pixel_snap.easing()` is active under a fractional pose,
+            // reject/bail out of retained slice replay and force a fresh paint pass with the true
+            // eased coordinates instead of rounding and replaying the stale integer-snapped slice.
+            if is_frac
+                && (has_integer_baked || self.paint.pixel_snap.easing())
+                && let Some(bridge) = self.paint.present.as_deref_mut()
+                && !bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == cap.spec.id)
+            {
+                bridge.fallback_fresh_ids.push((cap.spec.id, reason));
+                bridge.retry_fallback_build = true;
+                return;
+            }
+            let subpx = pose.has_active_motion && is_frac;
+            let (dx, dy) = if subpx {
+                (raw_dx_px, raw_dy_px)
+            } else {
+                (raw_dx_px.round(), raw_dy_px.round())
+            };
+            let bounds = PresentRect::new(
+                cap.base_bounds.x + pose.translation.x,
+                cap.base_bounds.y + pose.translation.y,
+                cap.base_bounds.w,
+                cap.base_bounds.h,
+            );
+            (dx, dy, subpx, bounds)
         };
         let dx_pt_snapped = dx_px / s;
         let dy_pt_snapped = dy_px / s;
-
-        let shifted_bounds = PresentRect::new(
-            cap.base_bounds.x + pose.translation.x,
-            cap.base_bounds.y + pose.translation.y,
-            cap.base_bounds.w,
-            cap.base_bounds.h,
-        );
         let eff_clip_px = if cap.spec.scroll.is_some() {
             let snap_edge = |v: f32| if subpx_motion { v } else { v.round() };
             [

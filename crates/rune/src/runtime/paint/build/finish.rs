@@ -273,7 +273,11 @@ impl RuntimeCore {
                     next_rigid[0] -= st.drawn_x;
                 }
             }
-            self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, s);
+            let baked_scroll = self.tree.has_retained_layer
+                && self.apply_baked_retained_fallback_scroll(i, s, &mut dx, &mut dy, &mut next_rigid, &mut next_cold);
+            if !baked_scroll {
+                self.step_node_rigid_glide(i, pcold, &mut next_cold, next_rigid, s);
+            }
             let n = &self.tree.nodes[i];
             if open_cache && sc > 1e-4 {
                 dx += (r_exact[0] / s - rect_pt[0]) / sc;

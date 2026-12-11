@@ -373,6 +373,32 @@ impl RuntimeCore {
         k.base_cache = None;
     }
 
+    /// Resets current-frame `PaintKeep` recording buffers before a same-frame fresh fallback retry
+    /// without swapping away the previous frame's kept buffers.
+    pub(in crate::runtime) fn keep_reset_retry(&mut self) {
+        let k = &mut self.paint.keep;
+        k.has_outlines = false;
+        k.cycles.begin(self.commit.commits);
+        k.recs.clear();
+        k.recs.resize(self.tree.nodes.len(), PaintRec::default());
+        k.shift.clear();
+        k.shift.resize(self.tree.nodes.len(), shift::ShiftRec::default());
+        k.rec_extras.clear();
+        k.pages.clear();
+        k.images.clear();
+        k.dot_cycles.clear();
+        k.open.clear();
+        k.open_starts.clear();
+        k.has_lifted = false;
+        k.in_lifted = false;
+        k.retained.clear_cur();
+        k.cur_max_id = 0;
+        k.hi = 0;
+        k.kept = 0;
+        k.base_cache = None;
+        k.off_once = true;
+    }
+
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
     pub(in crate::runtime) fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {

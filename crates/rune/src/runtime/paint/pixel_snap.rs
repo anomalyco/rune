@@ -414,9 +414,17 @@ impl Glides {
         if !self.layers.is_empty() {
             self.layers.retain(|_, l| frame.wrapping_sub(l.seen) < KEEP);
         }
-        if !self.rigid_tracks.is_empty() {
+        if self.rigid_tracks.len() > 64 {
             self.rigid_tracks.retain(|_, r| frame.wrapping_sub(r.seen) < KEEP);
         }
+    }
+
+    /// Resets per-pass layer scratch before a same-frame fresh fallback paint retry without
+    /// advancing `frame` or pruning glide tracks.
+    #[inline]
+    pub(in crate::runtime) fn reset_pass(&mut self) {
+        self.now.clear();
+        self.easing = false;
     }
 
     pub(in crate::runtime) fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {

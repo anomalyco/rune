@@ -19,11 +19,13 @@ impl RuntimeCore {
         self.motion.landed.flush_pending();
         let s = self.env.scale;
         let snap_px = |v: f32| grid(v, s) * s;
+        let mut retry = false;
+        loop {
         let finish::PaintFrameInit {
             video_clock, mut video_signature, n_nodes, sel_ranges, mark_ranges,
             now, vp, mut glyph_count, mut ambient, mut layers,
             paint_state_hash, flying, tree_order, default_ring, mut active_cache,
-        } = self.begin_paint_frame(s);
+        } = self.begin_paint_frame(s, retry);
         // One past the subtree the last one copied from the last paint.
         let has_loops = !self.motion.loops_is_empty();
         let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
@@ -120,7 +122,10 @@ impl RuntimeCore {
             } else {
                 1.0
             };
-            if let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
+            let fallback_baked = if self.tree.has_retained_layer {
+                self.maybe_prepare_retained_fallback_paint(i, s, &mut pinh, &mut pcold_buf)
+            } else { None };
+            if fallback_baked.is_none() && let Some(len) = self.keep_or_paint(i, &pinh, pcold_buf.as_ref(), &mut glyph_count) {
                 skip_to = paint_index + len;
                 continue;
             }
@@ -634,7 +639,7 @@ impl RuntimeCore {
             }
 
             if self.tree.has_retained_layer {
-                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, &mut clip, &mut pinh.clip, &mut visible);
+                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh.clip, &mut visible);
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {
@@ -762,6 +767,12 @@ impl RuntimeCore {
             });
             if self.tree.has_retained_layer { self.activate_retained_viewport_children(i, layers.len()); }
         }
-        self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient)
+        if !retry && self.tree.has_retained_layer {
+            self.keep_close(None, &mut layers, &mut active_cache, &mut glyph_count);
+            self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
+            if self.take_retained_fallback_retry(&mut layers) { retry = true; continue; }
+        }
+        break self.finish_paint_frame(layers, active_cache, glyph_count, video_signature, ambient);
+        }
     }
 }

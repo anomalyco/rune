@@ -33,6 +33,7 @@ mod virtual_pose_gpu_tests;
 mod virtual_pose_tests;
 mod virtual_window;
 
+pub(in crate::runtime::paint) use fallback::BakedRetainedFallback;
 use fallback::apply_composite_shifts;
 
 /// Arguments passed from `RuntimeCore::build` when evaluating a node carrying `El::retained_layer`.
@@ -230,6 +231,7 @@ impl RuntimeCore {
     pub(in crate::runtime::paint) fn maybe_open_retained_layer(
         &mut self,
         args: RetainedOpenArgs,
+        baked: Option<BakedRetainedFallback>,
         clip: &mut [f32; 4],
         pinh_clip: &mut [f32; 4],
         visible: &mut bool,
@@ -311,7 +313,9 @@ impl RuntimeCore {
         if duplicate_id {
             detected = detected.union(LayerTraits::SUPPORTED_2D.with_sticky_overlap());
         }
-        let early_fallback = detected.first_unsupported();
+        let early_fallback = detected
+            .first_unsupported()
+            .or_else(|| baked.and_then(|b| b.reason_override));
         let identity_box_pose = spec.translation == rune_motion::Vec2::ZERO
             && spec.translation_spring.is_none()
             && (spec.opacity - 1.0).abs() <= 1e-4
@@ -360,6 +364,7 @@ impl RuntimeCore {
 
         let prefer_threaded = early_fallback.is_none() && spec.prefer_threaded;
         let bridge = self.ensure_present_bridge(prefer_threaded);
+        bridge.open_fallback_baked = baked.map(|b| (i, b.gliding, b.scroll_delta, b.moving));
         bridge.open_capture = Some(OpenRetainedCapture {
             node_index: i,
             root_node,

@@ -4,29 +4,35 @@ use super::*;
 
 impl RuntimeCore {
     #[inline(always)]
-    pub(in crate::runtime::paint::build) fn begin_paint_frame(&mut self, s: f32) -> PaintFrameInit {
+    pub(in crate::runtime::paint::build) fn begin_paint_frame(&mut self, s: f32, retry: bool) -> PaintFrameInit {
         let masked_pass = self.paint.is_masked_snapshot_pass();
         if !masked_pass {
-            self.begin_retained_paint();
-            self.begin_upload_prefix_frame();
-            self.keep_swap();
+            if retry {
+                self.keep_reset_retry();
+            } else {
+                self.begin_retained_paint();
+                self.begin_upload_prefix_frame();
+                self.keep_swap();
+            }
             self.instances.clear();
-            // Quads a text hasn't drawn with for a while go, with the layouts they hold.
-            self.paint.text_quads.begin_frame();
-            self.paint.gradient_glyphs.begin_frame();
-            let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
-            let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
-            for f in self.motion.flights() {
-                for q in &f.glyphs {
-                    if q.params[1] == KIND_GLYPH {
-                        pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
+            if !retry {
+                // Quads a text hasn't drawn with for a while go, with the layouts they hold.
+                self.paint.text_quads.begin_frame();
+                self.paint.gradient_glyphs.begin_frame();
+                let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
+                let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.prev_has_outlines;
+                for f in self.motion.flights() {
+                    for q in &f.glyphs {
+                        if q.params[1] == KIND_GLYPH {
+                            pinned_pages |= 1u32 << (q.params[2] as u32).min(31);
+                        }
                     }
                 }
-            }
-            if !self.paint.is_snapshot()
-                && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
-            {
-                self.schedule_wakes([after]);
+                if !self.paint.is_snapshot()
+                    && let Some(after) = self.text.begin_frame_with_pins(pinned_pages, pin_outlines)
+                {
+                    self.schedule_wakes([after]);
+                }
             }
             self.marks.clear();
             self.paint.icon_aprons.clear();
@@ -51,7 +57,7 @@ impl RuntimeCore {
             self.paint.node_image = paint_keep::NodeImage::None;
             self.paint.caret_blink_seen = false;
             self.paint.icon_anim_wake = None;
-            if self.caret_blink_eligible() {
+            if !retry && self.caret_blink_eligible() {
                 self.edit.caret_blink.tick_if_due(self.clock, self.host.system_caret_blink);
             }
             self.motion.clear_loop_wake();
@@ -124,7 +130,11 @@ impl RuntimeCore {
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
         }
         let active_cache: Option<ActiveCache> = None;
-        self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
+        if retry {
+            self.paint.pixel_snap.reset_pass();
+        } else {
+            self.paint.pixel_snap.begin_frame(self.t, [vp[2], vp[3]]);
+        }
         self.paint.pixel_snap.set_settled(self.settled);
         self.paint.pixel_snap.set_reduced_motion(self.reduced_motion);
         PaintFrameInit {

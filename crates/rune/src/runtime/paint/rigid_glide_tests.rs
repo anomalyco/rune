@@ -448,20 +448,33 @@ fn rigid_glide_unit_release_and_settle_timing() {
 fn rigid_glide_new_moving_track_releases_from_snapped_grid_and_settle_eases() {
     let id = rune_motion::NodeId(101);
     let mut g = super::Glides::default();
-    // Brand-new track already moving on frame 1 at fractional 10.35: starts on snapped grid
-    // (corr = -0.35 -> shift = 10.0) and smoothly releases over 1 px instead of snapping on frame 1.
+    // Pre-motion settled rest frame at 10.49 px paints at round(10.49) = 10.0 px and MUST record
+    // prev_rigid even while settled so crossing 10.5 px on frame 1 never jumps 10 -> 11 px.
     g.begin_frame(0.0, [800.0, 600.0]);
-    let (c0, gl0) = g.rigid_glide(id, [0.0, 10.35], [false, true], [false, false], true);
-    assert_eq!(gl0, [false, true]);
-    assert!((c0[1] - (-0.35)).abs() < 1e-4, "new moving track must start on pre-motion grid: {c0:?}");
+    g.set_settled(true);
+    let (c_rest, gl_rest) = g.rigid_glide(id, [0.0, 10.49], [false, false], [false, false], true);
+    assert_eq!(gl_rest, [false, false]);
+    let shift0 = super::rigid_shift_px([0.0, 10.49], c_rest, gl_rest)[1];
+    assert_eq!(shift0, 10.0);
 
+    // Frame 1 starts moving and crosses the half-pixel boundary (10.49 -> 10.51 px): zero jump!
     g.begin_frame(1.0 / 120.0, [800.0, 600.0]);
-    let (c1, gl1) = g.rigid_glide(id, [0.0, 10.75], [false, true], [false, false], true);
-    assert_eq!(gl1, [false, true]);
-    assert!((c1[1] - (-0.35 * 0.6)).abs() < 1e-3, "smooth release over first 1 px: {c1:?}");
+    let (c0, gl0) = g.rigid_glide(id, [0.0, 10.51], [false, true], [false, false], true);
+    assert_eq!(gl0, [false, true]);
+    let shift1 = super::rigid_shift_px([0.0, 10.51], c0, gl0)[1];
+    assert!(
+        (shift1 - shift0).abs() < 0.1,
+        "crossing 10.49 -> 10.51 px from rest must not jump 1 px: shift0={shift0}, shift1={shift1}"
+    );
 
+    // Releases smoothly over the first 1 px of travel, then reaches pure continuous f32 (corr = 0).
     g.begin_frame(2.0 / 120.0, [800.0, 600.0]);
-    let (c2, gl2) = g.rigid_glide(id, [0.0, 11.45], [false, true], [false, false], true);
+    let (c1, gl1) = g.rigid_glide(id, [0.0, 10.91], [false, true], [false, false], true);
+    assert_eq!(gl1, [false, true]);
+    assert!((c1[1] - (-0.49 * 0.58)).abs() < 1e-3, "smooth release over first 1 px: {c1:?}");
+
+    g.begin_frame(3.0 / 120.0, [800.0, 600.0]);
+    let (c2, gl2) = g.rigid_glide(id, [0.0, 11.55], [false, true], [false, false], true);
     assert_eq!(gl2, [false, true]);
     assert_eq!(c2[1], 0.0, "fully released after >= 1 px travel");
 
@@ -469,14 +482,35 @@ fn rigid_glide_new_moving_track_releases_from_snapped_grid_and_settle_eases() {
     g.settle_rigid(id);
     assert!(g.easing(), "settle_rigid must ease fractional residual");
 
-    g.begin_frame(2.0 / 120.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
-    let (cmid, glmid) = g.rigid_glide(id, [0.0, 11.45], [false, false], [false, false], true);
+    g.begin_frame(3.0 / 120.0 + super::RIGID_SETTLE * 0.5, [800.0, 600.0]);
+    let (cmid, glmid) = g.rigid_glide(id, [0.0, 11.55], [false, false], [false, false], true);
     assert_eq!(glmid, [false, true]);
-    assert!((cmid[1] - (-0.225)).abs() < 0.02, "mid-settle smoothstep after settle_rigid: {cmid:?}");
+    assert!((cmid[1] - 0.225).abs() < 0.02, "mid-settle smoothstep after settle_rigid: {cmid:?}");
 
-    g.begin_frame(2.0 / 120.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
-    let (_, gl_end) = g.rigid_glide(id, [0.0, 11.45], [false, false], [false, false], true);
+    g.begin_frame(3.0 / 120.0 + super::RIGID_SETTLE + 0.01, [800.0, 600.0]);
+    let (_, gl_end) = g.rigid_glide(id, [0.0, 11.55], [false, false], [false, false], true);
     assert_eq!(gl_end, [false, false]);
+    assert!(!g.easing());
+
+    // After snap_rigid at 10.49 px, immediate motion crossing 10.51 px seeds
+    // from_corr = round(10.49) - 10.51 = -0.51 (zero jump!), whereas an instant jump to 500.49 px
+    // with moving_hint == false stays at Rest with zero easing.
+    let id2 = rune_motion::NodeId(102);
+    g.begin_frame(1.0, [800.0, 600.0]);
+    let _ = g.rigid_glide(id2, [0.0, 10.49], [false, false], [false, false], true);
+    g.snap_rigid(id2);
+    g.begin_frame(1.0 + 1.0 / 120.0, [800.0, 600.0]);
+    let (cs, gls) = g.rigid_glide(id2, [0.0, 10.51], [false, true], [false, false], true);
+    assert_eq!(gls, [false, true]);
+    let shift_snap = super::rigid_shift_px([0.0, 10.51], cs, gls)[1];
+    assert!(
+        (shift_snap - 10.0).abs() < 0.1,
+        "motion after snap_rigid across 10.49 -> 10.51 px must stay at 10.0 px: {shift_snap}"
+    );
+    g.snap_rigid(id2);
+    g.begin_frame(1.0 + 2.0 / 120.0, [800.0, 600.0]);
+    let (_, gl_jump) = g.rigid_glide(id2, [0.0, 500.49], [false, false], [false, false], true);
+    assert_eq!(gl_jump, [false, false]);
     assert!(!g.easing());
 }
 
@@ -581,5 +615,77 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
         "interrupting in-bounds coast must ease residual rather than snap on frame 1: {ys:?}"
     );
     assert!(whole(*ys.last().unwrap()), "lands crisp on whole pixel after settle: {ys:?}");
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
+    use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
+
+    struct State {
+        ty: f32,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let spec = RetainedLayerSpec::new(RetainedLayerId(77))
+            .with_translation(rune_motion::Vec2::new(0.0, s.ty))
+            .with_traits(LayerTraits::SUPPORTED_2D.with_composing_ime());
+        el().w_full().h_full().child(
+            el().key("pane")
+                .absolute(10.0, 20.0)
+                .size(160.0, 40.0)
+                .fill(Color::WHITE.alpha(0.8))
+                .child(text("Fallback").font(TextStyle::new(13.0, 500.0)).color(Color::WHITE))
+                .retained_layer(spec),
+        )
+    }
+
+    let mut rt = Runtime::new(State { ty: 0.49 }, view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_font_smoothing(FontSmoothing::Windfoil);
+    rt.text.atlas.outlines.set_support(crate::text::outline::Support::Drawn);
+    rt.frame(0.0);
+
+    let y0 = fill_y_by_alpha(&rt, 0.8);
+    assert!(whole(y0), "resting fallback frame must land crisp on whole pixel: {y0}");
+    let g0: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!g0.is_empty());
+    assert!(g0.iter().all(|g| g.radii[3] == 0.0), "resting fallback text uses Emit::Atlas");
+
+    // Cross the half-pixel boundary (0.49 -> 0.51 px): fallback must reject rounded slice replay
+    // (which would step 1.0 px from 20 -> 21) and paint fresh with true RigidGlide-eased coords.
+    rt.state.ty = 0.51;
+    rt.invalidate();
+    let moving = rt.frame(1.0 / 120.0);
+    let y1 = fill_y_by_alpha(&rt, 0.8);
+    assert!(
+        (y1 - y0).abs() < 0.1,
+        "retained fallback 0.49 -> 0.51 px must ease smoothly without a 1 px step: y0={y0}, y1={y1}"
+    );
+    assert!(moving, "easing fallback must keep runtime clock awake until settled");
+    let g1: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!g1.is_empty());
+    assert!(
+        g1.iter().all(|g| g.radii[3] == 1.0),
+        "fresh-painted Windfoil fallback must switch to Emit::Outline while easing"
+    );
+
+    let mut ys = vec![y1];
+    for _ in 0..45 {
+        let keep_going = rt.frame(1.0 / 120.0);
+        ys.push(fill_y_by_alpha(&rt, 0.8));
+        if !keep_going {
+            break;
+        }
+    }
+    assert!(
+        whole(*ys.last().unwrap()),
+        "retained fallback must land crisp on exact whole pixel at rest: {ys:?}"
+    );
+    let g_end: Vec<_> = rt.instances.iter().filter(|i| i.params[1] == KIND_GLYPH).collect();
+    assert!(!g_end.is_empty());
+    assert!(
+        g_end.iter().all(|g| g.radii[3] == 0.0),
+        "settled fallback Windfoil text must return to Emit::Atlas"
+    );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
