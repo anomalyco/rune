@@ -26,6 +26,8 @@ mod virtual_rows;
 #[cfg(test)]
 mod description_tests;
 #[cfg(test)]
+mod drop_indicator_tests;
+#[cfg(test)]
 mod drop_onto_tests;
 #[cfg(test)]
 mod focus_and_return_tests;
