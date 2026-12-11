@@ -268,31 +268,43 @@ fn launch_frames_hold_two_drawables_until_the_window_rests() {
 #[test]
 fn a_requested_frame_latency_only_lowers_the_default() {
     use crate::window::surface::{
-        FRAME_LATENCY, effective_frame_latency, frame_latency, frame_latency_for_refresh,
+        ALLOW_FRAME_LATENCY, FRAME_LATENCY, effective_frame_latency, frame_latency,
+        frame_latency_for_refresh,
     };
 
-    // macOS automatic default always keeps default_latency (2, 3 drawables) across every refresh
-    // rate, including 60 Hz, so nextDrawable() never stalls continuous scrolling to 30 Hz.
+    let expected_allow = cfg!(any(
+        target_os = "macos",
+        all(unix, not(target_os = "ios"), not(target_os = "android")),
+    ));
+    assert_eq!(
+        ALLOW_FRAME_LATENCY, expected_allow,
+        "ALLOW_FRAME_LATENCY must be true on macOS and desktop Unix/Linux and false on Windows/mobile",
+    );
+
+    // Platforms that honour frame_latency (macOS and desktop Unix/Linux) keep default_latency (2)
+    // when unset across every refresh rate, including 60 Hz, so ordinary windows and animating
+    // overlays never regress to 2-image stalls.
     for hz in [24.0, 48.0, 59.94, 60.0, 65.0, 75.0, 90.0, 120.0, 144.0, 240.0] {
-        assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "macOS {hz} Hz keeps 3 drawables");
+        assert_eq!(effective_frame_latency(None, true, 2, Some(hz)), 2, "unset at {hz} Hz keeps default 2");
     }
     for unknown in [None, Some(0.0), Some(-60.0), Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY)] {
-        assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "macOS {unknown:?} keeps 3 drawables");
+        assert_eq!(effective_frame_latency(None, true, 2, unknown), 2, "unset at {unknown:?} keeps default 2");
     }
 
-    // Explicit requests remain honoured on macOS (clamped to 1..=2; e.g. Some(1) for auxiliary windows).
+    // Explicit requests are honoured on macOS and desktop Unix/Linux (clamped to 1..=2).
     for refresh in [None, Some(60.0), Some(120.0)] {
         assert_eq!(effective_frame_latency(Some(0), true, 2, refresh), 1, "clamps 0 up to 1 ({refresh:?})");
-        assert_eq!(effective_frame_latency(Some(1), true, 2, refresh), 1, "Some(1) honours 2 drawables ({refresh:?})");
-        assert_eq!(effective_frame_latency(Some(2), true, 2, refresh), 2, "Some(2) honours 3 drawables ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(1), true, 2, refresh), 1, "Some(1) honours 1 ({refresh:?})");
+        assert_eq!(effective_frame_latency(Some(2), true, 2, refresh), 2, "Some(2) honours 2 ({refresh:?})");
         assert_eq!(effective_frame_latency(Some(3), true, 2, refresh), 2, "clamps above 2 down to 2 ({refresh:?})");
         assert_eq!(effective_frame_latency(Some(u32::MAX), true, 2, refresh), 2);
     }
 
-    // Linux (default 2) and Windows (default 1): ignore both request and refresh rate.
+    // Platforms that ignore frame_latency (Windows fixed at 1 for its waitable Slot, mobile at 2)
+    // keep default_latency for every request and refresh rate.
     for refresh in [None, Some(60.0), Some(120.0)] {
         for req in [None, Some(0), Some(1), Some(2), Some(3), Some(u32::MAX)] {
-            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "Linux ignores ({req:?}, {refresh:?})");
+            assert_eq!(effective_frame_latency(req, false, 2, refresh), 2, "mobile ignores ({req:?}, {refresh:?})");
             assert_eq!(effective_frame_latency(req, false, 1, refresh), 1, "Windows ignores ({req:?}, {refresh:?})");
         }
     }
@@ -301,11 +313,20 @@ fn a_requested_frame_latency_only_lowers_the_default() {
     assert_eq!(frame_latency(None), FRAME_LATENCY);
     assert_eq!(frame_latency_for_refresh(None, Some(60.0)), FRAME_LATENCY);
     assert_eq!(frame_latency_for_refresh(None, Some(120.0)), FRAME_LATENCY);
-    let expected_one = if cfg!(target_os = "macos") { 1 } else { FRAME_LATENCY };
+    let expected_one = if ALLOW_FRAME_LATENCY { 1 } else { FRAME_LATENCY };
     assert_eq!(frame_latency(Some(0)), expected_one);
     assert_eq!(frame_latency(Some(1)), expected_one);
     assert_eq!(frame_latency(Some(2)), FRAME_LATENCY);
     assert_eq!(frame_latency(Some(9)), FRAME_LATENCY);
+
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(FRAME_LATENCY, 2);
+        assert!(ALLOW_FRAME_LATENCY);
+        assert_eq!(frame_latency(None), 2);
+        assert_eq!(frame_latency(Some(1)), 1);
+        assert_eq!(frame_latency(Some(2)), 2);
+    }
 }
 
 /// The poll's timer on the runtime's logical clock.

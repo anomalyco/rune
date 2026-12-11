@@ -6,7 +6,7 @@ use crate::render::{Gpu, Renderer, SurfaceSetupError};
 
 use super::{
     WideColorBlend, blend_target, configure_checked, effective_srgb_blend_for_config,
-    surface_config_with_blend,
+    surface_config_with_latency,
 };
 
 /// What a host asks of every surface it configures and the renderer that draws into it.
@@ -37,12 +37,11 @@ pub(crate) fn configure_surface<T>(
     adjust: impl FnOnce(&mut wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>) -> Result<T, SurfaceSetupError>,
     refused: impl FnOnce() -> String,
 ) -> Result<(wgpu::SurfaceConfiguration, T), SurfaceSetupError> {
-    let (mut config, translucent) = surface_config_with_blend(
+    let (mut config, translucent) = surface_config_with_latency(
         surface, &gpu.adapter, size, params.srgb_blend, params.frame_callback_paced,
-        params.wide_color, params.wide_color_blend, params.vsync,
+        params.wide_color, params.wide_color_blend, params.vsync, params.frame_latency,
     )
     .ok_or_else(|| SurfaceSetupError::unsupported(unsupported))?;
-    config.desired_maximum_frame_latency = params.frame_latency;
     let answer = adjust(&mut config, translucent)?;
     // A refused configuration (the driver's, or a device that is gone) leaves a surface wgpu
     // panics on its next drawable; on a live device with an automatic pick, the fallback chain

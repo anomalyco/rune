@@ -517,9 +517,12 @@ impl<T: 'static> OverlaySpec<T> {
         /// values set an explicit distance; zero, negative, or non-finite values restore the
         /// platform default for this overlay even if the app sets a custom distance.
         wheel_line(points: f32) => wheel_line = Some(crate::app::normalize_wheel_line(points));
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
-        /// opt-in for auxiliary overlays). Ignored on Windows, Linux, web.
+        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
+        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
+        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
+        /// overlays). On Wayland layer-shell overlays with vsync enabled, explicit
+        /// `.frame_latency(1)` pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan
+        /// drivers keep the minimum swapchain image count. Ignored on Windows, mobile, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

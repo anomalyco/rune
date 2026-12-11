@@ -122,26 +122,35 @@ mod wide_color_tests;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FRAME_LATENCY: u32 = if cfg!(target_os = "windows") { 1 } else { 2 };
 
+/// Whether the current target honours an explicit `.frame_latency(...)` request: macOS and
+/// desktop Unix (Linux/BSD). Windows keeps `FRAME_LATENCY` (`1`) for its waitable swap-chain
+/// slot; mobile platforms (iOS, Android) and the web ignore it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ALLOW_FRAME_LATENCY: bool = cfg!(any(
+    target_os = "macos",
+    all(unix, not(target_os = "ios"), not(target_os = "android")),
+));
+
 /// Resolves an optional `frame_latency` request for a platform whose default is
 /// `default_latency`.
 ///
-/// Only macOS honours `requested` (clamped to `1..=2`, where `1` = 2 drawables and `2` = 3
-/// drawables); Windows, Linux, and the web ignore it and keep `default_latency`. When `requested`
-/// is `None`, macOS keeps `default_latency` (`2`, 3 drawables) across all display refresh rates,
-/// including 60 Hz: WindowServer holds one drawable through VSync scanout and compositor handoff
-/// while the next is queued/rendering, so capping a 60 Hz main window to 2 drawables blocks
-/// `nextDrawable()` for ~11–14 ms and drops continuous trackpad scrolling to 30 Hz. With 3
-/// drawables, `LaunchDrawables` still caps new windows to 2 drawables through launch and Metal
-/// allocates the third lazily when any frame needs one while the other two are held. Explicit `.frame_latency(1)`
-/// callers (such as auxiliary windows) continue to receive `1` (2 drawables).
+/// Platforms with `honours_request == true` (macOS and desktop Unix/Linux) honour `requested`
+/// clamped to `1..=2` (where `1` requests 2 drawables/swapchain images and `2` requests 3);
+/// Windows (fixed at `1` for its waitable `Slot`), mobile platforms, and the web ignore it and
+/// keep `default_latency`. When `requested` is `None`, both macOS and Linux keep
+/// `default_latency` (`2`) across all refresh rates — on macOS including 60 Hz so
+/// `nextDrawable()` never stalls continuous scrolling to 30 Hz (while `LaunchDrawables` caps new
+/// windows to 2 drawables through launch), and on Linux so ordinary windows and animating overlays
+/// keep triple-buffered pacing. Explicit `.frame_latency(1)` callers (auxiliary windows and
+/// rarely-presenting overlays) receive `1`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn effective_frame_latency(
     requested: Option<u32>,
-    is_macos: bool,
+    honours_request: bool,
     default_latency: u32,
     _refresh_hz: Option<f64>,
 ) -> u32 {
-    if !is_macos {
+    if !honours_request {
         return default_latency;
     }
     match requested {
@@ -151,19 +160,19 @@ pub(crate) fn effective_frame_latency(
     }
 }
 
-/// The frame latency a surface asked for `requested` gets on the current platform (macOS defaults
-/// to `FRAME_LATENCY`, 3 drawables, when `requested` is `None`).
+/// The frame latency a surface asked for `requested` gets on the current platform (defaults to
+/// `FRAME_LATENCY` when `requested` is `None`).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn frame_latency(requested: Option<u32>) -> u32 {
     frame_latency_for_refresh(requested, None)
 }
 
-/// The frame latency a surface asked for `requested` gets on the current platform. macOS keeps
-/// `FRAME_LATENCY` (3 drawables) across all refresh rates unless an explicit `requested` value is
-/// passed.
+/// The frame latency a surface asked for `requested` gets on the current platform. Defaults to
+/// `FRAME_LATENCY` across all refresh rates unless an explicit `requested` value is passed on a
+/// platform with `ALLOW_FRAME_LATENCY`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn frame_latency_for_refresh(requested: Option<u32>, refresh_hz: Option<f64>) -> u32 {
-    effective_frame_latency(requested, cfg!(target_os = "macos"), FRAME_LATENCY, refresh_hz)
+    effective_frame_latency(requested, ALLOW_FRAME_LATENCY, FRAME_LATENCY, refresh_hz)
 }
 
 /// Resolves automatic macOS frame latency (`FRAME_LATENCY`, 3 drawables across all display
@@ -243,31 +252,57 @@ pub(crate) const fn pacing_for_present_mode(
 
 /// Picks the swap-chain presentation mode from the surface's advertised `modes`, honouring an
 /// opt-in `vsync == false` request (`App::vsync(false)`) where `allow_no_vsync` is true (every
-/// desktop platform: macOS, Windows, and desktop Unix/Linux).
+/// desktop platform: macOS, Windows, and desktop Unix/Linux) and pairing an explicit
+/// `frame_latency <= 1` request on frame-callback-paced Wayland surfaces with
+/// [`wgpu::PresentMode::Fifo`].
 ///
 /// When `!vsync && allow_no_vsync`, selects [`wgpu::PresentMode::AutoNoVsync`], which `wgpu`
 /// resolves against `modes` in `Immediate -> Mailbox -> Fifo` order (and disables
 /// `CAMetalLayer.displaySyncEnabled` on both Rune's native Metal backend and `wgpu-hal`'s Metal
-/// backend). On mobile platforms (iOS, Android) or when `vsync` is true, keeps the default policy:
-/// surfaces that pace every commit on a host frame callback (Wayland's `wl_surface.frame` or
-/// Android's `Choreographer.FrameCallback`, `frame_callback_paced == true`) prefer
-/// [`wgpu::PresentMode::Mailbox`] when offered (so the Vulkan WSI driver does not stack a
-/// blocking FIFO barrier on top of the frame callback), and all others keep
-/// [`wgpu::PresentMode::AutoVsync`].
+/// backend). When `vsync` is true (or on mobile where `allow_no_vsync` is false):
+/// - Frame-callback-paced surfaces (`wl_surface.frame` on Wayland) that opted into
+///   `frame_latency <= 1` prefer [`wgpu::PresentMode::Fifo`] (falling back to `AutoVsync`)
+///   instead of `Mailbox`, because Vulkan drivers typically allocate 3+ swapchain images under
+///   `Mailbox` even with `min_image_count = 2`; gating every present on `wl_surface.frame`
+///   means a FIFO slot is already free when the surface presents.
+/// - Default (`frame_latency >= 2`) frame-callback-paced surfaces (Wayland or Android's
+///   `Choreographer.FrameCallback`) prefer [`wgpu::PresentMode::Mailbox`] when offered so Vulkan
+///   WSI does not stack a blocking FIFO barrier on top of the frame callback.
+/// - All other surfaces keep [`wgpu::PresentMode::AutoVsync`].
 #[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn present_mode_with_latency(
+    modes: &[wgpu::PresentMode],
+    frame_callback_paced: bool,
+    vsync: bool,
+    allow_no_vsync: bool,
+    frame_latency: u32,
+) -> wgpu::PresentMode {
+    if !vsync && allow_no_vsync {
+        wgpu::PresentMode::AutoNoVsync
+    } else if frame_callback_paced && frame_latency <= 1 {
+        if modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::AutoVsync
+        }
+    } else if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
+    } else {
+        wgpu::PresentMode::AutoVsync
+    }
+}
+
+/// [`present_mode_with_latency`] using the default unset frame latency (`2`) for
+/// frame-callback-paced surfaces.
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn present_mode_with(
     modes: &[wgpu::PresentMode],
     frame_callback_paced: bool,
     vsync: bool,
     allow_no_vsync: bool,
 ) -> wgpu::PresentMode {
-    if !vsync && allow_no_vsync {
-        wgpu::PresentMode::AutoNoVsync
-    } else if frame_callback_paced && modes.contains(&wgpu::PresentMode::Mailbox) {
-        wgpu::PresentMode::Mailbox
-    } else {
-        wgpu::PresentMode::AutoVsync
-    }
+    present_mode_with_latency(modes, frame_callback_paced, vsync, allow_no_vsync, 2)
 }
 
 /// Picks the default (vsync-enabled) swap-chain presentation mode from the surface's advertised
@@ -512,11 +547,52 @@ pub(crate) fn surface_config_with(
     )
 }
 
-/// Like [`surface_config_with`], selecting `ExtendedSrgb` when `wide_color` is set and
-/// `wide_color_blend == WideColorBlend::Srgb` (honouring `srgb_blend`).
+/// Builds a [`wgpu::SurfaceConfiguration`] from queried surface capabilities `caps` using
+/// `frame_latency` for both `desired_maximum_frame_latency` and present-mode selection.
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn surface_config_with_blend(
+pub(crate) fn surface_config_from_caps(
+    caps: &wgpu::SurfaceCapabilities,
+    backend: wgpu::Backend,
+    (width, height): (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+    frame_latency: u32,
+) -> Option<wgpu::SurfaceConfiguration> {
+    let (format, view_formats, color_space) =
+        select_surface_format_with(caps, srgb_blend, wide_color, wide_color_blend)?;
+    // On Metal, omit dead `COPY_DST` (retained damage restores through the fullscreen `Blit`
+    // pipeline on Metal, #4136) and defer `COPY_SRC` so `CAMetalLayer.framebufferOnly` starts
+    // `true` (preserving Apple Silicon AFBC compression, #4388). Hosts lazily upgrade `COPY_SRC`
+    // only when a frame needs backdrop sampling (`ActivePass::split`) or staged frame capture.
+    // Other backends keep eager `COPY_SRC | COPY_DST` as advertised by `caps.usages`.
+    Some(wgpu::SurfaceConfiguration {
+        usage: initial_surface_usage(caps.usages, backend),
+        format,
+        color_space,
+        width,
+        height,
+        desired_maximum_frame_latency: frame_latency,
+        present_mode: present_mode_with_latency(
+            &caps.present_modes,
+            frame_callback_paced,
+            vsync,
+            ALLOW_NO_VSYNC,
+            frame_latency,
+        ),
+        alpha_mode: wgpu::CompositeAlphaMode::Auto,
+        view_formats,
+    })
+}
+
+/// Like [`surface_config_with_blend`], using an explicit `frame_latency` so both
+/// `desired_maximum_frame_latency` and Wayland present-mode selection reflect it.
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_with_latency(
     surface: &wgpu::Surface,
     adapter: &wgpu::Adapter,
     (width, height): (u32, u32),
@@ -525,6 +601,7 @@ pub(crate) fn surface_config_with_blend(
     wide_color: bool,
     wide_color_blend: WideColorBlend,
     vsync: bool,
+    frame_latency: u32,
 ) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
     let (width, height) = drawable_size(None, (width, height), adapter.limits().max_texture_dimension_2d);
     // The surface is asked what it can do once. A Vulkan driver answers each part of that with a
@@ -534,28 +611,45 @@ pub(crate) fn surface_config_with_blend(
     // such requests and 52 round trips; asked once, after 16 and 32. What follows is
     // `get_default_config`'s answer.
     let caps = surface.get_capabilities(adapter);
-    let (format, view_formats, color_space) =
-        select_surface_format_with(&caps, srgb_blend, wide_color, wide_color_blend)?;
-    let mut config = wgpu::SurfaceConfiguration {
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        format,
-        color_space,
-        width,
-        height,
-        desired_maximum_frame_latency: FRAME_LATENCY,
-        present_mode: wgpu::PresentMode::AutoVsync,
-        alpha_mode: wgpu::CompositeAlphaMode::Auto,
-        view_formats,
-    };
-    // On Metal, omit dead `COPY_DST` (retained damage restores through the fullscreen `Blit`
-    // pipeline on Metal, #4136) and defer `COPY_SRC` so `CAMetalLayer.framebufferOnly` starts
-    // `true` (preserving Apple Silicon AFBC compression, #4388). Hosts lazily upgrade `COPY_SRC`
-    // only when a frame needs backdrop sampling (`ActivePass::split`) or staged frame capture.
-    // Other backends keep eager `COPY_SRC | COPY_DST` as advertised by `caps.usages`.
-    config.usage = initial_surface_usage(caps.usages, adapter.get_info().backend);
-    config.present_mode = present_mode_with(&caps.present_modes, frame_callback_paced, vsync, ALLOW_NO_VSYNC);
-    config.desired_maximum_frame_latency = FRAME_LATENCY;
+    let config = surface_config_from_caps(
+        &caps,
+        adapter.get_info().backend,
+        (width, height),
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        frame_latency,
+    )?;
     Some((config, crate::render::translucency::mode_of(&caps, adapter)))
+}
+
+/// Like [`surface_config_with`], selecting `ExtendedSrgb` when `wide_color` is set and
+/// `wide_color_blend == WideColorBlend::Srgb` (honouring `srgb_blend`).
+#[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn surface_config_with_blend(
+    surface: &wgpu::Surface,
+    adapter: &wgpu::Adapter,
+    size: (u32, u32),
+    srgb_blend: bool,
+    frame_callback_paced: bool,
+    wide_color: bool,
+    wide_color_blend: WideColorBlend,
+    vsync: bool,
+) -> Option<(wgpu::SurfaceConfiguration, Option<wgpu::CompositeAlphaMode>)> {
+    surface_config_with_latency(
+        surface,
+        adapter,
+        size,
+        srgb_blend,
+        frame_callback_paced,
+        wide_color,
+        wide_color_blend,
+        vsync,
+        FRAME_LATENCY,
+    )
 }
 
 /// The format Rune renders into on a surface configured as `format`: its non-sRGB view when the
