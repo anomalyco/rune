@@ -77,6 +77,7 @@ impl HostedWindow {
             && !self.inspect.woken
             && !self.pending()
             && !self.app.overlay_fading()
+            && !self.app.text_idle_owed()
     }
 }
 
@@ -255,6 +256,27 @@ pub(super) fn run(
             break;
         }
         if pool.windows.iter().any(window_needs_immediate_work) {
+            continue;
+        }
+
+        let mut ran_text_idle = false;
+        let active = pool.active;
+        for idx in active.into_iter().chain((0..pool.windows.len()).filter(move |&i| active != Some(i))) {
+            let win = &mut pool.windows[idx];
+            if win.finished() {
+                continue;
+            }
+            if win.app.text_idle_owed() {
+                if win.inspect.presented_frame > 0 {
+                    let _stages = win.observability.scope_stages(None);
+                    let _ = win.app.text_idle_turn();
+                    ran_text_idle = true;
+                } else if active == Some(idx) {
+                    break;
+                }
+            }
+        }
+        if ran_text_idle {
             continue;
         }
 

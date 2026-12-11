@@ -59,7 +59,7 @@ pub(in crate::tooling::headless) fn try_run_shuttered_frame(
     let shot = state.frame_shot(k);
     let first_pixels = state.args.first_pixels && k == 0;
     let want_pixels = shot.dump || shot.video || shot.sink || shot.snap || first_pixels;
-    let in_gpu_range = state.gpu_sink.is_some()
+    let in_gpu_range = state.has_gpu_sink()
         && k >= state.start_frame
         && k < state.start_frame.saturating_add(state.frames);
     if !want_pixels && !in_gpu_range {
