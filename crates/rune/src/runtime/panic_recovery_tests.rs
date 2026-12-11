@@ -31,7 +31,7 @@ fn state_machine_transitions_healthy_panicked_recovering_and_repeat_window() {
     let mut state = RecoveryState::Healthy;
 
     // First panic transitions Healthy -> Panicked(count=1, repeat=false).
-    let eff = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::View, message: "boom".into(), now: 1.0 });
+    let eff = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::View, message: "boom".into(), location: None, context: None, now: 1.0 });
     assert_eq!(eff.into_iter().collect::<Vec<_>>(), vec![RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild]);
     let RecoveryState::Panicked { report } = &state else { panic!("expected Panicked") };
     assert_eq!(report.phase(), PanicPhase::View);
@@ -46,7 +46,7 @@ fn state_machine_transitions_healthy_panicked_recovering_and_repeat_window() {
     assert!(matches!(state, RecoveryState::Recovering { recovered_at, prior_count: 1 } if recovered_at == 2.0));
 
     // Second panic within REPEAT_WINDOW_SECS flags is_repeat() and increments count.
-    let eff = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::View, message: "boom again".into(), now: 2.5 });
+    let eff = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::View, message: "boom again".into(), location: None, context: None, now: 2.5 });
     assert_eq!(eff.into_iter().collect::<Vec<_>>(), vec![RecoveryEffect::NotifyApp, RecoveryEffect::Rebuild]);
     let RecoveryState::Panicked { report } = &state else { panic!("expected Panicked") };
     assert_eq!(report.count(), 2);
@@ -61,7 +61,7 @@ fn state_machine_transitions_healthy_panicked_recovering_and_repeat_window() {
     assert_eq!(state, RecoveryState::Healthy);
 
     // A fresh panic after returning to Healthy starts again at count = 1, repeat = false.
-    let _ = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::Handler, message: "later".into(), now: 20.0 });
+    let _ = step(&mut state, RecoveryEvent::Panicked { phase: PanicPhase::Handler, message: "later".into(), location: None, context: None, now: 20.0 });
     let RecoveryState::Panicked { report } = &state else { panic!("expected Panicked") };
     assert_eq!(report.count(), 1);
     assert!(!report.is_repeat());
@@ -557,4 +557,247 @@ fn non_string_panic_payload_formats_cleanly() {
     rt.frame(0.0);
     assert_eq!(rt.panic_report().map(|r| r.message()), Some("<non-string panic>"));
     assert!(has_key(&rt, "rune-panic-fallback"));
+}
+
+#[test]
+fn panic_report_size_stays_within_32_byte_budget() {
+    assert!(
+        std::mem::size_of::<crate::PanicReport>() <= 32,
+        "PanicReport grew to {} bytes (budget <= 32)",
+        std::mem::size_of::<crate::PanicReport>()
+    );
+}
+
+#[test]
+fn panic_report_carries_window_and_element_context_while_default_leaves_panic_hook_untouched() {
+    let before_attempts = crate::runtime::panic_recovery::hook_install_attempts_on_this_thread();
+
+    // 1. View panic with a window key records `window=<key>` context and leaves location None.
+    let view_spec = AppSpec::new("ctx-view", (320.0, 200.0), || (), |_, _| -> crate::El {
+        panic!("view context boom")
+    });
+    let mut rt = App::new(view_spec)
+        .recover_panics(true)
+        .headless_runtime((320.0, 200.0), Env::default());
+    rt.set_window_key(Some("embed-main"));
+    rt.frame(0.0);
+
+    let report = rt.panic_report().expect("view panic report");
+    assert_eq!(report.phase(), PanicPhase::View);
+    assert_eq!(report.message(), "view context boom");
+    assert_eq!(report.context(), Some("window=embed-main"));
+    assert_eq!(report.location(), None, "default recover_panics must not capture location");
+    assert_eq!(report.details(), "[view] view context boom (window=embed-main)");
+
+    // 2. Press handler panic on a keyed element records both window key and element path.
+    let handler_spec = AppSpec::new("ctx-handler", (320.0, 200.0), || (), |_, _| {
+        el().key("save-btn")
+            .size(80.0, 40.0)
+            .on_press(|_: &mut ()| panic!("press context boom"))
+    });
+    let mut rt = App::new(handler_spec)
+        .recover_panics(true)
+        .headless_runtime((320.0, 200.0), Env::default());
+    rt.set_window_key(Some("editor"));
+    rt.frame(0.0);
+    click_key(&mut rt, "save-btn");
+
+    let report = rt.panic_report().expect("handler panic report");
+    assert_eq!(report.phase(), PanicPhase::Handler);
+    assert_eq!(report.message(), "press context boom");
+    let ctx = report.context().expect("handler context");
+    assert!(ctx.contains("window=editor"), "expected window key in {ctx:?}");
+    assert!(ctx.contains("save-btn"), "expected element key/path in {ctx:?}");
+    assert_eq!(report.location(), None);
+
+    // 3. on_mount handler panic records element key context too.
+    let mount_spec = AppSpec::new("ctx-mount", (320.0, 200.0), || (), |_, _| {
+        el().key("mounted-card")
+            .size(80.0, 40.0)
+            .on_mount(|_: &mut (), _| panic!("mount context boom"))
+    });
+    let mut rt = App::new(mount_spec)
+        .recover_panics(true)
+        .headless_runtime((320.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let report = rt.panic_report().expect("mount panic report");
+    assert_eq!(report.phase(), PanicPhase::Handler);
+    assert_eq!(report.context(), Some("element=mounted-card"));
+    assert_eq!(report.location(), None);
+
+    assert_eq!(
+        crate::runtime::panic_recovery::hook_install_attempts_on_this_thread(),
+        before_attempts,
+        "default recover_panics(true) must never attempt to install std::panic::set_hook"
+    );
+}
+
+#[test]
+fn opt_in_capture_panic_location_records_file_line_col_in_view_and_handler_only_inside_scope() {
+    // Outside an active capture scope, recording a location is ignored.
+    let caller = std::panic::Location::caller();
+    assert_eq!(
+        crate::runtime::panic_recovery::record_location_for_test(Some(caller)),
+        None,
+        "location capture must stay inactive outside recovery scopes"
+    );
+
+    // 1. View panic with capture_panic_location(true) delivers file:line:col and context to on_panic.
+    #[derive(Default)]
+    struct State {
+        panic_line: Cell<u32>,
+        seen: Vec<(PanicPhase, String, Option<String>, Option<String>)>,
+    }
+    let spec = AppSpec::new("loc-view", (320.0, 200.0), State::default, |s: &State, _| -> crate::El {
+        s.panic_line.set(line!() + 1);
+        panic!("located view boom")
+    });
+    let mut rt = App::new(spec)
+        .capture_panic_location(true)
+        .on_panic(|s: &mut State, report, _tx| {
+            s.seen.push((
+                report.phase(),
+                report.message().to_owned(),
+                report.location().map(str::to_owned),
+                report.context().map(str::to_owned),
+            ));
+        })
+        .headless_runtime((320.0, 200.0), Env::default());
+    rt.set_window_key(Some("ios-embed"));
+    rt.frame(0.0);
+
+    assert_eq!(rt.state.seen.len(), 1);
+    let (phase, msg, loc, ctx) = &rt.state.seen[0];
+    assert_eq!(*phase, PanicPhase::View);
+    assert_eq!(msg, "located view boom");
+    assert_eq!(ctx.as_deref(), Some("window=ios-embed"));
+    let loc = loc.as_deref().expect("opt-in location must be populated");
+    assert!(
+        loc.contains("panic_recovery_tests.rs:") && loc.contains(&format!(":{}:", rt.state.panic_line.get())),
+        "unexpected view panic location {loc:?}"
+    );
+    let report = rt.panic_report().expect("view report");
+    assert_eq!(report.location(), Some(loc));
+    assert!(report.details().contains(loc), "details() should include location: {}", report.details());
+
+    // 2. Handler panic with capture_panic_location(true) captures both element context and location.
+    #[derive(Default)]
+    struct HandlerState {
+        panic_line: Cell<u32>,
+    }
+    let spec = AppSpec::new("loc-handler", (320.0, 200.0), HandlerState::default, |_: &HandlerState, _| {
+        el().key("boom-btn")
+            .size(80.0, 40.0)
+            .on_press(|s: &mut HandlerState| {
+                s.panic_line.set(line!() + 1);
+                panic!("located handler boom");
+            })
+    });
+    let mut rt = App::new(spec)
+        .recover_panics(true)
+        .capture_panic_location(true)
+        .headless_runtime((320.0, 200.0), Env::default());
+    rt.frame(0.0);
+    click_key(&mut rt, "boom-btn");
+
+    let report = rt.panic_report().expect("handler report");
+    assert_eq!(report.phase(), PanicPhase::Handler);
+    let loc = report.location().expect("opt-in handler location");
+    assert!(
+        loc.contains("panic_recovery_tests.rs:") && loc.contains(&format!(":{}:", rt.state.panic_line.get())),
+        "unexpected handler panic location {loc:?}"
+    );
+    assert!(
+        report.context().is_some_and(|c| c.contains("boom-btn")),
+        "expected element key in handler context: {:?}",
+        report.context()
+    );
+}
+#[test]
+fn nested_capture_disabled_runtime_does_not_consume_or_clobber_outer_location() {
+    use crate::runtime::panic_recovery::{
+        LocationScopeGuard, record_location_into_active_slot_for_test, take_captured_location,
+    };
+
+    // 1. Direct guard nesting: an inner capture-disabled scope must not read, overwrite, or clear
+    //    an outer capture-enabled scope's recorded location slot.
+    let outer_loc = std::panic::Location::caller();
+    let expected_outer = format!("{}:{}:{}", outer_loc.file(), outer_loc.line(), outer_loc.column());
+    {
+        let _outer = LocationScopeGuard::enter(true);
+        record_location_into_active_slot_for_test(Some(outer_loc));
+        {
+            let _inner = LocationScopeGuard::enter(false);
+            let inner_loc = std::panic::Location::caller();
+            record_location_into_active_slot_for_test(Some(inner_loc));
+            assert_eq!(
+                take_captured_location(false),
+                None,
+                "capture-disabled inner scope must not consume outer location"
+            );
+            assert_eq!(
+                take_captured_location(true),
+                None,
+                "capture must stay paused while capture-disabled inner scope is active"
+            );
+        }
+        assert_eq!(
+            take_captured_location(true).as_deref(),
+            Some(expected_outer.as_str()),
+            "dropping capture-disabled inner scope must leave outer location slot intact"
+        );
+    }
+
+    // 2. End-to-end nested runtimes: outer capture-enabled runtime steps an inner capture-disabled
+    //    runtime that catches its own panic, then outer itself panics and still captures its own
+    //    source location.
+    struct OuterState {
+        inner_saw_location: Option<String>,
+        outer_panic_line: Cell<u32>,
+    }
+    let outer_spec = AppSpec::new(
+        "outer-loc",
+        (320.0, 200.0),
+        || OuterState {
+            inner_saw_location: Some("sentinel".into()),
+            outer_panic_line: Cell::new(0),
+        },
+        |_: &OuterState, _| el(),
+    );
+    let mut outer = App::new(outer_spec)
+        .recover_panics(true)
+        .capture_panic_location(true)
+        .headless_runtime((320.0, 200.0), Env::default());
+
+    outer.update(|s, _| {
+        let inner_spec = AppSpec::new("inner-no-loc", (200.0, 120.0), || (), |_: &(), _| -> crate::El {
+            panic!("inner view boom")
+        });
+        let mut inner = App::new(inner_spec)
+            .recover_panics(true)
+            .headless_runtime((200.0, 120.0), Env::default());
+        inner.frame(0.0);
+        let inner_report = inner.panic_report().expect("inner panic caught");
+        assert_eq!(inner_report.message(), "inner view boom");
+        s.inner_saw_location = inner_report.location().map(str::to_owned);
+
+        s.outer_panic_line.set(line!() + 1);
+        panic!("outer update boom");
+    });
+
+    assert_eq!(
+        outer.state.inner_saw_location, None,
+        "nested capture-disabled runtime must not capture outer location"
+    );
+    let outer_report = outer.panic_report().expect("outer panic caught");
+    assert_eq!(outer_report.phase(), PanicPhase::Update);
+    assert_eq!(outer_report.message(), "outer update boom");
+    let loc = outer_report
+        .location()
+        .expect("outer capture-enabled runtime must still capture its own location");
+    assert!(
+        loc.contains("panic_recovery_tests.rs:")
+            && loc.contains(&format!(":{}:", outer.state.outer_panic_line.get())),
+        "unexpected outer panic location {loc:?}"
+    );
 }

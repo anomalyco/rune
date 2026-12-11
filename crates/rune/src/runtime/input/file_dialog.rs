@@ -166,6 +166,7 @@ impl RuntimeCore {
         let _key_guard = crate::compose::suppress_offscreen_refusal_keys();
         let mut one = self.transaction(app);
         if self.panic_recovery_enabled() {
+            let _loc = crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled());
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 cb(self, app, &mut one);
                 self.latch_requests(app, &mut one);

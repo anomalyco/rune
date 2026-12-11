@@ -115,12 +115,16 @@ unsafe fn apply_pacing_event(
 ) {
     let effects = {
         let mut guard = pacer.lock().unwrap_or_else(|e| e.into_inner());
-        guard.step(event)
+        guard.step_pure(event)
     };
     for effect in effects {
         match effect {
             PacingEffect::ScheduleTimer { attempt, delay } => {
                 schedule_fallback_timer(Arc::clone(pacer), Arc::clone(slot), attempt, delay);
+            }
+            PacingEffect::WatchdogTripped(report) => {
+                // Emit outside the pacer mutex so diagnostic hooks never run under Rune's lock.
+                report.emit_diagnostic(None);
             }
             PacingEffect::DeliverTick => {
                 if let Some(view) = slot.upgrade() {
@@ -141,7 +145,7 @@ unsafe fn apply_pacing_event(
 }
 
 fn record_pacing_event(pacer: &Mutex<Pacer>, event: PacingEvent) {
-    let _effects = pacer.lock().unwrap_or_else(|e| e.into_inner()).step(event);
+    let _effects = pacer.lock().unwrap_or_else(|e| e.into_inner()).step_pure(event);
     debug_assert!(_effects.is_empty());
 }
 
@@ -296,6 +300,21 @@ impl DisplayLink {
         };
         // SAFETY: `set_paused` is called exclusively on UIKit's main thread.
         unsafe { apply_pacing_event(&self.pacer, slot, event) };
+    }
+
+    /// Re-arms the 250 ms native-tick watchdog after returning to the foreground or reattaching
+    /// the rendering layer while keeping ordinary idle pause/resume cycles zero-timer.
+    pub(super) unsafe fn on_foreground(&mut self, slot: &Arc<WakeSlot>) {
+        // SAFETY: `on_foreground` is called exclusively on UIKit's main thread.
+        unsafe {
+            apply_pacing_event(
+                &self.pacer,
+                slot,
+                PacingEvent::Foreground {
+                    now: crate::time::now(),
+                },
+            );
+        }
     }
 
     pub(super) unsafe fn invalidate(&mut self) {

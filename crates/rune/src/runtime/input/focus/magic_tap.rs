@@ -55,6 +55,7 @@ impl RuntimeCore {
             return false;
         }
         self.kbd.in_magic_tap = true;
+        let _loc = self.panic_recovery_enabled().then(|| crate::runtime::panic_recovery::LocationScopeGuard::enter(self.panic_location_capture_enabled()));
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.dispatch_magic_tap_inner(app, target)
         }));

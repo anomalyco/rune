@@ -254,6 +254,9 @@ pub use platform::embed;
 pub use platform::idle_inhibit::{
     KeepAwakeError, KeepAwakeGuard, KeepAwakeScope, keep_awake_supported,
 };
+/// Pure, clock-injected display-link pacing and post-foreground watchdog state machines
+/// (compiled on every target so embedded hosts can drive and unit-test pacing off-device).
+pub use rune_present::pacing::ios as pacing;
 #[cfg(target_os = "ios")]
 pub use platform::ios;
 pub use platform::hour_cycle::system_hour_cycle;

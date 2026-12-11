@@ -736,8 +736,133 @@ fn layer_host_reattach_preserves_compact_wide_color_depth_on_main(_mtm: MainThre
     drop(layer1);
 }
 
+
+fn layer_host_from_core_animation_layer_app_recovers_view_panic_on_main(_mtm: MainThreadMarker) {
+    use std::cell::Cell;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    use crate::{App, PanicPhase, text};
+
+    // 1. Null CAMetalLayer fails fast with EmbedError::Surface without running App::init.
+    let init_ran = Arc::new(AtomicBool::new(false));
+    let init_flag = Arc::clone(&init_ran);
+    let null_spec = AppSpec::new("null-embed", (120.0, 80.0), || (), |_: &(), _| col());
+    let null_app = App::new_with(null_spec, move || {
+        init_flag.store(true, Ordering::SeqCst);
+    });
+    // SAFETY: passing null pointer specifically to verify the null-pointer rejection guard.
+    let err = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            std::ptr::null_mut(),
+            null_app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    assert!(matches!(err, Err(super::EmbedError::Surface(_))));
+    assert!(!init_ran.load(Ordering::SeqCst), "invalid CAMetalLayer must not run App::init");
+
+    // 2. Real CAMetalLayer with App-configured panic recovery, opt-in location, compositor, and srgb_blend(false).
+    struct EmbedPanicState {
+        broken: bool,
+        panic_line: Cell<u32>,
+        reports: Arc<Mutex<Vec<(PanicPhase, String, Option<String>, Option<String>)>>>,
+    }
+    struct CountCompositor(Arc<AtomicU32>);
+    impl Compositor<EmbedPanicState> for CountCompositor {
+        fn render(&mut self, f: &mut Frame<'_, EmbedPanicState>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            f.draw_ui();
+        }
+    }
+
+    fn embed_view(s: &EmbedPanicState, _: &mut Cx<EmbedPanicState>) -> El {
+        if s.broken {
+            s.panic_line.set(line!() + 1);
+            panic!("embed view boom");
+        }
+        col().key("embed-healthy").size(120.0, 80.0).child(text("ok"))
+    }
+
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let reports_init = Arc::clone(&reports);
+    let compositor_calls = Arc::new(AtomicU32::new(0));
+    let spec = AppSpec::new(
+        "embed-app-panic",
+        (120.0, 80.0),
+        || unreachable!("App::new_with supplies init"),
+        embed_view,
+    );
+    let app = App::new_with(spec, move || EmbedPanicState {
+        broken: true,
+        panic_line: Cell::new(0),
+        reports: reports_init,
+    })
+    .srgb_blend(false)
+    .capture_panic_location(true)
+    .compositor(CountCompositor(Arc::clone(&compositor_calls)))
+    .on_panic(|s: &mut EmbedPanicState, report, _tx| {
+        s.reports.lock().unwrap().push((
+            report.phase(),
+            report.message().to_owned(),
+            report.context().map(str::to_owned),
+            report.location().map(str::to_owned),
+        ));
+    })
+    .recover_panics_with(|_, report, _| {
+        col().key("embed-custom-fallback").size(120.0, 80.0).child(text(report.details()))
+    });
+
+    // SAFETY: `CAMetalLayer` is a QuartzCore class whose `+new` returns a retained instance.
+    let layer: Retained<AnyObject> = unsafe { msg_send![AnyClass::get(c"CAMetalLayer").expect("QuartzCore"), new] };
+    // SAFETY: `layer` is a valid retained `CAMetalLayer` owned by this test and dropped after `host`.
+    let host = unsafe {
+        LayerHost::from_core_animation_layer_app(
+            Retained::as_ptr(&layer) as *mut std::ffi::c_void,
+            app,
+            (120.0, 80.0),
+            2.0,
+            true,
+            Arc::new(|| {}),
+        )
+    };
+    let Ok(mut host) = host else { return };
+    assert!(!host.runtime().srgb_blend(), "App::srgb_blend(false) must flow into LayerHost");
+    host.runtime_mut().set_window_key(Some("embed-ios"));
+
+    let out = host.frame();
+    assert!(out.drew, "LayerHost must survive a view panic and draw fallback UI");
+    assert!(compositor_calls.load(Ordering::Relaxed) >= 1, "App::compositor must attach on LayerHost");
+
+    let recorded = reports.lock().unwrap();
+    assert_eq!(recorded.len(), 1, "App::on_panic must fire once for the recovered view panic");
+    let (phase, msg, ctx, loc) = &recorded[0];
+    assert_eq!(*phase, PanicPhase::View);
+    assert_eq!(msg, "embed view boom");
+    assert_eq!(ctx.as_deref(), Some("window=embed-ios"));
+    let loc = loc.as_deref().expect("capture_panic_location(true) must populate location");
+    assert!(
+        loc.contains("embed_tests.rs:") && loc.contains(&format!(":{}:", host.runtime().state.panic_line.get())),
+        "unexpected embedded view panic location {loc:?}"
+    );
+    drop(recorded);
+
+    // Fix state, recover, and verify healthy rendering resumes.
+    host.runtime_mut().state.broken = false;
+    host.runtime_mut().recover_panic();
+    let recovered = host.frame();
+    assert!(recovered.drew);
+    assert!(host.runtime().panic_report().is_none());
+
+    drop(host);
+    drop(layer);
+}
 crate::testing::register_main_thread_tests! {
     layer_host_default_enforces_opaque_metal_layer_across_resize => layer_host_default_enforces_opaque_metal_layer_across_resize_on_main,
     layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text => layer_host_transparent_panel_preserves_alpha_across_resize_reattach_and_non_lcd_text_on_main,
     layer_host_reattach_preserves_compact_wide_color_depth => layer_host_reattach_preserves_compact_wide_color_depth_on_main,
+    layer_host_from_core_animation_layer_app_recovers_view_panic => layer_host_from_core_animation_layer_app_recovers_view_panic_on_main,
 }

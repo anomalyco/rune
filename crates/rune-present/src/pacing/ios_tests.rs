@@ -1,12 +1,14 @@
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rune_core::diagnostic::{Diagnostic, DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
 use rune_core::machine::Attempt;
 use rune_core::time::{Instant, now};
 
 use super::{
     Effect, Event, FALLBACK_PERIOD, MAX_TARGET_LEAD_SECS, MAX_TOUCH_AGE_SECS, Pacer, State,
-    TargetPacer, TargetPhase, WATCHDOG_TIMEOUT, resolve_display_link_target, touch_instant,
-    touch_to_frame_latency,
+    TargetPacer, TargetPhase, WATCHDOG_TIMEOUT, WatchdogReason, WatchdogReport,
+    resolve_display_link_target, touch_instant, touch_to_frame_latency,
 };
 
 fn collect(pacer: &mut Pacer, event: Event) -> Vec<Effect> {
@@ -27,6 +29,17 @@ fn expect_timer_then_tick(effects: &[Effect]) -> (Attempt, Duration) {
             Effect::DeliverTick,
         ] => (*attempt, *delay),
         other => panic!("expected [ScheduleTimer, DeliverTick], got {other:?}"),
+    }
+}
+
+fn expect_watchdog_trip(effects: &[Effect]) -> (Attempt, Duration, WatchdogReport) {
+    match effects {
+        [
+            Effect::ScheduleTimer { attempt, delay },
+            Effect::WatchdogTripped(report),
+            Effect::DeliverTick,
+        ] => (*attempt, *delay, *report),
+        other => panic!("expected [ScheduleTimer, WatchdogTripped, DeliverTick], got {other:?}"),
     }
 }
 
@@ -51,12 +64,14 @@ fn watchdog_arms_on_resume_and_falls_back_to_chained_60hz_after_timeout() {
         p.state,
         State::Watching {
             attempt: a1,
+            armed_at: t0,
             due: t(t0, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::InitialStart,
         }
     );
 
-    // Watchdog expires after 250 ms with zero CADisplayLink callbacks: enter 60 Hz fallback and
-    // arm the next timer before delivering the tick.
+    // Watchdog expires after 250 ms with zero CADisplayLink callbacks: enter 60 Hz fallback,
+    // arm the next timer first, report the watchdog trip, and deliver the tick.
     let t1 = t(t0, WATCHDOG_TIMEOUT);
     let fx = collect(
         &mut p,
@@ -65,7 +80,13 @@ fn watchdog_arms_on_resume_and_falls_back_to_chained_60hz_after_timeout() {
             now: t1,
         },
     );
-    let (a2, d2) = expect_timer_then_tick(&fx);
+    let (a2, d2, report) = expect_watchdog_trip(&fx);
+    assert_eq!(report.reason, WatchdogReason::InitialStart);
+    assert_eq!(report.attempt, a1);
+    assert_eq!(report.timeout, WATCHDOG_TIMEOUT);
+    assert_eq!(report.elapsed, WATCHDOG_TIMEOUT);
+    assert!(!report.had_native_tick);
+    assert_eq!(report.trip_count, 1);
     assert_ne!(a1, a2);
     assert_eq!(d2, FALLBACK_PERIOD);
     assert_eq!(
@@ -141,7 +162,7 @@ fn native_tick_during_fallback_yields_immediately_back_to_cadisplaylink() {
 
     let (a1, _) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
     let t1 = t(t0, WATCHDOG_TIMEOUT);
-    let (a2, _) = expect_timer_then_tick(&collect(
+    let (a2, _, _) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a1,
@@ -175,7 +196,7 @@ fn short_pause_resume_preserves_next_60hz_deadline_and_rejects_stale_timer() {
 
     let (a1, _) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
     let t1 = t(t0, WATCHDOG_TIMEOUT);
-    let (a2, _) = expect_timer_then_tick(&collect(
+    let (a2, _, _) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a1,
@@ -236,7 +257,7 @@ fn long_pause_resume_schedules_immediate_turn_without_rewaiting_watchdog() {
 
     let (a1, _) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
     let t1 = t(t0, WATCHDOG_TIMEOUT);
-    let (a2, _) = expect_timer_then_tick(&collect(
+    let (a2, _, _) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a1,
@@ -303,7 +324,9 @@ fn pause_during_watchdog_cancels_pending_timer_and_rearms_fresh_window() {
         p.state,
         State::Watching {
             attempt: a2,
+            armed_at: t_resume,
             due: t(t_resume, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::InitialStart,
         }
     );
 }
@@ -324,7 +347,7 @@ fn panicking_frame_keeps_next_60hz_tick_armed_like_cadisplaylink() {
             now: t1,
         },
     );
-    let (a2, _) = expect_timer_then_tick(&fx);
+    let (a2, _, _) = expect_watchdog_trip(&fx);
 
     // Next 60 Hz tick arrives after the unwound frame and drives the following frame cleanly.
     let t2 = t(t1, FALLBACK_PERIOD);
@@ -370,13 +393,14 @@ fn chained_deadlines_absorb_small_jitter_avoid_catchup_bursts_and_guard_early_wa
 
     // Slightly late by 5 ms (< FALLBACK_PERIOD): next deadline stays phase-locked to due + period.
     let slightly_late = t(t0, WATCHDOG_TIMEOUT + Duration::from_millis(5));
-    let (a3, d3) = expect_timer_then_tick(&collect(
+    let (a3, d3, report) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a2,
             now: slightly_late,
         },
     ));
+    assert_eq!(report.elapsed, WATCHDOG_TIMEOUT + Duration::from_millis(5));
     assert_eq!(d3, FALLBACK_PERIOD - Duration::from_millis(5));
 
     // Early wake during Fallback re-arms without delivering a tick early.
@@ -427,13 +451,15 @@ fn idempotent_calls_paused_native_tick_and_terminal_invalidation() {
         p.state,
         State::Watching {
             attempt: a1,
+            armed_at: t0,
             due: t(t0, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::InitialStart,
         }
     );
 
     // Entering Fallback and calling Resume again is also a no-op.
     let t1 = t(t0, WATCHDOG_TIMEOUT);
-    let (a2, _) = expect_timer_then_tick(&collect(
+    let (a2, _, _) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a1,
@@ -688,7 +714,7 @@ fn reentrant_pause_on_fallback_tick_stops_in_flight_timer_chain() {
     let (a1, d1) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
     assert_eq!(d1, WATCHDOG_TIMEOUT);
     let t1 = t(t0, WATCHDOG_TIMEOUT);
-    let (a2, _) = expect_timer_then_tick(&collect(
+    let (a2, _, _) = expect_watchdog_trip(&collect(
         &mut p,
         Event::TimerFired {
             attempt: a1,
@@ -780,4 +806,182 @@ fn frame_one_native_tick_locks_pacer_to_native_cadence_without_fallback_timers()
         assert!(collect(&mut p, Event::Resume { now: resume_at }).is_empty());
         assert_eq!(p.state, State::NativeRunning);
     }
+}
+
+#[test]
+fn post_foreground_stall_trips_watchdog_effect_and_emits_diagnostic_while_idle_stays_zero_timer() {
+    let tid = std::thread::current().id();
+    let diags: Arc<Mutex<Vec<Diagnostic>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&diags);
+    let _tap = tap_diagnostics(move |d| {
+        if std::thread::current().id() == tid {
+            sink.lock().unwrap_or_else(|e| e.into_inner()).push(d.clone());
+        }
+    });
+
+    let t0 = now();
+    let mut p = Pacer::new();
+
+    // Cold start -> frame 1 native tick locks pacer onto zero-timer native cadence.
+    let (_init_wd, _) = expect_timer(&collect(&mut p, Event::Resume { now: t0 }));
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert!(p.had_native_tick());
+    assert_eq!(p.trip_count(), 0);
+    assert_eq!(p.state(), State::NativeRunning);
+
+    // Ordinary idle pause/resume stays strictly zero-timer.
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert_eq!(p.state(), State::NativePaused);
+    assert!(collect(&mut p, Event::Resume { now: t(t0, Duration::from_secs(1)) }).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+
+    // Background pause, then return to foreground (scene foreground + redundant layer reattach).
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    let fg_at = t(t0, Duration::from_secs(60));
+    assert!(collect(&mut p, Event::Foreground { now: fg_at }).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+    assert!(collect(&mut p, Event::Foreground { now: fg_at }).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    // Unpausing after foreground arms a fresh 250 ms PostForeground watchdog.
+    let resume_at = t(fg_at, Duration::from_millis(2));
+    let (wd, delay) = expect_timer(&collect(&mut p, Event::Resume { now: resume_at }));
+    assert_eq!(delay, WATCHDOG_TIMEOUT);
+    assert_eq!(
+        p.state(),
+        State::Watching {
+            attempt: wd,
+            armed_at: resume_at,
+            due: t(resume_at, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::PostForeground,
+        }
+    );
+
+    // Back-to-back Foreground while already Watching must not reset or starve the deadline.
+    assert!(collect(&mut p, Event::Foreground { now: t(resume_at, Duration::from_millis(100)) }).is_empty());
+    assert_eq!(
+        p.state(),
+        State::Watching {
+            attempt: wd,
+            armed_at: resume_at,
+            due: t(resume_at, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::PostForeground,
+        }
+    );
+
+    // Native CADisplayLink stalls past 250 ms (timer fires at 262 ms): watchdog trips once with
+    // structured context AND emits DiagnosticCode::DisplayLinkWatchdogTripped via on_diagnostic.
+    let fired_at = t(resume_at, Duration::from_millis(262));
+    let fx: Vec<Effect> = p
+        .step_with_window(Event::TimerFired { attempt: wd, now: fired_at }, Some("embed-main"))
+        .into_iter()
+        .collect();
+    let (fb_attempt, fb_delay, report) = expect_watchdog_trip(&fx);
+    assert_eq!(fb_delay, FALLBACK_PERIOD - Duration::from_millis(12));
+    assert_eq!(report.reason, WatchdogReason::PostForeground);
+    assert_eq!(report.attempt, wd);
+    assert_eq!(report.timeout, WATCHDOG_TIMEOUT);
+    assert_eq!(report.elapsed, Duration::from_millis(262));
+    assert!(report.had_native_tick);
+    assert_eq!(report.trip_count, 1);
+    assert_eq!(p.trip_count(), 1);
+
+    // Subsequent 60 Hz fallback tick emits [ScheduleTimer, DeliverTick] without re-tripping.
+    let next_at = t(fired_at, fb_delay);
+    let (_fb2, _) = expect_timer_then_tick(&collect(&mut p, Event::TimerFired { attempt: fb_attempt, now: next_at }));
+    assert_eq!(p.trip_count(), 1);
+
+    let recorded = diags.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(recorded[0].subsystem(), DiagnosticSubsystem::Surface);
+    assert_eq!(recorded[0].severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(recorded[0].code(), DiagnosticCode::DisplayLinkWatchdogTripped);
+    assert_eq!(recorded[0].window(), Some("embed-main"));
+    assert!(recorded[0].message().contains("post_foreground"));
+    assert!(recorded[0].message().contains("had_native_tick=true"));
+    assert!(recorded[0].message().contains("elapsed=262ms"));
+    drop(recorded);
+
+    // Native tick eventually resumes -> returns to zero-timer NativeRunning.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert!(collect(&mut p, Event::Resume { now: t(next_at, Duration::from_secs(1)) }).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+
+    // Foreground while ALREADY running arms immediately; step_pure emits no global diagnostic.
+    let fg2 = t(next_at, Duration::from_secs(10));
+    let (wd2, d2) = expect_timer(&collect(&mut p, Event::Foreground { now: fg2 }));
+    assert_eq!(d2, WATCHDOG_TIMEOUT);
+    let fx_pure: Vec<Effect> = p
+        .step_pure(Event::TimerFired { attempt: wd2, now: t(fg2, WATCHDOG_TIMEOUT) })
+        .into_iter()
+        .collect();
+    let (_, _, report2) = expect_watchdog_trip(&fx_pure);
+    assert_eq!(report2.reason, WatchdogReason::PostForeground);
+    assert_eq!(report2.trip_count, 2);
+    assert_eq!(diags.lock().unwrap_or_else(|e| e.into_inner()).len(), 1, "step_pure must not emit global diagnostics");
+}
+#[test]
+fn late_native_tick_while_paused_after_foreground_preserves_watchdog_rearm_until_resumed_tick() {
+    let t0 = now();
+    let mut p = Pacer::new();
+
+    // Establish live native cadence first.
+    let _ = collect(&mut p, Event::Resume { now: t0 });
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+
+    // Pause for background, then receive Foreground while still paused.
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    let fg_at = t(t0, Duration::from_secs(30));
+    assert!(collect(&mut p, Event::Foreground { now: fg_at }).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    // A late in-flight NativeTick arriving while still paused must NOT clear the pending
+    // post-foreground watchdog re-arm.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    // Subsequent Resume must still arm the 250 ms PostForeground watchdog timer.
+    let resume_at = t(fg_at, Duration::from_millis(4));
+    let (wd, delay) = expect_timer(&collect(&mut p, Event::Resume { now: resume_at }));
+    assert_eq!(delay, WATCHDOG_TIMEOUT);
+    assert_eq!(
+        p.state(),
+        State::Watching {
+            attempt: wd,
+            armed_at: resume_at,
+            due: t(resume_at, WATCHDOG_TIMEOUT),
+            reason: WatchdogReason::PostForeground,
+        }
+    );
+
+    // Pausing before a live resumed tick arrives, receiving another late NativeTick while paused,
+    // and resuming again still arms the watchdog and trips if native ticks stall.
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::PausedPostForeground);
+
+    let resume2 = t(resume_at, Duration::from_millis(10));
+    let (wd2, delay2) = expect_timer(&collect(&mut p, Event::Resume { now: resume2 }));
+    assert_eq!(delay2, WATCHDOG_TIMEOUT);
+    let (_fb, _, report) = expect_watchdog_trip(&collect(
+        &mut p,
+        Event::TimerFired {
+            attempt: wd2,
+            now: t(resume2, WATCHDOG_TIMEOUT),
+        },
+    ));
+    assert_eq!(report.reason, WatchdogReason::PostForeground);
+    assert!(report.had_native_tick);
+
+    // Once a live resumed tick arrives, ordinary idle pause/resume returns to zero-timer.
+    assert!(collect(&mut p, Event::NativeTick).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
+    assert!(collect(&mut p, Event::Pause).is_empty());
+    assert_eq!(p.state(), State::NativePaused);
+    assert!(collect(&mut p, Event::Resume { now: t(resume2, Duration::from_secs(1)) }).is_empty());
+    assert_eq!(p.state(), State::NativeRunning);
 }
