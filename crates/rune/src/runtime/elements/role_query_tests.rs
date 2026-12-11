@@ -361,3 +361,95 @@ fn missing_errors_focus_actions_and_hidden_or_modal_visibility() {
     rt.click_by_role("button", "OK");
     assert_eq!(rt.state.clicks, 11);
 }
+
+#[test]
+fn inline_link_blank_label_and_help_match_accesskit_semantics() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0);
+        col()
+            .size(280.0, 140.0)
+            .gap(6.0)
+            .child(
+                text("Read docs here")
+                    .font(style)
+                    .link(Link::new(5..9, "empty-lbl").label("").help("Open docs")),
+            )
+            .child(
+                text("Read guide here")
+                    .font(style)
+                    .link(Link::new(5..10, "space-lbl").label(" ").help("Guide help")),
+            )
+            .child(
+                text("Go   now")
+                    .font(style)
+                    .link(Link::new(2..5, "blank-spoken").help("Blank help")),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (280.0, 140.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let ak_tree = rt.accessibility_tree();
+    let ak_label = |id: &str| {
+        ak_tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(id))
+            .unwrap_or_else(|| panic!("missing AccessKit node for {id}"))
+            .1
+            .label()
+    };
+    let elements = rt.elements();
+    let el_acc_name = |id: &str| {
+        elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing ElementInfo for {id}"))
+            .accessible_name
+            .as_deref()
+    };
+
+    // Explicit empty label is preserved (Some("")), matching AccessKit, and never falls back to
+    // the spoken slice or Link::help.
+    assert_eq!(ak_label("empty-lbl"), Some(""));
+    assert_eq!(el_acc_name("empty-lbl"), ak_label("empty-lbl"));
+    assert!(matches!(
+        rt.find_by_role("link", "docs"),
+        Err(RoleQueryError::NotFound { .. })
+    ));
+    assert!(matches!(
+        rt.find_by_role("link", "Open docs"),
+        Err(RoleQueryError::NotFound { .. })
+    ));
+
+    // Explicit whitespace-only label is preserved verbatim, matching AccessKit, and never falls
+    // back to the spoken slice or Link::help.
+    assert_eq!(ak_label("space-lbl"), Some(" "));
+    assert_eq!(el_acc_name("space-lbl"), ak_label("space-lbl"));
+    let space_match = rt
+        .find_by_role("link", " ")
+        .expect("whitespace-labeled link");
+    assert_eq!(space_match.key.as_deref(), Some("space-lbl"));
+    assert_eq!(space_match.accessible_name.as_deref(), Some(" "));
+    assert!(matches!(
+        rt.find_by_role("link", "guide"),
+        Err(RoleQueryError::NotFound { .. })
+    ));
+    assert!(matches!(
+        rt.find_by_role("link", "Guide help"),
+        Err(RoleQueryError::NotFound { .. })
+    ));
+
+    // Unlabelled link over blank spoken text keeps the spoken slice and never falls back to help.
+    assert_eq!(ak_label("blank-spoken"), Some("   "));
+    assert_eq!(el_acc_name("blank-spoken"), ak_label("blank-spoken"));
+    let blank_spoken = rt
+        .find_by_role("link", "   ")
+        .expect("blank-spoken link");
+    assert_eq!(blank_spoken.key.as_deref(), Some("blank-spoken"));
+    assert_eq!(blank_spoken.accessible_name.as_deref(), Some("   "));
+    assert!(matches!(
+        rt.find_by_role("link", "Blank help"),
+        Err(RoleQueryError::NotFound { .. })
+    ));
+}

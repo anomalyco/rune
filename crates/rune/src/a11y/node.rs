@@ -86,9 +86,9 @@ pub(crate) fn accessible_name(
     acc_name.map(Cow::into_owned)
 }
 
-/// Computed accessible name for an inline text link (`El::link`), matching AccessKit: explicit
-/// non-blank `Link::label`, else non-blank spoken slice, else non-blank `Link::help`. Returns
-/// `None` for redacted text.
+/// Computed accessible name for an inline text link (`El::link`), matching AccessKit
+/// (`a11y/text.rs`): explicit `Link::label` as-is (including blank labels), else the spoken slice,
+/// never falling back to `Link::help`. Returns `None` for redacted text.
 pub(crate) fn inline_link_accessible_name(
     spec: &crate::el::TextSpec,
     input: Option<&crate::el::InputSpec>,
@@ -97,18 +97,10 @@ pub(crate) fn inline_link_accessible_name(
     if spec.redacted {
         return None;
     }
-    if let Some(label) = link.label.as_deref().filter(|s| !s.trim().is_empty()) {
-        return Some(label.to_owned());
-    }
-    let spoken = text::spoken_slice_with(spec, input, link.start, link.end);
-    if !spoken.trim().is_empty() {
-        return Some(spoken.into_owned());
-    }
-    link.help
-        .as_deref()
-        .map(crate::el::help_words)
-        .filter(|s| !s.trim().is_empty())
-        .map(Cow::into_owned)
+    Some(match link.label.as_deref() {
+        Some(label) => label.to_owned(),
+        None => text::spoken_slice_with(spec, input, link.start, link.end).into_owned(),
+    })
 }
 
 /// WAI-ARIA AccName 1.2 accessible-description cascade shared by AccessKit and the web DOM mirror:
