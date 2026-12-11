@@ -279,9 +279,8 @@ fn fast_pathed_layout_survives_rest_and_rebreaks_in_place_on_resize() {
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let body = memo("rest_body", 1u32, || {
+        let body = memo("para", 1u32, || {
             text("A memoized wrapped paragraph whose shaped layout must survive idle rest after fast-path sibling ticks.")
-                .key("para")
                 .w_full()
                 .wrap()
         });
@@ -440,7 +439,7 @@ fn global_set_language_invalidates_reused_memo_han_label_on_non_text_sibling_upd
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let han = memo("han_memo", 1u32, || text("\u{6F22}\u{5B57}").key("han_label"));
+        let han = memo("han_label", 1u32, || text("\u{6F22}\u{5B57}"));
         col()
             .key("root")
             .w_full()
@@ -573,9 +572,8 @@ fn by_line_paragraphs_and_line_widgets_resize_and_shift_cleanly() {
     }
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
-        let doc = memo("para_doc", 1u32, || {
+        let doc = memo("doc", 1u32, || {
             text("first long wrapped line inside a by_line block with enough words to wrap\nsecond line after widget")
-                .key("doc")
                 .font(TextStyle::new(13.0, 400.0).mono())
                 .w_full()
                 .wrap()
@@ -740,11 +738,10 @@ fn advance_in_and_sequential_columns_stay_exact_across_memo_reuse() {
                 .child(text("A").key("run_0").font(style).advance_in(&run, 0))
                 .child(text("V").key("run_1").font(style).advance_in(&run, 1))
         });
-        let cols = memo("cols", 1u32, || {
+        let cols = memo("seq_cols", 1u32, || {
             text(
                 "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty.",
             )
-            .key("seq_cols")
             .w_full()
             .h_full()
             .wrap()

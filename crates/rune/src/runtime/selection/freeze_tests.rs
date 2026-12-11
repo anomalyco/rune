@@ -584,9 +584,8 @@ fn live_text_live_text_reflow_and_memo_freeze_and_unfreeze_cleanly() {
                         .live_text_reflow(&s.reflow),
                 ),
             )
-            .child(memo("memo_counter", mv.clone(), move || {
+            .child(memo("memo_lbl", mv.clone(), move || {
                 text(mv.clone())
-                    .key("memo_lbl")
                     .font(style())
                     .selectable(true)
                     .freeze_while_selected(true)

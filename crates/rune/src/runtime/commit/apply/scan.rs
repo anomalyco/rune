@@ -84,7 +84,7 @@ impl TreeScanSummary {
     }
 
     #[inline]
-    pub(super) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
+    pub(in crate::runtime) fn mark_valid(&mut self, nodes_gen: u64, present_len: usize, total_len: usize, nodes_ptr: usize) {
         self.valid = true;
         self.ready_for_apply = false;
         self.nodes_gen = nodes_gen;
