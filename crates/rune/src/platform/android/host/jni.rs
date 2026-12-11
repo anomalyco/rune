@@ -26,7 +26,7 @@ use crate::Key;
 
 use super::emit::{dispatch, dispatch_with_target};
 use super::selection::step_selection;
-use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge};
+use super::{APP_ENTRY, HOST, Host, PENDING_SPECS, ViewBridge, apply_exclude_from_capture};
 
 /// Entry point invoked by `rune::android_main!` inside `JNI_OnLoad`.
 ///
@@ -141,6 +141,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
         let get_clipboard = get_method(c"getClipboard", c"()Ldev/rune/RuneClipboard;");
         let update_selection_ui = get_method(c"updateSelectionUi", selection_jni::UPDATE_SELECTION_UI_SIG);
         let set_surface_translucent = get_method(c"setSurfaceTranslucent", c"(Z)V");
+        let set_exclude_from_capture = get_method(c"setExcludeFromCapture", c"(Z)V");
         let start_user_presence = get_method(c"startUserPresence", c"(JLjava/lang/String;Ljava/lang/String;Z)V");
         let target_refresh_hz = get_method(c"targetRefreshHz", c"()F");
         if let Some(del) = (**env).DeleteLocalRef { del(env, cls); }
@@ -170,6 +171,7 @@ unsafe fn build_view_bridge(env: *mut JNIEnv, view: jobject) -> Option<ViewBridg
             open_document_fd,
             update_selection_ui,
             set_surface_translucent,
+            set_exclude_from_capture,
             target_refresh_hz,
         })
     }
@@ -278,16 +280,25 @@ unsafe extern "system" fn native_init(
             drop(prev);
         });
         if let Some(entry) = APP_ENTRY.get() { entry(); }
-        let (pending_translucent, should_settle) = HOST.with(|slot| {
+        let (pending_exclude_from_capture, pending_translucent, should_settle) = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let Some(host) = borrow.as_mut() else {
-                return (None, false);
+                return (None, None, false);
             };
             host.stack.pump();
-            (host.take_surface_translucent_sync(env), host.has_initial)
+            (
+                host.take_exclude_from_capture_sync(env),
+                host.take_surface_translucent_sync(env),
+                host.has_initial,
+            )
         });
         if should_settle {
             crate::open_url::incoming::settle();
+        }
+        if let Some(sync) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
+            // `HOST` is not borrowed.
+            unsafe { apply_exclude_from_capture(env, sync) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and `HOST`
@@ -649,6 +660,7 @@ unsafe extern "system" fn native_reattach(
         };
         let mut incoming = Some(new_bridge);
         let mut stale_bridge: Option<ViewBridge> = None;
+        let mut pending_exclude_from_capture = None;
         let mut pending_translucent = None;
         let reattached = HOST.with(|slot| {
             let mut borrow = slot.borrow_mut();
@@ -665,6 +677,7 @@ unsafe extern "system" fn native_reattach(
                 return false;
             };
             host.surface_translucent = false;
+            host.exclude_from_capture = false;
             {
                 let mut guard = host.bridge.lock().unwrap_or_else(|e| e.into_inner());
                 stale_bridge = guard.replace(bound);
@@ -676,6 +689,7 @@ unsafe extern "system" fn native_reattach(
             debug_assert!(effects.is_empty());
             drop(effects);
             host.stack.pump();
+            pending_exclude_from_capture = host.take_exclude_from_capture_sync(env);
             pending_translucent = host.take_surface_translucent_sync(env);
             true
         });
@@ -690,6 +704,11 @@ unsafe extern "system" fn native_reattach(
         if let Some(prev) = stale_bridge {
             // SAFETY: `env` is the UI thread's valid `JNIEnv*` and `prev.obj` is a global ref.
             unsafe { bridge::jni_delete_global_ref(env, prev.obj) };
+        }
+        if let Some(sync) = pending_exclude_from_capture {
+            // SAFETY: `env` is the UI thread's `JNIEnv*`, `sync.0` is an owned local ref, and
+            // `HOST` is not borrowed.
+            unsafe { apply_exclude_from_capture(env, sync) };
         }
         if let Some((obj, method, translucent)) = pending_translucent {
             // SAFETY: `env` is the UI thread's `JNIEnv*`, `obj` is an owned local ref, and

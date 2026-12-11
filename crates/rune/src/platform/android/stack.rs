@@ -306,6 +306,19 @@ impl PageStack {
         self.top_page().is_some_and(AndroidPage::transparent)
     }
 
+    /// Whether any currently visible page in the activity requests capture exclusion
+    /// (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+    /// `WindowHandle::set_exclude_from_capture`).
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn exclude_from_capture(&self) -> bool {
+        self.visible_stack.iter().any(|&slot| {
+            self.slots
+                .get(slot)
+                .and_then(Option::as_deref)
+                .is_some_and(AndroidPage::exclude_from_capture)
+        })
+    }
+
     #[cfg(any(target_os = "android", test))]
     fn top_page(&self) -> Option<&dyn AndroidPage> {
         let slot = *self.visible_stack.last()?;
@@ -408,13 +421,16 @@ impl PageStack {
         for page in self.slots.iter_mut().flatten() { page.drop_renderer(); }
     }
 
+    /// Draws the current top visible page onto the shared `AndroidSurface`, then pumps any
+    /// windows or close requests queued during the frame. Callers must pump pending opens and
+    /// sync `exclude_from_capture` before calling so a newly visible secure page is never drawn
+    /// onto an unprotected surface.
     #[cfg(target_os = "android")]
     pub(crate) fn draw_top(
         &mut self,
         surface: &mut AndroidSurface,
         target: Option<crate::time::Instant>,
     ) -> Option<(EmbedFrame, Vec<Haptic>, PickStep, PresenceStep, (EditorSnapshot, WindowSync))> {
-        let _ = self.pump();
         let top_slot = *self.visible_stack.last()?;
         let env = self.env.clone();
         let wake = self.waker.clone();

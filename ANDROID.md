@@ -155,6 +155,14 @@ Without this permission, `BiometricPrompt` throws a `SecurityException` which Ru
 - **Image grids**: Decoded premultiplied `ImageCache` images and alpha-tinted masks sample through a single hardware bilinear `textureSampleLevel` tap clamped to each atlas slot's own texel centres (`[lo + 0.5, hi + 0.5]`)—requiring no atlas gutter and running at single-tap cost even on fractional device-pixel rects and scaled thumbnails—and `srgb_encode` runs once per filtered pixel (skipped for tinted masks) instead of once per tap on `Rgba8Unorm` swapchains. Exact 1:1 device-pixel-aligned instances (including straight-alpha `Pixels`) also continue to promote to single-tap `IMAGE_FLAG_NEAREST` on GPU upload. For large photos in scrolling grids, decode thumbnails near the rendered pixel width via `ImageCache::file_scaled`.
 - **Overdraw & rounded corners**: Avoid opaque root or card background fills behind full-bleed opaque images during full-screen scrolls, and put `El::radius` directly on the image element instead of wrapping each tile in `clip_rounded`.
 
+### Capture exclusion (`FLAG_SECURE`)
+
+Pass `App::exclude_from_capture(true)` or `WindowSpec::exclude_from_capture(true)`, or toggle at runtime with `WindowHandle::set_exclude_from_capture(bool)`, to hide app content from screenshots, screen recordings, casting, and the Recents thumbnail:
+
+- Applied inside `RuneView` before the first frame (and re-applied on `onAttachedToWindow`) via both `Window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)` / `Window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)` on the hosting `Activity` window and `SurfaceView.setSecure(bool)` on `RuneView`.
+- Toggling at runtime updates the live `Activity` window and refreshes the `SurfaceView` compositor layer without recreating the `Activity` or dropping Rust app state.
+- For stacked in-activity pages (`open_window` / `App::window`), `FLAG_SECURE` stays active while any visible page requests capture exclusion and clears once none do.
+
 ### Translucent surfaces
 
 Pass `WindowOptions::default().transparent(true)` via `App::window_options` or `WindowSpec::options` (and leave the root element without an opaque fill) to composite per-pixel alpha over what sits behind the `RuneView`:

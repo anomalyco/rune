@@ -178,7 +178,7 @@ impl<S: 'static> WindowSpec<S> {
         maximized(maximized: bool);
         /// Open this window full screen, like `App::full_screen`.
         full_screen(full_screen: bool);
-        /// Exclude this window from screen captures on Windows and macOS, like `App::exclude_from_capture`.
+        /// Exclude this window from screen captures on Windows, macOS, and Android, like `App::exclude_from_capture`.
         ///
         /// ```no_run
         /// use rune::{AppSpec, WindowSpec, el};

@@ -52,6 +52,8 @@ pub(super) trait AndroidPage {
     fn keep_running(&self) -> bool;
     fn start_visible(&self) -> bool;
     fn transparent(&self) -> bool;
+    fn exclude_from_capture(&self) -> bool;
+    fn set_exclude_from_capture(&mut self, exclude: bool);
     fn handle(&self) -> &WindowHandle;
     fn connect_shared(&mut self, wake: Waker);
     fn ensure_runtime(&mut self, env: StackEnv, wake: &Waker);
@@ -198,6 +200,14 @@ impl<S: 'static> AndroidPage for TypedPage<S> {
 
     fn transparent(&self) -> bool {
         self.transparent
+    }
+
+    fn exclude_from_capture(&self) -> bool {
+        self.exclude_from_capture
+    }
+
+    fn set_exclude_from_capture(&mut self, exclude: bool) {
+        self.exclude_from_capture = exclude;
     }
 
     fn handle(&self) -> &WindowHandle {

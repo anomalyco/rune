@@ -64,6 +64,11 @@ open class RuneView @JvmOverloads constructor(
     private var parkedHostToken: Long = retainedHostToken
     private var frameScheduled = false
     private var surfaceTranslucent = false
+    private var excludeFromCapture = false
+    private var excludeFromCaptureRequested = false
+    private var runeAppliedFlagSecure = false
+    private var surfaceSecure = false
+    private var surfaceAttached = false
     private var votedRefreshHz: Float = 0f
     private var imeEnabled = false
     private var imeInputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE
@@ -230,6 +235,9 @@ open class RuneView @JvmOverloads constructor(
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (detached) return
+        if (excludeFromCaptureRequested) {
+            applyExcludeFromCapture()
+        }
         registerCrossWindowBlurListener()
         registerComponentCallbacks()
         syncSystemAppearance()
@@ -1048,6 +1056,7 @@ open class RuneView @JvmOverloads constructor(
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         if (detached) return
+        surfaceAttached = true
         votedRefreshHz = 0f
         voteHighRefreshRate(holder.surface)
         val frame = holder.surfaceFrame
@@ -1063,6 +1072,7 @@ open class RuneView @JvmOverloads constructor(
     }
 
     override fun surfaceDestroyed(holder: SurfaceHolder) {
+        surfaceAttached = false
         votedRefreshHz = 0f
         selectionOverlay.dismissAll()
         cancelFrame()
@@ -1153,6 +1163,63 @@ open class RuneView @JvmOverloads constructor(
         if (surfaceTranslucent == translucent) return
         surfaceTranslucent = translucent
         holder.setFormat(if (translucent) PixelFormat.TRANSLUCENT else PixelFormat.OPAQUE)
+    }
+
+    /**
+     * Called by Rust (UI thread) when the visible page stack's capture-exclusion state changes
+     * (`App::exclude_from_capture`, `WindowSpec::exclude_from_capture`, or
+     * `WindowHandle::set_exclude_from_capture`).
+     *
+     * Updates both the hosting [Activity] window's [WindowManager.LayoutParams.FLAG_SECURE] and
+     * this [SurfaceView]'s [setSecure] flag so screenshots, screen recordings, casting, and the
+     * Recents thumbnail stay aligned with Rune's state without recreating the Activity.
+     */
+    fun setExcludeFromCapture(exclude: Boolean) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { setExcludeFromCapture(exclude) }
+            return
+        }
+        if (detached) return
+        if (excludeFromCapture == exclude) {
+            applyWindowSecureFlag(exclude)
+            excludeFromCaptureRequested = true
+            return
+        }
+        applyExcludeFromCapture(exclude)
+        excludeFromCapture = exclude
+        excludeFromCaptureRequested = true
+    }
+
+    private fun hostActivity(): Activity? =
+        findActivity(context) ?: rootView?.context?.let { findActivity(it) }
+
+    private fun applyWindowSecureFlag(exclude: Boolean) {
+        val window = hostActivity()?.window ?: return
+        if (exclude) {
+            if ((window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE) == 0) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                runeAppliedFlagSecure = true
+            }
+        } else if (runeAppliedFlagSecure) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            runeAppliedFlagSecure = false
+        }
+    }
+
+    private fun applyExcludeFromCapture(exclude: Boolean = excludeFromCapture) {
+        applyWindowSecureFlag(exclude)
+        if (surfaceSecure != exclude) {
+            setSecure(exclude)
+            surfaceSecure = exclude
+            if (surfaceAttached && isAttachedToWindow && visibility == VISIBLE) {
+                val hadFocus = hasFocus()
+                visibility = INVISIBLE
+                visibility = VISIBLE
+                if (hadFocus && !hasFocus()) {
+                    requestFocus()
+                }
+            }
+        }
     }
 
     /**

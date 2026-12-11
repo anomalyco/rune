@@ -108,9 +108,12 @@ impl<S: 'static> App<S> {
         /// Windows gets caption buttons Rune draws, and `Cx::chrome_insets` says what they take.
         /// Mark the band `.window_drag()`.
         titlebar(titlebar: crate::Titlebar) => titlebar;
-        /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS
-        /// (`NSWindowSharingNone`), applied before the window first shows and reapplied on native
-        /// recreation. `false` explicitly restores normal capture visibility. Ignored on Linux and web.
+        /// Excludes this window from screen captures on Windows (`WDA_EXCLUDEFROMCAPTURE`), macOS
+        /// (`NSWindowSharingNone`), and Android (`WindowManager.LayoutParams.FLAG_SECURE` plus
+        /// `SurfaceView.setSecure`), applied before the window first shows and reapplied on native
+        /// recreation or window attach. On Android, in-activity pages share one `Activity` window, so
+        /// capture exclusion stays active while any visible page requests it. `false` explicitly
+        /// restores normal capture visibility. Ignored on Linux, iOS, and web.
         ///
         /// When set, this takes precedence over `WindowsWindowOptions::exclude_from_capture` and
         /// `MacWindowOptions::exclude_from_capture`; when unset, those platform options still apply.
