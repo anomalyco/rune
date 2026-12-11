@@ -183,6 +183,62 @@ pub(super) fn wire_trigger(
     )
 }
 
+pub(super) fn wire_compact_trigger(
+    mut trigger: El,
+    first_slot: EnabledSlot,
+    return_to: String,
+    shared: &Rc<MenubarShared>,
+    bind: &ChangeBind,
+) -> El {
+    let press_info = first_slot.clone();
+    let press_shared = shared.clone();
+    let press_set = bind.set.clone();
+    trigger = (bind.press)(
+        trigger.press_on_down().preserve_focus_on_press(true),
+        Rc::new(move |s: &mut AnyState, tx: &mut Tx| {
+            let ring = tx.by_keys();
+            if !ring {
+                tx.set_keyboard_cues(false);
+                tx.clear_menu_return_focus();
+            }
+            if press_shared.live_open.replace(None).is_some() {
+                press_shared.close_submenus(s);
+                press_set(s, None, tx);
+                let target = press_shared.active_return_to().unwrap_or_else(|| return_to.clone());
+                tx.return_focus(target, ring);
+            } else {
+                press_shared.live_open.set(Some(press_info.slot_idx));
+                press_shared.close_submenus(s);
+                press_set(s, Some(&press_info.key), tx);
+                focus_slot_menu(tx, &press_info, ring, false);
+            }
+        }),
+    );
+
+    let key_info = first_slot;
+    let key_shared = shared.clone();
+    let key_set = bind.set.clone();
+    (bind.key)(
+        trigger,
+        Rc::new(move |s: &mut AnyState, ev: &KeyEvent, tx: &mut Tx| {
+            if !plain(ev) || key_shared.live_open.get().is_some() {
+                return false;
+            }
+            let open_last = match &ev.key {
+                Key::Enter | Key::Down => false,
+                Key::Text(t) if t == " " => false,
+                Key::Up => true,
+                _ => return false,
+            };
+            key_shared.live_open.set(Some(key_info.slot_idx));
+            key_shared.close_submenus(s);
+            key_set(s, Some(&key_info.key), tx);
+            focus_slot_menu(tx, &key_info, true, open_last);
+            true
+        }),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_scrim(
     key: String,
