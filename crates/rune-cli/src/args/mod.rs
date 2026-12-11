@@ -110,6 +110,7 @@ pub struct DoctorArgs {
     pub rune_manifest: Option<PathBuf>,
 }
 
+pub use crate::android::{AndroidBuildArgs, AndroidCommand, AndroidRunArgs};
 pub use crate::preview::PreviewArgs;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +179,7 @@ pub enum Command {
     Capture(CaptureCommand),
     Replay(ReplayArgs),
     Inspect(InspectCommand),
+    Android(AndroidCommand),
     Help(Option<String>),
     Version,
 }
@@ -213,6 +215,7 @@ pub fn parse(argv: &[String]) -> Result<Command, CliError> {
         "capture" => parse_capture(&slice[1..]),
         "replay" => parse_replay(&slice[1..]),
         "inspect" => crate::inspect::parse_inspect(&slice[1..]),
+        "android" => crate::android::parse_android(&slice[1..]),
         other => Err(usage_fmt(format_args!(
             "unknown command '{other}'. Run `rune --help` to see available commands."
         ))),
