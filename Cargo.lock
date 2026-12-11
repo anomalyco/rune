@@ -4581,6 +4581,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "rune-core",
  "serde_json",
+ "wasm-bindgen",
  "web-sys",
  "windows",
  "windows-registry",

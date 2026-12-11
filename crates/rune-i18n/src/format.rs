@@ -1,15 +1,28 @@
-//! CLDR formatting for one locale from ICU4X's compiled data, each formatter built on first use.
+//! CLDR formatting for one locale from ICU4X's compiled data on native targets and the browser's
+//! `Intl.*` APIs on `wasm32-unknown-unknown`, each formatter built on first use.
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::sync::OnceLock;
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use fixed_decimal::{Decimal, FloatPrecision, SignedRoundingMode, UnsignedRoundingMode};
-use icu_decimal::options::DecimalFormatterOptions;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_decimal::DecimalFormatter;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use icu_decimal::options::DecimalFormatterOptions;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_list::ListFormatter;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_list::options::{ListFormatterOptions, ListLength};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_locale::Locale;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use icu_plurals::{PluralOperands, PluralRules};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use writeable::Writeable;
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+use crate::Decimal;
 
 /// A CLDR plural category, in the order the generated plural tables use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -41,6 +54,7 @@ impl PluralCategory {
         self as usize
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn from_icu(category: icu_plurals::PluralCategory) -> Self {
         match category {
             icu_plurals::PluralCategory::Zero => Self::Zero,
@@ -56,6 +70,7 @@ impl PluralCategory {
 /// One locale's formatters. A formatter whose data is missing for the locale falls back to the
 /// root locale's; without either, plurals read `other`, numbers show ASCII digits and lists join
 /// with commas.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct Formats {
     locale: Locale,
     plurals: OnceLock<Option<PluralRules>>,
@@ -64,6 +79,7 @@ pub(crate) struct Formats {
     list_or: OnceLock<Option<ListFormatter>>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 impl Formats {
     pub(crate) fn new(tag: &str) -> Self {
         Self {
@@ -167,7 +183,58 @@ impl Formats {
     }
 }
 
-fn join_commas<'a>(items: impl Iterator<Item = &'a str> + Clone) -> String {
+/// One locale's formatters on browser `wasm32-unknown-unknown`, backed by the host's `Intl.*`
+/// APIs via bounded thread-local caches so `Formats` stays `Send + Sync` without embedding ICU4X
+/// data tables.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(crate) struct Formats {
+    locale: Box<str>,
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+impl Formats {
+    pub(crate) fn new(tag: &str) -> Self {
+        Self { locale: crate::web_intl::canonical_tag(tag) }
+    }
+
+    pub(crate) fn root() -> Self {
+        Self { locale: Box::from("und") }
+    }
+
+    pub(crate) fn plural(&self, count: u64) -> PluralCategory {
+        crate::web_intl::plural(&self.locale, count)
+    }
+
+    pub(crate) fn plural_i64(&self, count: i64) -> PluralCategory {
+        crate::web_intl::plural_i64(&self.locale, count)
+    }
+
+    pub(crate) fn plural_decimal(&self, count: &Decimal) -> PluralCategory {
+        crate::web_intl::plural_decimal(&self.locale, count)
+    }
+
+    pub(crate) fn integer(&self, n: i64) -> String {
+        crate::web_intl::integer(&self.locale, n)
+    }
+
+    pub(crate) fn decimal_to(&self, n: f64, max_fraction: u8) -> String {
+        crate::web_intl::decimal_to(&self.locale, n, max_fraction)
+    }
+
+    pub(crate) fn list<'a>(&self, items: impl Iterator<Item = &'a str> + Clone) -> String {
+        crate::web_intl::list(&self.locale, items)
+    }
+
+    pub(crate) fn list_or<'a>(&self, items: impl Iterator<Item = &'a str> + Clone) -> String {
+        crate::web_intl::list_or(&self.locale, items)
+    }
+
+    pub(crate) fn format_decimal(&self, value: &Decimal) -> String {
+        crate::web_intl::format_decimal(&self.locale, value)
+    }
+}
+
+pub(crate) fn join_commas<'a>(items: impl Iterator<Item = &'a str> + Clone) -> String {
     let mut count = 0usize;
     let mut bytes = 0usize;
     for item in items.clone() {

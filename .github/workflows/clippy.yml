@@ -39,3 +39,5 @@ jobs:
           cargo clippy -p rune-kit-core --all-targets --no-deps -- -D warnings
           cargo clippy -p rune-kit-core --features syntax,markdown,mermaid,math --all-targets --no-deps -- -D warnings
           cargo clippy -p rune-theme-opencode --lib --no-deps -- -D warnings
+      - name: Clippy rune-i18n (wasm32-unknown-unknown)
+        run: cargo clippy --locked -p rune-i18n --target wasm32-unknown-unknown --lib --no-deps -- -D warnings
