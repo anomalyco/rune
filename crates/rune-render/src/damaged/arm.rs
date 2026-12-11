@@ -305,7 +305,7 @@ impl Renderer {
         // Also catch a `Kind::Layer` / `Kind::LayerEnd` marker replaced by a non-marker.
         let held_has_layer = geom_changed && filtered.iter().any(|&i| cull::is_layer_marker(&held[i as usize]));
         if let Err(e) = hazards::check_patched_slots(filtered, instances, Some(held), &self.layers.hazards) {
-            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            if geom_changed { lock(&self.damage).loop_units.recycle(); }
             return Err(e);
         }
         let (w, h) = (size.0 as i32, size.1 as i32);
@@ -313,12 +313,12 @@ impl Renderer {
             || filtered.iter().flat_map(|&i| [patched_bounds(held, i as usize, w, h), patched_bounds(instances, i as usize, w, h)]),
             size,
         ) else {
-            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            if geom_changed { lock(&self.damage).loop_units.recycle(); }
             return Err("rects");
         };
         // Nothing on screen changed: one pixel keeps the present, which DWM composes again as is.
         if rects.is_empty() && !rects.try_push([0, 0, 1, 1]) {
-            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            if geom_changed { lock(&self.damage).loop_units.recycle(); }
             return Err("rects");
         }
         let rect_count = rects.len();
@@ -327,12 +327,12 @@ impl Renderer {
         let tbdr_pixels = (IS_APPLE_SILICON_TBDR && RetainedSpec::exceeds_apple_tbdr_gate_for(size, format))
             .then(|| armed_rect_pixels(&draw[..rect_count], size));
         if tbdr_pixels.is_some_and(|px| !RetainedSpec::is_small_area_for(size, px)) {
-            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            if geom_changed { lock(&self.damage).loop_units.recycle(); }
             self.arm_damage_target(device, queue, &draw[..rect_count], target, tbdr_pixels);
             return Err("apple tbdr area");
         }
         if let Err(e) = self.check_i32_rects_in_place(compositor, rects.as_slice(), size, Some(hazards::min_slot(filtered).unwrap_or(usize::MAX))) {
-            if geom_changed { lock(&self.damage).loop_units.invalidate(); }
+            if geom_changed { lock(&self.damage).loop_units.recycle(); }
             return Err(e);
         }
         let (runs, layers) = {
@@ -345,7 +345,7 @@ impl Renderer {
         {
             let mut d = lock(&self.damage);
             if d.armed.is_empty() {
-                d.loop_units.invalidate();
+                d.loop_units.recycle();
                 d.scratch.stash_runs(Some(runs));
                 d.sync_gauge();
                 return Err(d.drawn.and_then(Result::err).unwrap_or("apple tbdr area"));

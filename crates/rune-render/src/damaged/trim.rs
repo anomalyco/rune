@@ -218,7 +218,10 @@ impl DamageState {
             self.armed.shrink_to(MAX_RECTS);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        shrink_vec_hysteresis(&mut self.filtered_patched, 64);
+        {
+            shrink_vec_hysteresis(&mut self.filtered_patched, 64);
+            self.loop_units.trim_unused();
+        }
         self.sync_gauge();
     }
 

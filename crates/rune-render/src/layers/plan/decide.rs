@@ -257,7 +257,8 @@ impl Planner {
         self.trim(active, active_caches, budget, max_caches, pools);
         // Reconcile slots against the settled dispositions. Closed or flattened layers park their
         // targets so a menu reopens without allocating; a target that no longer fits hands off to
-        // a later offscreen layer that needs it, or drops before the replacement is created.
+        // a later offscreen layer that needs it, or parks in the bounded spare pool (dropping
+        // directly when larger than the format's spare cap) before the replacement is acquired.
         for (index, layer) in plan.iter().enumerate() {
             let bounds = match self.dispositions[index] {
                 Disposition::Cached { .. } | Disposition::Tiled { .. } => continue,
@@ -283,8 +284,7 @@ impl Planner {
                         self.moves.push(Move::Unshader(later));
                     }
                 } else {
-                    self.slots[index] = None;
-                    self.moves.push(Move::DropSlot(index));
+                    self.park_slot(index, pools);
                     break;
                 }
             }

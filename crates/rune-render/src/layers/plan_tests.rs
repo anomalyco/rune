@@ -602,44 +602,47 @@ fn isolated(w: f32, h: f32) -> Spec {
     Spec { opacity: 0.5, ..Spec::plain([0.0, 0.0, w, h], [0.0, 0.0, w, h]) }
 }
 
-/// Growing or shrinking a layer drops the target it outgrew (or outshrank) before creating the
-/// replacement, leaving `spare` empty; flattening or closing the layer still parks its target.
+/// Growing or shrinking a layer parks the replaced target in the bounded spare pool before
+/// acquiring the replacement, so returning to a previous bucket reuses it; flattening or closing
+/// still parks and reclaims its target.
 #[test]
-fn outgrown_and_shrunk_targets_drop_before_create_without_parking() {
+fn outgrown_and_shrunk_targets_park_before_create_within_spare_cap() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     step_plan(&mut planner, &mut pools, &[isolated(400.0, 64.0)], 1);
     assert!(pools.spare.is_empty());
 
     let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, 128.0)], 2);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("outgrown target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("outgrown target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [448, 128] }).expect("larger target created");
-    assert!(drop_at < create_at, "old target drops before the new one is created: {moves:?}");
-    assert!(pools.spare.is_empty(), "growing leaves no spare behind");
+    assert!(park_at < create_at, "old target parks before the new one is created: {moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [448, 64]);
 
     let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, 448.0)], 3);
-    assert!(moves.contains(&Move::DropSlot(0)));
-    assert!(pools.spare.is_empty());
+    assert!(moves.contains(&Move::Park(0)));
+    assert_eq!(pools.spare.len(), 2);
 
-    // Shrinking by more than 2x area also drops instead of parking.
+    // Shrinking by more than 2x area also parks the replaced target for later reuse.
     let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], 4);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("shrunk-past target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("smaller target created");
-    assert!(drop_at < create_at, "oversized target drops before creating replacement: {moves:?}");
-    assert!(pools.spare.is_empty(), "shrinking leaves no spare behind");
+    assert!(park_at < create_at, "replaced target parks before creating replacement: {moves:?}");
+    assert_eq!(pools.spare.len(), 3);
 
     // Flattening (opacity -> 1.0) still parks its target and re-isolating takes it back.
     let flat = Spec::plain([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0]);
     let moves = step_plan(&mut planner, &mut pools, &[flat], 5);
     assert!(moves.contains(&Move::Park(0)), "flattening parks its target: {moves:?}");
-    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare.len(), 4);
     let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], 6);
-    assert!(moves.contains(&Move::Set { slot: 0, from: Kept::Spare(0) }), "re-isolating reuses the parked target: {moves:?}");
-    assert!(pools.spare.is_empty());
+    assert!(moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })), "re-isolating reuses the parked target: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "{moves:?}");
+    assert_eq!(pools.spare.len(), 3);
 
     // Closing the layer still parks its final target.
     step_plan(&mut planner, &mut pools, &[], 7);
-    assert_eq!(pools.spare.len(), 1);
-    assert_eq!(pools.spare[0].size, [64, 64]);
+    assert_eq!(pools.spare.len(), 4);
+    assert!(pools.spare.iter().any(|t| t.size == [64, 64]));
 }
 
 /// Swapping or shifting layers in the same frame hands displaced targets directly to the later
@@ -667,30 +670,33 @@ fn displaced_targets_hand_off_across_swaps_and_chains() {
     assert_eq!(pools.slots[2].unwrap().size, [512, 512]);
 }
 
-/// An outgrown target still drops when later layers either already hold a fitting target or flatten.
+/// An outgrown target parks (without swapping) when later layers already hold a fitting target or flatten.
 #[test]
-fn outgrown_target_drops_when_later_layers_already_fit_or_flatten() {
+fn outgrown_target_parks_when_later_layers_already_fit_or_flatten() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     let flat = Spec::plain([0.0, 0.0, 128.0, 128.0], [0.0, 0.0, 128.0, 128.0]);
     step_plan(&mut planner, &mut pools, &[isolated(128.0, 128.0), isolated(128.0, 128.0), flat], 1);
     let moves = step_plan(&mut planner, &mut pools, &[isolated(256.0, 256.0), isolated(128.0, 128.0), flat], 2);
-    assert!(moves.contains(&Move::DropSlot(0)), "slot 0 drops instead of parking or swapping: {moves:?}");
-    assert!(!moves.iter().any(|m| matches!(m, Move::Swap(_, _) | Move::Park(_))), "{moves:?}");
-    assert!(pools.spare.is_empty());
+    assert!(moves.contains(&Move::Park(0)), "slot 0 parks instead of swapping: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Swap(_, _))), "{moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [128, 128]);
 }
 
-/// A cached layer that misses and grows drops its outgrown retained target instead of parking it.
+/// A cached layer that misses and grows parks its outgrown retained target (clearing its cache tag).
 #[test]
-fn a_growing_cached_layer_drops_its_outgrown_retained_target() {
+fn a_growing_cached_layer_parks_its_outgrown_retained_target() {
     let (mut planner, mut pools) = (Planner::default(), Old::default());
     let small = Spec::cached([0.0, 0.0, 64.0, 64.0], [0.0, 0.0, 64.0, 64.0], (7, 1));
     let large = Spec::cached([0.0, 0.0, 200.0, 200.0], [0.0, 0.0, 200.0, 200.0], (7, 2));
     step_plan(&mut planner, &mut pools, &[small], 1);
     let moves = step_plan(&mut planner, &mut pools, &[large], 2);
-    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("outgrown retained target dropped");
+    let park_at = moves.iter().position(|&m| m == Move::Park(0)).expect("outgrown retained target parked");
     let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [256, 256] }).expect("larger target created");
-    assert!(drop_at < create_at, "{moves:?}");
-    assert!(pools.spare.is_empty(), "growing cache parks nothing");
+    assert!(park_at < create_at, "{moves:?}");
+    assert_eq!(pools.spare.len(), 1);
+    assert_eq!(pools.spare[0].size, [64, 64]);
+    assert!(pools.spare[0].cache.is_none());
     assert!(pools.retained.is_empty());
 }
 
@@ -805,10 +811,47 @@ fn thin_shrinking_layer_keeps_target_within_floored_area_limit() {
         stamp += 1;
         let moves = step_plan(&mut planner, &mut pools, &[isolated(width as f32, 20.0)], stamp);
         creates += moves.iter().filter(|m| matches!(m, Move::Create { .. })).count();
-        assert!(pools.spare.is_empty(), "shrinking parks no target at width {width}");
+        assert!(pools.spare.iter().map(OldHeld::bytes).sum::<u64>() <= SPARE_BYTES, "spares stay bounded at width {width}");
     }
     // 640 -> 320 (at 319) -> 192 (at 159) -> 128 (at 95): 4 creates total (3 after initial).
     assert_eq!(creates, 4, "thin layer reallocates at halvings, not every 64 px step");
+    assert_eq!(pools.spare.len(), 3, "replaced halving targets stay parked within spare cap");
+}
+
+/// Cyclic bucket oscillation reuses parked targets with zero recreations after warm-up while
+/// oversized resized targets still drop directly without evicting smaller warm spares.
+#[test]
+fn cyclic_bucket_oscillation_reuses_parked_targets_and_drops_oversized() {
+    let (mut planner, mut pools) = (Planner::default(), Old::default());
+    let mut stamp = 0u64;
+    // Warm up three distinct buckets (64, 128, 256 height).
+    for h in [64.0, 128.0, 256.0] {
+        stamp += 1;
+        step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
+    }
+    assert_eq!(pools.spare.len(), 2);
+    // Oscillate across all three buckets repeatedly: zero new target allocations.
+    for _ in 0..6 {
+        for h in [128.0, 64.0, 256.0] {
+            stamp += 1;
+            let moves = step_plan(&mut planner, &mut pools, &[isolated(400.0, h)], stamp);
+            assert!(!moves.iter().any(|m| matches!(m, Move::Create { .. })), "oscillation must not recreate at h={h}: {moves:?}");
+            assert!(moves.contains(&Move::Park(0)), "previous bucket must park at h={h}: {moves:?}");
+            assert!(moves.iter().any(|m| matches!(m, Move::Set { slot: 0, from: Kept::Spare(_) })), "must reclaim spare at h={h}: {moves:?}");
+            assert_eq!(pools.spare.len(), 2);
+            assert!(pools.spare.iter().map(OldHeld::bytes).sum::<u64>() <= SPARE_BYTES);
+        }
+    }
+    // Resizing an oversized target (2048x2048 @ 8 B/px = 32 MiB > 16 MiB SPARE_BYTES) drops it
+    // directly before creating the smaller replacement without evicting the 2 warm spares.
+    pools.slots = vec![Some(OldHeld::new([2048, 2048]))];
+    stamp += 1;
+    let moves = step_plan(&mut planner, &mut pools, &[isolated(64.0, 64.0)], stamp);
+    let drop_at = moves.iter().position(|&m| m == Move::DropSlot(0)).expect("oversized resized target dropped");
+    let create_at = moves.iter().position(|&m| m == Move::Create { slot: 0, size: [64, 64] }).expect("small target created");
+    assert!(drop_at < create_at, "oversized target drops before replacement is created: {moves:?}");
+    assert!(!moves.iter().any(|m| matches!(m, Move::Park(_) | Move::Drop(_))), "must not park or evict warm spares: {moves:?}");
+    assert_eq!(pools.spare.len(), 2, "smaller warm spares stay intact");
 }
 
 /// Closing a layer target larger than `SPARE_BYTES` drops it directly instead of pushing it into
