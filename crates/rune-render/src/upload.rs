@@ -637,7 +637,9 @@ impl Renderer {
                 .uploads
                 .next_prefix
                 .as_ref()
-                .is_some_and(|(p, expected)| *expected == id && p.prefix_len > 0);
+                .is_some_and(|(p, expected)| {
+                    *expected == id && (p.prefix_len > 0 || p.suffix_len > 0)
+                });
         let prefix_env = has_prefix_candidate.then(|| {
             self.build_prefix_env(
                 viewport,

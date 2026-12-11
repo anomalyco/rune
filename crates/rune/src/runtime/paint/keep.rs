@@ -37,6 +37,7 @@ pub(in crate::runtime::paint) const SCAN_LIFTED_EXCL: u8 = 1 << 5;
 /// `PaintRec::flags` bits.
 const REC_FLAG_FITS: u8 = 1 << 0;
 const REC_FLAG_OWN_HIT: u8 = 1 << 1;
+const REC_FLAG_KEPT_COPY: u8 = 1 << 2;
 
 /// `PaintRec::range_mask` bits for non-empty secondary `[u32; 2]` ranges stored contiguously in
 /// `PaintKeep::rec_extras` (or `prev_rec_extras`) starting at `PaintRec::extra_base`.
@@ -67,7 +68,7 @@ pub(in crate::runtime) struct PaintRec {
     extra_base: u32,
     /// Bitmask of secondary ranges present at `extra_base` in ascending `RANGE_*` bit order.
     pub(in crate::runtime::paint) range_mask: u8,
-    /// Bit 0: `fits` (`static_ok`), bit 1: `own_hit` (node itself emitted a hit entry).
+    /// Bit 0: `fits` (`static_ok`), bit 1: `own_hit`, bit 2: `kept_copy` (unshifted `keep_copy`).
     flags: u8,
     pub(in crate::runtime::paint) keep: bool,
     /// 0 = base stream, 1..=254 = rebased retained capture slot, 255 = open eligible capture.

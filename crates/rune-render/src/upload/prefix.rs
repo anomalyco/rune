@@ -1,10 +1,6 @@
 //! Fail-closed verification and telemetry for skipping `Baseline::Shadow` block comparisons over
-//! a `PaintKeep`-certified, same-offset unchanged UI instance prefix (`[0..prefix_len)`).
-//!
-//! Keeps `Baseline::Shadow` (`Vec<Instance>`) completely intact for partial `Damage`, `arm_loop`,
-//! `arm_cycle`, and draw telemetry while avoiding redundant word comparisons across unchanged
-//! leading blocks when every device, buffer, stream, atlas, image, viewport, scale, blend, and
-//! balanced top-level layer depth-`0` invariant holds.
+//! `PaintKeep`-certified, same-offset unchanged UI instance prefixes and suffixes while keeping
+//! `Baseline::Shadow` intact for partial `Damage`, `arm_loop`, `arm_cycle`, and telemetry.
 
 #![forbid(unsafe_code)]
 
@@ -15,51 +11,47 @@ use super::block_hash::same;
 
 const INSTANCE_BYTES: u64 = std::mem::size_of::<Instance>() as u64;
 
-/// Process-unique monotonic epoch assigned to each [`Uploads`] counter interval (creation, park,
-/// or explicit reset/take) so observers detect counter resets even on a reused `DeviceKey`.
+/// Process-unique monotonic epoch assigned to each [`Uploads`] counter interval.
 #[inline]
 pub(crate) fn next_upload_stats_epoch() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Process-unique monotonic stream generation for in-place `write_patched_slots` shadow updates.
-/// Uses the top bit (`1 << 63`) so patched generations never collide with `RuntimeCore`'s
-/// per-build stream generations (`1..`).
+/// Process-unique monotonic stream gen (bit 63 set) for in-place `write_patched_slots` / `loop_step`.
 #[inline]
-pub(crate) fn next_patched_stream_gen() -> u64 {
+pub fn next_patched_stream_gen() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     (1u64 << 63) | NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Certified proof from `PaintKeep` that `[0..prefix_len)` in the upcoming UI `Instance` slice
-/// was copied verbatim at identical `[0..prefix_len)` offsets from the prior UI stream
-/// `(base_paint, base_stream_gen, base_len)` under unchanged inherited clip/transform/opacity and
-/// window paint state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Certified proof from `PaintKeep` that leading `[0..prefix_len)` and optional trailing
+/// `[new_len - suffix_len .. new_len)` instances match the prior UI stream bit-for-bit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadPrefixProof {
-    /// `RuntimeCore::paint_count()` of the baseline frame `PaintKeep` copied from.
+    /// Baseline `RuntimeCore::paint_count()` copied from.
     pub base_paint: u64,
-    /// Monotonic per-runtime stream generation of the exact unmutated baseline `Vec<Instance>`
-    /// swapped into `PaintKeep::instances` at the start of the paint pass (`0` = none).
+    /// Baseline stream generation (`0` = none).
     pub base_stream_gen: u64,
-    /// Instance count of the baseline stream `PaintKeep` copied from.
+    /// Baseline instance count.
     pub base_len: usize,
-    /// Monotonic per-runtime stream generation assigned to the newly built UI `Vec<Instance>`.
+    /// Monotonic stream generation assigned to the new UI `Vec<Instance>`.
     pub next_stream_gen: u64,
-    /// Contiguous unshifted `[0..prefix_len)` instance count certified unchanged from baseline.
+    /// Certified unchanged leading `[0..prefix_len)` instance count.
     pub prefix_len: usize,
+    /// Certified unchanged trailing `[new_len - suffix_len .. new_len)` count (`new_len == base_len`).
+    pub suffix_len: usize,
     /// Whether `[0..prefix_len)` may contain balanced `Kind::Layer..Kind::LayerEnd` scopes.
     pub prefix_has_layers: bool,
-    /// Device-pixel scale factor (`f32::to_bits`) active during the paint pass.
+    /// Active scale (`f32::to_bits`).
     pub scale_bits: u32,
-    /// Physical device-pixel viewport `[width_px, height_px]` (`f32::to_bits`) painted against.
+    /// Active physical paint viewport `[w, h]` (`f32::to_bits`).
     pub paint_vp_bits: [u32; 2],
-    /// `TextSystem::emit_key()` active during the paint pass.
+    /// Active `TextSystem::emit_key()`.
     pub text_emit_key: u64,
-    /// Open-ancestor pre-child box instances compared when constructing this proof.
+    /// Open-ancestor box instances compared while building this proof.
     pub proof_compared_instances: u64,
-    /// Force full bit-exact `[0..prefix_len)` shadow assertion even when `debug_assertions` is off.
+    /// Force full bit-exact shadow assertion even outside debug builds.
     pub strict_verify: bool,
 }
 
@@ -95,19 +87,15 @@ pub struct UploadPrefixRejectReasons {
     pub no_shadow_baseline: u64,
     /// `held_paint`, `stream_gen`, `base_len`, or `prefix_len` bounds did not match the shadow.
     pub stream_or_paint_mismatch: u64,
-    /// Device key, buffer generation/capacity, buffer reallocation/trim, staging loss, or an
-    /// unsubmitted encoder flush invalidated the GPU buffer proof.
+    /// Device, buffer gen/capacity, reallocation, staging loss, or unsubmitted flush invalidated buffer.
     pub device_or_buffer_changed: u64,
-    /// Glyph atlas reset, page count/growth/rebind, LCD mode, `text_emit_key`, or external
-    /// `atlas_content_gen` changed.
+    /// Glyph atlas reset, page count/rebind, LCD mode, `text_emit_key`, or `atlas_content_gen` changed.
     pub atlas_epoch_changed: u64,
-    /// Image atlas `image_content_gen` changed (upload, in-place refresh, page resize, or prune).
+    /// Image atlas `image_content_gen` changed (upload, refresh, resize, or prune).
     pub image_epoch_changed: u64,
-    /// Viewport, scale, sRGB/byte-source/fade-stops mode, native video surfaces, or custom layer
-    /// shaders/masks/blurs changed.
+    /// Viewport, scale, sRGB/fade mode, native surfaces, or custom layer draws changed.
     pub surface_or_env_changed: u64,
-    /// Baseline or tail contained `Kind::Effect` / `Kind::BackdropBlur`, unbalanced layers, or a
-    /// half-open top-level layer crossing `prefix_len`.
+    /// Effect/BackdropBlur, unbalanced layers, or half-open layer crossing prefix/suffix boundary.
     pub layer_or_effect_active: u64,
     /// Release boundary sentinel spot-check found a difference and fell back to full diff.
     pub guard_mismatch: u64,
@@ -204,6 +192,7 @@ pub struct PrefixEnv {
     pub srgb_mode: (bool, bool, [u32; 2]),
     pub has_surfaces: bool,
     pub first_custom_layer_draw: usize,
+    pub last_custom_layer_draw_end: usize,
     pub baseline_nonlayered: bool,
     pub baseline_has_effect_or_backdrop: bool,
 }
@@ -225,6 +214,7 @@ pub enum PrefixDecision {
     NoCandidate,
     Admitted {
         prefix_len: usize,
+        suffix_len: usize,
         guard_compared: u64,
     },
     Rejected {
@@ -242,9 +232,7 @@ pub fn prefix_at_layer_depth_zero(scopes: &[(u32, u32)], prefix_len: usize) -> b
     scopes.get(pos).is_none_or(|&(begin, _)| begin >= p)
 }
 
-/// Returns `true` when `slice` contains no `Kind::Effect` or `Kind::BackdropBlur` and every
-/// `Kind::Layer` / `Kind::LayerEnd` marker in `slice` is balanced (depth starts and ends at `0`,
-/// never underflowing).
+/// Returns `true` when `slice` has no `Effect`/`BackdropBlur` and balanced `Layer`/`LayerEnd` pairs.
 #[inline]
 pub fn tail_layers_valid(slice: &[Instance]) -> bool {
     let mut depth = 0u32;
@@ -266,24 +254,63 @@ pub fn tail_layers_valid(slice: &[Instance]) -> bool {
 
 #[cold]
 #[inline(never)]
-fn panic_prefix_shadow_mismatch(instances: &[Instance], held: &[Instance], prefix_len: usize) -> ! {
-    let bad = (0..prefix_len)
+fn panic_range_shadow_mismatch(
+    label: &str,
+    instances: &[Instance],
+    held: &[Instance],
+    start: usize,
+    end: usize,
+) -> ! {
+    let bad = (start..end)
         .find(|&idx| !same(&instances[idx..=idx], &held[idx..=idx]))
-        .unwrap_or(0);
+        .unwrap_or(start);
     panic!(
-        "rune-render: verified upload prefix mismatch at instance {bad}/{prefix_len}: \
+        "rune-render: verified upload {label} mismatch at instance {bad}/{end}: \
          live={:?} shadow={:?}",
         instances[bad], held[bad]
     );
 }
 
-/// Asserts that every single skipped instance in `[0..prefix_len)` is bit-for-bit identical to
-/// `Baseline::Shadow`. Panics with the exact offending index if any word differs.
+/// Asserts `[0..prefix_len)` is bit-for-bit identical to `Baseline::Shadow`.
 #[inline]
 pub fn assert_prefix_matches_shadow(instances: &[Instance], held: &[Instance], prefix_len: usize) {
     if prefix_len > 0 && !same(&instances[..prefix_len], &held[..prefix_len]) {
-        panic_prefix_shadow_mismatch(instances, held, prefix_len);
+        panic_range_shadow_mismatch("prefix", instances, held, 0, prefix_len);
     }
+}
+
+/// Asserts `[len - suffix_len .. len)` is bit-for-bit identical to `Baseline::Shadow`.
+#[inline]
+pub fn assert_suffix_matches_shadow(instances: &[Instance], held: &[Instance], suffix_len: usize) {
+    let end = instances.len();
+    let start = end.saturating_sub(suffix_len);
+    if suffix_len > 0 && !same(&instances[start..end], &held[start..end]) {
+        panic_range_shadow_mismatch("suffix", instances, held, start, end);
+    }
+}
+
+#[inline]
+fn check_release_range_guard(
+    instances: &[Instance],
+    held: &[Instance],
+    start: usize,
+    len: usize,
+) -> (bool, u64) {
+    if len == 0 {
+        return (true, 0);
+    }
+    let pts = [start, start + len / 2, start + len - 1];
+    let mut compared = 0u64;
+    for (k, &idx) in pts.iter().enumerate() {
+        if pts[..k].contains(&idx) {
+            continue;
+        }
+        compared += 1;
+        if !same(&instances[idx..=idx], &held[idx..=idx]) {
+            return (false, compared);
+        }
+    }
+    (true, compared)
 }
 
 /// Cheap `O(1)` release boundary spot-check (`0`, `prefix_len / 2`, `prefix_len - 1`) returning
@@ -294,29 +321,24 @@ pub fn check_release_boundary_guard(
     held: &[Instance],
     prefix_len: usize,
 ) -> (bool, u64) {
-    if prefix_len == 0 {
+    check_release_range_guard(instances, held, 0, prefix_len)
+}
+
+/// Cheap `O(1)` release suffix spot-check (`start`, `start + suffix_len / 2`, `len - 1`)
+/// returning `(all_matched, instances_compared)`.
+#[inline]
+pub fn check_release_suffix_guard(
+    instances: &[Instance],
+    held: &[Instance],
+    suffix_len: usize,
+) -> (bool, u64) {
+    if suffix_len == 0 {
         return (true, 0);
     }
-    let a = 0usize;
-    let b = prefix_len / 2;
-    let c = prefix_len - 1;
-    let mut compared = 1u64;
-    if !same(&instances[a..=a], &held[a..=a]) {
-        return (false, compared);
+    if instances.len() != held.len() || suffix_len > instances.len() {
+        return (false, 0);
     }
-    if b != a {
-        compared += 1;
-        if !same(&instances[b..=b], &held[b..=b]) {
-            return (false, compared);
-        }
-    }
-    if c != a && c != b {
-        compared += 1;
-        if !same(&instances[c..=c], &held[c..=c]) {
-            return (false, compared);
-        }
-    }
-    (true, compared)
+    check_release_range_guard(instances, held, instances.len() - suffix_len, suffix_len)
 }
 
 /// Validates `proof` fail-closed against `held`, `held_paint`, `shadow_stamp`, and `env`.
@@ -332,8 +354,7 @@ pub fn validate_prefix_proof(
     instances: &[Instance],
     strict_check: bool,
 ) -> PrefixDecision {
-    let full_assert =
-        cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
+    let full = cfg!(debug_assertions) || strict_check || proof.is_some_and(|p| p.strict_verify);
     validate_prefix_proof_with_mode(
         proof,
         is_ui,
@@ -342,7 +363,7 @@ pub fn validate_prefix_proof(
         env,
         baseline_top_scopes,
         instances,
-        full_assert,
+        full,
     )
 }
 
@@ -359,62 +380,50 @@ pub fn validate_prefix_proof_with_mode(
     instances: &[Instance],
     full_assert: bool,
 ) -> PrefixDecision {
-    let Some(proof) = proof else {
+    let rej = |reason| PrefixDecision::Rejected {
+        reason,
+        guard_compared: 0,
+    };
+    let Some(proof) = proof.filter(|p| p.prefix_len > 0 || p.suffix_len > 0) else {
         return PrefixDecision::NoCandidate;
     };
-    if proof.prefix_len == 0 {
-        return PrefixDecision::NoCandidate;
-    }
     if !is_ui {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::NoShadowBaseline,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::NoShadowBaseline);
     }
     if env.buffer_reallocated || env.staging_lost || env.unsubmitted_flush || env.host_lost {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::DeviceOrBufferChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::DeviceOrBufferChanged);
     }
     let (Some((held, held_paint)), Some(stamp)) = (shadow, shadow_stamp) else {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::NoShadowBaseline,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::NoShadowBaseline);
     };
     if env.device_key != stamp.device_key
         || env.buffer_gen != stamp.buffer_gen
         || env.buffer_size != stamp.buffer_size
         || env.buffer_capacity != stamp.buffer_capacity
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::DeviceOrBufferChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::DeviceOrBufferChanged);
     }
     if proof.base_stream_gen == 0
         || held_paint != Some(proof.base_paint)
         || stamp.stream_gen != proof.base_stream_gen
         || held.len() != proof.base_len
         || proof.prefix_len > instances.len().min(held.len())
+        || (proof.suffix_len > 0
+            && (instances.len() != held.len()
+                || proof.prefix_len.saturating_add(proof.suffix_len) > instances.len()))
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::StreamOrPaintMismatch,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::StreamOrPaintMismatch);
     }
+    let suffix_start = instances.len() - proof.suffix_len;
     if env.target_viewport != stamp.target_viewport
         || proof.paint_vp_bits != stamp.paint_vp_bits
         || proof.scale_bits != stamp.scale_bits
         || env.srgb_mode != stamp.srgb_mode
         || env.has_surfaces
         || env.first_custom_layer_draw < proof.prefix_len
+        || (proof.suffix_len > 0 && env.last_custom_layer_draw_end > suffix_start)
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::SurfaceOrEnvChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::SurfaceOrEnvChanged);
     }
     if env.atlas_reset_or_rebound
         || env.atlas_gen_before != stamp.atlas_content_gen
@@ -424,16 +433,10 @@ pub fn validate_prefix_proof_with_mode(
         || env.lcd_frame != stamp.lcd_frame
         || proof.text_emit_key != stamp.text_emit_key
     {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::AtlasEpochChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::AtlasEpochChanged);
     }
     if env.image_epoch != stamp.image_epoch {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::ImageEpochChanged,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::ImageEpochChanged);
     }
     let baseline_layered = !stamp.nonlayered || !env.baseline_nonlayered;
     let layer_ok = !stamp.has_effect_or_backdrop
@@ -442,34 +445,39 @@ pub fn validate_prefix_proof_with_mode(
             || baseline_top_scopes.is_some_and(|scopes| {
                 !scopes.is_empty()
                     && prefix_at_layer_depth_zero(scopes, proof.prefix_len)
+                    && (proof.suffix_len == 0 || prefix_at_layer_depth_zero(scopes, suffix_start))
                     && (proof.prefix_has_layers
                         || scopes
                             .first()
                             .is_none_or(|&(begin, _)| (begin as usize) >= proof.prefix_len))
             }))
-        && tail_layers_valid(&instances[proof.prefix_len..]);
+        && tail_layers_valid(&instances[proof.prefix_len..suffix_start]);
     if !layer_ok {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::LayerOrEffectActive,
-            guard_compared: 0,
-        };
+        return rej(RejectReason::LayerOrEffectActive);
     }
-    if full_assert {
+    let guard_compared = if full_assert {
         assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-        return PrefixDecision::Admitted {
-            prefix_len: proof.prefix_len,
-            guard_compared: 0,
+        assert_suffix_matches_shadow(instances, held, proof.suffix_len);
+        0
+    } else {
+        let (p_ok, p_cmp) = check_release_boundary_guard(instances, held, proof.prefix_len);
+        let (ok, total_cmp) = if p_ok {
+            let (s_ok, s_cmp) = check_release_suffix_guard(instances, held, proof.suffix_len);
+            (s_ok, p_cmp + s_cmp)
+        } else {
+            (false, p_cmp)
         };
-    }
-    let (ok, guard_compared) = check_release_boundary_guard(instances, held, proof.prefix_len);
-    if !ok {
-        return PrefixDecision::Rejected {
-            reason: RejectReason::GuardMismatch,
-            guard_compared,
-        };
-    }
+        if !ok {
+            return PrefixDecision::Rejected {
+                reason: RejectReason::GuardMismatch,
+                guard_compared: total_cmp,
+            };
+        }
+        total_cmp
+    };
     PrefixDecision::Admitted {
         prefix_len: proof.prefix_len,
+        suffix_len: proof.suffix_len,
         guard_compared,
     }
 }
@@ -508,33 +516,27 @@ impl Uploads {
             PrefixDecision::NoCandidate => (0u64, 0u64),
             PrefixDecision::Admitted {
                 prefix_len,
+                suffix_len,
                 guard_compared,
             } => {
                 s.prefix_hits += 1;
-                (prefix_len as u64, guard_compared)
+                ((prefix_len + suffix_len) as u64, guard_compared)
             }
             PrefixDecision::Rejected {
                 reason,
                 guard_compared,
             } => {
                 s.prefix_fallbacks += 1;
+                let r = &mut s.reject_reasons;
                 match reason {
-                    RejectReason::NoShadowBaseline => s.reject_reasons.no_shadow_baseline += 1,
-                    RejectReason::StreamOrPaintMismatch => {
-                        s.reject_reasons.stream_or_paint_mismatch += 1;
-                    }
-                    RejectReason::DeviceOrBufferChanged => {
-                        s.reject_reasons.device_or_buffer_changed += 1;
-                    }
-                    RejectReason::AtlasEpochChanged => s.reject_reasons.atlas_epoch_changed += 1,
-                    RejectReason::ImageEpochChanged => s.reject_reasons.image_epoch_changed += 1,
-                    RejectReason::SurfaceOrEnvChanged => {
-                        s.reject_reasons.surface_or_env_changed += 1;
-                    }
-                    RejectReason::LayerOrEffectActive => {
-                        s.reject_reasons.layer_or_effect_active += 1;
-                    }
-                    RejectReason::GuardMismatch => s.reject_reasons.guard_mismatch += 1,
+                    RejectReason::NoShadowBaseline => r.no_shadow_baseline += 1,
+                    RejectReason::StreamOrPaintMismatch => r.stream_or_paint_mismatch += 1,
+                    RejectReason::DeviceOrBufferChanged => r.device_or_buffer_changed += 1,
+                    RejectReason::AtlasEpochChanged => r.atlas_epoch_changed += 1,
+                    RejectReason::ImageEpochChanged => r.image_epoch_changed += 1,
+                    RejectReason::SurfaceOrEnvChanged => r.surface_or_env_changed += 1,
+                    RejectReason::LayerOrEffectActive => r.layer_or_effect_active += 1,
+                    RejectReason::GuardMismatch => r.guard_mismatch += 1,
                 }
                 (0u64, guard_compared)
             }
@@ -578,8 +580,7 @@ impl Renderer {
         self.uploads.prefix_stats
     }
 
-    /// Monotonic producer epoch for [`Self::upload_prefix_stats`]; advances on renderer creation,
-    /// parking reset, [`Self::take_upload_prefix_stats`], and [`Self::reset_upload_prefix_stats`].
+    /// Monotonic producer epoch for [`Self::upload_prefix_stats`].
     #[inline]
     pub fn upload_stats_epoch(&self) -> u64 {
         self.uploads.stats_epoch
@@ -599,8 +600,7 @@ impl Renderer {
         self.uploads.prefix_stats = UploadPrefixStats::new();
     }
 
-    /// Forces full bit-for-bit `[0..prefix_len)` shadow comparison whenever a prefix skip fires,
-    /// even when `debug_assertions` are disabled.
+    /// Forces full bit-exact shadow comparison whenever a prefix/suffix skip fires.
     #[inline]
     pub fn set_strict_upload_prefix_check(&mut self, strict: bool) {
         self.uploads.strict_prefix_check = strict;
@@ -622,46 +622,45 @@ impl Renderer {
                 .clear_pending_verified_prefix();
             return 0;
         };
-        let record_cull = |base_gen: u64, verified_prefix: usize| {
-            crate::damaged::lock(&self.damage)
-                .scratch
-                .set_pending_verified_prefix(base_gen, proof.next_stream_gen, id, verified_prefix);
+        let verified = match (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref()) {
+            (
+                super::Baseline::Shadow {
+                    instances: held,
+                    held_paint,
+                    ..
+                },
+                Some(stamp),
+            ) if proof.prefix_len > 0
+                && proof.base_stream_gen != 0
+                && *held_paint == Some(proof.base_paint)
+                && stamp.stream_gen == proof.base_stream_gen
+                && held.len() == proof.base_len
+                && proof.prefix_len <= instances.len().min(held.len())
+                && proof.scale_bits == stamp.scale_bits
+                && proof.paint_vp_bits == stamp.paint_vp_bits
+                && proof.text_emit_key == stamp.text_emit_key =>
+            {
+                if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify
+                {
+                    assert_prefix_matches_shadow(instances, held, proof.prefix_len);
+                    proof.prefix_len
+                } else if check_release_boundary_guard(instances, held, proof.prefix_len).0 {
+                    proof.prefix_len
+                } else {
+                    0
+                }
+            }
+            _ => 0,
         };
-        if proof.prefix_len == 0 || proof.base_stream_gen == 0 {
-            record_cull(0, 0);
-            return 0;
-        }
-        let (
-            super::Baseline::Shadow {
-                instances: held,
-                held_paint,
-                ..
-            },
-            Some(stamp),
-        ) = (&self.uploads.baseline, self.uploads.shadow_stamp.as_ref())
-        else {
-            record_cull(0, 0);
-            return 0;
+        let base_gen = if verified > 0 {
+            proof.base_stream_gen
+        } else {
+            0
         };
-        if *held_paint != Some(proof.base_paint)
-            || stamp.stream_gen != proof.base_stream_gen
-            || held.len() != proof.base_len
-            || proof.prefix_len > instances.len().min(held.len())
-            || proof.scale_bits != stamp.scale_bits
-            || proof.paint_vp_bits != stamp.paint_vp_bits
-            || proof.text_emit_key != stamp.text_emit_key
-        {
-            record_cull(0, 0);
-            return 0;
-        }
-        if cfg!(debug_assertions) || self.uploads.strict_prefix_check || proof.strict_verify {
-            assert_prefix_matches_shadow(instances, held, proof.prefix_len);
-        } else if !check_release_boundary_guard(instances, held, proof.prefix_len).0 {
-            record_cull(0, 0);
-            return 0;
-        }
-        record_cull(proof.base_stream_gen, proof.prefix_len);
-        proof.prefix_len
+        crate::damaged::lock(&self.damage)
+            .scratch
+            .set_pending_verified_prefix(base_gen, proof.next_stream_gen, id, verified);
+        verified
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -678,29 +677,40 @@ impl Renderer {
     ) -> PrefixEnv {
         let has_surfaces = self.has_any_surfaces();
         let mut first_custom_layer_draw = usize::MAX;
+        let mut last_custom_layer_draw_end = 0usize;
+        let mut note_custom = |start: usize, end_excl: usize| {
+            first_custom_layer_draw = first_custom_layer_draw.min(start);
+            last_custom_layer_draw_end = last_custom_layer_draw_end.max(end_excl);
+        };
         for l in &self.layers.plan {
             if l.shader.is_some()
                 || l.mask.is_some()
                 || l.motion_blur.is_some()
                 || l.scroll_fade_blur.is_some()
+                || l.drop_shadow.is_some()
             {
-                first_custom_layer_draw = first_custom_layer_draw.min(l.begin as usize);
+                note_custom(l.begin as usize, l.end as usize + 1);
             }
         }
-        for d in &self.layers.pending_shaders {
-            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        let mut note_idx = |idx: u32| note_custom(idx as usize, idx as usize + 1);
+        let ly = &self.layers;
+        for d in &ly.pending_shaders {
+            note_idx(d.layer_instance);
         }
-        for d in &self.layers.pending_masks {
-            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        for d in &ly.pending_masks {
+            note_idx(d.layer_instance);
         }
-        for d in &self.layers.pending_motion_blurs {
-            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        for d in &ly.pending_motion_blurs {
+            note_idx(d.layer_instance);
         }
-        for d in &self.layers.pending_scroll_fade_blurs {
-            first_custom_layer_draw = first_custom_layer_draw.min(d.layer_instance as usize);
+        for d in &ly.pending_scroll_fade_blurs {
+            note_idx(d.layer_instance);
         }
-        for d in &self.layers.pending_backdrop_filters {
-            first_custom_layer_draw = first_custom_layer_draw.min(d.instance as usize);
+        for d in &ly.pending_drop_shadows {
+            note_idx(d.layer_instance);
+        }
+        for d in &ly.pending_backdrop_filters {
+            note_idx(d.instance);
         }
         let baseline_has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let baseline_nonlayered = !self.uploads.has_layers
@@ -726,6 +736,7 @@ impl Renderer {
             srgb_mode,
             has_surfaces,
             first_custom_layer_draw,
+            last_custom_layer_draw_end,
             baseline_nonlayered,
             baseline_has_effect_or_backdrop,
         }
@@ -740,14 +751,13 @@ impl Renderer {
         crate::damaged::lock(&self.damage)
             .scratch
             .clear_pending_verified_prefix();
-        let Some(proof) = installed_proof.filter(|p| p.next_stream_gen != 0) else {
+        let Some(proof) = installed_proof.filter(|p| {
+            p.next_stream_gen != 0
+                && matches!(self.uploads.baseline, super::Baseline::Shadow { .. })
+        }) else {
             self.uploads.shadow_stamp = None;
             return;
         };
-        if !matches!(self.uploads.baseline, super::Baseline::Shadow { .. }) {
-            self.uploads.shadow_stamp = None;
-            return;
-        }
         let has_effect_or_backdrop = !self.effects.is_empty() || self.backdrop_used;
         let nonlayered = !self.uploads.has_layers
             && !has_effect_or_backdrop
@@ -757,6 +767,7 @@ impl Renderer {
             && self.layers.pending_masks.is_empty()
             && self.layers.pending_motion_blurs.is_empty()
             && self.layers.pending_scroll_fade_blurs.is_empty()
+            && self.layers.pending_drop_shadows.is_empty()
             && self.layers.pending_backdrop_filters.is_empty();
         self.uploads.shadow_stamp = Some(ShadowPrefixStamp {
             device_key: self.device_key,

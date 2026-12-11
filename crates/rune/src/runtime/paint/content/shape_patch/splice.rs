@@ -14,6 +14,7 @@ struct PreparedSplice {
     rev: u64,
     active: bool,
     painted: bool,
+    in_layer: bool,
     new_overlaps: bool,
     base_start: usize,
     base_end: usize,
@@ -28,7 +29,7 @@ impl PreparedSplice {
     #[inline]
     fn unpainted(node_idx: usize, node_id: NodeId, node_epoch: u32, rev: u64, active: bool) -> Self {
         Self {
-            node_idx, node_id, node_epoch, rev, active, painted: false, new_overlaps: false,
+            node_idx, node_id, node_epoch, rev, active, painted: false, in_layer: false, new_overlaps: false,
             base_start: 0, base_end: 0, abs_start: 0, abs_end: 0, scratch_start: 0, scratch_end: 0, mark: 0,
         }
     }
@@ -228,6 +229,7 @@ impl RuntimeCore {
                 rev: spliced_rev,
                 active: sb.is_active(),
                 painted: true,
+                in_layer: slot.in_open_layer || wrapped_in_layer,
                 new_overlaps,
                 base_start,
                 base_end,
@@ -245,10 +247,15 @@ impl RuntimeCore {
             return false;
         }
 
+        let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
         self.paint.passive_shape_mode = crate::el::PassiveShapeMode::Live;
         // Apply highest preorder index first so earlier `abs_start..abs_end` indices remain valid.
         patches.sort_unstable_by_key(|p| std::cmp::Reverse(p.node_idx));
         let mut any_active = false;
+        let mut any_delta = false;
+        let mut any_in_layer = false;
+        let mut dirty_min = pre_len;
+        let mut dirty_max_end = 0usize;
         for p in &patches {
             any_active |= p.active;
             let new_slice = &scratch[p.scratch_start..p.scratch_end];
@@ -256,6 +263,14 @@ impl RuntimeCore {
                 let old_len = p.abs_end - p.abs_start;
                 let new_len = new_slice.len();
                 let delta = new_len as isize - old_len as isize;
+                if old_len > 0 || new_len > 0 {
+                    any_delta |= delta != 0;
+                    any_in_layer |= p.in_layer;
+                    dirty_min = dirty_min.min(p.abs_start);
+                    if !any_delta {
+                        dirty_max_end = dirty_max_end.max(p.abs_end);
+                    }
+                }
                 if delta == 0 {
                     if !new_slice.is_empty() {
                         self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
@@ -337,8 +352,22 @@ impl RuntimeCore {
                 sb.mark_live_painted_at(p.rev);
             }
         }
+        if any_delta {
+            dirty_max_end = usize::MAX;
+        }
+        if any_in_layer {
+            for p in &patches {
+                if p.painted && p.in_layer && (p.abs_start < p.abs_end || p.scratch_start < p.scratch_end) {
+                    let (lo, hi) = self.outer_layer_bounds_for_node(p.node_idx, p.abs_start, p.abs_end);
+                    dirty_min = dirty_min.min(lo);
+                    if !any_delta {
+                        dirty_max_end = dirty_max_end.max(hi);
+                    }
+                }
+            }
+        }
         if any_active {
-            self.paint.fast.invalidate_idle();
+            self.paint.fast.clear_idle_stamp();
         }
         // Advance `cycles.paint` so web `arm_cycle` / renderer `held_paint` never reuse a
         // pre-splice paint id; preserve `CyclePaint` slots when zero-shift spliced beside loops.
@@ -347,7 +376,7 @@ impl RuntimeCore {
         } else {
             self.paint.keep.cycles.begin(self.commit.commits);
         }
-        self.paint.fast.invalidate_upload_prefix();
+        self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), any_delta, false, true);
         scratch.clear();
         self.paint.fast.splice_scratch = scratch;
         #[cfg(test)]

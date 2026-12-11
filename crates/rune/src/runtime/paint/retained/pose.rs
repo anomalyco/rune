@@ -533,6 +533,7 @@ impl RuntimeCore {
                         &mut self.paint.layer_masks,
                     );
                     self.paint.keep.cycles.bump_paint();
+                    self.paint.fast.invalidate_upload_prefix();
                     if bridge.shifts.fingerprint() != prev_fp {
                         self.paint.keep.cycles.mark_retained_conflict();
                     }
@@ -608,6 +609,7 @@ impl RuntimeCore {
                     &mut self.paint.layer_masks,
                 );
                 self.paint.keep.cycles.bump_paint();
+                self.paint.fast.invalidate_upload_prefix();
                 if bridge.shifts.fingerprint() != prev_fp {
                     self.paint.keep.cycles.mark_retained_conflict();
                 }

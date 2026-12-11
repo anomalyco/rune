@@ -495,6 +495,13 @@ impl PresentBridge {
         self.drained_z_slots.iter().any(|&slot| slot > layer_start)
     }
 
+    /// Returns `true` when `begin_paint` will swap a saved pre-composite base stream back into
+    /// `RuntimeCore::instances`.
+    #[inline]
+    pub fn has_base_stream(&self) -> bool {
+        self.has_base_stream
+    }
+
     /// Returns `true` when the presenter has published a newer `PresentedFrame` than the one last
     /// composited into `RuntimeCore::instances`.
     #[inline]

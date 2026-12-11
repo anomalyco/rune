@@ -357,6 +357,7 @@ impl RuntimeCore {
             if let Some(after) = self.text.mask_cache_frame(false) {
                 self.schedule_wakes([after]);
             }
+            self.paint.fast.upload_prefix.hold_build_frame = None;
             self.paint.record_idle_skip_hits(self.tree.nodes.len());
             self.motion.set_anim_sources(0);
             self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
@@ -369,6 +370,7 @@ impl RuntimeCore {
         if let Some(after) = self.text.mask_cache_frame(false) {
             self.schedule_wakes([after]);
         }
+        self.paint.fast.upload_prefix.hold_build_frame = None;
         self.paint.record_idle_skip_hits(self.tree.nodes.len());
         self.motion.set_anim_sources(0);
         self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);

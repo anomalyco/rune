@@ -421,8 +421,14 @@ impl RuntimeCore {
             return false;
         }
 
+        let (pre_paint, pre_len) = (self.paint_count(), self.instances.len());
+        let (mut dirty_min, mut dirty_max_end) = (pre_len, 0usize);
         for p in &patches {
             if p.painted {
+                if p.abs_start < p.abs_end {
+                    dirty_min = dirty_min.min(p.abs_start);
+                    dirty_max_end = dirty_max_end.max(p.abs_end);
+                }
                 let new_slice = &scratch[p.scratch_start..p.scratch_end];
                 self.instances[p.abs_start..p.abs_end].copy_from_slice(new_slice);
                 if self.track_marks {
@@ -449,7 +455,7 @@ impl RuntimeCore {
         }
         self.clear_versioned_shape_frame_revs();
         self.paint.keep.cycles.begin(self.commit.commits);
-        self.paint.fast.invalidate_upload_prefix();
+        self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), false, false, false);
         let total = self.tree.nodes.len();
         let misses = patches.len().min(total);
         self.paint.keep.frame_hits = (total - misses).min(u32::MAX as usize) as u32;

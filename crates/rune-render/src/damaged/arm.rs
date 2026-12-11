@@ -290,6 +290,16 @@ impl Renderer {
         compositor: bool,
     ) -> Result<RectList<[i32; 4]>, &'static str> {
         let DamageTarget { size, format, .. } = target;
+        let id = (instances.as_ptr().addr(), instances.len());
+        let pending_prefix = self
+            .uploads
+            .next_prefix
+            .as_ref()
+            .filter(|(_, expected)| *expected == id)
+            .map(|(p, _)| p);
+        if !self.uploads.patched_loop_stream_matches(pending_prefix) {
+            return Err("stream");
+        }
         let held = self.held_instances(paint, instances.len()).ok_or("buffer")?;
         // Only what differs from what the buffer holds, which is what the last frame drew (a
         // frame that missed its drawable uploaded nothing): a stepped spinner's dots between their
