@@ -48,10 +48,10 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
-                        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                            label: Some("rounded corners"),
-                            source: wgpu::ShaderSource::Wgsl(
-                                r#"
+                        let shader = crate::dxbc::TrackedShader::from_wgsl(
+                            device,
+                            Some("rounded corners"),
+                            r#"
 // `centre` is the corner arc's centre in device pixels, flat across the corner's square, and
 // `radius` is the arc's radius in device pixels, so the fade is one pixel wide whatever the scale.
 // Measuring from `@builtin(position).xy` uses the rasterizer's exact pixel centre instead of an
@@ -77,24 +77,21 @@ struct Vertex {
     }
     return vec4(0.0, 0.0, 0.0, outside);
 }
-"#
-                                .into(),
-                            ),
-                        });
+"#,
+                        );
                         if let Some(c) = &cache {
                             c.put_csd_corners_shader(shader.clone());
                         }
                         shader
                     });
                 let pipeline_cache = super::pipelines::cache::borrow_pipeline_cache(device);
-                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                    label: Some("rounded corners"),
-                    layout: None,
-                    vertex: wgpu::VertexState {
-                        module: &shader,
-                        entry_point: Some("vs"),
-                        compilation_options: Default::default(),
-                        buffers: &[Some(wgpu::VertexBufferLayout {
+                let pipeline = shader.create_render_pipeline(
+                    device,
+                    &crate::dxbc::RenderPipelineSpec {
+                        label: Some("rounded corners"),
+                        layout: None,
+                        vertex_entry: Some("vs"),
+                        vertex_buffers: &[Some(wgpu::VertexBufferLayout {
                             array_stride: stride,
                             step_mode: wgpu::VertexStepMode::Vertex,
                             attributes: &[
@@ -103,14 +100,9 @@ struct Vertex {
                                 wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32, offset: 4 * vertex, shader_location: 2 },
                             ],
                         })],
-                    },
-                    primitive: Default::default(),
-                    depth_stencil: None,
-                    multisample: Default::default(),
-                    fragment: Some(wgpu::FragmentState {
-                        module: &shader,
-                        entry_point: Some("fs"),
-                        compilation_options: Default::default(),
+                        primitive: Default::default(),
+                        fragment_entry: Some("fs"),
+                        fragment_constants: &[],
                         targets: &[Some(wgpu::ColorTargetState {
                             format,
                             // The target's colour and alpha both times the arc's coverage: what the
@@ -129,10 +121,9 @@ struct Vertex {
                             }),
                             write_mask: wgpu::ColorWrites::ALL,
                         })],
-                    }),
-                    multiview_mask: None,
-                    cache: pipeline_cache.as_deref(),
-                });
+                        cache: pipeline_cache.as_deref(),
+                    },
+                );
                 super::pipelines::cache::note_pipeline_compiled(device);
                 if let Some(c) = &cache {
                     c.put_csd_corners(format, pipeline.clone());

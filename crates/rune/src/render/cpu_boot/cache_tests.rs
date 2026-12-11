@@ -615,15 +615,9 @@ fn cached_layer_handles_nested_parent_rounded_clip_plus_lighter_and_image_invali
     let misses_before = painter.layer_cache_stats().misses;
 
     // Rewrite texels to RGBA blue in place (simulating an updated/animated atlas slot).
-    let page = &mut images.pages[slot.page];
-    let pw = page.width as usize;
-    for y in slot.rect[1] as usize..(slot.rect[1] + slot.rect[3]) as usize {
-        for x in slot.rect[0] as usize..(slot.rect[0] + slot.rect[2]) as usize {
-            let at = (y * pw + x) * 4;
-            page.data[at..at + 4].copy_from_slice(&[0, 0, 255, 255]);
-        }
-    }
-    page.dirty = Some((slot.rect[1], slot.rect[1] + slot.rect[3]));
+    img_px.set(4, 4, [0u8, 0, 255, 255].repeat(16));
+    let updated = images.place(&img_px, [16.0, 16.0]).expect("update image in place");
+    assert_eq!((updated.page, updated.rect), (slot.page, slot.rect));
     painter.paint(&Scene::new(&img_frame, &text.atlas, &images, (96, 64), clear), &mut Target::new(&mut buf, 96, 64)).unwrap();
     assert_eq!(painter.layer_cache_stats().misses, misses_before + 1, "dirty image texels invalidate cache");
     assert_eq!(&buf[(10 * 96 + 10) * 4..][..4], &[255, 0, 0, 255]); // RGBA blue -> BGRA blue

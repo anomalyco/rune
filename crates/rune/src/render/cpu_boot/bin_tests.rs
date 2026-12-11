@@ -193,7 +193,8 @@ fn parallel_binning_and_damage_hashes_match_sequential_on_large_non_aligned_scen
     let mut scratch = BinsScratch::default();
     let mut cache = LayerCache::default();
     let exec_par = Spawn(4);
-    par_bins.refill_with_cache(&scene, &mut scratch, Some((&mut cache, &exec_par)));
+    let mut cache_stamps = super::super::image_stamps::ImageStamps::default();
+    par_bins.refill_with_cache(&scene, &mut scratch, Some((&mut cache, &mut cache_stamps, &exec_par)));
 
     assert_eq!(par_bins.bounds, seq_bins.bounds);
     assert_eq!(par_bins.within, seq_bins.within);
@@ -208,8 +209,10 @@ fn parallel_binning_and_damage_hashes_match_sequential_on_large_non_aligned_scen
     let (mut each_seq, mut out_seq, mut flats_seq) = (Vec::new(), Vec::new(), Vec::new());
     let (mut each_par, mut out_par, mut flats_par) = (Vec::new(), Vec::new(), Vec::new());
     let exec_seq = Spawn(1);
-    damage::hashes(&scene, &seq_bins, &mut each_seq, &mut out_seq, &mut flats_seq, &exec_seq);
-    damage::hashes(&scene, &par_bins, &mut each_par, &mut out_par, &mut flats_par, &exec_par);
+    let mut stamps_seq = super::super::image_stamps::ImageStamps::default();
+    let mut stamps_par = super::super::image_stamps::ImageStamps::default();
+    damage::hashes(&scene, &seq_bins, &mut each_seq, &mut out_seq, &mut flats_seq, &mut stamps_seq, &exec_seq);
+    damage::hashes(&scene, &par_bins, &mut each_par, &mut out_par, &mut flats_par, &mut stamps_par, &exec_par);
     assert_eq!(each_par, each_seq, "parallel instance hashes must match sequential");
     assert_eq!(out_par, out_seq, "parallel tile hashes must match sequential");
 }

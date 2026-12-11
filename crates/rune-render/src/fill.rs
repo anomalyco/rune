@@ -30,8 +30,8 @@ impl FillPass {
     pub fn build_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
         super::pipelines::fullscreen::fullscreen_pipeline(
             device,
-            super::pipelines::fullscreen::FullscreenPipeline::new(
-                "atlas fill", layout, &shader.vertex, &shader.fragment, wgpu::TextureFormat::R8Unorm,
+            super::pipelines::fullscreen::FullscreenPipeline::shaders(
+                "atlas fill", layout, shader, wgpu::TextureFormat::R8Unorm,
             ).uber(&[Some(metallib::uber_vertex_layout())], metallib::uber_primitive()),
         )
     }

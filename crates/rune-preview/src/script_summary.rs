@@ -42,12 +42,12 @@ pub fn parse_action_script_json(raw: &str) -> Result<Vec<ActionStep>, String> {
     for (index, item) in items.iter().enumerate() {
         let obj = item
             .as_object()
-            .ok_or_else(|| format!("script event [{index}] must be a JSON object"))?;
+            .ok_or_else(|| invalid(format_args!("script event [{index}] must be a JSON object")))?;
         let t_secs = match obj.get("t") {
             None | Some(Value::Null) => 0.0,
             Some(v) => v
                 .as_f64()
-                .ok_or_else(|| format!("script event [{index}] \"t\" must be a number"))?,
+                .ok_or_else(|| invalid(format_args!("script event [{index}] \"t\" must be a number")))?,
         };
         if !(t_secs.is_finite() && (0.0..=86_400.0).contains(&t_secs)) {
             return Err(invalid(format_args!(

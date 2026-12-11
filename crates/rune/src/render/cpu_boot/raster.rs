@@ -7,6 +7,7 @@
 mod exec;
 mod fp16;
 mod glyph;
+mod image;
 mod layers;
 mod segments;
 mod shapes;
@@ -397,24 +398,6 @@ impl Painter<'_, '_> {
         }
     }
 
-    /// A `KIND_IMAGE` from its image page.
-    fn image(&mut self, i: &Instance, r: [u32; 4], clip: &Clip) {
-        let Some(page) = self.scene.images.get(i.params[0] as usize) else { return };
-        let segs = self.segments(r, None, clip);
-        for (y, seg) in row_segments(&segs, r[1]..r[3]) {
-            let py = y as f32 + 0.5;
-            let (whole, vis) = (seg.whole, &seg.vis);
-            for x in vis.iter().flat_map(|(a, b)| a..b) {
-                let p = [x as f32 + 0.5, py];
-                let c = shade::image(i, page, p);
-                if c == [0.0; 4] { continue; }
-                let a = if p[0] >= whole.0 && p[0] <= whole.1 { 1.0 } else { clip.alpha(p) };
-                self.stats.shaded_px += 1;
-                self.put(x, y, c.map(|v| v * a));
-            }
-        }
-        self.segs = segs;
-    }
 }
 
 /// `hole_alpha`: a layer composite's round hole (`El::cutout_circle`).

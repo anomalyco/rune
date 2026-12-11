@@ -596,3 +596,187 @@ fn page0_held_slot_refreshed_via_hold_all_survives_past_600_frames() {
     assert!(atlas.can_hold(&held_kept));
     assert!(!atlas.has_slot(&idle, 0), "unheld sibling on page 0 must evict at 600 unshown frames");
 }
+
+#[test]
+fn rest_compacts_crossfade_later_shelf_and_shrinks_page_preserving_pixels() {
+    for backing in [Backing::Gpu, Backing::Cpu] {
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(backing);
+        let img_a = make_px(640, 360, [220, 40, 50, 255]);
+        let img_b = make_px(640, 360, [30, 210, 60, 255]);
+        let img_c = make_px(640, 360, [40, 90, 230, 255]);
+
+        // Frame 1: initial 640x360 image lands on shelf 0 (height 512).
+        let p_a = atlas.place(&img_a, [640.0, 360.0]).unwrap();
+        assert_eq!(p_a.rect, [0, 0, 640, 360]);
+        atlas.end_frame();
+        assert_eq!(atlas.pages[0].height, 512);
+
+        // Frame 2 (crossfade A -> B): B lands on shelf 1, doubling page height 512 -> 1024.
+        assert_eq!(atlas.place(&img_a, [640.0, 360.0]).unwrap(), p_a);
+        let p_b = atlas.place(&img_b, [640.0, 360.0]).unwrap();
+        assert_eq!(p_b.rect, [0, 360, 640, 360]);
+        atlas.end_frame();
+        assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+        assert_eq!(atlas.pages[0].shelves.used_rows(), 720);
+
+        // Frame 3 (crossfade done): only B is drawn, sitting on shelf 1 above A's shelf 0.
+        // Update B without draining uploads so an in-flight pending write also crosses compaction.
+        img_b.set(640, 360, [35, 215, 65, 255].repeat(640 * 360));
+        assert_eq!(atlas.place(&img_b, [640.0, 360.0]).unwrap(), p_b);
+        atlas.end_frame();
+
+        let gen_before = atlas.layout_gen();
+        let moved = atlas.rest_with_moves();
+        assert_eq!(
+            moved,
+            vec![RelocatedSlot { page: 0, old: [0, 360, 640, 360], new: [0, 0, 640, 360] }],
+            "{backing:?}: rest must slide shelf 1 to y = 0",
+        );
+        assert_eq!(atlas.layout_gen(), gen_before + 1);
+        assert!(!atlas.has_slot(&img_a, 0));
+        assert!(atlas.has_slot(&img_b, 0));
+        assert_eq!(atlas.pages[0].height, 512, "{backing:?}: page must shrink back 1024 -> 512");
+        assert_eq!(atlas.pages[0].shelves.used_rows(), 360);
+        assert!(atlas.pages[0].full_upload);
+        assert_eq!(atlas.pages[0].dirty, Some((0, 512)));
+        if backing == Backing::Cpu {
+            assert_eq!(atlas.pages[0].data().len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
+            assert_eq!(&atlas.pages[0].data()[..4], &[35, 215, 65, 255]);
+        }
+
+        let rgba = atlas.read_page_rgba(0);
+        assert_eq!(rgba.len(), IMAGE_ATLAS_SIZE as usize * 512 * 4);
+        assert_eq!(&rgba[..4], &[35, 215, 65, 255]);
+        let mut uploads = Vec::new();
+        atlas.drain_page_uploads(0, true, |x, y, w, h, bytes| {
+            uploads.push(([x, y, w, h], [bytes[0], bytes[1], bytes[2], bytes[3]]));
+        });
+        assert!(!uploads.is_empty());
+        assert!(uploads.iter().all(|&(r, px)| r[1] + r[3] <= 512 && px == [35, 215, 65, 255]));
+
+        // Subsequent crossfade B -> C grows 512 -> 1024 and compacts cleanly back to 512 at rest.
+        let p_b_now = atlas.place(&img_b, [640.0, 360.0]).unwrap();
+        assert_eq!(p_b_now.rect, [0, 0, 640, 360]);
+        let p_c = atlas.place(&img_c, [640.0, 360.0]).unwrap();
+        assert_eq!(p_c.rect, [0, 360, 640, 360]);
+        atlas.end_frame();
+        assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+
+        assert_eq!(atlas.place(&img_c, [640.0, 360.0]).unwrap(), p_c);
+        atlas.end_frame();
+        atlas.rest();
+        assert_eq!(atlas.pages[0].height, 512);
+        assert_eq!(atlas.place(&img_c, [640.0, 360.0]).unwrap().rect, [0, 0, 640, 360]);
+        assert_eq!(&atlas.read_page_rgba(0)[..4], &[40, 90, 230, 255]);
+    }
+}
+
+#[test]
+fn rest_repacks_fragmented_shelves_and_skips_when_height_cannot_shrink() {
+    // 1. Pinned upper band stays unmoved when vertical band compaction already reaches target_h.
+    let mut band_atlas = ImageAtlas::default();
+    let icon = make_px(32, 32, [10, 20, 30, 255]);
+    let old_bg = make_px(640, 360, [200, 10, 10, 255]);
+    let new_bg = make_px(640, 360, [10, 200, 10, 255]);
+    let p_icon = band_atlas.place(&icon, [32.0, 32.0]).unwrap();
+    band_atlas.place(&old_bg, [640.0, 360.0]).unwrap();
+    let p_new = band_atlas.place(&new_bg, [640.0, 360.0]).unwrap();
+    assert_eq!(p_new.rect, [0, 392, 640, 360]);
+    band_atlas.end_frame();
+    assert_eq!(band_atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+
+    band_atlas.place(&icon, [32.0, 32.0]).unwrap();
+    band_atlas.place(&new_bg, [640.0, 360.0]).unwrap();
+    band_atlas.end_frame();
+    let moved = band_atlas.rest_with_moves();
+    assert_eq!(moved, vec![RelocatedSlot { page: 0, old: [0, 392, 640, 360], new: [0, 32, 640, 360] }]);
+    assert_eq!(band_atlas.pages[0].height, 512);
+    assert_eq!(band_atlas.place(&icon, [32.0, 32.0]).unwrap(), p_icon);
+
+    // 2. Fragmented bands with a small sibling on band 0 coalesce via height-sorted repacking.
+    let mut frag = ImageAtlas::default();
+    let a = make_px(640, 360, [200, 40, 40, 255]);
+    let thumb = make_px(200, 200, [40, 40, 200, 255]);
+    let b = make_px(640, 360, [40, 200, 40, 255]);
+    frag.place(&a, [640.0, 360.0]).unwrap();
+    let p_thumb = frag.place(&thumb, [200.0, 200.0]).unwrap();
+    assert_eq!(p_thumb.rect, [640, 0, 200, 200]);
+    let p_b = frag.place(&b, [640.0, 360.0]).unwrap();
+    assert_eq!(p_b.rect, [0, 360, 640, 360]);
+    frag.end_frame();
+    assert_eq!(frag.pages[0].height, IMAGE_ATLAS_SIZE);
+
+    frag.place(&thumb, [200.0, 200.0]).unwrap();
+    frag.place(&b, [640.0, 360.0]).unwrap();
+    frag.end_frame();
+    let moved = frag.rest_with_moves();
+    assert!(!moved.is_empty());
+    assert_eq!(frag.pages[0].height, 512);
+    assert_eq!(frag.pages[0].shelves.used_rows(), 360);
+    let rgba = frag.read_page_rgba(0);
+    let b_now = frag.place(&b, [640.0, 360.0]).unwrap().rect;
+    let t_now = frag.place(&thumb, [200.0, 200.0]).unwrap().rect;
+    let stride = IMAGE_ATLAS_SIZE as usize * 4;
+    let b_off = b_now[1] as usize * stride + b_now[0] as usize * 4;
+    let t_off = t_now[1] as usize * stride + t_now[0] as usize * 4;
+    assert_eq!(&rgba[b_off..b_off + 4], &[40, 200, 40, 255]);
+    assert_eq!(&rgba[t_off..t_off + 4], &[40, 40, 200, 255]);
+
+    // 3. A start-height (64-row) page never relocates slots when height cannot shrink further.
+    let mut min_page = ImageAtlas::default();
+    let s1 = make_px(640, 24, [1, 2, 3, 255]);
+    let s2 = make_px(640, 24, [4, 5, 6, 255]);
+    min_page.place(&s1, [640.0, 24.0]).unwrap();
+    let p_s2 = min_page.place(&s2, [640.0, 24.0]).unwrap();
+    assert_eq!(p_s2.rect, [0, 24, 640, 24]);
+    min_page.end_frame();
+    min_page.place(&s2, [640.0, 24.0]).unwrap();
+    min_page.end_frame();
+    assert!(min_page.rest_with_moves().is_empty());
+    assert_eq!(min_page.layout_gen(), 0);
+    assert_eq!(min_page.pages[0].height, IMAGE_PAGE_START_ROWS);
+    assert_eq!(min_page.place(&s2, [640.0, 24.0]).unwrap(), p_s2);
+}
+
+#[test]
+fn trim_unused_relocates_crossfade_later_shelf_without_thrashing_during_active_fade() {
+    use crate::shelf::ShelfShrinkState;
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let img_a = make_px(640, 360, [220, 40, 50, 255]);
+    let img_b = make_px(640, 360, [30, 210, 60, 255]);
+
+    atlas.place(&img_a, [640.0, 360.0]).unwrap();
+    let p_b = atlas.place(&img_b, [640.0, 360.0]).unwrap();
+    assert_eq!(p_b.rect, [0, 360, 640, 360]);
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+
+    // Active crossfade shows both A and B: trim_unused must NOT relocate or shrink.
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert!(!atlas.slots.get(&(img_b.id, 0)).unwrap().relocate);
+
+    // Crossfade finishes (only B shown): trim_unused evicts A and flags B to pack down.
+    atlas.place(&img_b, [640.0, 360.0]).unwrap();
+    atlas.end_frame();
+    atlas.trim_unused();
+    assert!(!atlas.has_slot(&img_a, 0));
+    assert!(atlas.slots.get(&(img_b.id, 0)).unwrap().relocate);
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+
+    // Next frame moves B to row 0 (deferring old rect until end_frame); two sparse trims shrink 1024 -> 512.
+    let moved = atlas.place(&img_b, [640.0, 360.0]).unwrap();
+    assert_eq!(moved.rect, [0, 0, 640, 360]);
+    atlas.end_frame();
+    assert_eq!(atlas.pages[0].shelves.used_rows(), 360);
+
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, IMAGE_ATLAS_SIZE);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::SparseOnce);
+    atlas.trim_unused();
+    assert_eq!(atlas.pages[0].height, 512);
+    assert_eq!(atlas.pages[0].shrink_state, ShelfShrinkState::Active);
+}

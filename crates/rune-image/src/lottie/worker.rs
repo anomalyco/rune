@@ -49,9 +49,15 @@ impl LoadSpec {
                     .copied()
                     .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("no message");
-                Some(Err(LottieError::Io(format!(
-                    "lottie background loader panicked: {why}"
-                ))))
+                let msg = format!("lottie background loader panicked: {why}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Image,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::ImageDecodePanic,
+                    None,
+                    &msg,
+                );
+                Some(Err(LottieError::Io(msg)))
             })
     }
 
@@ -310,16 +316,33 @@ fn enqueue_job(job: Job) -> bool {
     }
     q.1 += 1;
     drop(q);
-    if rune_core::task::spawn("rune-lottie", drain_jobs).is_ok() {
-        return true;
-    }
-    let mut q = LOTTIE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-    q.1 = q.1.saturating_sub(1);
-    if q.1 > 0 {
-        return true;
-    }
-    q.0.pop_back();
-    false
+    let err = match rune_core::task::spawn("rune-lottie", drain_jobs) {
+        Ok(()) => return true,
+        Err(err) => err,
+    };
+    let has_worker = {
+        let mut q = LOTTIE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        q.1 = q.1.saturating_sub(1);
+        if q.1 > 0 {
+            true
+        } else {
+            q.0.pop_back();
+            false
+        }
+    };
+    let severity = if has_worker {
+        rune_core::diagnostic::DiagnosticSeverity::Degraded
+    } else {
+        rune_core::diagnostic::DiagnosticSeverity::Error
+    };
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Image,
+        severity,
+        rune_core::diagnostic::DiagnosticCode::ImageWorkerUnavailable,
+        None,
+        format!("lottie background worker could not start: {err}"),
+    );
+    has_worker
 }
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -341,9 +364,20 @@ fn drain_jobs() {
                     true
                 }
             };
-            if respawn && rune_core::task::spawn("rune-lottie", drain_jobs).is_err() {
-                let mut q = LOTTIE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
-                q.1 = q.1.saturating_sub(1);
+            if respawn
+                && let Err(err) = rune_core::task::spawn("rune-lottie", drain_jobs)
+            {
+                {
+                    let mut q = LOTTIE_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+                    q.1 = q.1.saturating_sub(1);
+                }
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Image,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::ImageWorkerUnavailable,
+                    None,
+                    format!("lottie background worker could not respawn: {err}"),
+                );
             }
         }
     }

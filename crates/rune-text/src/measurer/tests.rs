@@ -652,3 +652,52 @@ fn custom_range_boxes_rtl_hard_break_places_newline_at_logical_end_left_edge() {
         );
     }
 }
+
+#[test]
+fn try_layout_custom_and_measure_with_decline_fixed_rtl_direction() {
+    let (gm, _) = GridMeasurer::new(10.0, 20.0);
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .fonts(&[INTER])
+            .system_fonts(false)
+            .measurer(Rc::new(gm)),
+    );
+    let mut default_ts = TextSystem::with_config(FontConfig::new().fonts(&[INTER]).system_fonts(false));
+    let style = TextStyle::new(14.0, 400.0);
+
+    let mut input = crate::TextInput::plain("123", &[], style);
+    input.dir = crate::TextDir::Fixed(crate::Flow::Rtl);
+    assert!(
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+            .is_none(),
+        "fixed Direction::Rtl must fall back to Parley"
+    );
+
+    input.dir = crate::TextDir::Plaintext(Some(crate::Flow::Rtl));
+    assert!(
+        ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0)
+            .is_none(),
+        "plaintext with RTL fallback and neutral text must fall back to Parley"
+    );
+
+    for dir in [crate::TextDir::Fixed(crate::Flow::Ltr), crate::TextDir::ByteOrder, crate::TextDir::Auto] {
+        input.dir = dir;
+        assert!(
+            matches!(
+                ts.try_layout_custom(&input, TextWidth::MaxContent, PlainWrap::NoWrap, parley::Alignment::Start, true, 1.0),
+                Some(TextLayout::Custom(_))
+            ),
+            "{dir:?} must remain eligible for TextMeasurer"
+        );
+    }
+
+    let rtl_opts = RichLayoutOptions::new().direction(crate::Direction::Rtl);
+    let ltr_opts = RichLayoutOptions::new().direction(crate::Direction::Ltr);
+    let rtl_m = lend(&mut ts, || measure_with("123", &[], style, None, rtl_opts));
+    let rtl_default = lend(&mut default_ts, || measure_with("123", &[], style, None, rtl_opts));
+    assert_eq!(rtl_m, rtl_default);
+    let rtl_cw = lend(&mut ts, || crate::content_widths_with("123", &[], style, rtl_opts));
+    let rtl_cw_default = lend(&mut default_ts, || crate::content_widths_with("123", &[], style, rtl_opts));
+    assert_eq!(rtl_cw, rtl_cw_default);
+    assert_eq!(lend(&mut ts, || measure_with("123", &[], style, None, ltr_opts)), (30.0, 20.0));
+}

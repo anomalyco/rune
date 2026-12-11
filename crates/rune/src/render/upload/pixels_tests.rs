@@ -262,3 +262,347 @@ fn image_shelf_growth_copies_existing_rows_on_non_apple_and_omits_copy_src_on_ap
     assert_near(&out1, target_w, 80, 16, [30, 210, 60, 255], "preserved green slot after grow");
     assert_near(&out1, target_w, 160, 32, [40, 90, 230, 255], "new blue slot after grow");
 }
+
+/// Crossfading two 640x360 images puts the second on shelf 1 and doubles shelf page 0 to
+/// 1024x1024; once the fade ends and the window rests (`Runtime::rest` + `Renderer::give_back`),
+/// the atlas compacts the surviving image to shelf 0, shrinks page 0 back to 1024x512, drops the
+/// oversized 1024x1024 GPU texture, and renders valid pixels both on an immediate wake redraw
+/// (without `rt.frame`) and on subsequent frames.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() {
+    use crate::el::{El, el};
+    use crate::pixels::Pixels;
+    use crate::runtime::{Cx, Env, Runtime};
+
+    struct State {
+        img_a: Pixels,
+        img_b: Pixels,
+        show_a: bool,
+        show_b: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(128.0, 64.0);
+        if s.show_a {
+            root = root.child(el().size(64.0, 64.0).pixels(&s.img_a));
+        }
+        if s.show_b {
+            root = root.child(el().size(64.0, 64.0).pixels(&s.img_b));
+        }
+        root
+    }
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let target = Offscreen::new(&gpu.device, 128, 64);
+    let img_a = Pixels::from_rgba(640, 360, filled(640, 360, [220, 30, 40, 255]));
+    let img_b = Pixels::from_rgba(640, 360, filled(640, 360, [30, 210, 60, 255]));
+    let mut rt = Runtime::new(
+        State { img_a, img_b, show_a: true, show_b: false },
+        view,
+        (128.0, 64.0),
+        Env::new(true, 1.0),
+    );
+
+    let draw_read = |rt: &mut Runtime<State>, renderer: &mut Renderer| -> Vec<u8> {
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(&gpu.device, &gpu.queue, &mut rt.text.atlas, &rt.instances, (128, 64));
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        target.read(&gpu.device)
+    };
+
+    // Frame 1: A alone sits on shelf 0 of a 1024x512 (2 MiB) page.
+    let bytes_512 = 1024u64 * 512 * 4;
+    let bytes_1024 = 1024u64 * 1024 * 4;
+    rt.frame(0.0);
+    let out1 = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_near(&out1, 128, 32, 32, [220, 30, 40, 255], "initial red A");
+
+    // Frame 2 (crossfade): A and B both draw; B lands on shelf 1 (y = 360), growing to 1024x1024.
+    rt.state.show_b = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    let out2 = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 1024);
+    assert_eq!(renderer.image_texture_bytes(), bytes_1024);
+    assert_near(&out2, 128, 32, 32, [220, 30, 40, 255], "crossfade red A");
+    assert_near(&out2, 128, 96, 32, [30, 210, 60, 255], "crossfade green B");
+
+    // Frame 3 (crossfade done): only B shows, still sitting on shelf 1 (y = 360).
+    rt.state.show_a = false;
+    rt.invalidate();
+    rt.frame(0.0);
+    let out3 = draw_read(&mut rt, &mut renderer);
+    assert_near(&out3, 128, 32, 32, [30, 210, 60, 255], "settled green B before rest");
+    let uv_before = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE)
+        .expect("image instance before rest")
+        .uv;
+    assert_eq!(uv_before[1], 360.0, "B sits on shelf 1 before rest");
+
+    // Visible idle rest compacts B -> y = 0, shrinks page 0 to 512 rows, remaps instance UVs,
+    // and prunes the oversized 1024x1024 GPU texture.
+    rt.rest();
+    assert_eq!(rt.images.pages[0].height, 512, "page 0 must shrink back to 512 rows at rest");
+    let uv_after = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE)
+        .expect("image instance after rest")
+        .uv;
+    assert_eq!(uv_after[1], 0.0, "rest must remap existing image instance UVs to compacted shelf 0");
+    renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
+    assert_eq!(renderer.image_texture_count(), 0, "oversized 1024x1024 GPU texture pruned at rest");
+
+    // Wake without rt.frame(): recreates a 1024x512 GPU texture and draws exact green pixels.
+    let out_wake = draw_read(&mut rt, &mut renderer);
+    assert_eq!(renderer.image_texture_count(), 1);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512, "wake must allocate 1024x512, not 1024x1024");
+    assert_near(&out_wake, 128, 32, 32, [30, 210, 60, 255], "wake without rt.frame draws exact green B");
+
+    // Subsequent ordinary frame keeps the 1024x512 texture, valid UVs, and exact green pixels.
+    rt.frame(0.0);
+    let out_next = draw_read(&mut rt, &mut renderer);
+    assert_eq!(rt.images.pages[0].height, 512);
+    assert_eq!(renderer.image_texture_bytes(), bytes_512);
+    assert_near(&out_next, 128, 32, 32, [30, 210, 60, 255], "next frame after rest draws exact green B");
+}
+
+/// When a window with an active `El::retained_layer` rests after a shelf crossfade, at-rest atlas
+/// compaction remaps `PresentBridge`'s saved base stream and retained-layer instances in place so a
+/// presenter-only recomposition (`sync_retained_present_for_upload` -> `recomposite_from_base`)
+/// before the next `build()` never restores stale shelf-1 UVs.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
+    use crate::el::{El, el};
+    use crate::pixels::Pixels;
+    use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
+    use crate::render::cpu_boot::{Scene, Target, paint};
+    use crate::runtime::{Cx, Env, Runtime};
+    use rune_motion::Vec2;
+
+    const LAYER_ID: RetainedLayerId = RetainedLayerId(701);
+
+    struct State {
+        img_a: Pixels,
+        img_b: Pixels,
+        img_c: Pixels,
+        show_a: bool,
+        show_bc: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = el().size(192.0, 64.0);
+        if s.show_a {
+            root = root.child(
+                el().key("a")
+                    .absolute(0.0, 0.0)
+                    .size(64.0, 64.0)
+                    .pixels(&s.img_a),
+            );
+        }
+        if s.show_bc {
+            root = root
+                .child(
+                    el().key("b")
+                        .absolute(0.0, 0.0)
+                        .size(64.0, 64.0)
+                        .pixels(&s.img_b),
+                )
+                .child(
+                    el().key("c")
+                        .absolute(0.0, 0.0)
+                        .size(64.0, 64.0)
+                        .pixels(&s.img_c)
+                        .retained_layer(
+                            RetainedLayerSpec::new(LAYER_ID)
+                                .with_translation(Vec2::new(64.0, 0.0)),
+                        ),
+                );
+        }
+        root
+    }
+
+    let img_a = Pixels::from_rgba(640, 360, filled(640, 360, [220, 30, 40, 255]));
+    let img_b = Pixels::from_rgba(400, 360, filled(400, 360, [30, 210, 60, 255]));
+    let img_c = Pixels::from_rgba(400, 360, filled(400, 360, [40, 90, 230, 255]));
+    let mut rt = Runtime::new(
+        State {
+            img_a,
+            img_b,
+            img_c,
+            show_a: true,
+            show_bc: false,
+        },
+        view,
+        (192.0, 64.0),
+        Env::new(true, 1.0),
+    );
+    let mut gpu_ctx = Gpu::test_headless().map(|gpu| {
+        let renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let target = Offscreen::new(&gpu.device, 192, 64);
+        (gpu, renderer, target)
+    });
+
+    let draw_gpu = |gpu_ctx: &mut Option<(Gpu, Renderer, Offscreen)>,
+                    rt: &mut Runtime<State>|
+     -> Option<Vec<u8>> {
+        let (gpu, renderer, target) = gpu_ctx.as_mut()?;
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut rt.images);
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &mut rt.text.atlas,
+            &rt.instances,
+            (192, 64),
+        );
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, [0.0, 0.0, 0.0, 1.0]);
+        target.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        Some(target.read(&gpu.device))
+    };
+
+    let draw_cpu = |rt: &Runtime<State>| -> Vec<u8> {
+        let mut buf = vec![0u8; 192 * 64 * 4];
+        let scene = Scene::new(
+            &rt.instances,
+            &rt.text.atlas,
+            &rt.images,
+            (192, 64),
+            [0.0, 0.0, 0.0, 1.0],
+        )
+        .srgb_blend(true);
+        paint(&scene, &mut Target::new(&mut buf, 192, 64), 1).expect("cpu paint");
+        buf
+    };
+    let cpu_at = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+        let off = ((y * 192 + x) * 4) as usize;
+        [buf[off + 2], buf[off + 1], buf[off], buf[off + 3]]
+    };
+
+    // Frame 1: A occupies shelf 0 (640x360), leaving 384 px width (< 400 px).
+    rt.frame(0.0);
+    let _ = draw_gpu(&mut gpu_ctx, &mut rt);
+    assert_eq!(rt.images.pages[0].height, 512);
+
+    // Frame 2: B (base stream) and C (inside retained layer) both land on shelf 1 (y = 360).
+    rt.state.show_bc = true;
+    rt.invalidate();
+    rt.frame(0.0);
+    let _ = draw_gpu(&mut gpu_ctx, &mut rt);
+    assert_eq!(rt.images.pages[0].height, 1024);
+    assert!(
+        rt.core().has_active_retained_layers(),
+        "retained image layer must be active",
+    );
+
+    // Frame 3: crossfade finishes; only B and C remain on shelf 1 (y = 360).
+    rt.state.show_a = false;
+    rt.invalidate();
+    rt.frame(0.0);
+    let _ = draw_gpu(&mut gpu_ctx, &mut rt);
+    let imgs_before: Vec<_> = rt
+        .instances
+        .iter()
+        .filter(|i| i.params[1] == KIND_IMAGE)
+        .collect();
+    assert_eq!(imgs_before.len(), 2);
+    assert!(
+        imgs_before.iter().all(|i| i.uv[1] == 360.0),
+        "both base and retained images sit on shelf 1 before rest",
+    );
+
+    // Idle rest compacts shelf 1 -> shelf 0 (y = 0) and shrinks page 0 back to 512 rows.
+    rt.rest();
+    assert_eq!(rt.images.pages[0].height, 512);
+    assert!(
+        !rt.core().has_busy_retained_layers(),
+        "remapping saved retained streams at rest must keep the layer idle",
+    );
+    if let Some((_, renderer, _)) = gpu_ctx.as_mut() {
+        renderer.give_back(false, &mut rt.text.atlas.resident_caches, &rt.images);
+        assert_eq!(renderer.image_texture_count(), 0);
+    }
+
+    // Trigger presenter-only recomposition (`sync_retained_present_for_upload` ->
+    // `recomposite_from_base`) BEFORE any `rt.frame()` / `build()`.
+    let recomposited = rt.present_send_property(PropertyUpdate::SetTranslation {
+        id: LAYER_ID,
+        target: Vec2::new(128.0, 0.0),
+        spring: None,
+    });
+    assert!(
+        recomposited.is_some(),
+        "presenter must emit a recomposited frame",
+    );
+
+    let base_img = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE && (i.rect[0] - 0.0).abs() < 1e-2)
+        .expect("recomposited base KIND_IMAGE");
+    let ret_img = rt
+        .instances
+        .iter()
+        .find(|i| i.params[1] == KIND_IMAGE && (i.rect[0] - 128.0).abs() < 1e-2)
+        .expect("recomposited retained KIND_IMAGE at translated x=128");
+    assert_eq!(
+        base_img.uv[1], 0.0,
+        "recomposite_from_base must preserve compacted UV on base image",
+    );
+    assert_eq!(
+        ret_img.uv[1], 0.0,
+        "recomposite_from_base must preserve compacted UV on retained layer image",
+    );
+
+    let cpu_recomp = draw_cpu(&rt);
+    assert_eq!(
+        cpu_at(&cpu_recomp, 32, 32),
+        [30, 210, 60, 255],
+        "CPU raster after retained recomposition must render exact green B",
+    );
+    assert_eq!(
+        cpu_at(&cpu_recomp, 160, 32),
+        [40, 90, 230, 255],
+        "CPU raster after retained recomposition must render exact blue C at x=128",
+    );
+
+    if let Some(gpu_recomp) = draw_gpu(&mut gpu_ctx, &mut rt) {
+        assert_near(
+            &gpu_recomp,
+            192,
+            32,
+            32,
+            [30, 210, 60, 255],
+            "GPU draw after retained recomposition renders exact green B",
+        );
+        assert_near(
+            &gpu_recomp,
+            192,
+            160,
+            32,
+            [40, 90, 230, 255],
+            "GPU draw after retained recomposition renders exact blue C at x=128",
+        );
+    }
+
+    // Subsequent full frame stays consistent at 512 rows with valid compacted UVs.
+    rt.invalidate();
+    rt.frame(0.0);
+    assert_eq!(rt.images.pages[0].height, 512);
+    let cpu_next = draw_cpu(&rt);
+    assert_eq!(cpu_at(&cpu_next, 32, 32), [30, 210, 60, 255]);
+    assert_eq!(cpu_at(&cpu_next, 160, 32), [40, 90, 230, 255]);
+    if let Some(gpu_next) = draw_gpu(&mut gpu_ctx, &mut rt) {
+        assert_near(&gpu_next, 192, 32, 32, [30, 210, 60, 255], "GPU next frame green B");
+        assert_near(&gpu_next, 192, 160, 32, [40, 90, 230, 255], "GPU next frame blue C");
+    }
+}

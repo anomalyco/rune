@@ -32,8 +32,21 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
     }
     if library.is_empty() || !WGSL_MATCHES || !ABI_MATCHES {
         static STALE: std::sync::Once = std::sync::Once::new();
-        STALE.call_once(|| eprintln!("rune: uber_windfoil.metallib is missing or stale, so Windfoil text compiles its shader from WGSL; \
-            run scripts/precompile-metal-shaders.sh on a Mac to rebuild it"));
+        let mut first = false;
+        STALE.call_once(|| {
+            eprintln!("rune: uber_windfoil.metallib is missing or stale, so Windfoil text compiles its shader from WGSL; \
+                run scripts/precompile-metal-shaders.sh on a Mac to rebuild it");
+            first = true;
+        });
+        if first {
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+                None,
+                "uber_windfoil.metallib is missing or stale; Windfoil text compiles its shader from WGSL",
+            );
+        }
         return None;
     }
     // Rune's backend takes a library without the feature, which promises arbitrary passthrough.
@@ -59,12 +72,28 @@ pub fn load<T>(device: &wgpu::Device, make_pipeline: impl FnOnce(&super::dxbc::S
     #[cfg(feature = "metal-backend")]
     if native && !rune_gpu::metal::module_ready(&shader) {
         let _ = (pollster::block_on(internal.pop()), pollster::block_on(validation.pop()));
-        eprintln!("rune: uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL");
+        let msg = "uber_windfoil_native.metallib didn't load; Windfoil text compiles its shader from WGSL";
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            msg,
+        );
         return None;
     }
     let pipeline = make_pipeline(&super::dxbc::Shaders::one(shader.clone()));
     if let Some(error) = pollster::block_on(internal.pop()).or(pollster::block_on(validation.pop())) {
-        eprintln!("rune: uber_windfoil.metallib was refused ({error}); Windfoil text compiles its shader from WGSL");
+        let msg = format!("uber_windfoil.metallib was refused ({error}); Windfoil text compiles its shader from WGSL");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Shader,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+            None,
+            &msg,
+        );
         return None;
     }
     Some((shader, pipeline))

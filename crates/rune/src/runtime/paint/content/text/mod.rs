@@ -141,7 +141,7 @@ impl RuntimeCore {
             {
                 let flow = laid.view();
                 let raw_scroll = single_line_scroll(&mut self.edit.input_scroll, &n.path, inp, spec.display_str(Some(inp)), flow, s, (x1 - x0) / tk.max(1e-4));
-                Some((raw_scroll, flow.full_width() * tk > x1 - x0))
+                Some((raw_scroll, flow.full_width() * tk > x1 - x0 || raw_scroll.abs() > 0.0))
             } else {
                 None
             }

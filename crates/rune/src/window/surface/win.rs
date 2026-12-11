@@ -187,9 +187,21 @@ impl Win {
         #[cfg(target_os = "macos")]
         if configured.is_ok() { self.note_surface_configured(); }
         if let Err(error) = configured {
-            eprintln!("rune: a window's surface refused its new size: {error}");
+            let msg = format!("a window's surface refused its new size: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Error,
+                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                meter.name(),
+                &msg,
+            );
             self.surface_ok = false;
         } else {
+            rune_core::diagnostic::reset_code_for_window(
+                rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                meter.name(),
+            );
             self.bump_swap_generation();
             meter.configured();
             if let Some(alpha) = &mut self.alpha { alpha.resize(&gpu.device, (width, height)); }

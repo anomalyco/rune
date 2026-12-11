@@ -17,6 +17,12 @@ struct ExportPlan {
     playground_stage: bool,
 }
 
+#[cold]
+#[inline(never)]
+fn export_err(args: std::fmt::Arguments<'_>) -> String {
+    std::fmt::format(args)
+}
+
 fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, String> {
     let out = args.html.clone().expect("--html");
     let base_size = args.stage.or(args.size).unwrap_or(spec_size);
@@ -27,7 +33,7 @@ fn prepare_export(spec_size: (f32, f32), args: &Args) -> Result<ExportPlan, Stri
     let scale = args.scale.unwrap_or(2.0);
     let dark = args.theme.as_deref() != Some("light");
     let template = match &args.html_template {
-        Some(path) => std::fs::read_to_string(path).map_err(|e| format!("--html-template {}: {e}", path.display()))?,
+        Some(path) => std::fs::read_to_string(path).map_err(|e| export_err(format_args!("--html-template {}: {e}", path.display())))?,
         None => DEFAULT_TEMPLATE.to_owned(),
     };
     Ok(ExportPlan { out, widths, height, scale, dark, template, playground_stage: args.playground.is_some() })
@@ -84,7 +90,7 @@ fn export_core(
         taken.push((w, nodes));
     }
     let (body, css, count) = page_with_count(&taken);
-    std::fs::write(&plan.out, fill(&plan.template, &css, &body)).map_err(|e| format!("--html {}: {e}", plan.out.display()))?;
+    std::fs::write(&plan.out, fill(&plan.template, &css, &body)).map_err(|e| export_err(format_args!("--html {}: {e}", plan.out.display())))?;
     eprintln!("rune: wrote {} ({count} elements, widths {:?})", plan.out.display(), plan.widths);
     Ok(())
 }

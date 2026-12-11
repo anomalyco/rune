@@ -167,6 +167,19 @@ impl ClipboardWrite {
         self.copy_image_id
     }
 
+    /// Monotonic completion identifier for clipboard writes that registered a result callback
+    /// (`Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, `Tx::copy_image_then`,
+    /// and their `*_erased` variants), passed back to `Runtime::complete_copy` once the host
+    /// finishes or rejects the write.
+    ///
+    /// Returns `None` for fire-and-forget writes (`Tx::copy`, `Tx::copy_rich`, `Tx::copy_image`,
+    /// `Tx::copy_formats`, `Tx::copy_secret`, or built-in field copy) that registered no
+    /// completion callback.
+    #[inline]
+    pub fn id(&self) -> Option<u64> {
+        self.copy_image_id
+    }
+
     #[doc(hidden)]
     pub fn attach_copy_reply(&mut self, reply: CopyReply) {
         self.copy_reply = Some(reply);

@@ -303,7 +303,15 @@ impl VideoLayers {
                 Effect::Show { at } => match show_fn(entry, status.surface, at) {
                     Ok(()) => out.punched.push(key),
                     Err(e) => {
-                        eprintln!("rune: a clip's layer couldn't show, the window draws it: {e}");
+                        let msg = format!("a clip's layer couldn't show, the window draws it: {e}");
+                        eprintln!("rune: {msg}");
+                        rune_core::diagnostic::emit(
+                            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                            rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback,
+                            None,
+                            &msg,
+                        );
                         entry.phase = Phase::Drawn;
                         layer_fn(&entry.video, None);
                     }

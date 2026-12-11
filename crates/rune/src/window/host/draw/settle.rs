@@ -465,12 +465,24 @@ impl Host {
         };
         match configure(surface, gpu, &l.config) {
             Ok(()) => {
+                rune_core::diagnostic::reset_code_for_window(
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                );
                 l.bump_swap_generation();
                 l.note_surface_configured();
                 self.meter.configured();
             }
             Err(error) => {
-                eprintln!("rune: a window's surface refused its frame latency: {error}");
+                let msg = format!("a window's surface refused its frame latency: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(
+                    rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                    rune_core::diagnostic::DiagnosticSeverity::Error,
+                    rune_core::diagnostic::DiagnosticCode::SurfaceConfigureFailed,
+                    Some(self.native_handle.key()),
+                    &msg,
+                );
                 l.surface_ok = false;
             }
         }

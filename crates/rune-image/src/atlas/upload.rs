@@ -97,6 +97,7 @@ impl Default for ImageAtlas {
             deferred_this_frame: Vec::new(),
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
+            layout_gen: 0,
             gauge: procwatch::Lease::empty(&crate::IMAGE_CACHES_GAUGE),
             #[cfg(debug_assertions)]
             copies: 0,
@@ -163,7 +164,7 @@ impl ImageAtlas {
         match backing {
             Backing::Gpu => {
                 for page in &mut self.pages {
-                    if !page.data.is_empty() {
+                    if !page.data().is_empty() {
                         if page.dirty.is_some() { page.full_upload = true; }
                         page.drop_cpu_data();
                     }
@@ -171,9 +172,9 @@ impl ImageAtlas {
             }
             Backing::Cpu => {
                 for index in 0..self.pages.len() {
-                    if self.pages[index].is_active() && self.pages[index].data.is_empty() {
+                    if self.pages[index].is_active() && self.pages[index].data().is_empty() {
                         let buf = self.read_page_rgba(index);
-                        self.pages[index].data = buf;
+                        *self.pages[index].data_mut() = buf;
                     }
                 }
             }
@@ -276,7 +277,7 @@ impl ImageAtlas {
             let Some(page) = self.pages.get_mut(slot.page) else { continue };
             let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
             let slot_rect = [sx, sy, sw, sh];
-            if !page.data.is_empty() {
+            if !page.data().is_empty() {
                 let Some(bytes) = data.slice(0, 0, sw, sh) else { continue };
                 if let Some(rects) = dirty_rects {
                     for r in rects {
@@ -330,7 +331,7 @@ impl ImageAtlas {
     pub fn can_copy_rows_on_grow(&self, index: usize) -> bool {
         self.pages
             .get(index)
-            .is_some_and(|p| p.is_active() && p.data.is_empty() && !p.full_upload && p.resized)
+            .is_some_and(|p| p.is_active() && p.data().is_empty() && !p.full_upload && p.resized)
     }
 
     /// Flags high-`y` live slots on sparse shelf pages (`height >= IMAGE_PAGE_START_ROWS * 2`,
@@ -370,15 +371,22 @@ impl ImageAtlas {
                 continue;
             }
             let width = u64::from(page.width);
-            let used_area = u64::from(page.shelves.used_rows()).saturating_mul(width);
+            let half_h = page.height / 2;
+            let used_rows = page.shelves.used_rows();
+            let used_area = u64::from(used_rows).saturating_mul(width);
+            let live_rows = page.shelves.live_rows();
             if used_area > 0 && live_area[i].saturating_mul(4) < used_area {
-                let half_h = page.height / 2;
                 let est_rows = (live_area[i].saturating_mul(2) / width)
                     .min(u64::from(half_h)) as u32;
                 let target_packed_rows = est_rows
                     .next_power_of_two()
                     .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
                 cutoffs[i] = target_packed_rows;
+                any_flagged = true;
+            } else if used_rows > half_h && live_rows > 0 && live_rows <= half_h {
+                cutoffs[i] = live_rows
+                    .next_power_of_two()
+                    .clamp(super::IMAGE_PAGE_START_ROWS, half_h);
                 any_flagged = true;
             }
         }
@@ -457,7 +465,7 @@ impl ImageAtlas {
             return;
         }
         let (page_w, page_h) = (page.width, page.height);
-        if !page.data.is_empty() {
+        if !page.data().is_empty() {
             let rows = if force_full || page.full_upload || page.resized {
                 page.dirty = None;
                 Some((0, page_h))
@@ -471,10 +479,10 @@ impl ImageAtlas {
             page.dirty_overflow = false;
             if let Some((y0, y1)) = rows {
                 let row_bytes = page_w as usize * 4;
-                let max_y = (page.data.len() / row_bytes.max(1)) as u32;
+                let max_y = (page.data().len() / row_bytes.max(1)) as u32;
                 let y1 = y1.min(page_h).min(max_y);
                 if y1 > y0 {
-                    upload(0, y0, page_w, y1 - y0, &page.data[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
+                    upload(0, y0, page_w, y1 - y0, &page.data()[(y0 as usize * row_bytes)..(y1 as usize * row_bytes)]);
                 }
             }
             self.sync_gauge();
@@ -487,6 +495,7 @@ impl ImageAtlas {
         page.dirty = None;
         page.dirty_rects.clear();
         page.dirty_overflow = false;
+        let mut fallback_changed = false;
         if need_full {
             for (&(_, level), slot) in self.slots.iter_mut() {
                 if slot.page != index || slot.x + slot.w > page_w || slot.y + slot.h > page_h {
@@ -496,7 +505,7 @@ impl ImageAtlas {
                     continue;
                 }
                 let (sx, sy, sw, sh) = (slot.x, slot.y, slot.w, slot.h);
-                Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
+                fallback_changed |= Self::upload_live_slot(slot, level, |bytes| upload(sx, sy, sw, sh, bytes));
             }
         }
         for p in &pending {
@@ -513,6 +522,9 @@ impl ImageAtlas {
             }
         }
         drop(pending);
+        if fallback_changed && let Some(page) = self.pages.get_mut(index) {
+            page.bump_content_gen();
+        }
         self.sync_gauge();
     }
 
@@ -522,7 +534,7 @@ impl ImageAtlas {
     pub fn read_page_rgba(&self, index: usize) -> Vec<u8> {
         let Some(page) = self.pages.get(index) else { return Vec::new() };
         if !page.is_active() { return Vec::new(); }
-        if !page.data.is_empty() { return page.data.clone(); }
+        if !page.data().is_empty() { return page.data().to_vec(); }
         let mut out = vec![0u8; page.pixel_bytes()];
         let stride = page.width as usize * 4;
         let blit = |out: &mut [u8], x: u32, y: u32, w: u32, h: u32, bytes: &[u8]| {
@@ -561,9 +573,13 @@ impl ImageAtlas {
         let _ = Self::read_live_slot(slot, level, false, f);
     }
 
-    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) {
+    fn upload_live_slot(slot: &mut Slot, level: usize, f: impl FnOnce(&[u8])) -> bool {
         if let Some(actual_frame) = Self::read_live_slot(slot, level, true, f) {
+            let changed = slot.frame != actual_frame;
             slot.frame = actual_frame;
+            changed
+        } else {
+            false
         }
     }
 
@@ -648,6 +664,7 @@ impl ImageAtlas {
                 page.dirty = Some((0, page.height));
                 page.dirty_rects.clear();
                 page.dirty_overflow = false;
+                page.bump_content_gen();
             }
         }
     }

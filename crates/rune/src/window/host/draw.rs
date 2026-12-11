@@ -574,7 +574,9 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not reconfigure a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not reconfigure a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, Some(self.host.native_handle.key()), &msg);
                 l.surface_ok = false;
                 self.host
                     .meter
@@ -623,7 +625,9 @@ impl WindowFrame<'_> {
             }
             Ok(false) => true,
             Err(error) => {
-                eprintln!("rune: could not upgrade a Metal surface for COPY_SRC: {error}");
+                let msg = format!("could not upgrade a Metal surface for COPY_SRC: {error}");
+                eprintln!("rune: {msg}");
+                rune_core::diagnostic::emit(rune_core::diagnostic::DiagnosticSubsystem::Surface, rune_core::diagnostic::DiagnosticSeverity::Degraded, rune_core::diagnostic::DiagnosticCode::SurfaceFeatureFallback, Some(self.host.native_handle.key()), &msg);
                 l.surface_ok = false;
                 false
             }

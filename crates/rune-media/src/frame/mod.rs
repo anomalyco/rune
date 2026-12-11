@@ -25,6 +25,7 @@ mod budget;
 mod display;
 mod handle;
 mod ring;
+mod ring_state;
 mod warmup;
 
 #[cfg(test)]

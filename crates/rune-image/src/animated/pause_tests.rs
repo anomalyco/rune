@@ -31,7 +31,7 @@ fn eager_image(seed: u8, colors: &[[u8; 4]], ends: Vec<f64>) -> Image {
 fn pixel_at(atlas: &ImageAtlas, placed: Placed) -> [u8; 4] {
     let page = &atlas.pages[placed.page];
     let off = ((placed.rect[1] * page.width + placed.rect[0]) * 4) as usize;
-    [page.data[off], page.data[off + 1], page.data[off + 2], page.data[off + 3]]
+    [page.data()[off], page.data()[off + 1], page.data()[off + 2], page.data()[off + 3]]
 }
 
 fn encode_solid_gif(w: u32, h: u32, frames: &[([u8; 4], u32)]) -> Vec<u8> {

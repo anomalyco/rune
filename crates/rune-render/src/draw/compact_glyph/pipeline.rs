@@ -78,43 +78,35 @@ pub(super) fn get_or_build_pipeline(
     {
         return Some(pipeline);
     }
-    let mut created_module: Option<wgpu::ShaderModule> = None;
+    let mut created_module: Option<crate::dxbc::TrackedShader> = None;
     let built = shader_check::checked_sync(device, || {
-        let module = match base.module.as_ref() {
+        let module: &crate::dxbc::TrackedShader = match base.module.as_ref() {
             Some(m) => m,
-            None => {
-                created_module.insert(device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                    label: Some("compact glyph"),
-                    source: wgpu::ShaderSource::Wgsl(uber_wgsl::glyph_compact().into()),
-                }))
-            }
+            None => created_module.insert(crate::dxbc::TrackedShader::from_wgsl(
+                device,
+                Some("compact glyph"),
+                uber_wgsl::glyph_compact(),
+            )),
         };
         let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("compact glyph"),
-            layout: Some(&base.pipeline_layout),
-            vertex: wgpu::VertexState {
-                module,
-                entry_point: Some("vs_glyph_compact"),
-                compilation_options: Default::default(),
-                buffers: &[Some(compact_glyph_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module,
-                entry_point: Some("fs_glyph_compact"),
-                compilation_options: Default::default(),
+        let pipeline = module.create_render_pipeline(
+            device,
+            &crate::dxbc::RenderPipelineSpec {
+                label: Some("compact glyph"),
+                layout: Some(&base.pipeline_layout),
+                vertex_entry: Some("vs_glyph_compact"),
+                vertex_buffers: &[Some(compact_glyph_vertex_layout())],
+                primitive: metallib::uber_primitive(),
+                fragment_entry: Some("fs_glyph_compact"),
+                fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(blend_state(Blend::SourceOver)),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
+                cache: pipeline_cache.as_deref(),
+            },
+        );
         cache::note_pipeline_compiled(device);
         pipeline
     })

@@ -320,3 +320,31 @@ fn resolve_wayland_output_returns_gone_for_disconnected_targets() {
         WaylandOutputTarget::Any,
     );
 }
+
+#[test]
+fn overlay_fail_emits_overlay_unavailable_diagnostic_with_overlay_name() {
+    use std::sync::Mutex;
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    let (mut overlay, _handle) = watch_overlay(None);
+    overlay.ready(true);
+    overlay.presence = Presence::Shown { occluded: false };
+    overlay.surface_refused("compositor rejected layer".into());
+
+    let list = crate::sync::lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Overlay);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Error);
+    assert_eq!(list[0].code(), DiagnosticCode::OverlayUnavailable);
+    assert_eq!(list[0].window(), Some("avail"));
+    assert!(list[0].message().contains("compositor rejected layer"));
+}

@@ -1,0 +1,139 @@
+//! The clipboard worker's request and reply messages, and how a paste purpose is answered.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+
+use rune_core::Waker;
+
+#[cfg(not(target_arch = "wasm32"))]
+use super::{ClipboardOffer, CopyError};
+use super::{Backend, ClipboardContent, ClipboardWrite, CopyImageError, MemoryClipboard, Slot};
+
+#[doc(hidden)]
+#[derive(Clone)]
+pub enum Route {
+    #[cfg(not(target_arch = "wasm32"))]
+    System(mpsc::Sender<Request>),
+    Memory(MemoryClipboard),
+}
+impl Route {
+    pub(super) fn send(&self, request: Request) {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Route::System(worker) => { worker.send(request).ok(); }
+            Route::Memory(m) => m.handle(request),
+        }
+    }
+}
+
+/// Why the clipboard is read.
+#[derive(Clone, Debug, PartialEq)]
+#[doc(hidden)]
+pub enum Purpose {
+    /// Primary-selection or untagged paste, for this focused field or (`None`) the app, and the
+    /// forms that target takes.
+    Paste(Option<String>, Forms),
+    /// Ordered interactive paste (`Cmd/Ctrl+V`, `EditAction::Paste`, `Tx::request_paste`) with a
+    /// monotonic request id. Always answers (`Reply::Content` or `Reply::PasteEmpty`) so the
+    /// runtime can release buffered keystrokes immediately on an empty or failed clipboard read.
+    PasteQueued { id: u64, forms: Forms },
+    /// `Tx::read_clipboard`'s callback with this id. It always hears back, empty or not.
+    Read(u64),
+}
+
+/// The forms a paste target takes, so a read fetches no more than it needs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[doc(hidden)]
+pub enum Forms {
+    /// A plain field or a plain `on_paste`.
+    Text,
+    /// A rich [`TextEdit`](rune_edit::TextEdit) with no hook: text, HTML and RTF.
+    Rich,
+    /// A hook (`on_input_paste`, `on_paste_content`): every form, images too.
+    All,
+}
+#[doc(hidden)]
+pub enum Reply {
+    Content { purpose: Purpose, content: ClipboardContent },
+    PasteEmpty { id: u64 },
+    PrimaryText { id: u64, text: Option<String> },
+    CopyImage { id: u64, result: Result<(), CopyImageError> },
+    Formats { id: u64, formats: Vec<String> },
+    FormatData { id: u64, data: Option<Vec<u8>> },
+}
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct CopyReply { pub id: u64, pub sender: mpsc::Sender<Reply>, pub wake: Waker }
+impl CopyReply {
+    pub fn send(self, result: Result<(), CopyImageError>) {
+        if self.sender.send(Reply::CopyImage { id: self.id, result }).is_ok() { (self.wake)(); }
+    }
+}
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct Notify { pub changed: Arc<AtomicBool>, pub wake: Waker }
+impl Notify {
+    pub(super) fn send(&self) { self.changed.store(true, Ordering::SeqCst); (self.wake)(); }
+}
+#[allow(clippy::large_enum_variant, reason = "one request at a time, made and consumed on the clipboard thread")]
+#[doc(hidden)]
+pub enum Request {
+    #[cfg(not(target_arch = "wasm32"))]
+    Shutdown,
+    #[cfg(not(target_arch = "wasm32"))]
+    Wake,
+    /// A focused Wayland write ran directly on winit's connection; drop any worker hold/lost notice.
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+    SupersedeWrite,
+    Write(ClipboardWrite, Option<Notify>),
+    #[cfg(not(target_arch = "wasm32"))]
+    WriteDirect { offer: ClipboardOffer, reply: mpsc::Sender<Result<(), CopyError>> },
+    /// Clear this secret, or whichever secret is held, if the clipboard still holds it.
+    Clear(Option<Arc<Slot>>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Read { purpose: Purpose, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    Formats { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    FormatsDirect { reply: mpsc::Sender<Vec<String>> },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(not(target_arch = "wasm32"))]
+    ReadFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimary { id: u64, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryDirect { reply: mpsc::Sender<Option<String>> },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryFormat { id: u64, mime: String, reply: mpsc::Sender<Reply>, wake: Waker },
+    #[cfg(any(target_os = "linux", test))]
+    ReadPrimaryFormatDirect { mime: String, reply: mpsc::Sender<Option<Vec<u8>>> },
+}
+impl Purpose {
+    pub fn forms(&self) -> Forms {
+        match self {
+            Purpose::Paste(_, forms) | Purpose::PasteQueued { forms, .. } => *forms,
+            Purpose::Read(_) => Forms::All,
+        }
+    }
+    /// Reads what this purpose needs from `cb` and what to send back: an untagged paste skips an
+    /// empty clipboard; a queued paste answers with `Reply::PasteEmpty`.
+    pub(super) fn answer<B: Backend>(self, cb: &mut B) -> Option<Reply> {
+        let content = match self.forms() {
+            Forms::Text => cb.text().map(ClipboardContent::from),
+            forms => cb.content(forms == Forms::All),
+        };
+        self.reply(content)
+    }
+    pub fn reply(self, content: Option<ClipboardContent>) -> Option<Reply> {
+        let content = match self {
+            Purpose::Paste(..) => content?,
+            Purpose::PasteQueued { id, .. } => match content {
+                Some(content) => content,
+                None => return Some(Reply::PasteEmpty { id }),
+            },
+            Purpose::Read(_) => content.unwrap_or_default(),
+        };
+        Some(Reply::Content { purpose: self, content: content.untrusted() })
+    }
+}

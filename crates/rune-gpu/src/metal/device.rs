@@ -336,9 +336,17 @@ impl Shared {
         let prev = self.msl.fetch_min(encoded, Ordering::Relaxed);
         if prev > encoded {
             let prev_lang = crate::msl_version::decode_msl_version(prev);
-            eprintln!(
-                "rune-gpu: Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
+            let msg = format!(
+                "Metal compiler rejected MSL {}.{}; downgraded to MSL {}.{}",
                 prev_lang.0, prev_lang.1, lang.0, lang.1,
+            );
+            eprintln!("rune-gpu: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::ShaderPrecompiledFallback,
+                None,
+                &msg,
             );
         }
     }

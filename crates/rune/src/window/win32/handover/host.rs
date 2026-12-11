@@ -41,8 +41,48 @@ impl Host {
         self.effective_cpu_first().gpu_owed(due)
     }
 
-    /// Starts or escalates GPU handover when a frame hits `NeedsGpu`: allows software adapters,
-    /// runs at normal priority, and bypasses `QUIET_WAIT` deferral.
+    /// Starts a hardware-only GPU probe (`defer_software = true`) when a cosmetic `NeedsGpu`
+    /// modifier arrives before any GPU decision is settled, without overriding software deferral
+    /// on an already-building job. Hardware GPUs still promote cleanly; software-only hosts defer
+    /// into `GpuJob::SoftwareDeferred` without escalating to WARP.
+    pub(in crate::window::win32) fn start_gpu_probe_hardware_only(&mut self, first_frame_ready: bool) {
+        if self.poll_gpu_loss() { return; }
+        let now = crate::time::now();
+        let mut wake_ready = false;
+        let should_start = {
+            let Some(w) = self.win.as_mut() else { return };
+            let SurfaceMode::Cpu { job, .. } = &mut w.native.mode else { return };
+            match job {
+                GpuJob::Waiting { retry_at, .. } => {
+                    !first_frame_ready || retry_at.is_none_or(|at| at <= now)
+                }
+                GpuJob::Building { urgent, raised, thread, ready, .. } => {
+                    if !first_frame_ready {
+                        *urgent = true;
+                        if !*raised {
+                            *raised = true;
+                            raise_priority(thread);
+                            crate::marks::mark("gpu.window.raised");
+                        }
+                        if ready.is_some() {
+                            wake_ready = true;
+                        }
+                    }
+                    false
+                }
+                GpuJob::SoftwareDeferred | GpuJob::Failed => false,
+            }
+        };
+        if wake_ready {
+            self.native_handle.send(WakeEvent::GpuReady);
+        }
+        if should_start {
+            self.start_gpu_with(first_frame_ready, !first_frame_ready, true, false);
+        }
+    }
+
+    /// Starts or escalates GPU handover when a frame hits hard `NeedsGpu` content: allows software
+    /// adapters, runs at normal priority, and bypasses `QUIET_WAIT` deferral.
     pub(in crate::window::win32) fn start_gpu_for_needs_gpu(&mut self) {
         if self.poll_gpu_loss() { return; }
         let mut wake_ready = false;
@@ -57,8 +97,9 @@ impl Host {
                     from_software_deferred = true;
                     true
                 }
-                GpuJob::Building { urgent, raised, thread, ready, .. } => {
+                GpuJob::Building { urgent, allow_software, raised, thread, ready, .. } => {
                     *urgent = true;
+                    *allow_software = true;
                     if !*raised {
                         *raised = true;
                         raise_priority(thread);
@@ -104,8 +145,9 @@ impl Host {
             *out.lock().unwrap_or_else(|e| e.into_inner()) = Some(made);
             handle.send(WakeEvent::GpuReady);
         });
+        let allow_software = !defer_software;
         match spawned {
-            Ok(thread) => { crate::marks::mark("gpu.window.start"); *job = GpuJob::Building { slot, latest, thread, since: crate::time::now(), raised: !below, tries: tries + 1, animating: false, ready: None, urgent }; }
+            Ok(thread) => { crate::marks::mark("gpu.window.start"); *job = GpuJob::Building { slot, latest, thread, since: crate::time::now(), raised: !below, tries: tries + 1, animating: false, ready: None, urgent, allow_software }; }
             Err(error) => self.fail_gpu(format!("its thread couldn't start: {error}"), tries + 1),
         }
     }
@@ -117,8 +159,8 @@ impl Host {
         if self.poll_gpu_loss() { return; }
         if self.win.as_ref().is_some_and(|w| matches!(w.native.mode, SurfaceMode::HandingOver { .. })) { return self.hand_over_if_done(); }
         let Some(w) = self.win.as_mut() else { return };
-        let SurfaceMode::Cpu { job: GpuJob::Building { slot, tries, animating, ready, urgent, .. }, .. } = &mut w.native.mode else { return };
-        let (tries, urgent) = (*tries, *urgent);
+        let SurfaceMode::Cpu { job: GpuJob::Building { slot, tries, animating, ready, urgent, allow_software, .. }, .. } = &mut w.native.mode else { return };
+        let (tries, urgent, allow_software) = (*tries, *urgent, *allow_software);
         let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
         // Ready while the CPU frames move something (a view fading in): an idle hand-over waits
         // for a frame at rest, so the frame both renderers draw costs what a frame at rest does.
@@ -137,9 +179,9 @@ impl Host {
         let prepared = match made {
             PrepareOutcome::Ready(prepared) => *prepared,
             PrepareOutcome::SoftwareDeferred => {
-                if urgent {
-                    // A NeedsGpu frame escalated this idle handover while it was checking adapters:
-                    // restart immediately allowing software adapters.
+                if allow_software {
+                    // A hard NeedsGpu frame escalated this idle handover while it was checking
+                    // adapters: restart immediately allowing software adapters.
                     if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                         *job = GpuJob::SoftwareDeferred;
                     }
@@ -149,6 +191,9 @@ impl Host {
                 crate::marks::mark("gpu.window.software_deferred");
                 if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
                     *job = GpuJob::SoftwareDeferred;
+                }
+                if !w.first_frame.ready() {
+                    w.request_redraw();
                 }
                 return;
             }
@@ -370,7 +415,17 @@ impl Host {
             rune_gpu::health::poll(&waiting.device, wgpu::PollType::wait_indefinitely()).ok();
             handle.send(WakeEvent::GpuReady);
         });
-        if let Err(error) = spawned { eprintln!("rune: could not wait for the GPU's frame: {error}"); }
+        if let Err(error) = spawned {
+            let msg = format!("could not wait for the GPU's frame: {error}");
+            eprintln!("rune: {msg}");
+            rune_core::diagnostic::emit(
+                rune_core::diagnostic::DiagnosticSubsystem::Surface,
+                rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+                Some(self.native_handle.key()),
+                &msg,
+            );
+        }
         crate::marks::mark_once(&FIRST_GPU, "frame.first.gpu");
         // A first frame only the GPU could draw.
         if !l.first_frame.ready() { l.first_frame.gpu_done(); }
@@ -447,7 +502,15 @@ impl Host {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, why);
             return;
         }
-        eprintln!("rune: the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        let msg = format!("the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        eprintln!("rune: {msg}");
+        rune_core::diagnostic::emit(
+            rune_core::diagnostic::DiagnosticSubsystem::Surface,
+            rune_core::diagnostic::DiagnosticSeverity::Degraded,
+            rune_core::diagnostic::DiagnosticCode::SurfaceCpuFallback,
+            Some(self.native_handle.key()),
+            &msg,
+        );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
         let Some(w) = self.win.as_mut() else { return };

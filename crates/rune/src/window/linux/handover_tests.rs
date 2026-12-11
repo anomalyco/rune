@@ -380,3 +380,60 @@ fn hardware_only_no_hardware_adapter_defers_cleanly_and_restarts_when_needs_gpu_
         vec![PickEffect::SwitchToGpu],
     );
 }
+
+#[test]
+fn cosmetic_needs_gpu_keeps_software_deferred_and_only_on_cpu_while_hardware_and_hard_promote() {
+    use crate::render::cpu_boot::NeedsGpu;
+    use crate::window::cpu_first::{CpuGpuState, NeedsGpuEscalation, NeedsGpuPaint, NeedsGpuPolicy};
+
+    // 1. Confirmed software-only (SoftwareDeferred) and explicit CpuFirst::Only:
+    // cosmetic modifiers paint degraded on frame 1 and mid-session with ZERO lavapipe handover.
+    for reason in [NeedsGpu::TurnedLayer, NeedsGpu::LayerBlur, NeedsGpu::ScrollFadeBlur, NeedsGpu::LayerMotionBlur, NeedsGpu::BackdropBlur] {
+        for ready in [false, true] {
+            let expected = NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu };
+            assert_eq!(CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, ready, reason), expected);
+            assert_eq!(CpuFirst::Only.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, ready, reason), expected);
+        }
+    }
+
+    // 2. While an automatic idle hardware probe is Building (PickState::Pending { defer_software: true }):
+    // a mid-session cosmetic modifier returns PaintDegraded + ProbeHardwareOnly and does NOT send
+    // PickEvent::NeedsGpu, so software adapters still defer (0 handovers) while hardware still promotes!
+    let mid_cosmetic = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::Building, true, NeedsGpu::TurnedLayer);
+    assert_eq!(mid_cosmetic, NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::ProbeHardwareOnly });
+
+    let mut sw_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, Policy::Automatic) };
+    // Cosmetic ProbeHardwareOnly leaves sw_pick untouched -> lavapipe defers cleanly to SoftwareDeferred.
+    assert_eq!(step_pick(&mut sw_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(), vec![PickEffect::SkipWarmFrame]);
+    assert_eq!(step_pick(&mut sw_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::DeferSoftware]);
+
+    let mut hw_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, Policy::Automatic) };
+    // Same ProbeHardwareOnly on a hardware GPU -> RunWarmFrame then SwitchToGpu (promotes once).
+    assert_eq!(step_pick(&mut hw_pick, PickEvent::AdapterFound { software: false }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
+    assert_eq!(step_pick(&mut hw_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
+
+    // 3. Hard blockers (NativeSurface, LayerMask, ElementShader, Effect) still escalate under Auto
+    // (sending PickEvent::NeedsGpu -> RunWarmFrame -> SwitchToGpu), AND paint degraded mid-session
+    // on Linux instead of freezing the window while lavapipe builds!
+    for hard in [NeedsGpu::NativeSurface, NeedsGpu::LayerMask, NeedsGpu::ElementShader, NeedsGpu::Effect] {
+        let mid_hard = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, true, hard);
+        assert_eq!(mid_hard, NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{hard:?}");
+        let f1_hard = CpuFirst::Auto.needs_gpu_policy(Policy::Automatic, CpuGpuState::SoftwareDeferred, false, hard);
+        assert_eq!(f1_hard, NeedsGpuPolicy { paint: NeedsGpuPaint::WaitForGpu, escalation: NeedsGpuEscalation::EscalateAllowSoftware }, "{hard:?}");
+
+        let mut hard_pick = PickState::Pending { defer_software: true };
+        assert!(step_pick(&mut hard_pick, PickEvent::NeedsGpu).is_empty());
+        assert_eq!(step_pick(&mut hard_pick, PickEvent::AdapterFound { software: true }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
+        assert_eq!(step_pick(&mut hard_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
+    }
+
+    // 4. Policy::Pinned (WGPU_ADAPTER_NAME) and CpuFirst::Off preserve immediate escalation.
+    assert_eq!(
+        CpuFirst::Auto.needs_gpu_policy(Policy::Pinned, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+    assert_eq!(
+        CpuFirst::Off.needs_gpu_policy(Policy::Automatic, CpuGpuState::Waiting, true, NeedsGpu::LayerBlur).escalation,
+        NeedsGpuEscalation::EscalateAllowSoftware,
+    );
+}

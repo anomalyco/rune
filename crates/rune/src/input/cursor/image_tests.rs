@@ -234,6 +234,32 @@ fn macos_wait_and_all_scroll_cursors_resolve_nscursors() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn rejected_cursor_image_emits_image_cursor_rejected_diagnostic() {
+    use std::sync::{Arc, Mutex};
+    use crate::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+
+    let tid = std::thread::current().id();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let _guard = tap_diagnostics(move |diag| {
+        if std::thread::current().id() == tid {
+            crate::sync::lock_unpoisoned(&sink).push(diag.clone());
+        }
+    });
+
+    super::refused(42, "not a valid PNG");
+
+    let list = crate::sync::lock_unpoisoned(&seen);
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].subsystem(), DiagnosticSubsystem::Image);
+    assert_eq!(list[0].severity(), DiagnosticSeverity::Degraded);
+    assert_eq!(list[0].code(), DiagnosticCode::ImageCursorRejected);
+    assert_eq!(list[0].window(), None);
+    assert!(list[0].message().contains("not a valid PNG"));
+}
+
 #[cfg(target_os = "macos")]
 crate::testing::register_main_thread_tests! {
     macos_column_and_row_resize_cursors_resolve_distinct_nscursors => macos_column_and_row_resize_cursors_resolve_distinct_nscursors_on_main,

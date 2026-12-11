@@ -152,7 +152,15 @@ impl<T: Clone> ImageCursors<T> {
 #[cold]
 #[inline(never)]
 fn refused(len: usize, problem: &str) {
-    eprintln!("rune: cursor image ({len} bytes) shows the arrow instead: {problem}");
+    let msg = format!("cursor image ({len} bytes) shows the arrow instead: {problem}");
+    eprintln!("rune: {msg}");
+    rune_core::diagnostic::emit(
+        rune_core::diagnostic::DiagnosticSubsystem::Image,
+        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+        rune_core::diagnostic::DiagnosticCode::ImageCursorRejected,
+        None,
+        &msg,
+    );
 }
 
 #[cfg(test)]

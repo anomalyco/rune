@@ -399,7 +399,7 @@ pub(in crate::runtime) struct IconSlot {
 
 impl CyclePaint {
     #[inline]
-    pub(in crate::runtime::paint) fn bump_paint(&mut self) {
+    pub(in crate::runtime) fn bump_paint(&mut self) {
         self.paint = self.paint.wrapping_add(1);
     }
 

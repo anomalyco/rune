@@ -220,9 +220,13 @@ impl<S: 'static> App<S> {
         /// App::new(spec).reveal_fps(30.0).run();
         /// ```
         reveal_fps(fps: f32) => runtime.reveal_fps = RuntimeConfig::<S>::normalize_reveal_fps(fps);
-        /// Cap the swap chain's frame latency on macOS (`1` = 2 drawables, `2` = 3 drawables; clamped
-        /// to `1..=2`; steady default `2` across all refresh rates, with explicit `.frame_latency(1)`
-        /// opt-in for auxiliary windows). Ignored on Windows, Linux, web.
+        /// Cap the swap chain's frame latency on macOS and desktop Unix/Linux (`1` = 2 drawables /
+        /// swapchain images, `2` = 3; clamped to `1..=2`; steady default `2` across all refresh
+        /// rates, with explicit `.frame_latency(1)` opt-in for auxiliary or rarely-presenting
+        /// surfaces). On Wayland frame-callback-paced surfaces with vsync enabled, explicit
+        /// `.frame_latency(1)` also pairs with `PresentMode::Fifo` instead of `Mailbox` so Vulkan
+        /// drivers keep the minimum swapchain image count. Ignored on Windows (fixed at `1` for
+        /// its waitable slot), mobile, and the web.
         ///
         /// With two drawables a frame that runs late waits instead of overlapping the next; at
         /// 120 Hz that can show as a dropped frame during fast animation, whereas for a rarely

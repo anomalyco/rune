@@ -47,11 +47,11 @@ impl Blit {
         let pipeline = cache.as_ref().and_then(|c| c.get_damage_blit(format)).unwrap_or_else(|| {
             let m = base.module.get_or_insert_with(|| {
                 base_missing = false;
-                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("damage blit"), source: wgpu::ShaderSource::Wgsl(BLIT_WGSL.into()) });
+                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("damage blit"), BLIT_WGSL);
                 if let Some(c) = &cache { c.put_damage_blit_base(pipelines::cache::DamageBlitBase { layout: base.layout.clone(), pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });
-            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::new("damage blit", &base.pipeline_layout, m, m, format));
+            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::tracked("damage blit", &base.pipeline_layout, m, format));
             if let Some(c) = &cache { c.put_damage_blit(format, p.clone()); }
             p
         });
@@ -94,11 +94,11 @@ impl Clear {
                 pipelines::cache::DamageClearBase { pipeline_layout, module: None }
             });
             let m = base.module.get_or_insert_with(|| {
-                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("damage clear transparent"), source: wgpu::ShaderSource::Wgsl(CLEAR_WGSL.into()) });
+                let m = crate::dxbc::TrackedShader::from_wgsl(device, Some("damage clear transparent"), CLEAR_WGSL);
                 if let Some(c) = &cache { c.put_damage_clear_base(pipelines::cache::DamageClearBase { pipeline_layout: base.pipeline_layout.clone(), module: Some(m.clone()) }); }
                 m
             });
-            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::new("damage clear transparent", &base.pipeline_layout, m, m, format));
+            let p = pipelines::fullscreen::fullscreen_pipeline(device, pipelines::fullscreen::FullscreenPipeline::tracked("damage clear transparent", &base.pipeline_layout, m, format));
             if let Some(c) = &cache { c.put_damage_clear(format, p.clone()); }
             p
         });

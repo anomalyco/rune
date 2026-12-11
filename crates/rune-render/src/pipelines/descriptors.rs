@@ -15,31 +15,24 @@ impl Renderer {
         blend: wgpu::BlendState,
     ) -> wgpu::RenderPipeline {
         let pipeline_cache = cache::borrow_pipeline_cache(device);
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(layout),
-            vertex: wgpu::VertexState {
-                module: &shader.vertex,
-                entry_point: Some(vertex_entry),
-                compilation_options: Default::default(),
-                buffers: &[Some(metallib::uber_vertex_layout())],
-            },
-            primitive: metallib::uber_primitive(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader.fragment,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
+        let pipeline = shader.create_render_pipeline(
+            device,
+            &dxbc::RenderPipelineSpec {
+                label: Some(label),
+                layout: Some(layout),
+                vertex_entry: Some(vertex_entry),
+                vertex_buffers: &[Some(metallib::uber_vertex_layout())],
+                primitive: metallib::uber_primitive(),
+                fragment_entry: Some("fs"),
+                fragment_constants: &[],
                 targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(blend),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-            }),
-            multiview_mask: None,
-            cache: pipeline_cache.as_deref(),
-        });
+                cache: pipeline_cache.as_deref(),
+            },
+        );
         cache::note_pipeline_compiled(device);
         pipeline
     }

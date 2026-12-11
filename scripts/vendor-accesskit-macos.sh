@@ -3,7 +3,9 @@
 # <version>, without its integration tests, plus vendor/accesskit_macos.patch (headings as AppKit's
 # AXHeading with their level as the value, which the published adapter reports as a "Heading" role
 # VoiceOver doesn't know, so VoiceOver's rotor and VO-Command-H found no heading; ScrollView as
-# AppKit's AXScrollArea (NSAccessibilityScrollAreaRole) instead of AXUnknown; aria_current as
+# AppKit's AXScrollArea (NSAccessibilityScrollAreaRole) instead of AXUnknown; Feed as AppKit's
+# AXGroup (NSAccessibilityGroupRole) with default AXRoleDescription "feed" instead of AXUnknown;
+# aria_current as
 # AXARIACurrent for VoiceOver; custom accessibility actions as NSAccessibilityCustomAction
 # (VoiceOver's Actions rotor); outline and table row AXIndex, AXDisclosureLevel, AXDisclosing,
 # AXExpanded, AXVisibleRows and AXRowExpanded/AXRowCollapsed notifications; and accessibility

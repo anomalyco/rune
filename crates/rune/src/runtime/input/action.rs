@@ -109,8 +109,9 @@ pub(in crate::runtime) enum Action {
     ClipboardFormats(u64, Vec<String>),
     /// A `Tx::read_clipboard_format` callback's id and the raw format bytes.
     ClipboardFormatRead(u64, Option<Vec<u8>>),
-    /// A `Tx::copy_image_then` callback's id and what came of the copy.
-    CopyImageDone(u64, Result<(), crate::CopyImageError>),
+    /// A `Tx::copy_then`, `Tx::copy_rich_then`, `Tx::copy_formats_then`, or
+    /// `Tx::copy_image_then` callback and what came of the copy.
+    CopyImageDone(crate::el::CopyImageFn, Result<(), crate::CopyImageError>),
     /// A `Tx::open_file`, `Tx::open_files`, `Tx::save_file` or `Tx::open_folder` callback's id
     /// and the dialog's answer.
     FileDialog(u64, crate::file_dialog::DialogOutcome),

@@ -1205,7 +1205,7 @@ impl crate::DynCommandBuffer for CommandBuffer {}
 pub enum ShaderModule {
     Raw(vk::ShaderModule),
     Intermediate {
-        naga_shader: crate::NagaShader,
+        naga_shader: Arc<RwLock<Option<crate::NagaShader>>>,
         runtime_checks: wgt::ShaderRuntimeChecks,
     },
 }

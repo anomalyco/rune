@@ -479,7 +479,17 @@ impl Renderer {
                     };
                     queue.extend(state.step(next));
                 }
-                Effect::Fallback(why) => eprintln!("rune: glyphs can't draw from outlines here ({why}); text draws from the atlas alone"),
+                Effect::Fallback(why) => {
+                    let msg = format!("glyphs can't draw from outlines here ({why}); text draws from the atlas alone");
+                    eprintln!("rune: {msg}");
+                    rune_core::diagnostic::emit(
+                        rune_core::diagnostic::DiagnosticSubsystem::Shader,
+                        rune_core::diagnostic::DiagnosticSeverity::Degraded,
+                        rune_core::diagnostic::DiagnosticCode::ShaderTextFallback,
+                        None,
+                        &msg,
+                    );
+                }
             }
         }
         built
@@ -628,7 +638,7 @@ impl Renderer {
 /// `wgsl`'s module and pipeline, compiled now, or the error the device reported.
 fn compile(device: &wgpu::Device, wgsl: &str, make_pipeline: impl FnOnce(&dxbc::Shaders) -> wgpu::RenderPipeline) -> Result<(dxbc::Shaders, wgpu::RenderPipeline), String> {
     super::shader_check::checked_sync(device, || {
-        let shader = dxbc::Shaders::one(device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("uber"), source: wgpu::ShaderSource::Wgsl(wgsl.into()) }));
+        let shader = dxbc::Shaders::from_wgsl(device, Some("uber"), wgsl);
         let pipeline = make_pipeline(&shader);
         (shader, pipeline)
     })
