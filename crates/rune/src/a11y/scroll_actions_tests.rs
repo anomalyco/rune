@@ -327,3 +327,214 @@ fn set_scroll_offset_rejects_non_finite_and_clamps_negative_offsets() {
     let (x, y) = rt.scroll_offset_f64("board").expect("board offset");
     assert_eq!((x.to_bits(), y.to_bits()), (0.0_f64.to_bits(), 0.0_f64.to_bits()));
 }
+
+fn multi_viewport_runtime() -> Runtime<()> {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        row()
+            .size(1200.0, 200.0)
+            .child(
+                col()
+                    .key("pane")
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(200.0, 800.0).min_h(800.0)),
+            )
+            .child(
+                row()
+                    .key("strip")
+                    .size(200.0, 160.0)
+                    .scroll_x()
+                    .child(el().size(700.0, 160.0).min_w(700.0)),
+            )
+            .child(
+                col()
+                    .key("board")
+                    .size(200.0, 160.0)
+                    .scroll_xy()
+                    .child(el().size(700.0, 800.0).min_w(700.0).min_h(800.0)),
+            )
+            .child(
+                col()
+                    .key("fits")
+                    .size(200.0, 160.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().size(100.0, 80.0)),
+            )
+            .child(
+                col()
+                    .key("plain")
+                    .role("group")
+                    .label("Plain")
+                    .size(200.0, 160.0)
+                    .child(el().size(100.0, 80.0)),
+            )
+    }
+    let mut rt = Runtime::new((), view, (1200.0, 200.0), Env::new(true, 1.0));
+    settle(&mut rt);
+    rt
+}
+
+#[test]
+fn scroll_viewports_expose_scroll_bounds_actions_and_non_scrollable_omits_them() {
+    use accesskit::Role;
+
+    let rt = multi_viewport_runtime();
+    let tree = rt.accessibility_tree();
+    let by_key = |key: &str| {
+        tree.nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(_, n)| n)
+            .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+    };
+
+    // Vertical-only viewport: y bounds + vertical scroll actions, no horizontal bounds/actions.
+    let pane = by_key("pane");
+    assert_eq!(pane.role(), Role::ScrollView);
+    assert!(pane.clips_children());
+    assert!(pane.bounds().is_some());
+    assert_eq!((pane.scroll_y(), pane.scroll_y_min(), pane.scroll_y_max()), (Some(0.0), Some(0.0), Some(640.0)));
+    assert_eq!((pane.scroll_x(), pane.scroll_x_min(), pane.scroll_x_max()), (None, None, None));
+    assert!(pane.supports_action(Ak::ScrollUp));
+    assert!(pane.supports_action(Ak::ScrollDown));
+    assert!(pane.supports_action(Ak::SetScrollOffset));
+    assert!(!pane.supports_action(Ak::ScrollLeft));
+    assert!(!pane.supports_action(Ak::ScrollRight));
+
+    // Horizontal-only viewport: x bounds + horizontal scroll actions, y max is 0.0.
+    let strip = by_key("strip");
+    assert_eq!(strip.role(), Role::ScrollView);
+    assert!(strip.clips_children());
+    assert_eq!((strip.scroll_x(), strip.scroll_x_min(), strip.scroll_x_max()), (Some(0.0), Some(0.0), Some(500.0)));
+    assert_eq!((strip.scroll_y(), strip.scroll_y_min(), strip.scroll_y_max()), (Some(0.0), Some(0.0), Some(0.0)));
+    assert!(strip.supports_action(Ak::ScrollLeft));
+    assert!(strip.supports_action(Ak::ScrollRight));
+    assert!(strip.supports_action(Ak::SetScrollOffset));
+
+    // Dual-axis viewport: both x and y bounds and all four scroll actions.
+    let board = by_key("board");
+    assert_eq!(board.role(), Role::ScrollView);
+    assert!(board.clips_children());
+    assert_eq!((board.scroll_x(), board.scroll_x_min(), board.scroll_x_max()), (Some(0.0), Some(0.0), Some(500.0)));
+    assert_eq!((board.scroll_y(), board.scroll_y_min(), board.scroll_y_max()), (Some(0.0), Some(0.0), Some(640.0)));
+    for action in [Ak::ScrollUp, Ak::ScrollDown, Ak::ScrollLeft, Ak::ScrollRight, Ak::SetScrollOffset] {
+        assert!(board.supports_action(action), "board must support {action:?}");
+    }
+
+    // Non-overflowing ScrollView reports zero travel on y and no horizontal scroll range.
+    let fits = by_key("fits");
+    assert_eq!(fits.role(), Role::ScrollView);
+    assert_eq!((fits.scroll_y(), fits.scroll_y_min(), fits.scroll_y_max()), (Some(0.0), Some(0.0), Some(0.0)));
+    assert_eq!((fits.scroll_x(), fits.scroll_x_min(), fits.scroll_x_max()), (None, None, None));
+
+    // Non-scrollable group omits scroll ranges and every scroll action.
+    let plain = by_key("plain");
+    assert_eq!(plain.role(), Role::Group);
+    assert_eq!((plain.scroll_x(), plain.scroll_x_min(), plain.scroll_x_max()), (None, None, None));
+    assert_eq!((plain.scroll_y(), plain.scroll_y_min(), plain.scroll_y_max()), (None, None, None));
+    for action in [Ak::ScrollUp, Ak::ScrollDown, Ak::ScrollLeft, Ak::ScrollRight, Ak::SetScrollOffset] {
+        assert!(!plain.supports_action(action), "plain group must not support {action:?}");
+    }
+}
+
+#[test]
+fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
+    use accesskit::{ActionRequest, TreeId};
+
+    let mut rt = multi_viewport_runtime();
+    rt.a11y_activate("Scroll");
+    let initial = rt.a11y_update().expect("initial AccessKit tree");
+    let id_of = |key: &str| {
+        initial
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some(key))
+            .map(|(id, _)| *id)
+            .unwrap_or_else(|| panic!("missing AccessKit node keyed {key:?}"))
+    };
+    let pane_id = id_of("pane");
+    let strip_id = id_of("strip");
+    let board_id = id_of("board");
+    let plain_id = id_of("plain");
+
+    let req = |target_node, action, data| ActionRequest {
+        action,
+        target_tree: TreeId::ROOT,
+        target_node,
+        data,
+    };
+
+    // Vertical page scroll on pane updates offset and emits an incremental scroll_y delta.
+    assert!(rt.a11y_action(&req(pane_id, Ak::ScrollDown, Some(ActionData::ScrollUnit(ScrollUnit::Page)))));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("pane"), Some((0.0, 144.0)));
+    let delta = rt.a11y_update().expect("pane scroll delta");
+    assert!(delta.nodes.iter().any(|(id, n)| *id == pane_id && n.scroll_y() == Some(144.0)));
+
+    // Horizontal page then item scroll on strip updates offset and emits scroll_x deltas.
+    assert!(rt.a11y_action(&req(strip_id, Ak::ScrollRight, Some(ActionData::ScrollUnit(ScrollUnit::Page)))));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("strip"), Some((180.0, 0.0)));
+    let delta = rt.a11y_update().expect("strip page scroll delta");
+    assert!(delta.nodes.iter().any(|(id, n)| *id == strip_id && n.scroll_x() == Some(180.0)));
+
+    assert!(rt.a11y_action(&req(strip_id, Ak::ScrollLeft, Some(ActionData::ScrollUnit(ScrollUnit::Item)))));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("strip"), Some((140.0, 0.0)));
+
+    // Unsupported axis (vertical on strip) and non-scrollable plain group are rejected.
+    assert!(!rt.a11y_action(&req(strip_id, Ak::ScrollDown, Some(ActionData::ScrollUnit(ScrollUnit::Page)))));
+    assert!(!rt.a11y_action(&req(plain_id, Ak::ScrollDown, Some(ActionData::ScrollUnit(ScrollUnit::Page)))));
+    assert!(!rt.a11y_action(&req(
+        plain_id,
+        Ak::SetScrollOffset,
+        Some(ActionData::SetScrollOffset(Point { x: 0.0, y: 50.0 })),
+    )));
+
+    // SetScrollOffset beyond content bounds clamps cleanly to (max_x, max_y) and emits a delta.
+    assert!(rt.a11y_action(&req(
+        board_id,
+        Ak::SetScrollOffset,
+        Some(ActionData::SetScrollOffset(Point { x: 9_999.0, y: 9_999.0 })),
+    )));
+    settle(&mut rt);
+    assert_eq!(rt.scroll_offset_f64("board"), Some((500.0, 640.0)));
+    let delta = rt.a11y_update().expect("board clamp delta");
+    assert!(delta.nodes.iter().any(|(id, n)| *id == board_id && n.scroll_x() == Some(500.0) && n.scroll_y() == Some(640.0)));
+}
+
+#[test]
+fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_patch_parity() {
+    let macos_node = include_str!("../../../../vendor/accesskit_macos/src/node.rs").replace("\r\n", "\n");
+    let macos_patch = include_str!("../../../../vendor/accesskit_macos.patch").replace("\r\n", "\n");
+    for needle in [
+        "const SCROLL_UP_BY_PAGE_ACTION: &str = \"AXScrollUpByPage\";",
+        "const SCROLL_DOWN_BY_PAGE_ACTION: &str = \"AXScrollDownByPage\";",
+        "const SCROLL_LEFT_BY_PAGE_ACTION: &str = \"AXScrollLeftByPage\";",
+        "const SCROLL_RIGHT_BY_PAGE_ACTION: &str = \"AXScrollRightByPage\";",
+        "fn supports_scroll_page_action(",
+        "ActionData::ScrollUnit(ScrollUnit::Page)",
+    ] {
+        assert!(macos_node.contains(needle), "vendor/accesskit_macos/src/node.rs missing `{needle}`");
+        assert!(macos_patch.contains(needle), "vendor/accesskit_macos.patch missing `{needle}`");
+    }
+
+    let win_node = include_str!("../../../../vendor/accesskit_windows/src/node.rs").replace("\r\n", "\n");
+    let win_patch = include_str!("../../../../vendor/accesskit_windows.patch").replace("\r\n", "\n");
+    for needle in [
+        "IScrollProvider",
+        "UIA_ScrollPatternId",
+        "UIA_ScrollHorizontalScrollPercentPropertyId",
+        "UIA_ScrollVerticalScrollPercentPropertyId",
+        "UIA_ScrollHorizontalViewSizePropertyId",
+        "UIA_ScrollVerticalViewSizePropertyId",
+        "UIA_ScrollHorizontallyScrollablePropertyId",
+        "UIA_ScrollVerticallyScrollablePropertyId",
+        "UIA_ScrollPatternNoScroll",
+        "fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()>",
+        "fn SetScrollPercent(&self, horizontal_percent: f64, vertical_percent: f64) -> Result<()>",
+    ] {
+        assert!(win_node.contains(needle), "vendor/accesskit_windows/src/node.rs missing `{needle}`");
+        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+    }
+}
