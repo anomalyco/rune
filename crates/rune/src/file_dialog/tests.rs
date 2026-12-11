@@ -441,6 +441,51 @@ fn filter_label_option_defaults_none_and_serializes_when_set() {
 }
 
 #[test]
+fn custom_label_and_message_options_default_none_and_serialize_when_set() {
+    let default_opts = FileDialogOptions::default();
+    assert_eq!(default_opts.confirm_label, None);
+    assert_eq!(default_opts.name_field_label, None);
+    assert_eq!(default_opts.message, None);
+
+    let spread_opts = FileDialogOptions { title: "Export".into(), ..Default::default() };
+    assert_eq!(spread_opts.confirm_label, None);
+    assert_eq!(spread_opts.name_field_label, None);
+    assert_eq!(spread_opts.message, None);
+
+    let built = FileDialogOptions::new()
+        .confirm_label("Exporter")
+        .name_field_label("Nom du fichier :")
+        .message("Choisissez un emplacement.");
+    assert_eq!(built.confirm_label.as_deref(), Some("Exporter"));
+    assert_eq!(built.name_field_label.as_deref(), Some("Nom du fichier :"));
+    assert_eq!(built.message.as_deref(), Some("Choisissez un emplacement."));
+
+    fn view(_: &Import, _: &mut Cx<Import>) -> El {
+        el().key("save").size(80.0, 20.0).on_press(|_: &mut Import, tx: &mut Tx| {
+            let options = FileDialogOptions { title: "Exporter".into(), ..Default::default() }
+                .confirm_label("Enregistrer")
+                .name_field_label("Nom :")
+                .message("Sélectionnez le dossier de destination.");
+            tx.save_file(options, |_: &mut Import, _, _| {});
+        })
+    }
+    let mut rt = Runtime::new(Import::default(), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    press(&mut rt);
+    assert_eq!(
+        rt.file_dialog_json().unwrap(),
+        serde_json::json!({
+            "kind": "save",
+            "title": "Exporter",
+            "filters": [],
+            "confirmLabel": "Enregistrer",
+            "nameFieldLabel": "Nom :",
+            "message": "Sélectionnez le dossier de destination."
+        })
+    );
+}
+
+#[test]
 fn scripted_saves_deliver_filter_index_normalize_oob_and_check_kind() {
     let options = FileDialogOptions::new()
         .filter("HRT", &["hrt"])

@@ -108,6 +108,15 @@ pub(super) fn filters(options: &FileDialogOptions) -> Vec<Filter> {
     filters_indexed(options).into_iter().map(|(_, filter)| filter).collect()
 }
 
+/// Returns the XDG Desktop Portal `accept_label` option value when
+/// [`FileDialogOptions::confirm_label`] is non-blank and free of interior NUL bytes.
+pub(super) fn accept_label(options: &FileDialogOptions) -> Option<&str> {
+    options
+        .confirm_label
+        .as_deref()
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+}
+
 /// Matches the XDG Desktop Portal `current_filter` reply `(label, patterns)` against the indexed
 /// filters submitted to `SaveFile`, returning the zero-based index into
 /// [`FileDialogOptions::filters`] or `None` when unmatched.
@@ -420,5 +429,20 @@ mod tests {
         assert_eq!(outcome_save(2, &[], Some(&dxf), &sent).unwrap(), None);
         assert!(outcome_save(3, &[], Some(&dxf), &sent).is_err());
         assert!(outcome_save(0, &uris(&["https://example.com/a.dxf"]), Some(&dxf), &sent).is_err());
+    }
+    #[test]
+    fn accept_label_forwards_non_blank_and_rejects_empty_whitespace_or_nul() {
+        assert_eq!(accept_label(&FileDialogOptions::default()), None);
+        assert_eq!(accept_label(&FileDialogOptions::new().confirm_label("")), None);
+        assert_eq!(accept_label(&FileDialogOptions::new().confirm_label("   \t\n")), None);
+        assert_eq!(accept_label(&FileDialogOptions::new().confirm_label("bad\0label")), None);
+        assert_eq!(
+            accept_label(&FileDialogOptions::new().confirm_label("Öffnen")),
+            Some("Öffnen")
+        );
+        assert_eq!(
+            accept_label(&FileDialogOptions::new().confirm_label("_Export")),
+            Some("_Export")
+        );
     }
 }

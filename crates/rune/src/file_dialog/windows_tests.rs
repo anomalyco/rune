@@ -127,6 +127,34 @@ fn format_directory_normalizes_slashes_and_rejects_empty_or_nul() {
 }
 
 #[test]
+fn encode_wide_label_encodes_utf16_nul_terminated_and_rejects_blank_or_nul() {
+    assert_eq!(encode_wide_label(None), None);
+    assert_eq!(encode_wide_label(Some("")), None);
+    assert_eq!(encode_wide_label(Some("   \t\n")), None);
+    assert_eq!(encode_wide_label(Some("bad\0label")), None);
+
+    let ascii = encode_wide_label(Some("Export")).expect("ASCII label");
+    assert_eq!(ascii.last(), Some(&0));
+    assert_eq!(String::from_utf16(&ascii[..ascii.len() - 1]).unwrap(), "Export");
+
+    let localized = encode_wide_label(Some("保存する:")).expect("CJK label");
+    assert_eq!(localized.last(), Some(&0));
+    assert_eq!(String::from_utf16(&localized[..localized.len() - 1]).unwrap(), "保存する:");
+
+    let surrogate = encode_wide_label(Some("Export 📁")).expect("surrogate-pair label");
+    assert_eq!(surrogate.last(), Some(&0));
+    assert_eq!(String::from_utf16(&surrogate[..surrogate.len() - 1]).unwrap(), "Export 📁");
+
+    let opts = FileDialogOptions::new()
+        .confirm_label("Öffnen")
+        .name_field_label("Dateiname:");
+    let ok = encode_wide_label(opts.confirm_label.as_deref()).unwrap();
+    let field = encode_wide_label(opts.name_field_label.as_deref()).unwrap();
+    assert_eq!(String::from_utf16(&ok[..ok.len() - 1]).unwrap(), "Öffnen");
+    assert_eq!(String::from_utf16(&field[..field.len() - 1]).unwrap(), "Dateiname:");
+}
+
+#[test]
 fn dialog_future_wakes_and_delivers_outcome() {
     struct FlagWaker(AtomicBool);
     impl Wake for FlagWaker {
