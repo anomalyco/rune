@@ -487,6 +487,7 @@ impl Renderer {
         #[cfg(not(feature = "media"))]
         let index = queue.submit([encoder.finish()]);
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+        self.uploads.pinned_budget_atlases.unpin_all();
         index
     }
 
@@ -514,6 +515,7 @@ impl Renderer {
             importer.note_frame_submitted();
         }
         self.first_frame_submitted.store(true, std::sync::atomic::Ordering::Release);
+        self.uploads.pinned_budget_atlases.unpin_all();
     }
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, clear: [f32; 4]) {

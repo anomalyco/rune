@@ -785,9 +785,16 @@ impl ImageAtlas {
         self.starts = HashMap::new();
         self.deferred_this_frame = Vec::new();
         self.deferred_prev_frame = Vec::new();
-        crate::residency::unregister_atlas(self.atlas_id);
+        crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         had
+    }
+
+    /// Process-unique identifier for this `ImageAtlas` (used to pin drawn heads through GPU submit).
+    #[doc(hidden)]
+    #[inline]
+    pub fn atlas_id(&self) -> u64 {
+        self.atlas_id
     }
 }
 

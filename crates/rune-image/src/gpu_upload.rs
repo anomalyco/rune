@@ -563,7 +563,7 @@ impl GpuUploadPayload {
                 h: th,
                 generation: self.generation,
                 gamut: self.gamut,
-                bytes: Arc::clone(&mip.pixels),
+                bytes: Arc::from(mip.pixels.as_ref()),
             });
         }
     }
@@ -593,7 +593,6 @@ impl GpuUploadPayload {
             atlas_id: None,
             control: Some(control),
             supports_purgeable,
-            pending_first_draw: true,
         });
     }
 

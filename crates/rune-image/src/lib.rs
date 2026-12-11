@@ -113,7 +113,8 @@ pub use residency::{BUDGET_HEAD_THRESHOLD, GpuBudget, GpuStats};
 pub use residency::{
     GpuHeadControl, HeadLookup, HeadRegistration, HeadState, block_head_bytes, device_scope,
     evict_device as evict_budget_device, first_tail_level, gpu_budget_active, head_mip_count,
-    is_budget_head_level, is_budget_tail_level, rgba_head_bytes,
+    is_budget_head_level, is_budget_tail_level, pin_atlas_for_submit, rgba_head_bytes,
+    unpin_atlas_after_submit,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]

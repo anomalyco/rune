@@ -114,7 +114,6 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     for img in &imgs {
         rt.update(|cur, _| {
             *cur = Some(img.clone());
-            true
         });
         rt.frame(0.0);
         renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -134,7 +133,6 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     // Draw nothing for 600 frames.
     rt.update(|cur, _| {
         *cur = None;
-        true
     });
     for _ in 0..600 {
         rt.frame(0.0);
@@ -146,7 +144,6 @@ fn gpu_residency_kept_across_600_frames_zero_writes_and_exact_pixels() {
     let _reset = rune_render::take_image_upload_thread_counters();
     rt.update(|cur, _| {
         *cur = Some(imgs[0].clone());
-        true
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -216,7 +213,6 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
     // Frame 2: draw nothing -> all transition to Volatile (`MTLPurgeableState.volatile`).
     rt.update(|(_, mode), _| {
         *mode = 1;
-        true
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);
@@ -229,7 +225,6 @@ fn gpu_residency_metal_volatile_purge_and_reload() {
     // Re-show image 0 on the SAME runtime: first frame sees Empty -> triggers reload, never draws stale pixels.
     rt.update(|(_, mode), _| {
         *mode = 2;
-        true
     });
     rt.frame(0.0);
     renderer.render_runtime_to_offscreen(&gpu.device, &gpu.queue, &target, &mut rt);

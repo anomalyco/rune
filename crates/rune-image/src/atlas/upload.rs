@@ -131,7 +131,7 @@ impl Default for ImageAtlas {
 
 impl Drop for ImageAtlas {
     fn drop(&mut self) {
-        crate::residency::unregister_atlas(self.atlas_id);
+        crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), false);
         for (_, track) in self.starts.drain() {
             track.trim();
         }

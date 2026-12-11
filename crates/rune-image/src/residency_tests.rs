@@ -328,7 +328,9 @@ fn astc_head_and_tail_split_accounts_exact_head_bytes_and_packs_tails_on_one_pag
     let cache = ImageCache::new(Arc::new(|| {}));
     let imgs: Vec<Image> = (0..100u8)
         .map(|i| {
-            let img = cache.blocks(make_astc_512x288_chain(i));
+            let mut key = [0u8; 32];
+            key[0] = i;
+            let img = cache.blocks(key, make_astc_512x288_chain(i));
             assert_eq!(img.wait(), Ok([512, 288]));
             img
         })

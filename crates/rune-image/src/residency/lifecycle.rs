@@ -34,7 +34,6 @@ pub fn touch_or_promote_head(
         match rec.state {
             HeadState::Resident => {
                 rec.last_touch = touch;
-                rec.pending_first_draw = false;
                 rec.drawn_this_frame.insert(atlas_id);
                 return HeadLookup::Resident;
             }
@@ -64,7 +63,6 @@ pub fn touch_or_promote_head(
             {
                 rec.state = HeadState::Resident;
                 rec.last_touch = touch;
-                rec.pending_first_draw = false;
                 rec.drawn_this_frame.insert(atlas_id);
                 let _excess = c.enforce_locked(Some(key), &mut actions);
                 HeadLookup::Resident
@@ -134,22 +132,28 @@ pub(crate) fn touch_warm_source(source_id: u64) {
 
 /// Completes a frame for `atlas_id`: reaps dead handles, enforces the global `resident` and
 /// `volatile` caps (never evicting heads drawn in this frame), and shifts `drawn_this_frame` into
-/// `shown_last_frame`.
+/// `shown_last_frame` (and `pinned_for_submit` when `defer_unpin_until_submit` is true so GPU
+/// textures stay pinned until `queue.submit` finishes).
 #[doc(hidden)]
-pub fn finish_atlas_frame(atlas_id: u64) -> EndFrameBudgetPlan {
+pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndFrameBudgetPlan {
     if !gpu_budget_active() {
         return EndFrameBudgetPlan::default();
     }
     let mut actions = Vec::new();
     let excess_tail_bytes = {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+        for rec in c.heads.values_mut() {
+            rec.pinned_for_submit.remove(atlas_id);
+        }
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
         let excess = c.enforce_locked(None, &mut actions);
         for rec in c.heads.values_mut() {
             if rec.drawn_this_frame.remove(atlas_id) {
                 rec.shown_last_frame.insert(atlas_id);
-                rec.pending_first_draw = false;
+                if defer_unpin_until_submit {
+                    rec.pinned_for_submit.insert(atlas_id);
+                }
             } else {
                 rec.shown_last_frame.remove(atlas_id);
             }
@@ -158,6 +162,34 @@ pub fn finish_atlas_frame(atlas_id: u64) -> EndFrameBudgetPlan {
     };
     run_actions(actions);
     EndFrameBudgetPlan { excess_tail_bytes }
+}
+
+/// Pins heads shown in `atlas_id`'s latest finished frame until GPU submission finishes so
+/// concurrent background uploads cannot evict or volatilize textures referenced by the frame about
+/// to submit.
+#[doc(hidden)]
+pub fn pin_atlas_for_submit(atlas_id: u64) {
+    if !gpu_budget_active() {
+        return;
+    }
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    for rec in c.heads.values_mut() {
+        if rec.shown_last_frame.0.contains(&atlas_id) {
+            rec.pinned_for_submit.insert(atlas_id);
+        }
+    }
+}
+
+/// Releases `atlas_id`'s GPU-submission draw pins once `queue.submit` completes (or on renderer drop).
+#[doc(hidden)]
+pub fn unpin_atlas_after_submit(atlas_id: u64) {
+    if !gpu_budget_active() {
+        return;
+    }
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    for rec in c.heads.values_mut() {
+        rec.pinned_for_submit.remove(atlas_id);
+    }
 }
 
 /// Idle rest (`GiveBackUnused`) under a budget: keeps heads drawn in `atlas_id`'s last frame
@@ -189,6 +221,7 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
             for rec in c.heads.values_mut() {
                 rec.shown_last_frame.remove(atlas_id);
                 rec.drawn_this_frame.remove(atlas_id);
+                rec.pinned_for_submit.remove(atlas_id);
             }
         }
         let targets: Vec<HeadKey> = c
@@ -235,6 +268,7 @@ pub fn evict_heads_on_critical_pressure(atlas_id: u64, scope: u64, unseen: bool)
             for rec in c.heads.values_mut() {
                 rec.shown_last_frame.remove(atlas_id);
                 rec.drawn_this_frame.remove(atlas_id);
+                rec.pinned_for_submit.remove(atlas_id);
             }
         }
         let targets: Vec<HeadKey> = c
@@ -303,7 +337,9 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
                 existing.last_touch = existing.last_touch.max(old_rec.last_touch);
                 for aid in old_rec.drawn_this_frame.0 {
                     existing.drawn_this_frame.insert(aid);
-                    existing.pending_first_draw = false;
+                }
+                for aid in old_rec.pinned_for_submit.0 {
+                    existing.pinned_for_submit.insert(aid);
                 }
                 for aid in old_rec.shown_last_frame.0 {
                     existing.shown_last_frame.insert(aid);
@@ -323,9 +359,10 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
     run_actions(actions);
 }
 
-/// Removes an `ImageAtlas`'s page accounting and atlas-scoped heads when cleared or dropped.
-pub(crate) fn unregister_atlas(atlas_id: u64) {
-    let scope = atlas_scope(atlas_id);
+/// Removes an `ImageAtlas`'s page accounting and atlas-scoped heads when cleared or dropped, and
+/// also evicts offscreen device-scoped heads in `scope` when `evict_scope_offscreen` is true.
+pub(crate) fn unregister_atlas(atlas_id: u64, scope: u64, evict_scope_offscreen: bool) {
+    let local_scope = atlas_scope(atlas_id);
     let mut actions = Vec::new();
     {
         let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
@@ -336,8 +373,14 @@ pub(crate) fn unregister_atlas(atlas_id: u64) {
             .iter_mut()
             .filter_map(|(&k, r)| {
                 r.drawn_this_frame.remove(atlas_id);
+                r.pinned_for_submit.remove(atlas_id);
                 r.shown_last_frame.remove(atlas_id);
-                (k.scope == scope).then_some(k)
+                let drop_local = k.scope == local_scope;
+                let drop_device_offscreen = evict_scope_offscreen
+                    && k.scope == scope
+                    && !r.is_drawn_now()
+                    && r.shown_last_frame.is_empty();
+                (drop_local || drop_device_offscreen).then_some(k)
             })
             .collect();
         for key in drop_keys {

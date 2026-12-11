@@ -18,7 +18,8 @@ mod lifecycle;
 
 pub use lifecycle::{
     demote_all_heads_for_atlas, demote_unshown_heads_for_atlas, evict_device,
-    evict_heads_on_critical_pressure, finish_atlas_frame, touch_or_promote_head,
+    evict_heads_on_critical_pressure, finish_atlas_frame, pin_atlas_for_submit,
+    touch_or_promote_head, unpin_atlas_after_submit,
 };
 pub(crate) use lifecycle::{
     migrate_scope, resident_bytes_for_atlas, sync_atlas_pages, touch_warm_source, unregister_atlas,
@@ -124,7 +125,6 @@ pub struct HeadRegistration {
     pub atlas_id: Option<u64>,
     pub control: Option<Arc<dyn GpuHeadControl>>,
     pub supports_purgeable: bool,
-    pub pending_first_draw: bool,
 }
 
 /// Result returned to [`crate::pixels::ImageAtlas::end_frame`] after global budget enforcement.
@@ -286,10 +286,10 @@ struct HeadRecord {
     state: HeadState,
     live: Weak<FrameInner>,
     drawn_this_frame: SmallAtlasSet,
+    pinned_for_submit: SmallAtlasSet,
     shown_last_frame: SmallAtlasSet,
     control: Option<Arc<dyn GpuHeadControl>>,
     supports_purgeable: bool,
-    pending_first_draw: bool,
     /// Simulated OS purge flag used by CPU-only unit tests when `control` is `None`.
     #[cfg(any(test, feature = "test-hooks"))]
     mock_purged: bool,
@@ -303,7 +303,7 @@ impl HeadRecord {
 
     #[inline]
     fn is_drawn_now(&self) -> bool {
-        !self.drawn_this_frame.is_empty()
+        !self.drawn_this_frame.is_empty() || !self.pinned_for_submit.is_empty()
     }
 }
 
@@ -385,13 +385,12 @@ impl BudgetCoordinator {
             let victim = self
                 .heads
                 .iter()
-                .filter(|(&k, r)| {
+                .filter(|&(&k, r)| {
                     r.state == HeadState::Resident
                         && !r.is_drawn_now()
-                        && !r.pending_first_draw
                         && Some(k) != protect
                 })
-                .min_by_key(|(&k, r)| (r.last_touch, k.source_id, k.scope))
+                .min_by_key(|&(&k, r)| (r.last_touch, k.source_id, k.scope))
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
                 break;
@@ -426,7 +425,7 @@ impl BudgetCoordinator {
                 .heads
                 .iter()
                 .filter(|(_, r)| r.state == HeadState::Volatile)
-                .min_by_key(|(&k, r)| (r.last_touch, k.source_id, k.scope))
+                .min_by_key(|&(&k, r)| (r.last_touch, k.source_id, k.scope))
                 .map(|(&k, _)| k);
             let Some(victim_key) = victim else {
                 break;
@@ -444,7 +443,7 @@ impl BudgetCoordinator {
         let any_evictable_head = self
             .heads
             .values()
-            .any(|r| r.state == HeadState::Resident && !r.is_drawn_now() && !r.pending_first_draw);
+            .any(|r| r.state == HeadState::Resident && !r.is_drawn_now());
         if !any_evictable_head && resident > budget.resident {
             resident.saturating_sub(budget.resident)
         } else {
@@ -566,9 +565,6 @@ pub fn register_head(reg: HeadRegistration) {
             existing.live = reg.live;
             if let Some(aid) = reg.atlas_id {
                 existing.drawn_this_frame.insert(aid);
-                existing.pending_first_draw = false;
-            } else {
-                existing.pending_first_draw = reg.pending_first_draw;
             }
             if let Some(ctrl) = reg.control {
                 existing.control = Some(ctrl);
@@ -592,16 +588,19 @@ pub fn register_head(reg: HeadRegistration) {
                     state: HeadState::Resident,
                     live: reg.live,
                     drawn_this_frame: drawn,
+                    pinned_for_submit: SmallAtlasSet::default(),
                     shown_last_frame: SmallAtlasSet::default(),
                     control: reg.control,
                     supports_purgeable,
-                    pending_first_draw: reg.atlas_id.is_none() && reg.pending_first_draw,
                     #[cfg(any(test, feature = "test-hooks"))]
                     mock_purged: false,
                 },
             );
         }
-        let _excess = c.enforce_locked(Some(key), &mut actions);
+        // Protect `key` only when actively drawn on a live atlas frame; off-thread warmed
+        // uploads (`atlas_id: None`) stay strictly bounded (including `budget = 0`).
+        let protect = reg.atlas_id.map(|_| key);
+        let _excess = c.enforce_locked(protect, &mut actions);
     }
     run_actions(actions);
 }

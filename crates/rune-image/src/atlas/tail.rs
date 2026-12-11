@@ -542,7 +542,7 @@ impl ImageAtlas {
         let best_key = self
             .slots
             .iter()
-            .filter(|(&(id, _), s)| {
+            .filter(|&(&(id, _), s)| {
                 id == source_id
                     && s.generation == generation
                     && s.frame == 0

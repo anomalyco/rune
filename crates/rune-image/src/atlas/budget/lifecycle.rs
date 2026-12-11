@@ -20,7 +20,7 @@ impl ImageAtlas {
         // Enforce global budget FIRST while `drawn_this_frame` protects everything drawn on this
         // frame, then advance `drawn_this_frame -> shown_last_frame`.
         let scope = self.budget_scope();
-        let plan = residency::finish_atlas_frame(self.atlas_id);
+        let plan = residency::finish_atlas_frame(self.atlas_id, self.gpu_device_key.is_some());
 
         let first_kept = self.pages.first().is_some_and(ImagePage::is_shelf);
         let Self { pages, slots, .. } = self;

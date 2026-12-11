@@ -387,7 +387,6 @@ impl ImageAtlas {
                 atlas_id: Some(self.atlas_id),
                 control: None,
                 supports_purgeable: false,
-                pending_first_draw: false,
             });
             let meta = crate::blocks::BlockPageMeta {
                 source_id: pixels.id,
@@ -559,7 +558,6 @@ impl ImageAtlas {
                 atlas_id: Some(self.atlas_id),
                 control: None,
                 supports_purgeable: false,
-                pending_first_draw: false,
             });
             return self.place_standalone_image(
                 pixels,

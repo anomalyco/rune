@@ -9,6 +9,43 @@ use rune_image::{BlockFormat, GpuHeadControl, GpuResidentSlot};
 use crate::Renderer;
 use crate::upload::compressed::block_wgpu_format;
 
+/// Tracks `ImageAtlas` IDs whose drawn heads are pinned against background-upload eviction until
+/// the current frame's `queue.submit` completes (or this renderer drops).
+#[derive(Default)]
+pub(crate) struct PinnedBudgetAtlases(Mutex<Vec<u64>>);
+
+impl PinnedBudgetAtlases {
+    pub(crate) fn pin(&self, atlas_id: u64) {
+        if !rune_image::gpu_budget_active() {
+            return;
+        }
+        rune_image::pin_atlas_for_submit(atlas_id);
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !list.contains(&atlas_id) {
+            list.push(atlas_id);
+        }
+    }
+
+    pub(crate) fn unpin_all(&self) {
+        let ids = {
+            let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            if list.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *list)
+        };
+        for id in ids {
+            rune_image::unpin_atlas_after_submit(id);
+        }
+    }
+}
+
+impl Drop for PinnedBudgetAtlases {
+    fn drop(&mut self) {
+        self.unpin_all();
+    }
+}
+
 /// Concrete [`GpuHeadControl`] owning a budgeted standalone head `wgpu::Texture` so the
 /// process-wide residency coordinator can transition it between `NonVolatile`, `Volatile` (Metal
 /// `MTLPurgeableState.volatile`), and `Empty`/released across windows and devices.
