@@ -20,9 +20,16 @@ use super::*;
 /// the UI thread never blocks; dropping directly (e.g. `Renderer::drop`) cancels and joins
 /// `thread` ahead of GPU handles.
 #[cfg(not(target_arch = "wasm32"))]
+struct LcdBuildOutput {
+    lcd_key: crate::pipelines::cache::LcdPipelineKey,
+    shaders: Option<dxbc::Shaders>,
+    pipeline: wgpu::RenderPipeline,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub struct LcdBuilding {
     cancel: Arc<AtomicBool>,
-    done: mpsc::Receiver<Result<wgpu::RenderPipeline, String>>,
+    done: mpsc::Receiver<Result<LcdBuildOutput, String>>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -50,18 +57,17 @@ struct LcdBuildJob {
     layout: wgpu::PipelineLayout,
     format: wgpu::TextureFormat,
     entry: &'static str,
-    device_cache: Option<crate::pipelines::cache::CacheHandle>,
+    cached_wgsl_shaders: Option<dxbc::Shaders>,
     lcd_key: crate::pipelines::cache::LcdPipelineKey,
     #[cfg(target_os = "windows")]
     use_dxbc: bool,
     cancel: Arc<AtomicBool>,
-    sent: mpsc::Sender<Result<wgpu::RenderPipeline, String>>,
+    sent: mpsc::Sender<Result<LcdBuildOutput, String>>,
     wake: Option<Arc<rune_core::live::Wake>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_lcd_worker(job: LcdBuildJob) {
-    use crate::pipelines::cache;
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
@@ -74,16 +80,22 @@ fn run_lcd_worker(job: LcdBuildJob) {
         if job.cancel.load(Ordering::Acquire) {
             return;
         }
-        if let Some(c) = &job.device_cache {
-            c.put_lcd_pipeline(job.lcd_key, pipeline.clone());
-        }
-        job.sent.send(Ok(pipeline)).ok();
-        if let Some(wake) = job.wake {
+        let out = LcdBuildOutput {
+            lcd_key: job.lcd_key,
+            shaders: None,
+            pipeline,
+        };
+        if job.sent.send(Ok(out)).is_ok()
+            && let Some(wake) = job.wake
+        {
             wake.notify();
         }
         return;
     }
-    let built = if let Some(shaders) = job.device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
+    let built = if let Some(shaders) = job.cached_wgsl_shaders {
         crate::shader_check::checked_sync(&job.device, || {
             lcd_pipeline(&job.device, &job.layout, job.format, job.entry, &shaders)
         })
@@ -100,17 +112,15 @@ fn run_lcd_worker(job: LcdBuildJob) {
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
-    let pipeline = built.map(|(shaders, pipeline)| {
-        if let Some(c) = &job.device_cache {
-            c.put_lcd_shader(false, shaders);
-            c.put_lcd_pipeline(job.lcd_key, pipeline.clone());
-        }
-        cache::flush_pipeline_cache_async(&job.device);
-        pipeline
+    let result = built.map(|(shaders, pipeline)| LcdBuildOutput {
+        lcd_key: job.lcd_key,
+        shaders: Some(shaders),
+        pipeline,
     });
-    // A renderer dropped meanwhile has no receiver: nothing to tell.
-    job.sent.send(pipeline).ok();
-    if let Some(wake) = job.wake {
+    // Only notify wake if a live receiver took the result; dropped/cancelled receivers never wake.
+    if job.sent.send(result).is_ok()
+        && let Some(wake) = job.wake
+    {
         wake.notify();
     }
 }
@@ -190,7 +200,7 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         let polled = if let Lcd::Building(job) = &self.lcd {
             match job.done.try_recv() {
-                Ok(Ok(pipeline)) => Some(Ok(pipeline)),
+                Ok(Ok(out)) => Some(Ok(out)),
                 Ok(Err(why)) => Some(Err(why)),
                 Err(mpsc::TryRecvError::Disconnected) => Some(Err("its compile ended without a pipeline".into())),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -201,8 +211,15 @@ impl Renderer {
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(res) = polled {
             match res {
-                Ok(pipeline) => {
-                    self.replace_lcd(Lcd::Built(pipeline));
+                Ok(out) => {
+                    if let Some(c) = crate::pipelines::cache::for_device(device) {
+                        if let Some(shaders) = out.shaders {
+                            c.put_lcd_shader(false, shaders);
+                        }
+                        c.put_lcd_pipeline(out.lcd_key, out.pipeline.clone());
+                    }
+                    crate::pipelines::cache::flush_pipeline_cache_async(device);
+                    self.replace_lcd(Lcd::Built(out.pipeline));
                     self.lcd_built();
                 }
                 Err(why) => self.replace_lcd(Self::refuse_lcd(&why)),
@@ -277,12 +294,13 @@ impl Renderer {
             let cancel = Arc::new(AtomicBool::new(false));
             #[cfg(target_os = "windows")]
             let use_dxbc = dxbc::enabled();
+            let cached_wgsl_shaders = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false));
             let job = LcdBuildJob {
                 device: device.clone(),
                 layout,
                 format,
                 entry,
-                device_cache,
+                cached_wgsl_shaders,
                 lcd_key,
                 #[cfg(target_os = "windows")]
                 use_dxbc,

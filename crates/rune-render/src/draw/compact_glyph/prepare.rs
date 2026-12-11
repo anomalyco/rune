@@ -14,6 +14,8 @@ use super::build::{
 use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 use super::gpu::CompactGlyphGpu;
 use super::has_compact_glyph_candidate;
+#[cfg(not(target_arch = "wasm32"))]
+use super::pipeline::publish_compact_glyph_build;
 use super::pipeline::{CompactPrepareOutcome, supports_compact_glyphs};
 use crate::{Instance, Renderer};
 
@@ -153,31 +155,34 @@ impl Renderer {
         if cg.try_promote_cached(device, self.uber_key, new_format) {
             return;
         }
-        let has_skipped = !cg.wide_skipped.is_empty();
+        // When `wide_skipped` is non-empty, `self.instances` GPU slots are absent and a caller may
+        // draw into `new_format` without an intervening `prepare`. Promote synchronously so
+        // `pipeline_for(new_format)` stays valid (keeping `Active(cg)` intact on failure so the
+        // next `prepare` repairs `wide_skipped` cleanly).
+        if !cg.wide_skipped.is_empty() {
+            let _ = cg.promote_format(device, self.uber_key, &self.bind_layout, new_format);
+            return;
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let _ = old_format;
-            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format)
-                && !has_skipped
-            {
+            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
                 self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if host_lost {
-                if !has_skipped {
-                    self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
-                }
-                return;
-            }
-            let event = self.build_spawn_event(
-                device,
-                new_format,
-                Some(old_format),
-                CompactGlyphPlan::default(),
-                has_skipped,
-            );
+            let event = if host_lost {
+                CompactLifecycleEvent::ResetToInactive
+            } else {
+                self.build_spawn_event(
+                    device,
+                    new_format,
+                    Some(old_format),
+                    CompactGlyphPlan::default(),
+                    false,
+                )
+            };
             self.apply_compact_lifecycle(event);
         }
     }
@@ -332,10 +337,17 @@ impl Renderer {
             }
             return CompactPrepareOutcome::empty();
         }
+        publish_compact_glyph_build(
+            device,
+            built.uber_key,
+            &built.base,
+            (built.primary.0, &built.primary.1),
+            &built.extra,
+        );
         if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
             let mut cg = CompactGlyphGpu::from_parts(
                 device,
-                built.style_bgl,
+                built.base.style_bgl,
                 self.format,
                 primary_pipe,
                 extra_pipes,
@@ -380,9 +392,16 @@ impl Renderer {
                 }),
             };
         }
+        publish_compact_glyph_build(
+            device,
+            built.uber_key,
+            &built.base,
+            (built.primary.0, &built.primary.1),
+            &built.extra,
+        );
         if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
             if let Some(cg) = self.compact_glyphs.active_mut() {
-                cg.style_bgl = built.style_bgl;
+                cg.style_bgl = built.base.style_bgl;
                 cg.style_bind_group =
                     CompactGlyphGpu::style_bind(device, &cg.style_bgl, &cg.style_buffer);
                 cg.pipeline_format = self.format;

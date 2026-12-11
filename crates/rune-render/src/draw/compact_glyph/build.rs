@@ -21,7 +21,7 @@ use super::pipeline::{
     get_or_build_base_cancellable, get_or_build_pipeline_cancellable, try_get_cached_pipeline,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::pipelines::cache::UberKey;
+use crate::pipelines::cache::{CompactGlyphBase, UberKey};
 
 /// Non-blocking drain queue for finished or cancelled background shader compiler threads.
 ///
@@ -72,7 +72,7 @@ impl Drop for WorkerDrain {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) struct CompactGlyphBuildOutput {
     pub(super) uber_key: UberKey,
-    pub(super) style_bgl: wgpu::BindGroupLayout,
+    pub(super) base: CompactGlyphBase,
     pub(super) primary: (wgpu::TextureFormat, wgpu::RenderPipeline),
     pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
 }
@@ -461,12 +461,17 @@ impl CompactGlyphState {
     }
 
     /// Drops active GPU buffers back to [`Self::Inactive`] (preserving [`Self::Unsupported`]),
-    /// returning whether any wide-skipped ranges were held.
+    /// joining any retired worker handle synchronously and returning whether any wide-skipped
+    /// ranges were held.
     pub fn reset_to_inactive(&mut self) -> bool {
         let mut forget = false;
         for effect in self.step(CompactLifecycleEvent::ResetToInactive) {
-            if matches!(effect, CompactLifecycleEffect::ForgetInstances) {
-                forget = true;
+            match effect {
+                CompactLifecycleEffect::ForgetInstances => forget = true,
+                #[cfg(not(target_arch = "wasm32"))]
+                CompactLifecycleEffect::DrainWorker(handle) => {
+                    let _ = handle.join();
+                }
             }
         }
         forget
@@ -507,9 +512,15 @@ fn run_compact_glyph_build(
     if is_cancelled() {
         return None;
     }
-    let mut base = get_or_build_base_cancellable(device, uber_key, uber_bgl, &is_cancelled)?;
-    let primary_pipe =
-        get_or_build_pipeline_cancellable(device, uber_key, &mut base, primary, &is_cancelled)?;
+    let mut base = get_or_build_base_cancellable(device, uber_key, uber_bgl, false, &is_cancelled)?;
+    let primary_pipe = get_or_build_pipeline_cancellable(
+        device,
+        uber_key,
+        &mut base,
+        primary,
+        false,
+        &is_cancelled,
+    )?;
     let mut extra = Vec::with_capacity(extra_formats.len());
     for &fmt in extra_formats {
         if is_cancelled() {
@@ -518,7 +529,14 @@ fn run_compact_glyph_build(
         if fmt == primary || extra.iter().any(|(f, _)| *f == fmt) {
             continue;
         }
-        let p = get_or_build_pipeline_cancellable(device, uber_key, &mut base, fmt, &is_cancelled)?;
+        let p = get_or_build_pipeline_cancellable(
+            device,
+            uber_key,
+            &mut base,
+            fmt,
+            false,
+            &is_cancelled,
+        )?;
         extra.push((fmt, p));
     }
     if is_cancelled() {
@@ -526,7 +544,7 @@ fn run_compact_glyph_build(
     }
     Some(CompactGlyphBuildOutput {
         uber_key,
-        style_bgl: base.style_bgl,
+        base,
         primary: (primary, primary_pipe),
         extra,
     })
@@ -573,8 +591,9 @@ pub(super) fn spawn_compact_glyph_build(
             if worker_cancel.load(Ordering::Acquire) {
                 return;
             }
-            sent.send(built).ok();
-            if let Some(wake) = frame_wake {
+            if sent.send(built).is_ok()
+                && let Some(wake) = frame_wake
+            {
                 wake.notify();
             }
         })

@@ -834,11 +834,33 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     let _ = render_pixels(&gpu, &mut r2, &mut text_r2.atlas, &target_c, &small, true);
     assert!(r2.compact_glyphs.is_active(), "warm DevicePipelineCache hit must activate synchronously");
 
-    // 3. Multi-format promotion to an uncached format keeps ActiveBuilding intact (preserving
-    //    `wide_skipped` until next `prepare`) while compiling off-thread, then promotes to Active.
-    r1.set_format(device, OFFSCREEN_FORMAT_LINEAR);
-    assert!(r1.compact_glyphs.is_building(), "uncached format promotion must build off the UI thread");
-    assert!(r1.compact_glyphs.active().is_some(), "ActiveBuilding preserves gpu + wide_skipped until next prepare");
+    // 3a. `prepare -> set_format(uncached Bgra8Unorm) -> draw(Bgra8Unorm)` with non-empty
+    //     `wide_skipped` promotes synchronously (never dropping unwritten wide slots) and draws
+    //     0-LSB identical to wide without an intervening `prepare`.
+    let bgra_fmt = wgpu::TextureFormat::Bgra8Unorm;
+    let target_bgra = Offscreen::with_format(device, size.0, size.1, bgra_fmt);
+    r1.set_format(device, bgra_fmt);
+    assert!(r1.compact_glyphs.is_active(), "set_format with wide_skipped must keep Active(cg) ready for immediate draw");
+    {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r1.draw(&mut enc, &target_bgra.view, [0.08, 0.10, 0.14, 1.0]);
+        target_bgra.copy(&mut enc);
+        r1.submit(queue, enc);
+    }
+    let px_bgra_c = target_bgra.read(device);
+    let mut wide_bgra = Renderer::new(device, bgra_fmt);
+    wide_bgra.set_compact_glyphs_enabled(false);
+    let mut text_bgra_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let _ = seed_atlas_patterns(&mut text_bgra_w, false);
+    let target_bgra_w = Offscreen::with_format(device, size.0, size.1, bgra_fmt);
+    let px_bgra_w = render_pixels(&gpu, &mut wide_bgra, &mut text_bgra_w.atlas, &target_bgra_w, &small, true);
+    assert_eq!(px_bgra_c, px_bgra_w, "prepare -> set_format -> draw must match wide 0-LSB");
+
+    // 3b. Empty `wide_skipped` -> `set_format(uncached Rgba16Float)` builds off-thread in
+    //     `Building`, then promotes cleanly back to `Active` once background compile finishes.
+    r1.prepare_ui(device, queue, &mut text.atlas, &[], size);
+    r1.set_format(device, wgpu::TextureFormat::Rgba16Float);
+    assert!(r1.compact_glyphs.is_building(), "uncached set_format with empty wide_skipped must build off the UI thread");
     r1.wait_compact_glyphs();
     r1.prepare_ui(device, queue, &mut text.atlas, &small, size);
     assert!(r1.compact_glyphs.is_active(), "promoted format must return to Active after background build");
@@ -846,19 +868,22 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
     // 4. `prepare -> add_format(uncached_fmt) -> draw_range(uncached_fmt)` with non-empty
     //    `wide_skipped` keeps `Active(cg)` valid (never dropping unwritten wide slots) and draws
     //    0-LSB identical to wide without an intervening `prepare`.
-    let extra_fmt = wgpu::TextureFormat::Bgra8Unorm;
-    let target_bgra = Offscreen::with_format(device, size.0, size.1, extra_fmt);
-    r2.prepare_ui(device, queue, &mut text_r2.atlas, &small, size);
-    r2.add_format(device, extra_fmt);
-    assert!(r2.compact_glyphs.active().is_some(), "add_format with wide_skipped must keep Active(cg)");
+    let mut r3 = Renderer::new(device, OFFSCREEN_FORMAT);
+    r3.set_srgb_blend(false);
+    let mut text_r3 = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let _ = seed_atlas_patterns(&mut text_r3, false);
+    let target_lin = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
+    r3.prepare(device, queue, &mut text_r3.atlas, &small, size);
+    r3.add_format(device, OFFSCREEN_FORMAT_LINEAR);
+    assert!(r3.compact_glyphs.active().is_some(), "add_format with wide_skipped must keep Active(cg)");
     {
         let mut enc = device.create_command_encoder(&Default::default());
-        r2.encode_layers(&mut enc);
+        r3.encode_layers(&mut enc);
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_bgra.view,
+                    view: &target_lin.view,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -871,19 +896,19 @@ fn compact_glyph_async_build_wakes_caches_promotes_and_coalesces_large_spans() {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            r2.draw_range(&mut pass, extra_fmt, 0..small.len() as u32);
+            r3.draw_range(&mut pass, OFFSCREEN_FORMAT_LINEAR, 0..small.len() as u32);
         }
-        target_bgra.copy(&mut enc);
-        r2.submit(queue, enc);
+        target_lin.copy(&mut enc);
+        r3.submit(queue, enc);
     }
-    let px_bgra_c = target_bgra.read(device);
-    let mut wide_bgra = Renderer::new(device, extra_fmt);
-    wide_bgra.set_compact_glyphs_enabled(false);
-    let mut text_bgra_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
-    let _ = seed_atlas_patterns(&mut text_bgra_w, false);
-    let target_bgra_w = Offscreen::with_format(device, size.0, size.1, extra_fmt);
-    let px_bgra_w = render_pixels(&gpu, &mut wide_bgra, &mut text_bgra_w.atlas, &target_bgra_w, &small, true);
-    assert_eq!(px_bgra_c, px_bgra_w, "prepare -> add_format -> draw_range must match wide 0-LSB");
+    let px_lin_c = target_lin.read(device);
+    let mut wide_lin = Renderer::new(device, OFFSCREEN_FORMAT_LINEAR);
+    wide_lin.set_compact_glyphs_enabled(false);
+    let mut text_lin_w = crate::text::TextSystem::new(&[], ("Inter", "Inter"));
+    let _ = seed_atlas_patterns(&mut text_lin_w, false);
+    let target_lin_w = Offscreen::with_format(device, size.0, size.1, OFFSCREEN_FORMAT_LINEAR);
+    let px_lin_w = render_pixels(&gpu, &mut wide_lin, &mut text_lin_w.atlas, &target_lin_w, &small, false);
+    assert_eq!(px_lin_c, px_lin_w, "prepare -> add_format -> draw_range must match wide 0-LSB");
 
     // 5. Large full-view / tab-switch dirty span (>= 512 instances, 16 interleaved 10-glyph runs
     //    totaling 160 skipped slots <= 256 and <= 25% of 880): coalesces into one wide

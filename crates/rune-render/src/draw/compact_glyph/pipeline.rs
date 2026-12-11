@@ -47,7 +47,7 @@ pub(super) fn get_or_build_base(
     uber_key: UberKey,
     uber_bgl: &wgpu::BindGroupLayout,
 ) -> CompactGlyphBase {
-    get_or_build_base_cancellable(device, uber_key, uber_bgl, &|| false)
+    get_or_build_base_cancellable(device, uber_key, uber_bgl, true, &|| false)
         .expect("uncancellable base build cannot cancel")
 }
 
@@ -55,6 +55,7 @@ pub(super) fn get_or_build_base_cancellable(
     device: &wgpu::Device,
     uber_key: UberKey,
     uber_bgl: &wgpu::BindGroupLayout,
+    publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<CompactGlyphBase> {
     if is_cancelled() {
@@ -81,7 +82,7 @@ pub(super) fn get_or_build_base_cancellable(
         pipeline_layout,
         module: None,
     };
-    if let Some(c) = &device_cache {
+    if publish_cache && let Some(c) = &device_cache {
         c.put_compact_glyph_base(uber_key, base.clone());
     }
     Some(base)
@@ -93,7 +94,7 @@ pub(super) fn get_or_build_pipeline(
     base: &mut CompactGlyphBase,
     format: wgpu::TextureFormat,
 ) -> Option<wgpu::RenderPipeline> {
-    get_or_build_pipeline_cancellable(device, uber_key, base, format, &|| false)
+    get_or_build_pipeline_cancellable(device, uber_key, base, format, true, &|| false)
 }
 
 pub(super) fn get_or_build_pipeline_cancellable(
@@ -101,6 +102,7 @@ pub(super) fn get_or_build_pipeline_cancellable(
     uber_key: UberKey,
     base: &mut CompactGlyphBase,
     format: wgpu::TextureFormat,
+    publish_cache: bool,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<wgpu::RenderPipeline> {
     if is_cancelled() {
@@ -148,22 +150,52 @@ pub(super) fn get_or_build_pipeline_cancellable(
         pipeline
     })
     .ok()?;
-    // Never publish newly compiled shader modules or pipelines after cancellation (e.g. after
-    // `give_back(true)` or `clear_for_park()` already ran `drop_shader_modules()`).
     if is_cancelled() {
         return None;
     }
     if let Some(m) = created_module {
         base.module = Some(m);
+    }
+    if publish_cache {
         if let Some(c) = &device_cache {
+            if base.module.is_some() {
+                c.put_compact_glyph_base(uber_key, base.clone());
+            }
+            c.put_compact_glyph_pipeline(uber_key, format, built.clone());
+        }
+        cache::flush_pipeline_cache_async(device);
+    }
+    Some(built)
+}
+
+/// Publishes background-built compact-glyph base/pipelines into `DevicePipelineCache` strictly on
+/// the UI thread after `poll()` receives `Ready` on a live, non-parked renderer.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn publish_compact_glyph_build(
+    device: &wgpu::Device,
+    uber_key: UberKey,
+    base: &CompactGlyphBase,
+    primary: (wgpu::TextureFormat, &wgpu::RenderPipeline),
+    extra: &[(wgpu::TextureFormat, wgpu::RenderPipeline)],
+) {
+    if let Some(c) = cache::for_device(device) {
+        let should_put_base = match c.get_compact_glyph_base(uber_key) {
+            None => true,
+            Some(existing) => existing.module.is_none() && base.module.is_some(),
+        };
+        if should_put_base {
             c.put_compact_glyph_base(uber_key, base.clone());
         }
-    }
-    if let Some(c) = &device_cache {
-        c.put_compact_glyph_pipeline(uber_key, format, built.clone());
+        if primary.0 != wgpu::TextureFormat::Rgba8Snorm {
+            c.put_compact_glyph_pipeline(uber_key, primary.0, primary.1.clone());
+        }
+        for (fmt, pipe) in extra {
+            if *fmt != wgpu::TextureFormat::Rgba8Snorm {
+                c.put_compact_glyph_pipeline(uber_key, *fmt, pipe.clone());
+            }
+        }
     }
     cache::flush_pipeline_cache_async(device);
-    Some(built)
 }
 
 impl CompactGlyphGpu {

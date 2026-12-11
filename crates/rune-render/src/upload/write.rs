@@ -62,8 +62,11 @@ impl Renderer {
                     && (effective || (cg.plan.is_empty() && cg.wide_skipped.is_empty()))
             }
             #[cfg(not(target_arch = "wasm32"))]
-            draw::compact_glyph::CompactGlyphState::Building(_)
-            | draw::compact_glyph::CompactGlyphState::ActiveBuilding { .. } => !effective,
+            draw::compact_glyph::CompactGlyphState::Building(_) => !effective,
+            #[cfg(not(target_arch = "wasm32"))]
+            draw::compact_glyph::CompactGlyphState::ActiveBuilding { gpu, .. } => {
+                !effective && gpu.plan.is_empty() && gpu.wide_skipped.is_empty()
+            }
             draw::compact_glyph::CompactGlyphState::Inactive(_)
             | draw::compact_glyph::CompactGlyphState::Unsupported => true,
         }
