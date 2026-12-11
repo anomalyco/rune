@@ -2,7 +2,7 @@
 //! leaves (`truncated_custom`, `clamped_custom`), mirroring [`super::elision`] for Parley
 //! `TextLayout::Single`.
 
-use super::elision::{cut_bounds, is_blank_slice, spec_middle_options};
+use super::elision::{bounded, cut_bounds, is_blank_slice, spec_middle_options};
 use super::*;
 
 #[derive(Clone, Copy)]
@@ -206,7 +206,7 @@ pub(in crate::runtime) fn truncated_custom(
     let mut scratch = if spec.redacted {
         String::new()
     } else {
-        String::with_capacity(content.len() + primary.len().max(Elision::ASCII_ELLIPSIS.len()))
+        String::with_capacity(content.len().min(4096) + primary.len().max(Elision::ASCII_ELLIPSIS.len()))
     };
     let input = spec.as_text_input_for(content, scale, false);
     let fits = |l: &crate::text::CustomTextLayout| custom_first_line_width(l) <= max_w + 0.5;
@@ -302,9 +302,145 @@ pub(in crate::runtime) fn truncated_custom(
     })
 }
 
+fn custom_max_line_width(c: &crate::text::CustomTextLayout) -> f32 {
+    c.measured.lines.iter().map(|line| line_advance_px(line, c.scale)).fold(0.0f32, f32::max)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn custom_probe_sufficient(
+    c: &crate::text::CustomTextLayout,
+    content: &str,
+    prefix_end: usize,
+    lines: usize,
+    max_w: f32,
+    margin: f32,
+    end_mode: bool,
+    hit_hard_break: bool,
+    wrap_anywhere: bool,
+) -> bool {
+    let n = c.measured.lines.len();
+    if end_mode {
+        n >= lines.saturating_add(2)
+            || (hit_hard_break && n > lines)
+            || (n == lines + 1 && line_advance_px(&c.measured.lines[lines], c.scale) > max_w + margin)
+            || (n == lines && custom_last_line_width(c, lines) > max_w + margin)
+            || (n > 0
+                && n < lines
+                && custom_last_line_width(c, n) > max_w + margin
+                && bounded::is_unbreakable_tail(&content[..prefix_end], &content[prefix_end..], wrap_anywhere))
+    } else {
+        n > lines
+            || (n == lines && custom_last_line_width(c, lines) > max_w + margin)
+            || (n > 0
+                && n < lines
+                && custom_last_line_width(c, n) > max_w + margin
+                && bounded::is_unbreakable_tail(&content[..prefix_end], &content[prefix_end..], wrap_anywhere))
+    }
+}
+
+/// Bounded probe layout through the attached `TextMeasurer` for `max_lines > 0` wrapped text.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime) fn try_layout_custom_clamped_probe(
+    text: &TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    tw: crate::text::TextWidth,
+    pw: crate::text::PlainWrap,
+    align: parley::Alignment,
+    scale: f32,
+) -> Option<(Rc<crate::text::CustomTextLayout>, usize)> {
+    let lines = spec.max_lines as usize;
+    let base_input = spec.as_text_input_with(None, scale);
+    let measure_prefix = |end: usize| {
+        let slice = &content[..end];
+        let cut_input = crate::text::TextInput {
+            content: slice,
+            shape_key: if end >= content.len() { base_input.shape_key } else { None },
+            ..base_input
+        };
+        match text.try_layout_custom(&cut_input, tw, pw, align, spec.exact_lines, scale)? {
+            TextLayout::Custom(c) => Some(c),
+            _ => None,
+        }
+    };
+    if lines == 0 || content.is_empty() {
+        return Some((measure_prefix(content.len())?, content.len()));
+    }
+    let mt = spec_middle_options(spec);
+    let end_mode = spec.elide() == crate::el::Elide::End || mt.and_then(|m| m.tail_graphemes) == Some(0);
+    let mw = match tw {
+        crate::text::TextWidth::AtMost(w) => w.max(0.0) * scale,
+        crate::text::TextWidth::MinContent => 0.0,
+        crate::text::TextWidth::MaxContent => {
+            const MAX_CONTENT_THRESHOLD: usize = 4096;
+            if content.len() <= MAX_CONTENT_THRESHOLD {
+                return Some((measure_prefix(content.len())?, content.len()));
+            }
+            let mut budget = MAX_CONTENT_THRESHOLD;
+            let wide_cap = 16_384.0 * scale.max(1.0);
+            loop {
+                let raw_end = if end_mode {
+                    bounded::hard_break_prefix_end(content, lines, budget.min(content.len()))
+                        .unwrap_or_else(|| budget.min(content.len()))
+                } else {
+                    budget.min(content.len())
+                };
+                let end = bounded::ceil_grapheme_boundary(content, raw_end);
+                let c = measure_prefix(end)?;
+                if end >= content.len() || c.measured.lines.len() > lines || c.full_width > wide_cap {
+                    return Some((c, end));
+                }
+                budget = budget.max(end).saturating_mul(2);
+            }
+        }
+    };
+    let mut budget = bounded::initial_byte_budget(spec, scale, mw, lines);
+    if content.len() <= budget {
+        return Some((measure_prefix(content.len())?, content.len()));
+    }
+    let margin = bounded::overflow_margin(spec, scale);
+    loop {
+        let (raw_end, hit_hb) = match bounded::hard_break_prefix_end(content, lines, budget.min(content.len())) {
+            Some(hb) => (hb, true),
+            None => (budget.min(content.len()), false),
+        };
+        let end = bounded::ceil_grapheme_boundary(content, raw_end);
+        let c = measure_prefix(end)?;
+        if end >= content.len()
+            || custom_probe_sufficient(&c, content, end, lines, mw, margin, end_mode, hit_hb, spec.wrap_anywhere())
+        {
+            return Some((c, end));
+        }
+        budget = budget.max(end).saturating_mul(2);
+    }
+}
+
+fn finish_custom<C, M>(
+    lo: usize,
+    best: Option<CustomElisionBest>,
+    cut: &C,
+    make: &mut M,
+) -> CustomElideOutcome
+where
+    C: Fn(usize) -> Elision,
+    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
+{
+    match best {
+        Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
+        _ => {
+            let e = cut(lo);
+            match make(e) {
+                Some(l) => CustomElideOutcome::Elided(l, e),
+                None => CustomElideOutcome::Declined,
+            }
+        }
+    }
+}
+
 fn clamp_end_custom<M>(
     content: &str,
     full: &crate::text::CustomTextLayout,
+    probe_end: usize,
     lines: usize,
     max_w: f32,
     ell: EllipsisSpec,
@@ -313,15 +449,16 @@ fn clamp_end_custom<M>(
 where
     M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
 {
+    let limit = probe_end.min(content.len());
     let full_len = full.measured.lines.len();
     let Some(start_raw) =
         full.measured.lines.get(lines.min(full_len).max(1) - 1).map(|l| l.bytes.start)
     else {
         return CustomElideOutcome::Unelided;
     };
-    let end_raw = full.measured.lines.get(lines).map_or(content.len(), |l| l.bytes.end);
-    let start = content.floor_char_boundary(start_raw.min(content.len()));
-    let end = content.ceil_char_boundary(end_raw.min(content.len())).max(start);
+    let end_raw = full.measured.lines.get(lines).map_or(limit, |l| l.bytes.end);
+    let start = content.floor_char_boundary(start_raw.min(limit));
+    let end = content.ceil_char_boundary(end_raw.min(limit)).max(start);
     let bounds = cut_bounds(content, start, end, &[]);
     let blank = |g: usize| is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
     let cut = |mut k: usize| {
@@ -346,16 +483,241 @@ where
     else {
         return CustomElideOutcome::Declined;
     };
-    match best {
-        Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
-        _ => {
-            let e = cut(lo);
-            match make(e) {
-                Some(l) => CustomElideOutcome::Elided(l, e),
-                None => CustomElideOutcome::Declined,
+    finish_custom(lo, best, &cut, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_middle_tail_custom<M>(
+    spec: &TextSpec,
+    content: &str,
+    full: &crate::text::CustomTextLayout,
+    probe_end: usize,
+    scale: f32,
+    lines: usize,
+    max_w: f32,
+    ellipsis: &str,
+    ell: EllipsisSpec,
+    tail_g: usize,
+    make: &mut M,
+) -> CustomElideOutcome
+where
+    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
+{
+    let Some(tail_b) = bounded::find_tail_grapheme_offset(content, tail_g, spec, &[]) else {
+        return clamp_end_custom(content, full, probe_end, lines, max_w, ell, make);
+    };
+    let e0 = ell.elision(0, tail_b);
+    let Some(l0) = make(e0) else {
+        return CustomElideOutcome::Declined;
+    };
+    let fits = |l: &crate::text::CustomTextLayout| custom_all_lines_fit(l, lines, max_w);
+    if !fits(&l0) {
+        return clamp_end_custom(content, full, probe_end, lines, max_w, ell, make);
+    }
+    let mut budget = bounded::initial_byte_budget(spec, scale, max_w, lines);
+    let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
+    let head_end = if tail_b <= budget {
+        tail_b
+    } else {
+        loop {
+            let (raw_end, hit_hb) = match bounded::hard_break_prefix_end(&content[..tail_b], lines, budget.min(tail_b)) {
+                Some(hb) => (hb, true),
+                None => (budget.min(tail_b), false),
+            };
+            let end = bounded::ceil_grapheme_boundary(&content[..tail_b], raw_end);
+            if end >= tail_b {
+                break tail_b;
+            }
+            let trimmed_end = content[..end].trim_end().len();
+            let Some(l_win) = make(ell.elision(trimmed_end, tail_b)) else {
+                return CustomElideOutcome::Declined;
+            };
+            if !fits(&l_win)
+                && (l_win.measured.lines.len() >= lines.saturating_add(2)
+                    || (hit_hb && l_win.measured.lines.len() > lines)
+                    || custom_max_line_width(&l_win) > max_w + ell_margin)
+            {
+                break end;
+            }
+            budget = budget.max(end).saturating_mul(2);
+        }
+    };
+    let bounds = cut_bounds(content, 0, head_end, &[]);
+    let head_n = bounds.len() - 1;
+    let blank = |g: usize| is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
+    let cut = |mut head: usize| {
+        while head > 0 && blank(head - 1) { head -= 1; }
+        ell.elision(bounds[head], tail_b)
+    };
+    let hi_max = head_n.saturating_sub(1);
+    let Some((mut lo, mut best)) = search_custom_elision(0, hi_max, Some((0, l0, e0)), &cut, make, &fits) else {
+        return CustomElideOutcome::Declined;
+    };
+    if lines > 1
+        && best.as_ref().is_none_or(|(_, l, _)| l.measured.lines.len() < lines)
+        && let Some(ws) = (1..head_n).find(|&g| blank(g) && !blank(g - 1))
+    {
+        let k_h = ws + 2;
+        if k_h > lo && k_h <= hi_max {
+            let e = cut(k_h);
+            let Some(l) = make(e) else { return CustomElideOutcome::Declined };
+            if fits(&l) {
+                let Some(res) = search_custom_elision(k_h, hi_max, Some((k_h, l, e)), &cut, make, &fits) else {
+                    return CustomElideOutcome::Declined;
+                };
+                (lo, best) = res;
             }
         }
     }
+    finish_custom(lo, best, &cut, make)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clamp_head_or_middle_custom<M>(
+    spec: &TextSpec,
+    content: &str,
+    scale: f32,
+    lines: usize,
+    max_w: f32,
+    ellipsis: &str,
+    ell: EllipsisSpec,
+    make: &mut M,
+) -> CustomElideOutcome
+where
+    M: FnMut(Elision) -> Option<Rc<crate::text::CustomTextLayout>>,
+{
+    let fits = |l: &crate::text::CustomTextLayout| custom_all_lines_fit(l, lines, max_w);
+    let init = bounded::initial_byte_budget(spec, scale, max_w, lines);
+    let ell_margin = bounded::ellipsis_margin(spec, scale, ellipsis);
+    let is_head = spec.elide() == crate::el::Elide::Head;
+    let (mut head_budget, mut tail_budget) = (init, init);
+    let (head_bounds, tail_bounds, k_max) = loop {
+        let full_fallback = if is_head { tail_budget >= content.len() } else { head_budget.saturating_add(tail_budget) >= content.len() };
+        if full_fallback {
+            let b = cut_bounds(content, 0, content.len(), &[]);
+            let n = b.len() - 1;
+            break (b, Vec::new(), n);
+        }
+        if is_head {
+            let floor = content.len() - tail_budget;
+            let raw = bounded::hard_break_suffix_start(content, lines, floor).unwrap_or(floor);
+            let hit_hb = raw != floor;
+            let start = bounded::floor_grapheme_boundary(content, raw);
+            let b = cut_bounds(content, start, content.len(), &[]);
+            if start == 0 {
+                let n = b.len() - 1;
+                break (b, Vec::new(), n);
+            }
+            let n = b.len() - 1;
+            let mut t = 0usize;
+            while t < n && is_blank_slice(&content[b[t]..b[t + 1]]) { t += 1; }
+            let Some(l_win) = make(ell.elision(0, b[t])) else { return CustomElideOutcome::Declined };
+            if !fits(&l_win)
+                && (l_win.measured.lines.len() >= lines.saturating_add(2)
+                    || (hit_hb && l_win.measured.lines.len() > lines)
+                    || custom_max_line_width(&l_win) > max_w + ell_margin)
+            {
+                break (Vec::new(), b, n);
+            }
+            tail_budget = tail_budget.max(content.len() - start).saturating_mul(2);
+            if hit_hb {
+                let start2 = bounded::floor_grapheme_boundary(content, floor);
+                let b2 = cut_bounds(content, start2, content.len(), &[]);
+                if start2 == 0 {
+                    let n2 = b2.len() - 1;
+                    break (b2, Vec::new(), n2);
+                }
+                let n2 = b2.len() - 1;
+                let mut t2 = 0usize;
+                while t2 < n2 && is_blank_slice(&content[b2[t2]..b2[t2 + 1]]) { t2 += 1; }
+                let Some(l2) = make(ell.elision(0, b2[t2])) else { return CustomElideOutcome::Declined };
+                if !fits(&l2)
+                    && (l2.measured.lines.len() >= lines.saturating_add(2)
+                        || custom_max_line_width(&l2) > max_w + ell_margin)
+                {
+                    break (Vec::new(), b2, n2);
+                }
+                tail_budget = tail_budget.max(content.len() - start2).saturating_mul(2);
+            }
+        } else {
+            let head_end = bounded::ceil_grapheme_boundary(content, head_budget);
+            let tail_start = bounded::floor_grapheme_boundary(content, content.len().saturating_sub(tail_budget));
+            if head_end >= tail_start {
+                let b = cut_bounds(content, 0, content.len(), &[]);
+                let n = b.len() - 1;
+                break (b, Vec::new(), n);
+            }
+            let hb = cut_bounds(content, 0, head_end, &[]);
+            let tb = cut_bounds(content, tail_start, content.len(), &[]);
+            let (hn, tn) = (hb.len() - 1, tb.len() - 1);
+            let km = hn.min(tn).saturating_mul(2);
+            if km > 0 {
+                let (mut h, tk) = (km - km / 2, km / 2);
+                let mut t = tn - tk;
+                while h > 0 && is_blank_slice(&content[hb[h - 1]..hb[h]]) { h -= 1; }
+                while t < tn && is_blank_slice(&content[tb[t]..tb[t + 1]]) { t += 1; }
+                let Some(l_max) = make(ell.elision(hb[h], tb[t])) else { return CustomElideOutcome::Declined };
+                if !fits(&l_max)
+                    && (l_max.measured.lines.len() >= lines.saturating_add(2)
+                        || custom_max_line_width(&l_max) > 2.0 * max_w + ell_margin)
+                {
+                    break (hb, tb, km);
+                }
+            }
+            head_budget = head_budget.max(head_end).saturating_mul(2);
+            tail_budget = tail_budget.max(content.len() - tail_start).saturating_mul(2);
+        }
+    };
+    let split = !tail_bounds.is_empty();
+    let hb = head_bounds.as_slice();
+    let tb = if split { tail_bounds.as_slice() } else { head_bounds.as_slice() };
+    let hn = hb.len().saturating_sub(1);
+    let tn = tb.len().saturating_sub(1);
+    let h_blank = |g: usize| is_blank_slice(&content[hb[g]..hb[g + 1]]);
+    let t_blank = |g: usize| is_blank_slice(&content[tb[g]..tb[g + 1]]);
+    let cut = |k: usize| {
+        let (mut head, tail_keep) = if is_head { (0, k) } else { (k - k / 2, k / 2) };
+        let mut tail = tn - tail_keep;
+        while head > 0 && h_blank(head - 1) { head -= 1; }
+        while tail < tn && t_blank(tail) { tail += 1; }
+        let h_byte = if is_head { 0 } else { hb[head] };
+        ell.elision(h_byte, tb[tail])
+    };
+    let hi_max = k_max.saturating_sub(1);
+    let Some((mut lo, mut best)) = search_custom_elision(0, hi_max, None, &cut, make, &fits) else {
+        return CustomElideOutcome::Declined;
+    };
+    if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.measured.lines.len() < lines) {
+        let mut probes = [0usize; 2];
+        let mut probe_len = 0usize;
+        if !is_head && let Some(ws) = (1..hn).find(|&g| h_blank(g) && !h_blank(g - 1)) {
+            let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
+            if k_h > lo && k_h <= hi_max {
+                probes[probe_len] = k_h;
+                probe_len += 1;
+            }
+        }
+        if let Some(ws) = (0..tn.saturating_sub(1)).rev().find(|&g| t_blank(g) && !t_blank(g + 1)) {
+            let tail_need = (tn - ws) + 1;
+            let k_t = if is_head { tail_need } else { tail_need.saturating_mul(2) };
+            if k_t > lo && k_t <= hi_max {
+                probes[probe_len] = k_t;
+                probe_len += 1;
+            }
+        }
+        for &k_c in &probes[..probe_len] {
+            if k_c <= lo { continue; }
+            let e = cut(k_c);
+            let Some(l) = make(e) else { return CustomElideOutcome::Declined };
+            if fits(&l) {
+                let Some(res) = search_custom_elision(k_c, hi_max, Some((k_c, l, e)), &cut, make, &fits) else {
+                    return CustomElideOutcome::Declined;
+                };
+                (lo, best) = res;
+            }
+        }
+    }
+    finish_custom(lo, best, &cut, make)
 }
 
 /// Custom-measurer counterpart of [`super::elision::clamped`]: wraps `content` at logical width
@@ -368,6 +730,19 @@ pub(in crate::runtime) fn clamped_custom(
     w: f32,
     scale: f32,
     full: &crate::text::CustomTextLayout,
+) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
+    clamped_custom_with_limit(text, spec, content, w, scale, full, content.len())
+}
+
+/// Like [`clamped_custom`], when `full` was measured from a bounded prefix `content[..probe_end]`.
+pub(in crate::runtime) fn clamped_custom_with_limit(
+    text: &TextSystem,
+    spec: &TextSpec,
+    content: &str,
+    w: f32,
+    scale: f32,
+    full: &crate::text::CustomTextLayout,
+    probe_end: usize,
 ) -> Option<(Rc<crate::text::CustomTextLayout>, Elision)> {
     let lines = spec.max_lines as usize;
     let max_w = w.max(0.0) * full.scale;
@@ -394,7 +769,7 @@ pub(in crate::runtime) fn clamped_custom(
     let mut scratch = if spec.redacted {
         String::new()
     } else {
-        String::with_capacity(content.len() + primary.len().max(Elision::ASCII_ELLIPSIS.len()))
+        String::with_capacity(probe_end.min(4096) + primary.len().max(Elision::ASCII_ELLIPSIS.len()))
     };
     let input = spec.as_text_input_for(content, scale, false);
     try_ellipsis_fallbacks(primary, |ellipsis, ell| {
@@ -402,161 +777,11 @@ pub(in crate::runtime) fn clamped_custom(
             layout_cut_custom(text, spec, &input, &mut scratch, e, ellipsis, tw, pw, align, scale)
         };
         if end_mode {
-            clamp_end_custom(content, full, lines, max_w, ell, &mut make)
+            clamp_end_custom(content, full, probe_end, lines, max_w, ell, &mut make)
         } else if let Some(tail_g) = tail_graphemes {
-            let bounds = cut_bounds(content, 0, content.len(), &[]);
-            let n = bounds.len() - 1;
-            if tail_g >= n {
-                clamp_end_custom(content, full, lines, max_w, ell, &mut make)
-            } else {
-                let tail_idx = n - tail_g;
-                let tail_b = bounds[tail_idx];
-                let e0 = ell.elision(0, tail_b);
-                let Some(l0) = make(e0) else {
-                    return CustomElideOutcome::Declined;
-                };
-                let fits = |l: &crate::text::CustomTextLayout| custom_all_lines_fit(l, lines, max_w);
-                if !fits(&l0) {
-                    clamp_end_custom(content, full, lines, max_w, ell, &mut make)
-                } else {
-                    let blank = |g: usize| is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
-                    let cut = |mut head: usize| {
-                        while head > 0 && blank(head - 1) {
-                            head -= 1;
-                        }
-                        ell.elision(bounds[head], tail_b)
-                    };
-                    let hi_max = tail_idx - 1;
-                    let Some((mut lo, mut best)) = search_custom_elision(
-                        0,
-                        hi_max,
-                        Some((0, l0, e0)),
-                        &cut,
-                        &mut make,
-                        &fits,
-                    ) else {
-                        return CustomElideOutcome::Declined;
-                    };
-                    if lines > 1
-                        && best.as_ref().is_none_or(|(_, l, _)| l.measured.lines.len() < lines)
-                        && let Some(ws) = (1..tail_idx).find(|&g| blank(g) && !blank(g - 1))
-                    {
-                        let k_h = ws + 2;
-                        if k_h > lo && k_h <= hi_max {
-                            let e = cut(k_h);
-                            let Some(l) = make(e) else {
-                                return CustomElideOutcome::Declined;
-                            };
-                            if fits(&l) {
-                                let Some(res) = search_custom_elision(
-                                    k_h,
-                                    hi_max,
-                                    Some((k_h, l, e)),
-                                    &cut,
-                                    &mut make,
-                                    &fits,
-                                ) else {
-                                    return CustomElideOutcome::Declined;
-                                };
-                                (lo, best) = res;
-                            }
-                        }
-                    }
-                    match best {
-                        Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
-                        _ => {
-                            let e = cut(lo);
-                            match make(e) {
-                                Some(l) => CustomElideOutcome::Elided(l, e),
-                                None => CustomElideOutcome::Declined,
-                            }
-                        }
-                    }
-                }
-            }
+            clamp_middle_tail_custom(spec, content, full, probe_end, scale, lines, max_w, ellipsis, ell, tail_g, &mut make)
         } else {
-            let bounds = cut_bounds(content, 0, content.len(), &[]);
-            let n = bounds.len() - 1;
-            let blank = |g: usize| is_blank_slice(&content[bounds[g]..bounds[g + 1]]);
-            let cut = |k: usize| {
-                let (mut head, tail_keep) = match spec.elide() {
-                    crate::el::Elide::Middle => (k - k / 2, k / 2),
-                    crate::el::Elide::Head => (0, k),
-                    crate::el::Elide::End => unreachable!(),
-                };
-                let mut tail = n - tail_keep;
-                while head > 0 && blank(head - 1) {
-                    head -= 1;
-                }
-                while tail < n && blank(tail) {
-                    tail += 1;
-                }
-                ell.elision(bounds[head], bounds[tail])
-            };
-            let fits = |l: &crate::text::CustomTextLayout| custom_all_lines_fit(l, lines, max_w);
-            let hi_max = n.saturating_sub(1);
-            let Some((mut lo, mut best)) =
-                search_custom_elision(0, hi_max, None, &cut, &mut make, &fits)
-            else {
-                return CustomElideOutcome::Declined;
-            };
-            if lines > 1 && best.as_ref().is_none_or(|(_, l, _)| l.measured.lines.len() < lines) {
-                let mut probes = [0usize; 2];
-                let mut probe_len = 0usize;
-                if spec.elide() == crate::el::Elide::Middle
-                    && let Some(ws) = (1..n).find(|&g| blank(g) && !blank(g - 1))
-                {
-                    let k_h = (ws + 2).saturating_mul(2).saturating_sub(1);
-                    if k_h > lo && k_h <= hi_max {
-                        probes[probe_len] = k_h;
-                        probe_len += 1;
-                    }
-                }
-                if let Some(ws) = (0..n.saturating_sub(1)).rev().find(|&g| blank(g) && !blank(g + 1)) {
-                    let tail_need = (n - ws) + 1;
-                    let k_t = if spec.elide() == crate::el::Elide::Middle {
-                        tail_need.saturating_mul(2)
-                    } else {
-                        tail_need
-                    };
-                    if k_t > lo && k_t <= hi_max {
-                        probes[probe_len] = k_t;
-                        probe_len += 1;
-                    }
-                }
-                for &k_c in &probes[..probe_len] {
-                    if k_c <= lo {
-                        continue;
-                    }
-                    let e = cut(k_c);
-                    let Some(l) = make(e) else {
-                        return CustomElideOutcome::Declined;
-                    };
-                    if fits(&l) {
-                        let Some(res) = search_custom_elision(
-                            k_c,
-                            hi_max,
-                            Some((k_c, l, e)),
-                            &cut,
-                            &mut make,
-                            &fits,
-                        ) else {
-                            return CustomElideOutcome::Declined;
-                        };
-                        (lo, best) = res;
-                    }
-                }
-            }
-            match best {
-                Some((k, l, e)) if k == lo => CustomElideOutcome::Elided(l, e),
-                _ => {
-                    let e = cut(lo);
-                    match make(e) {
-                        Some(l) => CustomElideOutcome::Elided(l, e),
-                        None => CustomElideOutcome::Declined,
-                    }
-                }
-            }
+            clamp_head_or_middle_custom(spec, content, scale, lines, max_w, ellipsis, ell, &mut make)
         }
     })
 }

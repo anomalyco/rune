@@ -409,32 +409,66 @@ fn lay_out_text_inner(text: &mut TextSystem, n: &mut Node, tables: &types::NodeT
         return;
     }
     let is_input = n.input.is_some();
+    let clamped_wrap = !is_input && spec.max_lines > 0 && spec.wrap && !spec.truncate && !spec.truncate_fade;
     if !is_input && !live && spec.wrap && !spec.truncate && !spec.truncate_fade && spec.cold.text_columns.is_active() {
         let cols = spec.cold.text_columns;
         let break_w = Some(if w == 0.0 { 0.0 } else { w * scale + super::text_layout::FIT_SLACK * cols.count() as f32 });
         let col_w_px = crate::text::ColumnLayout::column_width_for(break_w, cols, scale);
-        let mut layout = text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec));
-        let mut elided = None;
         let col_w_unslacked = crate::text::ColumnLayout::column_width_for(Some(w * scale), cols, scale).unwrap_or(0.0);
-        if let Some((cut, e)) = clamped(text, spec, spec.content_str(), scale, col_w_unslacked, &layout) {
-            (layout, elided) = (cut, Some(e));
-        }
+        let (layout, elided) = if spec.max_lines > 0 {
+            super::text_layout::layout_clamped_final(
+                text,
+                spec,
+                spec.content_str(),
+                scale,
+                col_w_unslacked,
+                col_w_px,
+                line_alignment(spec),
+                false,
+            )
+        } else {
+            (text.layout_for_spec(&spec.as_text_input(scale, false), scale, col_w_px, line_alignment(spec)), None)
+        };
         let col_h = (cols.column_policy() == crate::text::ColumnPolicy::Sequential && n.local.h > 0.0)
             .then(|| { let ins = tables.node_inset(n); (n.local.h - ins[1] - ins[3]).max(0.0) * scale });
         let col_layout = std::rc::Rc::new(crate::text::ColumnLayout::build(layout, cols, scale, Some(w * scale), col_h));
         return finish_text_layout(n, Some(TextLayout::Columns(col_layout)), elided, text.text_epoch());
     }
     if !live && text.has_measurer() && spec.spans.is_empty() && !n.has_unmasked_secret() {
-        let input = spec.as_text_input_with(n.input.as_deref(), scale);
         let tw = if spec.wrap { crate::text::TextWidth::AtMost(w.max(0.0)) } else { crate::text::TextWidth::MaxContent };
         let pw = super::text_layout::plain_wrap(spec);
-        if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
-            let content = spec.display_str(n.input.as_deref());
-            let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
-            return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+        if clamped_wrap {
+            let content = spec.content_str();
+            if let Some((custom, probe_end)) = super::text_layout::try_layout_custom_clamped_probe(text, spec, content, tw, pw, line_alignment(spec), scale) {
+                let (custom, elided) = match super::text_layout::clamped_custom_with_limit(text, spec, content, w, scale, &custom, probe_end) {
+                    Some((cut, e)) => (cut, Some(e)),
+                    None => (custom, None),
+                };
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
+        } else {
+            let input = spec.as_text_input_with(n.input.as_deref(), scale);
+            if let Some(TextLayout::Custom(custom)) = text.try_layout_custom(&input, tw, pw, line_alignment(spec), spec.exact_lines, scale) {
+                let content = spec.display_str(n.input.as_deref());
+                let (custom, elided) = elide_custom_layout(text, spec, content, w, scale, custom);
+                return finish_text_layout(n, Some(TextLayout::Custom(custom)), elided, text.text_epoch());
+            }
         }
     }
     let wrap = spec.wrap.then_some(w * scale + super::text_layout::FIT_SLACK);
+    if clamped_wrap {
+        let (layout, elided) = super::text_layout::layout_clamped_final(
+            text,
+            spec,
+            spec.content_str(),
+            scale,
+            w * scale,
+            wrap,
+            line_alignment(spec),
+            live,
+        );
+        return finish_text_layout(n, Some(TextLayout::Single(layout)), elided, text.text_epoch());
+    }
     // A by-paragraph field keeps what its last layout (still on it) shares with this one.
     let mut layout = if live {
         text.layout_live_spec(&spec.as_text_input(scale, false), scale, wrap, line_alignment(spec))
