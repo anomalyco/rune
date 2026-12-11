@@ -385,3 +385,40 @@ fn a_full_queue_refuses_more() {
     }
     assert!(m.full());
 }
+
+#[test]
+fn reset_returns_live_worker_and_fifo_jobs_and_fences_prior_attempts() {
+    let mut m = Machine::<u32>::default();
+    assert_eq!(m.reset(), (None, Vec::new()));
+
+    let _ = m.step(Event::Enqueue { job: 1, now: 0.0 });
+    let _ = m.step(Event::Enqueue { job: 2, now: 0.0 });
+    let _ = m.step(Event::Enqueue { job: 3, now: 0.0 });
+    let State::Starting { worker: old_worker, .. } = *m.state() else { panic!() };
+    let _ = m.step(Event::Ready { worker: old_worker, now: 1.0 });
+    let State::Busy { worker, attempt: old_attempt, .. } = *m.state() else { panic!() };
+    assert_eq!(worker, old_worker);
+
+    let (killed, jobs) = m.reset();
+    assert_eq!(killed, Some(old_worker));
+    assert_eq!(jobs, [1, 2, 3]);
+    assert_eq!(*m.state(), State::Idle);
+    assert!(m.queue().is_empty());
+
+    // Outstanding messages/timers from before reset are ignored.
+    for stale in [
+        Event::Answer { attempt: old_attempt, bytes: Some(Vec::new()), now: 2.0 },
+        Event::Due { attempt: old_attempt, now: 1e9 },
+        Event::Due { attempt: old_worker, now: 1e9 },
+        Event::Crashed { worker: old_worker, now: 2.0 },
+        Event::InitFailed { worker: old_worker, now: 2.0 },
+    ] {
+        assert!(m.step(stale).is_empty());
+        assert_eq!(*m.state(), State::Idle);
+    }
+
+    // Subsequent spawn gets a strictly newer Attempt (seq never rewinds).
+    let _ = m.step(Event::Enqueue { job: 4, now: 3.0 });
+    let State::Starting { worker: new_worker, .. } = *m.state() else { panic!() };
+    assert!(new_worker > old_attempt);
+}

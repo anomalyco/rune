@@ -102,6 +102,24 @@ impl<J: Clone> Machine<J> {
         self.queue.len() >= MAX_QUEUED
     }
 
+    /// Resets the worker machine back to `Idle` without rewinding `seq` (so outstanding timers
+    /// and worker messages from before the reset remain stale). Returns any live worker attempt
+    /// to terminate and all in-flight/queued jobs in FIFO order.
+    pub(super) fn reset(&mut self) -> (Option<Attempt>, Vec<J>) {
+        let mut jobs = Vec::new();
+        let worker = match std::mem::replace(&mut self.state, State::Idle) {
+            State::Starting { worker, .. } | State::Ready { worker } => Some(worker),
+            State::Busy { worker, job, .. } => {
+                jobs.push(job);
+                Some(worker)
+            }
+            State::Idle | State::Backoff { .. } => None,
+        };
+        jobs.extend(self.queue.drain(..));
+        self.failures = 0;
+        (worker, jobs)
+    }
+
     pub(super) fn step(&mut self, event: Event<J>) -> Effects<Effect<J>> {
         let mut fx = Effects::none();
         match (std::mem::replace(&mut self.state, State::Idle), event) {

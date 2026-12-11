@@ -180,6 +180,7 @@ pub(crate) enum MathStatus {
 static CACHE: OnceLock<Mutex<MathCache>> = OnceLock::new();
 static CLIENTS: Mutex<Vec<std::sync::Weak<ClientState>>> = Mutex::new(Vec::new());
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+static BASE_URL_EPOCH: AtomicU64 = AtomicU64::new(0);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 fn cache() -> &'static Mutex<MathCache> {
@@ -314,15 +315,26 @@ pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     out
 }
 
-/// The display-math version of the row [`collect`] built under `key`, for the host memo's key: it
-/// moves only when a source that row drew while it was still rendering finishes. A bitmap leaving
-/// the cache never moves it.
-pub fn version(key: &str) -> u64 {
+#[inline]
+fn combine_version(row_ver: u64, base_url_epoch: u64) -> u64 {
+    if base_url_epoch == 0 { row_ver } else { row_ver.wrapping_add(base_url_epoch.rotate_left(32)) }
+}
+
+fn version_with_epoch(key: &str, base_url_epoch: u64) -> u64 {
     let runtime_id = rune::current_runtime_id();
-    rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
+    let row_ver = rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
         let Some(c) = CACHE.get() else { return false };
         c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
-    })
+    });
+    combine_version(row_ver, base_url_epoch)
+}
+
+/// The display-math version of the row [`collect`] built under `key`, for the host memo's key: it
+/// moves only when a source that row drew while it was still rendering finishes (or when
+/// [`set_web_math_base_url`] resets a previously loaded/failed browser math asset bundle). A
+/// bitmap leaving the cache never moves it.
+pub fn version(key: &str) -> u64 {
+    version_with_epoch(key, BASE_URL_EPOCH.load(Ordering::Acquire))
 }
 
 fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
@@ -383,12 +395,16 @@ pub fn set_web_math_base_url(base_url: impl AsRef<str>) {
 
 fn set_web_math_base_url_inner(base_url: &str) {
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    if web_worker::set_base_url(base_url) {
-        raster::clear_font_store();
-        let cleared_failed =
-            CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| guard.clear_failed())).unwrap_or(false);
-        if cleared_failed {
-            notify_clients();
+    {
+        let outcome = web_worker::set_base_url(base_url);
+        if outcome.changed {
+            raster::clear_font_store();
+            let cleared_failed =
+                CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| guard.clear_failed())).unwrap_or(false);
+            if outcome.had_prior_state || cleared_failed {
+                BASE_URL_EPOCH.fetch_add(1, Ordering::Release);
+                notify_clients();
+            }
         }
     }
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]

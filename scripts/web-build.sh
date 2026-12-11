@@ -234,6 +234,118 @@ sys.stdout.write(next(iter(dirs)))
     fi
 }
 
+# `rune-kit-core`'s optional `math` feature omits its deflated RaTeX wasm module and KaTeX font
+# pack from `app_bg.wasm` on browser `wasm32` and fetches them lazily from `math/` beside the
+# page. Locate them via the build's dep-info (`src/math/web_worker.rs` is compiled iff `math` is
+# enabled for `wasm32-unknown-unknown`) or via `cargo metadata` for git/registry dependencies.
+copy_math_assets() {
+    local dep=$1 dest=$2 dir= has_dep=0 need_meta=1 full_meta= asset=
+    local assets=(ratex-math.wasm.deflate katex-fonts.pack.deflate)
+    if [[ -f $dep ]]; then
+        has_dep=1
+        dir=$(awk '
+            {
+                gsub(/\r$/, "")
+                gsub(/\\ /, "\034")
+                gsub(/\\/, "/")
+                n = split($0, a, /[ \t]+/)
+                for (i = 1; i <= n; i++) {
+                    gsub(/\034/, " ", a[i])
+                    sub(/:$/, "", a[i])
+                    if (a[i] ~ /(^|\/)assets\/math\/ratex-math\.wasm\.deflate$/) {
+                        sub(/\/ratex-math\.wasm\.deflate$/, "", a[i])
+                        print a[i]
+                        exit
+                    }
+                    if (a[i] ~ /(^|\/)src\/math\/web_worker\.rs$/) {
+                        if (a[i] == "src/math/web_worker.rs") {
+                            print "assets/math"
+                        } else {
+                            sub(/\/src\/math\/web_worker\.rs$/, "/assets/math", a[i])
+                            print a[i]
+                        }
+                        exit
+                    }
+                }
+            }
+        ' "$dep") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -z $dir && $has_dep == 1 && -f "${root:-}/Cargo.lock" ]]; then
+        need_meta=$(python3 -c '
+import sys, tomllib
+pkgs = tomllib.load(open(sys.argv[1], "rb")).get("package", [])
+print("1" if any(p.get("name") == "rune-kit-core" and p.get("source") for p in pkgs) else "0")
+' "$root/Cargo.lock") || return 1
+        need_meta=${need_meta%$'\r'}
+    fi
+    if [[ -z $dir && $need_meta == 1 ]]; then
+        if ! full_meta=$("$cargo" metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown 2>/dev/null); then
+            if ! full_meta=$("$cargo" metadata --format-version 1 --filter-platform wasm32-unknown-unknown); then
+                echo "failed to locate Rune math assets: cargo metadata failed" >&2
+                return 1
+            fi
+        fi
+        dir=$(python3 -c '
+import json, sys
+m = json.load(sys.stdin)
+pkg_name, kind, has_dep = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+pkgs = {p["id"]: p for p in m["packages"]}
+members = set(m.get("workspace_members", []))
+root = next((p["id"] for p in m["packages"] if p["id"] in members and p["name"] == pkg_name), None)
+if root is None:
+    root = next((p["id"] for p in m["packages"] if p["name"] == pkg_name), None)
+if root is None:
+    sys.exit(f"failed to locate Rune math assets: package {pkg_name!r} not in cargo metadata")
+resolve = m.get("resolve") or {}
+nodes = {n["id"]: n for n in resolve.get("nodes", [])}
+if root not in nodes:
+    sys.exit(f"failed to locate Rune math assets: package {pkg_name!r} missing from resolve graph")
+seen, todo, kits = {root}, [root], []
+while todo:
+    cur = todo.pop()
+    node = nodes.get(cur)
+    if node is None:
+        continue
+    if pkgs[cur]["name"] == "rune-kit-core":
+        kits.append((pkgs[cur], node))
+    allow_dev = cur == root and kind == "example"
+    for dep in node.get("deps", []):
+        kinds = dep.get("dep_kinds") or [{"kind": None}]
+        if not any(dk.get("kind") is None or (allow_dev and dk.get("kind") == "dev") for dk in kinds):
+            continue
+        pid = dep["pkg"]
+        if pid not in seen and pid in pkgs:
+            seen.add(pid)
+            todo.append(pid)
+with_math = [p for p, n in kits if "math" in n.get("features", []) and not (has_dep and p.get("source") is None)]
+if not with_math:
+    sys.exit(0)
+dirs = set()
+for p in with_math:
+    parts = p["manifest_path"].replace("\\", "/").rsplit("/", 1)
+    dirs.add((parts[0] + "/assets/math") if len(parts) == 2 else "assets/math")
+if len(dirs) != 1:
+    sys.exit("failed to locate Rune math assets: multiple rune-kit-core packages with math found")
+sys.stdout.write(next(iter(dirs)))
+' "$package" "$kind" "$has_dep" <<< "$full_meta") || return 1
+        dir=${dir%$'\r'}
+    fi
+    if [[ -n $dir ]]; then
+        if [[ $dir != /* && $dir != [A-Za-z]:/* && -n ${root:-} && -d "$root/$dir" ]]; then
+            dir="$root/$dir"
+        fi
+        mkdir -p "$dest/math"
+        for asset in "${assets[@]}"; do
+            if [[ ! -f "$dir/$asset" ]]; then
+                echo "missing Rune math asset: $dir/$asset" >&2
+                return 1
+            fi
+            cp "$dir/$asset" "$dest/math/"
+        done
+    fi
+}
+
 build_once() {
     local start=$SECONDS
     "$cargo" build -p "$package" --target wasm32-unknown-unknown "${build[@]}" ${features[@]+"${features[@]}"} "${args[@]}" || return 1
@@ -259,6 +371,7 @@ build_once() {
         mv "$next/app_bg.opt.wasm" "$next/app_bg.wasm"
     fi
     copy_inter_faces "${artifact%.wasm}.d" "$next" || return 1
+    copy_math_assets "${artifact%.wasm}.d" "$next" || return 1
     local entry
     for entry in "$next"/*; do
         if [[ -d $entry ]]; then

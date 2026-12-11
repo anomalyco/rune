@@ -19,6 +19,9 @@ fn default_state_is_unloaded_with_math_base_url_and_zero_loaded_bytes() {
     assert_eq!(m.asset_url(MathAsset::Fonts), "math/katex-fonts.pack.deflate");
     assert_eq!(*m.state(MathAsset::Wasm), AssetState::Unloaded);
     assert_eq!(*m.state(MathAsset::Fonts), AssetState::Unloaded);
+    assert_eq!(MathAsset::Wasm.index(), 0);
+    assert_eq!(MathAsset::Fonts.index(), 1);
+    assert!(m.is_unloaded());
     assert_eq!(m.status(), BundleStatus::Pending);
     assert!(!m.is_failed());
     assert!(m.wasm_bytes().is_none());
@@ -173,7 +176,62 @@ fn decode_failed_transitions_ready_bundle_to_failed_and_releases_sibling_bytes()
         assert_eq!(m.status(), BundleStatus::Failed);
         assert_eq!(m.loaded_bytes(), 0);
         assert_eq!(m.step(AssetEvent::DecodeFailed { asset: corrupt }), Effects::none());
+        assert!(!m.is_unloaded());
     }
+}
+
+#[test]
+fn worker_init_failed_feeds_wasm_decode_failed_and_recovers_on_base_url_change() {
+    use super::super::worker_machine::{Effect as WorkerEffect, Event as WorkerEvent, Machine as WorkerMachine};
+
+    let mut assets = AssetMachine::default();
+    let mut worker = WorkerMachine::<u32>::default();
+
+    let fx: Vec<_> = assets.step(AssetEvent::EnsureLoaded).into_iter().collect();
+    let (_, wasm_att, _) = expect_fetch(&fx[0]);
+    let (_, fonts_att, _) = expect_fetch(&fx[1]);
+    assert_eq!(
+        assets.step(AssetEvent::Fetched {
+            asset: MathAsset::Wasm,
+            attempt: wasm_att,
+            bytes: Some(Arc::from([1u8; 8])),
+        }),
+        Effects::none()
+    );
+    assert_eq!(
+        assets.step(AssetEvent::Fetched {
+            asset: MathAsset::Fonts,
+            attempt: fonts_att,
+            bytes: Some(Arc::from([2u8; 8])),
+        }),
+        Effects::one(AssetEffect::AssetsReady)
+    );
+    assert!(!assets.is_unloaded());
+
+    // Enqueue a job; worker starts and reports InitFailed (corrupt wasm rejected by instantiate).
+    let spawn_fx: Vec<_> = worker.step(WorkerEvent::Enqueue { job: 1, now: 0.0 }).into_iter().collect();
+    let WorkerEffect::Spawn { worker: w_id } = spawn_fx[0] else { panic!() };
+    let init_fx: Vec<_> = worker.step(WorkerEvent::InitFailed { worker: w_id, now: 5.0 }).into_iter().collect();
+    assert!(init_fx.iter().any(|e| matches!(e, WorkerEffect::Kill { worker: id } if *id == w_id)));
+
+    // Driver maps active InitFailed -> AssetEvent::DecodeFailed { asset: MathAsset::Wasm }.
+    assert_eq!(
+        assets.step(AssetEvent::DecodeFailed { asset: MathAsset::Wasm }),
+        Effects::one(AssetEffect::AssetsFailed)
+    );
+    assert!(assets.is_failed());
+    assert_eq!(assets.loaded_bytes(), 0);
+    // Subsequent EnsureLoaded stays failed (no repeated re-inflation / worker respawn loop).
+    assert_eq!(assets.step(AssetEvent::EnsureLoaded), Effects::none());
+
+    // Reconfiguring the base URL resets both machines cleanly for retry.
+    assert_eq!(worker.reset(), (None, Vec::new()));
+    assert_eq!(assets.step(AssetEvent::SetBaseUrl("/fixed/math".into())), Effects::none());
+    assert!(assets.is_unloaded());
+    assert!(!assets.is_failed());
+    let retry_fx: Vec<_> = assets.step(AssetEvent::EnsureLoaded).into_iter().collect();
+    assert_eq!(retry_fx.len(), 2);
+    assert_eq!(expect_fetch(&retry_fx[0]).2, "/fixed/math/ratex-math.wasm.deflate");
 }
 
 #[test]

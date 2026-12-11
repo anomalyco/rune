@@ -36,6 +36,13 @@ impl MathAsset {
             Self::Fonts => FONTS_ASSET_FILE,
         }
     }
+
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::Wasm => 0,
+            Self::Fonts => 1,
+        }
+    }
 }
 
 /// Explicit per-asset lazy-fetch state (`Unloaded | Loading | Ready | Failed`).
@@ -144,6 +151,10 @@ impl AssetMachine {
             (AssetState::Failed, _) | (_, AssetState::Failed) => BundleStatus::Failed,
             _ => BundleStatus::Pending,
         }
+    }
+
+    pub(super) fn is_unloaded(&self) -> bool {
+        matches!(self.wasm, AssetState::Unloaded) && matches!(self.fonts, AssetState::Unloaded)
     }
 
     pub(super) fn is_failed(&self) -> bool {

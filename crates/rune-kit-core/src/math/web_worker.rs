@@ -7,7 +7,7 @@
 //!   `"math/"`, configurable via [`super::set_web_math_base_url`]) via [`super::web_assets`].
 //! - Uses the browser's own `WebAssembly.instantiate` inside a dedicated `Worker` created from an
 //!   inline `Blob` URL once both assets are ready, falling back cleanly to plain-text math
-//!   rendering if offline, 404, timed out, or corrupt.
+//!   rendering if offline, 404, timed out, oversized, or corrupt.
 //! - Hard host limits: 16 KiB input cap, 250 ms `setTimeout` watchdog that calls
 //!   `worker.terminate()` on hangs or stalls, a 5 s deadline for the worker to come up,
 //!   `onerror` recovery with restarts that back off when crashes repeat, and full host `RM01`
@@ -27,7 +27,8 @@ use rune::machine::Attempt;
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    AbortController, Blob, BlobPropertyBag, ErrorEvent, Headers, MessageEvent, RequestInit, Response, Url, Worker,
+    AbortController, Blob, BlobPropertyBag, ErrorEvent, Headers, MessageEvent, ReadableStreamDefaultReader,
+    RequestInit, Response, Url, Worker,
 };
 
 use super::cache::MATH_GAUGE;
@@ -95,9 +96,12 @@ struct Live {
     _on_err: Closure<dyn FnMut(ErrorEvent)>,
 }
 
+type ActiveFetch = (Attempt, Rc<RefCell<Option<FetchGuard>>>);
+
 struct WebSandbox {
     assets: AssetMachine,
     awaiting_assets: VecDeque<Job>,
+    in_flight: [Option<ActiveFetch>; 2],
     assets_lease: procwatch::Lease,
     machine: Machine<Job>,
     live: Option<Live>,
@@ -108,10 +112,28 @@ impl Default for WebSandbox {
         Self {
             assets: AssetMachine::default(),
             awaiting_assets: VecDeque::new(),
+            in_flight: [None, None],
             assets_lease: procwatch::Lease::empty(&MATH_GAUGE),
             machine: Machine::default(),
             live: None,
         }
+    }
+}
+
+impl WebSandbox {
+    fn take_in_flight(&mut self, asset: MathAsset, attempt: Attempt) -> Option<Rc<RefCell<Option<FetchGuard>>>> {
+        let slot = &mut self.in_flight[asset.index()];
+        if slot.as_ref().is_some_and(|(a, _)| *a == attempt) { slot.take().map(|(_, guard)| guard) } else { None }
+    }
+
+    fn take_all_in_flight(&mut self) -> Vec<Rc<RefCell<Option<FetchGuard>>>> {
+        let mut out = Vec::new();
+        for slot in &mut self.in_flight {
+            if let Some((_, guard)) = slot.take() {
+                out.push(guard);
+            }
+        }
+        out
     }
 }
 
@@ -152,6 +174,10 @@ fn settle_promise(promise: &js_sys::Promise, on_ok: impl FnOnce(JsValue) + 'stat
     *slot.borrow_mut() = Some((resolve, reject));
 }
 
+fn ignore_promise(promise: &js_sys::Promise) {
+    settle_promise(promise, |_| {}, || {});
+}
+
 fn is_html_content_type(headers: &Headers) -> bool {
     let Ok(Some(raw)) = headers.get("content-type") else {
         return false;
@@ -160,11 +186,11 @@ fn is_html_content_type(headers: &Headers) -> bool {
     mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
 }
 
-fn exceeds_declared_content_length(headers: &Headers, cap: usize) -> bool {
+fn declared_content_length(headers: &Headers) -> Option<u64> {
     let Ok(Some(raw)) = headers.get("content-length") else {
-        return false;
+        return None;
     };
-    raw.split(',').filter_map(|part| part.trim().parse::<u64>().ok()).any(|len| len > cap as u64)
+    raw.split(',').filter_map(|part| part.trim().parse::<u64>().ok()).max()
 }
 
 struct FetchGuard {
@@ -175,25 +201,29 @@ struct FetchGuard {
 
 impl FetchGuard {
     fn arm(
+        win: &web_sys::Window,
         controller: Option<AbortController>,
         cell: Rc<RefCell<WebSandbox>>,
         asset: MathAsset,
         attempt: Attempt,
-    ) -> Self {
-        let Some(win) = web_sys::window() else {
-            return Self { controller, timeout_handle: None, _timeout_cb: None };
-        };
+    ) -> Option<Self> {
         let abort_ctrl = controller.clone();
         let cb = Closure::<dyn FnMut()>::new(move || {
             if let Some(ctrl) = abort_ctrl.as_ref() {
                 ctrl.abort();
             }
+            let tracked = cell.borrow_mut().take_in_flight(asset, attempt);
+            if let Some(g) = tracked {
+                drop(g.borrow_mut().take());
+            }
             drive_assets(&cell, AssetEvent::Fetched { asset, attempt, bytes: None });
         });
-        let handle = win
+        let Ok(handle) = win
             .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), ASSET_FETCH_TIMEOUT_MS)
-            .ok();
-        Self { controller, timeout_handle: handle, _timeout_cb: Some(cb) }
+        else {
+            return None;
+        };
+        Some(Self { controller, timeout_handle: Some(handle), _timeout_cb: Some(cb) })
     }
 
     fn cancel(&mut self) {
@@ -225,11 +255,130 @@ fn abort_guard(guard: &Rc<RefCell<Option<FetchGuard>>>) {
     }
 }
 
+fn finish_fetch_slot(
+    cell: &Rc<RefCell<WebSandbox>>,
+    guard: &Rc<RefCell<Option<FetchGuard>>>,
+    asset: MathAsset,
+    attempt: Attempt,
+    abort: bool,
+) {
+    let tracked = cell.borrow_mut().take_in_flight(asset, attempt);
+    if abort {
+        abort_guard(guard);
+        if let Some(t) = tracked {
+            abort_guard(&t);
+        }
+    } else {
+        drop(guard.borrow_mut().take());
+        if let Some(t) = tracked {
+            drop(t.borrow_mut().take());
+        }
+    }
+}
+
+fn cancel_and_release_reader(reader: &ReadableStreamDefaultReader) {
+    ignore_promise(&reader.cancel());
+    reader.release_lock();
+}
+
+fn read_stream_bounded(
+    reader: ReadableStreamDefaultReader,
+    buf: Rc<RefCell<Vec<u8>>>,
+    guard: Rc<RefCell<Option<FetchGuard>>>,
+    cell: Rc<RefCell<WebSandbox>>,
+    asset: MathAsset,
+    attempt: Attempt,
+) {
+    if guard.borrow().is_none() {
+        cancel_and_release_reader(&reader);
+        return;
+    }
+    let promise = reader.read();
+    let reader_ok = reader.clone();
+    let guard_ok = Rc::clone(&guard);
+    let cell_ok = Rc::clone(&cell);
+    settle_promise(
+        &promise,
+        move |chunk_obj| {
+            if guard_ok.borrow().is_none() {
+                cancel_and_release_reader(&reader_ok);
+                return;
+            }
+            let done =
+                Reflect::get(&chunk_obj, &JsValue::from_str("done")).ok().and_then(|v| v.as_bool()).unwrap_or(false);
+            if done {
+                reader_ok.release_lock();
+                finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, false);
+                let data = std::mem::take(&mut *buf.borrow_mut());
+                drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: Some(Arc::<[u8]>::from(data)) });
+                return;
+            }
+            let value = Reflect::get(&chunk_obj, &JsValue::from_str("value")).ok();
+            match value {
+                Some(v) if v.is_undefined() || v.is_null() => {
+                    read_stream_bounded(reader_ok, buf, guard_ok, cell_ok, asset, attempt);
+                }
+                Some(v) => {
+                    let Ok(chunk) = v.dyn_into::<Uint8Array>() else {
+                        cancel_and_release_reader(&reader_ok);
+                        finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
+                        drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
+                        return;
+                    };
+                    let chunk_len = chunk.length() as usize;
+                    let fits = {
+                        let mut acc = buf.borrow_mut();
+                        if acc.len().saturating_add(chunk_len) > MAX_ASSET_FETCH_BYTES {
+                            false
+                        } else {
+                            if chunk_len > 0 {
+                                let prev = acc.len();
+                                acc.resize(prev + chunk_len, 0);
+                                chunk.copy_to(&mut acc[prev..]);
+                            }
+                            true
+                        }
+                    };
+                    if !fits {
+                        cancel_and_release_reader(&reader_ok);
+                        finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
+                        drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
+                        return;
+                    }
+                    read_stream_bounded(reader_ok, buf, guard_ok, cell_ok, asset, attempt);
+                }
+                None => {
+                    cancel_and_release_reader(&reader_ok);
+                    finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
+                    drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
+                }
+            }
+        },
+        move || {
+            cancel_and_release_reader(&reader);
+            finish_fetch_slot(&cell, &guard, asset, attempt, true);
+            drive_assets(&cell, AssetEvent::Fetched { asset, attempt, bytes: None });
+        },
+    );
+}
+
 fn start_fetch(cell: &Rc<RefCell<WebSandbox>>, asset: MathAsset, attempt: Attempt, url: &str) -> bool {
     let Some(win) = web_sys::window() else {
         return false;
     };
     let controller = AbortController::new().ok();
+    // Arm the watchdog before starting `fetch()` so a timer failure never leaves an unguarded request.
+    let Some(fetch_guard) = FetchGuard::arm(&win, controller.clone(), Rc::clone(cell), asset, attempt) else {
+        return false;
+    };
+    let guard = Rc::new(RefCell::new(Some(fetch_guard)));
+    let prev_guard = {
+        let mut st = cell.borrow_mut();
+        st.in_flight[asset.index()].replace((attempt, Rc::clone(&guard))).map(|(_, prev)| prev)
+    };
+    if let Some(prev) = prev_guard {
+        abort_guard(&prev);
+    }
     let fetch_promise = match controller.as_ref() {
         Some(ctrl) => {
             let init = RequestInit::new();
@@ -238,7 +387,6 @@ fn start_fetch(cell: &Rc<RefCell<WebSandbox>>, asset: MathAsset, attempt: Attemp
         }
         None => win.fetch_with_str(url),
     };
-    let guard = Rc::new(RefCell::new(Some(FetchGuard::arm(controller, Rc::clone(cell), asset, attempt))));
 
     let cell_ok = Rc::clone(cell);
     let guard_ok = Rc::clone(&guard);
@@ -247,22 +395,42 @@ fn start_fetch(cell: &Rc<RefCell<WebSandbox>>, asset: MathAsset, attempt: Attemp
     settle_promise(
         &fetch_promise,
         move |val| {
+            if guard_ok.borrow().is_none() {
+                if let Ok(resp) = val.dyn_into::<Response>()
+                    && let Some(body) = resp.body()
+                {
+                    ignore_promise(&body.cancel());
+                }
+                return;
+            }
             let Ok(resp) = val.dyn_into::<Response>() else {
-                abort_guard(&guard_ok);
+                finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
                 drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
                 return;
             };
             let headers = resp.headers();
+            let declared = declared_content_length(&headers);
             if !resp.ok()
                 || is_html_content_type(&headers)
-                || exceeds_declared_content_length(&headers, MAX_ASSET_FETCH_BYTES)
+                || declared.is_some_and(|len| len > MAX_ASSET_FETCH_BYTES as u64)
             {
-                abort_guard(&guard_ok);
+                if let Some(body) = resp.body() {
+                    ignore_promise(&body.cancel());
+                }
+                finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
                 drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
                 return;
             }
+            if let Some(body) = resp.body()
+                && let Ok(reader) = body.get_reader().dyn_into::<ReadableStreamDefaultReader>()
+            {
+                let initial_cap = declared.unwrap_or(0).min(MAX_ASSET_FETCH_BYTES as u64) as usize;
+                let buf = Rc::new(RefCell::new(Vec::with_capacity(initial_cap)));
+                read_stream_bounded(reader, buf, guard_ok, cell_ok, asset, attempt);
+                return;
+            }
             let Ok(buf_promise) = resp.array_buffer() else {
-                abort_guard(&guard_ok);
+                finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
                 drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
                 return;
             };
@@ -271,26 +439,38 @@ fn start_fetch(cell: &Rc<RefCell<WebSandbox>>, asset: MathAsset, attempt: Attemp
             settle_promise(
                 &buf_promise,
                 move |buf_val| {
-                    drop(guard_buf_ok.borrow_mut().take());
                     let bytes = buf_val
                         .dyn_into::<ArrayBuffer>()
                         .ok()
                         .filter(|ab| (ab.byte_length() as usize) <= MAX_ASSET_FETCH_BYTES)
                         .map(|ab| Arc::<[u8]>::from(Uint8Array::new(&ab).to_vec()));
+                    finish_fetch_slot(&cell_buf_ok, &guard_buf_ok, asset, attempt, bytes.is_none());
                     drive_assets(&cell_buf_ok, AssetEvent::Fetched { asset, attempt, bytes });
                 },
                 move || {
-                    abort_guard(&guard_ok);
+                    finish_fetch_slot(&cell_ok, &guard_ok, asset, attempt, true);
                     drive_assets(&cell_ok, AssetEvent::Fetched { asset, attempt, bytes: None });
                 },
             );
         },
         move || {
-            abort_guard(&guard);
+            finish_fetch_slot(&cell_err, &guard, asset, attempt, true);
             drive_assets(&cell_err, AssetEvent::Fetched { asset, attempt, bytes: None });
         },
     );
     true
+}
+
+fn reset_worker(st: &mut WebSandbox) -> Vec<Job> {
+    let (worker, jobs) = st.machine.reset();
+    if let Some(id) = worker {
+        kill(st, id);
+    }
+    if let Some(live) = st.live.take() {
+        live.worker.terminate();
+        Url::revoke_object_url(&live.blob_url).ok();
+    }
+    jobs
 }
 
 /// Steps the lazy-fetch asset machine with `first` and executes its effects without holding any
@@ -330,7 +510,16 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                     }
                 }
                 AssetEffect::AssetsFailed => {
-                    let pending: Vec<Job> = cell.borrow_mut().awaiting_assets.drain(..).collect();
+                    let (aborted_fetches, pending) = {
+                        let mut st = cell.borrow_mut();
+                        let fetches = st.take_all_in_flight();
+                        let mut jobs = reset_worker(&mut st);
+                        jobs.extend(st.awaiting_assets.drain(..));
+                        (fetches, jobs)
+                    };
+                    for g in aborted_fetches {
+                        abort_guard(&g);
+                    }
                     for job in pending {
                         finish_job(job.key, None);
                     }
@@ -346,7 +535,9 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
 fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
     let mut events = VecDeque::from([first]);
     while let Some(event) = events.pop_front() {
+        let is_init_failed = matches!(event, Event::InitFailed { .. });
         let effects = cell.borrow_mut().machine.step(event);
+        let mut trigger_wasm_decode_failed = false;
         for effect in effects {
             match effect {
                 Effect::Spawn { worker } => match spawn(cell, worker) {
@@ -359,13 +550,25 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                         events.push_back(Event::SpawnFailed { worker, now: now() });
                     }
                 },
-                Effect::Kill { worker } => kill(&mut cell.borrow_mut(), worker),
+                Effect::Kill { worker } => {
+                    if is_init_failed {
+                        trigger_wasm_decode_failed = true;
+                    }
+                    kill(&mut cell.borrow_mut(), worker);
+                }
                 Effect::Post { worker, attempt, job } => {
+                    if cell.borrow().assets.is_failed() {
+                        continue;
+                    }
                     if !post(&cell.borrow(), worker, attempt, &job) {
                         events.push_back(Event::PostFailed { attempt, now: now() });
                     }
                 }
-                Effect::Timer { attempt, due } => arm_timer(cell, attempt, due),
+                Effect::Timer { attempt, due } => {
+                    if !trigger_wasm_decode_failed && !cell.borrow().assets.is_failed() {
+                        arm_timer(cell, attempt, due);
+                    }
+                }
                 Effect::Finish { job, bytes } => {
                     let rendered = bytes
                         .as_deref()
@@ -374,6 +577,9 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                     finish_job(job.key, rendered);
                 }
             }
+        }
+        if trigger_wasm_decode_failed {
+            drive_assets(cell, AssetEvent::DecodeFailed { asset: MathAsset::Wasm });
         }
     }
 }
@@ -510,14 +716,35 @@ pub(super) fn note_fonts_decode_failed() {
     });
 }
 
-pub(super) fn set_base_url(base_url: &str) -> bool {
+pub(super) struct SetBaseUrlOutcome {
+    pub(super) changed: bool,
+    pub(super) had_prior_state: bool,
+}
+
+pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     let normalized = normalize_base_url(base_url);
     SANDBOX.with(|cell| {
-        let changed = cell.borrow().assets.base_url() != normalized.as_str();
-        if changed {
-            drive_assets(cell, AssetEvent::SetBaseUrl(normalized));
+        let (had_prior_state, aborted_fetches) = {
+            let mut st = cell.borrow_mut();
+            if st.assets.base_url() == normalized.as_str() {
+                return SetBaseUrlOutcome { changed: false, had_prior_state: false };
+            }
+            let had_prior_state = !st.assets.is_unloaded();
+            let aborted_fetches = st.take_all_in_flight();
+            let rescued = reset_worker(&mut st);
+            for job in rescued.into_iter().rev() {
+                st.awaiting_assets.push_front(job);
+            }
+            (had_prior_state, aborted_fetches)
+        };
+        for g in aborted_fetches {
+            abort_guard(&g);
         }
-        changed
+        drive_assets(cell, AssetEvent::SetBaseUrl(normalized));
+        if !cell.borrow().awaiting_assets.is_empty() {
+            drive_assets(cell, AssetEvent::EnsureLoaded);
+        }
+        SetBaseUrlOutcome { changed: true, had_prior_state }
     })
 }
 
