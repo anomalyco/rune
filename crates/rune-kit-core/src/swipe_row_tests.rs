@@ -361,6 +361,7 @@ fn works_with_custom_non_pressable_row_el() {
     assert!(rt.state.done);
 }
 
+#[cfg(feature = "sortable")]
 #[test]
 fn swipe_row_inside_sortable_list_hands_off_vertical_mouse_drag_from_row_background() {
     use crate::{SortableItem, SortableList, SortableState};
