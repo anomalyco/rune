@@ -445,7 +445,7 @@ pub(super) unsafe fn to_jint_array(env: *mut JNIEnv, values: &[jint]) -> Option<
     }
 }
 
-unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
+pub(super) unsafe fn to_jbyte_array(env: *mut JNIEnv, bytes: &[u8]) -> Option<LocalRef> {
     let len = jsize::try_from(bytes.len()).ok()?;
     // SAFETY: `env` is valid; `SetByteArrayRegion` copies `len` bytes when non-empty.
     unsafe {
