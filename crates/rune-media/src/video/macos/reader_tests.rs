@@ -152,7 +152,7 @@ fn sequential_reader_matches_image_generator_srgb_pixels() {
         let mut reader =
             super::VirtualReader::new(reader_asset, &source).expect("create virtual reader");
         let gen_asset = super::asset::asset(&source, &[]).expect("open generator asset");
-        let gen = super::asset::generator(&gen_asset, max_opt);
+        let image_gen = super::asset::generator(&gen_asset, max_opt);
 
         for &at in &[0.125, 0.375, 0.625, 0.875] {
             let req = VirtualFrameRequest {
@@ -161,7 +161,8 @@ fn sequential_reader_matches_image_generator_srgb_pixels() {
                 drawn_px: Some((w, h)),
             };
             let (pic, reader_pts) = reader.decode(req).expect("reader decode");
-            let (gen_frame, gen_pts) = super::asset::image(&gen, at).expect("generator decode");
+            let (gen_frame, gen_pts) =
+                super::asset::image(&image_gen, at).expect("generator decode");
             assert!(
                 (reader_pts - gen_pts).abs() < 1e-2,
                 "{w}x{h} at {at}: reader_pts={reader_pts}, gen_pts={gen_pts}"
