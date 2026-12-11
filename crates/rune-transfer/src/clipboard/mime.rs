@@ -23,10 +23,51 @@ pub fn media_type(mime: &str) -> &str {
     mime.split(';').next().unwrap_or_default().trim_ascii()
 }
 
+/// Splits RFC 2045 `;`-delimited parameters while respecting quoted parameter values (`"..."`),
+/// including `\` escapes inside quotes, so semicolons inside quotes are not treated as separators.
+fn split_params(mut rest: &str) -> impl Iterator<Item = &str> {
+    #[derive(Clone, Copy)]
+    enum State {
+        Key,
+        ValueStart,
+        Quoted { escaped: bool },
+        Unquoted,
+    }
+
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let mut state = State::Key;
+        for (i, b) in rest.bytes().enumerate() {
+            match state {
+                State::Quoted { escaped: true } => state = State::Quoted { escaped: false },
+                State::Quoted { escaped: false } => match b {
+                    b'\\' => state = State::Quoted { escaped: true },
+                    b'"' => state = State::Unquoted,
+                    _ => {}
+                },
+                State::Key | State::ValueStart | State::Unquoted if b == b';' => {
+                    let part = &rest[..i];
+                    rest = &rest[i + 1..];
+                    return Some(part);
+                }
+                State::Key if b == b'=' => state = State::ValueStart,
+                State::ValueStart if b == b'"' => state = State::Quoted { escaped: false },
+                State::ValueStart if !b.is_ascii_whitespace() => state = State::Unquoted,
+                _ => {}
+            }
+        }
+        let part = rest;
+        rest = "";
+        Some(part)
+    })
+}
+
 /// The `charset` parameter of `mime` (RFC 2045), unquoted and trimmed.
 pub fn charset(mime: &str) -> Option<&str> {
     let (_, params) = mime.split_once(';')?;
-    for param in params.split(';') {
+    for param in split_params(params) {
         let Some((key, value)) = param.split_once('=') else { continue };
         if !key.trim_ascii().eq_ignore_ascii_case("charset") {
             continue;

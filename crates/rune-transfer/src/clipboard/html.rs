@@ -397,12 +397,91 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
+/// Returns whether `html` already begins with a valid Windows `CF_HTML` (`HTML Format`) header
+/// using `\r\n` or `\n` line endings whose `StartHTML`, `EndHTML`, `StartFragment`, and
+/// `EndFragment` values are non-decreasing UTF-8 byte offsets within `html.len()`.
+#[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
+pub(crate) fn is_cf_html(html: &str) -> bool {
+    let mut lines = html.split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    if !matches!(first, "Version:0.9\r\n" | "Version:0.9\n" | "Version:1.0\r\n" | "Version:1.0\n") {
+        return false;
+    }
+
+    let parse_offset = |val: &str| -> Option<usize> {
+        let raw = val.trim();
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            raw.parse::<usize>().ok()
+        } else {
+            None
+        }
+    };
+
+    let (mut start_html, mut end_html, mut start_frag, mut end_frag) = (None, None, None, None);
+    let mut header_end = first.len();
+    for line in lines {
+        let Some(trimmed) = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')) else {
+            break;
+        };
+        if trimmed.is_empty() || trimmed.starts_with('<') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once(':') else {
+            break;
+        };
+        match key {
+            "StartHTML" => {
+                let Some(offset) = parse_offset(val) else { return false };
+                if start_html.replace(offset).is_some() { return false; }
+            }
+            "EndHTML" => {
+                let Some(offset) = parse_offset(val) else { return false };
+                if end_html.replace(offset).is_some() { return false; }
+            }
+            "StartFragment" => {
+                let Some(offset) = parse_offset(val) else { return false };
+                if start_frag.replace(offset).is_some() { return false; }
+            }
+            "EndFragment" => {
+                let Some(offset) = parse_offset(val) else { return false };
+                if end_frag.replace(offset).is_some() { return false; }
+            }
+            "StartSelection" | "EndSelection" | "SourceURL" => {}
+            _ => break,
+        }
+        header_end += line.len();
+    }
+
+    let (Some(start_html), Some(end_html), Some(start_frag), Some(end_frag)) =
+        (start_html, end_html, start_frag, end_frag)
+    else {
+        return false;
+    };
+    let len = html.len();
+    header_end <= start_html
+        && start_html <= start_frag
+        && start_frag <= end_frag
+        && end_frag <= end_html
+        && end_html <= len
+        && html.is_char_boundary(start_html)
+        && html.is_char_boundary(start_frag)
+        && html.is_char_boundary(end_frag)
+        && html.is_char_boundary(end_html)
+}
+
 /// Packs an HTML fragment into a Windows `CF_HTML` (`HTML Format`) payload whose header
 /// offsets (`StartHTML`, `EndHTML`, `StartFragment`, `EndFragment`) are UTF-8 byte offsets
-/// from the start of the payload, including the header. arboard writes Windows copies itself;
-/// this builds payloads for [`unpack_cf_html`]'s tests.
+/// from the start of the payload, including the header.
+///
+/// Inputs that already begin with a valid `CF_HTML` header (validated by [`is_cf_html`]) are
+/// returned verbatim to avoid double-wrapping.
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 pub(crate) fn pack_cf_html(fragment: &str) -> String {
+    if is_cf_html(fragment) {
+        return fragment.to_owned();
+    }
     use std::fmt::Write as _;
     const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
     const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
