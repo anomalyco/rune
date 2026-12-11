@@ -7,7 +7,7 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 
 use super::state::clamp_pair_resize;
-use super::{Cell, Table, TableColumn, TableState};
+use super::{Cell, Table, TableColumn, TableState, TableStyle};
 use crate::Kit;
 
 const TABLE_W: f32 = 1000.0;
@@ -366,4 +366,225 @@ fn trailing_divider_and_hidden_columns_behave_cleanly() {
     assert_close(header(&rt, "path").rect[2], path_w - 40.0, "path shrinks by 40");
     assert_close(header(&rt, "kind").rect[2], kind_w + 40.0, "adjacent visible type grows by 40");
     assert_eq!(rt.state.table.column_width("status"), None, "hidden status untouched");
+}
+
+#[test]
+fn fractional_flex_sibling_keeps_width_when_adjacent_flex_column_becomes_fixed() {
+    struct FractionalApp {
+        table: TableState,
+    }
+
+    fn view(s: &FractionalApp, _: &mut Cx<FractionalApp>) -> El {
+        let k = Kit::neutral(true);
+        let style = TableStyle { cell_pad: 0.0, ..TableStyle::from_kit(&k) };
+        col().size(600.0, 200.0).child(
+            Table::new(
+                |s: &FractionalApp| &s.table,
+                |s: &mut FractionalApp| &mut s.table,
+                |_: &FractionalApp| 2,
+                |_: &FractionalApp, i| Cow::Owned(format!("r{i}")),
+            )
+            .style(style)
+            .column(TableColumn::new("a", "A").flex(0.5))
+            .column(TableColumn::new("b", "B").flex(1.0))
+            .column(TableColumn::new("c", "C").width(120.0))
+            .cell(|_: &FractionalApp, i, col| Cell::text(format!("{col}-{i}")))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        FractionalApp { table: TableState::new() },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Before drag: 600 - 120 = 480 split 0.5 : 1.0 -> 160 | 320 | 120 (divider 2 at 480).
+    let a0 = header(&rt, "a").rect;
+    let b0 = header(&rt, "b").rect;
+    let c0 = header(&rt, "c").rect;
+    assert_close(a0[2], 160.0, "a starts at 160");
+    assert_close(b0[2], 320.0, "b starts at 320");
+    assert_close(c0[2], 120.0, "c starts at 120");
+    assert_close(b0[0] + b0[2], 480.0, "divider 2 starts at 480");
+
+    // Drag divider 2 (B|C) left by 20 pt: B becomes 300, C becomes 140,
+    // and un-overridden Flex(0.5) A stays at 160 so divider 2 lands at 460.
+    drag_handle(&mut rt, "Resize B", -20.0);
+    let a1 = header(&rt, "a").rect;
+    let b1 = header(&rt, "b").rect;
+    let c1 = header(&rt, "c").rect;
+    assert_eq!(rt.state.table.column_width("a"), None, "a stays flex without an explicit override");
+    assert_close(a1[0], 0.0, "a left edge stays at 0");
+    assert_close(a1[2], 160.0, "a stays at 160 instead of shrinking to 80");
+    assert_close(b1[0], 160.0, "b left edge stays at 160");
+    assert_close(b1[2], 300.0, "b shrinks by 20 to 300");
+    assert_close(b1[0] + b1[2], 460.0, "divider 2 lands at 460");
+    assert_close(c1[0], 460.0, "c left edge lands at 460");
+    assert_close(c1[2], 140.0, "c grows by 20 to 140");
+    for cell in find_all(&rt, |e| e.role == "gridcell" && e.key.as_deref() == Some("a")) {
+        assert_close(cell.rect[2], 160.0, "a body cell matches 160 header width");
+    }
+    for cell in find_all(&rt, |e| e.role == "gridcell" && e.key.as_deref() == Some("c")) {
+        assert_close(cell.rect[0], 460.0, "c body cell x matches 460 divider");
+        assert_close(cell.rect[2], 140.0, "c body cell width matches 140 header width");
+    }
+
+    // Double-clicking divider 2 restores 160 | 320 | 120 cleanly.
+    rt.frame(1.0);
+    double_click_handle(&mut rt, "Resize B");
+    assert_eq!(rt.state.table.column_width("b"), None);
+    assert_eq!(rt.state.table.column_width("c"), None);
+    assert_close(header(&rt, "a").rect[2], 160.0, "a restored to 160");
+    assert_close(header(&rt, "b").rect[2], 320.0, "b restored to 320");
+    assert_close(header(&rt, "c").rect[2], 120.0, "c restored to 120");
+}
+
+#[test]
+fn sub_unit_declared_flex_preserves_untouched_fill_and_tracks_divider_drag() {
+    struct SubFlexApp {
+        table: TableState,
+    }
+
+    fn view(s: &SubFlexApp, _: &mut Cx<SubFlexApp>) -> El {
+        let k = Kit::neutral(true);
+        let style = TableStyle { cell_pad: 0.0, ..TableStyle::from_kit(&k) };
+        col().size(600.0, 200.0).child(
+            Table::new(
+                |s: &SubFlexApp| &s.table,
+                |s: &mut SubFlexApp| &mut s.table,
+                |_: &SubFlexApp| 2,
+                |_: &SubFlexApp, i| Cow::Owned(format!("r{i}")),
+            )
+            .style(style)
+            .column(TableColumn::new("a", "A").flex(0.3))
+            .column(TableColumn::new("b", "B").flex(0.3))
+            .column(TableColumn::new("c", "C").width(120.0))
+            .cell(|_: &SubFlexApp, i, col| Cell::text(format!("{col}-{i}")))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        SubFlexApp { table: TableState::new() },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // Untouched sum(grow) = 0.6 < 1.0 preserves partial-fill semantics: 144 | 144 | 120.
+    assert_close(header(&rt, "a").rect[2], 144.0, "untouched a fills 0.3 of 480");
+    assert_close(header(&rt, "b").rect[2], 144.0, "untouched b fills 0.3 of 480");
+    assert_close(header(&rt, "c").rect[2], 120.0, "untouched c fixed at 120");
+
+    // Dragging divider 2 left 20 pt keeps a at 144 and moves divider 2 from 288 to 268.
+    drag_handle(&mut rt, "Resize B", -20.0);
+    let b1 = header(&rt, "b").rect;
+    assert_close(header(&rt, "a").rect[2], 144.0, "a stays at 144");
+    assert_close(b1[2], 124.0, "b shrinks to 124");
+    assert_close(header(&rt, "c").rect[2], 140.0, "c grows to 140");
+    assert_close(b1[0] + b1[2], 268.0, "divider 2 lands at 268");
+    assert_eq!(rt.state.table.column_width("a"), None, "a stays un-overridden");
+}
+
+#[test]
+fn clamped_zero_delta_drag_leaves_unoverridden_flex_columns_unset() {
+    struct ClampedApp {
+        table: TableState,
+    }
+
+    fn view(s: &ClampedApp, _: &mut Cx<ClampedApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(600.0, 200.0).child(
+            Table::new(
+                |s: &ClampedApp| &s.table,
+                |s: &mut ClampedApp| &mut s.table,
+                |_: &ClampedApp| 2,
+                |_: &ClampedApp, i| Cow::Owned(format!("r{i}")),
+            )
+            .column(TableColumn::new("left", "Left").flex(1.0).min(100.0))
+            .column(TableColumn::new("right", "Right").width(120.0).min(80.0).max(120.0))
+            .cell(|_: &ClampedApp, i, col| Cell::text(format!("{col}-{i}")))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    fn min_flex_view(s: &ClampedApp, _: &mut Cx<ClampedApp>) -> El {
+        let k = Kit::neutral(true);
+        col().size(240.0, 200.0).child(
+            Table::new(
+                |s: &ClampedApp| &s.table,
+                |s: &mut ClampedApp| &mut s.table,
+                |_: &ClampedApp| 2,
+                |_: &ClampedApp, i| Cow::Owned(format!("r{i}")),
+            )
+            .column(TableColumn::new("a", "A").flex(1.0).min(120.0))
+            .column(TableColumn::new("b", "B").flex(1.0).min(120.0))
+            .cell(|_: &ClampedApp, i, col| Cell::text(format!("{col}-{i}")))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        ClampedApp { table: TableState::new() },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    // 1. Right is already at its max (120), so dragging Left|Right left clamps delta to 0.
+    //    Neither column moved, so un-overridden flex/fixed widths stay unset in TableState.
+    drag_handle(&mut rt, "Resize Left", -60.0);
+    assert_eq!(rt.state.table.column_width("left"), None, "zero-delta drag must not freeze flex left");
+    assert_eq!(rt.state.table.column_width("right"), None, "zero-delta drag must not write right override");
+    assert_close(header(&rt, "left").rect[2], 480.0, "left stays at 480");
+    assert_close(header(&rt, "right").rect[2], 120.0, "right stays at 120");
+
+    // 2. Dragging right (+30, valid) then returning left into the clamped 0-delta zone (-50)
+    //    within one drag restores both columns back to their un-overridden state.
+    let h = handle_rect(&rt, "Resize Left");
+    let (x, y) = (h[0] + h[2] * 0.5, h[1] + h[3] * 0.5);
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    rt.pointer_move(x + 30.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.table.column_width("left"), Some(510.0));
+    assert_eq!(rt.state.table.column_width("right"), Some(90.0));
+    rt.pointer_move(x - 50.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.table.column_width("left"), None, "returning to 0-delta restores flex left");
+    assert_eq!(rt.state.table.column_width("right"), None, "returning to 0-delta restores right");
+    rt.pointer_up(x - 50.0, y);
+    rt.frame(0.0);
+    assert_eq!(rt.state.table.column_width("left"), None);
+    assert_eq!(rt.state.table.column_width("right"), None);
+
+    // 3. Two adjacent flex columns already at their min bounds: dragging either way clamps
+    //    delta to 0 and leaves both flex columns un-overridden.
+
+    let mut rt_min = Runtime::new(
+        ClampedApp { table: TableState::new() },
+        min_flex_view,
+        (240.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_min.frame(0.0);
+    rt_min.frame(1.0 / 60.0);
+    drag_handle(&mut rt_min, "Resize A", -40.0);
+    assert_eq!(rt_min.state.table.column_width("a"), None);
+    assert_eq!(rt_min.state.table.column_width("b"), None);
+    drag_handle(&mut rt_min, "Resize A", 40.0);
+    assert_eq!(rt_min.state.table.column_width("a"), None);
+    assert_eq!(rt_min.state.table.column_width("b"), None);
 }

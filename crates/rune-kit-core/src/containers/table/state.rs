@@ -29,6 +29,25 @@ pub(super) struct ResizeDrag {
     moved: bool,
 }
 
+fn pair_resize_delta(
+    left_from: f32,
+    left_min: f32,
+    left_max: f32,
+    right_from: f32,
+    right_min: f32,
+    right_max: f32,
+    dx: f32,
+) -> f32 {
+    let left_from = if left_from.is_finite() { left_from } else { left_min };
+    let right_from = if right_from.is_finite() { right_from } else { right_min };
+    let l_max = left_max.max(left_min);
+    let r_max = right_max.max(right_min);
+    let min_delta = (left_min - left_from).max(right_from - r_max);
+    let max_delta = (l_max - left_from).min(right_from - right_min);
+    let dx = if dx.is_finite() { dx } else { 0.0 };
+    if min_delta <= max_delta { dx.clamp(min_delta, max_delta) } else { 0.0 }
+}
+
 /// Computes the paired `(left, right)` widths for a divider dragged `dx` points horizontally,
 /// clamping the shared delta simultaneously to both columns' `[min, max]` bounds so their combined
 /// width stays invariant whenever feasible.
@@ -45,10 +64,7 @@ pub(super) fn clamp_pair_resize(
     let right_from = if right_from.is_finite() { right_from } else { right_min };
     let l_max = left_max.max(left_min);
     let r_max = right_max.max(right_min);
-    let min_delta = (left_min - left_from).max(right_from - r_max);
-    let max_delta = (l_max - left_from).min(right_from - right_min);
-    let dx = if dx.is_finite() { dx } else { 0.0 };
-    let delta = if min_delta <= max_delta { dx.clamp(min_delta, max_delta) } else { 0.0 };
+    let delta = pair_resize_delta(left_from, left_min, left_max, right_from, right_min, right_max, dx);
     (
         htable::clamp_column_width(left_from + delta, left_min, l_max),
         htable::clamp_column_width(right_from - delta, right_min, r_max),
@@ -63,6 +79,15 @@ fn set_width_in_place(widths: &mut HashMap<String, f32>, id: &str, w: f32) {
     }
 }
 
+fn restore_width_in_place(widths: &mut HashMap<String, f32>, id: &str, restore: Option<f32>) {
+    match restore {
+        Some(w) => set_width_in_place(widths, id, w),
+        None => {
+            widths.remove(id);
+        }
+    }
+}
+
 fn apply_resize_step(
     widths: &mut HashMap<String, f32>,
     drag: &ResizeDrag,
@@ -72,7 +97,7 @@ fn apply_resize_step(
 ) {
     match (&drag.right, right) {
         (Some(r_drag), Some(r_col)) => {
-            let (lw, rw) = clamp_pair_resize(
+            let delta = pair_resize_delta(
                 drag.left.from,
                 left.min,
                 left.max,
@@ -81,13 +106,36 @@ fn apply_resize_step(
                 r_col.max,
                 dx,
             );
+            if delta == 0.0 {
+                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
+                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
+                return;
+            }
+            let (lw, rw) = clamp_pair_resize(
+                drag.left.from,
+                left.min,
+                left.max,
+                r_drag.from,
+                r_col.min,
+                r_col.max,
+                delta,
+            );
+            if lw == drag.left.from && rw == r_drag.from {
+                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
+                restore_width_in_place(widths, &r_drag.id, r_drag.restore);
+                return;
+            }
             set_width_in_place(widths, &drag.left.id, lw);
             set_width_in_place(widths, &r_drag.id, rw);
         }
         _ => {
             let dx = if dx.is_finite() { dx } else { 0.0 };
             let lw = htable::clamp_column_width(drag.left.from + dx, left.min, left.max);
-            set_width_in_place(widths, &drag.left.id, lw);
+            if lw == drag.left.from {
+                restore_width_in_place(widths, &drag.left.id, drag.left.restore);
+            } else {
+                set_width_in_place(widths, &drag.left.id, lw);
+            }
         }
     }
 }
@@ -431,10 +479,7 @@ impl TableState {
     }
 
     fn restore_column_width(&mut self, id: &str, restore: Option<f32>) {
-        match restore {
-            Some(w) => self.set_column_width(id.to_owned(), w),
-            None => self.reset_column_width(id),
-        }
+        restore_width_in_place(&mut self.widths, id, restore);
     }
 
     pub(super) fn reset_divider_widths(&mut self, left: &str, right: Option<&str>) {
