@@ -4,12 +4,29 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use super::LAYOUT_CX_RESETS;
+#[cfg(not(target_arch = "wasm32"))]
+use super::evict::{REST_WARM_LAYOUT_BYTES, TRIM_MAX_AGE_COMMITS, evict_stale_to};
 use super::{
     Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES, evict_to, retain_shapes,
 };
 use crate::layout::shaper_gauge;
 use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
+
+/// Trimming policy for [`TextSystem::trim_caches`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimMode {
+    /// Visible idle rest (`TextSystem::rest`): retains the last commit plus a bounded warm LRU
+    /// floor for `layouts` on native desktop; drops all non-last-commit entries on `wasm32`.
+    IdleRest,
+    /// Periodic active soft trim (`TextSystem::trim_unused`): enforces stale byte budgets and
+    /// commit-age bounds while keeping `layout_cx` / `parley_engine` warm on native desktop;
+    /// drops unreferenced stale entries aggressively on `wasm32`.
+    ActiveSoft,
+    /// Thread-local fallback worker measurer (`TextSystem::trim_unused_local`): drops
+    /// unreferenced entries outside the last commit so worker threads stay small.
+    LocalMeasurer,
+}
 
 impl TextSystem {
     /// Marks the layouts of `shape` as replaced by an edit of its text, as typing or streaming
@@ -84,27 +101,29 @@ impl TextSystem {
 
     #[doc(hidden)]
     pub fn rest(&mut self) {
-        self.trim_caches(false, true);
+        self.trim_caches(TrimMode::IdleRest);
     }
 
-    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): drops
-    /// stale entries outside the last commit unless a mounted node still holds a strong `Rc`
-    /// reference to them, shrinks sparse cache tables and scratch buffers, resets peak Parley
-    /// layout scratch, sweeps unreferenced `BlobCache` mappings (`strong_count == 1`), evicts
-    /// orphaned, stale cache-only, and cold offscreen glyph runs (within the active soft byte cap),
-    /// and trims this thread's fallback measurer.
+    /// Periodic soft trim during sustained continuous drawing (`RestEffect::TrimUnused`): on native
+    /// desktop enforces each cache's stale byte budget and commit-age limit while keeping
+    /// last-commit, mounted held (`Rc::strong_count > 1`), and recently visited inactive-tab
+    /// layouts plus Parley shaper caches warm; on `wasm32` drops unreferenced stale entries and
+    /// resets Parley scratch aggressively. Shrinks sparse cache tables and scratch buffers, sweeps
+    /// unreferenced `BlobCache` mappings (`strong_count == 1`), evicts orphaned, stale cache-only,
+    /// and cold offscreen glyph runs (within the active soft byte cap), and trims this thread's
+    /// fallback measurer.
     #[doc(hidden)]
     pub fn trim_unused(&mut self) {
-        self.trim_caches(true, true);
+        self.trim_caches(TrimMode::ActiveSoft);
     }
 
     /// Like [`Self::trim_unused`], without invoking `crate::measure::rest()` so the thread-local
     /// fallback `Measurer` can trim itself while its `RefCell` is borrowed.
     pub(crate) fn trim_unused_local(&mut self) {
-        self.trim_caches(true, false);
+        self.trim_caches(TrimMode::LocalMeasurer);
     }
 
-    fn trim_caches(&mut self, keep_held: bool, trim_measurer: bool) {
+    fn trim_caches(&mut self, mode: TrimMode) {
         fn shrink_map<K: Eq + std::hash::Hash, V, S: std::hash::BuildHasher>(m: &mut std::collections::HashMap<K, V, S>, floor: usize) {
             let cap = (m.len().saturating_mul(2)).max(floor);
             if m.capacity() > cap {
@@ -117,13 +136,59 @@ impl TextSystem {
                 v.shrink_to(cap);
             }
         }
+        let idle_rest = mode == TrimMode::IdleRest;
+        let keep_held = !idle_rest;
+        let trim_measurer = mode != TrimMode::LocalMeasurer;
+        let layouts_before = self.layouts.len();
         if self.generation > 0 {
             // `end_commit` moved the generation on after the last commit.
             let g = self.generation.wrapping_sub(1);
-            self.layouts.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-            self.paragraphs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
-            self.elisions.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value.layout) > 1));
-            self.runs.retain(|_, e| e.used == g || (keep_held && Rc::strong_count(&e.value) > 1));
+            match mode {
+                TrimMode::LocalMeasurer => {
+                    self.layouts.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.paragraphs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.elisions.retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
+                    self.runs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                TrimMode::ActiveSoft => {
+                    evict_stale_to(&mut self.layouts, g, STALE_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g || Rc::strong_count(&e.value) > 1
+                    });
+                    evict_stale_to(&mut self.paragraphs, g, STALE_PARAGRAPH_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g || Rc::strong_count(&e.value) > 1
+                    });
+                    evict_stale_to(&mut self.elisions, g, STALE_ELISION_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g || Rc::strong_count(&e.value.layout) > 1
+                    });
+                    evict_stale_to(&mut self.runs, g, STALE_RUN_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g || Rc::strong_count(&e.value) > 1
+                    });
+                }
+                #[cfg(target_arch = "wasm32")]
+                TrimMode::ActiveSoft => {
+                    self.layouts.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.paragraphs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                    self.elisions.retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
+                    self.runs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                TrimMode::IdleRest => {
+                    evict_stale_to(&mut self.layouts, g, REST_WARM_LAYOUT_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
+                        e.used == g
+                    });
+                    self.paragraphs.retain(|_, e| e.used == g);
+                    self.elisions.retain(|_, e| e.used == g);
+                    self.runs.retain(|_, e| e.used == g);
+                }
+                #[cfg(target_arch = "wasm32")]
+                TrimMode::IdleRest => {
+                    self.layouts.retain(|_, e| e.used == g);
+                    self.paragraphs.retain(|_, e| e.used == g);
+                    self.elisions.retain(|_, e| e.used == g);
+                    self.runs.retain(|_, e| e.used == g);
+                }
+            }
         }
         fn shrink_cache<T>(c: &mut Cache<T>, floor: usize) {
             let cap = c.len().saturating_add(c.len() >> 2).max(floor);
@@ -131,7 +196,9 @@ impl TextSystem {
                 c.shrink_to(cap);
             }
         }
-        retain_shapes(&mut self.shapes, &self.layouts);
+        if self.layouts.len() < layouts_before {
+            retain_shapes(&mut self.shapes, &self.layouts);
+        }
         self.superseded.clear();
         self.last_paragraphs = None;
         self.last_diff = None;
@@ -164,16 +231,21 @@ impl TextSystem {
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
-        self.layout_cx.reset();
-        parley_engine::trim_thread_caches();
-        self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
+        #[cfg(not(target_arch = "wasm32"))]
+        let reset_shaper = mode != TrimMode::ActiveSoft;
+        #[cfg(target_arch = "wasm32")]
+        let reset_shaper = true;
+        if reset_shaper {
+            self.layout_cx.reset();
+            parley_engine::trim_thread_caches();
+            self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
+        }
         self.cluster_scratch.clear();
         self.ink_spans.clear();
         self.coords_scratch.clear();
         shrink_vec(&mut self.cluster_scratch, 64);
         shrink_vec(&mut self.ink_spans, 64);
         shrink_vec(&mut self.coords_scratch, 32);
-        let idle_rest = !keep_held;
         self.atlas.trim_unused();
         if idle_rest && self.color_bytes > crate::atlas::COLOR_GLYPH_IDLE_BUDGET {
             self.evict_unused_color_glyphs(true);

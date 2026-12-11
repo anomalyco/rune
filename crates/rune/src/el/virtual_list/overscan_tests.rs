@@ -500,3 +500,42 @@ fn scroll_budget_paces_covered_overscan_refill_and_bursts_when_uncovered() {
         assert!(!list.needs_window(jump_off, false), "row_h={row_h} settled cleanly in {frames} frames");
     }
 }
+
+#[test]
+fn unpinned_first_settle_mounts_visible_plus_guard_and_scroll_fills_overscan() {
+    let empty = HashSet::default();
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, true, true, false, true, false, &empty),
+        SelectBudget::UnpinnedFirst(_),
+    ));
+    assert!(matches!(
+        SelectBudget::for_window(true, true, false, false, true, true, false, false, false, &empty),
+        SelectBudget::None,
+    ));
+
+    // 100 rows * 30 pt = 3000 pt, viewport 300 pt, overscan 0.5 vp (150 pt = 5 rows/side),
+    // edge 0.25 vp (75 pt). Scrolled up to offset 1200 pt -> visible rows 40..50.
+    let mut v = VirtualList { viewport: 300.0, indexed: true, ..Default::default() };
+    v.set_estimate(30.0);
+    v.set_overscan(Some((0.5, 0.25)));
+    v.set_keys((0..100).map(|i| format!("r{i}")).collect(), 0, None);
+    let offset = 1200.0;
+
+    // Frame 0 (UnpinnedFirst): mounts 10 visible rows (40..50) + 1 guard row per side (39..51),
+    // deferring full ±0.5 vp overscan (35..55).
+    v.select_with(offset, false, SelectBudget::UnpinnedFirst(&empty), true);
+    v.commit_mounted();
+    assert_eq!(v.range, 39..51, "Frame 0 mounts visible + 1 guard row above and below");
+    assert!(!v.viewport_uncovered(offset, false), "100% of visible viewport covered on Frame 0");
+    assert!(v.needs_window(offset, false), "deferred overscan triggers virtual_fill");
+    assert_eq!(v.unfilled(offset, false), 8, "4 rows above + 4 rows below remain unfilled");
+
+    // Frame 1 (Scroll via Remount): low_buffer bursts INDEXED_BUDGET (0.5 vp) per side -> 35..55.
+    let shown = std::mem::take(&mut v.shown);
+    v.select_with(offset, false, SelectBudget::Scroll(&shown), true);
+    v.shown = shown;
+    v.commit_mounted();
+    assert_eq!(v.range, 35..55, "Frame 1 hydrates full ±0.5 vp overscan");
+    assert!(!v.needs_window(offset, false), "list settles idle after Frame 1");
+    assert_eq!(v.unfilled(offset, false), 0);
+}

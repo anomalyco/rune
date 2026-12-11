@@ -23,9 +23,16 @@ fn shrink_cache_uses_1_25x_hysteresis_and_keeps_layouts_gauge_exact() {
         "320 entries should allocate a 512-bucket table, got cap {peak_cap}",
     );
 
-    // Advance one commit without re-touching commit 0's entries so `trim_unused()` drops the
-    // 160 unheld entries and retains the 160 held ones (`len == 160`, `1.25x == 200 <= 224`).
-    text.end_commit();
+    // Advance past the active trim age window without re-touching commit 0's entries so
+    // `trim_unused()` drops the 160 unheld entries and retains the 160 held ones
+    // (`len == 160`, `1.25x == 200 <= 224`).
+    #[cfg(not(target_arch = "wasm32"))]
+    let age_commits = super::super::evict::TRIM_MAX_AGE_COMMITS + 1;
+    #[cfg(target_arch = "wasm32")]
+    let age_commits = 1;
+    for _ in 0..age_commits {
+        text.end_commit();
+    }
     text.trim_unused();
 
     assert_eq!(text.layouts.len(), 160);

@@ -84,7 +84,7 @@ const STALE_COMMITS: u64 = 1024;
 /// and never advance `commit_generation()`; a wall-clock TTL lets periodic native `TrimUnused` and
 /// active `insert` sweeps reclaim abandoned-tab caches even when commits stall.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(15);
+pub(crate) const STALE_WALL_AGE: Duration = Duration::from_secs(60);
 /// Minimum commit advance between active stale-entry sweeps on `insert`.
 const SWEEP_INTERVAL: u64 = 64;
 
@@ -252,7 +252,16 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         self.map.keys()
     }
 
-    /// Drops entries not used in any live runtime's last commit and shrinks sparse capacity at rest.
+    /// Drops every cached entry, releases bucket table capacity, and zeroes the gauge.
+    #[allow(dead_code)]
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.finish_rest();
+    }
+
+    /// Drops entries not used in any live runtime's last commit (preserving a bounded 25% warm LRU
+    /// floor of recent non-stale entries on native desktop so pausing to read does not cold-start
+    /// the next tab switch) and shrinks sparse capacity at rest.
     pub(crate) fn rest(&mut self) {
         if self.per_runtime {
             self.rest_at(rune::runtime_commit_generation());
@@ -260,15 +269,87 @@ impl<K: Hash + Eq, V> Budget<K, V> {
         }
         let now = rune::commit_generation();
         self.last_sweep = now;
-        self.map.retain(|_, s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
+        self.rest_retain(now, |s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
         self.finish_rest();
     }
 
-    /// Drops entries not used in `now` (this runtime's last commit) and shrinks sparse capacity.
+    /// Drops entries not used in `now` (this runtime's last commit, preserving a bounded 25% warm
+    /// LRU floor of recent non-stale entries on native desktop) and shrinks sparse capacity.
     pub(crate) fn rest_at(&mut self, now: u64) {
         self.last_sweep = now;
-        self.map.retain(|_, s| now > 0 && s.commit == now);
+        self.rest_retain(now, |s| now > 0 && s.commit == now);
         self.finish_rest();
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn rest_retain(&mut self, _now: u64, mut is_live: impl FnMut(&Slot<V>) -> bool) {
+        self.map.retain(|_, s| is_live(s));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rest_retain(&mut self, now: u64, mut is_live: impl FnMut(&Slot<V>) -> bool) {
+        let warm_floor = if now > 0 { self.limit / 4 } else { 0 };
+        if warm_floor == 0 {
+            self.map.retain(|_, s| is_live(s));
+            return;
+        }
+        let wall = now_wall();
+        let mut has_stale_cold = false;
+        let mut warm_bytes = 0usize;
+        for s in self.map.values() {
+            if is_live(s) {
+                continue;
+            }
+            let fresh =
+                s.commit > 0 && now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, wall);
+            if fresh {
+                warm_bytes = warm_bytes.saturating_add(s.bytes);
+            } else {
+                has_stale_cold = true;
+            }
+        }
+        if !has_stale_cold && warm_bytes <= warm_floor {
+            return;
+        }
+        if warm_bytes <= warm_floor {
+            self.map.retain(|_, s| {
+                is_live(s)
+                    || (s.commit > 0
+                        && now.saturating_sub(s.commit) <= STALE_COMMITS
+                        && !wall_stale(s.touched_at, wall))
+            });
+            return;
+        }
+        // Keep the newest non-live entries (highest `used` stamp first) within `warm_floor`.
+        let mut cold: Vec<(u64, usize)> = self
+            .map
+            .values()
+            .filter(|&s| !is_live(s))
+            .filter_map(|s| {
+                let fresh =
+                    s.commit > 0 && now.saturating_sub(s.commit) <= STALE_COMMITS && !wall_stale(s.touched_at, wall);
+                fresh.then_some((s.used, s.bytes))
+            })
+            .collect();
+        cold.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut kept_bytes = 0usize;
+        let mut min_kept_used: Option<u64> = None;
+        for (used, b) in cold {
+            if kept_bytes.saturating_add(b) > warm_floor {
+                break;
+            }
+            kept_bytes += b;
+            min_kept_used = Some(used);
+        }
+        self.map.retain(|_, s| {
+            is_live(s)
+                || min_kept_used.is_some_and(|cutoff| {
+                    s.commit > 0
+                        && now.saturating_sub(s.commit) <= STALE_COMMITS
+                        && !wall_stale(s.touched_at, wall)
+                        && s.used >= cutoff
+                })
+        });
     }
 
     /// Sweeps stale entries older than [`STALE_COMMITS`] (or [`STALE_WALL_AGE`] on native) and

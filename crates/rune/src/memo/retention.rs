@@ -55,15 +55,24 @@ impl MemoGauges {
 }
 
 /// Number of consecutive unmounted commits an image-free, non-secure memo entry stays cached
-/// before age eviction drops it. Keeps back-and-forth tab switches warm even during high-rate
-/// streaming while shedding older tabs quickly during rapid switching.
+/// before age eviction drops it. Native desktop keeps 128 commits warm across multi-tab switching
+/// and streaming; `wasm32` keeps a tighter 16-commit ceiling for iOS Safari Jetsam headroom.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const COLD_GRACE_COMMITS: u64 = 128;
+#[cfg(target_arch = "wasm32")]
 pub(crate) const COLD_GRACE_COMMITS: u64 = 16;
 
 /// Maximum number of unmounted (cold) entries retained across all inactive tabs/subtrees.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const COLD_MAX_ENTRIES: usize = 2048;
+#[cfg(target_arch = "wasm32")]
 pub(crate) const COLD_MAX_ENTRIES: usize = 256;
 
 /// Maximum approximate heap bytes retained by unmounted (cold) memo entries across inactive
 /// tabs/subtrees before oldest-first LRU eviction drops them alongside `COLD_MAX_ENTRIES`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const COLD_MAX_BYTES: u64 = 12 << 20;
+#[cfg(target_arch = "wasm32")]
 pub(crate) const COLD_MAX_BYTES: u64 = 3 << 20;
 
 /// Marks `e` live (`cold_since = 0`, cold clock stamp cleared), transferring its bytes from
@@ -370,14 +379,19 @@ impl MemoCache {
                         id: e.id.clone(),
                     }),
             );
-            // Break same-(cold_since, pass) ties by shallower nesting depth then shorter id first
-            // so enclosing parent memos drop before their nested child memos ("parent" before
-            // "parent/child"), letting children's `Rc<Built>` refcounts reach zero once evicted too.
             if cold_bytes <= max_cold_bytes {
+                // Entry-count pressure while already within the byte cap: break same-(cold_since,
+                // pass) ties deepest-first so nested leaf `digest_entries` evict before shallow
+                // depth-0 parent row memos, preserving O(1) parent hits on tab return.
                 let excess = cold_count - max_cold;
                 if excess < scratch.len() {
                     scratch.select_nth_unstable_by_key(excess, |item| {
-                        (item.cold_since, item.pass, item.depth, item.sort_len)
+                        (
+                            item.cold_since,
+                            item.pass,
+                            std::cmp::Reverse(item.depth),
+                            std::cmp::Reverse(item.sort_len),
+                        )
                     });
                 }
                 for item in scratch.drain(..excess) {
@@ -388,16 +402,46 @@ impl MemoCache {
                     }
                 }
             } else {
+                // Byte-budget pressure: evict oldest cohorts first and enclosing parents before
+                // their own nested children so evicted children's `Rc<Built>` refcounts actually
+                // reach zero, while cascading each evicted parent's cold nested subtree immediately
+                // so sibling depth-0 row memos stay intact instead of wiping all parents before any
+                // leaf is reclaimed.
                 scratch.sort_unstable_by_key(|item| {
                     (item.cold_since, item.pass, item.depth, item.sort_len)
                 });
+                let mut cascade: Vec<super::EntryKey> = Vec::new();
                 for item in scratch.drain(..) {
                     if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
                         break;
                     }
-                    if let Some(removed) = self.remove_entry(&item.id) {
-                        cold_count -= 1;
-                        cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                    let Some(removed) = self.remove_entry(&item.id) else {
+                        continue;
+                    };
+                    cold_count -= 1;
+                    cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&removed));
+                    cascade.extend(removed.nested.iter().cloned());
+                    while let Some(nid) = cascade.pop() {
+                        if cold_count <= max_cold && cold_bytes <= max_cold_bytes {
+                            cascade.clear();
+                            break;
+                        }
+                        let is_cold = match &nid {
+                            super::EntryKey::Named(name) => {
+                                self.entries.get(name).is_some_and(|e| e.cold_since != 0)
+                            }
+                            super::EntryKey::Digest(dk) => {
+                                self.digest_entries.get(dk).is_some_and(|e| e.cold_since != 0)
+                            }
+                        };
+                        if !is_cold {
+                            continue;
+                        }
+                        if let Some(child) = self.remove_entry(&nid) {
+                            cold_count -= 1;
+                            cold_bytes = cold_bytes.saturating_sub(entry_cold_bytes(&child));
+                            cascade.extend(child.nested.iter().cloned());
+                        }
                     }
                 }
             }

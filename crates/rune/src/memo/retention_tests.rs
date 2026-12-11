@@ -593,9 +593,18 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
     use super::built::CLOSURE_BOX_BYTES;
     use super::retention::{COLD_GRACE_COMMITS, COLD_MAX_BYTES, COLD_MAX_ENTRIES};
 
-    assert_eq!(COLD_GRACE_COMMITS, 16);
-    assert_eq!(COLD_MAX_ENTRIES, 256);
-    assert_eq!(COLD_MAX_BYTES, 3 << 20);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        assert_eq!(COLD_GRACE_COMMITS, 128);
+        assert_eq!(COLD_MAX_ENTRIES, 2048);
+        assert_eq!(COLD_MAX_BYTES, 12 << 20);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        assert_eq!(COLD_GRACE_COMMITS, 16);
+        assert_eq!(COLD_MAX_ENTRIES, 256);
+        assert_eq!(COLD_MAX_BYTES, 3 << 20);
+    }
 
     let enter_cache = |cache: MemoCache| {
         enter(
@@ -740,9 +749,12 @@ fn entry_cold_bytes_accounts_for_handlers_text_rare_virtual_rows_and_reads() {
 }
 
 #[test]
-fn default_cold_max_bytes_enforces_three_mib_ceiling() {
+fn default_cold_max_bytes_enforces_target_ceiling() {
     use super::retention::COLD_MAX_BYTES;
 
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(COLD_MAX_BYTES, 12 << 20);
+    #[cfg(target_arch = "wasm32")]
     assert_eq!(COLD_MAX_BYTES, 3 << 20);
 
     let enter_cache = |cache: MemoCache| {
@@ -763,9 +775,9 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
         )
     };
 
-    // Four 900 KiB cold memos (~3.52 MiB total) exceed the 3 MiB default cap (even though they
-    // would have fit under the old 6 MiB cap): oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
-    let chunk = 900 * 1024;
+    // Four chunks of 30% of COLD_MAX_BYTES (~120% total) exceed the default cap while three (~90%)
+    // fit: oldest evicts so cold bytes stay <= COLD_MAX_BYTES.
+    let chunk = (COLD_MAX_BYTES as usize) * 3 / 10;
     let mut cache = MemoCache::default();
     for id in ["c0", "c1", "c2", "c3"] {
         let since = cache.next_pass();
@@ -782,22 +794,22 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
 
     assert!(
         cache.cold_bytes() <= COLD_MAX_BYTES,
-        "default cold cap must hold cold bytes ({}) <= 3 MiB ({COLD_MAX_BYTES})",
+        "default cold cap must hold cold bytes ({}) <= COLD_MAX_BYTES ({COLD_MAX_BYTES})",
         cache.cold_bytes(),
     );
-    assert!(!cache.entries.contains_key("c0"), "oldest 900 KiB cold memo evicted past 3 MiB");
-    assert!(cache.entries.contains_key("c1"), "three newest 900 KiB memos (~2.64 MiB) fit");
+    assert!(!cache.entries.contains_key("c0"), "oldest cold memo evicted past COLD_MAX_BYTES");
+    assert!(cache.entries.contains_key("c1"), "three newest cold memos (~90% of cap) fit");
     assert!(cache.entries.contains_key("c2"));
     assert!(cache.entries.contains_key("c3"));
     assert!(cache.entries.contains_key("live"));
 
-    // A single entry exceeding 3 MiB stays live while mounted and drops immediately on unmount.
+    // A single entry exceeding COLD_MAX_BYTES stays live while mounted and drops immediately on unmount.
     let since = cache.next_pass();
     let g = enter_cache(cache);
-    drop(memo("oversized", 0u32, || text("y".repeat(3 << 20))));
+    drop(memo("oversized", 0u32, || text("y".repeat(COLD_MAX_BYTES as usize))));
     cache = g.finish().0;
     cache.keep_since(since, f64::NAN);
-    assert!(cache.entries.contains_key("oversized"), "live entry over 3 MiB stays cached");
+    assert!(cache.entries.contains_key("oversized"), "live entry over COLD_MAX_BYTES stays cached");
 
     let since = cache.next_pass();
     let g = enter_cache(cache);
@@ -806,9 +818,95 @@ fn default_cold_max_bytes_enforces_three_mib_ceiling() {
     cache.keep_since(since, f64::NAN);
     assert!(
         !cache.entries.contains_key("oversized"),
-        "cold entry over 3 MiB drops immediately on unmount",
+        "cold entry over COLD_MAX_BYTES drops immediately on unmount",
     );
     assert!(cache.cold_bytes() <= COLD_MAX_BYTES);
+}
+
+#[test]
+fn cold_count_eviction_drops_deep_leaves_before_shallow_row_memos_and_byte_cap_preserves_siblings() {
+    let enter_cache = |cache: MemoCache| {
+        enter(
+            cache,
+            Env::new(true, 1.0),
+            crate::SystemAccent::DEFAULT,
+            false,
+            false,
+            false,
+            0,
+            true,
+            [0; 6],
+            (200.0, 200.0),
+            crate::runtime::ViewportMetrics::from_window_size((200.0, 200.0)),
+            None,
+            LayoutRects::default(),
+        )
+    };
+
+    // 1. Entry-count cap while under byte cap: 4 depth-0 row memos each with 3 nested depth-1
+    //    digest leaves (16 cold entries total). Capping to 6 entries must evict deep leaves first
+    //    and preserve all 4 shallow depth-0 row memos for O(1) warm tab return.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for r in 0..4u64 {
+        drop(memo(format!("row-{r}"), 0u32, move || {
+            col().children((0..3u64).map(move |l| {
+                cached((r + 1, l + 100), move || text(format!("leaf {r}:{l}")))
+            }))
+        }));
+    }
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 32, 64);
+    assert_eq!(cache.entries.len(), 4);
+    assert_eq!(cache.digest_entries.len(), 12);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other-tab", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_budget(since, 32, 6);
+
+    for r in 0..4u64 {
+        assert!(
+            cache.entries.contains_key(format!("row-{r}").as_str()),
+            "depth-0 row memo row-{r} must survive count-cap eviction ahead of nested leaves",
+        );
+    }
+    assert_eq!(
+        cache.digest_entries.len(),
+        2,
+        "10 of 12 deeper nested leaf digest_entries evicted first",
+    );
+
+    // 2. Byte-cap pressure across 6 sibling depth-0 rows with ~2 KiB nested leaves each (~15 KiB
+    //    total): capping to 9 KiB cascades each evicted row with its own leaves instead of
+    //    evicting all 6 depth-0 parents before reclaiming any leaf.
+    let mut cache = MemoCache::default();
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    for r in 0..6u64 {
+        drop(memo(format!("srow-{r}"), 0u32, move || {
+            col().child(cached((r + 10, 1), || text("z".repeat(2048))))
+        }));
+    }
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 64, 64 * 1024);
+
+    let since = cache.next_pass();
+    let g = enter_cache(cache);
+    drop(memo("other-tab", 0u32, el));
+    cache = g.finish().0;
+    cache.keep_since_with_byte_budget(since, 32, 64, 9 * 1024);
+
+    assert!(cache.cold_bytes() <= 9 * 1024);
+    let surviving_rows = (0..6u64)
+        .filter(|r| cache.entries.contains_key(format!("srow-{r}").as_str()))
+        .count();
+    assert!(
+        surviving_rows >= 2,
+        "byte-cap cascade must preserve complete sibling depth-0 row memos (survived={surviving_rows})",
+    );
 }
 
 #[test]

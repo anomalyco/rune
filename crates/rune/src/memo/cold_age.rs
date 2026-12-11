@@ -19,9 +19,10 @@
 //! are no-ops.
 
 /// Seconds a proven-cold memo entry stays cached before the native `TrimUnused` sweep drops it.
-/// The sweep runs every 30 s of sustained drawing, so an entry can reach ~45 s before it goes.
+/// The sweep runs every 30 s of sustained drawing, keeping recently visited tabs warm for at least
+/// a minute before age expiry reclaims them.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) const COLD_MAX_AGE_SECS: f64 = 15.0;
+pub(crate) const COLD_MAX_AGE_SECS: f64 = 60.0;
 
 /// The unset stamp of a live (or never-stamped) entry.
 #[cfg(not(target_arch = "wasm32"))]

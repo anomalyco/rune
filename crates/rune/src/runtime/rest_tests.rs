@@ -46,6 +46,13 @@ fn runtime_rest_shrinks_retained_tables_prunes_exited_paths_and_preserves_paint_
     assert!(rt.tree.nodes.capacity() <= 128, "nodes capacity shrank: {}", rt.tree.nodes.capacity());
     assert!(rt.tree.spare_nodes.capacity() <= 128, "spare_nodes shrank: {}", rt.tree.spare_nodes.capacity());
     assert!(rt.paint.inh_scratch.capacity() <= 128, "inh_scratch shrank: {}", rt.paint.inh_scratch.capacity());
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        rt.text.cached_layout_count() < 600,
+        "native visible rest trims 1500 stale layouts down to 1 MiB warm floor: {}",
+        rt.text.cached_layout_count(),
+    );
+    #[cfg(target_arch = "wasm32")]
     assert!(rt.text.cached_layout_count() <= 2, "only start-page layout kept: {}", rt.text.cached_layout_count());
 
     // Subsequent frame must render cleanly with zero PaintKeep self-check mismatches (strict mode).
@@ -541,6 +548,12 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     let commits_before = rt.stats.commits;
     let page0_height = rt.core().images.pages[0].height;
     let memo_before = rt.core().commit.memo_len();
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        memo_before, 400,
+        "native cold memos stay warm up to COLD_MAX_ENTRIES (2048) within COLD_GRACE_COMMITS: {memo_before}",
+    );
+    #[cfg(target_arch = "wasm32")]
     assert!((200..=256).contains(&memo_before), "cold memos stay warm up to COLD_MAX_ENTRIES within COLD_GRACE_COMMITS before trim: {memo_before}");
     rt.core_mut().images.clear_page_uploads(0);
 
@@ -549,6 +562,13 @@ fn runtime_trim_unused_reclaims_caches_without_dirtying_view_or_stopping_loops()
     assert!(!rt.core().commit.dirty, "trim_unused must not mark the view dirty");
     assert_eq!(rt.stats.commits, commits_before, "trim_unused must not trigger a commit");
     assert_eq!(rt.core().commit.memo_len(), memo_before, "trim_unused preserves in-grace cold memos");
+    #[cfg(not(target_arch = "wasm32"))]
+    assert!(
+        rt.core().text.cached_layout_count() >= 400,
+        "native active trim keeps recent inactive-tab text layouts warm within STALE_BYTES: {}",
+        rt.core().text.cached_layout_count(),
+    );
+    #[cfg(target_arch = "wasm32")]
     assert!(rt.core().text.cached_layout_count() <= 4, "stale text layouts dropped: {}", rt.core().text.cached_layout_count());
     assert!(rt.core().tree.path_ids.len() < 32, "exited paths pruned: {}", rt.core().tree.path_ids.len());
     assert_eq!(rt.core().images.pages.len(), 1, "only pinned image's page stays live");

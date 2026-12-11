@@ -27,6 +27,10 @@ pub(crate) enum SelectBudget<'a> {
     /// Freshly mounted, restored, or replaced bottom-pinned settle pass: mount 100% of visible
     /// rows plus `PINNED_FIRST_GUARD` above and mark [`PinnedFill::Deferred`] if any rows remain.
     PinnedFirst(&'a HashSet<String>),
+    /// Freshly mounted, restored, or replaced unpinned (scrolled-up) settle pass: mount 100% of
+    /// visible rows plus `PINNED_FIRST_GUARD` around the viewport on Frame 0 so offscreen overscan
+    /// hydrates progressively on subsequent `virtual_fill` frames instead of synchronously.
+    UnpinnedFirst(&'a HashSet<String>),
     /// Incremental bottom-pinned overscan fill: mount 100% of visible rows plus up to
     /// `INDEXED_BUDGET` (at least one unmounted row) above per frame while keeping
     /// [`PinnedFill::Deferred`] until `start == full_start`.
@@ -45,14 +49,16 @@ impl<'a> SelectBudget<'a> {
         lands: bool,
         committing: bool,
         force_all: bool,
-        fresh_pinned: bool,
+        fresh_window: bool,
         deferred_pinned_fill: bool,
         shown: &'a HashSet<String>,
     ) -> Self {
         if !(indexed && spreads && !rescaled) {
             Self::None
-        } else if pinned && lands && committing && !force_all && fresh_pinned {
+        } else if pinned && lands && committing && !force_all && fresh_window {
             Self::PinnedFirst(shown)
+        } else if !pinned && lands && committing && !force_all && fresh_window {
+            Self::UnpinnedFirst(shown)
         } else if pinned && committing && !force_all && deferred_pinned_fill {
             Self::PinnedFill(shown)
         } else if !lands {
@@ -180,18 +186,10 @@ impl VirtualList {
                 self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
             }
             SelectBudget::PinnedFirst(shown) if pinned => {
-                let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
-                let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
-                let any_visible = !shown.is_empty() && (first..last).any(|r| {
-                    let first_k = self.first_item_of_row(r);
-                    first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
-                });
-                if any_visible {
-                    (full_start, full_end)
-                } else {
-                    let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
-                    self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
-                }
+                self.select_viewport_first(offset, full_start, full_end, pad, gap, vp, est, shown)
+            }
+            SelectBudget::UnpinnedFirst(shown) if !pinned => {
+                self.select_viewport_first(offset, full_start, full_end, pad, gap, vp, est, shown)
             }
             SelectBudget::PinnedFill(shown) if pinned => {
                 let budget_px = if vp > 0.0 && self.overscan_vp() > 0.0 {
@@ -233,6 +231,33 @@ impl VirtualList {
             };
         }
         self.place(start..end);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn select_viewport_first(
+        &self,
+        offset: f64,
+        full_start: usize,
+        full_end: usize,
+        pad: f64,
+        gap: f64,
+        vp: f64,
+        est: f64,
+        shown: &HashSet<String>,
+    ) -> (usize, usize) {
+        let first = self.extents.first_ending_after_with_pad(pad, offset).max(full_start);
+        let last = self.extents.first_starting_at_or_after_with_pad(pad, offset + vp).max(first);
+        let any_visible = !shown.is_empty()
+            && (first..last).any(|r| {
+                let first_k = self.first_item_of_row(r);
+                first_k < self.keys.len() && shown.contains(self.keys[first_k].as_str())
+            });
+        if any_visible {
+            (full_start, full_end)
+        } else {
+            let budget_px = vp * f64::from(PINNED_FIRST_GUARD.min(self.overscan_vp()));
+            self.select_budgeted(offset, full_start, full_end, pad, gap, vp, est, shown, budget_px)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

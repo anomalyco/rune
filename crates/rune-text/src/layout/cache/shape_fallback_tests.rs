@@ -11,6 +11,10 @@ fn evicting_definite_layout_repoints_shapes_to_surviving_repeat_probe() {
         let spec = TextInput { shape_key, ..TextInput::plain(sample, &[], style) };
         drop(text.layout_for_spec(&spec, 1.0, Some(240.0), Alignment::Start));
         text.end_commit();
+        #[cfg(not(target_arch = "wasm32"))]
+        for _ in 0..super::evict::TRIM_MAX_AGE_COMMITS {
+            text.end_commit();
+        }
         let probe = text.layout_for_spec(&spec, 1.0, None, Alignment::Start);
         assert_eq!((probe.len(), text.shaped, text.cached_layout_count()), (1, 1, 2));
         drop(probe);
