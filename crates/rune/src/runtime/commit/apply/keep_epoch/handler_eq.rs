@@ -179,7 +179,7 @@ pub(super) fn same_handlers(a: &crate::cold::Cold<crate::el::Handlers>, b: &crat
 
 fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) -> bool {
     let crate::el::HandlersRare {
-        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck,
+        on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck,
         on_spellcheck_languages, modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
         on_middle_press, on_any_press, on_pressing_change, on_focus_change,
         on_focus_within_change, hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock,
@@ -198,6 +198,7 @@ fn same_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare) 
                 && xa.iter().zip(xb.iter()).all(|(x, y)| x.id == y.id && x.label == y.label),
             _ => false,
         }
+        && a.on_magic_tap.is_some() == on_magic_tap.is_some()
         && a.on_paste.as_ref().map(|p| p.rich) == on_paste.as_ref().map(|p| p.rich)
         && a.on_window_focus.is_some() == on_window_focus.is_some()
         && a.on_spellcheck.as_ref().map(|(on, _)| *on) == on_spellcheck.as_ref().map(|(on, _)| *on)

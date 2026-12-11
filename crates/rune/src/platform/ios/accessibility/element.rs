@@ -21,7 +21,7 @@ use super::super::display_link::WakeSlot;
 use super::{
     dispatch_a11y_activate, dispatch_a11y_custom_action, dispatch_a11y_decrement,
     dispatch_a11y_element_focused, dispatch_a11y_escape, dispatch_a11y_increment,
-    dispatch_a11y_scroll, new_mutable_array, uikit_traits,
+    dispatch_a11y_magic_tap, dispatch_a11y_scroll, new_mutable_array, uikit_traits,
 };
 
 macro_rules! set_opt_str {
@@ -148,6 +148,10 @@ fn rune_a11y_element_class() -> &'static AnyClass {
             builder.add_method(
                 sel!(accessibilityPerformEscape),
                 elem_perform_escape as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+            );
+            builder.add_method(
+                sel!(accessibilityPerformMagicTap),
+                elem_perform_magic_tap as extern "C" fn(*mut AnyObject, Sel) -> Bool,
             );
             builder.add_method(
                 sel!(accessibilityElementDidBecomeFocused),
@@ -288,6 +292,28 @@ extern "C" fn elem_perform_escape(this: *mut AnyObject, _cmd: Sel) -> Bool {
     };
     // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
     let ok = unsafe { dispatch_a11y_escape(&view) };
+    if ok { Bool::YES } else { Bool::NO }
+}
+
+extern "C" fn elem_perform_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
+    if this.is_null() {
+        return Bool::NO;
+    }
+    // SAFETY: UIKit invokes `accessibilityPerformMagicTap` on a live element on the main thread.
+    let bridge = unsafe { bridge_ptr(&*this) };
+    if bridge.is_null() {
+        return Bool::NO;
+    }
+    // SAFETY: `bridge` lives until `elem_dealloc`.
+    let (view, node_id) = unsafe {
+        let b = &*bridge;
+        (b.slot.upgrade(), b.node_id)
+    };
+    let Some(view) = view else {
+        return Bool::NO;
+    };
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let ok = unsafe { dispatch_a11y_magic_tap(&view, Some(node_id)) };
     if ok { Bool::YES } else { Bool::NO }
 }
 

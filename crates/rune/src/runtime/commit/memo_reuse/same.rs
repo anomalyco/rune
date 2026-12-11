@@ -399,6 +399,7 @@ fn same_handlers_rare(
     let crate::el::HandlersRare {
         on_a11y_action,
         custom_a11y_actions,
+        on_magic_tap,
         on_paste,
         on_window_focus,
         on_spellcheck,
@@ -467,6 +468,7 @@ fn same_handlers_rare(
         && opt_rc_eq(&a.key_layer_up, key_layer_up)
         && opt_rc_eq(&a.menu_bar_key, menu_bar_key)
         && opt_rc_eq(&a.on_a11y_action, on_a11y_action)
+        && opt_rc_eq(&a.on_magic_tap, on_magic_tap)
         && match (&a.custom_a11y_actions, custom_a11y_actions) {
             (None, None) => true,
             (Some(xa), Some(xb)) => xa.len() == xb.len()

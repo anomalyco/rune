@@ -100,6 +100,7 @@ fn handlers_heap_bytes(h: &crate::el::Handlers, shared_rare: bool) -> usize {
             .saturating_add(opt_box_bytes(&r.app_drag))
             .saturating_add(opt_box_bytes(&r.app_drop));
         closures += usize::from(r.on_a11y_action.is_some())
+            + usize::from(r.on_magic_tap.is_some())
             + usize::from(r.on_paste.is_some())
             + usize::from(r.on_window_focus.is_some())
             + usize::from(r.on_spellcheck.is_some())

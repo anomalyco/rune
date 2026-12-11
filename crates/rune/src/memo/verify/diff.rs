@@ -613,7 +613,7 @@ fn diff_handlers(a: &Handlers, b: &Handlers, path: &str) -> Option<MemoDiff> {
 
 fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, path: &str) -> Option<MemoDiff> {
     let crate::el::HandlersRare {
-        on_a11y_action, custom_a11y_actions, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
+        on_a11y_action, custom_a11y_actions, on_magic_tap, on_paste, on_window_focus, on_spellcheck, on_spellcheck_languages,
         modal, on_escape, key_layer, key_layer_up, menu_bar_key, on_double_press,
         on_middle_press, on_any_press, on_pressing_change, on_focus_change, on_focus_within_change,
         hover_delay, hover_tracks_bounds, wheel_passes_below, on_pointer_move, pointer_lock, gestures, on_drag,
@@ -658,6 +658,7 @@ fn diff_handlers_rare(a: &crate::el::HandlersRare, b: &crate::el::HandlersRare, 
         return Some(diff(path, "handler options", None));
     }
     let same_presence = a.on_a11y_action.is_some() == on_a11y_action.is_some()
+        && a.on_magic_tap.is_some() == on_magic_tap.is_some()
         && a.on_window_focus.is_some() == on_window_focus.is_some()
         && a.on_spellcheck_languages.is_some() == on_spellcheck_languages.is_some()
         && a.on_escape.is_some() == on_escape.is_some()

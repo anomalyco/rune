@@ -254,6 +254,28 @@ impl<S: 'static> Runtime<S> {
         /// back to `y = 0`, gliding smoothly unless reduced motion is active (such as an iOS
         /// status-bar tap). Returns `true` when a container moved or started gliding.
         driver pub fn scroll_to_top(&mut self) -> bool;
+        /// Dispatches an iOS VoiceOver Magic Tap (two-finger double tap,
+        /// `accessibilityPerformMagicTap`) starting from the currently focused element, bubbling
+        /// through live, enabled, modal-allowed [`El::on_magic_tap`](crate::El::on_magic_tap)
+        /// ancestors and falling back to [`App::on_magic_tap`](crate::App::on_magic_tap).
+        ///
+        /// Returns `true` only when a handler handled the gesture; returns `false` when unhandled
+        /// (so iOS runs its system default) or called re-entrantly. On Android, desktop, and web
+        /// this gesture is never sent by the host; tests may call this method directly.
+        ///
+        /// ```
+        /// # use rune::{App, AppSpec, Env, el};
+        /// let spec = AppSpec::new("Player", (200.0, 120.0), || false, |_, _| el());
+        /// let mut rt = App::new(spec)
+        ///     .on_magic_tap(|playing, _| { *playing = !*playing; true })
+        ///     .headless_runtime((200.0, 120.0), Env::default());
+        /// rt.frame(0.0);
+        /// assert!(rt.perform_magic_tap());
+        /// assert!(rt.state);
+        /// ```
+        driver pub fn perform_magic_tap(&mut self) -> bool;
+        #[cfg(any(all(target_os = "ios", feature = "accessibility"), test))]
+        driver pub(crate) fn perform_magic_tap_node(&mut self, target: accesskit::NodeId) -> bool;
 
         // ── Keys, IME, physical & modifiers ────────────────────────────────────────────────────────
 

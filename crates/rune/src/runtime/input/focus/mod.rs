@@ -5,6 +5,9 @@ use crate::edit::Key;
 
 pub(in crate::runtime) mod access_keys;
 mod keys;
+mod magic_tap;
+#[cfg(test)]
+mod magic_tap_tests;
 mod query;
 mod set;
 mod sync;

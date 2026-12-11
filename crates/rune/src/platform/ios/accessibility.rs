@@ -79,6 +79,10 @@ pub(super) unsafe fn register_view_methods(builder: &mut ClassBuilder) {
             sel!(accessibilityPerformEscape),
             view_accessibility_escape as extern "C" fn(*mut AnyObject, Sel) -> Bool,
         );
+        builder.add_method(
+            sel!(accessibilityPerformMagicTap),
+            view_accessibility_magic_tap as extern "C" fn(*mut AnyObject, Sel) -> Bool,
+        );
     }
 }
 
@@ -232,6 +236,9 @@ pub(super) struct IosAccessibilityHost {
     elements_by_node: HashMap<u64, Retained<AnyObject>>,
     live_ids: FxHashSet<u64>,
     cached_array: Option<Retained<AnyObject>>,
+    /// Suppresses duplicate container-chain dispatch when `RuneAccessibilityElement`'s
+    /// `accessibilityPerformMagicTap` just declined and UIKit walks up to `RuneView`.
+    magic_tap_declined_by_element: bool,
 }
 
 impl IosAccessibilityHost {
@@ -241,6 +248,7 @@ impl IosAccessibilityHost {
             elements_by_node: HashMap::default(),
             live_ids: FxHashSet::default(),
             cached_array: None,
+            magic_tap_declined_by_element: false,
         }
     }
 
@@ -253,6 +261,7 @@ impl IosAccessibilityHost {
         self.elements_by_node = HashMap::default();
         self.live_ids = FxHashSet::default();
         self.cached_array = None;
+        self.magic_tap_declined_by_element = false;
     }
 
     pub(super) fn request_settings_refresh(&self) {
@@ -447,6 +456,17 @@ extern "C" fn view_accessibility_escape(this: *mut AnyObject, _cmd: Sel) -> Bool
     if ok { Bool::YES } else { Bool::NO }
 }
 
+extern "C" fn view_accessibility_magic_tap(this: *mut AnyObject, _cmd: Sel) -> Bool {
+    // SAFETY: UIKit invokes `accessibilityPerformMagicTap` on a `RuneView`; `retain_live_view`
+    // checks `WakeSlot::can_retain` so calling this mid-`dealloc` never resurrects `this`.
+    let Some(view) = (unsafe { retain_live_view(this) }) else {
+        return Bool::NO;
+    };
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let ok = unsafe { dispatch_a11y_magic_tap(&view, None) };
+    if ok { Bool::YES } else { Bool::NO }
+}
+
 unsafe fn dispatch_a11y_activate(view_ptr: *mut AnyObject, node_id: NodeId) -> bool {
     // SAFETY: caller guarantees `view_ptr` is a live `RuneView` on the main thread.
     unsafe {
@@ -551,6 +571,51 @@ unsafe fn dispatch_a11y_escape(view: &Retained<AnyObject>) -> bool {
         unsafe { step_view_retained(view, Event::Wake) };
     }
     had_modal || sent
+}
+
+unsafe fn dispatch_a11y_magic_tap(
+    view: &Retained<AnyObject>,
+    target: Option<NodeId>,
+) -> bool {
+    let view_ptr = Retained::as_ptr(view).cast_mut();
+    // SAFETY: `view` is a strongly retained live `RuneView` on the main thread.
+    let (handled, clear_slot) = unsafe {
+        with_inner_mut(view_ptr, |_, slot, inner| {
+            if target.is_none()
+                && std::mem::take(&mut inner.a11y.magic_tap_declined_by_element)
+            {
+                return (false, None);
+            }
+            let handled = inner.app.perform_magic_tap(target);
+            let clear_slot = if target.is_some() && !handled {
+                inner.a11y.magic_tap_declined_by_element = true;
+                Some(Arc::clone(slot))
+            } else {
+                inner.a11y.magic_tap_declined_by_element = false;
+                None
+            };
+            (handled, clear_slot)
+        })
+    }
+    .unwrap_or((false, None));
+    if let Some(slot) = clear_slot {
+        main_queue::on_main(move || {
+            if let Some(live) = slot.upgrade() {
+                let ptr = Retained::as_ptr(&live).cast_mut();
+                // SAFETY: main-queue dispatch with a strongly retained live `RuneView`.
+                drop(unsafe {
+                    with_inner_mut(ptr, |_, _, inner| {
+                        inner.a11y.magic_tap_declined_by_element = false;
+                    })
+                });
+            }
+        });
+    }
+    if handled {
+        // SAFETY: `ViewCell` borrow has ended; wake `RuneView` to commit the Magic Tap turn.
+        unsafe { step_view_retained(view, Event::Wake) };
+    }
+    handled
 }
 
 unsafe fn dispatch_a11y_status_changed(view: &Retained<AnyObject>) {

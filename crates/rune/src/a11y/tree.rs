@@ -38,11 +38,11 @@ pub(crate) use walk::virtual_set_pos;
 pub(super) use walk::own_content_print;
 
 /// The window or overlay itself.
-pub(super) const ROOT: AkId = AkId(1);
+pub(crate) const ROOT: AkId = AkId(1);
 /// The help tooltip Rune draws, when one shows.
 pub(crate) const TOOLTIP: AkId = AkId(2);
 /// `Tx::announce`'s live region.
-pub(super) const ANNOUNCER: AkId = AkId(3);
+pub(crate) const ANNOUNCER: AkId = AkId(3);
 /// Bits under an element's id for the nodes it owns: its text's lines, links and named inline
 /// icons.
 const SUB: u32 = 16;
@@ -63,7 +63,7 @@ pub(super) fn block_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (BLO
 pub(super) fn icon_id(id: NodeId, k: usize) -> AkId { AkId((id.0 << SUB) | (ICON_BASE + k as u64).min((1 << SUB) - 1)) }
 /// The runtime node an AccessKit id names, and which of its own nodes: 0 the element, a line
 /// `1..LINK_BASE`, a link `LINK_BASE..BLOCK_BASE`, a block `BLOCK_BASE..ICON_BASE`, a named inline icon from `ICON_BASE`.
-pub(super) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
+pub(crate) fn split_id(id: AkId) -> (NodeId, u64) { (NodeId(id.0 >> SUB), id.0 & ((1 << SUB) - 1)) }
 pub(super) fn sub_link(sub: u64) -> Option<usize> { (LINK_BASE..BLOCK_BASE).contains(&sub).then(|| (sub - LINK_BASE) as usize) }
 
 /// An activated tree: what the platform adapter holds, to diff the next update against.
