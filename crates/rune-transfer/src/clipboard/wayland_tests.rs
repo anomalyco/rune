@@ -80,6 +80,7 @@ fn data_control_preserves_primary_offer_while_another_seat_references_it() {
 fn window_device_is_absent_and_not_alive_without_held_clipboard() {
     assert!(super::DataControlBoard::window_device().is_none());
     let detached = super::DataControlBoard { worker: None };
+    assert!(detached.is_window_device());
     assert!(!super::Backend::is_alive(&detached));
 }
 

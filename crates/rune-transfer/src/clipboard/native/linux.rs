@@ -48,10 +48,34 @@ fn select_backend<W, X, A>(
 /// On GNOME Wayland with XWayland (`WAYLAND_DISPLAY` and `DISPLAY` both set), an early clipboard
 /// call before the first window binds `hold_clipboard()` can transiently open `X11` or `Arboard`.
 /// Once a native Wayland window holds `wl_data_device`, returning `false` lets `WorkerSlot` drop
-/// the XWayland fallback and reopen on `DataControlBoard::window_device()`.
+/// the XWayland fallback and reopen on `DataControlBoard::window_device()` — unless the fallback
+/// still owns an active selection (`holds_selection == true`), which must keep serving until
+/// ownership is released or replaced so the user's copied selection is not lost on upgrade.
 #[cfg(any(x11, test))]
-fn fallback_is_alive(backend_alive: bool, wayland_window_device_ready: bool) -> bool {
-    backend_alive && !wayland_window_device_ready
+fn fallback_is_alive(
+    backend_alive: bool,
+    holds_selection: bool,
+    wayland_window_device_ready: bool,
+) -> bool {
+    backend_alive && (holds_selection || !wayland_window_device_ready)
+}
+
+/// Resolves a Wayland primary-selection read, falling back to an on-demand X11 `PRIMARY` read
+/// only when `DataControlBoard` is backed by a window's `wl_data_device` (GNOME, which cannot
+/// read `PRIMARY` over `wl_data_device`) and returned `None`.
+#[cfg(any(x11, test))]
+fn read_wayland_primary<T>(
+    is_window_device: bool,
+    wayland_read: impl FnOnce() -> Option<T>,
+    x11_fallback: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    if let Some(value) = wayland_read() {
+        return Some(value);
+    }
+    if is_window_device {
+        return x11_fallback();
+    }
+    None
 }
 
 pub(super) enum LinuxBoard {
@@ -150,6 +174,13 @@ impl Backend for LinuxBoard {
     }
     fn primary_text(&mut self) -> Option<String> {
         match self {
+            #[cfg(x11)]
+            Self::Wayland(b) => read_wayland_primary(
+                b.is_window_device(),
+                || b.primary_text(),
+                X11Board::read_primary_text_once,
+            ),
+            #[cfg(not(x11))]
             Self::Wayland(b) => b.primary_text(),
             #[cfg(x11)]
             Self::X11(b) => b.primary_text(),
@@ -159,6 +190,13 @@ impl Backend for LinuxBoard {
     }
     fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
         match self {
+            #[cfg(x11)]
+            Self::Wayland(b) => read_wayland_primary(
+                b.is_window_device(),
+                || b.read_primary_format(mime),
+                || X11Board::read_primary_format_once(mime),
+            ),
+            #[cfg(not(x11))]
             Self::Wayland(b) => b.read_primary_format(mime),
             #[cfg(x11)]
             Self::X11(b) => b.read_primary_format(mime),
@@ -215,9 +253,13 @@ impl Backend for LinuxBoard {
         match self {
             Self::Wayland(b) => b.is_alive(),
             #[cfg(x11)]
-            Self::X11(b) => fallback_is_alive(b.is_alive(), wayland::has_clipboard()),
+            Self::X11(b) => {
+                fallback_is_alive(b.is_alive(), b.holds_selection(), wayland::has_clipboard())
+            }
             #[cfg(x11)]
-            Self::Arboard(b) => fallback_is_alive(b.is_alive(), wayland::has_clipboard()),
+            Self::Arboard(b) => {
+                fallback_is_alive(b.is_alive(), b.holds_selection(), wayland::has_clipboard())
+            }
         }
     }
 }
@@ -231,7 +273,7 @@ mod tests {
 
     use zeroize::Zeroizing;
 
-    use super::{SelectedBackend, fallback_is_alive, select_backend};
+    use super::{SelectedBackend, fallback_is_alive, read_wayland_primary, select_backend};
     use crate::clipboard::native::WorkerSlot;
     use crate::clipboard::{Backend, ClipboardWrite, Purpose, Reply, Request};
 
@@ -295,16 +337,99 @@ mod tests {
     }
 
     #[test]
-    fn fallback_is_alive_retires_xwayland_once_wayland_window_device_is_ready() {
-        assert!(fallback_is_alive(true, false));
-        assert!(!fallback_is_alive(false, false));
-        assert!(!fallback_is_alive(true, true));
-        assert!(!fallback_is_alive(false, true));
+    fn fallback_is_alive_retires_xwayland_only_when_idle_and_window_device_is_ready() {
+        // Without window_device ready, alive fallback stays alive regardless of selection state.
+        assert!(fallback_is_alive(true, false, false));
+        assert!(fallback_is_alive(true, true, false));
+        assert!(!fallback_is_alive(false, false, false));
+        assert!(!fallback_is_alive(false, true, false));
+
+        // Once window_device is ready, retire only when no active selection is held.
+        assert!(!fallback_is_alive(true, false, true));
+        assert!(fallback_is_alive(true, true, true));
+        assert!(!fallback_is_alive(false, false, true));
+        assert!(!fallback_is_alive(false, true, true));
+    }
+
+    #[test]
+    fn read_wayland_primary_falls_back_to_x11_only_on_window_device_miss() {
+        let x11_calls = RefCell::new(0usize);
+
+        // 1. Data-control board with PRIMARY value: uses Wayland directly, never touches X11.
+        let text = read_wayland_primary(
+            false,
+            || Some("from-data-control".to_owned()),
+            || {
+                *x11_calls.borrow_mut() += 1;
+                Some("from-x11".to_owned())
+            },
+        );
+        assert_eq!(text.as_deref(), Some("from-data-control"));
+        assert_eq!(*x11_calls.borrow(), 0);
+
+        // 2. Data-control board with empty PRIMARY: stays None, never probes X11.
+        let text = read_wayland_primary(
+            false,
+            || None::<String>,
+            || {
+                *x11_calls.borrow_mut() += 1;
+                Some("from-x11".to_owned())
+            },
+        );
+        assert_eq!(text, None);
+        assert_eq!(*x11_calls.borrow(), 0);
+
+        // 3. Window-device board (GNOME) where wl_data_device returns None: falls back to X11.
+        let text = read_wayland_primary(
+            true,
+            || None::<String>,
+            || {
+                *x11_calls.borrow_mut() += 1;
+                Some("from-xwayland".to_owned())
+            },
+        );
+        assert_eq!(text.as_deref(), Some("from-xwayland"));
+        assert_eq!(*x11_calls.borrow(), 1);
+
+        // 4. Window-device board (GNOME) preserves raw PRIMARY format bytes via X11 fallback.
+        let raw = read_wayland_primary(
+            true,
+            || None::<Vec<u8>>,
+            || {
+                *x11_calls.borrow_mut() += 1;
+                Some(b"<b>hi</b>".to_vec())
+            },
+        );
+        assert_eq!(raw.as_deref(), Some(&b"<b>hi</b>"[..]));
+        assert_eq!(*x11_calls.borrow(), 2);
+
+        // 5. Window-device board when X11 fallback is unavailable (no DISPLAY / empty): None.
+        let raw = read_wayland_primary(
+            true,
+            || None::<Vec<u8>>,
+            || {
+                *x11_calls.borrow_mut() += 1;
+                None
+            },
+        );
+        assert_eq!(raw, None);
+        assert_eq!(*x11_calls.borrow(), 3);
     }
 
     struct MockLinuxBoard {
         kind: SelectedBackend<&'static str, &'static str, &'static str>,
         window_device_ready: Arc<AtomicBool>,
+        x11_holds_selection: Arc<AtomicBool>,
+        x11_dropped: Arc<AtomicBool>,
+        x11_primary_text: Option<&'static str>,
+    }
+
+    impl Drop for MockLinuxBoard {
+        fn drop(&mut self) {
+            if matches!(self.kind, SelectedBackend::X11(_)) {
+                self.x11_dropped.store(true, Ordering::Release);
+            }
+        }
     }
 
     impl Backend for MockLinuxBoard {
@@ -318,15 +443,47 @@ mod tests {
             };
             Some(Zeroizing::new(label.to_owned()))
         }
+        fn primary_text(&mut self) -> Option<String> {
+            match self.kind {
+                SelectedBackend::DataControl(_) => Some("data-control-primary".to_owned()),
+                SelectedBackend::WindowDevice(_) => read_wayland_primary(
+                    true,
+                    || None,
+                    || self.x11_primary_text.map(str::to_owned),
+                ),
+                SelectedBackend::X11(_) | SelectedBackend::Arboard(_) => {
+                    self.x11_primary_text.map(str::to_owned)
+                }
+            }
+        }
+        fn read_primary_format(&mut self, mime: &str) -> Option<Vec<u8>> {
+            match self.kind {
+                SelectedBackend::DataControl(_) => Some(format!("dc:{mime}").into_bytes()),
+                SelectedBackend::WindowDevice(_) => read_wayland_primary(
+                    true,
+                    || None,
+                    || self.x11_primary_text.map(|t| format!("{mime}:{t}").into_bytes()),
+                ),
+                SelectedBackend::X11(_) | SelectedBackend::Arboard(_) => {
+                    self.x11_primary_text.map(|t| format!("{mime}:{t}").into_bytes())
+                }
+            }
+        }
         fn revision(&self) -> Option<u64> { None }
         fn clear(&mut self) -> Result<(), String> { Ok(()) }
+        fn holds_selection(&self) -> bool {
+            match self.kind {
+                SelectedBackend::X11(_) => self.x11_holds_selection.load(Ordering::Acquire),
+                _ => false,
+            }
+        }
         fn is_alive(&self) -> bool {
             let ready = self.window_device_ready.load(Ordering::Acquire);
             match self.kind {
                 SelectedBackend::DataControl(_) => true,
                 SelectedBackend::WindowDevice(_) => ready,
                 SelectedBackend::X11(_) | SelectedBackend::Arboard(_) => {
-                    fallback_is_alive(true, ready)
+                    fallback_is_alive(true, self.holds_selection(), ready)
                 }
             }
         }
@@ -348,11 +505,27 @@ mod tests {
         }
     }
 
+    fn read_slot_primary_text(slot: &WorkerSlot) -> Option<String> {
+        let (reply, rx) = mpsc::channel();
+        assert!(slot.send(Request::ReadPrimaryDirect { reply }));
+        rx.recv_timeout(Duration::from_secs(2)).expect("primary text reply")
+    }
+
+    fn read_slot_primary_format(slot: &WorkerSlot, mime: &str) -> Option<Vec<u8>> {
+        let (reply, rx) = mpsc::channel();
+        assert!(slot.send(Request::ReadPrimaryFormatDirect { mime: mime.to_owned(), reply }));
+        rx.recv_timeout(Duration::from_secs(2)).expect("primary format reply")
+    }
+
     #[test]
     fn worker_upgrades_from_x11_fallback_to_wayland_window_device_and_recovers_on_release() {
         let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(false));
+        let x11_dropped = Arc::new(AtomicBool::new(false));
         let opens = Arc::new(AtomicUsize::new(0));
         let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let dropped_open = Arc::clone(&x11_dropped);
         let opens_cb = Arc::clone(&opens);
         let slot = WorkerSlot::new(move || {
             opens_cb.fetch_add(1, Ordering::SeqCst);
@@ -366,6 +539,9 @@ mod tests {
             Some(MockLinuxBoard {
                 kind,
                 window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                x11_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: Some("xwayland-primary"),
             })
         });
 
@@ -377,15 +553,69 @@ mod tests {
         window_device_ready.store(true, Ordering::Release);
         assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
         assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(x11_dropped.load(Ordering::Acquire));
 
-        // Subsequent reads reuse the cached window_device without reopening.
+        // Subsequent clipboard and PRIMARY reads reuse window_device without losing PRIMARY.
         assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+        assert_eq!(read_slot_primary_text(&slot).as_deref(), Some("xwayland-primary"));
+        assert_eq!(
+            read_slot_primary_format(&slot, "text/html").as_deref(),
+            Some(&b"text/html:xwayland-primary"[..]),
+        );
         assert_eq!(opens.load(Ordering::SeqCst), 2);
 
         // If all windows close and unlink wl_data_device, worker does not stay stuck on it.
         window_device_ready.store(false, Ordering::Release);
         assert_eq!(read_slot_text(&slot).as_deref(), Some("x11-fallback"));
         assert_eq!(opens.load(Ordering::SeqCst), 3);
+
+        slot.shutdown();
+    }
+
+    #[test]
+    fn worker_keeps_active_x11_selection_owner_until_released_before_upgrade() {
+        let window_device_ready = Arc::new(AtomicBool::new(false));
+        let x11_holds_selection = Arc::new(AtomicBool::new(true));
+        let x11_dropped = Arc::new(AtomicBool::new(false));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let ready_open = Arc::clone(&window_device_ready);
+        let holds_open = Arc::clone(&x11_holds_selection);
+        let dropped_open = Arc::clone(&x11_dropped);
+        let opens_cb = Arc::clone(&opens);
+        let slot = WorkerSlot::new(move || {
+            opens_cb.fetch_add(1, Ordering::SeqCst);
+            let ready = ready_open.load(Ordering::Acquire);
+            let kind = select_backend(
+                || None,
+                || ready.then_some("wayland-window-device"),
+                || Some("x11-fallback"),
+                || Some("arboard-fallback"),
+            )?;
+            Some(MockLinuxBoard {
+                kind,
+                window_device_ready: Arc::clone(&ready_open),
+                x11_holds_selection: Arc::clone(&holds_open),
+                x11_dropped: Arc::clone(&dropped_open),
+                x11_primary_text: None,
+            })
+        });
+
+        // Early operation opens X11 fallback, which currently owns the X11 selection.
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("x11-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // First window binds wl_data_device, but X11 still owns an active selection:
+        // worker must NOT drop X11Board or discard ownership during upgrade.
+        window_device_ready.store(true, Ordering::Release);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("x11-fallback"));
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert!(!x11_dropped.load(Ordering::Acquire));
+
+        // Once X11 selection ownership is released, worker retires X11 and upgrades cleanly.
+        x11_holds_selection.store(false, Ordering::Release);
+        assert_eq!(read_slot_text(&slot).as_deref(), Some("wayland-window-device"));
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+        assert!(x11_dropped.load(Ordering::Acquire));
 
         slot.shutdown();
     }
