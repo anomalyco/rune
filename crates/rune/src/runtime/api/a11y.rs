@@ -19,6 +19,29 @@ impl<S: 'static> Runtime<S> {
         self.core_mut().accessibility_action(key, action, data)
     }
 
+    #[inline(always)]
+    pub fn accessibility_action_by_role(
+        &mut self,
+        role: &str,
+        name: &str,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role(role, name, action, data)
+    }
+
+    #[inline(always)]
+    pub fn accessibility_action_by_role_in(
+        &mut self,
+        within: &str,
+        role: &str,
+        name: &str,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+    ) -> Result<bool, RoleQueryError> {
+        self.core_mut().accessibility_action_by_role_in(within, role, name, action, data)
+    }
+
     #[cfg(test)]
     #[inline(always)]
     pub(crate) fn a11y_activate(&mut self, name: &str) { self.core_mut().a11y_activate(name); }

@@ -38,7 +38,7 @@ mod help_name_tests;
 pub(crate) mod ios;
 #[cfg(test)]
 mod ios_tests;
-mod key_index;
+pub(crate) mod key_index;
 #[cfg(test)]
 mod macos_tests;
 pub(crate) mod node;

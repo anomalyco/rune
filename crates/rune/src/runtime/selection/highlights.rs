@@ -244,6 +244,7 @@ impl RuntimeCore {
                     test_id: None,
                     role: "mark",
                     label: words.clone(),
+                    accessible_name: words.as_deref().filter(|s| !s.trim().is_empty()).map(str::to_owned),
                     text: words,
                     rect: [r[0], r[1], r[2] - r[0], r[3] - r[1]],
                     target: [t[0], t[1], t[2] - t[0], t[3] - t[1]],

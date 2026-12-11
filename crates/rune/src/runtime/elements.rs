@@ -5,11 +5,13 @@ use super::*;
 pub(crate) mod inspect;
 mod occluders;
 mod queries;
+mod role_query;
 pub use inspect::{FlexAlign, FlexInfo, FlexJustify, FrameDamage, PresentedDamage};
 pub(in crate::runtime) use inspect::LastDamage;
 pub(in crate::runtime) use occluders::tooltip_occluder;
 pub use occluders::Occluder;
 pub use queries::ClickError;
+pub use role_query::RoleQueryError;
 
 /// Resolved typography of a text element ([`ElementInfo::text_style`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,8 @@ pub struct ElementInfo {
     pub test_id: Option<String>,
     pub role: &'static str,
     pub label: Option<String>,
+    /// Computed accessible name matching AccessKit (`None` for secure subtrees).
+    pub accessible_name: Option<String>,
     /// What a text element shows (none for a secure field). An element of role `"text"` drawn
     /// from several texts, such as rune-kit's `RollingText`, gives its label.
     pub text: Option<String>,
@@ -321,6 +325,7 @@ impl RuntimeCore {
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
         let sel_ranges = self.selection_ranges();
+        let (sem_view, rels) = (self.semantic_view(), crate::a11y::key_index::Relations::lazy());
         let mut elements: Vec<_> = self.tree.nodes
             .iter()
             .enumerate()
@@ -486,6 +491,7 @@ impl RuntimeCore {
                     test_id: n.a11y.more.as_deref().and_then(|m| m.test_id.as_deref()).filter(|s| !s.is_empty()).map(str::to_owned),
                     role: n.role(),
                     label: (!secure).then(|| n.label.as_deref().map(str::to_owned)).flatten(),
+                    accessible_name: crate::a11y::node::accessible_name(sem_view, i, &rels),
                     text: match &n.text() {
                         Some(t) => (!secure).then(|| t.source_text_for(n.input.as_deref()).to_owned()),
                         // A text built from several (a rolling label's glyphs) reads as its label.
@@ -580,7 +586,7 @@ impl RuntimeCore {
                 trace_namespace: None,
                 loop_phase: None,
                 focusable: false, focused: false, focus_visible: false, inert: true, disabled: false, exiting: false, flying: true,
-                key: Some(path.clone()), test_id: None, path, role: "text", label: None, text: None,
+                key: Some(path.clone()), test_id: None, path, role: "text", label: None, accessible_name: None, text: None,
                 rect: [r.x, r.y, r.w, r.h], target: [t.x, t.y, t.w, t.h],
                 opacity: f.source_alpha, layer_opacity: 1.0, scale: 1.0, blur: 0.0, backdrop_blur: 0.0, radius: 0.0, fill: Color::TRANSPARENT, effective_fill: None, border_color: None, text_color: None, text_style: None,
                 inset: [0.0; 4], margin: [0.0; 4], layout: None, memo: None, text_size: None, wrap: false, truncate: false, text_cut: false, clips: false, scroll_axes: [false, false], raised: false,

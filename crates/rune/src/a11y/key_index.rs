@@ -79,7 +79,7 @@ impl ResolvedRels {
 }
 
 /// Shared lazy relation lookup context for one accessibility walk/build pass.
-pub(super) struct Relations<'a> {
+pub(crate) struct Relations<'a> {
     index: OnceCell<KeyIndex>,
     modal_mask: ModalMaskSource<'a>,
     precomputed: Option<&'a crate::runtime::HashMap<usize, ResolvedRels>>,
@@ -106,12 +106,8 @@ impl<'a> Relations<'a> {
 
     /// Context that computes neither [`KeyIndex`] nor [`A11yModalMask`] unless a relation is
     /// actually queried.
-    #[cfg_attr(
-        not(any(debug_assertions, target_arch = "wasm32", test)),
-        allow(dead_code)
-    )]
     #[inline]
-    pub(super) fn lazy() -> Self {
+    pub(crate) fn lazy() -> Self {
         Self {
             index: OnceCell::new(),
             modal_mask: ModalMaskSource::Lazy(OnceCell::new()),

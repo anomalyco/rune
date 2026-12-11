@@ -127,7 +127,7 @@ pub(crate) fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
 }
 
 /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
-pub(in crate::a11y) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
+pub(crate) fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     let hidden = |n: &Node| {
         n.is_moved_stub() || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
             || view.is_exiting(n.id) || !view.scene_contains(n.id)
