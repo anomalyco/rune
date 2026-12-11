@@ -2,7 +2,7 @@
 //! [`rune::El::virtual_rows_erased`], and WAI-ARIA `table` / `grid` / `treegrid` helpers.
 
 use std::borrow::Cow;
-use std::fmt;
+use std::cell::RefCell;
 use std::ops::RangeInclusive;
 use std::rc::Rc;
 
@@ -53,12 +53,29 @@ struct CellBindCtx {
     on_cell_select: Option<TableCellSelectHandler>,
 }
 
-impl fmt::Debug for CellBindCtx {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CellBindCtx")
-            .field("table_key", &self.table_key)
-            .field("role", &self.role)
-            .finish_non_exhaustive()
+struct ActiveRowCtx {
+    cells: CellSelection,
+    bind: Rc<CellBindCtx>,
+}
+
+thread_local! {
+    static ACTIVE_ROW_CTX: RefCell<Vec<ActiveRowCtx>> = const { RefCell::new(Vec::new()) };
+}
+
+struct RowCtxGuard;
+
+impl RowCtxGuard {
+    fn push(cells: CellSelection, bind: Rc<CellBindCtx>) -> Self {
+        ACTIVE_ROW_CTX.with(|stack| stack.borrow_mut().push(ActiveRowCtx { cells, bind }));
+        Self
+    }
+}
+
+impl Drop for RowCtxGuard {
+    fn drop(&mut self) {
+        ACTIVE_ROW_CTX.with(|stack| {
+            stack.borrow_mut().pop();
+        });
     }
 }
 
@@ -92,45 +109,63 @@ pub struct TableRowRenderState<'a> {
     pub focused: bool,
     /// Optional treegrid nesting metadata.
     pub nesting: Option<TableRowNesting>,
-    /// 0-based active column index when this row contains the active grid cell.
-    pub active_col: Option<usize>,
-    /// Inclusive `(start_col, end_col)` 0-based column bounds selected on this row by the active
-    /// [`CellSelection`] rectangle, if this row intersects that range.
-    pub selected_cols: Option<(usize, usize)>,
-    /// Snapshot of the table's current 2D [`CellSelection`].
-    pub cells: CellSelection,
-    cell_ctx: Option<&'a CellBindCtx>,
 }
 
 impl TableRowRenderState<'_> {
+    /// Snapshot of the table's current 2D [`CellSelection`] during [`Table::render_row`]
+    /// (empty [`CellSelection::default`] when constructed outside [`Table::build`]).
+    pub fn cells(&self) -> CellSelection {
+        ACTIVE_ROW_CTX.with(|stack| {
+            stack.borrow().last().map_or_else(CellSelection::default, |ctx| ctx.cells)
+        })
+    }
+
+    /// 0-based active column index when this row contains the active grid cell.
+    pub fn active_col(&self) -> Option<usize> {
+        self.cells().active_col_for_row(self.index)
+    }
+
+    /// Inclusive `(start_col, end_col)` 0-based column bounds selected on this row by the active
+    /// [`CellSelection`] rectangle, if this row intersects that range.
+    pub fn selected_cols(&self) -> Option<(usize, usize)> {
+        self.cells().selected_cols_for_row(self.index)
+    }
+
     /// Inclusive 0-based column range selected on this row by the active [`CellSelection`]
     /// rectangle, if this row intersects that range.
     pub fn selected_col_range(&self) -> Option<RangeInclusive<usize>> {
-        self.selected_cols.map(|(lo, hi)| lo..=hi)
+        self.selected_cols().map(|(lo, hi)| lo..=hi)
     }
 
     /// Returns `true` when `(self.index, col)` is the active grid cell.
     pub fn is_cell_active(&self, col: usize) -> bool {
-        self.active_col == Some(col)
+        self.active_col() == Some(col)
     }
 
     /// Returns `true` when `(self.index, col)` lies inside the active [`CellSelection`]
     /// rectangle.
     pub fn is_cell_selected(&self, col: usize) -> bool {
-        self.selected_cols.is_some_and(|(lo, hi)| (lo..=hi).contains(&col))
+        self.selected_cols().is_some_and(|(lo, hi)| (lo..=hi).contains(&col))
     }
 
     /// Canonical element key (`"{table_key}-cell-{row}-{col}"`) for cell `(self.index, col)`,
     /// matching [`Table`]'s `aria-activedescendant` and horizontal reveal target.
     pub fn cell_key(&self, col: usize) -> String {
-        let table_key = self.cell_ctx.map_or("", |c| c.table_key.as_str());
-        table_cell_key(table_key, CellCoord::new(self.index, col))
+        let coord = CellCoord::new(self.index, col);
+        ACTIVE_ROW_CTX.with(|stack| {
+            let stack = stack.borrow();
+            let table_key = stack.last().map_or("", |c| c.bind.table_key.as_str());
+            table_cell_key(table_key, coord)
+        })
     }
 
     /// Decorates `el` as an interactive grid cell (or static table cell) at 0-based visible
-    /// column `col`: assigns the canonical cell key when unset, applies `role="gridcell"` /
-    /// `"cell"`, 1-based `aria-colindex`, and `aria-selected`, and wires pointer press,
-    /// `Shift`-click range extension, and drag-over rectangular selection against [`TableState`].
+    /// column `col`: assigns the canonical [`table_cell_key`] on interactive grids — overriding
+    /// any prior key on `el` so `aria-activedescendant` and horizontal reveal always target this
+    /// cell (place custom keys on a child element inside the cell if needed; static
+    /// [`TableRole::Table`] preserves a pre-set key) — applies `role="gridcell"` / `"cell"`,
+    /// 1-based `aria-colindex`, and `aria-selected`, and wires pointer press, `Shift`-click
+    /// range extension, and drag-over rectangular selection against [`TableState`].
     pub fn cell(&self, el: El, col: usize) -> El {
         self.cell_with_span(el, col, None)
     }
@@ -138,16 +173,18 @@ impl TableRowRenderState<'_> {
     /// Like [`Self::cell`], also emitting `aria-colspan` when `col_span` is `Some`.
     pub fn cell_with_span(&self, el: El, col: usize, col_span: Option<usize>) -> El {
         let coord = CellCoord::new(self.index, col);
-        let interactive = self.cell_ctx.is_none_or(|c| c.role != TableRole::Table);
+        let bind =
+            ACTIVE_ROW_CTX.with(|stack| stack.borrow().last().map(|ctx| Rc::clone(&ctx.bind)));
+        let interactive = bind.as_deref().is_none_or(|c| c.role != TableRole::Table);
         let selected = interactive.then(|| self.is_cell_selected(col));
         let mut cell = el;
-        if cell.key_ref().is_none()
-            && let Some(ctx) = self.cell_ctx
+        if let Some(ctx) = bind.as_deref()
+            && (interactive || cell.key_ref().is_none())
         {
             cell = cell.key(table_cell_key(&ctx.table_key, coord));
         }
         cell = aria_cell_selected(cell, interactive, Some(col + 1), col_span, selected);
-        let Some(ctx) = self.cell_ctx.filter(|c| c.role != TableRole::Table) else {
+        let Some(ctx) = bind.as_deref().filter(|c| c.role != TableRole::Table) else {
             return cell;
         };
         if ctx.state_mut.is_none() && ctx.on_cell_select.is_none() {
@@ -609,13 +646,13 @@ impl Table {
         let interactive_grid = self.role != TableRole::Table;
         let key_k = table_key.clone();
         let key_b = table_key.clone();
-        let cell_ctx = CellBindCtx {
+        let cell_ctx = Rc::new(CellBindCtx {
             table_key: table_key.clone(),
             focus_key: focus_key.clone(),
             role: self.role,
             state_mut: state_mut.clone(),
             on_cell_select: self.on_cell_select,
-        };
+        });
 
         let body = col()
             .key([table_key.as_str(), "-rows"].concat())
@@ -644,26 +681,23 @@ impl Table {
                         }
                         None => (false, false, CellSelection::default()),
                     };
-                    let active_col = cells.active_col_for_row(idx);
-                    let selected_cols = cells.selected_cols_for_row(idx);
                     let nesting = row_nesting.as_ref().and_then(|f| f(s, idx));
                     let row_index = idx + row_offset;
                     let mut row_el = match &render_row {
-                        Some(r) => r(
-                            s,
-                            TableRowRenderState {
-                                index: idx,
-                                row_index,
-                                id: &id_cow,
-                                selected,
-                                focused,
-                                nesting,
-                                active_col,
-                                selected_cols,
-                                cells,
-                                cell_ctx: Some(&cell_ctx),
-                            },
-                        ),
+                        Some(r) => {
+                            let _guard = RowCtxGuard::push(cells, Rc::clone(&cell_ctx));
+                            r(
+                                s,
+                                TableRowRenderState {
+                                    index: idx,
+                                    row_index,
+                                    id: &id_cow,
+                                    selected,
+                                    focused,
+                                    nesting,
+                                },
+                            )
+                        }
                         None => row(),
                     };
                     if row_el.key_ref().is_none() {

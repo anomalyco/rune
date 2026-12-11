@@ -303,8 +303,11 @@ fn virtualized_grid_keyboard_navigation_reveals_active_row() {
     assert_eq!(rt.state.table.active_cell(), Some(CellCoord::new(45, 0)));
     assert_row_visible(&rt, "grid-row-r45");
 
-    // Cmd+End jumps to the last cell (row 199, col 2), mounts it, reveals it, and updates activeDescendant.
-    rt.key(KeyEvent { key: Key::End, mods: Mods { cmd: true, ..Mods::default() } });
+    // Real macOS Cmd+End ({ cmd: true, logo: true }) jumps to (199, 2), mounts/reveals it, and updates activeDescendant.
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods { cmd: true, logo: true, ..Mods::default() },
+    });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.table.active_cell(), Some(CellCoord::new(199, 2)));
@@ -312,8 +315,11 @@ fn virtualized_grid_keyboard_navigation_reveals_active_row() {
     let a11y = rt.accessibility_json();
     assert_eq!(find_a11y(&a11y, "grid").expect("grid")["activeDescendant"], "grid-cell-199-2");
 
-    // Cmd+Home returns to (0, 0) and scrolls back to the top.
-    rt.key(KeyEvent { key: Key::Home, mods: Mods { cmd: true, ..Mods::default() } });
+    // Real Windows/Linux Ctrl+Home ({ cmd: true, ctrl: true }) returns to (0, 0) and scrolls back to the top.
+    rt.key(KeyEvent {
+        key: Key::Home,
+        mods: Mods { cmd: true, ctrl: true, ..Mods::default() },
+    });
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.table.active_cell(), Some(CellCoord::new(0, 0)));
@@ -401,7 +407,7 @@ fn row_render_state_exposes_active_and_selected_cell_ranges_and_aria() {
             .render_row(move |_: &App, r| {
                 seen.borrow_mut().insert(
                     r.index,
-                    (r.active_col, r.selected_cols, r.selected_col_range()),
+                    (r.active_col(), r.selected_cols(), r.selected_col_range()),
                 );
                 row()
                     .size(270.0, 24.0)
@@ -568,4 +574,105 @@ fn cell_pointer_press_shift_click_and_drag_select_rectangles() {
     rt.frame(0.016);
     assert_eq!(rt.state.table.cells().active, Some(CellCoord::new(2, 0)));
     assert_eq!(rt.state.table.cells().anchor, Some(CellCoord::new(0, 2)));
+}
+
+#[test]
+fn custom_cell_key_stays_consistent_with_active_descendant_and_reveal() {
+    struct App {
+        table: TableState,
+        rows: Vec<&'static str>,
+    }
+
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        col()
+            .child(
+                Table::new("cgrid")
+                    .label("Custom")
+                    .role(TableRole::Grid)
+                    .container(col().size(240.0, 96.0))
+                    .column(TableColumnSpec::new("a", "A"))
+                    .column(TableColumnSpec::new("b", "B"))
+                    .row_count(s.rows.len())
+                    .estimated_row_height(24.0)
+                    .state(|a: &App| &a.table, |a: &mut App| &mut a.table)
+                    .row_id(|a: &App, i| Cow::Borrowed(a.rows[i]))
+                    .render_header(|h| row().size(100.0, 24.0).child(text(h.column.label.clone())))
+                    .render_row(|_: &App, r| {
+                        row()
+                            .size(200.0, 24.0)
+                            .child(r.cell(
+                                row().key(format!("custom-{}-0", r.id)).size(100.0, 24.0).child(text("A")),
+                                0,
+                            ))
+                            .child(r.cell(
+                                row().key(format!("custom-{}-1", r.id)).size(100.0, 24.0).child(text("B")),
+                                1,
+                            ))
+                    })
+                    .build(&s.table),
+            )
+            .child(
+                Table::new("ctbl")
+                    .label("Static")
+                    .role(TableRole::Table)
+                    .container(col().size(240.0, 72.0))
+                    .column(TableColumnSpec::new("a", "A"))
+                    .row_count(1)
+                    .estimated_row_height(24.0)
+                    .render_row(|_: &App, r| {
+                        row().size(200.0, 24.0).child(r.cell(
+                            row().key("static-custom-cell").size(100.0, 24.0).child(text("S")),
+                            0,
+                        ))
+                    })
+                    .build(&s.table),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        App { table: TableState::new(), rows: vec!["r0", "r1", "r2", "r3", "r4"] },
+        view,
+        (260.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.focus("cgrid", true));
+    rt.frame(0.0);
+
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods { cmd: true, ctrl: true, ..Mods::default() },
+    });
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    let a11y = rt.accessibility_json();
+    assert_eq!(
+        find_a11y(&a11y, "cgrid").expect("cgrid")["activeDescendant"],
+        "cgrid-cell-4-1"
+    );
+    let active_cell = find_a11y(&a11y, "cgrid-cell-4-1").expect("canonical active cell");
+    assert_eq!(active_cell["role"], "grid-cell");
+    assert!(has_a11y_state(active_cell, "selected"));
+    assert!(find_a11y(&a11y, "static-custom-cell").is_some());
+}
+
+#[test]
+fn table_row_render_state_preserves_struct_literal_backwards_compatibility() {
+    let state = TableRowRenderState {
+        index: 2,
+        row_index: 4,
+        id: "r2",
+        selected: true,
+        focused: false,
+        nesting: None,
+    };
+    let TableRowRenderState { index, row_index, id, selected, focused, nesting } = state;
+    assert_eq!((index, row_index, id, selected, focused, nesting), (2, 4, "r2", true, false, None));
+    assert_eq!(state.active_col(), None);
+    assert_eq!(state.selected_cols(), None);
+    assert_eq!(state.selected_col_range(), None);
+    assert_eq!(state.cells(), CellSelection::default());
+    assert!(!state.is_cell_active(0));
+    assert!(!state.is_cell_selected(0));
 }

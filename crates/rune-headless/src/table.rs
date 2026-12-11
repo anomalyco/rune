@@ -174,6 +174,11 @@ impl CellSelection {
 
     /// Handles arrow, `Home`, `End`, `PageUp`, and `PageDown` keys across a `rows × cols` grid,
     /// inverting horizontal arrows under [`Direction::Rtl`]. Returns the new active cell when handled.
+    ///
+    /// `Home`/`End` with a primary/control/logo shortcut modifier (`(cmd || ctrl || logo) && !alt`)
+    /// jump to `(0, 0)` / `(rows - 1, cols - 1)` (handling real macOS `{ cmd, logo }` and
+    /// Windows/Linux `{ cmd, ctrl }` events); arrows and `PageUp`/`PageDown` reject all non-`Shift`
+    /// modifiers.
     pub fn handle_key(
         &mut self,
         ev: &KeyEvent,
@@ -182,9 +187,10 @@ impl CellSelection {
         cols: usize,
         page_rows: usize,
     ) -> Option<CellCoord> {
-        if rows == 0 || cols == 0 || ev.mods.alt || ev.mods.ctrl || ev.mods.logo {
+        if rows == 0 || cols == 0 || ev.mods.alt {
             return None;
         }
+        let jump_mod = ev.mods.cmd || ev.mods.ctrl || ev.mods.logo;
         let cur = self.active.unwrap_or(CellCoord::new(0, 0));
         let cur = CellCoord::new(cur.row.min(rows - 1), cur.col.min(cols - 1));
         let (left_step, right_step): (isize, isize) = match dir {
@@ -194,16 +200,16 @@ impl CellSelection {
         let step_col = |c: usize, d: isize| (c as isize + d).clamp(0, (cols - 1) as isize) as usize;
         let page = page_rows.max(1);
         let next = match ev.key {
-            Key::Up if !ev.mods.cmd => CellCoord::new(cur.row.saturating_sub(1), cur.col),
-            Key::Down if !ev.mods.cmd => CellCoord::new((cur.row + 1).min(rows - 1), cur.col),
-            Key::Left if !ev.mods.cmd => CellCoord::new(cur.row, step_col(cur.col, left_step)),
-            Key::Right if !ev.mods.cmd => CellCoord::new(cur.row, step_col(cur.col, right_step)),
-            Key::Home if ev.mods.cmd => CellCoord::new(0, 0),
-            Key::End if ev.mods.cmd => CellCoord::new(rows - 1, cols - 1),
+            Key::Up if !jump_mod => CellCoord::new(cur.row.saturating_sub(1), cur.col),
+            Key::Down if !jump_mod => CellCoord::new((cur.row + 1).min(rows - 1), cur.col),
+            Key::Left if !jump_mod => CellCoord::new(cur.row, step_col(cur.col, left_step)),
+            Key::Right if !jump_mod => CellCoord::new(cur.row, step_col(cur.col, right_step)),
+            Key::Home if jump_mod => CellCoord::new(0, 0),
+            Key::End if jump_mod => CellCoord::new(rows - 1, cols - 1),
             Key::Home => CellCoord::new(cur.row, 0),
             Key::End => CellCoord::new(cur.row, cols - 1),
-            Key::PageUp if !ev.mods.cmd => CellCoord::new(cur.row.saturating_sub(page), cur.col),
-            Key::PageDown if !ev.mods.cmd => CellCoord::new((cur.row + page).min(rows - 1), cur.col),
+            Key::PageUp if !jump_mod => CellCoord::new(cur.row.saturating_sub(page), cur.col),
+            Key::PageDown if !jump_mod => CellCoord::new((cur.row + page).min(rows - 1), cur.col),
             _ => return None,
         };
         if ev.mods.shift {

@@ -259,3 +259,87 @@ fn aria_cell_selected_emits_selected_and_unselected_only_for_gridcells() {
     assert!(!has_state(sc_sel, "selected"));
     assert!(!has_state(sc_sel, "unselected"));
 }
+
+#[test]
+fn cell_selection_handle_key_accepts_real_cmd_ctrl_home_end_and_rejects_unrelated_mods() {
+    let plain = Mods::default();
+    let mac_cmd = Mods { cmd: true, logo: true, ..plain };
+    let mac_cmd_shift = Mods { shift: true, ..mac_cmd };
+    let win_ctrl = Mods { cmd: true, ctrl: true, ..plain };
+    let win_ctrl_shift = Mods { shift: true, ..win_ctrl };
+    let ctrl_only = Mods { ctrl: true, ..plain };
+    let logo_only = Mods { logo: true, ..plain };
+    let alt_only = Mods { alt: true, ..plain };
+    let alt_cmd_logo = Mods { alt: true, ..mac_cmd };
+    let alt_cmd_ctrl = Mods { alt: true, ..win_ctrl };
+
+    let mut cells = CellSelection::default();
+    cells.select(CellCoord::new(3, 2));
+
+    // Real macOS Cmd+End / Cmd+Home ({ cmd: true, logo: true }).
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::End, mods: mac_cmd }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(9, 4))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Home, mods: mac_cmd }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(0, 0))
+    );
+
+    // Real Windows/Linux Ctrl+End / Ctrl+Home ({ cmd: true, ctrl: true }).
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::End, mods: win_ctrl }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(9, 4))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Home, mods: win_ctrl }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(0, 0))
+    );
+
+    // Shift + real Cmd/Ctrl extends the selection rectangle to grid bounds.
+    cells.select(CellCoord::new(2, 1));
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::End, mods: mac_cmd_shift }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(9, 4))
+    );
+    assert_eq!(cells.range(), Some((CellCoord::new(2, 1), CellCoord::new(9, 4))));
+
+    cells.select(CellCoord::new(5, 3));
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Home, mods: win_ctrl_shift }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(0, 0))
+    );
+    assert_eq!(cells.range(), Some((CellCoord::new(0, 0), CellCoord::new(5, 3))));
+
+    // Standalone Ctrl / Logo on Home/End also jump to grid bounds.
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::End, mods: ctrl_only }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(9, 4))
+    );
+    assert_eq!(
+        cells.handle_key(&KeyEvent { key: Key::Home, mods: logo_only }, Direction::Ltr, 10, 5, 4),
+        Some(CellCoord::new(0, 0))
+    );
+
+    // Alt combinations on Home/End and any Cmd/Ctrl/Logo on arrows/PageUp/PageDown are rejected.
+    let snapshot = cells;
+    for ev in [
+        KeyEvent { key: Key::Home, mods: alt_only },
+        KeyEvent { key: Key::End, mods: alt_only },
+        KeyEvent { key: Key::End, mods: alt_cmd_logo },
+        KeyEvent { key: Key::Home, mods: alt_cmd_ctrl },
+        KeyEvent { key: Key::Down, mods: mac_cmd },
+        KeyEvent { key: Key::Right, mods: win_ctrl },
+        KeyEvent { key: Key::Up, mods: ctrl_only },
+        KeyEvent { key: Key::Left, mods: logo_only },
+        KeyEvent { key: Key::PageDown, mods: mac_cmd },
+        KeyEvent { key: Key::PageUp, mods: win_ctrl },
+    ] {
+        assert_eq!(
+            cells.handle_key(&ev, Direction::Ltr, 10, 5, 4),
+            None,
+            "expected {ev:?} to be rejected"
+        );
+    }
+    assert_eq!(cells, snapshot);
+}
