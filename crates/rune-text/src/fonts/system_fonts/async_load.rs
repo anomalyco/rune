@@ -358,12 +358,37 @@ impl AsyncFallbacks {
         true
     }
 
-    /// Resets `slot` back to `Idle` if an async job failed to enqueue.
+    /// Resets `slot` back to `Idle` if an async job failed to enqueue or completed while system
+    /// fonts were disabled.
     #[inline]
-    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn clear_pending(&mut self, slot: FallbackSlot) {
         if self.slots[slot.index()] == SlotLoadState::Pending {
             self.slots[slot.index()] = SlotLoadState::Idle;
+        }
+    }
+
+    /// Clears pending script/slot bits for a drained notification whose fonts are skipped because
+    /// system fonts are disabled, leaving no slot stuck pending.
+    pub(super) fn clear_pending_result(&mut self, result: &FallbackResult) {
+        match result {
+            #[cfg(not(windows))]
+            FallbackResult::Symbols { .. } => {
+                self.clear_pending(FallbackSlot::Symbols);
+                self.emoji_wanted_with_symbols = false;
+            }
+            #[cfg(any(windows, target_vendor = "apple"))]
+            FallbackResult::Emoji { .. } => self.clear_pending(FallbackSlot::Emoji),
+            FallbackResult::Math { .. } => self.clear_pending(FallbackSlot::Math),
+            FallbackResult::Script { index, mono_entries, .. } => {
+                self.clear_script_pending(*index);
+                if mono_entries.is_some() {
+                    self.clear_pending(FallbackSlot::MonoScripts);
+                }
+            }
+            FallbackResult::SystemMono { .. } => self.clear_pending(FallbackSlot::SystemMono),
+            FallbackResult::Cjk(_)
+            | FallbackResult::MissingChars(_)
+            | FallbackResult::InstalledFamily { .. } => {}
         }
     }
 
@@ -445,7 +470,10 @@ fn run_work_item(item: WorkItem) {
     impl Drop for PanicAbort<'_> {
         fn drop(&mut self) {
             if let Some(res) = self.2.take() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify_inbox(self.0, self.1, res)));
+                let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    notify_inbox(self.0, self.1, res);
+                }))
+                .is_ok();
             }
         }
     }
@@ -639,7 +667,13 @@ impl TextSystem {
     #[doc(hidden)]
     pub fn follow_async_fallbacks(&mut self) -> bool {
         let results = self.fallbacks.async_load.drain_ready();
-        if results.is_empty() || !self.allows_system_fonts() {
+        if results.is_empty() {
+            return false;
+        }
+        if !self.allows_system_fonts() {
+            for result in &results {
+                self.fallbacks.async_load.clear_pending_result(result);
+            }
             return false;
         }
         let mut changed = false;

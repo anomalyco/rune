@@ -638,3 +638,43 @@ fn aborted_work_items_emit_empty_completions_and_clear_pending_slots() {
     assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
     assert!(!ts.fallbacks.async_load.is_script_pending(0));
 }
+
+#[test]
+fn follow_async_fallbacks_with_system_fonts_disabled_clears_pending_without_registering() {
+    let mut ts = TextSystem::with_config(crate::FontConfig::new().system_fonts(false));
+    assert!(!ts.system_fonts_allowed());
+    ts.set_async_fallback_waker(Some(Arc::new(|| {})));
+
+    let mono_path = bundled_font("IBMPlexMono-Regular.ttf");
+    let mono_blob = blobs::load_blob(&mono_path).expect("bundled IBMPlexMono-Regular.ttf");
+    let files_before = ts.font_files.len();
+    let epoch_before = ts.shaped_epoch;
+
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::Math));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::SystemMono));
+    assert!(ts.fallbacks.async_load.mark_pending(FallbackSlot::MonoScripts));
+    ts.fallbacks.async_load.mark_script_pending(0);
+
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Math {
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+    });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::SystemMono {
+        preferred_family: Some("IBM Plex Mono".to_owned()),
+        entries: vec![(mono_path.clone(), mono_blob.clone())],
+    });
+    ts.fallbacks.async_load.push_for_test(FallbackResult::Script {
+        index: 0,
+        entries: vec![(mono_path, mono_blob)],
+        mono_entries: Some(Vec::new().into_boxed_slice()),
+    });
+
+    assert!(ts.async_fallbacks_ready());
+    assert!(!ts.follow_async_fallbacks(), "disabled system fonts must skip font registration");
+    assert!(!ts.async_fallbacks_ready());
+    assert_eq!(ts.font_files.len(), files_before, "disabled system fonts must not register arrived blobs");
+    assert_eq!(ts.shaped_epoch, epoch_before, "disabled system fonts must not advance shaped_epoch");
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::Math));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::SystemMono));
+    assert!(!ts.fallbacks.async_load.is_pending(FallbackSlot::MonoScripts));
+    assert!(!ts.fallbacks.async_load.is_script_pending(0));
+}

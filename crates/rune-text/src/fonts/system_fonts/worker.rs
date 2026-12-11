@@ -129,9 +129,10 @@ impl<T: Send + 'static> OnDemandWorker<T> {
                     std::mem::take(&mut state.jobs)
                 };
                 for item in abandoned {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         (self.on_abort)(item);
-                    }));
+                    }))
+                    .is_ok();
                 }
             }
         }
