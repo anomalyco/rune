@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 
 use rune::runtime::ElementInfo;
-use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
+use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col, row};
 
 use super::state::clamp_pair_resize;
 use super::{Cell, Table, TableColumn, TableState, TableStyle};
@@ -587,4 +587,190 @@ fn clamped_zero_delta_drag_leaves_unoverridden_flex_columns_unset() {
     drag_handle(&mut rt_min, "Resize A", 40.0);
     assert_eq!(rt_min.state.table.column_width("a"), None);
     assert_eq!(rt_min.state.table.column_width("b"), None);
+}
+
+#[test]
+fn max_capped_fractional_flex_keeps_sibling_width_on_divider_drag() {
+    struct CappedFlexApp {
+        table: TableState,
+        width: f32,
+    }
+
+    fn view(s: &CappedFlexApp, _: &mut Cx<CappedFlexApp>) -> El {
+        let k = Kit::neutral(true);
+        let style = TableStyle { cell_pad: 0.0, ..TableStyle::from_kit(&k) };
+        col().size(s.width, 200.0).child(
+            Table::new(
+                |s: &CappedFlexApp| &s.table,
+                |s: &mut CappedFlexApp| &mut s.table,
+                |_: &CappedFlexApp| 2,
+                |_: &CappedFlexApp, i| Cow::Owned(format!("r{i}")),
+            )
+            .style(style)
+            .column(TableColumn::new("a", "A").flex(0.5))
+            .column(TableColumn::new("b", "B").flex(1.0).max(100.0))
+            .column(TableColumn::new("c", "C").width(120.0))
+            .cell(|_: &CappedFlexApp, i, col| Cell::text(format!("{col}-{i}")))
+            .build(s, &k)
+            .h(200.0),
+        )
+    }
+
+    // 1. Wide 600 pt table: Flex(1).max(100) caps at 100, leaving Flex(0.5) at 0.5 * 480 = 240.
+    //    Before drag: 240 | 100 | 120 (divider 2 at 340).
+    let mut rt = Runtime::new(
+        CappedFlexApp { table: TableState::new(), width: 600.0 },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+
+    let a0 = header(&rt, "a").rect;
+    let b0 = header(&rt, "b").rect;
+    let c0 = header(&rt, "c").rect;
+    assert_close(a0[2], 240.0, "a starts at 240");
+    assert_close(b0[2], 100.0, "b caps at max 100");
+    assert_close(c0[2], 120.0, "c starts at 120");
+    assert_close(b0[0] + b0[2], 340.0, "divider 2 starts at 340");
+
+    // Drag divider 2 (B|C) left by 20 pt: A must stay at 240 (never jumping to 380 or shrinking to 190),
+    // B becomes 80, C becomes 140, and divider 2 lands at 320.
+    drag_handle(&mut rt, "Resize B", -20.0);
+    let a1 = header(&rt, "a").rect;
+    let b1 = header(&rt, "b").rect;
+    let c1 = header(&rt, "c").rect;
+    assert_eq!(rt.state.table.column_width("a"), None, "a stays un-overridden flex");
+    assert_close(a1[0], 0.0, "a left edge stays at 0");
+    assert_close(a1[2], 240.0, "a stays at 240");
+    assert_close(b1[0], 240.0, "b left edge stays at 240");
+    assert_close(b1[2], 80.0, "b shrinks by 20 to 80");
+    assert_close(b1[0] + b1[2], 320.0, "divider 2 moves left by exactly 20 to 320");
+    assert_close(c1[0], 320.0, "c left edge lands at 320");
+    assert_close(c1[2], 140.0, "c grows by 20 to 140");
+    for (id, want) in [("a", a1), ("b", b1), ("c", c1)] {
+        for cell in find_all(&rt, |e| e.role == "gridcell" && e.key.as_deref() == Some(id)) {
+            assert_close(cell.rect[0], want[0], &format!("{id} body cell x matches header"));
+            assert_close(cell.rect[2], want[2], &format!("{id} body cell width matches header"));
+        }
+    }
+
+    // Double-clicking divider 2 restores 240 | 100 | 120.
+    rt.frame(1.0);
+    double_click_handle(&mut rt, "Resize B");
+    assert_eq!(rt.state.table.column_width("b"), None);
+    assert_eq!(rt.state.table.column_width("c"), None);
+    assert_close(header(&rt, "a").rect[2], 240.0, "a restored to 240");
+    assert_close(header(&rt, "b").rect[2], 100.0, "b restored to 100");
+    assert_close(header(&rt, "c").rect[2], 120.0, "c restored to 120");
+
+    // 2. Narrow 300 pt table: F_0 = 180, B caps at 100, remaining 80 < 0.5 * 180 = 90 so A fills 80.
+    //    Dragging divider 2 left 20 pt keeps A at 80 (80 | 80 | 140).
+    let mut rt_narrow = Runtime::new(
+        CappedFlexApp { table: TableState::new(), width: 300.0 },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_narrow.frame(0.0);
+    rt_narrow.frame(1.0 / 60.0);
+    assert_close(header(&rt_narrow, "a").rect[2], 80.0, "narrow a starts at 80");
+    assert_close(header(&rt_narrow, "b").rect[2], 100.0, "narrow b caps at 100");
+    assert_close(header(&rt_narrow, "c").rect[2], 120.0, "narrow c starts at 120");
+
+    drag_handle(&mut rt_narrow, "Resize B", -20.0);
+    assert_close(header(&rt_narrow, "a").rect[2], 80.0, "narrow a stays at 80");
+    assert_close(header(&rt_narrow, "b").rect[2], 80.0, "narrow b shrinks to 80");
+    assert_close(header(&rt_narrow, "c").rect[2], 140.0, "narrow c grows to 140");
+}
+
+#[test]
+fn header_and_custom_rows_using_visible_columns_size_el_stay_aligned_on_fractional_flex_drags() {
+    struct CustomRowApp {
+        table: TableState,
+        b_max: f32,
+    }
+
+    fn view(s: &CustomRowApp, _: &mut Cx<CustomRowApp>) -> El {
+        let k = Kit::neutral(true);
+        let style = TableStyle { cell_pad: 0.0, ..TableStyle::from_kit(&k) };
+        let b_col = if s.b_max.is_finite() {
+            TableColumn::new("b", "B").flex(1.0).max(s.b_max)
+        } else {
+            TableColumn::new("b", "B").flex(1.0)
+        };
+        let t = Table::new(
+            |s: &CustomRowApp| &s.table,
+            |s: &mut CustomRowApp| &mut s.table,
+            |_: &CustomRowApp| 1,
+            |_: &CustomRowApp, i| Cow::Owned(format!("r{i}")),
+        )
+        .style(style)
+        .column(TableColumn::new("a", "A").flex(0.5))
+        .column(b_col)
+        .column(TableColumn::new("c", "C").width(120.0));
+
+        let cols = t.visible_columns(s);
+        let hdr = t.header(s, &k);
+        let mut custom = row().key("custom-row").w_full().h(28.0);
+        for c in &cols {
+            custom = custom.child(
+                c.size_el(row().key(format!("custom-{}", c.id())).h_full(), s.table.column_width(c.id())),
+            );
+        }
+        col().size(600.0, 200.0).child(hdr).child(custom)
+    }
+
+    let assert_aligned = |rt: &Runtime<CustomRowApp>, expected: [(&str, f32, f32); 3], phase: &str| {
+        for (id, want_x, want_w) in expected {
+            let hr = header(rt, id).rect;
+            let key = format!("custom-{id}");
+            let cr = find_all(rt, |e| e.key.as_deref() == Some(key.as_str()))
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| panic!("missing custom cell {key}"))
+                .rect;
+            assert_close(hr[0], want_x, &format!("{phase} header {id} x"));
+            assert_close(hr[2], want_w, &format!("{phase} header {id} width"));
+            assert_close(cr[0], hr[0], &format!("{phase} custom {id} x matches header"));
+            assert_close(cr[2], hr[2], &format!("{phase} custom {id} width matches header"));
+        }
+    };
+
+    // 1. Uncapped Flex(0.5) | Flex(1.0) | Fixed(120): 160 | 320 | 120 -> drag -20 -> 160 | 300 | 140.
+    let mut rt_uncapped = Runtime::new(
+        CustomRowApp { table: TableState::new(), b_max: f32::INFINITY },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_uncapped.frame(0.0);
+    rt_uncapped.frame(1.0 / 60.0);
+    assert_aligned(&rt_uncapped, [("a", 0.0, 160.0), ("b", 160.0, 320.0), ("c", 480.0, 120.0)], "uncapped initial");
+
+    drag_handle(&mut rt_uncapped, "Resize B", -20.0);
+    assert_aligned(&rt_uncapped, [("a", 0.0, 160.0), ("b", 160.0, 300.0), ("c", 460.0, 140.0)], "uncapped dragged");
+
+    rt_uncapped.frame(1.0);
+    double_click_handle(&mut rt_uncapped, "Resize B");
+    assert_aligned(&rt_uncapped, [("a", 0.0, 160.0), ("b", 160.0, 320.0), ("c", 480.0, 120.0)], "uncapped reset");
+
+    // 2. Max-capped Flex(0.5) | Flex(1.0).max(100) | Fixed(120): 240 | 100 | 120 -> drag -20 -> 240 | 80 | 140.
+    let mut rt_capped = Runtime::new(
+        CustomRowApp { table: TableState::new(), b_max: 100.0 },
+        view,
+        (600.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt_capped.frame(0.0);
+    rt_capped.frame(1.0 / 60.0);
+    assert_aligned(&rt_capped, [("a", 0.0, 240.0), ("b", 240.0, 100.0), ("c", 340.0, 120.0)], "capped initial");
+
+    drag_handle(&mut rt_capped, "Resize B", -20.0);
+    assert_aligned(&rt_capped, [("a", 0.0, 240.0), ("b", 240.0, 80.0), ("c", 320.0, 140.0)], "capped dragged");
+
+    rt_capped.frame(1.0);
+    double_click_handle(&mut rt_capped, "Resize B");
+    assert_aligned(&rt_capped, [("a", 0.0, 240.0), ("b", 240.0, 100.0), ("c", 340.0, 120.0)], "capped reset");
 }

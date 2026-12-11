@@ -221,10 +221,12 @@ pub(super) fn header_row(
     if plan.frozen_active {
         rule = rule.paint_order(1);
     }
-    let mut h = rune_headless::table::aria_row(row().key("header"), None, None, None)
-        .w_full()
-        .h(style.header_height)
-        .child(rule);
+    let mut h = bind.bind_header_row_layout(
+        rune_headless::table::aria_row(row().key("header"), None, None, None)
+            .w_full()
+            .h(style.header_height)
+            .child(rule),
+    );
     let last = columns.len().saturating_sub(1);
     let header_bg = Color { a: 1.0, ..k.c.bg_base };
     for item in &plan.items {

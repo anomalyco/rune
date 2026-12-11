@@ -61,13 +61,16 @@ impl TableState {
     /// assert_eq!(ids, ["size", "name"]);
     /// ```
     pub fn visible_columns(&self, columns: &[TableColumn]) -> Vec<TableColumn> {
-        self.ordered_indices(columns)
+        let mut visible: Vec<TableColumn> = self
+            .ordered_indices(columns)
             .into_iter()
             .filter_map(|i| {
                 let c = &columns[i];
                 (!self.is_column_hidden(&c.id)).then(|| c.clone())
             })
-            .collect()
+            .collect();
+        super::state::normalize_visible_flex_weights(&mut visible, &self.widths, self.header_width);
+        visible
     }
     /// Moves the visible column at `from` to `to` (both places among
     /// [`Self::visible_columns`]), as dragging its header does. Hidden columns keep their places

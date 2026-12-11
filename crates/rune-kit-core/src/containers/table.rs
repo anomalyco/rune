@@ -115,6 +115,10 @@ pub struct TableColumn {
     title: String,
     label: Option<String>,
     width: Width,
+    /// Effective flex weight computed by `TableState::visible_columns` so header, body, and
+    /// custom-row cells (`size_el`) share identical flex sizing when sibling flex columns have
+    /// explicit width overrides.
+    layout_flex: Option<f32>,
     min: f32,
     max: f32,
     align: Align,
@@ -128,6 +132,7 @@ impl TableColumn {
     pub fn new(id: impl Into<String>, title: impl Into<String>) -> TableColumn {
         TableColumn {
             id: id.into(), title: title.into(), label: None, width: Width::Flex(1.0),
+            layout_flex: None,
             min: 48.0, max: f32::INFINITY, align: Align::Start, sortable: false, resizable: true,
         }
     }
@@ -138,9 +143,9 @@ impl TableColumn {
     /// fall back to [`Self::title`].
     pub fn label(mut self, label: impl Into<String>) -> Self { self.label = crate::nonblank(label); self }
     /// A fixed width in points.
-    pub fn width(mut self, w: f32) -> Self { self.width = Width::Fixed(w.max(0.0)); self }
+    pub fn width(mut self, w: f32) -> Self { self.width = Width::Fixed(w.max(0.0)); self.layout_flex = None; self }
     /// A share of the width the fixed columns leave, by weight (1 by default).
-    pub fn flex(mut self, weight: f32) -> Self { self.width = Width::Flex(weight.max(0.0)); self }
+    pub fn flex(mut self, weight: f32) -> Self { self.width = Width::Flex(weight.max(0.0)); self.layout_flex = None; self }
     builder_setters! {
         /// The narrowest the column gets, by layout or by dragging.
         [max0] min(w: f32) => min;
@@ -250,7 +255,13 @@ impl TableColumn {
     }
 
     fn resolved_width(&self, override_width: Option<f32>) -> Width {
-        override_width.map_or(self.width, |w| Width::Fixed(self.clamp(w)))
+        match override_width {
+            Some(w) => Width::Fixed(self.clamp(w)),
+            None => match self.width {
+                Width::Fixed(w) => Width::Fixed(w),
+                Width::Flex(g) => Width::Flex(self.layout_flex.unwrap_or(g)),
+            },
+        }
     }
 
     fn apply_width(&self, el: El, w: Width) -> El {

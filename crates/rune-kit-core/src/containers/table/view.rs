@@ -41,6 +41,7 @@ pub(super) struct RowSpec {
 }
 
 pub(super) trait TableBind {
+    fn bind_header_row_layout(&self, header: El) -> El;
     fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El;
     fn bind_header_sort(&self, cell: El, id: String) -> El;
     fn bind_header_secondary_press(&self, cell: El, id: String) -> El;
@@ -73,6 +74,11 @@ pub(super) struct TableHandlers<S> {
 }
 
 impl<S: 'static> TableBind for TableHandlers<S> {
+    fn bind_header_row_layout(&self, header: El) -> El {
+        let get_mut = self.get_mut.clone();
+        header.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_header_width(r[2], tx))
+    }
+
     fn bind_header_layout(&self, cell: El, id: String, live_only: bool) -> El {
         let get_mut = self.get_mut.clone();
         cell.on_layout_tx(move |s: &mut S, r: [f32; 4], tx: &mut Tx| get_mut(s).report_column_width(&id, r[2], live_only, tx))
@@ -298,65 +304,10 @@ pub(super) struct Layout {
     pub(super) sizes: Rc<[Width]>,
 }
 
-/// Scales un-overridden `Width::Flex` weights when one or more flex columns carry explicit widths,
-/// so CSS flexbox's `sum(flex_grow) < 1.0` partial-fill rule never shrinks unrelated fractional-flex
-/// columns when a sibling flex column becomes fixed.
-fn normalize_flex_weights(columns: &[TableColumn], sizes: &mut [Width]) {
-    let mut declared_flex = 0.0f32;
-    let mut remaining_flex = 0.0f32;
-    let mut overridden_flex = 0.0f32;
-    let mut min_remaining = f32::INFINITY;
-    for (col, size) in columns.iter().zip(sizes.iter()) {
-        if let Width::Flex(g) = col.width
-            && g.is_finite()
-            && g > 0.0
-        {
-            declared_flex += g;
-            if matches!(size, Width::Flex(_)) {
-                remaining_flex += g;
-                min_remaining = min_remaining.min(g);
-            } else {
-                overridden_flex += g;
-            }
-        }
-    }
-    if overridden_flex <= 0.0 || remaining_flex <= 0.0 {
-        return;
-    }
-    let scale = if declared_flex >= 1.0 {
-        if min_remaining >= 1.0 {
-            return;
-        }
-        let by_min = 1.0 / min_remaining;
-        if by_min.is_finite() && (remaining_flex * by_min).is_finite() && by_min <= 1e6 {
-            by_min
-        } else if remaining_flex < 1.0 {
-            2.0 / remaining_flex
-        } else {
-            return;
-        }
-    } else {
-        let denom = 1.0 - overridden_flex;
-        if denom > 0.0 { 1.0 / denom } else { return }
-    };
-    if !scale.is_finite() || scale <= 1.0 {
-        return;
-    }
-    for size in sizes.iter_mut() {
-        if let Width::Flex(g) = size
-            && g.is_finite()
-            && *g > 0.0
-        {
-            *g *= scale;
-        }
-    }
-}
-
 impl Layout {
     fn new(declared: Vec<TableColumn>, state: &TableState) -> Layout {
         let columns = state.visible_columns(&declared);
-        let mut sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
-        normalize_flex_weights(&columns, &mut sizes);
+        let sizes: Vec<Width> = columns.iter().map(|c| c.resolved_width(state.column_width(&c.id))).collect();
         Layout { declared: Rc::from(declared), columns: Rc::from(columns), sizes: Rc::from(sizes) }
     }
 }
