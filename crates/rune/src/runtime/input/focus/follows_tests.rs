@@ -428,9 +428,85 @@ fn per_item_no_focus_follows_opts_out_inside_focus_follows_group_and_default_tab
 }
 
 #[test]
+fn sync_follows_does_not_pull_focus_onto_opted_out_selected_item() {
+    #[derive(Default)]
+    struct State {
+        selected: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        col().size(240.0, 120.0).child(
+            col().key("source-list")
+                .role("list")
+                .focus_group()
+                .focus_follows()
+                .child(
+                    el().key("row0")
+                        .role("button")
+                        .size(120.0, 24.0)
+                        .focusable(true)
+                        .focus_selected(s.selected == 0)
+                        .on_press(|s: &mut State| s.selected = 0),
+                )
+                .child(
+                    el().key("row1")
+                        .role("button")
+                        .size(120.0, 24.0)
+                        .focusable(true)
+                        .focus_selected(s.selected == 1)
+                        .on_press(|s: &mut State| s.selected = 1),
+                )
+                .child(
+                    el().key("opted-out")
+                        .role("button")
+                        .size(120.0, 24.0)
+                        .focusable(true)
+                        .focus_selected(s.selected == 2)
+                        .no_focus_follows()
+                        .on_press(|s: &mut State| s.selected = 2),
+                ),
+        )
+    }
+
+    let mut rt = Runtime::new(State::default(), view, (240.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    press(&mut rt, Key::Tab);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row0"));
+
+    // Programmatically selecting a normal sibling moves focus to it.
+    rt.update(|s, _| s.selected = 1);
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row1"));
+
+    // Programmatically selecting an opted-out item must not pull focus onto it.
+    rt.update(|s, _| s.selected = 2);
+    rt.frame(0.0);
+    assert_eq!(
+        focused_key(&rt).as_deref(),
+        Some("row1"),
+        "sync_follows must not pull focus onto a destination with no_focus_follows()"
+    );
+
+    // Selecting a normal sibling afterward still syncs focus as expected.
+    rt.update(|s, _| s.selected = 0);
+    rt.frame(0.0);
+    assert_eq!(focused_key(&rt).as_deref(), Some("row0"));
+}
+
+#[test]
 fn focus_follows_override_order_and_size_invariants() {
-    assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
-    assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert_eq!(std::mem::size_of::<El>(), 160, "El must remain 160 bytes");
+        assert_eq!(std::mem::size_of::<Node>(), 144, "Node must remain 144 bytes");
+    }
+    assert!(
+        std::mem::size_of::<El>() <= 160 && std::mem::size_of::<Node>() <= 144,
+        "El ({}) and Node ({}) must stay within 64-bit size budgets",
+        std::mem::size_of::<El>(),
+        std::mem::size_of::<Node>(),
+    );
 
     let bare = el();
     assert!(bare.cold.focus.is_empty(), "bare El must keep FocusSpec unallocated");

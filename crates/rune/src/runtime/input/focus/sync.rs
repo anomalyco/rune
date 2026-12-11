@@ -457,8 +457,14 @@ impl RuntimeCore {
         else {
             return false;
         };
-        let Some(j) = (0..self.tree.nodes.len())
-            .find(|&j| self.tree.nodes[j].focus.selected && self.focus_group(j) == Some(g) && self.can_focus(j)) else { return false };
+        let Some(j) = (0..self.tree.nodes.len()).find(|&j| {
+            self.tree.nodes[j].focus.selected
+                && self.tree.nodes[j].focus.follows != crate::el::FocusFollows::Never
+                && self.focus_group(j) == Some(g)
+                && self.can_focus(j)
+        }) else {
+            return false;
+        };
         let path = self.tree.nodes[j].path.clone();
         self.set_focus_notifying(app, Some(path.to_string()), self.kbd.focus.keyboard()).1
     }
