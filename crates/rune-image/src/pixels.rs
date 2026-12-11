@@ -29,6 +29,10 @@ pub(crate) enum FrameData {
     Rgba(Arc<Vec<u8>>, ColorGamut),
     SharedRgba(Arc<[u8]>, ColorGamut),
     Mips(Arc<crate::Decoded>),
+    GpuOnly {
+        handle: Arc<crate::GpuOnlyImage>,
+        decoded: Option<Arc<crate::Decoded>>,
+    },
 }
 
 impl FrameData {
@@ -37,6 +41,7 @@ impl FrameData {
             FrameData::Empty => ColorGamut::Srgb,
             FrameData::Rgba(_, gamut) | FrameData::SharedRgba(_, gamut) => *gamut,
             FrameData::Mips(decoded) => decoded.gamut,
+            FrameData::GpuOnly { handle, .. } => handle.meta.gamut,
         }
     }
 
@@ -54,6 +59,14 @@ impl FrameData {
                     None => return None,
                 };
                 let mip = mips.get(level)?;
+                (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_ref())
+            }
+            FrameData::GpuOnly { decoded, .. } => {
+                if frame != 0 {
+                    return None;
+                }
+                let decoded = decoded.as_ref()?;
+                let mip = decoded.mips.get(level)?;
                 (mip.width == w && mip.height == h && mip.pixels.len() == need).then_some(mip.pixels.as_ref())
             }
         }
@@ -230,7 +243,7 @@ impl Pixels {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
                 FrameData::Mips(decoded) => Some(Arc::clone(decoded)),
-                FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) => None,
+                FrameData::Empty | FrameData::Rgba(..) | FrameData::SharedRgba(..) | FrameData::GpuOnly { .. } => None,
             }
         };
         if let Some(decoded) = decoded
@@ -293,13 +306,13 @@ impl Pixels {
             let frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
             match &frame.data {
                 FrameData::Rgba(..) | FrameData::SharedRgba(..) => (frame.width, frame.height, frame.data.clone()),
-                FrameData::Empty | FrameData::Mips(_) => return None,
+                FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => return None,
             }
         };
         match &data {
             FrameData::Rgba(rgba, _) => Some(f(width, height, rgba)),
             FrameData::SharedRgba(rgba, _) => Some(f(width, height, rgba)),
-            FrameData::Empty | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 
@@ -330,6 +343,7 @@ impl Pixels {
             FrameData::Rgba(rgba, gamut) => (width > 0 && height > 0).then(|| (width, height, straight_srgb_cow(&rgba, gamut).into_owned())),
             FrameData::SharedRgba(rgba, gamut) => (width > 0 && height > 0).then(|| (width, height, straight_srgb_cow(&rgba, gamut).into_owned())),
             FrameData::Mips(decoded) => crate::readback::decoded_to_rgba(&decoded),
+            FrameData::GpuOnly { decoded, .. } => decoded.as_deref().and_then(crate::readback::decoded_to_rgba),
         }
     }
 
@@ -351,6 +365,7 @@ impl Pixels {
                 f(crate::CopyPixels::Straight { width, height, bytes: straight_srgb_cow(&rgba, gamut) })
             }),
             FrameData::Mips(decoded) => crate::readback::with_decoded_copy_pixels(&decoded, f),
+            FrameData::GpuOnly { decoded, .. } => decoded.as_deref().and_then(|d| crate::readback::with_decoded_copy_pixels(d, f)),
         }
     }
 
@@ -380,7 +395,7 @@ impl Pixels {
         match data {
             FrameData::Rgba(rgba, _) => (*rgba).clone(),
             FrameData::SharedRgba(rgba, _) => rgba.to_vec(),
-            FrameData::Empty | FrameData::Mips(_) => Vec::new(),
+            FrameData::Empty | FrameData::Mips(_) | FrameData::GpuOnly { .. } => Vec::new(),
         }
     }
 
@@ -395,7 +410,7 @@ impl Pixels {
     fn rgba_weak(&self) -> Option<std::sync::Weak<Vec<u8>>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::downgrade(rgba)),
-            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 
@@ -405,7 +420,7 @@ impl Pixels {
     fn rgba_arc_ptr(&self) -> Option<*const Vec<u8>> {
         match &self.inner.frame.lock().unwrap_or_else(|e| e.into_inner()).data {
             FrameData::Rgba(rgba, _) => Some(Arc::as_ptr(rgba)),
-            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) => None,
+            FrameData::Empty | FrameData::SharedRgba(..) | FrameData::Mips(_) | FrameData::GpuOnly { .. } => None,
         }
     }
 }

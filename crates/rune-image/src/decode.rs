@@ -14,7 +14,7 @@ use crate::icc;
 use crate::image::{Image, Input};
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
 use crate::mips;
-use crate::mips::{downsample_rgba_to_with_max_source, mip_chain, mip_chain_with_gamut, mip_chain_with_intrinsic};
+use crate::mips::{downsample_rgba_to_with_max_source, mip_chain_with_options};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use crate::pixels;
 use crate::svg::svg_rgba_with_size_and_limits;
@@ -30,6 +30,7 @@ use crate::from_url;
 pub(crate) enum JobTarget {
     Image(Weak<State>),
     Pixels { target: pixels::WeakPixels, ticket: u64 },
+    Reload(Arc<crate::GpuOnlyImage>),
 }
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub(crate) struct Job {
@@ -179,6 +180,20 @@ fn decode_jobs() {
                     None => {}
                 }
             }
+            JobTarget::Reload(handle) => {
+                let guard = crate::gpu_only::ReloadGuard::new(Arc::clone(&handle));
+                let alive = || handle.is_wanted();
+                if !alive() {
+                    continue;
+                }
+                let Some(Ok(decoded)) = job.input.decode_caught(&alive) else {
+                    continue;
+                };
+                if decoded.motion.is_none() && !decoded.mips.is_empty() {
+                    guard.finish(Arc::new(decoded));
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (job.waker)())).ok();
+                }
+            }
         }
     }
 }
@@ -287,7 +302,11 @@ pub(crate) fn hash_limits(hash: &mut blake3::Hasher, limits: ImageLimits) {
             hash.update(&bytes.to_le_bytes());
         }
     }
-    hash.update(&[u8::from(limits.first_frame_only())]);
+    hash.update(&[
+        u8::from(limits.first_frame_only()),
+        u8::from(limits.mips()),
+        u8::from(limits.gpu_only()),
+    ]);
 }
 
 #[cfg(test)]
@@ -330,7 +349,7 @@ fn decode_alive(
             Err(e) => return Some(Err(e)),
         };
         if !alive() { return None; }
-        return Some(mip_chain_with_intrinsic(w, h, &rgba, Some(intrinsic)));
+        return Some(mip_chain_with_options(w, h, &rgba, Some(intrinsic), ColorGamut::Srgb, limits.mips()));
     }
     let (w, h, rgba, gamut) = if avif::is_avif(&bytes) {
         let avif_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
@@ -349,7 +368,7 @@ fn decode_alive(
                 Err(e) => return Some(Err(e)),
             }
         } else {
-            return Some(mip_chain(w, h, &rgba));
+            return Some(mip_chain_with_options(w, h, &rgba, None, ColorGamut::Srgb, limits.mips()));
         }
     } else if jxl::is_jxl(&bytes) {
         let jxl_limits = if max_px.is_some() { limits.for_source_decode() } else { limits };
@@ -368,7 +387,7 @@ fn decode_alive(
                 Err(e) => return Some(Err(e)),
             }
         } else {
-            return Some(mip_chain(w, h, &rgba));
+            return Some(mip_chain_with_options(w, h, &rgba, None, ColorGamut::Srgb, limits.mips()));
         }
     } else {
         let bytes: Arc<[u8]> = if bytes.starts_with(b"icns") {
@@ -395,7 +414,7 @@ fn decode_alive(
         }
     };
     if !alive() { return None; }
-    Some(mip_chain_with_gamut(w, h, &rgba, gamut))
+    Some(mip_chain_with_options(w, h, &rgba, None, gamut, limits.mips()))
 }
 
 type DecodedRgba = (u32, u32, Vec<u8>, ColorGamut);
@@ -602,7 +621,7 @@ mod unwind_tests {
             id[1] = i as u8;
             let img = cache.request(
                 id,
-                Input::Hook(Box::new(|| mip_chain(1, 1, &[10, 20, 30, 255]).map_err(DecodeFailure::from))),
+                Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[10, 20, 30, 255]).map_err(DecodeFailure::from))),
             );
             let (wtx, wrx) = mpsc::channel();
             std::thread::spawn(move || {
@@ -622,7 +641,7 @@ mod unwind_tests {
         }));
         let img = cache.request(
             [0xE8; 32],
-            Input::Hook(Box::new(|| mip_chain(1, 1, &[40, 50, 60, 255]).map_err(DecodeFailure::from))),
+            Input::Hook(Box::new(|| crate::mips::mip_chain(1, 1, &[40, 50, 60, 255]).map_err(DecodeFailure::from))),
         );
         assert!(
             rx.recv_timeout(Duration::from_millis(500)).is_ok(),

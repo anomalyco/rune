@@ -411,6 +411,18 @@ impl PendingWrite {
     }
 }
 
+/// A `with_gpu_only(true)` decode copied into [`ImagePage::data`] for a specific slot while in
+/// `Backing::Cpu`, tracked until that slot's rows are uploaded and `release_cpu_pages()` runs.
+pub(crate) struct DeferredGpuOnlyRelease {
+    pub(crate) x: u32,
+    pub(crate) y: u32,
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) uploaded: bool,
+    pub(crate) handle: std::sync::Arc<crate::GpuOnlyImage>,
+    pub(crate) decoded: std::sync::Weak<crate::Decoded>,
+}
+
 /// One stable shelf page, or an exact-size standalone page for a large image.
 pub struct ImagePage {
     pub width: u32,
@@ -431,6 +443,13 @@ pub struct ImagePage {
     /// Whether this shelf page grew in height since the last GPU upload while previously uploaded
     /// rows remain intact on the old GPU texture (allowing GPU-to-GPU row copy on non-Apple).
     pub(crate) resized: bool,
+    /// Whether this page's current live slots have been uploaded to a GPU texture.
+    pub(crate) gpu_uploaded: bool,
+    /// `with_gpu_only(true)` decoded buffers copied into `self.data` while in `Backing::Cpu`
+    /// (e.g. CPU-to-GPU handover), tracked per written slot as weak references so
+    /// `release_cpu_pages()` releases only buffers this atlas actually wrote and uploaded and
+    /// never drops freshly reloaded pixels waiting for another atlas on a neighboring slot.
+    pub(crate) deferred_gpu_only_releases: Vec<DeferredGpuOnlyRelease>,
     /// Dirty slot writes queued since the last GPU upload in GPU-backed mode.
     pub(crate) pending: Vec<PendingWrite>,
     /// Bounded list of `(dirty_rect, owning_slot)` atlas-texel rectangles written since the last
@@ -541,12 +560,17 @@ impl ImagePage {
             .dirty_rects
             .capacity()
             .saturating_mul(std::mem::size_of::<([u32; 4], [u32; 4])>());
+        let deferred_releases = self
+            .deferred_gpu_only_releases
+            .capacity()
+            .saturating_mul(std::mem::size_of::<DeferredGpuOnlyRelease>());
         self.data
             .capacity()
             .saturating_add(self.shelves.heap_bytes())
             .saturating_add(pending_vec)
             .saturating_add(pending_patches)
             .saturating_add(dirty_rects)
+            .saturating_add(deferred_releases)
     }
 
     /// Logical RGBA8 bytes currently occupied by live shelf rows (`<= pixel_bytes()`).
@@ -590,6 +614,8 @@ impl ImagePage {
             active: true,
             full_upload: true,
             resized: false,
+            gpu_uploaded: false,
+            deferred_gpu_only_releases: Vec::new(),
             pending: Vec::new(),
             dirty_rects: Vec::new(),
             dirty_overflow: false,
@@ -680,10 +706,53 @@ impl ImagePage {
         self.bump_content_gen();
     }
 
+    pub(crate) fn record_cpu_gpu_only_write(
+        &mut self,
+        slot: [u32; 4],
+        handle: &std::sync::Arc<crate::GpuOnlyImage>,
+        decoded: &std::sync::Arc<crate::Decoded>,
+    ) {
+        let [x, y, w, h] = slot;
+        self.deferred_gpu_only_releases.retain(|e| {
+            e.decoded.strong_count() > 0 && (e.uploaded || !(e.x == x && e.y == y && e.w == w))
+        });
+        self.deferred_gpu_only_releases.push(DeferredGpuOnlyRelease {
+            x,
+            y,
+            w,
+            h,
+            uploaded: false,
+            handle: std::sync::Arc::clone(handle),
+            decoded: std::sync::Arc::downgrade(decoded),
+        });
+    }
+
+    pub(crate) fn mark_deferred_gpu_only_uploaded(&mut self, y0: u32, y1: u32) {
+        self.deferred_gpu_only_releases.retain_mut(|e| {
+            if e.decoded.strong_count() == 0 {
+                return false;
+            }
+            if e.y >= y0 && e.y.saturating_add(e.h) <= y1 {
+                e.uploaded = true;
+            }
+            true
+        });
+    }
+
+    pub(crate) fn reset_deferred_gpu_only_uploaded(&mut self) {
+        let height = self.height;
+        self.deferred_gpu_only_releases.retain_mut(|e| {
+            e.uploaded = false;
+            e.decoded.strong_count() > 0 && e.y.saturating_add(e.h) <= height
+        });
+    }
+
     pub(crate) fn free_rect(&mut self, x: u32, y: u32, w: u32) {
         if self.active {
             self.shelves.free(self.is_shelf(), x, y, w);
             self.pending.retain(|p| !p.same_slot(x, y, w));
+            self.deferred_gpu_only_releases
+                .retain(|e| e.uploaded || !(e.x == x && e.y == y && e.w == w));
             self.bump_content_gen();
         }
     }
@@ -697,6 +766,8 @@ impl ImagePage {
     pub(crate) fn reset_shelves(&mut self) {
         self.shelves.reset();
         self.pending.clear();
+        self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases.clear();
         let _ = self.shrink_state.step(ShelfShrinkEvent::Reset);
         self.bump_content_gen();
     }
@@ -708,6 +779,8 @@ impl ImagePage {
         self.dirty = None;
         self.full_upload = false;
         self.resized = false;
+        self.gpu_uploaded = false;
+        self.deferred_gpu_only_releases = Vec::new();
         self.pending = Vec::new();
         self.dirty_rects = Vec::new();
         self.dirty_overflow = false;
@@ -761,9 +834,9 @@ impl ImagePage {
         self.data = out;
     }
 
-    /// Remaps queued GPU writes on this page after vertical band compaction.
+    /// Remaps queued GPU writes and deferred `gpu_only` release records after vertical band compaction.
     pub(crate) fn shift_pending_bands(&mut self, shifts: &[(u32, u32, u32)]) {
-        if self.pending.is_empty() || shifts.is_empty() {
+        if shifts.is_empty() {
             return;
         }
         for p in &mut self.pending {
@@ -773,11 +846,16 @@ impl ImagePage {
                 p.slot_y = new_y;
             }
         }
+        for e in &mut self.deferred_gpu_only_releases {
+            if let Ok(idx) = shifts.binary_search_by_key(&e.y, |&(old_y, _, _)| old_y) {
+                e.y = shifts[idx].1;
+            }
+        }
     }
 
-    /// Remaps queued GPU writes on this page after full shelf repacking.
+    /// Remaps queued GPU writes and deferred `gpu_only` release records after full shelf repacking.
     pub(crate) fn remap_pending(&mut self, placements: &[([u32; 4], [u32; 4])]) {
-        if self.pending.is_empty() || placements.is_empty() {
+        if placements.is_empty() {
             return;
         }
         for p in &mut self.pending {
@@ -788,6 +866,14 @@ impl ImagePage {
                 p.y = p.y.saturating_sub(oy).saturating_add(ny);
                 p.slot_x = nx;
                 p.slot_y = ny;
+            }
+        }
+        for e in &mut self.deferred_gpu_only_releases {
+            if let Some(&(_, [nx, ny, _, _])) = placements.iter().find(|&&([ox, oy, ow, oh], _)| {
+                e.x == ox && e.y == oy && e.w == ow && e.h == oh
+            }) {
+                e.x = nx;
+                e.y = ny;
             }
         }
     }
@@ -803,6 +889,8 @@ impl ImagePage {
             }
             self.full_upload = true;
             self.resized = false;
+            self.gpu_uploaded = false;
+            self.reset_deferred_gpu_only_uploaded();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;
@@ -851,6 +939,8 @@ impl ImagePage {
                 self.data.resize(self.width as usize * self.height as usize * 4, 0);
             }
             self.resized = true;
+            self.gpu_uploaded = false;
+            self.reset_deferred_gpu_only_uploaded();
             self.dirty = Some((0, self.height));
             self.dirty_rects.clear();
             self.dirty_overflow = false;

@@ -1,12 +1,14 @@
-//! Per-load image decode budgets for [`crate::ImageCache::load_with_limits`],
+//! Per-load image decode budgets and retention policies for [`crate::ImageCache::load_with_limits`],
 //! [`crate::ImageCache::load_keyed_with_limits`],
-//! [`crate::ImageCache::load_scaled_with_limits`], and
+//! [`crate::ImageCache::load_scaled_with_limits`],
+//! [`crate::ImageCache::file_with_limits`], and
 //! [`crate::ImageCache::file_scaled_with_limits`].
 use crate::{MAX_ALLOC, MAX_PIXELS, MAX_SIDE};
 
-/// Per-load decode limits for [`crate::ImageCache::load_with_limits`],
+/// Per-load decode limits and CPU retention policy for [`crate::ImageCache::load_with_limits`],
 /// [`crate::ImageCache::load_keyed_with_limits`],
-/// [`crate::ImageCache::load_scaled_with_limits`], and
+/// [`crate::ImageCache::load_scaled_with_limits`],
+/// [`crate::ImageCache::file_with_limits`], and
 /// [`crate::ImageCache::file_scaled_with_limits`].
 ///
 /// Defaults to Rune's global raster ceiling (8192 px per side, 8192 × 8192 total pixels, and
@@ -36,6 +38,8 @@ pub struct ImageLimits {
     max_source_alloc: Option<u64>,
     stream_animations_over: Option<u64>,
     first_frame_only: bool,
+    mips: bool,
+    gpu_only: bool,
 }
 
 impl ImageLimits {
@@ -50,6 +54,8 @@ impl ImageLimits {
             max_source_alloc: None,
             stream_animations_over: None,
             first_frame_only: false,
+            mips: true,
+            gpu_only: false,
         }
     }
 
@@ -172,6 +178,50 @@ impl ImageLimits {
         self
     }
 
+    /// Controls whether linear-light sub-mip levels below level 0 are generated for this load.
+    ///
+    /// Defaults to `true`. When `false`, only mip level 0 is built (skipping sub-mip generation
+    /// even for images over `1024 × 1024` pixels and for translucent images), `Image::mip_count()`
+    /// is `1`, and atlas sampling clamps to level 0. Use this for full-size images drawn 1:1 (such
+    /// as desktop backgrounds or lock screens) that never downscale.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// let limits = ImageLimits::new().with_mips(false);
+    /// assert!(!limits.mips());
+    /// assert_eq!(limits.with_mips(true), ImageLimits::new());
+    /// ```
+    pub const fn with_mips(mut self, mips: bool) -> Self {
+        self.mips = mips;
+        self
+    }
+
+    /// Releases decoded CPU pixel buffers for still images once uploaded to the GPU while keeping
+    /// metadata (`Image::size`, `Image::intrinsic_size`, `Image::gamut`) and the re-decode source
+    /// (file path for file loads, encoded `Arc<[u8]>` for byte loads).
+    ///
+    /// Defaults to `false`. Applies to still images only (ignored on multi-frame animations;
+    /// combine with [`Self::with_first_frame_only(true)`](Self::with_first_frame_only) to force
+    /// frame 0). When a GPU texture must be recreated (device loss, hide/wake, shelf resize, or a
+    /// second window), the image re-decodes asynchronously from its retained source. While
+    /// CPU pixels are released, every CPU readback (`Image::with_mip`, `Image::mip_to_rgba`,
+    /// `Image::to_rgba`, `Image::frame_rgba`, `Pixels::to_rgba`) returns `None`.
+    ///
+    /// # Example
+    /// ```
+    /// use rune_image::ImageLimits;
+    ///
+    /// let limits = ImageLimits::new().with_gpu_only(true);
+    /// assert!(limits.gpu_only());
+    /// assert_eq!(limits.with_gpu_only(false), ImageLimits::new());
+    /// ```
+    pub const fn with_gpu_only(mut self, gpu_only: bool) -> Self {
+        self.gpu_only = gpu_only;
+        self
+    }
+
     /// Maximum allowed output width or height in pixels.
     pub const fn max_side(self) -> u32 { self.max_side }
 
@@ -215,6 +265,13 @@ impl ImageLimits {
     /// Whether animated images decode only their composited first frame as a static image.
     pub const fn first_frame_only(self) -> bool { self.first_frame_only }
 
+    /// Whether linear-light sub-mip levels below level 0 are generated (`true` by default).
+    pub const fn mips(self) -> bool { self.mips }
+
+    /// Whether still images release their decoded CPU pixel buffers after GPU upload (`false` by
+    /// default).
+    pub const fn gpu_only(self) -> bool { self.gpu_only }
+
     /// Whether this matches Rune's global default limits.
     pub(crate) const fn is_default(self) -> bool {
         self.max_side == MAX_SIDE
@@ -225,6 +282,8 @@ impl ImageLimits {
             && self.max_source_alloc() == MAX_ALLOC
             && self.stream_animations_over.is_none()
             && !self.first_frame_only
+            && self.mips
+            && !self.gpu_only
     }
 
     /// Tightest total pixel budget implied by `max_side`, `max_pixels`, and `max_alloc / 4`.
@@ -302,6 +361,8 @@ impl ImageLimits {
             max_source_alloc: self.max_source_alloc,
             stream_animations_over: self.stream_animations_over,
             first_frame_only: self.first_frame_only,
+            mips: self.mips,
+            gpu_only: self.gpu_only,
         }
     }
 
@@ -328,6 +389,8 @@ impl ImageLimits {
             max_source_alloc: self.max_source_alloc,
             stream_animations_over: self.stream_animations_over,
             first_frame_only: self.first_frame_only,
+            mips: self.mips,
+            gpu_only: self.gpu_only,
         }
     }
 
@@ -345,6 +408,8 @@ impl ImageLimits {
             max_source_alloc: self.max_source_alloc,
             stream_animations_over: self.stream_animations_over,
             first_frame_only: self.first_frame_only,
+            mips: self.mips,
+            gpu_only: self.gpu_only,
         }
     }
 }
