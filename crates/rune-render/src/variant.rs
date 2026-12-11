@@ -10,7 +10,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod coord;
-mod lcd;
+pub(crate) mod lcd;
 pub mod pinned;
 
 pub use lcd::Lcd;

@@ -333,27 +333,41 @@ impl GlyphPackStats {
 
         let mut draw_glyphs = 0u64;
         let mut draw_eligible_gray = 0u64;
+        let mut draw_eligible_lcd = 0u64;
         let mut flags = 0u8;
         let mut styles = [GlyphStyleKey::ZERO; COMPACT_MAX_STYLES];
         let mut style_count = 0usize;
         let mut style_overflow = false;
+
+        let mut push_style = |key: GlyphStyleKey| {
+            if !style_overflow {
+                if style_count > 0 && styles[style_count - 1] == key {
+                    // Common fast path: adjacent glyphs share fill, clip, fade, and gamma.
+                } else if !styles[..style_count].contains(&key) {
+                    if style_count < COMPACT_MAX_STYLES {
+                        styles[style_count] = key;
+                        style_count += 1;
+                    } else {
+                        style_overflow = true;
+                    }
+                }
+            }
+        };
 
         for inst in &instances[in_bounds] {
             match classify_glyph_instance(inst, Some(expected_page)) {
                 GlyphInstanceClass::EligibleGrayGlyph(key) => {
                     draw_glyphs += 1;
                     draw_eligible_gray += 1;
-                    if !style_overflow {
-                        if style_count > 0 && styles[style_count - 1] == key {
-                            // Common fast path: adjacent glyphs share fill, clip, fade, and gamma.
-                        } else if !styles[..style_count].contains(&key) {
-                            if style_count < COMPACT_MAX_STYLES {
-                                styles[style_count] = key;
-                                style_count += 1;
-                            } else {
-                                style_overflow = true;
-                            }
-                        }
+                    push_style(key);
+                }
+                GlyphInstanceClass::EligibleLcdGlyph(key) => {
+                    draw_glyphs += 1;
+                    if slot == RunPipeline::Lcd {
+                        draw_eligible_lcd += 1;
+                        push_style(key);
+                    } else {
+                        flags |= FLAG_SUBPIXEL_LCD;
                     }
                 }
                 GlyphInstanceClass::SubpixelLcd => {
@@ -382,6 +396,9 @@ impl GlyphPackStats {
                 }
             }
         }
+        if draw_eligible_gray > 0 && draw_eligible_lcd > 0 {
+            flags |= FLAG_SUBPIXEL_LCD;
+        }
         if end > instances.len() {
             flags |= FLAG_MIXED_NON_GLYPH;
         }
@@ -401,7 +418,7 @@ impl GlyphPackStats {
             self.eligible_whole_draw_glyphs += draw_glyphs;
             if matches!(
                 slot,
-                RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas
+                RunPipeline::PinnedGlyph | RunPipeline::PinnedGlyphAtlas | RunPipeline::Lcd
             ) {
                 self.eligible_pinned_glyph_runs += 1;
                 self.eligible_pinned_glyphs += draw_glyphs;
@@ -469,7 +486,10 @@ impl GlyphPackStats {
             .filter(|k| {
                 matches!(
                     k,
-                    RunKind::AtlasGlyph | RunKind::OutlineGlyph | RunKind::LcdGlyph
+                    RunKind::AtlasGlyph
+                        | RunKind::OutlineGlyph
+                        | RunKind::LcdGlyph
+                        | RunKind::LcdOutlineGlyph
                 )
             })
             .count() as u64;

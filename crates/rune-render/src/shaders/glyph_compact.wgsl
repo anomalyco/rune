@@ -1,5 +1,9 @@
 // Specialized 24 B compact gray-glyph vertex + fragment shader (`128 B -> 24 B` per glyph).
 //
+// Appended after `clip.wgsl` (`uber_wgsl::glyph_compact()`) so scroll-faded and rounded-clip
+// glyphs (`fade != [0; 4]`) share the canonical `clip_alpha_stops` maths bit-for-bit while plain
+// rectangular clips (`fade == [0; 4]`) fast-path past `clip_alpha_stops` with zero divergence.
+//
 // Shares the uber pipeline's group 0 bind layout (Globals @ binding 0, glyph atlas @ binding 1,
 // projection @ binding 3) so switching between uber/pinned pipelines and the compact gray-glyph
 // pipeline inside a frame pass requires zero group-0 rebinds. Deduplicated per-run style entries
@@ -44,6 +48,7 @@ struct Out {
     @location(1) @interpolate(flat) fill: vec4<f32>,
     @location(2) @interpolate(flat) clip: vec4<f32>,
     @location(3) @interpolate(flat) gamma: f32,
+    @location(4) @interpolate(flat) fade: vec4<u32>,
 };
 
 @vertex
@@ -76,7 +81,22 @@ fn vs_glyph_compact(i: In) -> Out {
     o.fill = style.fill;
     o.clip = style.clip;
     o.gamma = style.gamma_and_pad.x;
+    o.fade = style.fade;
     return o;
+}
+
+fn compact_clip_alpha(screen: vec2<f32>, clip: vec4<f32>, fade: vec4<u32>) -> f32 {
+    if ((fade.x | fade.y | fade.z | fade.w) == 0u) {
+        if (clip.z > clip.x && clip.w > clip.y) {
+            let hard = vec4<f32>(screen - clip.xy, clip.zw - screen);
+            return clamp(hard.x + 0.5, 0.0, 1.0)
+                * clamp(hard.y + 0.5, 0.0, 1.0)
+                * clamp(hard.z + 0.5, 0.0, 1.0)
+                * clamp(hard.w + 0.5, 0.0, 1.0);
+        }
+        return 0.0;
+    }
+    return clip_alpha_stops(screen, clip, fade, g.flags.zw);
 }
 
 @fragment
@@ -84,18 +104,34 @@ fn fs_glyph_compact(i: Out) -> @location(0) vec4<f32> {
     let screen = i.pos.xy + projection.xy;
     let texel = vec2<i32>(i.rect_uv.zw + floor(screen - i.rect_uv.xy));
     let cov = textureLoad(atlas, texel, 0).r;
-    let col = i.fill * pow(cov, i.gamma);
-    var alpha = 0.0;
-    if (i.clip.z > i.clip.x && i.clip.w > i.clip.y) {
-        let hard = vec4<f32>(screen - i.clip.xy, i.clip.zw - screen);
-        alpha = clamp(hard.x + 0.5, 0.0, 1.0)
-            * clamp(hard.y + 0.5, 0.0, 1.0)
-            * clamp(hard.z + 0.5, 0.0, 1.0)
-            * clamp(hard.w + 0.5, 0.0, 1.0);
+    var cov_g = cov;
+    if (i.gamma != 1.0) {
+        cov_g = pow(cov, i.gamma);
     }
-    let source = col * alpha;
+    let col = i.fill * cov_g;
+    let source = col * compact_clip_alpha(screen, i.clip, i.fade);
     if (g.flags.y > 0.5 && projection.z == 0.0) {
         return round(clamp(source, vec4<f32>(0.0), vec4<f32>(1.0)) * 255.0) / 255.0;
     }
     return source;
+}
+
+// Lazy single-source grayscale fallback for packed 3-texel LCD atlas runs when drawn onto a
+// non-LCD target (for example after `set_format` or `add_format` without an intervening `prepare`).
+@fragment
+fn fs_glyph_compact_lcd_gray(i: Out) -> @location(0) vec4<f32> {
+    let screen = i.pos.xy + projection.xy;
+    let p = floor(screen - i.rect_uv.xy);
+    let t = vec2<i32>(i.rect_uv.zw) + vec2<i32>(i32(p.x) * 3, i32(p.y));
+    let c = vec3<f32>(
+        textureLoad(atlas, t, 0).r,
+        textureLoad(atlas, t + vec2<i32>(1, 0), 0).r,
+        textureLoad(atlas, t + vec2<i32>(2, 0), 0).r,
+    );
+    let cov = (c.x + c.y + c.z) / 3.0;
+    var cov_g = cov;
+    if (i.gamma != 1.0) {
+        cov_g = pow(cov, i.gamma);
+    }
+    return (i.fill * cov_g) * compact_clip_alpha(screen, i.clip, i.fade);
 }

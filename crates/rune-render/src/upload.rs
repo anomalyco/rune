@@ -366,6 +366,7 @@ impl Renderer {
             false,
             false,
             true,
+            true,
         )
     }
 
@@ -391,11 +392,12 @@ impl Renderer {
             is_ui,
             retain_cpu,
             false,
+            true,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn prepare_inner_impl(
+    pub(crate) fn prepare_inner_impl(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -406,6 +408,7 @@ impl Renderer {
         is_ui: bool,
         retain_cpu: bool,
         arming_pose: bool,
+        allow_lcd_frame: bool,
     ) -> bool {
         if !arming_pose {
             self.disarm_pose();
@@ -496,7 +499,8 @@ impl Renderer {
             atlas_mutated = true;
         }
         atlas.outlines.set_support(self.uber.support());
-        self.lcd_frame = self.lcd_ready(device, atlas.lcd_wanted) && atlas.lcd;
+        let lcd_ready = self.lcd_ready(device, atlas.lcd_wanted);
+        self.lcd_frame = allow_lcd_frame && lcd_ready && atlas.lcd;
         let wrote0 = Self::upload_atlas_page(
             &staging,
             &self.atlas,

@@ -15,3 +15,12 @@ pub const RECT_FAST_DXBC_WGSL_BLAKE3: &str = "591be0db217dfe18a0ef550ffd96ac60d2
 pub const RECT_FAST_DXBC_VS_BLAKE3: &str = "fb9b1152dc54cba08ca303c660f6c35cc3b2e41d9dcdd7a0bb2ade311d54306c";
 pub const RECT_FAST_DXBC_FS_BLAKE3: &str = "d781c78cc2b0e83030a9ff19baf03d5b50efd9e753abf31901342a15c439e0a5";
 pub const RECT_FAST_DXBC_ABI_FNV64: u64 = 0xbc5bf311530ef8f0;
+pub const GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3: &str = "";
+pub const GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3: &str = "";
+pub const GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3: &str = "";
+pub const GLYPH_COMPACT_LCD_DXBC_ABI_FNV64: u64 = 0;
+pub const GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3: &str = "";
+pub const GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3: &str = "";
+pub const GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3: &str = "";
+pub const GLYPH_LCD_ATLAS_DXBC_ABI_FNV64: u64 = 0;
+

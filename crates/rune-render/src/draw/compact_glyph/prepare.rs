@@ -9,11 +9,11 @@ use super::CompactGlyphPlan;
 #[cfg(not(target_arch = "wasm32"))]
 use super::build::{
     BuildPoll, CompactGlyphBuildOutput, collect_extra_formats, spawn_compact_glyph_build,
-    take_pipeline_for,
+    take_lcd_pipeline_for, take_pipeline_for,
 };
 use super::build::{CompactGlyphState, CompactLifecycleEffect, CompactLifecycleEvent};
 use super::gpu::CompactGlyphGpu;
-use super::has_compact_glyph_candidate;
+use super::{has_compact_glyph_candidate, has_compact_lcd_candidate};
 #[cfg(not(target_arch = "wasm32"))]
 use super::pipeline::publish_compact_glyph_build;
 use super::pipeline::{CompactPrepareOutcome, supports_compact_glyphs};
@@ -67,6 +67,15 @@ impl Renderer {
         self.vertex_entry == "vs" && !self.compact_glyphs.is_unsupported()
     }
 
+    #[inline]
+    pub(crate) fn compact_lcd_wanted(&self) -> bool {
+        #[cfg(feature = "frame-profile")]
+        if crate::pinned_forced() == Some(false) {
+            return false;
+        }
+        self.lcd_frame && self.lcd.uber().is_some() && self.compact_glyphs_allowed()
+    }
+
     pub(crate) fn forget_compact_glyphs(&mut self) {
         if let Some(cg) = self.compact_glyphs.active_mut() {
             cg.forget();
@@ -79,6 +88,7 @@ impl Renderer {
         device: &wgpu::Device,
         primary: wgpu::TextureFormat,
         additional: Option<wgpu::TextureFormat>,
+        want_lcd: bool,
         plan: CompactGlyphPlan,
         preserve_active: bool,
     ) -> CompactLifecycleEvent {
@@ -89,6 +99,7 @@ impl Renderer {
             &self.bind_layout,
             primary,
             extra_formats,
+            want_lcd,
             self.frame_wake.clone(),
             plan,
         ) {
@@ -108,6 +119,9 @@ impl Renderer {
         let Some(cg) = self.compact_glyphs.active_mut() else {
             return;
         };
+        if !cg.wide_skipped.is_empty() && cg.plan.has_lcd_runs() {
+            let _ = cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, format);
+        }
         if cg.try_ensure_extra_cached(device, self.uber_key, format) {
             return;
         }
@@ -125,6 +139,7 @@ impl Renderer {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
+            let want_lcd = cg.can_draw_lcd(self.format);
             let event = if host_lost {
                 CompactLifecycleEvent::ResetToInactive
             } else {
@@ -132,6 +147,7 @@ impl Renderer {
                     device,
                     self.format,
                     Some(format),
+                    want_lcd,
                     CompactGlyphPlan::default(),
                     true,
                 )
@@ -140,52 +156,43 @@ impl Renderer {
         }
     }
 
+    /// Promotes active compact glyph pipelines from `old_format` to `new_format`; returns `false`
+    /// (leaving active state intact for `old_format`) when wide uploads are skipped and build fails.
     pub(crate) fn promote_compact_glyph_format(
         &mut self,
         device: &wgpu::Device,
         old_format: wgpu::TextureFormat,
         new_format: wgpu::TextureFormat,
-    ) {
+    ) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         let host_lost = self.is_host_lost_or_terminal_failed();
-        let Some(cg) = self.compact_glyphs.active_mut() else {
-            return;
-        };
-        if cg.try_promote_cached(device, self.uber_key, new_format) {
-            return;
+        let Some(cg) = self.compact_glyphs.active_mut() else { return true };
+        if !cg.wide_skipped.is_empty() && cg.plan.has_lcd_runs()
+            && !(cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, new_format)
+                && cg.ensure_lcd_gray_fallback(device, self.uber_key, &self.bind_layout, old_format))
+        {
+            return false;
         }
-        // When `wide_skipped` is non-empty, `self.instances` GPU slots are absent and a caller may
-        // draw into `new_format` without an intervening `prepare`. Promote synchronously so
-        // `pipeline_for(new_format)` stays valid (keeping `Active(cg)` intact on failure so the
-        // next `prepare` repairs `wide_skipped` cleanly).
+        if cg.try_promote_cached(device, self.uber_key, new_format) {
+            return true;
+        }
         if !cg.wide_skipped.is_empty() {
-            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
-                self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
-            }
-            return;
+            return cg.promote_format(device, self.uber_key, &self.bind_layout, new_format);
         }
         #[cfg(target_arch = "wasm32")]
-        {
-            let _ = old_format;
-            if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
-                self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
-            }
+        if !cg.promote_format(device, self.uber_key, &self.bind_layout, new_format) {
+            self.apply_compact_lifecycle(CompactLifecycleEvent::Failed);
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             let event = if host_lost {
                 CompactLifecycleEvent::ResetToInactive
             } else {
-                self.build_spawn_event(
-                    device,
-                    new_format,
-                    Some(old_format),
-                    CompactGlyphPlan::default(),
-                    false,
-                )
+                self.build_spawn_event(device, new_format, Some(old_format), false, CompactGlyphPlan::default(), false)
             };
             self.apply_compact_lifecycle(event);
         }
+        true
     }
 
     pub(crate) fn rebind_compact_glyphs_for_uber(&mut self, device: &wgpu::Device) {
@@ -201,6 +208,7 @@ impl Renderer {
             self.compact_glyphs,
             CompactGlyphState::ActiveBuilding { .. }
         );
+        let want_lcd = self.compact_lcd_wanted();
         let rebound_cached = self.compact_glyphs.active_mut().map(|cg| {
             cg.try_rebind_cached(
                 device,
@@ -208,6 +216,7 @@ impl Renderer {
                 &self.bind_layout,
                 self.format,
                 &self.extra,
+                want_lcd,
             )
         });
         let next_event = match rebound_cached {
@@ -231,6 +240,7 @@ impl Renderer {
                             &self.bind_layout,
                             self.format,
                             &self.extra,
+                            want_lcd,
                         )
                     });
                     (!ok).then_some(CompactLifecycleEvent::Failed)
@@ -244,6 +254,7 @@ impl Renderer {
                             device,
                             self.format,
                             None,
+                            want_lcd,
                             CompactGlyphPlan::default(),
                             false,
                         )
@@ -339,23 +350,38 @@ impl Renderer {
             }
             return CompactPrepareOutcome::empty();
         }
+        let lcd_ref = built.lcd.as_ref().and_then(Option::as_ref).map(|(f, p)| (*f, p));
         publish_compact_glyph_build(
             device,
             built.uber_key,
             &built.base,
             (built.primary.0, &built.primary.1),
             &built.extra,
+            lcd_ref,
         );
         if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
+            let lcd_state = take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
+            let want_lcd = self.compact_lcd_wanted();
             let mut cg = CompactGlyphGpu::from_parts(
                 device,
                 built.base.style_bgl,
                 self.format,
                 primary_pipe,
                 extra_pipes,
+                lcd_state,
             );
+            cg.lcd_gray_pipelines = built.lcd_gray_extra;
+            if want_lcd && cg.lcd_needs_build(true) && has_compact_lcd_candidate(instances) {
+                let _ = cg.try_ensure_lcd_cached(device, self.uber_key, self.format);
+            }
             cg.plan = plan;
-            cg.plan.pack(instances);
+            cg.plan.pack_with_lcd(instances, want_lcd && cg.can_draw_lcd(self.format));
+            cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd);
+            if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format))
+                && let Some(wake) = &self.frame_wake
+            {
+                wake.notify();
+            }
             let (uploaded_glyphs, uploaded_style_bytes) = cg.upload_delta_from(device, staging, 0);
             self.apply_compact_lifecycle(CompactLifecycleEvent::Activated(Box::new(cg)));
             return CompactPrepareOutcome {
@@ -368,7 +394,8 @@ impl Renderer {
             self.apply_compact_lifecycle(CompactLifecycleEvent::ResetToInactive);
             return CompactPrepareOutcome::empty();
         }
-        let event = self.build_spawn_event(device, self.format, None, plan, false);
+        let want_lcd = self.compact_lcd_wanted() && has_compact_lcd_candidate(instances);
+        let event = self.build_spawn_event(device, self.format, None, want_lcd, plan, false);
         self.apply_compact_lifecycle(event);
         CompactPrepareOutcome::empty()
     }
@@ -394,14 +421,18 @@ impl Renderer {
                 }),
             };
         }
+        let lcd_ref = built.lcd.as_ref().and_then(Option::as_ref).map(|(f, p)| (*f, p));
         publish_compact_glyph_build(
             device,
             built.uber_key,
             &built.base,
             (built.primary.0, &built.primary.1),
             &built.extra,
+            lcd_ref,
         );
         if let Some((primary_pipe, extra_pipes)) = self.collect_built_pipelines(device, &built) {
+            let lcd_state = take_lcd_pipeline_for(device, self.uber_key, self.format, &built);
+            let want_lcd = self.compact_lcd_wanted();
             if let Some(cg) = self.compact_glyphs.active_mut() {
                 cg.style_bgl = built.base.style_bgl;
                 cg.style_bind_group =
@@ -409,10 +440,24 @@ impl Renderer {
                 cg.pipeline_format = self.format;
                 cg.pipeline = primary_pipe;
                 cg.extra_pipelines = extra_pipes;
+                cg.lcd_pipeline = lcd_state;
+                cg.lcd_gray_pipelines = built.lcd_gray_extra;
             }
             self.apply_compact_lifecycle(CompactLifecycleEvent::FormatBuildFinished);
             if let Some(cg) = self.compact_glyphs.active_mut() {
-                let retained_glyphs = cg.plan.pack_from(instances, first_dirty);
+                if want_lcd && cg.lcd_needs_build(true) && has_compact_lcd_candidate(instances) {
+                    let _ = cg.try_ensure_lcd_cached(device, self.uber_key, self.format);
+                }
+                let allow_lcd = want_lcd && cg.can_draw_lcd(self.format);
+                let mut retained_glyphs = cg.plan.pack_from_with_lcd(instances, first_dirty, allow_lcd);
+                if cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd) {
+                    retained_glyphs = 0;
+                }
+                if !cg.plan.matches_sync_basis(want_lcd, cg.can_draw_lcd(self.format))
+                    && let Some(wake) = &self.frame_wake
+                {
+                    wake.notify();
+                }
                 let (uploaded_glyphs, uploaded_style_bytes) =
                     cg.upload_delta_from(device, staging, retained_glyphs);
                 return CompactPrepareOutcome {
@@ -426,6 +471,7 @@ impl Renderer {
         if let Some(cg) = self.compact_glyphs.active_mut() {
             cg.clear_plan_preserving_skipped();
         }
+        let want_lcd = self.compact_lcd_wanted() && has_compact_lcd_candidate(instances);
         let deferred_event = if self.is_host_lost_or_terminal_failed() {
             Some(CompactLifecycleEvent::ResetToInactive)
         } else {
@@ -433,6 +479,7 @@ impl Renderer {
                 device,
                 self.format,
                 None,
+                want_lcd,
                 CompactGlyphPlan::default(),
                 false,
             ))
@@ -535,12 +582,16 @@ impl Renderer {
                 uploaded_style_bytes: u64,
             },
         }
+        let want_lcd = self.compact_lcd_wanted();
         let inactive_step = if let CompactGlyphState::Inactive(scratch) = &mut self.compact_glyphs {
             if !has_compact_glyph_candidate(instances) {
+                scratch.note_sync_basis(want_lcd, false);
                 Some(InactiveStep::Stay)
             } else {
-                scratch.pack(instances);
+                scratch.pack_with_lcd(instances, want_lcd);
+                let need_lcd = want_lcd && scratch.has_lcd_runs();
                 if scratch.is_empty() {
+                    scratch.note_sync_basis(want_lcd, false);
                     Some(InactiveStep::Stay)
                 } else if !supports_compact_glyphs(device) {
                     Some(InactiveStep::Event(CompactLifecycleEvent::Failed))
@@ -550,8 +601,10 @@ impl Renderer {
                     &self.bind_layout,
                     self.format,
                     &self.extra,
+                    need_lcd,
                 ) {
                     std::mem::swap(&mut cg.plan, scratch);
+                    cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd);
                     let (uploaded_glyphs, uploaded_style_bytes) =
                         cg.upload_delta_from(device, staging, 0);
                     Some(InactiveStep::Activated {
@@ -568,8 +621,10 @@ impl Renderer {
                             &self.bind_layout,
                             self.format,
                             &self.extra,
+                            need_lcd,
                         ) {
                             std::mem::swap(&mut cg.plan, scratch);
+                            cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd);
                             let (uploaded_glyphs, uploaded_style_bytes) =
                                 cg.upload_delta_from(device, staging, 0);
                             Some(InactiveStep::Activated {
@@ -596,6 +651,7 @@ impl Renderer {
                                 &self.bind_layout,
                                 self.format,
                                 extra_formats,
+                                need_lcd,
                                 self.frame_wake.clone(),
                                 plan,
                             ) {
@@ -649,6 +705,7 @@ impl Renderer {
                     deferred_event: Some(CompactLifecycleEvent::Failed),
                 };
             }
+            let need_lcd = want_lcd && has_compact_lcd_candidate(instances);
             #[cfg(not(target_arch = "wasm32"))]
             if !cg.try_reconcile_extra_cached(device, self.uber_key, self.format, &self.extra) {
                 cg.clear_plan_preserving_skipped();
@@ -662,6 +719,7 @@ impl Renderer {
                         &self.bind_layout,
                         self.format,
                         extra_formats,
+                        need_lcd,
                         self.frame_wake.clone(),
                         CompactGlyphPlan::default(),
                     ) {
@@ -675,7 +733,48 @@ impl Renderer {
                     deferred_event,
                 };
             }
-            let retained_glyphs = cg.plan.pack_from(instances, first_dirty);
+            if need_lcd
+                && cg.lcd_needs_build(true)
+                && !cg.try_ensure_lcd_cached(device, self.uber_key, self.format)
+            {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let _ = cg.ensure_lcd_format(
+                        device,
+                        self.uber_key,
+                        &self.bind_layout,
+                        self.format,
+                    );
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                if !host_lost {
+                    cg.clear_plan_preserving_skipped();
+                    let extra_formats = collect_extra_formats(self.format, &self.extra, None);
+                    let deferred_event = match spawn_compact_glyph_build(
+                        device,
+                        self.uber_key,
+                        &self.bind_layout,
+                        self.format,
+                        extra_formats,
+                        true,
+                        self.frame_wake.clone(),
+                        CompactGlyphPlan::default(),
+                    ) {
+                        Some(job) => Some(CompactLifecycleEvent::BuildStarted(job)),
+                        None => Some(CompactLifecycleEvent::Failed),
+                    };
+                    return CompactPrepareOutcome {
+                        uploaded_glyphs: 0,
+                        uploaded_style_bytes: 0,
+                        deferred_event,
+                    };
+                }
+            }
+            let allow_lcd = want_lcd && cg.can_draw_lcd(self.format);
+            let mut retained_glyphs = cg.plan.pack_from_with_lcd(instances, first_dirty, allow_lcd);
+            if cg.finalize_lcd_plan(device, self.uber_key, &self.bind_layout, &self.extra, instances, want_lcd) {
+                retained_glyphs = 0;
+            }
             let (uploaded_glyphs, uploaded_style_bytes) =
                 cg.upload_delta_from(device, staging, retained_glyphs);
             return CompactPrepareOutcome {

@@ -1,7 +1,11 @@
-//! Windfoil's subpixel (dual-source) pipeline for the window ([`Lcd`]): started the first frame
+//! Windfoil's subpixel (dual-source) pipelines for the window ([`Lcd`]): started the first frame
 //! text draws subpixel masks, taken immediately from `DevicePipelineCache` on a hit, else built
 //! on a background thread (including shipped DXBC PSO creation on Windows) while subpixel text
 //! draws grayscale.
+//!
+//! Builds both the full dual-source uber pipeline (for outline RGB/BGR glyphs and unsplit mixed
+//! spans) and the outline-free `glyph_lcd_atlas` pipeline (for ClearType / Windfoil `lcd_mask`
+//! atlas runs with zero `outline.wgsl` curve loops or non-glyph kinds).
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{
@@ -23,7 +27,9 @@ use super::*;
 struct LcdBuildOutput {
     lcd_key: crate::pipelines::cache::LcdPipelineKey,
     shaders: Option<dxbc::Shaders>,
-    pipeline: wgpu::RenderPipeline,
+    atlas_shaders: Option<dxbc::Shaders>,
+    uber: wgpu::RenderPipeline,
+    atlas: Option<wgpu::RenderPipeline>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -58,6 +64,7 @@ struct LcdBuildJob {
     format: wgpu::TextureFormat,
     entry: &'static str,
     cached_wgsl_shaders: Option<dxbc::Shaders>,
+    cached_atlas_shaders: Option<dxbc::Shaders>,
     lcd_key: crate::pipelines::cache::LcdPipelineKey,
     #[cfg(target_os = "windows")]
     use_dxbc: bool,
@@ -67,56 +74,90 @@ struct LcdBuildJob {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn build_lcd_atlas_native(job: &LcdBuildJob) -> (Option<dxbc::Shaders>, Option<wgpu::RenderPipeline>) {
+    if job.entry != "vs" || job.cancel.load(Ordering::Acquire) {
+        return (None, None);
+    }
+    #[cfg(target_os = "windows")]
+    if job.use_dxbc
+        && let Some((_shaders, pipeline)) =
+            dxbc::glyph_lcd_atlas(&job.device, crate::uber_wgsl::glyph_lcd_atlas(), |shader| {
+                lcd_atlas_pipeline(&job.device, &job.layout, job.format, shader)
+            })
+    {
+        return (None, Some(pipeline));
+    }
+    if job.cancel.load(Ordering::Acquire) {
+        return (None, None);
+    }
+    if let Some(shaders) = &job.cached_atlas_shaders
+        && let Ok(pipeline) = crate::shader_check::checked_sync(&job.device, || {
+            lcd_atlas_pipeline(&job.device, &job.layout, job.format, shaders)
+        })
+    {
+        return (Some(shaders.clone()), Some(pipeline));
+    }
+    match compile(&job.device, crate::uber_wgsl::glyph_lcd_atlas(), |shader| {
+        lcd_atlas_pipeline(&job.device, &job.layout, job.format, shader)
+    }) {
+        Ok((shaders, pipeline)) => (Some(shaders), Some(pipeline)),
+        Err(_) => (None, None),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn run_lcd_worker(job: LcdBuildJob) {
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
     #[cfg(target_os = "windows")]
-    if job.use_dxbc
-        && let Some((_shaders, pipeline)) = dxbc::uber_dual(&job.device, |shader| {
+    let dxbc_uber = if job.use_dxbc {
+        dxbc::uber_dual(&job.device, |shader| {
             lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
         })
-    {
-        if job.cancel.load(Ordering::Acquire) {
-            return;
-        }
-        let out = LcdBuildOutput {
-            lcd_key: job.lcd_key,
-            shaders: None,
-            pipeline,
-        };
-        if job.sent.send(Ok(out)).is_ok()
-            && let Some(wake) = job.wake
-        {
-            wake.notify();
-        }
-        return;
-    }
-    if job.cancel.load(Ordering::Acquire) {
-        return;
-    }
-    let built = if let Some(shaders) = job.cached_wgsl_shaders {
-        crate::shader_check::checked_sync(&job.device, || {
-            lcd_pipeline(&job.device, &job.layout, job.format, job.entry, &shaders)
-        })
-        .map(|pipeline| (shaders, pipeline))
-        .map_err(String::from)
+        .map(|(_shaders, pipeline)| pipeline)
     } else {
-        match dual_wgsl() {
-            Some(wgsl) => compile(&job.device, &wgsl, |shader| {
-                lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
-            }),
-            None => Err("shader.wgsl's fragment entry moved".into()),
-        }
+        None
     };
+    #[cfg(not(target_os = "windows"))]
+    let dxbc_uber: Option<wgpu::RenderPipeline> = None;
+
+    let uber_built: Result<(Option<dxbc::Shaders>, wgpu::RenderPipeline), String> =
+        if let Some(pipeline) = dxbc_uber {
+            Ok((None, pipeline))
+        } else if job.cancel.load(Ordering::Acquire) {
+            return;
+        } else if let Some(shaders) = &job.cached_wgsl_shaders {
+            crate::shader_check::checked_sync(&job.device, || {
+                lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shaders)
+            })
+            .map(|pipeline| (Some(shaders.clone()), pipeline))
+            .map_err(String::from)
+        } else {
+            match dual_wgsl() {
+                Some(wgsl) => compile(&job.device, &wgsl, |shader| {
+                    lcd_pipeline(&job.device, &job.layout, job.format, job.entry, shader)
+                })
+                .map(|(shaders, pipeline)| (Some(shaders), pipeline)),
+                None => Err("shader.wgsl's fragment entry moved".into()),
+            }
+        };
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
-    let result = built.map(|(shaders, pipeline)| LcdBuildOutput {
-        lcd_key: job.lcd_key,
-        shaders: Some(shaders),
-        pipeline,
+    let result = uber_built.map(|(shaders, uber)| {
+        let (atlas_shaders, atlas) = build_lcd_atlas_native(&job);
+        LcdBuildOutput {
+            lcd_key: job.lcd_key,
+            shaders,
+            atlas_shaders,
+            uber,
+            atlas,
+        }
     });
+    if job.cancel.load(Ordering::Acquire) {
+        return;
+    }
     // Only notify wake if a live receiver took the result; dropped/cancelled receivers never wake.
     if job.sent.send(result).is_ok()
         && let Some(wake) = job.wake
@@ -125,7 +166,7 @@ fn run_lcd_worker(job: LcdBuildJob) {
     }
 }
 
-/// Windfoil's subpixel pipeline for the window, built the first frame text draws subpixel masks
+/// Windfoil's subpixel pipelines for the window, built the first frame text draws subpixel masks
 /// (`FontSmoothing::WindfoilRgb`, `ClearType`) on a Windfoil renderer whose device blends by a
 /// second output. Layers keep the plain pipeline, so text in them draws grayscale.
 pub enum Lcd {
@@ -135,9 +176,32 @@ pub enum Lcd {
     /// meanwhile and switches as soon as `frame_wake` triggers the next frame.
     #[cfg(not(target_arch = "wasm32"))]
     Building(Box<LcdBuilding>),
-    Built(wgpu::RenderPipeline),
+    Built {
+        /// Full dual-source uber pipeline (handles outline RGB/BGR glyphs and unsplit mixed spans).
+        uber: wgpu::RenderPipeline,
+        /// Specialized outline-free dual-source LCD atlas pipeline (`glyph_lcd_atlas.wgsl`).
+        atlas: Option<wgpu::RenderPipeline>,
+    },
     /// It can't be built here: subpixel text draws grayscale from now on.
     Refused,
+}
+
+impl Lcd {
+    #[inline]
+    pub fn uber(&self) -> Option<&wgpu::RenderPipeline> {
+        match self {
+            Self::Built { uber, .. } => Some(uber),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn atlas(&self) -> Option<&wgpu::RenderPipeline> {
+        match self {
+            Self::Built { atlas, .. } => atlas.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 impl Renderer {
@@ -195,14 +259,18 @@ impl Renderer {
                 Err(why) => Self::refuse_lcd(&why),
             };
             self.replace_lcd(next);
-            if matches!(self.lcd, Lcd::Built(_)) { self.lcd_built(); }
+            if matches!(self.lcd, Lcd::Built { .. }) {
+                self.lcd_built();
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         let polled = if let Lcd::Building(job) = &self.lcd {
             match job.done.try_recv() {
                 Ok(Ok(out)) => Some(Ok(out)),
                 Ok(Err(why)) => Some(Err(why)),
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("its compile ended without a pipeline".into())),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("its compile ended without a pipeline".into()))
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             }
         } else {
@@ -216,23 +284,37 @@ impl Renderer {
                         if let Some(shaders) = out.shaders {
                             c.put_lcd_shader(false, shaders);
                         }
-                        c.put_lcd_pipeline(out.lcd_key, out.pipeline.clone());
+                        if let Some(atlas_shaders) = out.atlas_shaders {
+                            c.put_lcd_atlas_shader(false, atlas_shaders);
+                        }
+                        c.put_lcd_pipeline(
+                            out.lcd_key,
+                            crate::pipelines::cache::CachedLcdPipelines {
+                                uber: out.uber.clone(),
+                                atlas: out.atlas.clone(),
+                            },
+                        );
                     }
                     crate::pipelines::cache::flush_pipeline_cache_async(device);
-                    self.replace_lcd(Lcd::Built(out.pipeline));
+                    self.replace_lcd(Lcd::Built {
+                        uber: out.uber,
+                        atlas: out.atlas,
+                    });
                     self.lcd_built();
                 }
                 Err(why) => self.replace_lcd(Self::refuse_lcd(&why)),
             }
         }
-        want && matches!(self.lcd, Lcd::Built(_))
+        want && matches!(self.lcd, Lcd::Built { .. })
     }
 
     /// Subpixel text can blend by channel from now on: it switches at its next frame, on the CPU
     /// and the GPU together, which the window is asked for.
     fn lcd_built(&self) {
         rune_text::note_dual_source(true);
-        if let Some(wake) = &self.frame_wake { wake.notify(); }
+        if let Some(wake) = &self.frame_wake {
+            wake.notify();
+        }
     }
 
     fn emit_lcd_refused(why: &str) {
@@ -266,26 +348,65 @@ impl Renderer {
             precompiled,
         };
         let device_cache = cache::for_device(device);
-        if let Some(pipeline) = device_cache.as_ref().and_then(|c| c.get_lcd_pipeline(lcd_key)) {
-            return Ok(Lcd::Built(pipeline));
+        if let Some(cached) = device_cache.as_ref().and_then(|c| c.get_lcd_pipeline(lcd_key)) {
+            return Ok(Lcd::Built {
+                uber: cached.uber,
+                atlas: cached.atlas,
+            });
         }
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
         #[cfg(target_arch = "wasm32")]
         {
             let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
-            let res = if let Some(shaders) = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false)) {
-                crate::shader_check::checked_sync(device, || lcd_pipeline(device, &layout, format, entry, &shaders))
-                    .map(|pipeline| (shaders, pipeline))
-                    .map_err(String::from)
+            let res = if let Some(shaders) =
+                device_cache.as_ref().and_then(|c| c.get_lcd_shader(false))
+            {
+                crate::shader_check::checked_sync(device, || {
+                    lcd_pipeline(device, &layout, format, entry, &shaders)
+                })
+                .map(|pipeline| (shaders, pipeline))
+                .map_err(String::from)
             } else {
-                compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))
+                compile(device, &wgsl, |shader| {
+                    lcd_pipeline(device, &layout, format, entry, shader)
+                })
             };
-            res.map(|(shaders, pipeline)| {
+            res.map(|(shaders, uber)| {
+                let (atlas_shaders, atlas) = if entry == "vs" {
+                    if let Some(a_sh) =
+                        device_cache.as_ref().and_then(|c| c.get_lcd_atlas_shader(false))
+                    {
+                        match crate::shader_check::checked_sync(device, || {
+                            lcd_atlas_pipeline(device, &layout, format, &a_sh)
+                        }) {
+                            Ok(p) => (Some(a_sh), Some(p)),
+                            Err(_) => (None, None),
+                        }
+                    } else {
+                        match compile(device, crate::uber_wgsl::glyph_lcd_atlas(), |shader| {
+                            lcd_atlas_pipeline(device, &layout, format, shader)
+                        }) {
+                            Ok((a_sh, p)) => (Some(a_sh), Some(p)),
+                            Err(_) => (None, None),
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
                 if let Some(c) = &device_cache {
                     c.put_lcd_shader(false, shaders);
-                    c.put_lcd_pipeline(lcd_key, pipeline.clone());
+                    if let Some(a_sh) = atlas_shaders {
+                        c.put_lcd_atlas_shader(false, a_sh);
+                    }
+                    c.put_lcd_pipeline(
+                        lcd_key,
+                        cache::CachedLcdPipelines {
+                            uber: uber.clone(),
+                            atlas: atlas.clone(),
+                        },
+                    );
                 }
-                Lcd::Built(pipeline)
+                Lcd::Built { uber, atlas }
             })
         }
         #[cfg(not(target_arch = "wasm32"))]
@@ -295,12 +416,15 @@ impl Renderer {
             #[cfg(target_os = "windows")]
             let use_dxbc = dxbc::enabled();
             let cached_wgsl_shaders = device_cache.as_ref().and_then(|c| c.get_lcd_shader(false));
+            let cached_atlas_shaders =
+                device_cache.as_ref().and_then(|c| c.get_lcd_atlas_shader(false));
             let job = LcdBuildJob {
                 device: device.clone(),
                 layout,
                 format,
                 entry,
                 cached_wgsl_shaders,
+                cached_atlas_shaders,
                 lcd_key,
                 #[cfg(target_os = "windows")]
                 use_dxbc,
@@ -338,32 +462,122 @@ impl Renderer {
         self.frame_wake.is_some()
     }
 
+    /// Test-only: waits for any in-flight native `rune-subpixel-shader` worker to exit so the
+    /// next `prepare` deterministically promotes `Lcd::Building -> Lcd::Built`.
+    #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
+    pub fn wait_lcd(&mut self) {
+        if let Lcd::Building(job) = &mut self.lcd
+            && let Some(thread) = job.thread.take()
+        {
+            thread.join().ok();
+        }
+    }
+
     /// The subpixel pipeline compiled from WGSL now, on this thread, for the tools that capture
     /// its HLSL (`regen_dxbc`): it bypasses the shipped bytecode.
     #[doc(hidden)]
     pub fn compile_subpixel_now(&mut self, device: &wgpu::Device) -> Result<(), String> {
         let wgsl = dual_wgsl().ok_or("shader.wgsl's fragment entry moved")?;
         let (layout, format, entry) = (self.layout.clone(), self.format, self.vertex_entry);
-        let (_, pipeline) = compile(device, &wgsl, |shader| lcd_pipeline(device, &layout, format, entry, shader))?;
-        self.replace_lcd(Lcd::Built(pipeline));
+        let (_, uber) = compile(device, &wgsl, |shader| {
+            lcd_pipeline(device, &layout, format, entry, shader)
+        })?;
+        self.replace_lcd(Lcd::Built { uber, atlas: None });
         Ok(())
+    }
+}
+
+/// Dual-source `SRC1_COLOR` blend state shared by subpixel uber, pinned LCD atlas, and compact
+/// LCD glyph pipelines.
+pub(crate) const fn lcd_blend_state() -> wgpu::BlendState {
+    wgpu::BlendState {
+        color: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+            operation: wgpu::BlendOperation::Add,
+        },
+        alpha: wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::One,
+            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+            operation: wgpu::BlendOperation::Add,
+        },
     }
 }
 
 /// The subpixel pipeline from `shader`'s stages: Windfoil's, blending each channel by the
 /// fragment's second output.
-fn lcd_pipeline(device: &wgpu::Device, layout: &wgpu::PipelineLayout, format: wgpu::TextureFormat, vertex_entry: &'static str, shader: &dxbc::Shaders) -> wgpu::RenderPipeline {
-    let blend = wgpu::BlendState {
-        color: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrc1, operation: wgpu::BlendOperation::Add },
-        alpha: wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add },
-    };
-    Renderer::pipeline_with(device, layout, shader, format, vertex_entry, "uber subpixel", blend)
+fn lcd_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    vertex_entry: &'static str,
+    shader: &dxbc::Shaders,
+) -> wgpu::RenderPipeline {
+    Renderer::pipeline_with(
+        device,
+        layout,
+        shader,
+        format,
+        vertex_entry,
+        "uber subpixel",
+        lcd_blend_state(),
+    )
+}
+
+/// Outline-free dual-source LCD atlas glyph pipeline (`shaders/glyph_lcd_atlas.wgsl`), sharing
+/// the uber pipeline layout and `128 B` `Instance` vertex buffer layout.
+fn lcd_atlas_pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+    shader: &dxbc::Shaders,
+) -> wgpu::RenderPipeline {
+    let pipeline_cache = crate::pipelines::cache::borrow_pipeline_cache(device);
+    let pipeline = shader.create_render_pipeline(
+        device,
+        &dxbc::RenderPipelineSpec {
+            label: Some("glyph lcd atlas"),
+            layout: Some(layout),
+            vertex_entry: Some("vs_glyph_lcd_atlas"),
+            vertex_buffers: &[Some(metallib::uber_vertex_layout())],
+            primitive: metallib::uber_primitive(),
+            fragment_entry: Some("fs_glyph_lcd_atlas"),
+            fragment_constants: &[],
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: Some(lcd_blend_state()),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            cache: pipeline_cache.as_deref(),
+        },
+    );
+    crate::pipelines::cache::note_pipeline_compiled(device);
+    pipeline
+}
+
+/// Compiles `glyph_lcd_atlas.wgsl` directly from WGSL against `layout`, bypassing precompiled
+/// DXBC and `DevicePipelineCache`, so `regen_dxbc` and `pass_dxbc_is_fresh` capture wgpu's HLSL.
+pub(crate) fn compile_lcd_atlas_wgsl_now(
+    device: &wgpu::Device,
+    layout: &wgpu::PipelineLayout,
+    format: wgpu::TextureFormat,
+) -> Option<wgpu::RenderPipeline> {
+    if !device.features().contains(wgpu::Features::DUAL_SOURCE_BLENDING) {
+        return None;
+    }
+    compile(device, crate::uber_wgsl::glyph_lcd_atlas(), |shader| {
+        lcd_atlas_pipeline(device, layout, format, shader)
+    })
+    .ok()
+    .map(|(_, p)| p)
 }
 
 #[cfg(test)]
 mod diagnostic_tests {
     use std::sync::{Arc, Mutex};
-    use rune_core::diagnostic::{DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics};
+    use rune_core::diagnostic::{
+        DiagnosticCode, DiagnosticSeverity, DiagnosticSubsystem, tap_diagnostics,
+    };
     use super::Renderer;
 
     #[test]

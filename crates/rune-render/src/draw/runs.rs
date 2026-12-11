@@ -57,9 +57,13 @@ pub enum RunKind {
     AtlasGlyph,
     /// Non-RGB outline `Kind::Glyph` (`radii[3] > 0.0`): routes to Windfoil `PINNED_SLOT_GLYPH`.
     OutlineGlyph,
-    /// `Kind::Glyph` writing `lcd_cov` (`lcd_mask` or `OUTLINE_MODE_RGB` outline): requires the
-    /// dual-source LCD pipeline when `lcd_frame` is active; uses Windfoil `PINNED_SLOT_GLYPH` otherwise.
+    /// Atlas-backed LCD `Kind::Glyph` (`lcd_mask`, non-outline, non-negative finite gamma):
+    /// routes to outline-free `glyph_lcd_atlas` when `lcd_frame` is active and built, else
+    /// dual-source uber; uses Windfoil `PINNED_SLOT_GLYPH` on non-LCD passes.
     LcdGlyph,
+    /// Outline RGB/BGR LCD `Kind::Glyph` (`radii[3] > 0`, `OUTLINE_MODE_RGB/BGR`) or edge-case
+    /// LCD glyph requiring the full dual-source uber pipeline on LCD passes.
+    LcdOutlineGlyph,
     /// Small (`< LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
     FastImage,
     /// Large (`>= LARGE_IMAGE_MIN_AREA`) `Kind::Image` eligible for `image_fast.wgsl`.
@@ -272,7 +276,14 @@ impl RunKind {
             Some(Kind::Shadow) => Self::Shadow,
             Some(Kind::Glyph) => {
                 if instance.is_lcd_glyph() {
-                    Self::LcdGlyph
+                    if instance.radii[3] > 0.0
+                        || !instance.params[3].is_finite()
+                        || instance.params[3] < 0.0
+                    {
+                        Self::LcdOutlineGlyph
+                    } else {
+                        Self::LcdGlyph
+                    }
                 } else if instance.radii[3] > 0.0 {
                     Self::OutlineGlyph
                 } else {
@@ -331,7 +342,7 @@ impl RunKind {
                 RunPipeline::General
             },
             Self::OutlineGlyph => if pinned[variant::PINNED_SLOT_GLYPH] { RunPipeline::PinnedGlyph } else { RunPipeline::General },
-            Self::LcdGlyph => if lcd_pass {
+            Self::LcdGlyph | Self::LcdOutlineGlyph => if lcd_pass {
                 RunPipeline::Lcd
             } else if pinned[variant::PINNED_SLOT_GLYPH] {
                 RunPipeline::PinnedGlyph
@@ -389,7 +400,7 @@ fn span_fallback(kinds: &[RunKind], span: std::ops::Range<u32>, lcd_pass: bool) 
         return RunPipeline::Lcd;
     }
     let start = (span.start as usize).min(end);
-    if kinds[start..end].iter().any(|k| matches!(k, RunKind::LcdGlyph | RunKind::Unknown)) {
+    if kinds[start..end].iter().any(|k| matches!(k, RunKind::LcdGlyph | RunKind::LcdOutlineGlyph | RunKind::Unknown)) {
         RunPipeline::Lcd
     } else {
         RunPipeline::General

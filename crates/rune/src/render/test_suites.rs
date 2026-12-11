@@ -109,6 +109,7 @@ mod damaged_suite {
 mod draw_suite {
     use crate::render::*;
     use rune_render::draw::*;
+    mod compact_glyph_lcd_tests;
     mod compact_glyph_tests;
     mod glyph_pack_tests;
     mod outline_rgb_tests;

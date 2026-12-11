@@ -188,13 +188,22 @@ pub struct UberPipelineKey {
     pub blend: Blend,
 }
 
-/// Key for a cached dual-source subpixel LCD `RenderPipeline`.
+/// Key for a cached dual-source subpixel LCD `RenderPipeline` bundle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LcdPipelineKey {
     pub uber: UberKey,
     pub format: wgpu::TextureFormat,
     pub vertex_entry: &'static str,
     pub precompiled: bool,
+}
+
+/// Cached dual-source subpixel LCD pipelines for one [`LcdPipelineKey`]: `uber` handles
+/// outline RGB/BGR glyphs and unsplit mixed spans; `atlas` handles outline-free ClearType /
+/// Windfoil `lcd_mask` atlas runs (`glyph_lcd_atlas.wgsl`).
+#[derive(Clone)]
+pub struct CachedLcdPipelines {
+    pub uber: wgpu::RenderPipeline,
+    pub atlas: Option<wgpu::RenderPipeline>,
 }
 
 /// Immutable down/up pipelines, bind-group layouts, and sampler for [`crate::backdrop_blur`].
@@ -290,4 +299,6 @@ pub struct CompactGlyphBase {
     pub pipeline_layout: wgpu::PipelineLayout,
     pub shaders: Option<dxbc::Shaders>,
     pub shaders_precompiled: bool,
+    pub lcd_shaders: Option<dxbc::Shaders>,
+    pub lcd_shaders_precompiled: bool,
 }

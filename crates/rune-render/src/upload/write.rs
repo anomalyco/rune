@@ -73,10 +73,15 @@ impl Renderer {
     #[inline]
     fn compact_synced_for(&self, allow_compact: bool) -> bool {
         let effective = allow_compact && self.compact_glyphs_allowed();
+        let effective_lcd = effective && self.compact_lcd_wanted();
         match &self.compact_glyphs {
             draw::compact_glyph::CompactGlyphState::Active(cg) => {
                 cg.sync.is_synced()
-                    && (effective || (cg.plan.is_empty() && cg.wide_skipped.is_empty()))
+                    && if effective {
+                        cg.plan.matches_sync_basis(effective_lcd, cg.can_draw_lcd(self.format))
+                    } else {
+                        cg.plan.is_empty() && cg.wide_skipped.is_empty()
+                    }
             }
             #[cfg(not(target_arch = "wasm32"))]
             draw::compact_glyph::CompactGlyphState::Building(_) => !effective,
@@ -84,8 +89,10 @@ impl Renderer {
             draw::compact_glyph::CompactGlyphState::ActiveBuilding { gpu, .. } => {
                 !effective && gpu.plan.is_empty() && gpu.wide_skipped.is_empty()
             }
-            draw::compact_glyph::CompactGlyphState::Inactive(_)
-            | draw::compact_glyph::CompactGlyphState::Unsupported => true,
+            draw::compact_glyph::CompactGlyphState::Inactive(scratch) => {
+                !effective || scratch.matches_sync_basis(effective_lcd, false)
+            }
+            draw::compact_glyph::CompactGlyphState::Unsupported => true,
         }
     }
 

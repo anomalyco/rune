@@ -17,8 +17,12 @@ use rune_core::machine::Effects;
 use super::CompactGlyphPlan;
 use super::gpu::CompactGlyphGpu;
 #[cfg(not(target_arch = "wasm32"))]
+use super::gpu::CompactLcdPipeline;
+#[cfg(not(target_arch = "wasm32"))]
 use super::pipeline::{
-    get_or_build_base_cancellable, get_or_build_pipeline_cancellable, try_get_cached_pipeline,
+    build_lcd_gray_fallback_pipeline_with_base, get_or_build_base_cancellable,
+    get_or_build_lcd_pipeline_cancellable, get_or_build_pipeline_cancellable,
+    supports_compact_lcd_glyphs, try_get_cached_lcd_pipeline, try_get_cached_pipeline,
 };
 #[cfg(not(target_arch = "wasm32"))]
 use crate::pipelines::cache::{CompactGlyphBase, UberKey};
@@ -75,6 +79,12 @@ pub(super) struct CompactGlyphBuildOutput {
     pub(super) base: CompactGlyphBase,
     pub(super) primary: (wgpu::TextureFormat, wgpu::RenderPipeline),
     pub(super) extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
+    /// `None` when LCD was not requested; `Some(Some((fmt, pipe)))` on build success;
+    /// `Some(None)` when LCD was requested but unsupported or refused.
+    pub(super) lcd: Option<Option<(wgpu::TextureFormat, wgpu::RenderPipeline)>>,
+    /// Single-source grayscale fallbacks (`fs_glyph_compact_lcd_gray`) prebuilt for `extra`
+    /// secondary formats whenever `lcd` built cleanly.
+    pub(super) lcd_gray_extra: Vec<(wgpu::TextureFormat, wgpu::RenderPipeline)>,
 }
 
 /// Non-blocking poll result for [`CompactGlyphBuilding`].
@@ -506,6 +516,7 @@ fn run_compact_glyph_build(
     uber_bgl: &wgpu::BindGroupLayout,
     primary: wgpu::TextureFormat,
     extra_formats: &[wgpu::TextureFormat],
+    want_lcd: bool,
     cancel: &AtomicBool,
 ) -> Option<CompactGlyphBuildOutput> {
     let is_cancelled = || cancel.load(Ordering::Acquire);
@@ -539,6 +550,37 @@ fn run_compact_glyph_build(
         )?;
         extra.push((fmt, p));
     }
+    let lcd = if want_lcd {
+        if !supports_compact_lcd_glyphs(device) {
+            Some(None)
+        } else {
+            let p = get_or_build_lcd_pipeline_cancellable(
+                device,
+                uber_key,
+                &mut base,
+                primary,
+                false,
+                &is_cancelled,
+            );
+            if is_cancelled() {
+                return None;
+            }
+            Some(p.map(|pipe| (primary, pipe)))
+        }
+    } else {
+        None
+    };
+    let mut lcd_gray_extra = Vec::new();
+    if lcd.as_ref().is_some_and(Option::is_some) {
+        for &(fmt, _) in &extra {
+            if is_cancelled() {
+                return None;
+            }
+            if let Some(p) = build_lcd_gray_fallback_pipeline_with_base(device, &base, fmt) {
+                lcd_gray_extra.push((fmt, p));
+            }
+        }
+    }
     if is_cancelled() {
         return None;
     }
@@ -547,16 +589,20 @@ fn run_compact_glyph_build(
         base,
         primary: (primary, primary_pipe),
         extra,
+        lcd,
+        lcd_gray_extra,
     })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_compact_glyph_build(
     device: &wgpu::Device,
     uber_key: UberKey,
     uber_bgl: &wgpu::BindGroupLayout,
     primary: wgpu::TextureFormat,
     extra_formats: Vec<wgpu::TextureFormat>,
+    want_lcd: bool,
     frame_wake: Option<Arc<rune_core::live::Wake>>,
     mut plan: CompactGlyphPlan,
 ) -> Option<Box<CompactGlyphBuilding>> {
@@ -576,6 +622,7 @@ pub(super) fn spawn_compact_glyph_build(
                     &uber_bgl,
                     primary,
                     &extra_formats,
+                    want_lcd,
                     &worker_cancel,
                 )
             });
@@ -586,6 +633,7 @@ pub(super) fn spawn_compact_glyph_build(
                 &uber_bgl,
                 primary,
                 &extra_formats,
+                want_lcd,
                 &worker_cancel,
             );
             if worker_cancel.load(Ordering::Acquire) {
@@ -620,4 +668,20 @@ pub(super) fn take_pipeline_for(
         return Some(p.clone());
     }
     try_get_cached_pipeline(device, uber_key, format)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn take_lcd_pipeline_for(
+    device: &wgpu::Device,
+    uber_key: UberKey,
+    format: wgpu::TextureFormat,
+    built: &CompactGlyphBuildOutput,
+) -> CompactLcdPipeline {
+    match &built.lcd {
+        None => CompactLcdPipeline::Unbuilt,
+        Some(None) => CompactLcdPipeline::Unsupported,
+        Some(Some((fmt, pipe))) if *fmt == format => CompactLcdPipeline::Built(pipe.clone()),
+        Some(Some(_)) => try_get_cached_lcd_pipeline(device, uber_key, format)
+            .map_or(CompactLcdPipeline::Unbuilt, CompactLcdPipeline::Built),
+    }
 }
