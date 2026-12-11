@@ -58,13 +58,16 @@ pub(in crate::runtime::commit::apply) fn carry_live_bindings(
     }
     memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, true, spans_scratch, |oi| {
         let old = &old_nodes[oi];
-        if old.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.live.is_empty()) { return; }
+        let Some(old_rare) = old.cold.get().and_then(|c| c.rare.get()) else { return };
+        if old_rare.live.is_empty() && old_rare.retired_size_frac == 0 { return; }
         let Some(&i) = node_index.get(&old.id) else { return };
         let mut kept = paint_tracks::LiveColors::default();
         let mut kept_range = false;
-        if let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+        if !old_rare.live.is_empty()
+            && let Some(rare) = nodes[i].cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some())
+        {
             for bound in &mut rare.live {
-                if let Some(previous) = old.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
+                if let Some(previous) = old_rare.live.iter().find(|b| b.property == bound.property && Arc::ptr_eq(&b.source, &bound.source)) {
                     // Tweens on layout size clear `seen` so even unseeded contexts (e.g. fitted roots)
                     // re-apply the current or finished tween value on the upcoming latch pass.
                     bound.seen = if tx.commit.lands() || (bound.property.is_layout_size() && bound.is_tween()) { None } else { previous.seen };
@@ -84,7 +87,7 @@ pub(in crate::runtime::commit::apply) fn carry_live_bindings(
         }
         // Removing a binding restores the normal property immediately, cancelling any in-flight
         // spring even if it was already moving toward that value.
-        for previous in &old.live {
+        for previous in &old_rare.live {
             if !nodes[i].live.iter().any(|b| b.property == previous.property) {
                 match previous.property {
                     crate::live::Property::Offset => scene.snap(old.id, prop::OFFSET, rune_motion::Vec2::new(nodes[i].vis.offset[0], nodes[i].vis.offset[1])),
@@ -104,6 +107,18 @@ pub(in crate::runtime::commit::apply) fn carry_live_bindings(
                     _ => {}
                 }
             }
+        }
+        // Resurrecting an exiting node without its prior size-fraction binding must drop the
+        // retained track so it returns to its laid-out size immediately.
+        if (old_rare.retired_size_frac & types::NodeRare::RETIRED_W_FRAC) != 0
+            && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::WidthFrac)
+        {
+            scene.store_mut().remove(old.id, P_W_FRAC);
+        }
+        if (old_rare.retired_size_frac & types::NodeRare::RETIRED_H_FRAC) != 0
+            && !nodes[i].live.iter().any(|b| b.property == crate::live::Property::HeightFrac)
+        {
+            scene.store_mut().remove(old.id, P_H_FRAC);
         }
     });
 }

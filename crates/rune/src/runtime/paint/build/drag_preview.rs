@@ -113,6 +113,7 @@ fn clone_visual_node(old: &Node, inset: [f32; 4], preview_tables: &mut types::No
                 tn.spec.set_input_plain_content(false);
             }
             r.live.clear();
+            r.retired_size_frac = 0;
             (r.looping, r.above, r.above_boundary, r.portal, r.span_y_of, r.resolved_anchor) = (None, None, None, None, None, None);
             (r.sticky, r.growth, r.glide, r.matched, r.matched_motion, r.native_view) = (None, None, None, None, None, None);
             (r.motion_overflow, r.hover_within_overflow, r.inset_overflow) = (None, None, None);

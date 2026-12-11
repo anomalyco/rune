@@ -56,27 +56,31 @@ pub(super) fn update_sticky_frame(
 }
 
 /// Presented `[w_frac, h_frac]` from `El::live_w_frac` / `El::live_h_frac`, clamped `>= 0.0`.
-/// Returns `[None, None]` in O(1) without touching the animation store when `n` has no live
-/// bindings.
+/// Returns `[None, None]` in O(1) without touching the animation store when `n` has neither live
+/// bindings nor retired size-fraction tracks.
 #[inline(always)]
 pub(in crate::runtime) fn size_frac(scene: &Scene, n: &Node) -> [Option<f32>; 2] {
-    let Some(cold) = n.cold.get() else { return [None, None] };
-    if cold.live.is_empty() {
+    let Some(rare) = n.cold.get().and_then(|c| c.rare.get()) else { return [None, None] };
+    if rare.live.is_empty() && rare.retired_size_frac == 0 {
         return [None, None];
     }
-    let mut out = [None, None];
-    for b in &cold.live {
+    let mut mask = rare.retired_size_frac;
+    for b in &rare.live {
         match b.property {
-            crate::live::Property::WidthFrac => {
-                out[0] = Some(scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0));
-            }
-            crate::live::Property::HeightFrac => {
-                out[1] = Some(scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0));
-            }
+            crate::live::Property::WidthFrac => mask |= types::NodeRare::RETIRED_W_FRAC,
+            crate::live::Property::HeightFrac => mask |= types::NodeRare::RETIRED_H_FRAC,
             _ => {}
         }
     }
-    out
+    if mask == 0 {
+        return [None, None];
+    }
+    [
+        ((mask & types::NodeRare::RETIRED_W_FRAC) != 0)
+            .then(|| scene.get(n.id, P_W_FRAC).unwrap_or(1.0).max(0.0)),
+        ((mask & types::NodeRare::RETIRED_H_FRAC) != 0)
+            .then(|| scene.get(n.id, P_H_FRAC).unwrap_or(1.0).max(0.0)),
+    ]
 }
 
 /// Target `[w_frac, h_frac]` at rest for `pixel_snap` gliding while a smoothed `live_w_frac` /

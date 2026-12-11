@@ -219,6 +219,13 @@ pub(in crate::runtime::commit::apply) fn retire_removed_nodes(
         }
         old.set_parent(old_parent_id.and_then(|pid| node_index.get(&pid).copied()));
         if let Some(rare) = old.cold.get_mut_if_some().and_then(|c| c.rare.get_mut_if_some()) {
+            for b in &rare.live {
+                match b.property {
+                    crate::live::Property::WidthFrac => rare.retired_size_frac |= types::NodeRare::RETIRED_W_FRAC,
+                    crate::live::Property::HeightFrac => rare.retired_size_frac |= types::NodeRare::RETIRED_H_FRAC,
+                    _ => {}
+                }
+            }
             rare.live.clear();
             rare.native_view = None;
         }
