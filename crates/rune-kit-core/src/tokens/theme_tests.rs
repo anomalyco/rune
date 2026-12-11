@@ -285,3 +285,41 @@ fn with_kit_rebuilds_virtual_rows_memos_on_theme_change() {
     rt.frame(2.0 / 60.0);
     assert_eq!(builds.get(), 4);
 }
+
+#[test]
+fn kit_env_and_theme_propagate_system_hour_cycle_and_honor_explicit_pin() {
+    use rune::HourCycle;
+
+    struct S {
+        theme: KitTheme,
+        seen: Rc<Cell<HourCycle>>,
+        pinned_seen: Rc<Cell<HourCycle>>,
+    }
+
+    let seen = Rc::new(Cell::new(HourCycle::H24));
+    let pinned_seen = Rc::new(Cell::new(HourCycle::H24));
+    let pinned_theme = KitTheme::new(|env| Kit::neutral(env.dark).with_hour_cycle(HourCycle::H12));
+
+    let mut rt = Runtime::new(
+        S { theme: pinned_theme, seen: seen.clone(), pinned_seen: pinned_seen.clone() },
+        |s: &S, cx: &mut Cx<S>| {
+            s.seen.set(cx.kit().hour_cycle());
+            cx.with_kit(&s.theme, |cx| {
+                s.pinned_seen.set(cx.kit().hour_cycle());
+                el()
+            })
+        },
+        (160.0, 80.0),
+        Env::new(true, 1.0),
+    );
+
+    rt.set_system_hour_cycle(HourCycle::H12);
+    rt.frame(0.0);
+    assert_eq!(seen.get(), HourCycle::H12);
+    assert_eq!(pinned_seen.get(), HourCycle::H12);
+
+    rt.set_system_hour_cycle(HourCycle::H24);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(seen.get(), HourCycle::H24);
+    assert_eq!(pinned_seen.get(), HourCycle::H12, "explicit Kit::with_hour_cycle overrides KitEnv");
+}

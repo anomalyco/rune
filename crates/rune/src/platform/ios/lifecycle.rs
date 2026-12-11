@@ -54,6 +54,9 @@ pub(crate) const UI_CONTENT_SIZE_CATEGORY_CHANGED: &str =
 /// `NSSystemTimeZoneDidChangeNotification`.
 pub(crate) const NS_SYSTEM_TIME_ZONE_DID_CHANGE: &str =
     crate::clock::APPLE_TIME_ZONE_DID_CHANGE;
+/// `NSCurrentLocaleDidChangeNotification`.
+pub(crate) const NS_CURRENT_LOCALE_DID_CHANGE: &str =
+    "NSCurrentLocaleDidChangeNotification";
 /// `NSSystemClockDidChangeNotification`.
 pub(crate) const NS_SYSTEM_CLOCK_DID_CHANGE: &str =
     crate::clock::APPLE_SYSTEM_CLOCK_DID_CHANGE;
@@ -61,7 +64,7 @@ pub(crate) const NS_SYSTEM_CLOCK_DID_CHANGE: &str =
 pub(crate) const UI_APP_SIGNIFICANT_TIME_CHANGE: &str =
     crate::clock::IOS_SIGNIFICANT_TIME_CHANGE;
 
-/// Semantic UIKit system notification recognized by `RuneView`.
+/// Semantic UIKit/Foundation system notification recognized by `RuneView`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LifecycleNotification {
     WillResignActive,
@@ -75,11 +78,12 @@ pub(crate) enum LifecycleNotification {
     ReducedTransparencyChanged,
     ContentSizeCategoryChanged,
     TimeZoneChanged,
+    LocaleChanged,
     SystemClockChanged,
     SignificantTimeChange,
 }
 
-/// All UIKit notification names observed by a live `RuneView`, paired with their decoded action.
+/// All UIKit/Foundation notification names observed by a live `RuneView`, paired with their decoded action.
 pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (UI_APP_WILL_RESIGN_ACTIVE, LifecycleNotification::WillResignActive),
     (UI_APP_DID_BECOME_ACTIVE, LifecycleNotification::DidBecomeActive),
@@ -92,6 +96,7 @@ pub(crate) const OBSERVED_NOTIFICATIONS: &[(&str, LifecycleNotification)] = &[
     (UI_A11Y_REDUCE_TRANSPARENCY_CHANGED, LifecycleNotification::ReducedTransparencyChanged),
     (UI_CONTENT_SIZE_CATEGORY_CHANGED, LifecycleNotification::ContentSizeCategoryChanged),
     (NS_SYSTEM_TIME_ZONE_DID_CHANGE, LifecycleNotification::TimeZoneChanged),
+    (NS_CURRENT_LOCALE_DID_CHANGE, LifecycleNotification::LocaleChanged),
     (NS_SYSTEM_CLOCK_DID_CHANGE, LifecycleNotification::SystemClockChanged),
     (UI_APP_SIGNIFICANT_TIME_CHANGE, LifecycleNotification::SignificantTimeChange),
 ];

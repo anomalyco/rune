@@ -66,6 +66,8 @@ pub(crate) enum Event {
     ReducedTransparencyChanged(bool),
     /// `UIContentSizeCategoryDidChangeNotification` or `traitCollectionDidChange:` Dynamic Type.
     TextScaleChanged(f32),
+    /// `NSCurrentLocaleDidChangeNotification`, `NSSystemClockDidChangeNotification`, or foreground sync.
+    HourCycleChanged(crate::HourCycle),
     /// User tapped the iOS status bar (`scrollViewShouldScrollToTop:`).
     ScrollToTop,
     /// `CADisplayLink` vsync callback (or fallback timer tick when `None`) fired on the main thread.
@@ -127,6 +129,7 @@ pub(crate) enum Effect {
     SetIncreasedContrast(bool),
     SetReducedTransparency(bool),
     SetTextScale(f32),
+    SetHourCycle(crate::HourCycle),
     SetSafeArea([f32; 4]),
     SetKeyboardInset(f32),
     AnimateKeyboardInset {

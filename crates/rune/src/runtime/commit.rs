@@ -46,6 +46,7 @@ macro_rules! measurement {
             system_reduced_transparency: $core.host.system_reduced_transparency,
             system_scroll_bars: $core.host.scroll_bars.state,
             system_languages: $core.host.system_languages.clone(),
+            system_hour_cycle: $core.host.system_hour_cycle,
             languages_gen: $core.host.languages_gen,
             text_epoch: $core.text.text_epoch(),
             reduced_motion: $core.reduced_motion,

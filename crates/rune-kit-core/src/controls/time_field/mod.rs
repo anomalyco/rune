@@ -305,15 +305,19 @@ macro_rules! impl_segmented_field_builders {
         }
     };
     (time) => {
-        /// Sets the 12-hour or 24-hour display and entry cycle (default [`crate::HourCycle::H24`]).
+        /// Sets the 12-hour or 24-hour display and entry cycle. When unset, follows
+        /// [`crate::Kit::hour_cycle`] (the window's [`rune::Cx::system_hour_cycle`] via
+        /// [`crate::KitCx::kit`], or [`crate::HourCycle::H24`] on a standalone [`crate::Kit`]).
         pub fn hour_cycle(mut self, cycle: crate::HourCycle) -> Self {
             self.inner = self.inner.hour_cycle(cycle);
+            self.hour_cycle_set = true;
             self
         }
 
         /// Shorthand for selecting 12-hour (`true`) vs 24-hour (`false`) mode.
         pub fn hour_12(mut self, use_12_hour: bool) -> Self {
             self.inner = self.inner.hour_12(use_12_hour);
+            self.hour_cycle_set = true;
             self
         }
 
@@ -417,16 +421,19 @@ pub(crate) use impl_segmented_field_builders;
 /// ```
 pub struct TimeField {
     inner: rune_headless::TimeField,
+    hour_cycle_set: bool,
     leading_icon: bool,
     chrome: SegmentedFieldChrome,
 }
 
 impl TimeField {
-    /// Creates a time field displaying `state`. Defaults to [`HourCycle::H24`], minute precision
+    /// Creates a time field displaying `state`. Defaults to [`Kit::hour_cycle`] (following
+    /// [`rune::Cx::system_hour_cycle`] when built with [`crate::KitCx::kit`]), minute precision
     /// (`show_seconds(false)`), `allow_empty(true)`, and width `Some(140.0)`.
     pub fn new(state: &TimeFieldState) -> TimeField {
         TimeField {
             inner: rune_headless::TimeField::new(state),
+            hour_cycle_set: false,
             leading_icon: true,
             chrome: SegmentedFieldChrome::new(140.0),
         }
@@ -457,8 +464,12 @@ impl TimeField {
         let style = prep.style;
         let sep_color = prep.sep_color;
 
-        let mut inner = self
-            .inner
+        let base = if self.hour_cycle_set {
+            self.inner
+        } else {
+            self.inner.hour_cycle(k.hour_cycle())
+        };
+        let mut inner = base
             .invalid(prep.invalid)
             .read_only(prep.read_only)
             .disabled(prep.disabled)

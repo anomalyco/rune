@@ -195,6 +195,46 @@ impl window_requests::HostState {
     }
 
     #[inline]
+    pub(crate) fn system_hour_cycle(&self) -> crate::HourCycle {
+        self.system_hour_cycle.unwrap_or_else(crate::platform::hour_cycle::cached)
+    }
+
+    pub(super) fn set_system_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        self.system_hour_cycle_override = true;
+        if self.system_hour_cycle == Some(cycle) { return false; }
+        self.system_hour_cycle = Some(cycle);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    /// Updates the OS-derived 12/24-hour preference without marking an explicit override,
+    /// comparing against the effective value so unchanged preferences keep the runtime idle.
+    pub(super) fn set_os_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.system_hour_cycle_override { return false; }
+        let same = match self.system_hour_cycle {
+            Some(prev) => prev == cycle,
+            None => crate::platform::hour_cycle::is_cached()
+                && crate::platform::hour_cycle::cached() == cycle,
+        };
+        self.system_hour_cycle = Some(cycle);
+        if same { return false; }
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) without
+    /// marking an explicit override and without trusting a shared platform cache when this
+    /// runtime has not yet recorded its own hour cycle.
+    #[cfg(any(target_arch = "wasm32", test))]
+    pub(super) fn set_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.system_hour_cycle_override { return false; }
+        if self.system_hour_cycle == Some(cycle) { return false; }
+        self.system_hour_cycle = Some(cycle);
+        self.languages_gen = self.languages_gen.wrapping_add(1);
+        true
+    }
+
+    #[inline]
     pub(crate) fn safe_area(&self) -> [f32; 4] {
         self.safe_area.unwrap_or_else(crate::runtime::cx::safe_area_insets)
     }
@@ -330,6 +370,8 @@ impl RuntimeCore {
         pub(crate) fn system_accent -> crate::SystemAccent;
         /// What [`Cx::system_text_scale`] currently reports (`1.0` by default in a headless runtime).
         pub(crate) fn system_text_scale -> f32;
+        /// What [`Cx::system_hour_cycle`] currently reports.
+        pub(crate) fn system_hour_cycle -> crate::HourCycle;
         /// Current safe-area insets `[top, right, bottom, left]` in logical points: the host override
         /// set via [`Self::set_safe_area`], else browser insets on `wasm32`, else `[0.0; 4]`.
         pub(crate) fn safe_area -> [f32; 4];
@@ -492,6 +534,10 @@ impl RuntimeCore {
         /// as BCP 47 tags in preference order. Empty and duplicate tags are dropped. A change re-runs
         /// the view and its memos. Returns whether the normalized language list changed.
         pub fn set_languages(languages: Vec<String>);
+        /// Overrides the 12/24-hour clock preference reported by [`Cx::system_hour_cycle`] and
+        /// [`Cx::uses_24_hour_time`]. A change re-runs the view and its memos. Returns whether the
+        /// stored hour cycle changed.
+        pub fn set_system_hour_cycle(cycle: crate::HourCycle);
         /// Sets the window-scoped settled rendering tier reported by [`Cx::render_tier`] and
         /// [`Self::render_tier`] (`None` while pending or unclassified). A real transition marks the
         /// view dirty and bumps memo environment inputs once; re-setting the same value is a no-op.
@@ -635,6 +681,52 @@ impl RuntimeCore {
         let changed = self.host.set_os_languages(read());
         if changed { self.commit.dirty = true; }
         changed
+    }
+
+    /// Updates the OS-derived 12/24-hour preference unless overridden via
+    /// [`Self::set_system_hour_cycle`]. Marks the runtime dirty only when the effective value
+    /// changed.
+    #[inline]
+    pub(crate) fn sync_os_hour_cycle(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.host.system_hour_cycle_override { return false; }
+        let changed = self.host.set_os_hour_cycle(cycle);
+        if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Applies a live OS hour-cycle change event (such as browser `languagechange`) unless
+    /// overridden via [`Self::set_system_hour_cycle`]. Unlike [`Self::sync_os_hour_cycle`], an
+    /// unseeded runtime always treats the first delivered event as a transition so updating a
+    /// process-wide cache can never swallow it.
+    #[cfg(any(target_arch = "wasm32", test))]
+    #[inline]
+    pub(crate) fn apply_os_hour_cycle_event(&mut self, cycle: crate::HourCycle) -> bool {
+        if self.host.system_hour_cycle_override { return false; }
+        let changed = self.host.set_os_hour_cycle_event(cycle);
+        if changed { self.commit.dirty = true; }
+        changed
+    }
+
+    /// Samples Windows' 12/24-hour time format and records the current `WM_SETTINGCHANGE`
+    /// (`"Intl"`) generation.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn sync_windows_hour_cycle(&mut self) -> bool {
+        self.host.hour_cycle_setting_gen = crate::platform::hour_cycle::setting_generation();
+        if self.host.system_hour_cycle_override { return false; }
+        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
+    }
+
+    /// Re-samples Windows' 12/24-hour time format only when `WM_SETTINGCHANGE` (`"Intl"`)
+    /// bumped the generation and no explicit [`Self::set_system_hour_cycle`] override is active.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn sync_windows_hour_cycle_if_changed(&mut self) -> bool {
+        let current_gen = crate::platform::hour_cycle::setting_generation();
+        if current_gen == self.host.hour_cycle_setting_gen { return false; }
+        self.host.hour_cycle_setting_gen = current_gen;
+        if self.host.system_hour_cycle_override { return false; }
+        self.sync_os_hour_cycle(crate::platform::hour_cycle::current())
     }
 
     /// Sets the bottom overlap of an on-screen software keyboard in logical points reported by

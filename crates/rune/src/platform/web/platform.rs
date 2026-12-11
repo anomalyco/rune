@@ -55,6 +55,8 @@ extern "C" {
     pub(super) fn dispose_page_lifecycle(handle: &JsValue);
     #[wasm_bindgen(js_name = preferredLanguages)]
     pub(crate) fn preferred_languages() -> js_sys::Array;
+    #[wasm_bindgen(js_name = systemHourCycle)]
+    pub(crate) fn system_hour_cycle() -> String;
     #[wasm_bindgen(catch, js_name = printPdf)]
     pub(crate) fn print_pdf(bytes: &[u8], title: &str) -> Result<bool, JsValue>;
     #[wasm_bindgen(catch, js_name = printHtml)]

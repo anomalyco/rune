@@ -55,6 +55,7 @@ fn drive(machine: &mut State, stack: &mut PageStack, event: Event) -> Vec<Effect
             Effect::SetDark(dark) => stack.set_dark(*dark),
             Effect::SetTextScale(scale) => stack.set_text_scale(*scale),
             Effect::SetLanguages(langs) => stack.set_languages(langs.clone()),
+            Effect::SetHourCycle(cycle) => stack.set_hour_cycle(*cycle),
             Effect::SetVisible(visible) => stack.set_host_visible(*visible),
             Effect::SetActive(active) => stack.set_host_focused(*active),
             Effect::FinishComposition => {

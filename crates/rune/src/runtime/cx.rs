@@ -115,6 +115,7 @@ pub(crate) struct CxCore {
     pub(super) system_reduced_transparency: bool,
     pub(super) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(super) system_languages: Option<Rc<[String]>>,
+    pub(super) system_hour_cycle: Option<crate::HourCycle>,
     pub(super) system_reduced_motion: bool,
     pub(super) pointer_locked: bool,
     pub(super) pointer_mode: crate::PointerMode,
@@ -338,6 +339,10 @@ impl CxCore {
         }
     }
     pub(crate) fn locale(&self) -> Option<&str> { self.system_languages().first().map(String::as_str) }
+    pub(crate) fn system_hour_cycle(&self) -> crate::HourCycle {
+        self.system_hour_cycle.unwrap_or_else(crate::platform::hour_cycle::cached)
+    }
+    pub(crate) fn uses_24_hour_time(&self) -> bool { self.system_hour_cycle().is_24_hour() }
     pub(crate) fn overlay_scroll_bars(&self) -> bool { self.system_scroll_bars.is_overlay() }
     pub(crate) fn reduced_motion(&mut self, on: bool) { self.reduced_motion = on; }
     pub(crate) fn time_scale(&mut self, scale: f32) { self.time_scale = if scale.is_nan() { 1.0 } else { scale.clamp(0.0, 8.0) }; }
@@ -756,6 +761,21 @@ impl<S> Cx<S> {
         /// assert_eq!(seen.borrow().as_deref(), Some("ar-EG"));
         /// ```
         pub fn locale() -> Option<&str>;
+        /// The user's system 12-hour vs. 24-hour clock preference (refreshed on live OS settings
+        /// changes; override with [`Runtime::set_system_hour_cycle`](crate::Runtime::set_system_hour_cycle)).
+        ///
+        /// ```
+        /// # use std::{cell::Cell, rc::Rc};
+        /// # use rune::{Env, HourCycle, Runtime, el};
+        /// let seen = Rc::new(Cell::new(HourCycle::H24));
+        /// let mut rt = Runtime::new(seen.clone(), |o: &Rc<Cell<HourCycle>>, cx| { o.set(cx.system_hour_cycle()); el() }, (200.0, 100.0), Env::default());
+        /// rt.set_system_hour_cycle(HourCycle::H12);
+        /// rt.frame(0.0);
+        /// assert_eq!(seen.get(), HourCycle::H12);
+        /// ```
+        pub fn system_hour_cycle() -> crate::HourCycle;
+        /// Shorthand for `self.system_hour_cycle().is_24_hour()`.
+        pub fn uses_24_hour_time() -> bool;
         /// The user's "Show scroll bars" preference (System Settings › Appearance on macOS;
         /// Settings › Accessibility › Visual effects › "Always show scrollbars" on Windows;
         /// [`ScrollBars::WhenScrolling`](crate::ScrollBars::WhenScrolling) elsewhere and headless).

@@ -346,6 +346,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
                 Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
+                Effect::SetHourCycle(cycle) => host.stack.set_hour_cycle(cycle),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),

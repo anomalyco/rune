@@ -54,6 +54,7 @@ pub(in crate::runtime) struct Measurement<'a> {
     pub(in crate::runtime) system_reduced_transparency: bool,
     pub(in crate::runtime) system_scroll_bars: crate::platform::scroll_bars::SystemScrollBars,
     pub(in crate::runtime) system_languages: Option<Rc<[String]>>,
+    pub(in crate::runtime) system_hour_cycle: Option<crate::HourCycle>,
     pub(in crate::runtime) languages_gen: u64,
     pub(in crate::runtime) text_epoch: u64,
     pub(in crate::runtime) reduced_motion: bool,

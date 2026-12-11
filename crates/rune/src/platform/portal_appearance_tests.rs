@@ -394,6 +394,36 @@ fn reads_text_scale_however_deeply_the_portal_wraps_it() {
 }
 
 #[test]
+fn portal_clock_format_and_fallback_precedence() {
+    use crate::HourCycle;
+
+    let slot = AtomicU8::new(CLOCK_UNKNOWN);
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), None);
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Off-thread fallback applies before the portal answers.
+    assert!(record_fallback_clock_format(&slot, HourCycle::H12));
+    assert!(!has_portal_clock_format(slot.load(Ordering::Relaxed)));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H12));
+
+    // Portal matching fallback marks authority without a redundant redraw.
+    assert!(!record_clock_format(&slot, "12h"));
+    assert!(has_portal_clock_format(slot.load(Ordering::Relaxed)));
+
+    // Subsequent fallback writes cannot override the portal.
+    assert!(!record_fallback_clock_format(&slot, HourCycle::H24));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H12));
+
+    // Live SettingChanged flips to 24h and ignores invalid values.
+    assert!(record_clock_format(&slot, "24h"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
+    assert!(!record_clock_format(&slot, "24h"));
+    assert!(!record_clock_format(&slot, "invalid"));
+    assert_eq!(stored_clock_format(slot.load(Ordering::Relaxed)), Some(HourCycle::H24));
+}
+
+#[test]
 fn portal_cursor_blink_and_fallback_precedence() {
     use crate::platform::caret_blink::{CaretBlinkTiming, PortalCaretBlink};
     let slot = PortalCaretBlink::new();
@@ -463,6 +493,7 @@ fn portal_rune_keys_are_disabled_when_preferences_left_to_app() {
         (APPEARANCE_NAMESPACE, BUTTON_PLACEMENT_KEY, PortalKey::ButtonPlacement),
         (GNOME_INTERFACE_NAMESPACE, ENABLE_ANIMATIONS_KEY, PortalKey::EnableAnimations),
         (GNOME_INTERFACE_NAMESPACE, TEXT_SCALING_FACTOR_KEY, PortalKey::TextScalingFactor),
+        (GNOME_INTERFACE_NAMESPACE, CLOCK_FORMAT_KEY, PortalKey::ClockFormat),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_KEY, PortalKey::CursorBlink),
         (GNOME_INTERFACE_NAMESPACE, CURSOR_BLINK_TIME_KEY, PortalKey::CursorBlinkTime),
         (GNOME_INTERFACE_NAMESPACE, OVERLAY_SCROLLING_KEY, PortalKey::OverlayScrolling),

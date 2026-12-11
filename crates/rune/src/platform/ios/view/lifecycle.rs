@@ -11,7 +11,10 @@ use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{MainThreadMarker, msg_send};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObjectProtocol, NSString};
+use objc2_foundation::{
+    NSCurrentLocaleDidChangeNotification, NSNotification, NSNotificationCenter, NSObjectProtocol,
+    NSString, NSSystemClockDidChangeNotification,
+};
 
 use crate::platform::main_queue;
 
@@ -44,6 +47,11 @@ pub(super) fn read_reduced_transparency() -> bool {
     crate::platform::preferences::reduced_transparency()
 }
 
+/// Reads the live iOS 12/24-hour preference (`NSDateFormatter.dateFormatFromTemplate("j", ...)`).
+pub(super) fn read_hour_cycle() -> crate::HourCycle {
+    crate::platform::hour_cycle::current()
+}
+
 /// Reads the effective Dynamic Type text scale for `view`, checking the view's own
 /// `traitCollection.preferredContentSizeCategory` first (so SwiftUI `.dynamicTypeSize(...)`
 /// overrides apply) and falling back to the app-wide Dynamic Type body size.
@@ -74,11 +82,13 @@ pub(super) unsafe fn sync_system_preferences(view: &Retained<AnyObject>) {
         let increased_contrast = read_increased_contrast();
         let reduced_transparency = read_reduced_transparency();
         let text_scale = read_view_text_scale(&**view);
+        let hour_cycle = read_hour_cycle();
         let accent = read_view_accent(&**view);
         step_view_retained(view, Event::ReduceMotionChanged(reduced));
         step_view_retained(view, Event::IncreasedContrastChanged(increased_contrast));
         step_view_retained(view, Event::ReducedTransparencyChanged(reduced_transparency));
         step_view_retained(view, Event::TextScaleChanged(text_scale));
+        step_view_retained(view, Event::HourCycleChanged(hour_cycle));
         step_view_retained(view, Event::TintChanged(accent));
     }
 }
@@ -126,8 +136,12 @@ unsafe fn deliver_notification(view: &Retained<AnyObject>, kind: LifecycleNotifi
             LifecycleNotification::TimeZoneChanged => {
                 step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::TimeZoneChanged));
             }
+            LifecycleNotification::LocaleChanged => {
+                step_view_retained(view, Event::HourCycleChanged(read_hour_cycle()));
+            }
             LifecycleNotification::SystemClockChanged => {
                 step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::SystemClockAdjusted));
+                step_view_retained(view, Event::HourCycleChanged(read_hour_cycle()));
             }
             LifecycleNotification::SignificantTimeChange => {
                 step_view_retained(view, Event::ClockChanged(crate::ClockChangeKind::SignificantTimeChange));
@@ -177,6 +191,15 @@ pub(super) unsafe fn register_observers(
             // SAFETY: immutable UIKit `NSNotificationName` global (iOS 8.0+).
             LifecycleNotification::ReducedTransparencyChanged => unsafe {
                 UIAccessibilityReduceTransparencyStatusDidChangeNotification
+            },
+            // SAFETY: immutable Foundation `NSNotificationName` global (runtime string value is
+            // `kCFLocaleCurrentLocaleDidChangeNotification`, not the symbol name).
+            LifecycleNotification::LocaleChanged => unsafe {
+                NSCurrentLocaleDidChangeNotification
+            },
+            // SAFETY: immutable Foundation `NSNotificationName` global.
+            LifecycleNotification::SystemClockChanged => unsafe {
+                NSSystemClockDidChangeNotification
             },
             _ => {
                 ns_name_owned = NSString::from_str(name);

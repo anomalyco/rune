@@ -45,6 +45,7 @@ pub(in crate::platform::ios) trait IosApp {
     fn set_increased_contrast(&mut self, increased: bool);
     fn set_reduced_transparency(&mut self, reduced: bool);
     fn set_text_scale(&mut self, scale: f32);
+    fn set_hour_cycle(&mut self, cycle: crate::HourCycle);
     fn set_safe_area(&mut self, insets: [f32; 4]);
     fn set_keyboard_inset(&mut self, points: f32);
     fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);

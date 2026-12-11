@@ -24,6 +24,7 @@ pub mod embed;
 pub(crate) mod embed_frame;
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) mod gl_links;
+pub(crate) mod hour_cycle;
 pub(crate) mod idle_inhibit;
 pub(crate) mod ime;
 #[cfg(target_os = "ios")]

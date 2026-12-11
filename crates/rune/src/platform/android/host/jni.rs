@@ -65,6 +65,7 @@ pub unsafe fn jni_on_load(vm: *mut c_void, entry: fn()) -> i32 {
             jni_method(c"nativeTextScale", c"(F)V", native_text_scale as *const () as *mut c_void),
             jni_method(c"nativeSetLocales", c"(Ljava/lang/String;)V", native_set_locales as *const () as *mut c_void),
             jni_method(c"nativeNetworkStatus", c"(ZZZI)V", super::emit::native_network_status as *const () as *mut c_void),
+            jni_method(c"nativeSetHourCycle", c"(Z)V", native_set_hour_cycle as *const () as *mut c_void),
             jni_method(c"nativeStart", c"()V", native_start as *const () as *mut c_void),
             jni_method(c"nativeResume", c"()V", native_resume as *const () as *mut c_void),
             jni_method(c"nativePause", c"()V", native_pause as *const () as *mut c_void),
@@ -199,6 +200,7 @@ unsafe extern "system" fn native_init(
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw_locales);
         let reduced_motion = crate::platform::preferences::reduced_motion();
         let increased_contrast = crate::platform::preferences::increased_contrast_with(false);
+        let hour_cycle = crate::platform::hour_cycle::android_hour_cycle();
         crate::open_url::incoming::prepare();
         HOST.with(|slot| {
             let mut host = Host::new(bridge);
@@ -208,6 +210,10 @@ unsafe extern "system" fn native_init(
             host.state.increased_contrast = increased_contrast;
             host.stack.set_reduced_motion(reduced_motion);
             host.stack.set_increased_contrast(increased_contrast);
+            host.state.hour_cycle = hour_cycle;
+            if let Some(cycle) = hour_cycle {
+                host.stack.set_hour_cycle(cycle);
+            }
             PENDING_SPECS.with(|pending| {
                 let specs = pending.borrow_mut().take();
                 if let Some(specs) = specs {
@@ -417,26 +423,17 @@ unsafe extern "system" fn native_system_accessibility(
     })
 }
 
-unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
-    jni_guard((), || {
-        dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut());
-    })
+fn is_stale_view(env: *mut JNIEnv, this: jobject) -> bool {
+    HOST.with(|slot| slot.borrow().as_ref().is_some_and(|h| !h.state.is_inactive() && !h.matches_view(env, this)))
 }
 
-unsafe extern "system" fn native_set_locales(
-    env: *mut JNIEnv,
-    this: jobject,
-    language_tags: jstring,
-) {
+unsafe extern "system" fn native_text_scale(env: *mut JNIEnv, this: jobject, font_scale: jfloat) {
+    jni_guard((), || { let _ = dispatch(env, this, Event::TextScaleChanged(font_scale), ptr::null_mut()); })
+}
+
+unsafe extern "system" fn native_set_locales(env: *mut JNIEnv, this: jobject, language_tags: jstring) {
     jni_guard((), || {
-        let stale_view = HOST.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|host| !host.state.is_inactive() && !host.matches_view(env, this))
-        });
-        if stale_view {
-            return;
-        }
+        if is_stale_view(env, this) { return; }
         // SAFETY: `env` and `language_tags` (possibly null) are valid JNI handles from `RuneView`.
         let raw = unsafe { bridge::from_jstring(env, language_tags) }.unwrap_or_default();
         let langs = crate::platform::languages::set_android_languages_from_tags(&raw);
@@ -445,16 +442,20 @@ unsafe extern "system" fn native_set_locales(
     })
 }
 
-unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
+unsafe extern "system" fn native_set_hour_cycle(env: *mut JNIEnv, this: jobject, is_24_hour: jboolean) {
     jni_guard((), || {
-        dispatch(env, this, Event::Started, ptr::null_mut());
+        if is_stale_view(env, this) { return; }
+        let cycle = crate::platform::hour_cycle::set_android_is_24_hour(is_24_hour != JNI_FALSE);
+        dispatch(env, this, Event::HourCycleChanged(cycle), ptr::null_mut());
     })
 }
 
+unsafe extern "system" fn native_start(env: *mut JNIEnv, this: jobject) {
+    jni_guard((), || { let _ = dispatch(env, this, Event::Started, ptr::null_mut()); })
+}
+
 unsafe extern "system" fn native_resume(env: *mut JNIEnv, this: jobject) {
-    jni_guard((), || {
-        dispatch(env, this, Event::Resumed, ptr::null_mut());
-    })
+    jni_guard((), || { let _ = dispatch(env, this, Event::Resumed, ptr::null_mut()); })
 }
 
 unsafe extern "system" fn native_pause(env: *mut JNIEnv, this: jobject) {

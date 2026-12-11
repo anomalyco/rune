@@ -43,6 +43,7 @@ pub(crate) struct StackEnv {
     pub(crate) text_scale: f32,
     pub(crate) languages: Option<Rc<[String]>>,
     pub(crate) network_status: Option<crate::NetworkStatus>,
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
 }
 
 impl Default for StackEnv {
@@ -63,6 +64,7 @@ impl Default for StackEnv {
             text_scale: crate::platform::text_scale::DEFAULT,
             languages: None,
             network_status: None,
+            hour_cycle: None,
         }
     }
 }

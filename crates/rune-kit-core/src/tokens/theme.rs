@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use rune::{Color, Cx, Provided};
+use rune::{Color, Cx, HourCycle, Provided};
 
 use super::kit::Kit;
 use super::text_scale::sanitize_env_scale;
@@ -29,11 +29,14 @@ pub struct KitEnv {
     pub accent: Color,
     /// [`rune::Cx::system_text_scale`]: the window's system text scale factor (`1.0` by default).
     pub text_scale: f32,
+    /// [`rune::Cx::system_hour_cycle`]: the window's system 12/24-hour clock preference
+    /// ([`HourCycle::H24`] by default in [`Self::new`]).
+    pub hour_cycle: HourCycle,
 }
 
 impl KitEnv {
-    /// `dark`, blending in sRGB, without increased contrast, with the default system accent and
-    /// a `1.0` text scale.
+    /// `dark`, blending in sRGB, without increased contrast, with the default system accent,
+    /// a `1.0` text scale, and [`HourCycle::H24`].
     pub fn new(dark: bool) -> Self {
         Self {
             dark,
@@ -41,6 +44,7 @@ impl KitEnv {
             increased_contrast: false,
             accent: rune::SystemAccent::default().accent(dark),
             text_scale: 1.0,
+            hour_cycle: HourCycle::H24,
         }
     }
 
@@ -52,6 +56,7 @@ impl KitEnv {
             increased_contrast: cx.system_increased_contrast(),
             accent: cx.accent(),
             text_scale: sanitize_env_scale(cx.system_text_scale()),
+            hour_cycle: cx.system_hour_cycle(),
         }
     }
 
@@ -80,6 +85,13 @@ impl KitEnv {
     #[inline]
     pub fn text_scale(mut self, scale: f32) -> Self {
         self.text_scale = sanitize_env_scale(scale);
+        self
+    }
+
+    /// Sets [`Self::hour_cycle`].
+    #[inline]
+    pub fn hour_cycle(mut self, cycle: HourCycle) -> Self {
+        self.hour_cycle = cycle;
         self
     }
 }
@@ -117,7 +129,13 @@ impl KitTheme {
     /// Builds a kit on demand for each [`KitEnv`]. `build` runs inside [`rune::theme::with_blend`]
     /// for `env.srgb_blend`.
     pub fn new(build: impl Fn(&KitEnv) -> Kit + 'static) -> Self {
-        Self::from_source(Box::new(move |env| Rc::new(build(env))))
+        Self::from_source(Box::new(move |env| {
+            let mut kit = build(env);
+            if kit.metrics.hour_cycle.is_none() {
+                kit.metrics.hour_cycle = Some(env.hour_cycle);
+            }
+            Rc::new(kit)
+        }))
     }
 
     /// Returns the exact same `Kit` in every environment.

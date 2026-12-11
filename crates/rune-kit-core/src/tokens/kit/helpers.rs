@@ -4,6 +4,25 @@
 use super::*;
 
 impl Kit {
+    /// The default 12/24-hour clock cycle for time controls built with this kit
+    /// ([`TimeField`](crate::TimeField), [`DateTimeField`](crate::DateTimeField),
+    /// [`TimeWheel`](crate::TimeWheel)) when they do not set an explicit `.hour_cycle(...)`.
+    ///
+    /// Follows [`rune::Cx::system_hour_cycle`] automatically when obtained through
+    /// [`KitCx::kit`](crate::KitCx::kit), or defaults to [`HourCycle::H24`](crate::HourCycle::H24)
+    /// on a standalone [`Kit::neutral`].
+    #[inline]
+    pub fn hour_cycle(&self) -> crate::HourCycle {
+        self.metrics.hour_cycle.unwrap_or_default()
+    }
+
+    /// Returns a copy of this kit whose default clock cycle for time controls is `cycle`.
+    pub fn with_hour_cycle(&self, cycle: crate::HourCycle) -> Kit {
+        let mut k = self.clone();
+        k.metrics.hour_cycle = Some(cycle);
+        k
+    }
+
     /// Resolves `role` to its override in [`Kit::roles`] when set, or its default [`Palette`]
     /// token in [`Kit::c`] otherwise.
     pub fn role_color(&self, role: TextRole) -> Color {

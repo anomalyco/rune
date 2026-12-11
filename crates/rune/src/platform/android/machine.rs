@@ -73,6 +73,8 @@ pub(crate) struct State {
     pub(crate) languages: Option<Vec<String>>,
     /// Last network reachability snapshot pushed by `RuneView` (`ConnectivityManager`).
     pub(crate) network_status: Option<crate::NetworkStatus>,
+    /// System 12/24-hour preference from `DateFormat.is24HourFormat(context)` (`None` until synced).
+    pub(crate) hour_cycle: Option<crate::HourCycle>,
     /// Currently active `EditorInfo` configuration advertised by `RuneView` (`None` when disabled).
     pub(crate) ime_editor: Option<EditorConfig>,
     /// Temporarily detached while Android recreates the hosting `Activity` for a configuration
@@ -108,6 +110,7 @@ impl Default for State {
             text_scale: DEFAULT_TEXT_SCALE,
             languages: None,
             network_status: None,
+            hour_cycle: None,
             ime_editor: None,
             detached: false,
             retain_token: 0,
@@ -194,6 +197,8 @@ pub(crate) enum Event {
     LanguagesChanged(Vec<String>),
     /// Network reachability or path properties changed (`ConnectivityManager`).
     NetworkStatusChanged(crate::NetworkStatus),
+    /// System 12/24-hour preference changed (`DateFormat.is24HourFormat(context)`).
+    HourCycleChanged(crate::HourCycle),
     /// System Back button or gesture pressed (API < 34).
     BackPressed,
     /// Android 14+ predictive back gesture lifecycle callback (`OnBackAnimationCallback`).
@@ -259,6 +264,7 @@ pub(crate) enum Effect {
     SetTextScale(f32),
     SetLanguages(Vec<String>),
     SetNetworkStatus(crate::NetworkStatus),
+    SetHourCycle(crate::HourCycle),
     /// Synchronize top-page visibility (`App::on_visibility` and live wake latch).
     SetVisible(bool),
     /// Synchronize top-page window focus (`App::on_focus` and `El::on_window_focus`).
@@ -382,6 +388,16 @@ fn clear_mouse_buttons(state: &mut State, effects: &mut Effects<Effect>) {
     if std::mem::take(&mut state.mouse_buttons) != 0 { effects.push(Effect::PointerCancel); }
 }
 
+fn detach_surface(state: &mut State, effects: &mut Effects<Effect>) {
+    if let Surface::Attached { frame_scheduled, .. } = state.surface {
+        if frame_scheduled {
+            effects.push(Effect::CancelFrame);
+        }
+        state.surface = Surface::Detached;
+        effects.push(Effect::DetachSurface);
+    }
+}
+
 /// Clears the resumed/focused state, cancelling any scheduled frame, finishing open IME
 /// composition, and emitting `Effect::SetActive(false)` only on a real `true -> false` transition.
 fn pause_activity(state: &mut State, effects: &mut Effects<Effect>) {
@@ -478,36 +494,22 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             if state.text_scale.to_bits() != DEFAULT_TEXT_SCALE.to_bits() { effects.push(Effect::SetTextScale(state.text_scale)); }
             if let Some(langs) = &state.languages { effects.push(Effect::SetLanguages(langs.clone())); }
             if let Some(status) = state.network_status { effects.push(Effect::SetNetworkStatus(status)); }
+            if let Some(cycle) = state.hour_cycle { effects.push(Effect::SetHourCycle(cycle)); }
             request_frame(state, &mut effects);
         }
-        Event::SurfaceChanged {
-            width_px,
-            height_px,
-            scale,
-        } => {
+        Event::SurfaceChanged { width_px, height_px, scale } => {
             let next_scale = sanitize_scale(scale);
             let mut zero_size = false;
             let mut resized = None;
-            if let Surface::Attached {
-                width_px: w,
-                height_px: h,
-                scale: s,
-                frame_scheduled,
-            } = &mut state.surface
-            {
+            if let Surface::Attached { width_px: w, height_px: h, scale: s, frame_scheduled } = &mut state.surface {
+                (*w, *h, *s) = (width_px, height_px, next_scale);
                 if width_px == 0 || height_px == 0 {
                     if *frame_scheduled {
                         *frame_scheduled = false;
                         effects.push(Effect::CancelFrame);
                     }
-                    *w = width_px;
-                    *h = height_px;
-                    *s = next_scale;
                     zero_size = true;
                 } else {
-                    *w = width_px;
-                    *h = height_px;
-                    *s = next_scale;
                     resized = Some((px_to_viewport(width_px, height_px, next_scale), next_scale));
                 }
             }
@@ -520,13 +522,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
         }
         Event::SurfaceDestroyed => {
             clear_mouse_buttons(state, &mut effects);
-            if let Surface::Attached { frame_scheduled, .. } = state.surface {
-                if frame_scheduled {
-                    effects.push(Effect::CancelFrame);
-                }
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
-            }
+            detach_surface(state, &mut effects);
         }
         Event::Started => {
             if !state.started {
@@ -577,32 +573,16 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 return effects;
             }
             match (state.ime_editor, editor) {
-                (None, Some(next)) => {
+                (prev, Some(next)) if prev != Some(next) || ime_restart => {
                     state.ime_editor = Some(next);
-                    effects.push(Effect::SetIme {
-                        editor: Some(next),
-                        restart: true,
-                    });
-                }
-                (Some(prev), Some(next)) if prev != next || ime_restart => {
-                    state.ime_editor = Some(next);
-                    effects.push(Effect::SetIme {
-                        editor: Some(next),
-                        restart: true,
-                    });
+                    effects.push(Effect::SetIme { editor: Some(next), restart: true });
                 }
                 (Some(_), Some(next)) if field_tap => {
-                    effects.push(Effect::SetIme {
-                        editor: Some(next),
-                        restart: false,
-                    });
+                    effects.push(Effect::SetIme { editor: Some(next), restart: false });
                 }
                 (Some(_), None) => {
                     state.ime_editor = None;
-                    effects.push(Effect::SetIme {
-                        editor: None,
-                        restart: true,
-                    });
+                    effects.push(Effect::SetIme { editor: None, restart: true });
                 }
                 _ => {}
             }
@@ -696,6 +676,13 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 request_frame(state, &mut effects);
             }
         }
+        Event::HourCycleChanged(cycle) => {
+            if state.hour_cycle != Some(cycle) {
+                state.hour_cycle = Some(cycle);
+                effects.push(Effect::SetHourCycle(cycle));
+                request_frame(state, &mut effects);
+            }
+        }
         Event::BackPressed => {
             effects.push(Effect::DispatchBack);
         }
@@ -752,13 +739,7 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
                 state.started = false;
                 effects.push(Effect::SetVisible(false));
             }
-            if let Surface::Attached { frame_scheduled, .. } = state.surface {
-                if frame_scheduled {
-                    effects.push(Effect::CancelFrame);
-                }
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
-            }
+            detach_surface(state, &mut effects);
             state.detached = true;
             if state.retain_token == 0 { state.retain_token = next_retain_token(); }
             state.pending_wake = true;
@@ -779,18 +760,9 @@ pub(crate) fn step(state: &mut State, event: Event) -> Effects<Effect> {
             back_gesture::cancel_active_back_gesture(&mut state.back_gesture_active, &mut effects);
             (state.destroyed, state.detached, state.retain_token, state.started, state.resumed) = (true, false, 0, false, false);
             if state.ime_editor.take().is_some() {
-                effects.push(Effect::SetIme {
-                    editor: None,
-                    restart: false,
-                });
+                effects.push(Effect::SetIme { editor: None, restart: false });
             }
-            if let Surface::Attached { frame_scheduled, .. } = state.surface {
-                if frame_scheduled {
-                    effects.push(Effect::CancelFrame);
-                }
-                state.surface = Surface::Detached;
-                effects.push(Effect::DetachSurface);
-            }
+            detach_surface(state, &mut effects);
             effects.push(Effect::Shutdown);
         }
     }

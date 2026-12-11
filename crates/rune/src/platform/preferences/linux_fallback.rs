@@ -26,6 +26,7 @@ pub(crate) fn follow_fallback(window: &std::sync::Arc<winit::window::Window>) {
         || CACHED_INCREASED_CONTRAST.late_changed()
         || CACHED_DARK.late_changed()
         || crate::platform::text_scale::linux_fallback_late_changed()
+        || crate::platform::hour_cycle::linux_fallback_late_changed()
         || crate::platform::caret_blink::linux_fallback_late_changed()
         || crate::platform::scroll_bars::linux_fallback_late_changed()
         || crate::titlebar::linux::fallback_late_changed()

@@ -367,7 +367,12 @@ pub(crate) fn refresh_accessibility_preferences(rt: &mut RuntimeCore) {
     rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
     rt.set_full_keyboard_access(crate::platform::preferences::full_keyboard_access());
     #[cfg(target_os = "windows")]
-    rt.sync_windows_tablet_mode();
+    {
+        rt.sync_windows_tablet_mode();
+        rt.sync_windows_hour_cycle();
+    }
+    #[cfg(not(target_os = "windows"))]
+    rt.sync_os_hour_cycle(crate::platform::hour_cycle::current());
 }
 
 /// Refreshes OS accessibility and appearance preferences sampled on window/overlay focus changes.

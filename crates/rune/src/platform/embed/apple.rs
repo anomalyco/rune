@@ -263,7 +263,7 @@ impl<S: 'static> LayerHost<S> {
         }?;
         let host_wake = wake.clone();
         #[cfg(target_os = "ios")]
-        let text_scale_wake = wake.clone();
+        let (text_scale_wake, hour_cycle_wake) = (wake.clone(), wake.clone());
         let mut rt = match config {
             None => runtime_for(spec, state, size, Env::new(dark, scale), wake),
             Some(cfg) => *runtime_for_configured(spec, Box::new(state), size, Env::new(dark, scale), wake, Some(cfg)),
@@ -276,11 +276,15 @@ impl<S: 'static> LayerHost<S> {
             let text_scale = crate::platform::text_scale::current();
             core.last_system_text_scale = text_scale;
             rt.set_system_text_scale(text_scale);
+            let hc = crate::platform::hour_cycle::current();
+            core.last_system_hour_cycle = hc;
+            rt.core_mut().sync_os_hour_cycle(hc);
             rt.set_system_reduced_motion(crate::platform::preferences::reduced_motion());
             rt.set_system_increased_contrast(crate::platform::preferences::increased_contrast_with(false));
             rt.set_system_reduced_transparency(crate::platform::preferences::reduced_transparency());
             rt.set_system_accent(crate::system_accent());
             crate::platform::text_scale::follow_waker(text_scale_wake);
+            crate::platform::hour_cycle::follow_waker(hour_cycle_wake);
         }
         rt.set_wide_color_depth(wide_color_depth);
         core.configure_runtime(rt.core_mut(), now);

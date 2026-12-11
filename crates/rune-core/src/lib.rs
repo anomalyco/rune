@@ -14,6 +14,7 @@ pub mod dirs;
 pub mod env;
 pub mod gradient;
 pub mod growth;
+pub mod hour_cycle;
 #[doc(hidden)]
 pub mod languages;
 pub mod latest;
@@ -54,6 +55,7 @@ pub use gradient::MAX_GRADIENT_STOPS;
 pub use growth::GROWTH;
 pub use growth::StreamEdge;
 pub use growth::edge;
+pub use hour_cycle::HourCycle;
 pub use latest::Latest;
 pub use lazy::{LazyCompleter, LazyEffect, LazyError, LazyOptions, LazySlot, LazyState, LazyStep};
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};

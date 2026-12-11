@@ -478,8 +478,9 @@ unsafe extern "system" fn subclass(
             super::paint_wake::request_internal_paint(hwnd);
         } else if crate::platform::languages::is_locale_setting_change_area(area.as_deref()) {
             crate::platform::languages::notify_setting_change();
+            crate::platform::hour_cycle::notify_setting_change();
             // Schedule an internal paint so winit delivers a redraw to reconcile the updated
-            // preferred languages without marking the OS update region dirty.
+            // preferred languages and time format without marking the OS update region dirty.
             super::paint_wake::request_internal_paint(hwnd);
         }
     } else if message == WM_NCDESTROY {

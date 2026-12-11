@@ -933,6 +933,21 @@ export function preferredLanguages() {
     return raw.filter(tag => typeof tag === 'string' && tag.trim().length > 0);
 }
 
+// Browser resolved hour cycle (`"h11"`, `"h12"`, `"h23"`, `"h24"`, or `""` when unavailable).
+// `{ hour: 'numeric' }` is required by ECMA-402 so `resolvedOptions()` includes `hourCycle`/`hour12`.
+export function systemHourCycle() {
+    try {
+        const opts = new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions();
+        if (typeof opts.hourCycle === 'string' && opts.hourCycle.length > 0) {
+            return opts.hourCycle;
+        }
+        if (typeof opts.hour12 === 'boolean') {
+            return opts.hour12 ? 'h12' : 'h23';
+        }
+    } catch {}
+    return '';
+}
+
 export function viewport(canvas, callback, embedded) {
     const probe = document.createElement('div');
     probe.style.cssText = 'position:fixed;visibility:hidden;pointer-events:none;padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)';
@@ -1040,7 +1055,16 @@ export function viewport(canvas, callback, embedded) {
         callback(JSON.stringify({ kind: 'text_scale', scale: next }));
     };
     const focus = () => callback(JSON.stringify({ kind: 'focus', focused: document.hasFocus() }));
-    const languageChange = () => callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+    let lastHourCycle = null;
+    const languageChange = () => {
+        if (disposed) return;
+        callback(JSON.stringify({ kind: 'languages', languages: preferredLanguages() }));
+        const hourCycle = systemHourCycle();
+        if (hourCycle && hourCycle !== lastHourCycle) {
+            lastHourCycle = hourCycle;
+            callback(JSON.stringify({ kind: 'hour_cycle', hourCycle }));
+        }
+    };
     const CLOCK_DRIFT_THRESHOLD_MS = 2000;
     const sampleClock = () => ({
         wallMs: Date.now(),

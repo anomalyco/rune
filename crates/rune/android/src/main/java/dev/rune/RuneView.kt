@@ -28,6 +28,7 @@ import android.os.Looper
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
+import android.text.format.DateFormat
 import android.util.Log
 import android.util.SparseArray
 import android.view.Choreographer
@@ -156,6 +157,7 @@ open class RuneView @JvmOverloads constructor(
             post(reconcilePreparedImeRunnable)
         }
     }
+    private var timeFormatReceiver: BroadcastReceiver? = null
     private val tmpRect = Rect()
     private val tmpLocation = IntArray(2)
 
@@ -303,6 +305,7 @@ open class RuneView @JvmOverloads constructor(
         }
         installWindowInsetsAnimationCallback()
         syncSystemAccessibility()
+        syncHourCycle()
         val initialLocales = localeTags()
         val pendingSavedState = takeStagedSavedState()
         spellChecker.updateLocale(initialLocales)
@@ -329,6 +332,7 @@ open class RuneView @JvmOverloads constructor(
         syncLongPressTimeout()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncDarkMode()
     }
@@ -342,10 +346,12 @@ open class RuneView @JvmOverloads constructor(
         registerCrossWindowBlurListener()
         registerAccessibilityObservers()
         registerNetworkCallback()
+        registerTimeFormatReceiver()
         registerComponentCallbacks()
         registerClockReceiver()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncDarkMode()
         syncLocales()
@@ -357,6 +363,7 @@ open class RuneView @JvmOverloads constructor(
         unregisterClockReceiver()
         unregisterComponentCallbacks()
         unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
@@ -371,6 +378,7 @@ open class RuneView @JvmOverloads constructor(
         syncTouchControls(newConfig)
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale(newConfig)
         syncLocales(newConfig)
     }
@@ -938,6 +946,16 @@ open class RuneView @JvmOverloads constructor(
         }
     }
 
+    private fun is24HourFormat(): Boolean = try {
+        DateFormat.is24HourFormat(context)
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun syncHourCycle() {
+        if (!detached) nativeSetHourCycle(is24HourFormat())
+    }
+
     private fun resolveThemeColor(attr: Int): Int? {
         val ta = context.obtainStyledAttributes(intArrayOf(attr))
         return try {
@@ -1137,12 +1155,14 @@ open class RuneView @JvmOverloads constructor(
                 val observer = object : ContentObserver(mainHandler) {
                     override fun onChange(selfChange: Boolean) {
                         syncSystemAccessibility()
+                        syncHourCycle()
                     }
                 }
                 var registered = false
                 for (uri in listOfNotNull(
                     Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE),
                     Settings.Secure.getUriFor(SETTING_HIGH_TEXT_CONTRAST_ENABLED),
+                    Settings.System.getUriFor(Settings.System.TIME_12_24),
                 )) {
                     try {
                         resolver.registerContentObserver(uri, false, observer)
@@ -1195,6 +1215,40 @@ open class RuneView @JvmOverloads constructor(
                     }
                 }
             }
+        }
+    }
+
+    private fun registerTimeFormatReceiver() {
+        if (detached || destroyed || timeFormatReceiver != null) return
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(ctx: Context?, intent: Intent?) {
+                syncHourCycle()
+            }
+        }
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_LOCALE_CHANGED)
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                context.registerReceiver(receiver, filter)
+            }
+            timeFormatReceiver = receiver
+        } catch (_: Throwable) {
+            // Ignore restricted environments that refuse broadcast receivers.
+        }
+    }
+
+    private fun unregisterTimeFormatReceiver() {
+        val receiver = timeFormatReceiver ?: return
+        timeFormatReceiver = null
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (_: Throwable) {
+            // Ignore teardown races.
         }
     }
 
@@ -2342,9 +2396,11 @@ open class RuneView @JvmOverloads constructor(
         spellChecker.onResume()
         voteHighRefreshRate(holder.surface)
         registerAccessibilityObservers()
+        registerTimeFormatReceiver()
         syncLongPressTimeout()
         syncSystemAppearance()
         syncSystemAccessibility()
+        syncHourCycle()
         syncTextScale()
         syncLocales()
         nativeResume()
@@ -2416,7 +2472,16 @@ open class RuneView @JvmOverloads constructor(
             val merged = mergeLocaleTags(applicationLocaleTags(context), languageTags)
             spellChecker.updateLocale(merged)
             nativeSetLocales(merged)
+            syncHourCycle()
         }
+    }
+
+    /**
+     * Forwards Android's 12/24-hour preference (`DateFormat.is24HourFormat(context)`) into
+     * `rune::system_hour_cycle()` and `Cx::system_hour_cycle()`.
+     */
+    fun onHourCycleChanged(is24Hour: Boolean) {
+        if (!detached) nativeSetHourCycle(is24Hour)
     }
 
     /**
@@ -2557,6 +2622,7 @@ open class RuneView @JvmOverloads constructor(
             setWindowInsetsAnimationCallback(null)
         }
         unregisterNetworkCallback()
+        unregisterTimeFormatReceiver()
         unregisterAccessibilityObservers()
         unregisterCrossWindowBlurListener()
         exitAutofillSession()
@@ -2646,6 +2712,7 @@ open class RuneView @JvmOverloads constructor(
     )
     private external fun nativeTextScale(fontScale: Float)
     private external fun nativeSetLocales(languageTags: String)
+    private external fun nativeSetHourCycle(is24Hour: Boolean)
     private external fun nativeStart()
     private external fun nativeResume()
     private external fun nativePause()
