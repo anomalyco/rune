@@ -52,7 +52,7 @@ const AUDIO_TICK: Duration = Duration::from_millis(50);
 pub(crate) struct Native {
     /// Headless virtual-clock decodes reuse a sequential `AVAssetReader` session (with a
     /// drawn-size-capped `AVAssetImageGenerator` fallback for non-local assets).
-    pub(super) virtual_reader: Option<reader::VirtualReader>,
+    virtual_reader: Option<reader::VirtualReader>,
     pub(super) player: Option<Player>,
     posters: Arc<Mutex<Posters>>,
     pub(super) decoded: Decoded,

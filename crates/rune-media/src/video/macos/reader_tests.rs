@@ -82,13 +82,93 @@ fn sequential_play_and_direct_seek_land_on_same_exact_pts_across_loops_and_rates
 
 #[test]
 fn rotated_clip_virtual_reader_preserves_orient_and_drawn_scale() {
-    let v = Video::file(fixture("quadrants-rot90.mp4"));
+    use crate::video::{MediaSource, VirtualFrameRequest, VirtualPicture, nv12};
+
+    let path = fixture("quadrants-rot90.mp4");
+    let v = Video::file(path.clone());
     let wake = rune_core::live::Wake::new(Arc::new(|| {}));
     v.surface()
         .pull_video(Clock::Virtual(0.0), &wake, Some((16, 32)));
     let frame = v.surface().latest().expect("rotated frame");
-    assert_eq!(frame.orient, Orient::ROTATE_90_CW);
+    // `quadrants-rot90.mp4` carries a 90° CCW (`[0, -1, 1, 0]`) tkhd display matrix.
+    assert_eq!(frame.orient, Orient::ROTATE_270_CW);
+    assert_eq!(frame.size, [32, 16]);
     assert_eq!(frame.orient.upright(frame.size), [16, 32]);
+
+    // Verify rotated pixel parity against `AVAssetImageGenerator` (`appliesPreferredTrackTransform = YES`)
+    // at both full upright size (32x64) and half drawn size (16x32).
+    let source = MediaSource::File(path);
+    for &(scale, uw, uh, max_opt) in &[(1u32, 32u32, 64u32, None), (2u32, 16u32, 32u32, Some(32.0))] {
+        let reader_asset = super::asset::asset(&source, &[]).expect("open rotated reader asset");
+        let mut reader =
+            super::VirtualReader::new(reader_asset, &source).expect("create rotated virtual reader");
+        let gen_asset = super::asset::asset(&source, &[]).expect("open rotated generator asset");
+        let expected_orient = super::asset::orient(&gen_asset);
+        assert_eq!(expected_orient, Orient::ROTATE_270_CW);
+        let image_gen = super::asset::generator(&gen_asset, max_opt);
+
+        let at = 0.125;
+        let req = VirtualFrameRequest {
+            at,
+            frame_step: 0.25,
+            drawn_px: Some((uw, uh)),
+        };
+        let (pic, reader_pts) = reader.decode(req).expect("rotated reader decode");
+        assert!(
+            reader.uses_sequential(),
+            "scale 1/{scale}: expected sequential AVAssetReader path, not image generator fallback"
+        );
+        let (gen_frame, gen_pts) =
+            super::asset::image(&image_gen, at).expect("rotated generator decode");
+        assert!(
+            (reader_pts - gen_pts).abs() < 1e-2,
+            "scale 1/{scale}: reader_pts={reader_pts}, gen_pts={gen_pts}"
+        );
+        let (reader_frame, got_orient) = match pic {
+            VirtualPicture::Bytes { frame, orient } => (frame, orient),
+            VirtualPicture::PixelBuffer { buffer, orient } => (
+                super::copy_bgra_bytes(buffer.cv_pixel_buffer())
+                    .expect("copy_bgra_bytes")
+                    .into_byte_frame(),
+                orient,
+            ),
+        };
+        assert_eq!(got_orient, expected_orient);
+        let (rw, rh, got_rgba) =
+            nv12::byte_frame_to_rgba(&reader_frame, got_orient).expect("orient reader frame");
+        let (gw, gh, want_rgba) =
+            nv12::byte_frame_to_rgba(&gen_frame, Orient::UP).expect("convert generator frame");
+        assert_eq!((rw, rh), (uw, uh));
+        assert_eq!((gw, gh), (uw, uh));
+
+        // Sample inside each quadrant, clear of downscale/chroma edges between quadrants, and verify
+        // all four quadrants are distinct so a wrong rotation or transpose cannot pass.
+        let mut quadrants = Vec::with_capacity(4);
+        for (qx, qy) in [(0u32, 0u32), (1, 0), (0, 1), (1, 1)] {
+            let x = (qx * 16 + 8) / scale;
+            let y = (qy * 32 + 16) / scale;
+            let idx = (y * uw + x) as usize * 4;
+            let got = &got_rgba[idx..idx + 4];
+            let want = &want_rgba[idx..idx + 4];
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(*w) <= 8),
+                "scale 1/{scale} quadrant ({qx},{qy}) at ({x},{y}): reader={got:?}, generator={want:?}"
+            );
+            quadrants.push([want[0], want[1], want[2]]);
+        }
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let diff = (0..3)
+                    .map(|c| quadrants[i][c].abs_diff(quadrants[j][c]))
+                    .max()
+                    .unwrap();
+                assert!(
+                    diff > 50,
+                    "scale 1/{scale}: quadrants {i} and {j} must be distinct: {quadrants:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -161,6 +241,10 @@ fn sequential_reader_matches_image_generator_srgb_pixels() {
                 drawn_px: Some((w, h)),
             };
             let (pic, reader_pts) = reader.decode(req).expect("reader decode");
+            assert!(
+                reader.uses_sequential(),
+                "{w}x{h} at {at}: expected sequential AVAssetReader path, not image generator fallback"
+            );
             let (gen_frame, gen_pts) =
                 super::asset::image(&image_gen, at).expect("generator decode");
             assert!(

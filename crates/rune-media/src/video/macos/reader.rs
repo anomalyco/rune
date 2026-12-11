@@ -248,6 +248,11 @@ impl VirtualReader {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn uses_sequential(&self) -> bool {
+        !self.reader_unsupported && self.generator.is_none()
+    }
+
     pub(super) fn decode(
         &mut self,
         req: VirtualFrameRequest,
