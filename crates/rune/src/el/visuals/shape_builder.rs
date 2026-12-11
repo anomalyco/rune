@@ -3,7 +3,64 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::shape::Shape;
+use crate::shape::{Op, Shape};
+
+/// Returns `true` when `shape` contains operations that cannot be translated bit-exactly by a
+/// 1/64-px fractional scroll/pose shift: unboxed window-snapped `Op::Rect` / `Op::RectGradient`,
+/// expanded (square-cap, dashed, non-round styled, or translucent multi-segment) strokes,
+/// diagram paths, or sliced gradient meshes.
+pub(crate) fn shape_has_unshiftable_ops(shape: &Shape) -> bool {
+    shape.ops.iter().any(|op| match op {
+        Op::Hidden => false,
+        Op::Rect { .. } => shape.view_box.is_none(),
+        Op::RectGradient { gradient, .. } => {
+            shape.view_box.is_none()
+                || !match gradient.kind() {
+                    crate::shape::GradientKind::LinearAngle { .. } => true,
+                    crate::shape::GradientKind::Radial { rotation, .. } => rotation.abs() <= 1e-6,
+                    _ => false,
+                }
+        }
+        Op::Stroke { points, closed, cap, color, .. } => {
+            let count = if *closed { points.len() } else { points.len().saturating_sub(1) };
+            *cap == crate::LineCap::Square || (color.a < 0.9995 && count > 1)
+        }
+        Op::Segment { cap, .. } => *cap == crate::LineCap::Square,
+        Op::StrokeStyled { points, closed, style, color, .. } => {
+            let single_open = !*closed && points.len() == 2;
+            let round_solid = style.cap() == crate::LineCap::Round
+                && style.join() == crate::shape::LineJoin::Round;
+            style.is_dashed()
+                || style.cap() == crate::LineCap::Square
+                || !(single_open || (color.a >= 0.9995 && round_solid))
+        }
+        Op::Fill { .. } | Op::FillCompound { .. } | Op::FillArea { .. } | Op::Tris { .. } => false,
+        Op::FillDiagram { .. }
+        | Op::FillGradient { .. }
+        | Op::FillCompoundGradient { .. }
+        | Op::FillAreaGradient { .. } => true,
+    })
+}
+
+/// Returns `true` when `shape` contains operations that can emit non-quantized / expanded-stroke
+/// or gradient triangles whose `f32` vertices are not associative under `Instance::translate`.
+pub(crate) fn shape_has_unquantized_op(shape: &Shape) -> bool {
+    use crate::shape::LineCap;
+    shape.ops.iter().any(|op| match op {
+        Op::Stroke { points, closed, cap, .. } => {
+            *cap == LineCap::Square || *closed || points.len() > 2
+        }
+        Op::Segment { cap, .. } => *cap == LineCap::Square,
+        Op::StrokeStyled { points, closed, style, .. } => {
+            style.is_dashed() || style.cap() == LineCap::Square || *closed || points.len() != 2
+        }
+        Op::FillGradient { .. }
+        | Op::FillCompoundGradient { .. }
+        | Op::FillAreaGradient { .. }
+        | Op::RectGradient { .. } => true,
+        _ => false,
+    })
+}
 
 /// How passive revisioned shapes (`El::shape_with_rev`) sample their revision cell.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -90,6 +147,20 @@ impl ShapeBuilder {
     #[inline]
     pub(crate) fn is_active(&self) -> bool {
         matches!(self.source, ShapeSource::LiveRev { .. } | ShapeSource::LiveShape(_))
+    }
+
+    /// Inspects the cached [`Shape`] (if already resolved) without invoking the builder closure,
+    /// returning whether it contains unshiftable shape operations.
+    #[inline]
+    pub(crate) fn cached_has_unshiftable_ops(&self) -> Option<bool> {
+        self.cached.borrow().as_ref().map(|(_, sh)| shape_has_unshiftable_ops(sh))
+    }
+
+    /// Inspects the cached [`Shape`] (if already resolved) without invoking the builder closure,
+    /// returning whether it contains non-quantized / expanded-stroke or gradient triangle ops.
+    #[inline]
+    pub(crate) fn cached_has_unquantized_ops(&self) -> Option<bool> {
+        self.cached.borrow().as_ref().map(|(_, sh)| shape_has_unquantized_op(sh))
     }
 
     #[inline]

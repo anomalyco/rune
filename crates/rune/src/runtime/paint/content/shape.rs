@@ -266,7 +266,7 @@ impl RuntimeCore {
             rev: u64,
             painted: bool,
             new_overlaps: bool,
-            unquantized_tri: bool,
+            shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
             abs_start: usize,
             abs_end: usize,
             scratch_start: usize,
@@ -355,7 +355,7 @@ impl RuntimeCore {
                     rev: snapped_rev,
                     painted: false,
                     new_overlaps: false,
-                    unquantized_tri: false,
+                    shape_flags: Default::default(),
                     abs_start: 0,
                     abs_end: 0,
                     scratch_start: 0,
@@ -390,9 +390,9 @@ impl RuntimeCore {
             let spliced_rev = sb.resolved_rev().unwrap_or(snapped_rev);
             let new_overlaps = new_shape.as_deref().is_some_and(crate::Shape::overlaps);
             let scratch_start = scratch.len();
-            let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
-                shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
-            });
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| shape_patch::emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             let has_outline_glyph = scratch[scratch_start..scratch_end]
                 .iter()
@@ -408,7 +408,7 @@ impl RuntimeCore {
                 rev: spliced_rev,
                 painted: true,
                 new_overlaps,
-                unquantized_tri,
+                shape_flags,
                 abs_start,
                 abs_end,
                 scratch_start,
@@ -444,10 +444,10 @@ impl RuntimeCore {
                     slot.had_overlaps = p.new_overlaps;
                 }
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.unquantized_tri);
+                self.apply_keep_leaf_splice(p.node_idx, 0, new_slice, p.rev, p.shape_flags);
             } else {
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, false);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self.tree.nodes.get(p.node_idx)
                 .and_then(|n| n.vis.cold.get())
@@ -475,6 +475,7 @@ impl RuntimeCore {
     }
 
     pub(super) fn paint_box_shape_and_pixels(&mut self, i: usize, b: &LeafBox) {
+        self.paint.fast.node_unshiftable_shape = false;
         let s = self.env.scale;
         let srgb = self.paint.srgb_blend;
         let now = self.t;
@@ -538,10 +539,20 @@ impl RuntimeCore {
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);
-            if let Some(shape) = resolved.as_deref()
-                && shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines))
-            {
-                self.paint.keep.node_unquantized_tri = true;
+            if let Some(shape) = resolved.as_deref() {
+                let flags = shape_patch::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
+                if flags.unquantized_tri {
+                    self.paint.keep.node_unquantized_tri = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unquantized_tri = true;
+                    }
+                }
+                if flags.unshiftable {
+                    self.paint.fast.node_unshiftable_shape = true;
+                    if self.paint.has_open_retained_capture() {
+                        self.paint.fast.retained_unshiftable_shape = true;
+                    }
+                }
             }
             if is_versioned {
                 self.paint.fast.pending_shape_slot = Some(shape_patch::PendingShapeSlot {

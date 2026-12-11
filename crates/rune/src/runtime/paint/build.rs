@@ -650,7 +650,7 @@ impl RuntimeCore {
             }
 
             if self.tree.has_retained_layer {
-                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh_clips.0, &mut visible);
+                self.maybe_open_retained_layer(super::retained::RetainedOpenArgs { node_index: i, scale: s, r_exact, clip_px: clip, fade, fade_origin, parent_rigid: pinh.rigid, has_rounded_clip: rounded.is_some(), is_turned: node_turn.is_some() || own_turn.is_some(), in_cache: active_cache.is_some(), blur, lifted: is_flight || raised, isolate, layer_depth: layers.len() }, fallback_baked, &mut clip, &mut pinh_clips.0, &mut visible);
                 if self.retained_capture_is_node(i) && clip == NO_CLIP { mixed_mask_fade = None; }
             }
             let layers::LayerScope {

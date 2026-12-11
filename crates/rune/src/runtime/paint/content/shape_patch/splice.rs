@@ -16,7 +16,7 @@ struct PreparedSplice {
     painted: bool,
     in_layer: bool,
     new_overlaps: bool,
-    unquantized_tri: bool,
+    shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
     base_start: usize,
     base_end: usize,
     abs_start: usize,
@@ -31,7 +31,7 @@ impl PreparedSplice {
     fn unpainted(node_idx: usize, node_id: NodeId, node_epoch: u32, rev: u64, active: bool) -> Self {
         Self {
             node_idx, node_id, node_epoch, rev, active, painted: false, in_layer: false, new_overlaps: false,
-            unquantized_tri: false, base_start: 0, base_end: 0, abs_start: 0, abs_end: 0,
+            shape_flags: Default::default(), base_start: 0, base_end: 0, abs_start: 0, abs_end: 0,
             scratch_start: 0, scratch_end: 0, mark: 0,
         }
     }
@@ -169,9 +169,9 @@ impl RuntimeCore {
                 break;
             }
             let scratch_start = scratch.len();
-            let unquantized_tri = new_shape.as_deref().is_some_and(|shape| {
-                emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None)
-            });
+            let shape_flags = new_shape
+                .as_deref()
+                .map_or_else(Default::default, |shape| emit_shape_instances(&mut scratch, shape, &slot.emit, s, srgb, None));
             let scratch_end = scratch.len();
             if scratch[scratch_start..scratch_end]
                 .iter()
@@ -233,7 +233,7 @@ impl RuntimeCore {
                 painted: true,
                 in_layer: slot.in_open_layer || wrapped_in_layer,
                 new_overlaps,
-                unquantized_tri,
+                shape_flags,
                 base_start,
                 base_end,
                 abs_start,
@@ -340,10 +340,10 @@ impl RuntimeCore {
                 if self.track_marks && p.mark != 0 && new_len > 0 {
                     self.paint.has_compositor_markers = true;
                 }
-                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.unquantized_tri);
+                self.apply_keep_leaf_splice(p.node_idx, delta, new_slice, p.rev, p.shape_flags);
             } else {
                 self.paint.fast.record_painted_rev(p.node_id, p.node_epoch, p.rev);
-                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, false);
+                self.apply_keep_leaf_splice(p.node_idx, 0, &[], p.rev, Default::default());
             }
             if let Some(sb) = self
                 .tree
