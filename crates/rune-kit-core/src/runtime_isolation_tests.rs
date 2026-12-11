@@ -203,14 +203,14 @@ fn shared_budget_preserves_both_live_windows_and_evicts_dropped_window() {
         let mut rt_b = Runtime::new((), |_: &(), _| el(), (10.0, 10.0), Env::default());
 
         rt_a.frame(0.0);
-        let _ev = budget.insert("doc_a", (), 300);
+        let _ev = budget.insert("doc_a", (), 64);
 
         rt_b.frame(0.0);
-        let _ev = budget.insert("doc_b_stale", (), 300);
+        let _ev = budget.insert("doc_b_stale", (), 64);
 
         rt_b.invalidate();
         rt_b.frame(0.01);
-        let _ev = budget.insert("doc_b_live", (), 300);
+        let _ev = budget.insert("doc_b_live", (), 64);
 
         // Shared rest keeps both live runtimes' latest commits and evicts rt_b's stale commit.
         budget.rest();

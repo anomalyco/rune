@@ -89,16 +89,7 @@ fn budget_with_gauge_tracks_insert_remove_rest_and_drop() {
         rt.invalidate();
         rt.frame(0.01);
         b.rest();
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            // Native visible rest keeps recent cold entry "b" (80 B <= 512 / 4 = 128 B floor) warm.
-            assert!(b.peek("b").is_some(), "recent entry within 25% warm floor survives native rest()");
-            let expected = 80 + b.table_bytes();
-            assert_eq!(b.gauge_bytes(), expected);
-            check_global(expected as i64);
-            b.clear();
-        }
-        assert_eq!(b.table_bytes(), 0, "empty budget must release bucket table capacity");
+        assert_eq!(b.table_bytes(), 0, "empty rest() must release bucket table capacity");
         assert_eq!(b.gauge_bytes(), 0);
         check_global(0);
         b.insert("c", (), 50);
@@ -192,10 +183,8 @@ fn budget_shrinks_sparse_capacity_with_hysteresis_on_evict_remove_trim_and_rest(
     assert!(b3.peek(&999).is_some(), "fresh entry kept warm on trim_unused");
     assert!(b3.capacity() < cap_b3, "trim_unused shrinks sparse map (before={cap_b3}, after={})", b3.capacity());
 
-    // 4. rest() drops entries aged past STALE_COMMITS and releases empty map capacity to 0.
-    for _ in 0..=STALE_COMMITS {
-        commit();
-    }
+    // 4. rest() releases empty map capacity to 0.
+    commit();
     b3.rest();
     assert!(b3.map.is_empty());
     assert_eq!(b3.capacity(), 0, "rest() must shrink empty budget map to 0");
@@ -344,7 +333,10 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
         assert!(per_rt.peek("live_tab").is_some(), "per-runtime current entry must stay warm");
         assert_eq!(per_rt.gauge_bytes(), 256 + per_rt.table_bytes());
 
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
         assert_eq!(STALE_WALL_AGE, Duration::from_secs(60));
+        #[cfg(any(target_os = "ios", target_os = "android"))]
+        assert_eq!(STALE_WALL_AGE, Duration::from_secs(15));
 
         // Hit-refresh test: touching at t = 10 s keeps an entry alive past STALE_WALL_AGE + 5 s
         // after insert and evicts it at STALE_WALL_AGE + 11 s (>= STALE_WALL_AGE from refresh).
@@ -367,46 +359,9 @@ fn wall_clock_trim_unused_evicts_abandoned_at_zero_commit_delta_and_protects_liv
         assert!(hit_b.peek("active").is_some());
 
         hit_b.trim_unused_at_wall(t0 + STALE_WALL_AGE + Duration::from_secs(11));
-        assert!(hit_b.peek("refreshed").is_none(), "refreshed entry evicts >= STALE_WALL_AGE after hit");
+        assert!(hit_b.peek("refreshed").is_none(), "refreshed entry evicts >= STALE_WALL_AGE from hit");
         assert!(hit_b.peek("active").is_some());
     })
     .join()
     .unwrap();
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn native_rest_retains_quarter_budget_warm_lru_floor_and_clear_flushes_all() {
-    let mut rt = rune::Runtime::new((), |_: &(), _: &mut rune::Cx<()>| rune::el(), (10.0, 10.0), rune::Env::default());
-    let mut commit = || {
-        rt.invalidate();
-        rt.frame(0.01);
-    };
-    commit();
-    // Limit 1000 B -> 25% warm floor = 250 B.
-    let mut b = Budget::new(1000);
-    b.insert("oldest", (), 100);
-    b.insert("mid", (), 100);
-    b.insert("newest", (), 100);
-    commit();
-    b.insert("live", (), 300);
-
-    // Visible rest keeps live (300 B) + newest 2 cold entries (200 B <= 250 B) and evicts oldest.
-    b.rest();
-    assert!(b.peek("live").is_some(), "live entry always survives rest()");
-    assert!(b.peek("newest").is_some(), "newest cold entry survives within 25% floor");
-    assert!(b.peek("mid").is_some(), "second-newest cold entry survives within 25% floor");
-    assert!(b.peek("oldest").is_none(), "oldest cold entry past 25% floor evicts on rest()");
-    assert_eq!(b.bytes(), 500);
-
-    // Repeat rest is idempotent.
-    let cap = b.capacity();
-    b.rest();
-    assert_eq!(b.bytes(), 500);
-    assert_eq!(b.capacity(), cap);
-
-    // Explicit clear drops everything to 0.
-    b.clear();
-    assert_eq!(b.bytes(), 0);
-    assert_eq!(b.capacity(), 0);
 }

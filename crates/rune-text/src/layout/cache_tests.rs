@@ -20,45 +20,16 @@ fn rest_evicts_previous_commit_layouts_while_active_keeps_two_commit_grace() {
     // While active (no rest), the two-commit grace keeps the previous view's 500 layouts warm.
     assert_eq!(text.cached_layout_count(), 501, "two-commit grace stays active before rest");
 
-    // Once the window rests, excess stale layouts beyond the warm floor are evicted and tables shrink.
-    let cap_before_rest = text.layouts.capacity();
+    // Once the window rests, layouts unused by the last commit are evicted and tables shrink.
     text.rest();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let count_after_first = text.cached_layout_count();
-        assert!(
-            count_after_first > 1 && count_after_first < 500,
-            "native visible rest keeps a bounded 1 MiB warm floor instead of wiping or keeping all 500: {count_after_first}",
-        );
-        assert!(
-            text.layouts.total_bytes() <= (super::evict::REST_WARM_LAYOUT_BYTES + 16_384) as u64,
-            "native rest trims stale layouts down to REST_WARM_LAYOUT_BYTES + last commit: {}",
-            text.layouts.total_bytes(),
-        );
-        assert!(
-            text.layouts.capacity() <= cap_before_rest,
-            "layouts bucket table did not grow on rest: {} <= {cap_before_rest}",
-            text.layouts.capacity(),
-        );
+    assert_eq!(text.cached_layout_count(), 1, "rest keeps only the last commit's layout");
+    assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
 
-        // Calling rest again is a no-op and keeps the same warm set and capacity.
-        let cap_after_first = text.layouts.capacity();
-        text.rest();
-        assert_eq!(text.cached_layout_count(), count_after_first);
-        assert_eq!(text.layouts.capacity(), cap_after_first);
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = cap_before_rest;
-        assert_eq!(text.cached_layout_count(), 1, "wasm32 rest keeps only the last commit's layout");
-        assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-
-        // Calling rest again is a no-op and keeps the current screen's layout warm.
-        let cap_after_first = text.layouts.capacity();
-        text.rest();
-        assert_eq!(text.cached_layout_count(), 1);
-        assert_eq!(text.layouts.capacity(), cap_after_first);
-    }
+    // Calling rest again is a no-op and keeps the current screen's layout warm.
+    let cap_after_first = text.layouts.capacity();
+    text.rest();
+    assert_eq!(text.cached_layout_count(), 1);
+    assert_eq!(text.layouts.capacity(), cap_after_first);
 }
 
 #[test]
@@ -137,7 +108,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     let style = TextStyle::new(13.0, 400.0);
     let pad = "a".repeat(350);
     // 22 entries * (361 * 40 + 1280) = 345,840 B (~338 KiB): exceeds 256 KiB while fitting
-    // comfortably inside the 384 KiB STALE_BYTES budget so inactive tabs return warm.
+    // comfortably inside STALE_BYTES on every target so inactive tabs return warm.
     let entries: Vec<String> = (0..22).map(|i| format!("entry {i:04} {pad}")).collect();
     for s in &entries {
         text.layout_rich(s, &[], style, 1.0, None);
@@ -162,24 +133,11 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
     assert_eq!(text.shaped, shaped_before, "warm tab switch reshaped zero entries");
     text.end_commit();
 
-    // Another commit with a single label followed by visible rest: native keeps the ~338 KiB
-    // inactive tab warm inside REST_WARM_LAYOUT_BYTES (1 MiB) while release_hidden() reclaims all;
-    // wasm32 trims stale entries immediately back to the last commit.
+    // Another commit with a single label followed by rest drops every stale layout cleanly.
     text.layout_rich("idle label", &[], style, 1.0, None);
     text.end_commit();
     text.rest();
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        assert_eq!(
-            text.cached_layout_count(),
-            23,
-            "native visible rest preserves recent inactive tab within REST_WARM_LAYOUT_BYTES",
-        );
-        text.release_hidden();
-        assert_eq!(text.cached_layout_count(), 0, "release_hidden reclaims all cached layouts");
-    }
-    #[cfg(target_arch = "wasm32")]
-    assert_eq!(text.cached_layout_count(), 1, "wasm32 rest trims stale entries back to last commit");
+    assert_eq!(text.cached_layout_count(), 1, "rest trims stale entries back to last commit");
 }
 
 #[test]
@@ -300,91 +258,19 @@ fn layout_live_never_leaves_dangling_shape_after_inplace_rebreak() {
 }
 
 #[test]
-fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
-    let mut text = TextSystem::default();
-    let style = TextStyle::new(14.0, 400.0);
-
-    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
-    let held = text.layout_rich("Mounted memoized label from earlier commit", &[], style, 1.0, Some(400.0));
-    for i in 0..300 {
-        let s = format!("Stale paragraph {i} from an unmounted view");
-        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
-    }
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 301);
-
-    // Commit 1: small active view label (does not re-touch `held`).
-    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
-    text.end_commit();
-    assert_eq!(text.cached_layout_count(), 302);
-
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        // Native active trim keeps recent unreferenced inactive-tab layouts warm within
-        // (STALE_BYTES, TRIM_MAX_AGE_COMMITS) instead of wiping them on every 30 s tick.
-        text.trim_unused();
-        assert_eq!(
-            text.cached_layout_count(),
-            302,
-            "native trim_unused keeps recent stale layouts warm inside STALE_BYTES",
-        );
-        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-        // Aging past TRIM_MAX_AGE_COMMITS evicts the 300 unreferenced layouts while preserving
-        // the held Rc layout and the latest commit's layout, and shrinks the table.
-        for _ in 0..super::evict::TRIM_MAX_AGE_COMMITS {
-            drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
-            text.end_commit();
-        }
-        text.trim_unused();
-        assert_eq!(
-            text.cached_layout_count(),
-            2,
-            "aged unreferenced layouts evict while held and last-commit layouts survive",
-        );
-        assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-        // Dropping the external Rc lets the next trim_unused reclaim the aged entry too.
-        drop(held);
-        text.trim_unused();
-        assert_eq!(text.cached_layout_count(), 1);
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        // Soft active trim on wasm32 keeps both the held Rc layout and commit 1's label, dropping the 300 stale ones.
-        text.trim_unused();
-        assert_eq!(text.cached_layout_count(), 2, "trim_unused keeps held and last-commit layouts");
-        assert!(text.layouts.capacity() <= 128, "layouts bucket table shrank: {}", text.layouts.capacity());
-        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
-
-        // Dropping the external Rc lets the next trim_unused reclaim it too.
-        drop(held);
-        text.trim_unused();
-        assert_eq!(text.cached_layout_count(), 1);
-    }
-}
-
-#[test]
 fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     use super::{Entry, STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES};
 
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        assert_eq!(STALE_BYTES, 4 << 20);
-        assert_eq!(STALE_PARAGRAPH_BYTES, 512 << 10);
-        assert_eq!(STALE_ELISION_BYTES, 256 << 10);
-        assert_eq!(STALE_RUN_BYTES, 256 << 10);
-        assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 5 << 20);
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        assert_eq!(STALE_BYTES, 384 << 10);
-        assert_eq!(STALE_PARAGRAPH_BYTES, 96 << 10);
-        assert_eq!(STALE_ELISION_BYTES, 96 << 10);
-        assert_eq!(STALE_RUN_BYTES, 96 << 10);
-        assert_eq!(STALE_BYTES + STALE_PARAGRAPH_BYTES + STALE_ELISION_BYTES + STALE_RUN_BYTES, 672 << 10);
-    }
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (4 << 20, 512 << 10, 256 << 10, 256 << 10),
+    );
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    assert_eq!(
+        (STALE_BYTES, STALE_PARAGRAPH_BYTES, STALE_ELISION_BYTES, STALE_RUN_BYTES),
+        (384 << 10, 96 << 10, 96 << 10, 96 << 10),
+    );
 
     let mut text = TextSystem::default();
     let style = TextStyle::new(13.0, 400.0);
@@ -400,7 +286,7 @@ fn secondary_text_caches_use_dedicated_tighter_stale_budgets() {
     let g = text.generation;
 
     // Seed each cache above its stale cap (500 * 40 + 1280 = 21,280 B/entry):
-    // 220 layouts (~4.46 MiB > 4 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB) in secondary caches.
+    // 220 layouts (~4.46 MiB > 4 MiB) and 30 entries each (~623 KiB > 512 KiB / 256 KiB).
     for i in 0..220u64 {
         text.layouts.insert(i + 1, Entry::new(base.clone(), g, 500, 0));
     }
@@ -699,19 +585,12 @@ fn touch_kept_layouts_preserves_held_entries_across_end_commit_and_rest() {
     text.end_commit();
     assert_eq!(text.cached_layout_count(), 41);
 
-    // Advance past the native warm rest age window while keeping `kept` touched each commit, so
-    // the 40 unheld commit-0 layouts age out while `kept` and the latest commit survive rest().
-    #[cfg(not(target_arch = "wasm32"))]
-    let extra_commits = super::evict::TRIM_MAX_AGE_COMMITS;
-    #[cfg(target_arch = "wasm32")]
-    let extra_commits = 1;
-    for _ in 0..extra_commits {
-        drop(text.layout_rich("Streaming token 1", &[], style, 1.0, Some(300.0)));
-        text.touch_kept_layouts();
-        text.end_commit();
-    }
+    // Commit 1: sibling updates without re-entering layout_text for `kept`, then touch_kept_layouts runs.
+    drop(text.layout_rich("Streaming token 1", &[], style, 1.0, Some(300.0)));
+    text.touch_kept_layouts();
+    text.end_commit();
 
-    // Idle rest() keeps `kept` and the latest commit's layout while evicting the 40 aged commit-0 layouts.
+    // Idle rest() keeps `kept` and commit 1's layout while evicting the 40 unheld commit-0 layouts.
     text.rest();
     assert_eq!(text.cached_layout_count(), 2, "rest keeps held touched layout and last-commit layout");
     assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));

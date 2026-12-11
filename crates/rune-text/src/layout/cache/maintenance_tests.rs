@@ -26,9 +26,9 @@ fn shrink_cache_uses_1_25x_hysteresis_and_keeps_layouts_gauge_exact() {
     // Advance past the active trim age window without re-touching commit 0's entries so
     // `trim_unused()` drops the 160 unheld entries and retains the 160 held ones
     // (`len == 160`, `1.25x == 200 <= 224`).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     let age_commits = super::super::evict::TRIM_MAX_AGE_COMMITS + 1;
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
     let age_commits = 1;
     for _ in 0..age_commits {
         text.end_commit();
@@ -50,4 +50,102 @@ fn shrink_cache_uses_1_25x_hysteresis_and_keeps_layouts_gauge_exact() {
     assert_eq!(text.layouts.capacity(), shrunk_cap);
     assert_eq!(text.layouts.gauge_bytes(), text.layouts.heap_bytes());
     drop(held);
+}
+
+#[test]
+fn trim_unused_evicts_unreferenced_stale_layouts_while_keeping_held_and_last_commit() {
+    let mut text = TextSystem::default();
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Commit 0: keep one mounted layout Rc alive and drop 300 others.
+    let held = text.layout_rich(
+        "Mounted memoized label from earlier commit",
+        &[],
+        style,
+        1.0,
+        Some(400.0),
+    );
+    for i in 0..300 {
+        let s = format!("Stale paragraph {i} from an unmounted view");
+        drop(text.layout_rich(&s, &[], style, 1.0, Some(400.0)));
+    }
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 301);
+
+    // Commit 1: small active view label (does not re-touch `held`).
+    drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
+    text.end_commit();
+    assert_eq!(text.cached_layout_count(), 302);
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    {
+        // Desktop active trim keeps recent unreferenced inactive-tab layouts warm within
+        // (STALE_BYTES, TRIM_MAX_AGE_COMMITS) instead of wiping them on every 30 s tick.
+        text.trim_unused();
+        assert_eq!(
+            text.cached_layout_count(),
+            302,
+            "desktop trim_unused keeps recent stale layouts warm inside STALE_BYTES",
+        );
+        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+        // Aging past TRIM_MAX_AGE_COMMITS evicts the 300 unreferenced layouts while preserving
+        // the held Rc layout and the latest commit's layout, and shrinks the table.
+        for _ in 0..super::super::evict::TRIM_MAX_AGE_COMMITS {
+            drop(text.layout_rich("Current spinner caption", &[], style, 1.0, Some(400.0)));
+            text.end_commit();
+        }
+        text.trim_unused();
+        assert_eq!(
+            text.cached_layout_count(),
+            2,
+            "aged unreferenced layouts evict while held and last-commit layouts survive",
+        );
+        assert!(
+            text.layouts.capacity() <= 128,
+            "layouts bucket table shrank: {}",
+            text.layouts.capacity()
+        );
+        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+        // Dropping the external Rc lets the next trim_unused reclaim the aged entry too.
+        drop(held);
+        text.trim_unused();
+        assert_eq!(text.cached_layout_count(), 1);
+
+        // An oversized shape (> 16 KiB) puts `layout_cx_scratch` into `Oversized`; desktop
+        // `trim_unused()` still resets `layout_cx` back to `Normal` so multi-MiB scratch drops.
+        let huge = "x".repeat(super::super::evict::LAYOUT_CX_RESET_TEXT_BYTES + 256);
+        drop(text.layout_rich(&huge, &[], style, 1.0, Some(400.0)));
+        assert_ne!(
+            text.layout_cx_scratch,
+            super::super::LayoutCxScratch::Normal
+        );
+        text.trim_unused();
+        assert_eq!(
+            text.layout_cx_scratch,
+            super::super::LayoutCxScratch::Normal,
+            "desktop trim_unused must reset oversized layout_cx scratch",
+        );
+    }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+    {
+        // Mobile/wasm32 active trim drops unreferenced stale layouts immediately.
+        text.trim_unused();
+        assert_eq!(
+            text.cached_layout_count(),
+            2,
+            "trim_unused keeps held and last-commit layouts"
+        );
+        assert!(
+            text.layouts.capacity() <= 128,
+            "layouts bucket table shrank: {}",
+            text.layouts.capacity()
+        );
+        assert!(text.shapes.values().all(|k| text.layouts.contains_key(k)));
+
+        drop(held);
+        text.trim_unused();
+        assert_eq!(text.cached_layout_count(), 1);
+    }
 }

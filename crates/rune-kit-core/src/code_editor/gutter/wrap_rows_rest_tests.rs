@@ -32,12 +32,6 @@ fn wrap_rows_registers_rest_hook_without_touching_wrap_widths() {
         rt.update(|s, _| s.show = false);
         rt.frame(0.0);
         rt.rest();
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(
-            slot.borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET / 4,
-            "native visible rest keeps recent wrap_rows bounded by the 25% warm floor",
-        );
-        #[cfg(target_arch = "wasm32")]
         assert_eq!(slot.borrow().wrap_rows_bytes(), 0, "wrap_rows must rest without touching wrap_widths");
         // Updating wrap_widths afterward rests both caches on the runtime's slot.
         assert!(slot.borrow_mut().update_wrap_width(1, 120.0));
@@ -47,9 +41,6 @@ fn wrap_rows_registers_rest_hook_without_touching_wrap_widths() {
         rt.update(|s, _| s.show = false);
         rt.frame(0.0);
         rt.rest();
-        #[cfg(not(target_arch = "wasm32"))]
-        assert!(slot.borrow().wrap_rows_bytes() <= WRAP_ROWS_BUDGET / 4);
-        #[cfg(target_arch = "wasm32")]
         assert_eq!(slot.borrow().wrap_rows_bytes(), 0);
         assert_eq!(slot.borrow().wrap_width(1), None);
     })

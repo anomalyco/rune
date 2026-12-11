@@ -4,8 +4,10 @@ use std::rc::Rc;
 
 #[cfg(test)]
 use super::LAYOUT_CX_RESETS;
-#[cfg(not(target_arch = "wasm32"))]
-use super::evict::{REST_WARM_LAYOUT_BYTES, TRIM_MAX_AGE_COMMITS, evict_stale_to};
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use super::LayoutCxScratch;
+#[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+use super::evict::{TRIM_MAX_AGE_COMMITS, evict_stale_to};
 use super::{
     Cache, CachedElision, Entry, LayoutCxScratchEffect, LayoutCxScratchEvent, PREPARED_MASK,
     STALE_BYTES, STALE_ELISION_BYTES, STALE_PARAGRAPH_BYTES, STALE_RUN_BYTES, evict_to, retain_shapes,
@@ -16,12 +18,12 @@ use crate::{Ink, Layout, TextStyle, TextSystem, shape_key};
 /// Trimming policy for [`TextSystem::trim_caches`].
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrimMode {
-    /// Visible idle rest (`TextSystem::rest`): retains the last commit plus a bounded warm LRU
-    /// floor for `layouts` on native desktop; drops all non-last-commit entries on `wasm32`.
+    /// Idle rest (`TextSystem::rest`): drops every non-last-commit layout across all targets so
+    /// idle windows, hidden surfaces, and OS memory warnings reclaim cleanly.
     IdleRest,
     /// Periodic active soft trim (`TextSystem::trim_unused`): enforces stale byte budgets and
-    /// commit-age bounds while keeping `layout_cx` / `parley_engine` warm on native desktop;
-    /// drops unreferenced stale entries aggressively on `wasm32`.
+    /// commit-age bounds while keeping normal `layout_cx` / `parley_engine` caches warm on native
+    /// desktop; drops unreferenced stale entries aggressively on `wasm32`, `ios`, and `android`.
     ActiveSoft,
     /// Thread-local fallback worker measurer (`TextSystem::trim_unused_local`): drops
     /// unreferenced entries outside the last commit so worker threads stay small.
@@ -144,13 +146,19 @@ impl TextSystem {
             // `end_commit` moved the generation on after the last commit.
             let g = self.generation.wrapping_sub(1);
             match mode {
+                TrimMode::IdleRest => {
+                    self.layouts.retain(|_, e| e.used == g);
+                    self.paragraphs.retain(|_, e| e.used == g);
+                    self.elisions.retain(|_, e| e.used == g);
+                    self.runs.retain(|_, e| e.used == g);
+                }
                 TrimMode::LocalMeasurer => {
                     self.layouts.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.paragraphs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.elisions.retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
                     self.runs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                 }
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
                 TrimMode::ActiveSoft => {
                     evict_stale_to(&mut self.layouts, g, STALE_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
                         e.used == g || Rc::strong_count(&e.value) > 1
@@ -165,28 +173,12 @@ impl TextSystem {
                         e.used == g || Rc::strong_count(&e.value) > 1
                     });
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
                 TrimMode::ActiveSoft => {
                     self.layouts.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.paragraphs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
                     self.elisions.retain(|_, e| e.used == g || Rc::strong_count(&e.value.layout) > 1);
                     self.runs.retain(|_, e| e.used == g || Rc::strong_count(&e.value) > 1);
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                TrimMode::IdleRest => {
-                    evict_stale_to(&mut self.layouts, g, REST_WARM_LAYOUT_BYTES, TRIM_MAX_AGE_COMMITS, |e| {
-                        e.used == g
-                    });
-                    self.paragraphs.retain(|_, e| e.used == g);
-                    self.elisions.retain(|_, e| e.used == g);
-                    self.runs.retain(|_, e| e.used == g);
-                }
-                #[cfg(target_arch = "wasm32")]
-                TrimMode::IdleRest => {
-                    self.layouts.retain(|_, e| e.used == g);
-                    self.paragraphs.retain(|_, e| e.used == g);
-                    self.elisions.retain(|_, e| e.used == g);
-                    self.runs.retain(|_, e| e.used == g);
                 }
             }
         }
@@ -231,11 +223,17 @@ impl TextSystem {
         if self.superseded.capacity() > 64 {
             self.superseded.shrink_to(0);
         }
-        #[cfg(not(target_arch = "wasm32"))]
-        let reset_shaper = mode != TrimMode::ActiveSoft;
-        #[cfg(target_arch = "wasm32")]
-        let reset_shaper = true;
-        if reset_shaper {
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+        if mode != TrimMode::ActiveSoft {
+            self.layout_cx.reset();
+            parley_engine::trim_thread_caches();
+            self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
+        } else if self.layout_cx_scratch != LayoutCxScratch::Normal {
+            self.layout_cx.reset();
+            self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);
+        }
+        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
+        {
             self.layout_cx.reset();
             parley_engine::trim_thread_caches();
             self.layout_cx_scratch.step(LayoutCxScratchEvent::Cleared);

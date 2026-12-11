@@ -80,7 +80,10 @@ fn assert_leases(cache: &MemoCache, live_before: usize) {
 
 #[test]
 fn cold_stamp_is_set_once_at_zero_and_expires_exactly_at_the_threshold() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
     assert_eq!(COLD_MAX_AGE_SECS, 60.0);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    assert_eq!(COLD_MAX_AGE_SECS, 15.0);
 
     // `0.0` is a real clock reading, not "unset".
     let mut cache = commit_at(MemoCache::default(), 0.0, || drop(memo("a", 0u32, el)));
