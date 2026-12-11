@@ -341,9 +341,9 @@ pub use shell::WindowTitlebar;
 #[cfg(feature = "studio")]
 pub use sortable::{
     AutoScrollConfig, AutoScrollStep, KeyboardStep, SortableDragPresentation, SortableDropOnto, SortableEffect,
-    SortableEvent, SortableGroup, SortableGroupLayout, SortableItem, SortableItemLayout, SortableKeyboardMode,
-    SortableLabel, SortableLayout, SortableList, SortableMove, SortableMultiMove, SortablePhase, SortableReveal,
-    SortableState, SortableTarget, watch_scroll_viewport,
+    SortableEvent, SortableGroup, SortableGroupLayout, SortableHandle, SortableItem, SortableItemLayout,
+    SortableKeyboardMode, SortableLabel, SortableLayout, SortableList, SortableMove, SortableMultiMove, SortablePhase,
+    SortableReveal, SortableState, SortableTarget, watch_scroll_viewport,
 };
 #[cfg(feature = "studio")]
 pub use swipe_row::{

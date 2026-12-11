@@ -4,9 +4,10 @@
 use std::rc::Rc;
 
 use rune::machine::Effects;
-use rune::{Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
+use rune::{Color, Drag, El, Key, KeyEvent, LiveRegion, Phase, Tx};
 
 use super::auto_scroll::{can_auto_scroll, can_auto_scroll_axis, compute_auto_scroll_axis};
+use super::items::{SortableHandle, apply_slot_focus_ring_color, item_handle_key};
 use super::labels::{LabelsFn, SortableLabel, resolve as resolve_label};
 use super::layout::{KeyboardStep, SortableLayout, can_step_from, find_item_rect};
 use super::list::{SortableDragPresentation, group_key, item_key};
@@ -246,6 +247,17 @@ impl<S: 'static> DragHandlers<S> {
         tx: &mut Tx,
         focus_when_shown: bool,
     ) {
+        self.apply_effects_with_focus(s, effects, tx, focus_when_shown, None);
+    }
+
+    pub(crate) fn apply_effects_with_focus(
+        &self,
+        s: &mut S,
+        effects: Effects<SortableEffect>,
+        tx: &mut Tx,
+        focus_when_shown: bool,
+        focus_key_override: Option<(&str, &str)>,
+    ) {
         for effect in effects {
             match effect {
                 SortableEffect::Commit(mv) => self.emit_move(s, mv, tx),
@@ -264,7 +276,10 @@ impl<S: 'static> DragHandlers<S> {
                     tx.scroll_into_view(target_key);
                 }
                 SortableEffect::Focus(id) => {
-                    let key = item_key(&self.list_key, &id);
+                    let key = match focus_key_override {
+                        Some((item_id, focus_key)) if item_id == id => focus_key.to_owned(),
+                        _ => item_key(&self.list_key, &id),
+                    };
                     if focus_when_shown {
                         tx.focus_when_shown(key, true);
                     } else {
@@ -387,20 +402,6 @@ impl ItemRef {
     }
 }
 
-fn attach_blur_cancel<S: 'static>(slot: El, ctx: &Rc<DragHandlers<S>>, item: &Rc<ItemRef>) -> El {
-    let ctx = ctx.clone();
-    let item = item.clone();
-    slot.on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
-        if focused || ctx.access(s).keyboard_lifted_id() != Some(item.item_id.as_str()) {
-            return;
-        }
-        let effects = ctx
-            .measure
-            .with_snapshot(|layout| ctx.access(s).step_with_labels(SortableEvent::Cancel, layout, ctx.labels.as_ref()));
-        ctx.apply_effects(s, effects, tx, false);
-    })
-}
-
 /// Attaches a post-paint drawn-layout observer to the eager list container only while a pointer
 /// drag is active so wheel, trackpad, or programmatic scrolling under a stationary pointer
 /// resyncs `SortableState::target` and `Lift`/`Ghost` visuals with zero idle overhead.
@@ -420,12 +421,8 @@ pub(crate) fn wire_scroll_resync_handler<S: 'static>(list: El, handlers: DragHan
     })
 }
 
-/// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
-/// blur-cancel, and AccessKit custom-action handlers to one item slot.
-pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
-    let ItemBindCtx { group_id, index, item_id, item_label, drag_ids, keyboard_mode, is_kbd_lifted, .. } = bind;
-    let item = Rc::new(ItemRef { group_id, index, item_id, item_label, drag_ids });
-    let ctx = Rc::new(DragHandlers {
+fn build_drag_handlers<S: 'static>(bind: &ItemBindCtx<'_, S>) -> Rc<DragHandlers<S>> {
+    Rc::new(DragHandlers {
         list_key: bind.list_key.to_owned(),
         state: bind.access.clone(),
         on_move: bind.on_move.clone(),
@@ -437,84 +434,94 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
         measure: bind.measure.clone(),
         scroll_key: bind.scroll_key.clone(),
         presentation: bind.presentation,
-        keyboard_mode,
-    });
+        keyboard_mode: bind.keyboard_mode,
+    })
+}
 
-    if bind.held {
-        let ctx = ctx.clone();
-        slot = slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
-            let st = ctx.access(s);
-            let before = st.is_held();
-            st.observe_pointer([p.window_x, p.window_y]);
-            if before && !st.is_held() {
-                ctx.measure.reset_scroll_resync();
-                tx.animated();
-            } else {
-                tx.live_only();
+fn attach_blur_cancel<S: 'static>(target: El, ctx: &Rc<DragHandlers<S>>, item: &Rc<ItemRef>) -> El {
+    let ctx = ctx.clone();
+    let item = item.clone();
+    target.chain_on_focus_change(move |s: &mut S, focused, tx: &mut Tx| {
+        if focused || ctx.access(s).keyboard_lifted_id() != Some(item.item_id.as_str()) {
+            return;
+        }
+        let effects = ctx
+            .measure
+            .with_snapshot(|layout| ctx.access(s).step_with_labels(SortableEvent::Cancel, layout, ctx.labels.as_ref()));
+        ctx.apply_effects(s, effects, tx, false);
+    })
+}
+
+fn attach_drag_handler<S: 'static>(
+    target: El,
+    ctx: &Rc<DragHandlers<S>>,
+    item: &Rc<ItemRef>,
+    use_item_rect_grab: bool,
+) -> El {
+    let ctx = ctx.clone();
+    let item = item.clone();
+    target.claims_drag_axis(false).drag_threshold(SLOP).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
+        let turn = ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| {
+            let src = LayoutDragSource { layout, drop_onto_flags };
+            match d.phase {
+                Phase::Down => {
+                    ctx.measure.reset_scroll_resync();
+                    let rect = find_item_rect(layout, item.group_id.as_deref(), item.index, &item.item_id);
+                    let wp = d.window_point();
+                    let grab_offset = if use_item_rect_grab {
+                        match rect {
+                            Some(r) if r[2] > 0.0 && r[3] > 0.0 => [wp[0] - r[0], wp[1] - r[1]],
+                            _ => [d.start_x, d.start_y],
+                        }
+                    } else {
+                        [d.start_x, d.start_y]
+                    };
+                    let st = ctx.access(s);
+                    let was_held = st.is_held();
+                    st.begin_pointer_down(
+                        item.item_id.clone(),
+                        item.item_label.clone(),
+                        item.group_id.clone(),
+                        item.index,
+                        wp,
+                        grab_offset,
+                        rect,
+                        layout.scroll_offset,
+                    );
+                    if let Some(ids) = &item.drag_ids {
+                        st.set_pressed_drag_ids(ids);
+                    }
+                    DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
+                }
+                Phase::Move => ctx.step_drag_move(s, d.window_point(), tx, &src),
+                Phase::Up => {
+                    ctx.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
+                    let (effects, commit) = ctx.access(s).commit_pointer_up(d.cancelled(), layout);
+                    DragTurnOutcome::settled(effects, commit, true)
+                }
             }
         });
-    }
+        ctx.finish_drag_turn(s, tx, turn, false, false);
+    })
+}
 
-    if !bind.draggable {
-        if keyboard_mode != SortableKeyboardMode::Disabled {
-            slot = slot.focusable(true);
-            if is_kbd_lifted {
-                slot = attach_blur_cancel(slot, &ctx, &item);
-            }
-        }
-        return slot;
-    }
-
-    {
-        let ctx = ctx.clone();
-        let item = item.clone();
-        slot =
-            slot.claims_drag_axis(false).drag_threshold(SLOP).on_drag(move |s: &mut S, d: &mut Drag, tx: &mut Tx| {
-                let turn = ctx.measure.with_drag_snapshot(|layout, drop_onto_flags| {
-                    let src = LayoutDragSource { layout, drop_onto_flags };
-                    match d.phase {
-                        Phase::Down => {
-                            ctx.measure.reset_scroll_resync();
-                            let rect = find_item_rect(layout, item.group_id.as_deref(), item.index, &item.item_id);
-                            let st = ctx.access(s);
-                            let was_held = st.is_held();
-                            st.begin_pointer_down(
-                                item.item_id.clone(),
-                                item.item_label.clone(),
-                                item.group_id.clone(),
-                                item.index,
-                                d.window_point(),
-                                [d.start_x, d.start_y],
-                                rect,
-                                layout.scroll_offset,
-                            );
-                            if let Some(ids) = &item.drag_ids {
-                                st.set_pressed_drag_ids(ids);
-                            }
-                            DragTurnOutcome::settled(Effects::none(), PointerCommit::None, !was_held)
-                        }
-                        Phase::Move => ctx.step_drag_move(s, d.window_point(), tx, &src),
-                        Phase::Up => {
-                            ctx.refresh_before_up(s, d.cancelled(), d.window_point(), &src);
-                            let (effects, commit) = ctx.access(s).commit_pointer_up(d.cancelled(), layout);
-                            DragTurnOutcome::settled(effects, commit, true)
-                        }
-                    }
-                });
-                ctx.finish_drag_turn(s, tx, turn, false, false);
-            });
-    }
-
-    if keyboard_mode == SortableKeyboardMode::Disabled {
-        return slot;
-    }
-
-    slot = slot.focusable(true);
+fn attach_keyboard_and_a11y<S: 'static>(
+    mut target: El,
+    ctx: &Rc<DragHandlers<S>>,
+    item: &Rc<ItemRef>,
+    is_kbd_lifted: bool,
+    can_move_up: bool,
+    can_move_down: bool,
+    focus_key: Option<String>,
+) -> El {
+    target = target.focusable(true);
+    let focus_key: Option<Rc<str>> = focus_key.map(Rc::from);
 
     {
         let ctx = ctx.clone();
         let item = item.clone();
-        slot = slot.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+        let focus_key = focus_key.clone();
+        target = target.on_key(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
             let effects = ctx.measure.with_snapshot(|layout| {
                 let st = ctx.access(s);
                 let lifted_here = st.keyboard_lifted_id() == Some(item.item_id.as_str());
@@ -540,32 +547,142 @@ pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_,
                 event.map(|event| st.step_with_labels(event, layout, ctx.labels.as_ref()))
             });
             let Some(effects) = effects else { return false };
-            ctx.apply_effects(s, effects, tx, false);
+            let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
+            ctx.apply_effects_with_focus(s, effects, tx, false, override_pair);
             true
         });
     }
 
     if is_kbd_lifted {
-        slot = attach_blur_cancel(slot, &ctx, &item);
+        target = attach_blur_cancel(target, ctx, item);
     }
 
-    for (step, action, label_kind) in [
-        (KeyboardStep::Up, "move-up", SortableLabel::MoveUp),
-        (KeyboardStep::Down, "move-down", SortableLabel::MoveDown),
+    for (step, can_step, action, label_kind) in [
+        (KeyboardStep::Up, can_move_up, "move-up", SortableLabel::MoveUp),
+        (KeyboardStep::Down, can_move_down, "move-down", SortableLabel::MoveDown),
     ] {
-        if !can_step_from(bind.static_layout, item.group_id.as_deref(), item.index, step) {
+        if !can_step {
             continue;
         }
         let label = resolve_label(ctx.labels.as_ref(), label_kind);
         let ctx = ctx.clone();
         let item = item.clone();
-        slot = slot.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
+        let focus_key = focus_key.clone();
+        target = target.a11y_action(action, label, move |s: &mut S, tx: &mut Tx| {
             let effects = ctx.measure.with_snapshot(|layout| {
                 ctx.access(s).step_with_labels(item.direct_move(step), layout, ctx.labels.as_ref())
             });
-            ctx.apply_effects(s, effects, tx, false);
+            let override_pair = focus_key.as_deref().map(|fk| (item.item_id.as_str(), fk));
+            ctx.apply_effects_with_focus(s, effects, tx, false, override_pair);
         });
     }
 
-    slot
+    target
+}
+
+/// Attaches the lost-release pointer guard to an item slot while any pointer drag is held.
+pub(crate) fn wire_handle_slot_guard<S: 'static>(
+    slot: El,
+    access: &StateAccess<S>,
+    measure: &Rc<SortableMeasure>,
+) -> El {
+    let state = access.clone();
+    let measure = measure.clone();
+    slot.on_pointer_move_local(move |s: &mut S, p, tx: &mut Tx| {
+        let st = state(s);
+        let before = st.is_held();
+        st.observe_pointer([p.window_x, p.window_y]);
+        if before && !st.is_held() {
+            measure.reset_scroll_resync();
+            tx.animated();
+        } else {
+            tx.live_only();
+        }
+    })
+}
+
+/// Builds a [`SortableHandle`] binder for a [`SortableItem::with_handle`](super::SortableItem::with_handle)
+/// item, attaching pointer drag capture, keyboard reorder handlers, focus, focus ring, and
+/// AccessKit custom actions strictly onto the bound handle element.
+pub(crate) fn build_item_handle<S: 'static>(bind: ItemBindCtx<'_, S>, border_focus: Color) -> SortableHandle {
+    let ctx = build_drag_handlers(&bind);
+    let can_move_up = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up);
+    let can_move_down = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Down);
+    let draggable = bind.draggable;
+    let is_kbd_lifted = bind.is_kbd_lifted;
+    let keyboard_mode = bind.keyboard_mode;
+    let item = Rc::new(ItemRef {
+        group_id: bind.group_id,
+        index: bind.index,
+        item_id: bind.item_id,
+        item_label: bind.item_label,
+        drag_ids: bind.drag_ids,
+    });
+
+    SortableHandle::new(move |mut handle: El| {
+        let focus_key = match handle.key_ref() {
+            Some(existing) if !existing.is_empty() => existing.to_owned(),
+            _ => {
+                let default_key = item_handle_key(&ctx.list_key, &item.item_id);
+                handle = handle.key(default_key.clone());
+                default_key
+            }
+        };
+        if handle.label_ref().is_none() && !item.item_label.trim().is_empty() {
+            handle = handle.label(item.item_label.clone());
+        }
+        if !draggable {
+            if keyboard_mode != SortableKeyboardMode::Disabled && is_kbd_lifted {
+                handle = attach_blur_cancel(handle, &ctx, &item);
+            }
+            return handle;
+        }
+        handle = attach_drag_handler(handle, &ctx, &item, true);
+        if keyboard_mode == SortableKeyboardMode::Disabled {
+            return handle;
+        }
+        handle = apply_slot_focus_ring_color(handle, border_focus);
+        attach_keyboard_and_a11y(handle, &ctx, &item, is_kbd_lifted, can_move_up, can_move_down, Some(focus_key))
+    })
+}
+
+/// Attaches pointer-drag, lost-release guard, keyboard lift/move/drop, direct `Alt+Arrow`,
+/// blur-cancel, and AccessKit custom-action handlers to one item slot.
+pub(crate) fn wire_item_handlers<S: 'static>(mut slot: El, bind: ItemBindCtx<'_, S>) -> El {
+    let ctx = build_drag_handlers(&bind);
+    let can_move_up = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Up);
+    let can_move_down = can_step_from(bind.static_layout, bind.group_id.as_deref(), bind.index, KeyboardStep::Down);
+    let draggable = bind.draggable;
+    let held = bind.held;
+    let is_kbd_lifted = bind.is_kbd_lifted;
+    let keyboard_mode = bind.keyboard_mode;
+    let item = Rc::new(ItemRef {
+        group_id: bind.group_id,
+        index: bind.index,
+        item_id: bind.item_id,
+        item_label: bind.item_label,
+        drag_ids: bind.drag_ids,
+    });
+
+    if held {
+        slot = wire_handle_slot_guard(slot, &ctx.state, &ctx.measure);
+    }
+
+    if !draggable {
+        if keyboard_mode != SortableKeyboardMode::Disabled {
+            slot = slot.focusable(true);
+            if is_kbd_lifted {
+                slot = attach_blur_cancel(slot, &ctx, &item);
+            }
+        }
+        return slot;
+    }
+
+    slot = attach_drag_handler(slot, &ctx, &item, false);
+
+    if keyboard_mode == SortableKeyboardMode::Disabled {
+        return slot;
+    }
+
+    attach_keyboard_and_a11y(slot, &ctx, &item, is_kbd_lifted, can_move_up, can_move_down, None)
 }
