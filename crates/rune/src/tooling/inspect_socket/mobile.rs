@@ -19,6 +19,8 @@
 //! `.runecap` capture builder (`rewind::capture`), and off-UI-thread PNG/capture writer (`writer`).
 
 mod dispatch;
+#[cfg(test)]
+mod mobile_policy_tests;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
