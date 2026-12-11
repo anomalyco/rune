@@ -93,35 +93,19 @@ impl Shown {
     /// rather than [`Shown::Waiting`] so `copy_first` does not issue a second `BitBlt` in the same
     /// frame; the retry redraw then promotes `Nothing -> Waiting` and retries a full `Blit::All`.
     fn advance_render<'a>(
-        self,
-        size: (u32, u32),
-        owed: bool,
-        dpi_changed: bool,
-        backing_lost: bool,
-        rects: &'a [[u32; 4]],
-        present: impl FnOnce(Blit<'a>) -> bool,
+        self, size: (u32, u32), owed: bool, dpi_changed: bool, backing_lost: bool,
+        rects: &'a [[u32; 4]], present: impl FnOnce(Blit<'a>) -> bool,
     ) -> (Self, bool) {
         match self {
             Self::Copied(prev) => {
-                let reasons = FullBlitReasons {
-                    os_expose: owed,
-                    resized: prev != size,
-                    dpi_changed,
-                    backing_lost,
-                };
+                let reasons = FullBlitReasons { os_expose: owed, resized: prev != size, dpi_changed, backing_lost };
                 match decide_cpu_blit(reasons, !rects.is_empty()) {
                     BlitDecision::Skip => (Self::Copied(size), false),
-                    BlitDecision::DirtyRects => {
-                        if present(Blit::Rects(rects)) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
-                    }
-                    BlitDecision::Full => {
-                        if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
-                    }
+                    BlitDecision::DirtyRects => if present(Blit::Rects(rects)) { (Self::Copied(size), false) } else { (Self::Nothing, true) },
+                    BlitDecision::Full => if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) },
                 }
             }
-            Self::PendingFull(_) => {
-                if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) }
-            }
+            Self::PendingFull(_) => if present(Blit::All) { (Self::Copied(size), false) } else { (Self::Nothing, true) },
             Self::Waiting | Self::Nothing => (Self::Waiting, false),
         }
     }
@@ -200,10 +184,7 @@ fn ready<'a>(buffer: &'a mut Buffer, painter: &mut CpuPainter, size: (u32, u32))
         Buffer::Ready(dib) if dib.fits(size) => Buffer::Ready(dib),
         Buffer::Ready(dib) => grown(dib.size(), painter, &mut replaced),
         Buffer::Touching(prefault, at) if size.0 <= at.0 && size.1 <= at.1 => match prefault.take() {
-            Some(dib) => {
-                replaced = true;
-                Buffer::Ready(dib)
-            }
+            Some(dib) => { replaced = true; Buffer::Ready(dib) }
             None => grown(at, painter, &mut replaced),
         },
         Buffer::Touching(_, at) => grown(at, painter, &mut replaced),
@@ -234,18 +215,12 @@ fn copy_last(cpu: &mut Cpu, window: &Window, owed: bool) -> bool {
     let mut copied_hwnd = None;
     let (next, failed) = cpu.shown.advance_last(owed, |size| {
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
-        if dib.present(hwnd, size, Blit::All) {
-            copied_hwnd = Some(hwnd);
-            true
-        } else {
-            false
-        }
+        let ok = dib.present(hwnd, size, Blit::All);
+        if ok { copied_hwnd = Some(hwnd); }
+        ok
     });
     cpu.shown = next;
-    if let Some(hwnd) = copied_hwnd {
-        acknowledge_os_expose(hwnd);
-        cpu.backing_lost = false;
-    }
+    if let Some(hwnd) = copied_hwnd { acknowledge_os_expose(hwnd); cpu.backing_lost = false; }
     failed
 }
 
@@ -257,18 +232,13 @@ fn copy_first(cpu: &mut Cpu, window: &Window, size: (u32, u32)) -> FirstCopy {
     let mut copied_hwnd = None;
     let (next, outcome) = cpu.shown.advance_first(size, || {
         let Some(hwnd) = crate::platform::win32::hwnd(window) else { return false };
-        if dib.present(hwnd, size, Blit::All) {
-            copied_hwnd = Some(hwnd);
-            true
-        } else {
-            false
-        }
+        let ok = dib.present(hwnd, size, Blit::All);
+        if ok { copied_hwnd = Some(hwnd); }
+        ok
     });
     cpu.shown = next;
     if outcome == FirstCopy::Copied {
-        if let Some(hwnd) = copied_hwnd {
-            acknowledge_os_expose(hwnd);
-        }
+        if let Some(hwnd) = copied_hwnd { acknowledge_os_expose(hwnd); }
         cpu.shown_scale_bits = (window.scale_factor() as f32).to_bits();
         cpu.backing_lost = false;
         crate::marks::mark("frame.first.copied");
@@ -404,14 +374,8 @@ impl Host {
         let native = {
             let mode = SurfaceMode::Cpu {
                 cpu: Cpu {
-                    buffer,
-                    painter,
-                    shown: Shown::Nothing,
-                    shown_scale_bits: scale.to_bits(),
-                    backing_lost: false,
-                    show: Some(focus),
-                    last_frame: CpuLastFrame::None,
-                    needs_gpu_log: NeedsGpuLogGate::default(),
+                    buffer, painter, shown: Shown::Nothing, shown_scale_bits: scale.to_bits(), backing_lost: false,
+                    show: Some(focus), last_frame: CpuLastFrame::None, needs_gpu_log: NeedsGpuLogGate::default(),
                 },
                 job: GpuJob::Waiting { tries: 0, retry_at: None },
             };
@@ -571,9 +535,7 @@ impl CpuFrameBackend for Win32CpuFrame {
         fill_cpu_masks(&mut cpu.painter, rt);
         let Cpu { buffer, painter, backing_lost, .. } = &mut *cpu;
         let (dib, replaced) = ready(buffer, painter, (width, height));
-        if replaced || dib.is_none() {
-            *backing_lost = true;
-        }
+        if replaced || dib.is_none() { *backing_lost = true; }
         let Some(dib) = dib else {
             if exceeds_dib_limit((width, height)) {
                 cpu.last_frame = CpuLastFrame::Held;
@@ -719,17 +681,12 @@ impl CpuFrameBackend for Win32CpuFrame {
         if let Buffer::Ready(dib) = &cpu.buffer {
             let mut full_copied_hwnd = None;
             let (next, failed) = cpu.shown.advance_render(
-                (width, height),
-                state.owed,
-                cpu.shown_scale_bits != scale_bits,
-                cpu.backing_lost,
-                rects,
+                (width, height), state.owed, cpu.shown_scale_bits != scale_bits, cpu.backing_lost, rects,
                 |blit| {
                     let Some(hwnd) = crate::platform::win32::hwnd(&l.window) else { return false };
+                    let is_all = matches!(blit, Blit::All);
                     let copied = dib.present(hwnd, (width, height), blit);
-                    if copied && matches!(blit, Blit::All) {
-                        full_copied_hwnd = Some(hwnd);
-                    }
+                    if copied && is_all { full_copied_hwnd = Some(hwnd); }
                     copied
                 },
             );
@@ -737,13 +694,8 @@ impl CpuFrameBackend for Win32CpuFrame {
             if failed {
                 cpu.backing_lost = true;
             } else {
-                if let Some(hwnd) = full_copied_hwnd {
-                    acknowledge_os_expose(hwnd);
-                    cpu.backing_lost = false;
-                }
-                if matches!(cpu.shown, Shown::Copied(_)) {
-                    cpu.shown_scale_bits = scale_bits;
-                }
+                if let Some(hwnd) = full_copied_hwnd { acknowledge_os_expose(hwnd); cpu.backing_lost = false; }
+                if matches!(cpu.shown, Shown::Copied(_)) { cpu.shown_scale_bits = scale_bits; }
             }
             present_failed |= failed;
         }
