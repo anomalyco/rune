@@ -2,7 +2,7 @@
 
 use std::ptr;
 
-use jni_sys::{JNI_FALSE, jfieldID, jint, jmethodID, jsize, jvalue};
+use jni_sys::{JNI_FALSE, jbyte, jfieldID, jint, jmethodID, jsize, jvalue};
 
 use super::{Env, LocalClass, LocalRef, args_ptr};
 
@@ -281,5 +281,24 @@ impl<'a> Env<'a> {
         // per caller contract, and `GetObjectArrayElement` checks bounds (throwing on OOB, which
         // `adopt_checked` clears).
         unsafe { LocalRef::adopt_checked(self, get(self.as_ptr(), array.obj(), index)) }
+    }
+
+    /// Allocates a Java `byte[]` (`jbyteArray`) populated with `bytes`.
+    pub(in super::super) fn new_byte_array(self, bytes: &[u8]) -> Option<LocalRef<'a>> {
+        let len = jsize::try_from(bytes.len()).ok()?;
+        let make = self.table.NewByteArray?;
+        // SAFETY: `self` is attached with no pending exception, `len >= 0`, and `NewByteArray`
+        // returns null or a fresh `jbyteArray` local reference.
+        let arr = unsafe { LocalRef::adopt_checked(self, make(self.as_ptr(), len)) }?;
+        if !bytes.is_empty() {
+            let set = self.table.SetByteArrayRegion?;
+            // SAFETY: `arr` is a live `jbyteArray` of length `len`, and `bytes` is a live slice of
+            // `len` bytes (`u8` and `jbyte` share identical size and alignment).
+            unsafe { set(self.as_ptr(), arr.obj(), 0, len, bytes.as_ptr().cast::<jbyte>()) };
+            if self.clear_exception() {
+                return None;
+            }
+        }
+        Some(arr)
     }
 }

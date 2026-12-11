@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use super::{Click, DeliveredNotification, Notification, Permission, Urgency};
 
@@ -79,6 +80,12 @@ impl<'a> WebNotificationOptions<'a> {
             require_interaction: matches!(n.urgency, Urgency::TimeSensitive | Urgency::Critical),
         }
     }
+}
+
+/// Clamps `Notification::expires_after` into positive milliseconds capped at `i32::MAX` so JS
+/// `setTimeout` never wraps negative. Returns `None` when omitted or zero.
+pub(crate) fn expiry_timeout_ms(expires_after: Option<Duration>) -> Option<u32> {
+    crate::image::expiry_millis_u32(expires_after)
 }
 
 /// Builds the [`Click`] payload captured for a browser notification's `onclick` callback.

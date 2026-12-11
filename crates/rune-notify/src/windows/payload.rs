@@ -15,11 +15,28 @@ pub(crate) fn click_from_url(url: &str) -> Option<Click> {
     Some(Click { id: unpercent(id.trim_end_matches('/')), info: decode(query) })
 }
 
-/// The toast's XML: a generic toast with the title, body, urgency scenario, buttons/text boxes,
-/// and optional sound. Its launch arguments are the user info, or with an activation scheme the
-/// link a click opens.
+/// The toast's XML without per-notification image overrides.
+#[cfg(test)]
 pub(crate) fn xml(n: &Notification, scheme: Option<&str>) -> String {
-    windows_format::format_toast_xml(n, scheme, activator().is_some())
+    xml_with_images(n, scheme, None, None)
+}
+
+/// The toast's XML: a generic toast with the title, body, urgency scenario, optional avatar/hero
+/// images, buttons/text boxes, and optional sound. Its launch arguments are the user info, or with
+/// an activation scheme the link a click opens.
+pub(crate) fn xml_with_images(
+    n: &Notification,
+    scheme: Option<&str>,
+    avatar_uri: Option<&str>,
+    image_uri: Option<&str>,
+) -> String {
+    windows_format::format_toast_xml_with_images(
+        n,
+        scheme,
+        activator().is_some(),
+        avatar_uri,
+        image_uri,
+    )
 }
 
 pub(crate) fn decode(args: &str) -> Vec<(String, String)> {

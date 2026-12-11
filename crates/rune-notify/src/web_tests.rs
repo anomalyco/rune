@@ -294,3 +294,15 @@ fn web_tracker_lists_delivered_and_removes_by_group() {
     assert_eq!(tracker.len(), 1);
     assert_eq!(tracker.delivered()[0].id, "m-3");
 }
+
+#[test]
+fn web_expiry_timeout_ms_clamps_for_js_set_timeout() {
+    use std::time::Duration;
+    use crate::web_format::expiry_timeout_ms;
+
+    assert_eq!(expiry_timeout_ms(None), None);
+    assert_eq!(expiry_timeout_ms(Some(Duration::ZERO)), None);
+    assert_eq!(expiry_timeout_ms(Some(Duration::from_nanos(1))), Some(1));
+    assert_eq!(expiry_timeout_ms(Some(Duration::from_secs(12))), Some(12_000));
+    assert_eq!(expiry_timeout_ms(Some(Duration::MAX)), Some(i32::MAX as u32));
+}

@@ -225,6 +225,7 @@ unsafe fn add(n: &Notification) {
         if let Some(category) = category(&n.actions) {
             let _: () = msg_send![content_ptr, setCategoryIdentifier: ns(&category)];
         }
+        crate::apple_media::attach_images(content_ptr, n);
         let request: *mut AnyObject = msg_send![
             class!(UNNotificationRequest),
             requestWithIdentifier: ns(&n.id),
@@ -237,6 +238,7 @@ unsafe fn add(n: &Notification) {
             withCompletionHandler: ptr::null::<Block<dyn Fn(*mut AnyObject)>>()
         ];
     });
+    crate::apple_media::schedule_expiry(&n.id, n.expires_after, remove);
 }
 
 /// A registered `UNNotificationCategory`, retained for the process while in [`categories`].
@@ -324,6 +326,7 @@ pub(super) fn remove(ids: &[&str]) {
     if ids.is_empty() {
         return;
     }
+    crate::apple_media::cancel_expiry(ids);
     // SAFETY: gated on `bundled()` and wrapped in an autorelease pool; `items` holds `ids.len()`
     // live `NSString` pointers for `arrayWithObjects:count:`.
     objc2::rc::autoreleasepool(|_| unsafe {

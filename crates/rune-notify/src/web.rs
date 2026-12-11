@@ -10,7 +10,7 @@
 
 use std::cell::{Cell, RefCell};
 
-use js_sys::{Array, Function, Object, Promise, Reflect};
+use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -21,10 +21,13 @@ use super::{DeliveredNotification, Notification, Permission};
 struct WebNotificationHandle {
     instance: JsValue,
     detached: bool,
-    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` on `instance`.
+    object_urls: Vec<String>,
+    expiry_timer_id: Option<JsValue>,
+    // Held alive until `detach` clears `onclick`/`onclose`/`onerror` and `clearTimeout`.
     _on_click: Closure<dyn FnMut(JsValue)>,
     _on_close: Closure<dyn FnMut(JsValue)>,
     _on_error: Closure<dyn FnMut(JsValue)>,
+    _on_expire: Option<Closure<dyn FnMut()>>,
 }
 
 impl WebNotificationHandle {
@@ -33,6 +36,12 @@ impl WebNotificationHandle {
             return;
         }
         self.detached = true;
+        if let Some(timer_id) = self.expiry_timer_id.take() {
+            clear_timeout(&timer_id);
+        }
+        for url in self.object_urls.drain(..) {
+            revoke_blob_url(&url);
+        }
         Reflect::set(&self.instance, &JsValue::from_str("onclick"), &JsValue::NULL).ok();
         Reflect::set(&self.instance, &JsValue::from_str("onclose"), &JsValue::NULL).ok();
         Reflect::set(&self.instance, &JsValue::from_str("onerror"), &JsValue::NULL).ok();
@@ -141,13 +150,74 @@ fn permission_now() -> Permission {
     notification_ctor().map_or(Permission::Unavailable, |ctor| read_permission(&ctor))
 }
 
-fn build_options(opts: &WebNotificationOptions<'_>) -> Object {
+fn create_blob_url(img: &crate::NotificationImage) -> Option<String> {
+    let (fmt, bytes) = crate::image::resolve_in_memory_encoded(img)?;
+    let global = js_sys::global();
+    let blob_ctor = Reflect::get(&global, &JsValue::from_str("Blob"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let url_obj = Reflect::get(&global, &JsValue::from_str("URL")).ok()?;
+    let create_url = Reflect::get(&url_obj, &JsValue::from_str("createObjectURL"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let arr = Uint8Array::new_from_slice(&bytes);
+    let parts = Array::of1(arr.as_ref());
+    let blob_opts = Object::new();
+    Reflect::set(&blob_opts, &JsValue::from_str("type"), &JsValue::from_str(fmt.mime())).ok();
+    let blob_args = Array::of2(parts.as_ref(), blob_opts.as_ref());
+    let blob = Reflect::construct(&blob_ctor, &blob_args).ok()?;
+    create_url.call1(&url_obj, &blob).ok()?.as_string()
+}
+
+fn revoke_blob_url(url: &str) {
+    let global = js_sys::global();
+    if let Ok(url_obj) = Reflect::get(&global, &JsValue::from_str("URL"))
+        && let Ok(revoke) = Reflect::get(&url_obj, &JsValue::from_str("revokeObjectURL"))
+            .and_then(JsCast::dyn_into::<Function>)
+    {
+        revoke.call1(&url_obj, &JsValue::from_str(url)).ok();
+    }
+}
+
+fn schedule_timeout(cb: &Closure<dyn FnMut()>, ms: u32) -> Option<JsValue> {
+    let global = js_sys::global();
+    let set_timeout = Reflect::get(&global, &JsValue::from_str("setTimeout"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    set_timeout
+        .call2(&global, cb.as_ref(), &JsValue::from_f64(f64::from(ms)))
+        .ok()
+}
+
+fn clear_timeout(id: &JsValue) {
+    let global = js_sys::global();
+    if let Ok(clear_fn) = Reflect::get(&global, &JsValue::from_str("clearTimeout"))
+        .and_then(JsCast::dyn_into::<Function>)
+    {
+        clear_fn.call1(&global, id).ok();
+    }
+}
+
+fn build_options(
+    opts: &WebNotificationOptions<'_>,
+    icon_url: Option<&str>,
+    image_url: Option<&str>,
+) -> Object {
     let obj = Object::new();
     if let Some(body) = opts.body {
         Reflect::set(&obj, &JsValue::from_str("body"), &JsValue::from_str(body)).ok();
     }
     if let Some(tag) = opts.tag {
         Reflect::set(&obj, &JsValue::from_str("tag"), &JsValue::from_str(tag)).ok();
+    }
+    if let Some(icon) = icon_url {
+        Reflect::set(&obj, &JsValue::from_str("icon"), &JsValue::from_str(icon)).ok();
+    }
+    if let Some(image) = image_url {
+        Reflect::set(&obj, &JsValue::from_str("image"), &JsValue::from_str(image)).ok();
     }
     Reflect::set(
         &obj,
@@ -228,9 +298,21 @@ pub(super) fn post(n: &Notification) -> bool {
         return false;
     }
     let opts = WebNotificationOptions::from_notification(n);
-    let options_obj = build_options(&opts);
+    let icon_url = n.avatar.as_ref().and_then(create_blob_url);
+    let image_url = n.image.as_ref().and_then(create_blob_url);
+    let mut object_urls = Vec::new();
+    if let Some(ref url) = icon_url {
+        object_urls.push(url.clone());
+    }
+    if let Some(ref url) = image_url {
+        object_urls.push(url.clone());
+    }
+    let options_obj = build_options(&opts, icon_url.as_deref(), image_url.as_deref());
     let args = Array::of2(&JsValue::from_str(opts.title), &options_obj);
     let Ok(instance) = Reflect::construct(&ctor, &args) else {
+        for url in &object_urls {
+            revoke_blob_url(url);
+        }
         return false;
     };
 
@@ -257,12 +339,29 @@ pub(super) fn post(n: &Notification) -> bool {
     Reflect::set(&instance, &JsValue::from_str("onclose"), on_close.as_ref()).ok();
     Reflect::set(&instance, &JsValue::from_str("onerror"), on_error.as_ref()).ok();
 
+    let (expiry_timer_id, on_expire) =
+        if let Some(ms) = web_format::expiry_timeout_ms(n.expires_after) {
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                let _guard = CallbackGuard::enter();
+                retire_seq(seq, true);
+            });
+            match schedule_timeout(&cb, ms) {
+                Some(id) => (Some(id), Some(cb)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
     let handle = WebNotificationHandle {
         instance,
         detached: false,
+        object_urls,
+        expiry_timer_id,
         _on_click: on_click,
         _on_close: on_close,
         _on_error: on_error,
+        _on_expire: on_expire,
     };
 
     let tag = opts.tag.map(str::to_owned);

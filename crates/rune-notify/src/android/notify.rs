@@ -417,6 +417,8 @@ pub(super) fn post_with_env(env: Env<'_>, n: &Notification) -> bool {
         drop(unsafe { env.call_object_method(&builder, set_ci, &[jvalue { l: pi.obj() }]) });
     }
 
+    super::media::apply_images_and_timeout(env, &b_cls, &builder, n, api);
+
     let Some(build_m) = env.get_method_id(&b_cls, c"build", c"()Landroid/app/Notification;") else {
         return false;
     };

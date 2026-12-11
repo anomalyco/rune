@@ -27,6 +27,7 @@
 mod delivered;
 mod host;
 mod jni;
+mod media;
 mod notify;
 mod permissions;
 mod requests;
