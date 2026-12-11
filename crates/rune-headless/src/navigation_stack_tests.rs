@@ -260,3 +260,44 @@ fn page_offsets_and_key_decoding_handle_ltr_rtl_and_modifiers() {
     let esc = KeyEvent { key: Key::Escape, mods: Mods::default() };
     assert_eq!(decode_navigation_key(&esc), None);
 }
+
+#[test]
+fn focus_generation_tracks_active_page_changes_only() {
+    let mut nav = NavigationStackState::new(Route::Home);
+    assert_eq!(nav.focus_generation(), 0);
+
+    // No-op pops and settles do not advance focus_generation.
+    assert!(nav.pop().is_none());
+    assert!(nav.pop_to_root().is_empty());
+    assert!(!nav.settle());
+    assert_eq!(nav.focus_generation(), 0);
+
+    // Push advances focus_generation and emits FocusTop; poll/settle/reduced_motion do not.
+    let push_eff = collect(nav.push_at(Route::List, 1.0));
+    assert!(push_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
+    assert_eq!(nav.focus_generation(), 1);
+    assert!(nav.poll(10.0));
+    drop(nav.set_reduced_motion(false));
+    assert_eq!(nav.focus_generation(), 1);
+
+    // Cancelled edge swipe leaves focus_generation unchanged.
+    drop(nav.begin_swipe(400.0, 11.0));
+    drop(nav.update_swipe(40.0, 400.0, 11.2));
+    let cancel_eff = collect(nav.end_swipe(Some(0.0), false, 11.25));
+    assert!(!cancel_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
+    assert_eq!(nav.focus_generation(), 1);
+    assert!(nav.settle());
+    assert_eq!(nav.focus_generation(), 1);
+
+    // Replace advances focus_generation.
+    let rep_eff = collect(nav.replace_with_effects(Route::Settings));
+    assert!(rep_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
+    assert_eq!(nav.focus_generation(), 2);
+
+    // Committed swipe pop advances focus_generation and emits FocusTop.
+    drop(nav.begin_swipe(400.0, 12.0));
+    drop(nav.update_swipe(220.0, 400.0, 12.3));
+    let commit_eff = collect(nav.end_swipe(Some(0.0), false, 12.4));
+    assert!(commit_eff.iter().any(|e| matches!(e, NavigationEffect::FocusTop)));
+    assert_eq!(nav.focus_generation(), 3);
+}
