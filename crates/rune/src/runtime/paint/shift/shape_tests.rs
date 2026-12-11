@@ -626,29 +626,130 @@ fn retained_fallback_fails_closed_for_unboxed_rect_and_expanded_stroke_and_repac
         assert_eq!(rt.paint_keep_mismatches(), 0);
     }
 
-    // Verify fallback clip intersection repacks soft-edge fade offsets identically to `pack_fade`.
-    let inner_prev = [0.0, 100.0, 200.0, 300.0];
-    let inner_next = [0.0, 112.0, 200.0, 292.0];
-    let inner_w = [0.0, 24.0, 0.0, STOP_FADE_BIAS + 32.0];
-    let mut inner_inst = Instance {
-        rect: [0.0, 100.0, 50.0, 50.0],
+    // Tightening a closed faded edge without its exact unquantized origin (24 px fade at y=100,
+    // clip 101 -> 102, where repacking from the quantized byte yields 10 instead of 11) must fail
+    // closed and leave `inst.fade` unmodified so fallback retries via fresh paint.
+    let fade_origin = [0.0, 100.0, 200.0, 300.0];
+    let fade_prev = [0.0, 101.0, 200.0, 300.0];
+    let fade_next = [0.0, 102.0, 200.0, 300.0];
+    let fade_w = [0.0, 24.0, 0.0, 0.0];
+    let initial_fade = pack_fade(fade_w, fade_origin, fade_prev);
+    let exact_next_fade = pack_fade(fade_w, fade_origin, fade_next);
+    assert_eq!(exact_next_fade[2].to_le_bytes()[1], 11);
+    let mut closed_inst = Instance {
+        rect: [0.0, 101.0, 50.0, 50.0],
         radii: [0.0; 4],
         fill: [1.0; 4],
         border: [0.0; 4],
         params: [0.0, KIND_RECT, 0.0, 1.0],
         uv: [0.0; 4],
-        clip: inner_next,
-        fade: pack_fade(inner_w, inner_prev, inner_prev),
+        clip: fade_prev,
+        fade: initial_fade,
     };
-    crate::runtime::paint::retained::repack_fade_for_clip(&mut inner_inst, inner_prev, inner_next, [0.0; 4], NO_CLIP);
-    assert_eq!(inner_inst.fade, pack_fade(inner_w, inner_prev, inner_next));
+    assert!(
+        !crate::runtime::paint::retained::repack_fade_for_clip(
+            &mut closed_inst,
+            fade_prev,
+            fade_next,
+            [0.0; 4],
+            NO_CLIP,
+        ),
+        "tightening a closed faded edge without unquantized origin must fail closed"
+    );
+    assert_eq!(closed_inst.fade, initial_fade);
 
-    let outer_w = [16.0, -24.0, 0.0, 0.0];
+    // Tightening only an unfaded edge while the faded edge stays unchanged succeeds cleanly.
+    let side_tight = [10.0, 101.0, 200.0, 300.0];
+    assert!(crate::runtime::paint::retained::repack_fade_for_clip(
+        &mut closed_inst,
+        fade_prev,
+        side_tight,
+        [0.0; 4],
+        NO_CLIP,
+    ));
+    assert_eq!(closed_inst.fade, initial_fade);
+
+    // Open edges with exact unquantized `outer_fade` / `outer_fade_origin` repack bit-exact.
+    let mut open_24 = Instance {
+        clip: fade_next,
+        fade: pack_fade(fade_w, fade_origin, NO_CLIP),
+        ..closed_inst
+    };
+    assert!(crate::runtime::paint::retained::repack_fade_for_clip(
+        &mut open_24,
+        NO_CLIP,
+        fade_next,
+        fade_w,
+        fade_origin,
+    ));
+    assert_eq!(open_24.fade, exact_next_fade);
+    assert_eq!(open_24.fade[2].to_le_bytes()[1], 11);
+
+    let outer_w = [16.0, -24.0, 0.0, STOP_FADE_BIAS + 32.0];
     let outer_origin = [10.0, 20.0, 210.0, 220.0];
-    let outer_next = [14.0, 32.0, 210.0, 220.0];
-    let mut outer_inst = Instance { clip: outer_next, fade: pack_fade(outer_w, outer_origin, NO_CLIP), ..inner_inst };
-    crate::runtime::paint::retained::repack_fade_for_clip(&mut outer_inst, NO_CLIP, outer_next, outer_w, outer_origin);
+    let outer_next = [14.0, 32.0, 210.0, 212.0];
+    let mut outer_inst = Instance {
+        clip: outer_next,
+        fade: pack_fade(outer_w, outer_origin, NO_CLIP),
+        ..closed_inst
+    };
+    assert!(crate::runtime::paint::retained::repack_fade_for_clip(
+        &mut outer_inst,
+        NO_CLIP,
+        outer_next,
+        outer_w,
+        outer_origin,
+    ));
     assert_eq!(outer_inst.fade, pack_fade(outer_w, outer_origin, outer_next));
+
+    // End-to-end: outer clip tightening an inner 24 px fade (origin y=100, inner clip 101 -> outer
+    // clip 102) fails closed to fresh paint and emits exact fade offset byte 11 (matching plain).
+    fn fade_fallback_view(with_retained: &bool, _: &mut Cx<bool>) -> El {
+        let inner = el()
+            .absolute(0.0, -2.0)
+            .size(200.0, 200.0)
+            .clip_fade(0.0, 24.0, 0.0, 0.0)
+            .child(
+                el().absolute(0.0, 1.0)
+                    .size(200.0, 199.0)
+                    .clip_fade(0.0, 0.0, 0.0, 0.0)
+                    .child(el().size(50.0, 50.0).fill(Color::WHITE)),
+            );
+        let inner = if *with_retained {
+            inner.retained_layer(RetainedLayerSpec::new(RetainedLayerId(6413)))
+        } else {
+            inner
+        };
+        el().w_full().h_full().child(
+            el().absolute(0.0, 102.0)
+                .size(200.0, 200.0)
+                .clip_fade(0.0, 0.0, 0.0, 0.0)
+                .child(inner),
+        )
+    }
+    let mut retained_fade_rt = Runtime::new(true, fade_fallback_view, (240.0, 320.0), Env::new(true, 1.0));
+    let mut plain_fade_rt = Runtime::new(false, fade_fallback_view, (240.0, 320.0), Env::new(true, 1.0));
+    retained_fade_rt.frame(0.0);
+    plain_fade_rt.frame(0.0);
+    let fade_bridge = retained_fade_rt.paint.present.as_deref().expect("present bridge active");
+    assert!(
+        fade_bridge.fallback_fresh_ids.iter().any(|&(id, _)| id == RetainedLayerId(6413)),
+        "tightened closed fade edge must bail to fresh paint: {:?}",
+        fade_bridge.fallback_fresh_ids
+    );
+    let rect_inst = retained_fade_rt
+        .instances
+        .iter()
+        .find(|q| q.params[1] == KIND_RECT)
+        .expect("faded white rect");
+    assert_eq!(rect_inst.clip, fade_next);
+    assert_eq!(rect_inst.fade, exact_next_fade);
+    assert_eq!(rect_inst.fade[2].to_le_bytes()[1], 11);
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&retained_fade_rt.instances),
+        bytemuck::cast_slice::<Instance, u8>(&plain_fade_rt.instances),
+        "fresh-painted fade fallback must match plain non-retained paint bit-exact"
+    );
 }
 
 #[test]

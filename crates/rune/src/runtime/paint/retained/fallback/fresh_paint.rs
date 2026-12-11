@@ -4,7 +4,7 @@
 //! `RuntimeCore::build` instead of rounding and replaying a stale integer-snapped slice.
 
 use rune_motion::{NodeId, Vec2};
-use rune_paint::{Instance, STOP_FADE_BIAS, pack_clip_radii, unpack_clip_radii, unpack_fade};
+use rune_paint::{Instance, Kind, pack_clip_radii, pack_fade, unpack_clip_radii, unpack_fade};
 
 use crate::present::FallbackReason;
 use crate::runtime::RuntimeCore;
@@ -353,61 +353,98 @@ impl RuntimeCore {
 
 /// Repacks `inst.fade` when `intersect_instance_clip` tightens any clip edge from `prev_clip`
 /// to `next_clip`, keeping soft-edge fade offsets (`fade[2]`) and clamped rounded clip radii
-/// (`fade[3]`) consistent with `rune_paint::pack_fade` and `pack_clip_radii`.
+/// (`fade[3]`) bit-exact with `rune_paint::pack_fade` and `pack_clip_radii`.
+///
+/// Returns `false` (leaving `inst` unmodified so the caller fails closed to fresh paint) whenever
+/// a tightened active fade edge lacks an exact unquantized fade origin — never approximating a
+/// 7-bit offset byte from an already-quantized byte.
+#[must_use]
 pub(in crate::runtime::paint) fn repack_fade_for_clip(
     inst: &mut Instance,
     prev_clip: [f32; 4],
     next_clip: [f32; 4],
     outer_fade: [f32; 4],
     outer_fade_origin: [f32; 4],
-) {
+) -> bool {
     const OPEN_EDGE_PX: f32 = 1e6;
     if inst.fade == [0; 4] {
-        return;
+        return true;
     }
+    let mut next_fade_2 = inst.fade[2];
     if inst.fade[0] != 0 || inst.fade[1] != 0 {
-        let (widths, offsets) = unpack_fade(inst.fade);
+        let (widths, _) = unpack_fade(inst.fade);
         let mut bytes = inst.fade[2].to_le_bytes();
+        let exact_outer = pack_fade(outer_fade, outer_fade_origin, next_clip);
+        let exact_outer_bytes = exact_outer[2].to_le_bytes();
         for e in 0..4 {
             if next_clip[e].to_bits() == prev_clip[e].to_bits() {
                 continue;
             }
-            let w = widths[e].abs();
-            if w <= 0.0 {
+            if widths[e].abs() <= 0.0 {
                 continue;
             }
-            let is_stops = bytes[e] & 0x80;
-            let offset = if prev_clip[e].abs() >= OPEN_EDGE_PX {
-                if outer_fade[e] != 0.0 && outer_fade_origin[e].abs() < OPEN_EDGE_PX {
-                    let raw_w = if outer_fade[e] > STOP_FADE_BIAS {
-                        outer_fade[e] - STOP_FADE_BIAS
-                    } else {
-                        outer_fade[e]
-                    };
-                    let w_eff = if (raw_w.abs() - w).abs() <= 0.5 { raw_w.abs() } else { w };
-                    let dist = if e < 2 {
-                        next_clip[e] - outer_fade_origin[e]
-                    } else {
-                        outer_fade_origin[e] - next_clip[e]
-                    };
-                    if w_eff > 0.0 { (dist / w_eff).clamp(0.0, 1.0) } else { 0.0 }
-                } else {
-                    0.0
-                }
+            let inst_half = (inst.fade[e / 2] >> ((e % 2) * 16)) & 0xffff;
+            let outer_half = (exact_outer[e / 2] >> ((e % 2) * 16)) & 0xffff;
+            let same_stops = (bytes[e] & 0x80) == (exact_outer_bytes[e] & 0x80);
+            if prev_clip[e].abs() >= OPEN_EDGE_PX
+                && outer_fade[e] != 0.0
+                && outer_fade_origin[e].abs() < OPEN_EDGE_PX
+                && inst_half == outer_half
+                && same_stops
+            {
+                bytes[e] = exact_outer_bytes[e];
             } else {
-                let delta = if e < 2 {
-                    next_clip[e] - prev_clip[e]
-                } else {
-                    prev_clip[e] - next_clip[e]
-                };
-                ((offsets[e] * w + delta) / w).clamp(0.0, 1.0)
-            };
-            bytes[e] = (((offset * 127.0 + 0.5) as u32).min(127) as u8) | is_stops;
+                return false;
+            }
         }
-        inst.fade[2] = u32::from_le_bytes(bytes);
+        next_fade_2 = u32::from_le_bytes(bytes);
     }
+    inst.fade[2] = next_fade_2;
     if inst.fade[3] != 0 {
         let radii = unpack_clip_radii(inst.fade[3]);
         inst.fade[3] = pack_clip_radii(next_clip, radii);
     }
+    true
+}
+
+/// Returns `true` when any instance in `slice` has an active soft-edge fade whose clip edge would
+/// be tightened by `eff_clip_px` (after translating by `(dx_px, dy_px)` with optional `margin_px`
+/// for undecided `RigidGlide` shifts) without an exact unquantized fade origin.
+pub(super) fn slice_fade_needs_fresh_paint(
+    slice: &[Instance],
+    dx_px: f32,
+    dy_px: f32,
+    margin_px: f32,
+    eff_clip_px: [f32; 4],
+    outer_fade: [f32; 4],
+    outer_fade_origin: [f32; 4],
+) -> bool {
+    const OPEN_EDGE_PX: f32 = 1e6;
+    let probe_clip = [
+        eff_clip_px[0] + margin_px,
+        eff_clip_px[1] + margin_px,
+        eff_clip_px[2] - margin_px,
+        eff_clip_px[3] - margin_px,
+    ];
+    for inst in slice {
+        if matches!(inst.kind(), Some(Kind::LayerEnd))
+            || (inst.fade[0] == 0 && inst.fade[1] == 0)
+        {
+            continue;
+        }
+        let prev_clip = [
+            if inst.clip[0].abs() >= OPEN_EDGE_PX { inst.clip[0] } else { inst.clip[0] + dx_px },
+            if inst.clip[1].abs() >= OPEN_EDGE_PX { inst.clip[1] } else { inst.clip[1] + dy_px },
+            if inst.clip[2].abs() >= OPEN_EDGE_PX { inst.clip[2] } else { inst.clip[2] + dx_px },
+            if inst.clip[3].abs() >= OPEN_EDGE_PX { inst.clip[3] } else { inst.clip[3] + dy_px },
+        ];
+        let next_clip = crate::present::intersect_instance_clip(prev_clip, probe_clip);
+        if next_clip != prev_clip {
+            let mut probe = *inst;
+            if !repack_fade_for_clip(&mut probe, prev_clip, next_clip, outer_fade, outer_fade_origin) {
+                return true;
+            }
+        }
+    }
+    false
 }

@@ -293,7 +293,7 @@ impl RuntimeCore {
             args.r_exact[3] / s,
         );
         let vp_px = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
-        let outer_clip_px = [
+        let mut outer_clip_px = [
             args.clip_px[0].max(vp_px[0]),
             args.clip_px[1].max(vp_px[1]),
             args.clip_px[2].min(vp_px[2]),
@@ -347,16 +347,29 @@ impl RuntimeCore {
             && identity_box_pose;
 
         if !fixed_viewport_box {
-            *clip = NO_CLIP;
-            *pinh_clip = NO_CLIP;
-            if !*visible
-                && args.r_exact[2] >= cull_rect_px[0]
-                && args.r_exact[0] <= cull_rect_px[2]
-                && args.r_exact[3] >= cull_rect_px[1]
-                && args.r_exact[1] <= cull_rect_px[3]
-            {
-                *visible = true;
-                self.paint.seen.set(i, true);
+            if let Some(baked) = baked {
+                if spec.scroll.is_some() {
+                    let snap_edge = |v: f32| if baked.gliding { v } else { v.round() };
+                    outer_clip_px = [
+                        outer_clip_px[0].max(snap_edge(args.r_exact[0])),
+                        outer_clip_px[1].max(snap_edge(args.r_exact[1])),
+                        outer_clip_px[2].min(snap_edge(args.r_exact[2])),
+                        outer_clip_px[3].min(snap_edge(args.r_exact[3])),
+                    ];
+                }
+                *clip = outer_clip_px;
+            } else {
+                *clip = NO_CLIP;
+                *pinh_clip = NO_CLIP;
+                if !*visible
+                    && args.r_exact[2] >= cull_rect_px[0]
+                    && args.r_exact[0] <= cull_rect_px[2]
+                    && args.r_exact[3] >= cull_rect_px[1]
+                    && args.r_exact[1] <= cull_rect_px[3]
+                {
+                    *visible = true;
+                    self.paint.seen.set(i, true);
+                }
             }
             self.paint.keep.cycles.begin_retained_capture();
         }
