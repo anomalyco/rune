@@ -575,26 +575,35 @@ impl Host {
             }
         };
         #[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
-        let native = Native {
-            wayland_present: (self.wayland && self.frame_presented.wanted())
-                .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
-                .flatten(),
-            wayland_present_probed: self.frame_presented.wanted(),
-            wayland_transient,
-            #[cfg(x11)]
-            x11_drag_window: (!self.wayland)
-                .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
-                .flatten(),
-            #[cfg(x11)]
-            x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
-                pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
-                pending
-            })),
-            float_on_open: float_on_open::State::new(self.float_on_open),
-            own_frame,
-            #[cfg(target_os = "linux")]
-            a11y_start,
-            ..Default::default()
+        let native = {
+            let native_views = {
+                let nv = crate::native_view::linux::NativeViews::default();
+                let handle = self.native_handle.clone();
+                nv.set_wake(std::rc::Rc::new(move || handle.send(WakeEvent::App)));
+                nv
+            };
+            Native {
+                native_views,
+                wayland_present: (self.wayland && self.frame_presented.wanted())
+                    .then(|| crate::platform::wayland::presentation::SurfacePresentation::for_window(&window))
+                    .flatten(),
+                wayland_present_probed: self.frame_presented.wanted(),
+                wayland_transient,
+                #[cfg(x11)]
+                x11_drag_window: (!self.wayland)
+                    .then(|| crate::platform::x11::drag_source::WindowGuard::register(&window))
+                    .flatten(),
+                #[cfg(x11)]
+                x11_pending_show: std::cell::Cell::new(x11_pending_show.map(|mut pending| {
+                    pending.deadline = crate::time::now() + crate::window::surface::win::READY_FALLBACK;
+                    pending
+                })),
+                float_on_open: float_on_open::State::new(self.float_on_open),
+                own_frame,
+                #[cfg(target_os = "linux")]
+                a11y_start,
+                ..Default::default()
+            }
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android")))))]
         let native = Native::default();

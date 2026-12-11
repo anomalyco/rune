@@ -20,7 +20,7 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{MainThreadMarker, msg_send, sel};
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
-use winit::raw_window_handle::{HandleError, RawWindowHandle, UiKitWindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, UiKitDisplayHandle, UiKitWindowHandle, WindowHandle};
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
@@ -367,6 +367,11 @@ impl Backend {
         }
     }
 
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
+    }
+
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         if !self.is_backed() {
             return Err(HandleError::Unavailable);
@@ -380,6 +385,16 @@ impl Backend {
         // SAFETY: `self` owns a live retained `UIView` on UIKit's main thread; `WindowHandle`
         // borrows `&self`, and `alive` is cleared before teardown.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::UiKit(UiKitDisplayHandle::new());
+        // SAFETY: `UiKitDisplayHandle` carries no raw pointer and `is_backed()` verified main
+        // thread liveness; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     fn is_in_host(&self, host: &AnyObject) -> bool {

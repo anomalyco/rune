@@ -230,6 +230,16 @@ pub(in crate::window::host) fn submit_and_present_window(
         )
     )))]
     let _ = drawable;
+    #[cfg(all(
+        unix,
+        not(target_os = "macos"),
+        not(target_os = "ios"),
+        not(target_os = "android")
+    ))]
+    {
+        let (nv_draws, nv_scale) = crate::native_view::present_draws(host.app.rt());
+        l.native.native_views.sync(&l.window, nv_draws, nv_scale);
+    }
     #[cfg(target_os = "windows")]
     if let Some(hwnd) = crate::platform::win32::hwnd(&l.window) {
         let (nv_draws, _) = crate::native_view::present_draws(host.app.rt());

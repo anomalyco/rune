@@ -74,6 +74,7 @@ impl RuntimeCore {
             target_os = "ios",
             target_os = "windows",
             target_arch = "wasm32",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             test
         )),
         allow(dead_code)
@@ -93,6 +94,7 @@ impl RuntimeCore {
             target_os = "ios",
             target_os = "windows",
             target_arch = "wasm32",
+            all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")),
             test
         )),
         allow(dead_code)

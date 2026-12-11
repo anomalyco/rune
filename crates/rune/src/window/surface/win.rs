@@ -197,6 +197,15 @@ impl Drop for Win {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))]
+impl Drop for Win {
+    fn drop(&mut self) {
+        // Detach and tear down hosted X11 child windows or Wayland subsurfaces strictly before
+        // `window` (and its parent `wl_surface` or X11 host window) drops.
+        self.native.native_views.detach_all();
+    }
+}
+
 #[cfg(target_os = "windows")]
 impl Drop for Win {
     fn drop(&mut self) {

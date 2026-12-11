@@ -8,7 +8,7 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use wasm_bindgen::JsCast;
-use winit::raw_window_handle::{HandleError, RawWindowHandle, WebWindowHandle, WindowHandle};
+use winit::raw_window_handle::{DisplayHandle, HandleError, RawDisplayHandle, RawWindowHandle, WebDisplayHandle, WebWindowHandle, WindowHandle};
 
 use super::super::NativeViewId;
 
@@ -85,6 +85,11 @@ impl Backend {
         self.container_el.as_ref().is_some_and(|el| el.child_element_count() > 0)
     }
 
+    #[inline]
+    pub(crate) fn supports_tab_focus(&self) -> bool {
+        true
+    }
+
     pub(crate) fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
         if !self.is_backed() {
             return Err(HandleError::Unavailable);
@@ -93,6 +98,16 @@ impl Backend {
         // SAFETY: `self` owns the live `container_el` DOM element carrying
         // `data-raw-handle="<raw_handle_id>"` for at least the lifetime of `&self`.
         Ok(unsafe { WindowHandle::borrow_raw(raw) })
+    }
+
+    pub(crate) fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        if !self.is_backed() {
+            return Err(HandleError::Unavailable);
+        }
+        let raw = RawDisplayHandle::Web(WebDisplayHandle::new());
+        // SAFETY: `WebDisplayHandle` carries no raw pointer and `is_backed()` verified live DOM
+        // backing; `DisplayHandle` borrows `&self`.
+        Ok(unsafe { DisplayHandle::borrow_raw(raw) })
     }
 
     /// Returns a cloned handle to the inner host container `<div>`, if backed.

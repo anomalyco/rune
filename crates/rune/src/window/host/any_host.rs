@@ -638,6 +638,15 @@ impl Host {
             self.flush_deferred_open_urls(Some(event_loop));
             self.poll_wayland_backdrop();
             self.poll_wayland_activation(event_loop, crate::time::now());
+            if self.drain_native_view_focus() {
+                self.reset_frame_hold();
+                if let Some(w) = self.win.as_mut() {
+                    crate::window::Presented::invalidate(&mut w.presented);
+                    w.timer_frame.no_longer_quiet();
+                    w.loop_frame.touched();
+                    w.request_redraw();
+                }
+            }
         }
         self.drain_frame_presented();
         // Another window switched the font families (`Tx::set_font_families`) or mutated shared state.
