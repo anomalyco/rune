@@ -599,3 +599,167 @@ fn initial_focus_focus_return_hidden_bar_and_on_pop_override() {
     assert_eq!(rt.presented_focus_key(), Some("root-alt"));
     assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
 }
+
+#[test]
+fn double_pop_before_frame_restores_landed_page_return_and_falls_back_cleanly() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Route { Root, Mid, Top }
+
+    struct Multi {
+        nav: NavigationStackState<Route>,
+        mid_return: Option<&'static str>,
+        root_initial: Option<&'static str>,
+        disable_open_mid: bool,
+        show_root_init: bool,
+        hide_root_bar: bool,
+    }
+
+    fn multi_view(s: &Multi, cx: &mut Cx<Multi>) -> El {
+        let k = Kit::neutral(true);
+        NavigationStack::new("mp", &s.nav)
+            .with_cx(cx)
+            .reduced_motion(true)
+            .page(|route| match route {
+                Route::Root => {
+                    let mut body = col().key("root-body").child(
+                        Button::new("Open mid")
+                            .disabled(s.disable_open_mid)
+                            .on_press(|_: &mut Multi| {})
+                            .build(&k)
+                            .key("open-mid"),
+                    );
+                    if s.show_root_init {
+                        body = body.child(
+                            Button::new("Root primary")
+                                .on_press(|_: &mut Multi| {})
+                                .build(&k)
+                                .key("root-init"),
+                        );
+                    }
+                    let mut page = NavigationPage::new("root", "Root", body).hide_bar(s.hide_root_bar);
+                    if let Some(init) = s.root_initial {
+                        page = page.initial_focus(init);
+                    }
+                    page
+                }
+                Route::Mid => {
+                    let mut page = NavigationPage::new(
+                        "mid",
+                        "Middle",
+                        col().key("mid-body").child(
+                            Button::new("Open top")
+                                .on_press(|_: &mut Multi| {})
+                                .build(&k)
+                                .key("open-top"),
+                        ),
+                    );
+                    if let Some(ret) = s.mid_return {
+                        page = page.focus_return(ret);
+                    }
+                    page
+                }
+                Route::Top => NavigationPage::new(
+                    "top",
+                    "Top",
+                    col().key("top-body").child(
+                        Button::new("Top action")
+                            .on_press(|_: &mut Multi| {})
+                            .build(&k)
+                            .key("top-btn"),
+                    ),
+                )
+                .focus_return("open-top"),
+            })
+            .bind(|s: &mut Multi| &mut s.nav)
+            .build(&k)
+    }
+
+    let mut rt = Runtime::new(
+        Multi {
+            nav: NavigationStackState::new(Route::Root),
+            mid_return: Some("open-mid"),
+            root_initial: Some("root-init"),
+            disable_open_mid: false,
+            show_root_init: true,
+            hide_root_bar: false,
+        },
+        multi_view,
+        (360.0, 640.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // 1. Double pop_at before a frame picks the first popped page's return key ("open-mid" on Root),
+    //    NOT the top page's return key ("open-top" on the removed Mid page).
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Mid, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Top, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        drop(s.nav.pop_at(tx.clock()));
+        drop(s.nav.pop_at(tx.clock()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.nav.entries(), &[Route::Root]);
+    assert_eq!(rt.presented_focus_key(), Some("open-mid"));
+    let f1 = focused_info(&rt).expect("focus restored onto landed Root trigger");
+    assert!(!f1.inert && f1.path.contains("mp-page-root"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+
+    // 2. When Mid has no focus_return (while Top still targets "open-top"), double pop_at falls
+    //    back cleanly to Root's initial_focus ("root-init").
+    rt.state.mid_return = None;
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Mid, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Top, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        drop(s.nav.pop_at(tx.clock()));
+        drop(s.nav.pop_at(tx.clock()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("root-init"));
+    let f2 = focused_info(&rt).expect("focus fell back to Root initial_focus");
+    assert!(!f2.inert && f2.path.contains("mp-page-root"));
+
+    // 3. When both popped focus_return ("open-mid", disabled) and Root initial_focus ("root-init",
+    //    unmounted) are unavailable, double pop_at falls back to the active title heading and
+    //    preserves keyboard focus visibility across fallback steps.
+    rt.state.mid_return = Some("open-mid");
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Mid, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Top, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|_, tx| tx.focus("top-btn", true));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.disable_open_mid = true;
+        s.show_root_init = false;
+        drop(s.nav.pop_at(tx.clock()));
+        drop(s.nav.pop_at(tx.clock()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("mp-title"));
+    let f3 = focused_info(&rt).expect("focus fell back to active title heading");
+    assert!(!f3.inert && f3.path.contains("mp-page-root"));
+    assert!(f3.focus_visible, "keyboard focus ring preserved across fallback rounds");
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+
+    // 4. With the bar hidden on Root too, fallback lands on the active page container ("mp-page-root").
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Mid, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| drop(s.nav.push_at(Route::Top, tx.clock())));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s, tx| {
+        s.hide_root_bar = true;
+        drop(s.nav.pop_at(tx.clock()));
+        drop(s.nav.pop_at(tx.clock()));
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.presented_focus_key(), Some("mp-page-root"));
+    let f4 = focused_info(&rt).expect("focus fell back to active page container");
+    assert!(!f4.inert && f4.path.contains("mp-page-root"));
+    assert_eq!(latest_announcement(&rt).as_deref(), Some("Root"));
+}

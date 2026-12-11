@@ -49,6 +49,9 @@ fn sanitize_safe_area(i: [f32; 4]) -> [f32; 4] {
     [clamp_inset(i[0]), clamp_inset(i[1]), clamp_inset(i[2]), clamp_inset(i[3])]
 }
 
+#[derive(Clone, Copy)]
+struct FocusSync { generation: u64, step: usize, ring: bool }
+
 struct LiveSlide {
     top_offset: Live<[f32; 2]>,
     underlay_offset: Live<[f32; 2]>,
@@ -60,6 +63,7 @@ struct LiveSlide {
     pending_focus_ring: Cell<Option<bool>>,
     focus_returns: RefCell<Vec<Option<String>>>,
     pending_focus_return: RefCell<Option<(u64, String)>>,
+    focus_sync: Cell<Option<FocusSync>>,
     unmanaged_swipe: RefCell<Option<UnmanagedSwipe>>,
 }
 
@@ -80,7 +84,7 @@ impl LiveSlide {
             scrim_opacity: Live::new(0.0), width: Cell::new(0.0), drag_active: Cell::new(false),
             last_attempt: Cell::new(None), last_focus_gen: Cell::new(None),
             pending_focus_ring: Cell::new(None), focus_returns: RefCell::new(Vec::new()),
-            pending_focus_return: RefCell::new(None), unmanaged_swipe: RefCell::new(None),
+            pending_focus_return: RefCell::new(None), focus_sync: Cell::new(None), unmanaged_swipe: RefCell::new(None),
         }
     }
     fn snap_rest(&self) {
@@ -400,47 +404,60 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
     fn plan_focus_sync(&self, slot: &Rc<LiveSlide>, active_page: &NavigationPage) -> Option<El> {
         let focus_gen = self.state.focus_generation();
         let depth = self.state.depth();
+        let is_pop = self.state.last_direction() == Some(NavigationDirection::Pop);
         let popped_return = {
             let mut returns = slot.focus_returns.borrow_mut();
-            let drained = if returns.len() > depth { returns.drain(depth..).last().flatten() } else { None };
+            let drained = if returns.len() > depth { returns.drain(depth..).next().flatten() } else { None };
             if returns.len() < depth { returns.resize(depth, None); }
             returns[depth - 1] = active_page.focus_return.clone();
             let mut pending = slot.pending_focus_return.borrow_mut();
-            if let Some(key) = drained { *pending = Some((focus_gen, key)); }
-            pending.as_ref().and_then(|(g, k)| (*g == focus_gen).then(|| k.clone()))
+            if !is_pop || pending.as_ref().is_some_and(|(g, _)| *g != focus_gen) { *pending = None; }
+            if is_pop && let Some(key) = drained { *pending = Some((focus_gen, key)); }
+            pending.as_ref().map(|(_, k)| k.clone())
         };
         let needs_sync = match slot.last_focus_gen.get() {
             None => { slot.last_focus_gen.set(Some(focus_gen)); false }
             Some(last) => last != focus_gen,
         };
-        if !needs_sync { return None; }
+        if !needs_sync { slot.focus_sync.set(None); return None; }
 
         let active_title = nonblank(active_page.title.as_str());
         let active_scope = format!("{}-page-{}", self.key, active_page.key);
-        let default_target = if !active_page.hide_bar && active_title.is_some() {
-            [self.key.as_str(), "-title"].concat()
-        } else {
-            active_scope.clone()
-        };
-        let target = if self.state.last_direction() == Some(NavigationDirection::Pop) {
-            popped_return.or_else(|| active_page.initial_focus.clone()).unwrap_or(default_target)
-        } else {
-            active_page.initial_focus.clone().unwrap_or(default_target)
-        };
+        let mut candidates = Vec::with_capacity(4);
+        let mut push_unique = |key: String| { if !candidates.contains(&key) { candidates.push(key); } };
+        if is_pop && let Some(key) = popped_return { push_unique(key); }
+        if let Some(key) = active_page.initial_focus.clone() { push_unique(key); }
+        if !active_page.hide_bar && active_title.is_some() { push_unique([self.key.as_str(), "-title"].concat()); }
+        push_unique(active_scope.clone());
+
+        let sync = slot.focus_sync.get().filter(|s| s.generation == focus_gen);
+        let step = sync.map_or(0, |s| s.step);
+        if sync.is_none() { slot.focus_sync.set(None); }
+        let target = candidates.get(step).cloned();
+        let has_more = step + 1 < candidates.len();
         let due = self.state.due().map(|(_, due)| due);
         let sync_slot = Rc::clone(slot);
         Some(
-            el().key(format!("{}-focus-sync-{focus_gen}", self.key))
+            el().key(format!("{}-focus-sync-{focus_gen}-{step}", self.key))
                 .size(0.0, 0.0).pin(Some(0.0), None, None, Some(0.0))
                 .transition(Transition::none()).inert().a11y_hidden()
                 .on_mount_handler(TxHandler::any(move |tx: &mut Tx| {
                     if sync_slot.last_focus_gen.get() == Some(focus_gen) { tx.live_only(); return; }
-                    sync_slot.last_focus_gen.set(Some(focus_gen));
-                    let ring = sync_slot.pending_focus_ring.take().unwrap_or_else(|| tx.by_keys() || tx.focus_visible());
-                    *sync_slot.pending_focus_return.borrow_mut() = None;
-                    if !tx.focus_within(&active_scope) { tx.focus(target.clone(), ring); }
-                    if let Some(title) = &active_title { tx.announce(title.clone(), LiveRegion::Polite); }
-                    if let Some(due) = due { tx.wake_at(due); }
+                    if step == 0 {
+                        if let Some(title) = &active_title { tx.announce(title.clone(), LiveRegion::Polite); }
+                        if let Some(due) = due { tx.wake_at(due); }
+                    }
+                    let ring = sync_slot.focus_sync.get().filter(|s| s.generation == focus_gen).map(|s| s.ring)
+                        .unwrap_or_else(|| sync_slot.pending_focus_ring.take().unwrap_or_else(|| tx.by_keys() || tx.focus_visible()));
+                    let within = tx.focus_within(&active_scope);
+                    if !within && let Some(target) = &target { tx.focus(target.clone(), ring); }
+                    if within || !has_more || target.is_none() {
+                        sync_slot.last_focus_gen.set(Some(focus_gen));
+                        sync_slot.focus_sync.set(None);
+                        *sync_slot.pending_focus_return.borrow_mut() = None;
+                    } else {
+                        sync_slot.focus_sync.set(Some(FocusSync { generation: focus_gen, step: step + 1, ring }));
+                    }
                     tx.live_only();
                 })),
         )
@@ -635,7 +652,7 @@ impl<'a, Id: Clone + PartialEq + 'static> NavigationStack<'a, Id> {
             .key(format!("{prefix}-page-{}", page.key))
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .fill(page.background.unwrap_or(k.c.page));
-        if matches!(kind, LayerKind::Active) && (page.hide_bar || !has_title) {
+        if matches!(kind, LayerKind::Active) {
             layer = layer.focusable(true).tab_index(-1).keyboard_focus_only();
         }
 
