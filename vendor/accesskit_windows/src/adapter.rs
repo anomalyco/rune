@@ -4,7 +4,8 @@
 // the LICENSE-MIT file), at your option.
 
 use accesskit::{
-    ActionHandler, ActivationHandler, Live, Node, NodeId, Role, TreeId, TreeInfo, TreeUpdate,
+    ActionHandler, ActionRequest, ActivationHandler, Live, Node, NodeId, Role, TreeId, TreeInfo,
+    TreeUpdate,
 };
 use accesskit_consumer::{FilterResult, FullNodeId, NodeRef, Tree, TreeChangeHandler, TreeState};
 use hashbrown::{HashMap, HashSet};
@@ -21,7 +22,10 @@ use windows::{
 };
 
 use crate::{
-    context::{ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset, ScrollOffsetHandler},
+    context::{
+        ActionBatchHandler, ActionHandlerNoMut, ActionHandlerWrapper, Context, PartialScrollOffset,
+        ScrollOffsetHandler,
+    },
     filters::filter,
     long_text::long_text,
     node::{NodeWrapper, PlatformNode},
@@ -547,6 +551,7 @@ impl Debug for State {
 pub struct Adapter {
     state: State,
     scroll_offset_handler: Option<ScrollOffsetHandler>,
+    action_batch_handler: Option<ActionBatchHandler>,
 }
 
 impl Adapter {
@@ -590,6 +595,7 @@ impl Adapter {
         Self {
             state,
             scroll_offset_handler: None,
+            action_batch_handler: None,
         }
     }
 
@@ -602,6 +608,17 @@ impl Adapter {
         handler: impl Fn(PartialScrollOffset) + Send + Sync + 'static,
     ) -> Self {
         self.scroll_offset_handler = Some(ScrollOffsetHandler::new(handler));
+        self
+    }
+
+    /// Rune (vendor/accesskit_windows.patch): install a batch action handler for multi-action UIA
+    /// calls (such as two-axis `IScrollProvider::Scroll`) so all generated `ActionRequest`s are
+    /// enqueued atomically before waking the host thread, letting one frame drain both axes.
+    pub fn with_action_batch_handler(
+        mut self,
+        handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static,
+    ) -> Self {
+        self.action_batch_handler = Some(ActionBatchHandler::new(handler));
         self
     }
 
@@ -723,11 +740,12 @@ impl Adapter {
                 Some(initial_state) => {
                     let hwnd = *hwnd;
                     let tree = Tree::new(initial_state, *is_window_focused);
-                    let context = Context::new_with_scroll_offset_handler(
+                    let context = Context::new_with_handlers(
                         hwnd,
                         tree,
                         Arc::clone(action_handler),
                         self.scroll_offset_handler.clone(),
+                        self.action_batch_handler.clone(),
                         false,
                     );
                     let node_id = context.read_tree().state().root_id();
@@ -747,11 +765,12 @@ impl Adapter {
                         focus: PLACEHOLDER_ROOT_ID,
                     };
                     let placeholder_tree = Tree::new(placeholder_update, *is_window_focused);
-                    let context = Context::new_with_scroll_offset_handler(
+                    let context = Context::new_with_handlers(
                         hwnd,
                         placeholder_tree,
                         Arc::clone(action_handler),
                         self.scroll_offset_handler.clone(),
+                        self.action_batch_handler.clone(),
                         true,
                     );
                     let platform_node = context.get_or_create_placeholder_root();

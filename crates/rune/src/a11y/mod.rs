@@ -259,17 +259,12 @@ impl Announcement {
     }
 }
 
-/// An action queued by an adapter handler, either a standard AccessKit [`ActionRequest`] or a
-/// per-axis scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
+/// An action queued by an adapter handler: a standard AccessKit [`ActionRequest`] or a per-axis
+/// scroll-offset update (`None` leaves that axis untouched at its live runtime offset).
 enum InboxAction {
     Request(ActionRequest),
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
-    SetScrollOffset {
-        target_tree: accesskit::TreeId,
-        target_node: accesskit::NodeId,
-        x: Option<f64>,
-        y: Option<f64>,
-    },
+    SetScrollOffset { target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64> },
 }
 
 /// An action request queued by an adapter handler paired with its runtime staleness fence.
@@ -319,18 +314,9 @@ impl Inbox {
     }
 
     #[cfg_attr(not(any(all(feature = "accessibility", target_os = "windows"), test)), allow(dead_code))]
-    fn push_partial_scroll_offset(
-        &mut self,
-        target_tree: accesskit::TreeId,
-        target_node: accesskit::NodeId,
-        x: Option<f64>,
-        y: Option<f64>,
-    ) {
+    fn push_partial_scroll_offset(&mut self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
         let fence = SemanticActionFence::Generation(self.published_revision);
-        self.actions.push(QueuedAction {
-            action: InboxAction::SetScrollOffset { target_tree, target_node, x, y },
-            fence,
-        });
+        self.actions.push(QueuedAction { action: InboxAction::SetScrollOffset { target_tree, target_node, x, y }, fence });
     }
 
     fn take_pending(&mut self) -> PendingInbox {
@@ -439,28 +425,24 @@ impl AccessibilityLink {
         self.shared.push(|i| i.push_action(request));
     }
 
-    /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched at its live
-    /// runtime offset) tagged with the link's latest published [`SemanticRevision`] generation.
+    /// Queues a batch of AccessKit action requests under one lock with a single host wake.
     #[cfg(test)]
-    pub(crate) fn queue_partial_scroll_offset(
-        &self,
-        target_tree: accesskit::TreeId,
-        target_node: accesskit::NodeId,
-        x: Option<f64>,
-        y: Option<f64>,
-    ) {
+    pub(crate) fn queue_actions(&self, requests: impl IntoIterator<Item = ActionRequest>) {
+        self.shared.push(|i| { for req in requests { i.push_action(req); } });
+    }
+
+    /// Queues one per-axis scroll-offset update (`None` leaves that axis untouched) tagged with
+    /// the link's latest published [`SemanticRevision`] generation.
+    #[cfg(test)]
+    pub(crate) fn queue_partial_scroll_offset(&self, target_tree: accesskit::TreeId, target_node: accesskit::NodeId, x: Option<f64>, y: Option<f64>) {
         self.shared.push(|i| i.push_partial_scroll_offset(target_tree, target_node, x, y));
     }
 
-    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation
-    /// (simulates an in-flight adapter action captured at an earlier published revision).
+    /// Queues one AccessKit action request tagged with an explicit [`SemanticRevision`] generation.
     #[cfg(test)]
     pub(crate) fn queue_action_at_revision(&self, request: ActionRequest, revision: SemanticRevision) {
         self.shared.push(|i| {
-            i.actions.push(QueuedAction {
-                action: InboxAction::Request(request),
-                fence: SemanticActionFence::Generation(revision),
-            });
+            i.actions.push(QueuedAction { action: InboxAction::Request(request), fence: SemanticActionFence::Generation(revision) });
         });
     }
 

@@ -529,10 +529,19 @@ fn runtime_a11y_scroll_actions_and_set_scroll_offset_clamp_and_emit_deltas() {
 #[test]
 fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
     use accesskit::{ActionRequest, TreeId};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
 
     let mut rt = multi_viewport_runtime();
-    rt.a11y_activate("Scroll");
-    let initial = rt.a11y_update().expect("initial AccessKit tree");
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let mut link = crate::a11y::AccessibilityLink::with_wake(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+    link.activate();
+    let initial = link.service(&mut rt, "Scroll").expect("initial AccessKit tree");
     let board_id = initial
         .nodes
         .iter()
@@ -548,36 +557,39 @@ fn batched_two_axis_scroll_applies_both_axes_in_one_frame() {
     let item = || Some(ActionData::ScrollUnit(ScrollUnit::Item));
     let page = || Some(ActionData::ScrollUnit(ScrollUnit::Page));
 
-    assert!(rt.a11y_action(&req(
+    link.queue_action(req(
         Ak::SetScrollOffset,
         Some(ActionData::SetScrollOffset(Point { x: 200.0, y: 300.0 })),
-    )));
-    settle(&mut rt);
+    ));
+    assert!(link.receive_core(rt.core_mut(), "Scroll"));
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_offset_f64("board"), Some((200.0, 300.0)));
+    let _ = link.service(&mut rt, "Scroll");
 
-    // Windows UIA Scroll(SmallDecrement, LargeIncrement): Item X + Page Y drained in one frame.
-    assert!(rt.a11y_action(&req(Ak::ScrollLeft, item())));
-    assert!(rt.a11y_action(&req(Ak::ScrollDown, page())));
-    settle(&mut rt);
-    assert_eq!(rt.scroll_offset_f64("board"), Some((160.0, 444.0)));
-
-    // Page X (200 * 0.9 = 180) + Item Y (-40) drained in one frame.
-    assert!(rt.a11y_action(&req(Ak::ScrollRight, page())));
-    assert!(rt.a11y_action(&req(Ak::ScrollUp, item())));
-    settle(&mut rt);
-    assert_eq!(rt.scroll_offset_f64("board"), Some((340.0, 404.0)));
-
-    // Item X (-40) + Item Y (+40) drained in one frame.
-    assert!(rt.a11y_action(&req(Ak::ScrollLeft, item())));
-    assert!(rt.a11y_action(&req(Ak::ScrollDown, item())));
-    settle(&mut rt);
-    assert_eq!(rt.scroll_offset_f64("board"), Some((300.0, 444.0)));
-
-    // Page X (-180) + Page Y (-144) drained in one frame.
-    assert!(rt.a11y_action(&req(Ak::ScrollLeft, page())));
-    assert!(rt.a11y_action(&req(Ak::ScrollUp, page())));
-    settle(&mut rt);
-    assert_eq!(rt.scroll_offset_f64("board"), Some((120.0, 300.0)));
+    // Each two-axis UIA Scroll enqueues both axes under one inbox lock with a single host wake,
+    // and ONE single frame drains and updates BOTH axes immediately (not only after settle()).
+    for (horiz, vert, expected) in [
+        // Item X (-40) + Page Y (+144)
+        (req(Ak::ScrollLeft, item()), req(Ak::ScrollDown, page()), (160.0, 444.0)),
+        // Page X (200 * 0.9 = +180) + Item Y (-40)
+        (req(Ak::ScrollRight, page()), req(Ak::ScrollUp, item()), (340.0, 404.0)),
+        // Item X (-40) + Item Y (+40)
+        (req(Ak::ScrollLeft, item()), req(Ak::ScrollDown, item()), (300.0, 444.0)),
+        // Page X (-180) + Page Y (-144)
+        (req(Ak::ScrollLeft, page()), req(Ak::ScrollUp, page()), (120.0, 300.0)),
+    ] {
+        let before_wakes = wakes.load(Ordering::Relaxed);
+        link.queue_actions([horiz, vert]);
+        assert_eq!(
+            wakes.load(Ordering::Relaxed),
+            before_wakes + 1,
+            "two-axis scroll batch must wake the host once"
+        );
+        assert!(link.receive_core(rt.core_mut(), "Scroll"));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.scroll_offset_f64("board"), Some(expected));
+        let _ = link.service(&mut rt, "Scroll");
+    }
 }
 
 #[test]
@@ -615,16 +627,17 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
     assert_eq!(rt.scroll_offset_f64("board"), Some((50.0, 100.0)));
 
     // Simulate Windows UIA SetScrollPercent(50, -1) followed by SetScrollPercent(-1, 50)
-    // before the next frame renders: neither partial update may overwrite the sibling axis.
+    // before the next frame renders: neither partial update may overwrite the sibling axis,
+    // and one single frame updates both axes.
     link.queue_partial_scroll_offset(TreeId::ROOT, board_id, Some(250.0), None);
     link.queue_partial_scroll_offset(TreeId::ROOT, board_id, None, Some(320.0));
     assert!(link.receive_core(rt.core_mut(), "Scroll"));
-    settle(&mut rt);
-    let _ = link.service(&mut rt, "Scroll");
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_offset_f64("board"), Some((250.0, 320.0)));
+    let _ = link.service(&mut rt, "Scroll");
 
     // Combine an in-frame vertical page scroll with a horizontal-only SetScrollPercent(-1 on Y):
-    // both axes apply cleanly without clobbering the updated Y offset.
+    // both axes apply in one single frame without clobbering the updated Y offset.
     link.queue_action(ActionRequest {
         action: Ak::ScrollDown,
         target_tree: TreeId::ROOT,
@@ -633,9 +646,9 @@ fn back_to_back_partial_set_scroll_offset_preserves_untouched_axis() {
     });
     link.queue_partial_scroll_offset(TreeId::ROOT, board_id, Some(100.0), None);
     assert!(link.receive_core(rt.core_mut(), "Scroll"));
-    settle(&mut rt);
-    let _ = link.service(&mut rt, "Scroll");
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.scroll_offset_f64("board"), Some((100.0, 464.0)));
+    let _ = link.service(&mut rt, "Scroll");
 
     // Unsupported-axis, zero-range, non-scrollable, non-finite, and empty partial updates reject.
     for (target, x, y) in [
@@ -760,6 +773,8 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         "fn supports_horizontal_scroll_action(&self) -> bool",
         "fn supports_vertical_scroll_action(&self) -> bool",
         "let scale = view.max(span);",
+        "context.do_actions(requests);",
+        "two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler",
         "scroll_view_size_avoids_finite_overflow",
         "set_scroll_percent_partial_handler_leaves_noscroll_axis_untouched",
         "fn Scroll(&self, horizontal_amount: ScrollAmount, vertical_amount: ScrollAmount) -> Result<()>",
@@ -768,8 +783,18 @@ fn vendored_macos_and_windows_adapters_expose_scroll_actions_and_pattern_with_pa
         assert!(win_node.contains(needle), "vendor/accesskit_windows/src/node.rs missing `{needle}`");
         assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
     }
-    assert!(win_context.contains("pub struct PartialScrollOffset"));
-    assert!(win_patch.contains("pub struct PartialScrollOffset"));
-    assert!(win_adapter.contains("pub fn with_scroll_offset_handler("));
-    assert!(win_patch.contains("pub fn with_scroll_offset_handler("));
+    for needle in [
+        "pub struct PartialScrollOffset",
+        "pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>)",
+    ] {
+        assert!(win_context.contains(needle), "vendor/accesskit_windows/src/context.rs missing `{needle}`");
+        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+    }
+    for needle in [
+        "pub fn with_scroll_offset_handler(",
+        "pub fn with_action_batch_handler(",
+    ] {
+        assert!(win_adapter.contains(needle), "vendor/accesskit_windows/src/adapter.rs missing `{needle}`");
+        assert!(win_patch.contains(needle), "vendor/accesskit_windows.patch missing `{needle}`");
+    }
 }

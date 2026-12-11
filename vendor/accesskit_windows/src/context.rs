@@ -64,11 +64,31 @@ impl ScrollOffsetHandler {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct ActionBatchHandler(Arc<dyn Fn(Vec<ActionRequest>) + Send + Sync>);
+
+impl Debug for ActionBatchHandler {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ActionBatchHandler")
+    }
+}
+
+impl ActionBatchHandler {
+    pub(crate) fn new(handler: impl Fn(Vec<ActionRequest>) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(handler))
+    }
+
+    pub(crate) fn call(&self, requests: Vec<ActionRequest>) {
+        (self.0)(requests);
+    }
+}
+
 pub(crate) struct Context {
     pub(crate) hwnd: WindowHandle,
     pub(crate) tree: RwLock<Tree>,
     pub(crate) action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
     pub(crate) scroll_offset_handler: Option<ScrollOffsetHandler>,
+    pub(crate) action_batch_handler: Option<ActionBatchHandler>,
     pending_scroll_offsets: Mutex<HashMap<FullNodeId, (Option<f64>, Option<f64>)>>,
     pub(crate) is_placeholder: AtomicBool,
     disconnected: AtomicBool,
@@ -95,14 +115,15 @@ impl Context {
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         is_placeholder: bool,
     ) -> Arc<Self> {
-        Self::new_with_scroll_offset_handler(hwnd, tree, action_handler, None, is_placeholder)
+        Self::new_with_handlers(hwnd, tree, action_handler, None, None, is_placeholder)
     }
 
-    pub(crate) fn new_with_scroll_offset_handler(
+    pub(crate) fn new_with_handlers(
         hwnd: WindowHandle,
         tree: Tree,
         action_handler: Arc<dyn ActionHandlerNoMut + Send + Sync>,
         scroll_offset_handler: Option<ScrollOffsetHandler>,
+        action_batch_handler: Option<ActionBatchHandler>,
         is_placeholder: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -110,6 +131,7 @@ impl Context {
             tree: RwLock::new(tree),
             action_handler,
             scroll_offset_handler,
+            action_batch_handler,
             pending_scroll_offsets: Mutex::new(HashMap::new()),
             is_placeholder: AtomicBool::new(is_placeholder),
             disconnected: AtomicBool::new(false),
@@ -169,6 +191,18 @@ impl Context {
 
     pub(crate) fn do_action(&self, request: ActionRequest) {
         self.action_handler.do_action(request);
+    }
+
+    pub(crate) fn do_actions(&self, requests: Vec<ActionRequest>) {
+        match (&self.action_batch_handler, requests.len()) {
+            (_, 0) => {}
+            (Some(handler), 2..) => handler.call(requests),
+            _ => {
+                for request in requests {
+                    self.do_action(request);
+                }
+            }
+        }
     }
 
     pub(crate) fn get_or_create_platform_node(

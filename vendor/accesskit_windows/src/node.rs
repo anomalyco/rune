@@ -1117,9 +1117,7 @@ impl PlatformNode {
                 }
                 requests
             };
-            for request in requests {
-                context.do_action(request);
-            }
+            context.do_actions(requests);
             Ok(())
         }))
         .unwrap_or_else(|_| Err(element_not_available()))
@@ -2905,7 +2903,7 @@ mod scroll_tests {
     use super::*;
     use accesskit::{Node, Rect, TreeInfo, TreeUpdate};
     use crate::{
-        context::{ActionHandlerNoMut, ScrollOffsetHandler},
+        context::{ActionBatchHandler, ActionHandlerNoMut, ScrollOffsetHandler},
         window_handle::WindowHandle,
     };
     use std::sync::Mutex;
@@ -2953,16 +2951,47 @@ mod scroll_tests {
             focus: NodeId(0),
         };
         let tree = Tree::new(update, false);
-        let ctx = Context::new_with_scroll_offset_handler(
+        let ctx = Context::new_with_handlers(
             WindowHandle(HWND::default()),
             tree,
             Arc::new(RecordingActions(Arc::clone(&actions))),
             Some(ScrollOffsetHandler::new(move |offset| {
                 partials_cb.lock().unwrap().push(offset);
             })),
+            None,
             false,
         );
         (ctx, actions, partials)
+    }
+
+    fn make_context_with_batch(
+        nodes: Vec<(NodeId, Node)>,
+    ) -> (
+        Arc<Context>,
+        Arc<Mutex<Vec<ActionRequest>>>,
+        Arc<Mutex<Vec<Vec<ActionRequest>>>>,
+    ) {
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let batches = Arc::new(Mutex::new(Vec::new()));
+        let batches_cb = Arc::clone(&batches);
+        let update = TreeUpdate {
+            nodes,
+            tree: Some(TreeInfo::new(NodeId(0))),
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+        };
+        let tree = Tree::new(update, false);
+        let ctx = Context::new_with_handlers(
+            WindowHandle(HWND::default()),
+            tree,
+            Arc::new(RecordingActions(Arc::clone(&actions))),
+            None,
+            Some(ActionBatchHandler::new(move |requests| {
+                batches_cb.lock().unwrap().push(requests);
+            })),
+            false,
+        );
+        (ctx, actions, batches)
     }
 
     fn find_id(context: &Arc<Context>, key: &str) -> FullNodeId {
@@ -3342,12 +3371,74 @@ mod scroll_tests {
     }
 
     #[test]
+    fn two_axis_scroll_dispatches_single_atomic_batch_via_batch_handler() {
+        let mut root = Node::new(Role::Window);
+        root.set_children(vec![NodeId(1)]);
+
+        let mut board = Node::new(Role::ScrollView);
+        board.set_author_id("board");
+        board.set_bounds(Rect::new(0.0, 0.0, 200.0, 100.0));
+        board.set_scroll_x(50.0);
+        board.set_scroll_x_min(0.0);
+        board.set_scroll_x_max(200.0);
+        board.set_scroll_y(100.0);
+        board.set_scroll_y_min(0.0);
+        board.set_scroll_y_max(400.0);
+        board.add_action(Action::ScrollUp);
+        board.add_action(Action::ScrollDown);
+        board.add_action(Action::ScrollLeft);
+        board.add_action(Action::ScrollRight);
+
+        let (ctx, actions, batches) =
+            make_context_with_batch(vec![(NodeId(0), root), (NodeId(1), board)]);
+        let pat = scroll_pattern(&ctx, "board");
+
+        // Two-axis Scroll delivers both requests in one atomic batch (single host wake).
+        unsafe { pat.Scroll(ScrollAmount_SmallDecrement, ScrollAmount_LargeIncrement) }.unwrap();
+        // Single-axis Scroll delivers one direct ActionRequest; no-op Scroll delivers nothing.
+        unsafe { pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_SmallIncrement) }.unwrap();
+        unsafe { pat.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }.unwrap();
+
+        assert_eq!(
+            *batches.lock().unwrap(),
+            vec![vec![
+                ActionRequest {
+                    action: Action::ScrollLeft,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+                },
+                ActionRequest {
+                    action: Action::ScrollDown,
+                    target_tree: TreeId::ROOT,
+                    target_node: NodeId(1),
+                    data: Some(ActionData::ScrollUnit(ScrollUnit::Page)),
+                },
+            ]]
+        );
+        assert_eq!(
+            *actions.lock().unwrap(),
+            vec![ActionRequest {
+                action: Action::ScrollDown,
+                target_tree: TreeId::ROOT,
+                target_node: NodeId(1),
+                data: Some(ActionData::ScrollUnit(ScrollUnit::Item)),
+            }]
+        );
+    }
+
+    #[test]
     fn scroll_view_size_avoids_finite_overflow() {
         assert_eq!(scroll_view_size(Some(1e308), 0.0, 1e308), 50.0);
         assert!((scroll_view_size(Some(1e308), -1e308, 1e308) - (100.0 / 3.0)).abs() < 1e-12);
+        assert!((scroll_view_size(Some(f64::MAX), -f64::MAX, f64::MAX) - (100.0 / 3.0)).abs() < 1e-12);
         assert_eq!(scroll_view_size(Some(1e308), 0.0, 1.0), 100.0);
         assert_eq!(scroll_view_size(None, 0.0, 100.0), 0.0);
         assert_eq!(scroll_view_size(Some(0.0), 0.0, 100.0), 0.0);
+        assert_eq!(scroll_percent(0.0, -1e308, 1e308), 50.0);
+        assert_eq!(scroll_percent(0.0, -f64::MAX, f64::MAX), 50.0);
+        assert_eq!(offset_for_percent(50.0, -1e308, 1e308), 0.0);
+        assert_eq!(offset_for_percent(25.0, -1e308, 1e308), -5e307);
 
         let mut root = Node::new(Role::Window);
         root.set_children(vec![NodeId(1)]);
