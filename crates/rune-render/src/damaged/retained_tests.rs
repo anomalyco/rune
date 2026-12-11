@@ -599,6 +599,7 @@ fn low_fill_rate_uma_releases_1080p_behind_after_30_frames_while_standard_and_ap
             view_format: format,
             blit_bind: None,
             hazards: RetainedHazards::default(),
+            scroll_back: None,
         }
     };
 
