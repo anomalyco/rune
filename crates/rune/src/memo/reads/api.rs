@@ -35,6 +35,15 @@ pub(crate) fn read_edr_headroom(cell: &Rc<Cell<crate::EdrHeadroom>>, value: crat
     record(|| Read::EdrHeadroom(Rc::clone(cell), value));
 }
 
+/// Records a `Cx::shader_status` / `Cx::is_shader_ready` read for the memo building, if any.
+pub(crate) fn read_shader_status(
+    cell: &crate::runtime::ShaderStatusCell,
+    hash: u64,
+    status: crate::ShaderStatus,
+) {
+    record(|| Read::ShaderStatus(cell.clone(), hash, status));
+}
+
 /// Records a `Cx::caret` read for the memo building, if any.
 pub(crate) fn read_caret(key: &str, rect: Option<[f32; 4]>) {
     record(|| Read::Caret(key.to_owned(), rect));

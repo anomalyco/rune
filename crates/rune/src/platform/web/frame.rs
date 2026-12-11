@@ -210,6 +210,11 @@ impl FrameHost for WebFrameHost<'_> {
         };
         self.commits = commits;
         self.had_input = had_input;
+        if let Draw::Gpu(side) = &mut self.r.draw
+            && crate::frame::host_step::flush_element_shader_statuses(&mut side.renderer, &side.gpu, self.r.app.rt_mut())
+        {
+            self.frame_decision = web_math::present::WebFrameDecision::Full;
+        }
         let pose_stepped = if self.frame_decision == web_math::present::WebFrameDecision::PoseOnly {
             match self.r.try_step_retained_pose_only() {
                 Ok(plan) => Some(plan),

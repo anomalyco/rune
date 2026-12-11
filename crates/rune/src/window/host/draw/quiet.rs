@@ -250,7 +250,9 @@ impl WindowFrame<'_> {
         {
             self.state.frame_time = Some(at);
         }
-        if self.host.flush_edr_for_frame() {
+        let edr_changed = self.host.flush_edr_for_frame();
+        let shaders_changed = self.host.flush_element_shader_statuses();
+        if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let (animating, dt) = crate::runtime::RuntimeCore::with_passive_shape_mode_in(

@@ -17,7 +17,7 @@ mod dep_scratch;
 pub(crate) use api::{
     read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
     read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
-    read_unoccluded_viewport_size, read_visible_viewport, read_window_size,
+    read_shader_status, read_unoccluded_viewport_size, read_visible_viewport, read_window_size,
 };
 pub use api::{
     anchor_placement, layout, layout_in, layout_in_with, layout_size, layout_size_in, layout_with,
@@ -51,6 +51,9 @@ pub(super) enum Read {
     PopupOpen(Rc<Cell<bool>>, bool),
     /// A `Cx::edr_headroom` read: its live shared cell and the sanitized headroom it returned.
     EdrHeadroom(Rc<Cell<crate::EdrHeadroom>>, crate::EdrHeadroom),
+    /// A `Cx::shader_status` / `Cx::is_shader_ready` read: its live shared store, shader hash,
+    /// and the status it returned.
+    ShaderStatus(crate::runtime::ShaderStatusCell, u64, crate::ShaderStatus),
 }
 
 impl PartialEq for Read {
@@ -67,6 +70,7 @@ impl PartialEq for Read {
             (Read::KeyboardResizesViewport(a), Read::KeyboardResizesViewport(b)) => a == b,
             (Read::PopupOpen(a, x), Read::PopupOpen(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::EdrHeadroom(a, x), Read::EdrHeadroom(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShaderStatus(a, ha, sa), Read::ShaderStatus(b, hb, sb)) => a.ptr_eq(b) && ha == hb && sa == sb,
             _ => false,
         }
     }
@@ -95,6 +99,7 @@ impl Seen {
             Read::KeyboardResizesViewport(resizes) => self.viewport_metrics.keyboard_resizes == *resizes,
             Read::PopupOpen(flag, open) => flag.get() == *open,
             Read::EdrHeadroom(cell, value) => cell.get() == *value,
+            Read::ShaderStatus(cell, hash, status) => cell.get(*hash) == *status,
         }
     }
 }
@@ -124,6 +129,7 @@ pub(super) fn replay_cx(cx: &[Read], replayed: &mut Replayed) {
             | Read::KeyboardResizesViewport(_) => replayed.window_size = true,
             Read::PopupOpen(..) => {}
             Read::EdrHeadroom(..) => replayed.edr_headroom = true,
+            Read::ShaderStatus(_, hash, _) => crate::runtime::note_shader_read(&mut replayed.shader_statuses, *hash),
         }
     }
 }
@@ -172,6 +178,7 @@ pub(crate) struct Replayed {
     pub(crate) caret: bool,
     pub(crate) window_size: bool,
     pub(crate) edr_headroom: bool,
+    pub(crate) shader_statuses: Vec<u64>,
     pub(crate) retained_seen: bool,
     pub(crate) layout: crate::runtime::layout_read::LayoutReads,
 }
@@ -296,7 +303,8 @@ impl Reads {
                 | Read::UnoccludedViewportSize(_)
                 | Read::KeyboardResizesViewport(_)
                 | Read::PopupOpen(..)
-                | Read::EdrHeadroom(..) => {}
+                | Read::EdrHeadroom(..)
+                | Read::ShaderStatus(..) => {}
             }
         }
     }

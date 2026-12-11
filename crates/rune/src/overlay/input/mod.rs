@@ -182,7 +182,7 @@ impl OverlayCore {
     /// Drains any runtime [`Tx::prewarm_shader`] / [`Tx::prewarm_shaders`] requests, merges them
     /// into this overlay's retained prewarm list, and kicks off immediate off-thread compilation
     /// when a live GPU renderer is attached.
-    pub(in crate::overlay) fn apply_prewarm_shaders(&mut self, rt: &RuntimeCore) {
+    pub(in crate::overlay) fn apply_prewarm_shaders(&mut self, rt: &mut RuntimeCore) {
         let prewarm = rt.take_prewarm_shaders();
         if prewarm.is_empty() {
             return;
@@ -192,12 +192,14 @@ impl OverlayCore {
             prewarm.iter().cloned(),
         );
         if let (Some(gpu), Some(renderer)) = (self.gpu.as_ref(), self.renderer.as_mut()) {
+            renderer.set_frame_wake(rt.live_wake());
             if changed {
                 renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned());
             }
             for spec in &prewarm {
                 renderer.prewarm_shader(&gpu.device, spec);
             }
+            crate::frame::host_step::watch_element_shaders(renderer, gpu, rt);
         }
     }
 

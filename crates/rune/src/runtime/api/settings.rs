@@ -143,6 +143,14 @@ impl<S: 'static> Runtime<S> {
         /// [`EdrHeadroom::SDR`](crate::EdrHeadroom::SDR) (`1.0`) on SDR displays, unsupported
         /// platforms, and headless runs until set with [`Self::set_edr_headroom`].
         pub fn edr_headroom() -> crate::EdrHeadroom;
+        /// Current compilation readiness status of custom element shader `spec`, matching
+        /// [`Cx::shader_status`](crate::Cx::shader_status). Defaults to
+        /// [`ShaderStatus::Pending`](crate::ShaderStatus::Pending) for unseen specs and in
+        /// headless runs until updated via [`Self::set_shader_status`].
+        pub fn shader_status(spec: &crate::ShaderSpec) -> crate::ShaderStatus;
+        /// Shorthand for `self.shader_status(spec).is_ready()`, matching
+        /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready).
+        pub fn is_shader_ready(spec: &crate::ShaderSpec) -> bool;
         /// Window-scoped settled rendering tier backing this runtime, or `None` while probing /
         /// pending CPU-first handover or in an unclassified headless/web runtime, matching
         /// [`Cx::render_tier`](crate::Cx::render_tier).
@@ -513,6 +521,13 @@ impl<S: 'static> Runtime<S> {
         /// `reference` normalizes to `None`. Marks the view dirty only when changed and the last
         /// commit read [`Cx::edr_headroom`](crate::Cx::edr_headroom).
         pub fn set_edr_headroom(headroom: crate::EdrHeadroom);
+        /// Overrides the [`ShaderStatus`](crate::ShaderStatus) reported for `spec` by
+        /// [`Cx::shader_status`](crate::Cx::shader_status),
+        /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready), [`Self::shader_status`], and
+        /// [`Self::is_shader_ready`] (for headless tests or custom embedding hosts). Marks the
+        /// view dirty and notifies the live waker when the status changed for a spec queried by
+        /// the last committed view or a reused `memo` / `region`.
+        pub fn set_shader_status(spec: &crate::ShaderSpec, status: crate::ShaderStatus);
     }
 
     runtime_core_forwarders! { @mut

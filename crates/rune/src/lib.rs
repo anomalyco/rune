@@ -131,7 +131,7 @@ pub use el::{
     PointerHandler, PointerKind, PointerMetrics, PointerPress, PressActivation, RadialRadius,
     RevealUnit, RotateHandler, ScaleMode, ScreenScale, ScrollAnchor, ScrollBoolHandler, ScrollFade,
     ScrollGlide, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapHandler, ScrollSnapStop,
-    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec, ShaderUniforms,
+    ScrollSnapType, ScrollSpec, SelectionChangeHandler, SelectionStyle, ShaderPending, ShaderSpec, ShaderStatus, ShaderUniforms,
     Shadow, SharedSpans, Shell, Side, SmartMagnifyHandler, SpellcheckLanguagesHandler, StepHandler,
     SwipeEdge, TextGeometryLine, TextHelp, TextShadow, TextStr, TextStroke, TouchHandler, Tx,
     TxHandler, ValueHandler, VirtualItems, VisibleRowsHandler, WakeKey, WheelHandler, anchor_rect,

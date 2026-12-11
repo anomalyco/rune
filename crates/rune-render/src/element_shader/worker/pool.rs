@@ -215,6 +215,32 @@ impl<J: Send + 'static, P: Send + 'static> WorkerCore<J, P> {
         outcome
     }
 
+    /// Attaches `wake` to a matching queued or in-flight compile job for `key` so completion wakes
+    /// the caller even when the job was submitted as a quiet `Prewarm`.
+    ///
+    /// Returns `true` when `key` is already sitting in `completed` so the caller can drain it
+    /// immediately without missing a wake.
+    pub fn attach_wake(
+        &self,
+        key: ElementShaderPipelineKey,
+        wake: &Arc<rune_core::live::Wake>,
+    ) -> bool {
+        let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.completed.iter().any(|c| c.key == key) {
+            return true;
+        }
+        if let Some(active) = state.in_flight.as_mut()
+            && active.key == key
+        {
+            active.wake = Some(Arc::clone(wake));
+            return false;
+        }
+        if let Some(queued) = state.pending.iter_mut().find(|j| j.key == key) {
+            queued.wake = Some(Arc::clone(wake));
+        }
+        false
+    }
+
     pub fn drain_completed(&mut self) -> Vec<CompletedJob<P>> {
         let mut state = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.completed.is_empty() {

@@ -505,7 +505,9 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.host.app.rt_mut().settle_reveal();
         }
-        if self.host.flush_edr_for_frame() {
+        let edr_changed = self.host.flush_edr_for_frame();
+        let shaders_changed = self.host.flush_element_shader_statuses();
+        if edr_changed || shaders_changed {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled();

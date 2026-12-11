@@ -10,6 +10,7 @@ pub(in crate::window) fn clear_gpu_residency_fields(
     let wid = rt.residency_window_id();
     rt.set_gpu_residency(None);
     rt.set_gpu_resource_usage(None);
+    rt.clear_shader_statuses();
     handle.sync_gpu_snapshots(None, None);
     crate::render::residency::remove_window_residency(wid);
     if let Some(epoch) = lost_epoch {
@@ -63,6 +64,15 @@ pub(in crate::window) fn publish_frame_gpu_snapshots_if_enabled(
 }
 
 impl Host {
+    /// Polls settled element-shader compilations from this host's GPU renderer into the runtime
+    /// before stepping a frame. Returns `true` when any shader watched by the view changed status.
+    pub(in crate::window) fn flush_element_shader_statuses(&mut self) -> bool {
+        let Some((gpu, renderer)) = &mut self.gpu else {
+            return false;
+        };
+        crate::frame::host_step::flush_element_shader_statuses(renderer, gpu, self.app.rt_mut())
+    }
+
     /// Clears cached per-window GPU residency across `rt`, `native_handle`, and the global ledger,
     /// purging `lost_epoch` when the torn-down GPU device was lost.
     pub(in crate::window) fn clear_gpu_residency(&self, lost_epoch: Option<u64>) {
@@ -81,8 +91,10 @@ impl Host {
         if !prewarm.is_empty() {
             let changed = rune_render::element_shader::merge_prewarm_specs(&mut self.prewarm_shaders, prewarm.iter().cloned());
             if let Some((gpu, renderer)) = &mut self.gpu {
+                renderer.set_frame_wake(self.app.rt().live_wake());
                 if changed { renderer.set_prewarm_shaders(self.prewarm_shaders.iter().cloned()); }
                 for spec in &prewarm { renderer.prewarm_shader(&gpu.device, spec); }
+                crate::frame::host_step::watch_element_shaders(renderer, gpu, self.app.rt_mut());
             }
         }
         if !self.app.rt().has_pending_gpu_resource_reads() {

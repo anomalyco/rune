@@ -112,6 +112,7 @@ impl Measurement<'_> {
         let mut extra_caret_read = false;
         let mut extra_window_size_read = false;
         let mut extra_edr_read = false;
+        let mut extra_shader_reads = Vec::new();
         let mut extra_layout_reads = layout_read::LayoutReads::new();
         #[cfg(test)]
         let mut built_order = Vec::with_capacity(plans.len());
@@ -160,6 +161,9 @@ impl Measurement<'_> {
                     extra_caret_read |= child_cx.caret_read.get();
                     extra_window_size_read |= child_cx.window_size_read.get();
                     extra_edr_read |= child_cx.edr_headroom_read.get();
+                    for hash in child_cx.shader_status_reads.into_inner() {
+                        cx::shader_status::note_shader_read(&mut extra_shader_reads, hash);
+                    }
                     for read in child_cx.layout_reads.into_inner() {
                         layout_read::note_read_at(
                             &mut extra_layout_reads,
@@ -201,6 +205,9 @@ impl Measurement<'_> {
         self.caret_read |= extra_caret_read || replayed.caret;
         self.window_size_read |= extra_window_size_read || replayed.window_size;
         self.edr_headroom_read |= extra_edr_read || replayed.edr_headroom;
+        for hash in extra_shader_reads.into_iter().chain(replayed.shader_statuses) {
+            cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
+        }
         for read in extra_layout_reads.into_iter().chain(replayed.layout) {
             layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at);
         }
@@ -526,6 +533,7 @@ impl Measurement<'_> {
             wm_state_read: None,
             primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
+            shader_status_reads: Some(self.shader_status_reads),
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),

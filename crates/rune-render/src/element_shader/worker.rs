@@ -54,6 +54,7 @@ pub struct CompileWorker {
     pub core: WorkerCore<CompileJob, wgpu::RenderPipeline>,
     pub prewarm_specs: Vec<ShaderSpec>,
     pub prewarm_dispatched_format: Option<wgpu::TextureFormat>,
+    pub watched_hashes: Vec<u64>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub on_compile_start: Arc<Mutex<Option<CompileStartHook>>>,
 }
@@ -87,8 +88,31 @@ impl CompileWorker {
         pipeline_layout: &wgpu::PipelineLayout,
         spec: &ShaderSpec,
         device_cache: Option<WeakCache>,
+        wake: Option<&Arc<rune_core::live::Wake>>,
     ) -> EnqueueStatus {
-        self.enqueue_with(key, Priority::Prewarm, None, device, pipeline_layout, spec, device_cache)
+        let wake = wake.filter(|_| self.is_watched(key.content_hash)).cloned();
+        self.enqueue_with(key, Priority::Prewarm, wake, device, pipeline_layout, spec, device_cache)
+    }
+
+    pub fn set_watched_hashes(&mut self, hashes: &[u64]) {
+        if self.watched_hashes.as_slice() == hashes {
+            return;
+        }
+        self.watched_hashes.clear();
+        self.watched_hashes.extend_from_slice(hashes);
+    }
+
+    #[inline]
+    pub fn is_watched(&self, hash: u64) -> bool {
+        self.watched_hashes.contains(&hash)
+    }
+
+    pub fn attach_wake(
+        &self,
+        key: ElementShaderPipelineKey,
+        wake: &Arc<rune_core::live::Wake>,
+    ) -> bool {
+        self.core.attach_wake(key, wake)
     }
 
     #[allow(clippy::too_many_arguments)]

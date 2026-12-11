@@ -396,6 +396,11 @@ fn reblend(overlay: &mut OverlayFrame<'_>) -> bool { overlay.reblend_surface() }
 fn step_quiet(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     let now = crate::time::now();
     overlay.now = Some(now);
+    if let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_ref(), overlay.core.renderer.as_mut())
+        && crate::frame::host_step::flush_element_shader_statuses(renderer, gpu, overlay.app.rt_mut())
+    {
+        overlay.core.dirty = true;
+    }
     #[cfg(target_os = "macos")]
     if let Some(live) = overlay.core.surface.live() {
         overlay.app.rt_mut().paint.set_native_materials(live.materials.native());
@@ -530,6 +535,12 @@ fn step_runtime(overlay: &mut OverlayFrame<'_>) -> StepInfo {
     #[cfg(all(target_os = "windows", feature = "windows-system-material"))]
     if let Some(live) = overlay.core.surface.live() {
         overlay.app.rt_mut().paint.set_windows_acrylic_materials(live.materials.native());
+    }
+    if let (Some(gpu), Some(renderer)) = (overlay.core.gpu.as_ref(), overlay.core.renderer.as_mut())
+        && crate::frame::host_step::flush_element_shader_statuses(renderer, gpu, overlay.app.rt_mut())
+    {
+        overlay.only_loops = false;
+        overlay.core.dirty = true;
     }
     let stepped = frame::step_runtime_core(
         overlay.app,

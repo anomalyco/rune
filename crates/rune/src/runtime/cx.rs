@@ -5,6 +5,7 @@ pub(super) mod display_features;
 pub(super) mod edr_headroom;
 mod keymap;
 pub(super) mod provided;
+pub(crate) mod shader_status;
 pub(crate) mod viewport;
 mod window;
 
@@ -136,6 +137,8 @@ pub(crate) struct CxCore {
     pub(super) keymap: Rc<input::keymap::KeymapCxCell>,
     pub(super) edr_headroom: Rc<std::cell::Cell<crate::EdrHeadroom>>,
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
+    pub(super) shader_statuses: shader_status::ShaderStatusCell,
+    pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -218,6 +221,10 @@ impl CxCore {
             dst.set(dst.get() || src.get());
         }
         self.app_drag_read.set(self.app_drag_read.get() | other.app_drag_read.get());
+        let mut shader_reads = self.shader_status_reads.borrow_mut();
+        for hash in other.shader_status_reads.into_inner() {
+            shader_status::note_shader_read(&mut shader_reads, hash);
+        }
         let mut reads = self.layout_reads.borrow_mut();
         for read in other.layout_reads.into_inner() {
             layout_read::note_read_at(&mut reads, &read.key, read.same, read.at);

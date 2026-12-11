@@ -11,7 +11,7 @@ use crate::SurfaceFit;
 
 pub use rune_render::{
     MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES, MAX_SHADER_UNIFORM_FLOATS, ShaderPending,
-    ShaderSpec,
+    ShaderSpec, ShaderStatus,
 };
 
 #[derive(Clone)]

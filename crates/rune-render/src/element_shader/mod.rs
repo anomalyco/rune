@@ -6,7 +6,7 @@ pub mod worker;
 
 pub use abi::{
     ELEMENT_SHADER_PRELUDE_WGSL, MAX_SHADER_TEXTURES, MAX_SHADER_UNIFORM_BYTES,
-    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderTexUniform,
+    MAX_SHADER_UNIFORM_FLOATS, ShaderPending, ShaderSpec, ShaderStatus, ShaderTexUniform,
 };
 pub use abi::{ElementShaderDraw, ElementShaderTexture, LAYER_SHADER_PARAM, MAX_SHADER_PIPELINES};
 
@@ -59,6 +59,7 @@ pub use worker::CompileWorker;
 
 mod scratch;
 pub use scratch::Scratch;
+mod status;
 
 use abi::{build_base, build_pipeline};
 
@@ -364,15 +365,17 @@ impl Cache {
     }
 
     /// Queues `spec` for speculative low-priority background compilation without marking it as a
-    /// visible `Checking` entry.
+    /// visible `Checking` entry. Attaches `wake` only when `spec`'s content hash is watched by
+    /// the caller's view (`Cx::shader_status` / `Cx::is_shader_ready`).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn prewarm_pipeline(
         &mut self,
         device: &wgpu::Device,
         spec: &ShaderSpec,
         worker: &mut CompileWorker,
+        wake: Option<&std::sync::Arc<rune_core::live::Wake>>,
     ) {
-        let _ = self.poll_worker(worker);
+        self.poll_worker(worker);
         let hash = spec.content_hash();
         if self.entries.iter().any(|e| e.hash == hash) {
             return;
@@ -382,15 +385,20 @@ impl Cache {
             content_hash: hash,
             format: self.format,
         };
-        if device_cache
+        if let Some(pipeline) = device_cache
             .as_ref()
             .and_then(|c| c.get_element_shader_pipeline(key))
-            .is_some()
         {
+            self.stamp = self.stamp.wrapping_add(1);
+            self.upsert_local(hash, self.stamp, CompileState::Working(pipeline));
             return;
         }
         let weak_cache = device_cache.as_ref().map(super::pipelines::cache::CacheHandle::downgrade);
-        let _ = worker.enqueue_prewarm(key, device, &self.pipeline_layout, spec, weak_cache);
+        if worker.enqueue_prewarm(key, device, &self.pipeline_layout, spec, weak_cache, wake)
+            == worker::EnqueueStatus::Ready
+        {
+            self.poll_worker(worker);
+        }
     }
 
     /// Drains settled native background compilations into `Working` or `Broken` (reporting each
@@ -547,6 +555,7 @@ impl super::Renderer {
     /// Immediately schedules `spec` for low-priority off-thread compilation for this renderer's
     /// current layer format so it is ready in the shared per-device pipeline cache before first
     /// display. No-op when already cached, broken, in-flight, lost, or on `wasm32`.
+    #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
     pub fn prewarm_shader(&mut self, device: &wgpu::Device, spec: &ShaderSpec) {
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -558,10 +567,13 @@ impl super::Renderer {
                 .layers
                 .element_shaders
                 .get_or_insert_with(|| Cache::new(device, layer_fmt));
-            cache.prewarm_pipeline(device, spec, &mut self.element_shader_worker);
+            cache.prewarm_pipeline(
+                device,
+                spec,
+                &mut self.element_shader_worker,
+                self.frame_wake.as_ref(),
+            );
         }
-        #[cfg(target_arch = "wasm32")]
-        let _ = (device, spec);
     }
 
     /// Post-first-frame hook called by `warm_effects` (and overlay startup prewarming):
@@ -578,7 +590,12 @@ impl super::Renderer {
             .element_shaders
             .get_or_insert_with(|| Cache::new(device, layer_fmt));
         for spec in &batch {
-            cache.prewarm_pipeline(device, spec, &mut self.element_shader_worker);
+            cache.prewarm_pipeline(
+                device,
+                spec,
+                &mut self.element_shader_worker,
+                self.frame_wake.as_ref(),
+            );
         }
     }
 
