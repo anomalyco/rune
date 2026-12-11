@@ -208,7 +208,7 @@ impl RuntimeCore {
     /// Returns `true` when an unarmed wheel event on `viewport_id` should request lazy pose arming
     /// on the ensuing commit (including when a structurally eligible single vertical `virtual_rows`
     /// list is about to remount/refill around `new_offset`).
-    fn viewport_allows_lazy_pose_arm(
+    pub(super) fn viewport_allows_lazy_pose_arm(
         &self,
         viewport_id: NodeId,
         new_offset: Vec2,
@@ -277,7 +277,7 @@ impl RuntimeCore {
 
     /// Returns `true` when viewport `viewport_id` has no unsupported virtual list, stick-bottom,
     /// scroll-snap, or scroll-observer callbacks requiring a full UI pass.
-    fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
+    pub(super) fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool {
         let Some(&i) = self.tree.node_index.get(&viewport_id) else {
             return false;
         };
@@ -288,16 +288,46 @@ impl RuntimeCore {
     /// without swallowing commits, input, live updates, effects, native surfaces, or overlays.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub(crate) fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> {
+        self.can_pose_only_frame_inner(false)
+    }
+
+    /// Like [`Self::can_pose_only_frame`], also admitting a single armed touch-coasting fling
+    /// (`TouchScroll::Coasting` with `AnimSource::SCROLL` only) for hosts stepping coast via
+    /// [`Self::step_retained_pose_only_with_coast`].
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    pub(crate) fn can_pose_only_frame_with_touch_coast(&self) -> Result<(), PoseRejectReason> {
+        self.can_pose_only_frame_inner(true)
+    }
+
+    fn can_pose_only_frame_inner(&self, allow_touch_coast: bool) -> Result<(), PoseRejectReason> {
         let Some(bridge) = self.paint.present.as_deref() else {
             return Err(PoseRejectReason::NoArmedLayer);
         };
-        if !bridge.can_take_pose_only_frame() {
+        let touch_coasting = self.touch_coast_animating();
+        let bridge_ready = bridge.can_take_pose_only_frame();
+        let coast_pose = allow_touch_coast
+            && touch_coasting
+            && !bridge_ready
+            && bridge.has_base_stream()
+            && bridge.contents.len() == 1
+            && bridge
+                .armed_pose_layer()
+                .is_some_and(|armed| self.can_pose_only_touch_coast(armed));
+        if touch_coasting && !coast_pose {
+            return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
+        }
+        if !bridge_ready && !coast_pose {
             return Err(PoseRejectReason::NoArmedLayer);
         }
         if let Some(armed) = bridge.armed_pose_layer() {
             self.verify_armed_virtual_window_live(armed, None)?;
         }
-        if self.pointer.captured()
+        let capture_blocks = if self.touch_pan_active() {
+            self.pointer.has_non_pan_capture()
+        } else {
+            self.pointer.captured()
+        };
+        if capture_blocks
             || self.pointer.drags_open > 0
             || self.has_active_drag_out()
             || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
@@ -340,7 +370,7 @@ impl RuntimeCore {
         {
             return Err(PoseRejectReason::CompositorOrEffectPass);
         }
-        if self.animating && !bridge.is_animating() {
+        if self.animating && !bridge.is_animating() && !coast_pose {
             return Err(PoseRejectReason::UnrelatedDirtyOrCommit);
         }
         Ok(())

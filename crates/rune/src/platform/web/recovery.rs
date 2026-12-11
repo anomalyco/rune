@@ -71,13 +71,12 @@ impl Browser {
             }
             CpuFallbackOutcome::NoCpuCanvas => return CpuCanvasFallback::NoCpuCanvas,
             CpuFallbackOutcome::UpdatedReason => {
-                if let Some(cpu) = r.draw.cpu_mut() {
+                let upgrade = r.draw.cpu_mut().is_some_and(|cpu| {
                     cpu.set_boot_cap(false);
-                    if web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
-                        && let Some(w) = window
-                    {
-                        w.request_redraw();
-                    }
+                    web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
+                });
+                if upgrade && let Some(w) = window {
+                    r.request_redraw(w);
                 }
                 return CpuCanvasFallback::UpdatedReason;
             }
@@ -103,7 +102,7 @@ impl Browser {
         rt.set_renderer_kind(crate::RendererKind::Cpu);
         rt.reset_shader_statuses();
         if let Some(c) = &canvas { c.style().set_property("opacity", "0").ok(); }
-        if let Some(w) = window { w.request_redraw(); }
+        if let Some(w) = window { r.request_redraw(w); }
         CpuCanvasFallback::Switched
     }
 
@@ -357,7 +356,7 @@ impl Browser {
                             rt.set_renderer_kind(crate::RendererKind::Gpu);
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
-                            if let Some(window) = &self.window { window.request_redraw(); }
+                            if let Some(window) = &self.window { r.request_redraw(window); }
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
                             side.gpu.queue.submit([]);

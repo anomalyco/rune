@@ -308,7 +308,7 @@ impl Browser {
                             rt.invalidate();
                             crate::marks::mark("web.gpu.restored");
                             reset_loss = true;
-                            if let Some(window) = &self.window { window.request_redraw(); }
+                            if let Some(window) = &self.window { r.request_redraw(window); }
                         }
                         Some(WebDrawEffect::StartHandover { restored }) => {
                             // The browser compiles the renderer's pipelines in its GPU process, in order: a submit
@@ -341,8 +341,8 @@ impl Browser {
         if watch_webgl.1 {
             rune_core::diagnostic::reset_code(rune_core::diagnostic::DiagnosticCode::GpuDeviceLost);
         }
-        if watch_webgl.2 && let Some(window) = &self.window {
-            window.request_redraw();
+        if watch_webgl.2 {
+            self.request_primary_redraw();
         }
         if let Some((stage, why, window_key)) = fallback {
             rune_core::diagnostic::emit(
@@ -398,7 +398,7 @@ impl Browser {
             }
         };
         self.apply_handover_effects(handover_effects);
-        if gpu_redraw && let Some(window) = &self.window { window.request_redraw(); }
+        if gpu_redraw { self.request_primary_redraw(); }
     }
 
     /// The empty-queue barrier submitted after `Renderer::try_new` resolved.
@@ -473,9 +473,7 @@ impl Browser {
         use web_math::handover_machine::HandoverEffect;
         for effect in effects {
             match effect {
-                HandoverEffect::RequestRedraw => {
-                    if let Some(window) = &self.window { window.request_redraw(); }
-                }
+                HandoverEffect::RequestRedraw => self.request_primary_redraw(),
                 HandoverEffect::FailTimeout => self.fail_handover_timeout(),
                 HandoverEffect::SyncGpuRenderer
                 | HandoverEffect::PrecheckFeatures
@@ -515,8 +513,8 @@ impl Browser {
                 web_math::cpu_canvas::cpu_needs_dpr_upgrade_redraw(cpu.size(), r.size)
             })
         });
-        if upgrade_redraw && let Some(window) = &self.window {
-            window.request_redraw();
+        if upgrade_redraw {
+            self.request_primary_redraw();
         }
         self.cancel_webgpu_recovery();
         let _ = self.notify_gpu_fallback(

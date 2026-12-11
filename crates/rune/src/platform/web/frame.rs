@@ -221,7 +221,7 @@ impl FrameHost for WebFrameHost<'_> {
         self.frame_decision = self.r.evaluate_pose_gate(touch);
         let pose_only = self.frame_decision == web_math::present::WebFrameDecision::PoseOnly;
         let quiet_candidate = match &self.r.draw {
-            Draw::Gpu(side) if !pose_only && touch != web_math::present::WebFrameTouch::WheelOnly => {
+            Draw::Gpu(side) if !pose_only && !touch.is_scroll_only() => {
                 let rt = self.r.app.rt();
                 self.r.last_presented.is_some() && !side.renderer.checking_gpu() && !self.r.app.compositor_draws_own()
                     && !rt.has_busy_retained_layers() && !rt.has_pending_frame_captures()
@@ -313,7 +313,7 @@ impl FrameHost for WebFrameHost<'_> {
             self.frame_decision = web_math::present::WebFrameDecision::Full;
         }
         let pose_stepped = if self.frame_decision == web_math::present::WebFrameDecision::PoseOnly {
-            match self.r.try_step_retained_pose_only() {
+            match self.r.try_step_retained_pose_only(now) {
                 Ok(plan) => Some(plan),
                 Err(_) => { self.frame_decision = web_math::present::WebFrameDecision::Full; None }
             }
@@ -321,7 +321,7 @@ impl FrameHost for WebFrameHost<'_> {
         if let Some(plan) = pose_stepped {
             self.r.clock.hold(now); self.tick = false; self.pose_plan = Some(plan);
             self.encoded_present_frame_id = Some(plan.encoded_frame_id);
-            let animating = self.r.app.rt().retained_present_animating();
+            let animating = self.r.app.rt().retained_present_animating() || self.r.app.rt().touch_coast_animating();
             return StepInfo { runtime_animating: animating, animating, dt: 0.0, update_ms: 0.0, presents_at: None };
         }
         if let Draw::HandingOver(h) = &mut self.r.draw {
@@ -411,7 +411,7 @@ impl FrameHost for WebFrameHost<'_> {
                     self.r.clipboard.flush_core(self.r.app.rt_mut());
                 }
                 crate::haptics::flush_live(self.r.app.rt_mut(), false);
-                self.window.request_redraw();
+                self.r.request_redraw(self.window);
             }
         }
     }
@@ -434,7 +434,8 @@ impl FrameHost for WebFrameHost<'_> {
         }
         if !self.tick && self.pose_plan.is_none() { self.r.sync_input(false); }
         let rt = self.r.app.rt();
-        if !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
+        let skip_cursor = self.pose_plan.is_some() && (rt.pointer().is_none() || rt.is_touch_input());
+        if !skip_cursor && !self.r.in_canvas.manager.has_active_pointer() { self.r.cursor.apply(self.window, rt.cursor(), rt.pointer().is_some()); }
         #[cfg(not(feature = "web-video"))]
         if !rt.surfaces.is_empty() {
             self.fatal_error = Some("native video surfaces are unsupported on web".into());
@@ -651,7 +652,7 @@ impl FrameHost for WebFrameHost<'_> {
                     self.drawn = true;
                     self.pose_only_drawn = submitted.pose_only;
                     let rt = self.r.app.rt_mut();
-                    if rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
+                    if !side.subtree_readbacks.is_empty() && rt.resolve_subtree_captures(side.subtree_readbacks.poll(Some(&side.gpu.device), side.gpu.is_lost())) {
                         self.r.frame_touch.mark_full();
                     }
                     if rt.has_pending_subtree_captures() {
@@ -720,8 +721,7 @@ impl FrameHost for WebFrameHost<'_> {
         }
         // In the same commit as the frame: the canvas moves to where this frame drew it.
         self.r.sync_band(self.window);
-        self.r.sync_web_images();
-        self.r.sync_native_views();
+        if !self.pose_only_drawn { self.r.sync_web_images(); self.r.sync_native_views(); }
         // Only an ambient loop's step (a frame its wake asked for, no commit, nothing else moving).
         let ambient = {
             let rt = self.r.app.rt();
@@ -786,7 +786,7 @@ impl FrameHost for WebFrameHost<'_> {
             for id in rt.take_after_presented() { rt.answer_after_presented(id, crate::PresentedOutcome::Presented(None)); }
         }
         if wants_frame || self.r.app.rt().retained_present_animating() || self.r.in_canvas.wants_redraw() || self.r.app.rt().has_pending_frame_captures() || self.r.app.rt().has_pending_after_presented() || self.r.app.rt().has_pending_input() || self.retry_handover || self.handover_completed || !self.r.frame_touch.is_untouched() {
-            self.window.request_redraw();
+            self.r.request_redraw(self.window);
         }
         self.try_gpu_came = (self.r.presented || self.r.cpu_blocked_on_gpu) && !handing;
     }

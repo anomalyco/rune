@@ -180,6 +180,7 @@ impl IslandManager {
                 fonts,
                 pending_gpu,
                 pending: Some(pending),
+                occluded: false,
                 lost: Rc::default(),
                 _panic_target: panic_target,
             });
@@ -312,7 +313,8 @@ impl IslandManager {
             clipboard.connect(wake.clone());
             let mut frame_capture = crate::frame::capture::CaptureClient::default();
             frame_capture.connect(wake);
-            slot.shared.set_visible(true);
+            let doc_visible = web_sys::window().and_then(|w| w.document()).is_none_or(|d| !d.hidden());
+            slot.shared.set_visible(doc_visible);
             let physical = (size.width.clamp(1, max_dim), size.height.clamp(1, max_dim));
             let side = match gpu::gpu_side(
                 ready,
@@ -357,14 +359,15 @@ impl IslandManager {
                 if let Some(rc) = font_running.upgrade() && let Ok(mut guard) = rc.try_borrow_mut() && let Some(r) = &mut *guard {
                     r.frame_touch.mark_full();
                     r.app.rt_mut().invalidate();
+                    r.note_redraw_requested();
                 }
                 font_window.request_redraw();
             });
             let _location_watch = super::super::location::LocationWatch::start(Rc::downgrade(&slot.running), slot.window.clone());
-            *slot.running.borrow_mut() = Some(Running {
-                draw: Draw::Gpu(side), app, shared: slot.shared.clone(),
+            let mut run = Running {
+                draw: Draw::Gpu(side), app, shared: slot.shared.clone(), proxy: proxy.clone(),
                 clock: crate::frame::clock::FrameClock::new(now),
-                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: true, document: false,
+                suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::initial_web_raf_state(slot.occluded, !doc_visible), embedded: true, document: false,
                 presented: false, cpu_blocked_on_gpu: false, last_presented: None,
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
@@ -374,7 +377,9 @@ impl IslandManager {
                 _dev_state,
                 _font_watch, _location_watch, _menus: menus, shortcuts, input,
                 web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas: Default::default(), prewarm_shaders,
-            });
+            };
+            run.note_redraw_requested();
+            *slot.running.borrow_mut() = Some(run);
             slot.window.request_redraw();
         }
         for id in failed_ids {
