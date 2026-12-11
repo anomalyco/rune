@@ -70,6 +70,7 @@ pub(super) struct ViewInner {
     haptics: HapticEngine,
     pub(super) native_views: crate::native_view::ios::NativeViews,
     observers: Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>,
+    network_monitor: Option<crate::platform::network::apple::AppleNetworkWatch>,
     scroll_top: top::ScrollToTopSentinel,
     active_picker: Option<ActiveModalPicker>,
     security_scopes: SecurityScopeTracker<SecurityScopedGuard>,
@@ -350,6 +351,19 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
     app.connect_waker(waker.clone());
     // SAFETY: main-thread UIKit setup on the freshly created `RuneView`.
     let mut observers = unsafe { lifecycle::register_observers(Arc::clone(&slot)) };
+    let net_slot = Arc::clone(&slot);
+    let network_monitor = crate::platform::network::apple::AppleNetworkWatch::new(Arc::new(move |status| {
+        if !net_slot.is_alive() {
+            return;
+        }
+        let slot = Arc::clone(&net_slot);
+        main_queue::on_main(move || {
+            if let Some(view) = slot.upgrade() {
+                // SAFETY: running on main queue with a strongly retained live `RuneView`.
+                unsafe { step_view_retained(&view, Event::NetworkStatusChanged(status)) };
+            }
+        });
+    }));
     // SAFETY: main-thread UIKit setup; returned observer tokens are removed on teardown.
     observers.extend(unsafe { keyboard::register_observers(Arc::clone(&slot)) });
     #[cfg(feature = "accessibility")]
@@ -389,6 +403,7 @@ pub(super) fn create_rune_view(mut app: Box<dyn IosApp>, frame: CGRect) -> Retai
             haptics: HapticEngine::default(),
             native_views,
             observers,
+            network_monitor,
             scroll_top,
             active_picker: None,
             security_scopes: SecurityScopeTracker::default(),

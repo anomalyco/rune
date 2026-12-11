@@ -156,6 +156,11 @@ impl<S: 'static> Runtime<S> {
         /// Shorthand for `self.shader_status(spec).is_ready()`, matching
         /// [`Cx::is_shader_ready`](crate::Cx::is_shader_ready).
         pub fn is_shader_ready(spec: &crate::ShaderSpec) -> bool;
+        /// Current host network reachability snapshot, matching
+        /// [`Cx::network_status`](crate::Cx::network_status). Defaults to
+        /// [`NetworkStatus::UNKNOWN`](crate::NetworkStatus::UNKNOWN) until a platform monitor
+        /// reports or headless tests call [`Self::set_network_status`].
+        pub fn network_status() -> crate::NetworkStatus;
         /// Window-scoped settled rendering tier backing this runtime, or `None` while probing /
         /// pending CPU-first handover or in an unclassified headless/web runtime, matching
         /// [`Cx::render_tier`](crate::Cx::render_tier).
@@ -569,6 +574,18 @@ impl<S: 'static> Runtime<S> {
         /// font) slices, returning the registered family names in registration order.
         pub fn add_static_font(bytes: &'static [u8]) -> Vec<String>;
         pub(crate) fn follow_font_families() -> bool;
+    }
+
+    /// Sets the host [`NetworkStatus`](crate::NetworkStatus) for
+    /// [`Cx::network_status`](crate::Cx::network_status) and [`Self::network_status`], marking
+    /// views/memos dirty when read and firing
+    /// [`App::on_network_change`](crate::App::on_network_change) strictly on real sanitized
+    /// transitions. Returns whether the stored status changed.
+    #[inline(always)]
+    pub fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        let changed = self.with_scoped_driver(|core, app| core.set_network_status(app, status));
+        self.drain_headless_shared_windows();
+        changed
     }
 
     /// Sets [`App::on_popup_menu`](crate::App::on_popup_menu) on this runtime, for hosts that build

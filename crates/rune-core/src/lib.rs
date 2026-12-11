@@ -23,6 +23,7 @@ pub mod machine;
 #[doc(hidden)]
 pub mod main_queue;
 pub mod marks;
+pub mod network;
 pub mod prefs;
 pub mod selector;
 pub mod shape;
@@ -54,6 +55,7 @@ pub use growth::StreamEdge;
 pub use growth::edge;
 pub use latest::Latest;
 pub use live::{Live, LiveRev, LiveShape, LiveText, Tween};
+pub use network::{NetworkKind, NetworkStatus};
 pub use selector::Selector;
 pub use selector::SelectorInvalidator;
 pub use shape::Area;

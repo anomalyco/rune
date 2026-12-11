@@ -97,8 +97,8 @@ pub(crate) use built::Shared;
 pub(crate) use built::{Built, BuiltRc, RetainedSiblingPlan, el_flatten_reusable, el_has_pixels, has_focused_input};
 pub(crate) use reads::{
     Reads, Replayed, read_anchor_placement, read_caret, read_edr_headroom, read_field_selection,
-    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_popup_open, read_selection,
-    read_shader_status,
+    read_keyboard_resizes_viewport, read_layout, read_layout_with, read_network_status,
+    read_popup_open, read_selection, read_shader_status,
     read_unoccluded_viewport_size, read_visible_viewport, read_window_size, recording,
     recording_with,
 };

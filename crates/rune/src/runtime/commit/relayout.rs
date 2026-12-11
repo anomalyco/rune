@@ -238,7 +238,7 @@ impl RuntimeCore {
 
     fn reused_measurement<'a>(&'a mut self, app: &'a dyn ViewDriver, view_reads: bool) -> (Measurement<'a>, &'a mut TextSystem) {
         let (reads, caret_read) = (self.commit.layout_seen.reads.clone(), self.edit.caret_watch);
-        let (window_size_read, edr_headroom_read) = (self.commit.reuse.window_size_read, self.host.edr_headroom_read);
+        let (window_size_read, edr_headroom_read, network_status_read) = (self.commit.reuse.window_size_read, self.host.edr_headroom_read, self.host.network_status_read);
         let shader_status_reads = if view_reads { self.host.shader_status_reads.clone() } else { Vec::new() };
         let (mut m, text) = self.measurement(app, true);
         m.layout_reads = reads;
@@ -247,6 +247,7 @@ impl RuntimeCore {
             m.window_size_read = window_size_read;
             m.edr_headroom_read = edr_headroom_read;
             m.shader_status_reads = shader_status_reads;
+            m.network_status_read = network_status_read;
         }
         (m, text)
     }

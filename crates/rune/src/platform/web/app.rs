@@ -192,6 +192,10 @@ impl dyn WebApp + '_ {
         self.driver(|rt, app| { let _ = rt.window_focus(app, focused); });
     }
 
+    pub(super) fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        self.driver(|rt, app| rt.set_network_status(app, status))
+    }
+
     pub(super) fn apply_focus(
         &mut self,
         event: &serde_json::Value,

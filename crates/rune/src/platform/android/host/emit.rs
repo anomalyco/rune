@@ -6,7 +6,7 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jlong, jmethodID, jobject, jvalue};
+use jni_sys::{JNI_FALSE, JNI_TRUE, JNIEnv, jboolean, jint, jlong, jmethodID, jobject, jvalue};
 
 use crate::platform::android::bridge::{
     self, LocalRef, call_float_0, call_void_0, call_void_4_ints, call_void_bool, call_void_int,
@@ -340,6 +340,7 @@ pub(super) fn dispatch_with_target(
                 Effect::SetIncreasedContrast(increased) => host.stack.set_increased_contrast(increased),
                 Effect::SetTextScale(scale) => host.stack.set_text_scale(scale),
                 Effect::SetLanguages(langs) => host.stack.set_languages(langs),
+                Effect::SetNetworkStatus(status) => host.stack.set_network_status(status),
                 Effect::SetVisible(visible) => host.stack.set_host_visible(visible),
                 Effect::SetActive(active) => host.stack.set_host_focused(active),
                 Effect::SetTouchControls(touch) => host.stack.set_touch_controls(touch),
@@ -717,4 +718,24 @@ pub(super) fn dispatch_with_target(
         }
     }
     consumed_back
+}
+
+/// JNI entry point forwarding `ConnectivityManager` updates from `RuneView.kt`.
+pub(super) unsafe extern "system" fn native_network_status(
+    env: *mut JNIEnv,
+    this: jobject,
+    online: jboolean,
+    expensive: jboolean,
+    constrained: jboolean,
+    kind_code: jint,
+) {
+    bridge::jni_guard((), || {
+        let status = crate::platform::network::decode_android_status(
+            online != JNI_FALSE,
+            expensive != JNI_FALSE,
+            constrained != JNI_FALSE,
+            kind_code,
+        );
+        drop(dispatch(env, this, Event::NetworkStatusChanged(status), ptr::null_mut()));
+    })
 }

@@ -5,6 +5,7 @@ pub(super) mod display_features;
 pub(super) mod edr_headroom;
 pub(crate) mod keyboard_inset;
 mod keymap;
+pub(super) mod network_status;
 pub(super) mod provided;
 pub(crate) mod shader_status;
 pub(crate) mod viewport;
@@ -141,6 +142,8 @@ pub(crate) struct CxCore {
     pub(super) edr_headroom_read: std::cell::Cell<bool>,
     pub(super) shader_statuses: shader_status::ShaderStatusCell,
     pub(super) shader_status_reads: std::cell::RefCell<Vec<u64>>,
+    pub(super) network_status: Rc<std::cell::Cell<crate::NetworkStatus>>,
+    pub(super) network_status_read: std::cell::Cell<bool>,
     pub(super) display_features: Option<Rc<[display_features::DisplayFeature]>>,
     pub(super) layout: layout_read::LayoutRects,
     pub(super) layout_reads: std::cell::RefCell<layout_read::LayoutReads>,
@@ -219,6 +222,7 @@ impl CxCore {
             (&self.wm_state_read, &other.wm_state_read),
             (&self.primary_pointer_read, &other.primary_pointer_read),
             (&self.edr_headroom_read, &other.edr_headroom_read),
+            (&self.network_status_read, &other.network_status_read),
         ] {
             dst.set(dst.get() || src.get());
         }

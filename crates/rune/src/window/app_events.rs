@@ -296,6 +296,16 @@ impl Windows {
         }
     }
 
+    /// Delivers an OS network reachability update to every live host (`Cx::network_status` and
+    /// `App::on_network_change`).
+    pub(super) fn network_status(&mut self, event_loop: &ActiveEventLoop, status: crate::NetworkStatus) {
+        for host in self.hosts.iter_mut().flatten() {
+            if !host.finished() {
+                host.network_status_changed(event_loop, status);
+            }
+        }
+    }
+
     /// The app was reopened: every `on_reopen` hook runs, then, unless one handled it or the
     /// app is an accessory, the default brings back a window when none shows (`reopen::target`).
     pub(super) fn reopen(&mut self, event_loop: &ActiveEventLoop) {

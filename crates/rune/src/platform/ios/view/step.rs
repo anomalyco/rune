@@ -403,6 +403,11 @@ unsafe fn run_event(
                     inner.app.animate_keyboard_inset(target, duration_secs, curve);
                 }
                 Effect::SetDisplayFeatures(features) => inner.app.set_display_features(features),
+                Effect::SetNetworkStatus(status) => {
+                    if inner.app.set_network_status(status) && inner.state.can_draw() {
+                        queue.push_back(Event::Wake);
+                    }
+                }
                 Effect::SetVisible(visible) => inner.app.set_visible(visible),
                 Effect::SetActive(active) => inner.app.set_active(active),
                 Effect::TrimMemory {
@@ -579,6 +584,7 @@ unsafe fn run_event(
                     if let Some(active) = inner.active_picker.take() {
                         active.dismiss_and_cleanup();
                     }
+                    inner.network_monitor = None;
                     inner.security_scopes.clear();
                     // SAFETY: main-thread teardown of QuartzCore link, sentinel, and observers.
                     unsafe {

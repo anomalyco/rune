@@ -69,6 +69,7 @@ pub(super) trait IosApp {
     fn animate_keyboard_inset(&mut self, target: f32, duration_secs: f32, curve: crate::KeyboardCurve);
     fn take_keyboard_dismiss_request(&mut self) -> bool;
     fn set_display_features(&mut self, features: Vec<crate::DisplayFeature>);
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool;
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom);
     fn set_visible(&mut self, visible: bool);
     fn set_active(&mut self, active: bool);
@@ -158,6 +159,7 @@ pub(super) struct BoxedApp<S: 'static> {
     safe_area: [f32; 4],
     keyboard_inset: f32,
     display_features: Vec<crate::DisplayFeature>,
+    network_status: Option<crate::NetworkStatus>,
     edr_headroom: crate::EdrHeadroom,
     incoming: Listeners,
     remote_notifications: RemoteNotificationHost<S>,
@@ -221,6 +223,7 @@ impl<S: 'static> BoxedApp<S> {
             safe_area: [0.0; 4],
             keyboard_inset: 0.0,
             display_features: Vec::new(),
+            network_status: None,
             edr_headroom: crate::EdrHeadroom::SDR,
             incoming,
             remote_notifications,
@@ -244,6 +247,9 @@ impl<S: 'static> BoxedApp<S> {
             rt.set_safe_area(self.safe_area);
             rt.set_keyboard_inset(self.keyboard_inset);
             rt.set_display_features(self.display_features.iter().copied());
+            if let Some(status) = self.network_status {
+                drop(rt.set_network_status(status));
+            }
             rt.set_edr_headroom(self.edr_headroom);
         }
     }
@@ -379,28 +385,23 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         self.reduced_motion = reduced;
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_motion(reduced); }
     }
-
     fn set_increased_contrast(&mut self, increased: bool) {
         self.increased_contrast = increased;
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_increased_contrast(increased); }
     }
-
     fn set_reduced_transparency(&mut self, reduced: bool) {
         self.reduced_transparency = reduced;
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_reduced_transparency(reduced); }
     }
-
     fn set_text_scale(&mut self, scale: f32) {
         let clean = lifecycle::sanitize_text_scale(scale);
         self.text_scale = clean;
         if let Some(host) = &mut self.host { host.runtime_mut().set_system_text_scale(clean); }
     }
-
     fn set_safe_area(&mut self, insets: [f32; 4]) {
         self.safe_area = insets;
         if let Some(host) = &mut self.host { host.runtime_mut().set_safe_area(insets); }
     }
-
     fn set_keyboard_inset(&mut self, points: f32) {
         self.keyboard_inset = points;
         if let Some(host) = &mut self.host { host.runtime_mut().set_keyboard_inset(points); }
@@ -422,6 +423,16 @@ impl<S: 'static> IosApp for BoxedApp<S> {
         } else {
             self.display_features = features;
         }
+    }
+
+    fn set_network_status(&mut self, status: crate::NetworkStatus) -> bool {
+        let clean = status.sanitized();
+        self.network_status = Some(clean);
+        if let Some(host) = &mut self.host {
+            let changed = host.runtime_mut().set_network_status(clean);
+            return changed && host.runtime().stale();
+        }
+        false
     }
 
     fn sync_edr_headroom(&mut self, headroom: crate::EdrHeadroom) {

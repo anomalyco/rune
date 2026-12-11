@@ -333,7 +333,12 @@ impl IslandManager {
             if keep_awake {
                 input::sync_keep_awake(&input.handle, true);
             }
+            drop(app.set_network_status(super::super::network::current_status()));
             let lifecycle = super::super::lifecycle::Guard::install(confirm_leave, Rc::downgrade(&slot.running));
+            let net_window = slot.window.clone();
+            let _network = super::super::network::Guard::install(Rc::downgrade(&slot.running), move || {
+                net_window.request_redraw();
+            });
             #[cfg(debug_assertions)]
             let _dev_state = dev_state_key.map(|key| super::super::dev_state::install(key, Rc::downgrade(&slot.running)));
             let (font_running, font_window) = (Rc::downgrade(&slot.running), slot.window.clone());
@@ -353,6 +358,7 @@ impl IslandManager {
                 window_key, owns_gpu_device, on_ready, frame_reports, observability,
                 late_fonts, fonts: spec_fonts, band: None, size: physical, cursor,
                 lifecycle,
+                _network,
                 #[cfg(debug_assertions)]
                 _dev_state,
                 _font_watch, _location_watch, _menus: menus, shortcuts, input,
