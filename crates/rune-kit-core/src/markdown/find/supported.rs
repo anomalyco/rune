@@ -17,15 +17,30 @@ struct SupportedMemo {
     map: HashMap<String, SupportedSlot>,
     bytes: usize,
     clock: u64,
+    web_gen: u64,
 }
 
 impl SupportedMemo {
     fn new() -> Self {
         rune::register_thread_rest_hook(rest_supported);
-        Self { map: HashMap::new(), bytes: 0, clock: 0 }
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+            clock: 0,
+            web_gen: crate::mermaid::web_ready_generation(),
+        }
+    }
+
+    fn sync_web_generation(&mut self) {
+        let ready_gen = crate::mermaid::web_ready_generation();
+        if ready_gen != self.web_gen {
+            self.web_gen = ready_gen;
+            self.clear();
+        }
     }
 
     fn get(&mut self, src: &str) -> Option<bool> {
+        self.sync_web_generation();
         let slot = self.map.get_mut(src)?;
         self.clock += 1;
         slot.used = self.clock;
@@ -33,6 +48,7 @@ impl SupportedMemo {
     }
 
     fn insert(&mut self, src: &str, draws: bool) {
+        self.sync_web_generation();
         let bytes = src.len().saturating_add(64);
         if bytes > SUPPORTED_BYTES {
             return;

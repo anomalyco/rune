@@ -1,0 +1,430 @@
+//! Vector canvas, text measurement, and scene assembly used by native rendering and the
+//! `mermaid.wasm` guest (omitted from the thin browser `wasm32` host).
+
+use rune::{Align, Color, LineCap, Shape, TextStyle};
+
+use super::code;
+use super::geometry::{dist, lerp};
+use super::hover::{Hover, Trace};
+use super::ink;
+use super::model::{Label, Op, Scene, room};
+use super::parts::{Mark, Names, pieces};
+use crate::DiagramStyle;
+
+/// How much a canvas `width` points wide is drawn at to fit its card in `paint.max_width`, down
+/// to `paint.min_scale`.
+fn fit(width: f32, paint: &DiagramStyle) -> f32 {
+    if width <= room(paint) {
+        1.0
+    } else {
+        (room(paint) / width).max(paint.min_scale.clamp(0.0, 1.0))
+    }
+}
+
+/// Text measured for a diagram: its size, whether it wraps at [`WRAP`], and which of it is
+/// code ([`code::split`]).
+#[derive(Clone, Default)]
+pub(crate) struct Measured {
+    pub text: String,
+    pub size: [f32; 2],
+    pub wrap: bool,
+    pub code: code::Code,
+}
+
+/// Labels wider than this wrap.
+const WRAP: f32 = 200.0;
+/// Code wraps later: a broken line of code reads worse than a long one.
+const CODE_WRAP: f32 = 320.0;
+
+pub(crate) fn measure(s: &str, font: TextStyle) -> Measured {
+    let m = measure_wrap(s, font, WRAP);
+    if m.wrap && m.code.whole {
+        measure_wrap(s, font, CODE_WRAP)
+    } else {
+        m
+    }
+}
+
+pub(crate) fn measure_wrap(s: &str, font: TextStyle, max_w: f32) -> Measured {
+    if s.is_empty() {
+        return Measured::default();
+    }
+    let (text, code) = code::split(s);
+    let spans = code.spans(font, None);
+    let (w, h) = rune::text::measure(&text, &spans, font, None);
+    if w <= max_w {
+        return Measured {
+            text,
+            size: [w, h],
+            wrap: false,
+            code,
+        };
+    }
+    let (w, h) = rune::text::measure(&text, &spans, font, Some(max_w));
+    Measured {
+        text,
+        size: [w, h],
+        wrap: true,
+        code,
+    }
+}
+
+/// [`measure`], wrapped to the narrowest width that takes as few lines, so the lines come out
+/// even and none is a lone word.
+pub(crate) fn measure_balanced(s: &str, font: TextStyle) -> Measured {
+    let mut m = measure(s, font);
+    // Code breaks where its line runs out, as an editor wraps it, not into even lines.
+    if !m.wrap || m.code.whole {
+        return m;
+    }
+    let spans = m.code.spans(font, None);
+    let (mut lo, mut hi) = (0.0, m.size[0]);
+    while hi - lo > 1.0 {
+        let mid = (lo + hi) / 2.0;
+        let (w, h) = rune::text::measure(&m.text, &spans, font, Some(mid));
+        if h > m.size[1] + 0.5 {
+            lo = mid;
+        } else {
+            (hi, m.size[0]) = (mid, w);
+        }
+    }
+    m
+}
+
+/// Straight-alpha `top` composited over `bottom` in linear sRGB.
+pub(crate) fn over_color(top: Color, bottom: Color) -> Color {
+    let a = top.a + bottom.a * (1.0 - top.a);
+    if a <= 1e-6 {
+        return Color::TRANSPARENT;
+    }
+    let m = |t: f32, b: f32| (t * top.a + b * bottom.a * (1.0 - top.a)) / a;
+    Color {
+        r: m(top.r, bottom.r),
+        g: m(top.g, bottom.g),
+        b: m(top.b, bottom.b),
+        a,
+    }
+}
+
+/// The outline of a group (a subgraph, a block group, a participant box): the nodes' outline,
+/// quieter, so a group reads as a region behind its nodes rather than another node.
+pub(crate) fn group_border(paint: &crate::DiagramStyle) -> Color {
+    paint.node_border.alpha(paint.node_border.a * 0.7)
+}
+
+/// Drawing in a diagram's own points; [`Canvas::finish`] moves it to the origin and scales it.
+#[derive(Default)]
+pub(crate) struct Canvas {
+    pub(crate) ops: Vec<Op>,
+    /// Preserved exact Bézier/polygon specs for opt-in analytic fills, sorted by index in `ops`
+    /// (empty / 0 B unless `DiagramStyle::analytic_fills` is enabled).
+    pub(crate) op_paths: Vec<(usize, [f32; 2], rune::shape::DiagramPathSpec)>,
+    pub(crate) labels: Vec<Label>,
+    /// Per node: its outline, where hovering it lights up its traces (empty when not drawn).
+    pub(crate) regions: Vec<Vec<[f32; 2]>>,
+    /// Per edge: its ends and its drawing in the hover colour.
+    pub(crate) traces: Vec<Trace>,
+    pub(crate) hover: Option<(Hover, Color)>,
+    /// Where each node, edge and frame's drawing starts ([`Canvas::part`]), and their names.
+    pub(crate) marks: Vec<Mark>,
+    pub(crate) names: Names,
+    /// A horizontal diagram turned vertical to fit: its edges are keyed apart from the
+    /// horizontal ones'.
+    pub(crate) turned: bool,
+}
+
+impl Canvas {
+    pub(crate) fn fill(&mut self, points: Vec<[f32; 2]>, color: Color) {
+        if points.len() >= 3 {
+            self.ops.push(Op::Fill(points, color));
+        }
+    }
+
+    pub(crate) fn stroke(&mut self, points: Vec<[f32; 2]>, closed: bool, width: f32, color: Color) {
+        if points.len() >= 2 {
+            self.ops.push(Op::Stroke {
+                points,
+                closed,
+                width,
+                cap: LineCap::Round,
+                color,
+            });
+        }
+    }
+
+    /// A filled outline.
+    pub(crate) fn shape(&mut self, points: Vec<[f32; 2]>, fill: Color, border: Color, width: f32) {
+        self.fill(points.clone(), fill);
+        self.stroke(points, true, width, border);
+    }
+
+    /// A fill that optionally retains its exact vector curve spec for opt-in analytic rendering.
+    pub(crate) fn fill_with_path(
+        &mut self,
+        points: Vec<[f32; 2]>,
+        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        color: Color,
+    ) {
+        if points.len() >= 3 {
+            let idx = self.ops.len();
+            self.ops.push(Op::Fill(points, color));
+            if let Some((origin, spec)) = path {
+                self.op_paths.push((idx, origin, spec));
+            }
+        }
+    }
+
+    /// A filled and stroked outline that optionally retains its exact fill curve spec.
+    pub(crate) fn shape_with_path(
+        &mut self,
+        points: Vec<[f32; 2]>,
+        path: Option<([f32; 2], rune::shape::DiagramPathSpec)>,
+        fill: Color,
+        border: Color,
+        width: f32,
+    ) {
+        self.fill_with_path(points.clone(), path, fill);
+        self.stroke(points, true, width, border);
+    }
+
+    /// Preserved exact curve spec attached to `self.ops[idx]`, if any.
+    pub(crate) fn op_path(&self, idx: usize) -> Option<([f32; 2], &rune::shape::DiagramPathSpec)> {
+        let pos = self.op_paths.binary_search_by_key(&idx, |e| e.0).ok()?;
+        let (_, origin, spec) = &self.op_paths[pos];
+        Some((*origin, spec))
+    }
+
+    pub(crate) fn dashed(
+        &mut self,
+        points: &[[f32; 2]],
+        width: f32,
+        color: Color,
+        on: f32,
+        off: f32,
+    ) {
+        let mut dash: Vec<[f32; 2]> = Vec::new();
+        let mut drawing = true;
+        let mut left = on;
+        // Bounded so a huge or non-finite length (where `t += step` stops advancing) can't spin.
+        let mut budget = 20_000usize;
+        for w in points.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            let len = dist(a, b);
+            if !len.is_finite() {
+                continue;
+            }
+            let mut t = 0.0;
+            while t < len {
+                let Some(rest) = budget.checked_sub(1) else {
+                    return;
+                };
+                budget = rest;
+                let step = left.min(len - t);
+                let p0 = lerp(a, b, t / len);
+                let p1 = lerp(a, b, (t + step) / len);
+                if drawing {
+                    if dash.is_empty() {
+                        dash.push(p0);
+                    }
+                    dash.push(p1);
+                }
+                t += step;
+                left -= step;
+                if left <= 1e-3 {
+                    if drawing && dash.len() >= 2 {
+                        self.ops.push(Op::Stroke {
+                            points: std::mem::take(&mut dash),
+                            closed: false,
+                            width,
+                            cap: LineCap::Butt,
+                            color,
+                        });
+                    }
+                    dash.clear();
+                    drawing = !drawing;
+                    left = if drawing { on } else { off };
+                }
+            }
+        }
+        if dash.len() >= 2 {
+            self.ops.push(Op::Stroke {
+                points: dash,
+                closed: false,
+                width,
+                cap: LineCap::Butt,
+                color,
+            });
+        }
+    }
+
+    /// `m` centred on `center`.
+    pub(crate) fn label(
+        &mut self,
+        m: &Measured,
+        center: [f32; 2],
+        font: TextStyle,
+        color: Color,
+        align: Align,
+    ) {
+        if m.text.is_empty() {
+            return;
+        }
+        let at = [center[0] - m.size[0] / 2.0, center[1] - m.size[1] / 2.0];
+        self.label_at(m, at, font, color, align);
+    }
+
+    pub(crate) fn label_at(
+        &mut self,
+        m: &Measured,
+        at: [f32; 2],
+        font: TextStyle,
+        color: Color,
+        align: Align,
+    ) {
+        if !m.text.is_empty() {
+            self.labels.push(Label {
+                text: m.text.clone(),
+                code: m.code.clone(),
+                at,
+                size: m.size,
+                font,
+                color,
+                wrap: m.wrap,
+                align,
+            });
+        }
+    }
+
+    /// Draws `other` over this.
+    pub(crate) fn append(&mut self, other: Canvas) {
+        let (base, shift) = (self.ops.len(), self.labels.len());
+        self.marks.push((base, shift, None));
+        self.marks.extend(
+            other
+                .marks
+                .into_iter()
+                .map(|(o, l, p)| (o + base, l + shift, p)),
+        );
+        self.op_paths
+            .extend(other.op_paths.into_iter().map(|(i, o, s)| (i + base, o, s)));
+        self.ops.extend(other.ops);
+        self.labels.extend(other.labels);
+        self.traces.extend(other.traces.into_iter().map(|t| Trace {
+            label: t.label.map(|(i, g)| (i + shift, g)),
+            ..t
+        }));
+    }
+
+    /// The bounding box of everything drawn: `[x0, y0, x1, y1]`.
+    fn bounds(&self) -> [f32; 4] {
+        let mut b = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        let mut add = |p: [f32; 2], r: f32| {
+            b = [
+                b[0].min(p[0] - r),
+                b[1].min(p[1] - r),
+                b[2].max(p[0] + r),
+                b[3].max(p[1] + r),
+            ];
+        };
+        for op in &self.ops {
+            match op {
+                Op::Fill(points, _) => points.iter().for_each(|&p| add(p, 0.0)),
+                Op::Stroke { points, width, .. } => {
+                    points.iter().for_each(|&p| add(p, width / 2.0))
+                }
+            }
+        }
+        for l in &self.labels {
+            add(l.at, 0.0);
+            add([l.at[0] + l.size[0], l.at[1] + l.size[1]], 0.0);
+        }
+        if b[0] > b[2] { [0.0; 4] } else { b }
+    }
+
+    pub(crate) fn width(&self) -> f32 {
+        let b = self.bounds();
+        b[2] - b[0]
+    }
+
+    /// What [`Self::finish`] draws: the bounds, from no further in than a streaming build's
+    /// last corner ([`crate::layout::steady::origin`]).
+    fn drawn(&self) -> [f32; 4] {
+        let b = self.bounds();
+        let [left, top] = crate::layout::steady::origin(b, self.turned);
+        [left, top, b[2], b[3]]
+    }
+
+    pub(crate) fn finish_fit(self, paint: &DiagramStyle) -> Option<Scene> {
+        let b = self.drawn();
+        let scale = fit(b[2] - b[0], paint);
+        self.finish(scale, paint)
+    }
+
+    pub(crate) fn finish(mut self, scale: f32, paint: &DiagramStyle) -> Option<Scene> {
+        if self.ops.is_empty() && self.labels.is_empty() {
+            return None;
+        }
+        ink::flatten(&mut self.ops, &mut self.traces, paint.surface);
+        let pill = code_pill(paint);
+        let b = self.drawn();
+        // Store full-size drawing; Scene::el fits each destination before animating it.
+        // Labels scale without changing font metrics. Lines scale with everything else, as an
+        // SVG's do: a floor here would be baked into the full-size drawing, so a diagram shrunk
+        // far to fit would draw fat lines once something magnifies it again.
+        let pad = 1.0 / scale;
+        let map = |p: [f32; 2]| [p[0] - b[0] + pad, p[1] - b[1] + pad];
+        let analytic = paint.analytic_fills.then_some(paint.path_budget);
+        let paint = |shape: Shape, op: &Op| match op {
+            Op::Fill(points, color) => {
+                shape.fill(points.iter().map(|&p| map(p)).collect::<Vec<_>>(), *color)
+            }
+            Op::Stroke {
+                points,
+                closed,
+                width,
+                cap,
+                color,
+            } => shape.stroke_with(
+                points.iter().map(|&p| map(p)).collect::<Vec<_>>(),
+                *closed,
+                *width,
+                *cap,
+                *color,
+            ),
+        };
+        let (pieces, label_keys) = pieces(&self, map, analytic);
+        let hovers = self.hovers(map, paint);
+        let labels = self
+            .labels
+            .into_iter()
+            .map(|l| Label { at: map(l.at), ..l })
+            .collect();
+        let full = [b[2] - b[0] + 2.0 * pad, b[3] - b[1] + 2.0 * pad];
+        let size = [full[0] * scale, full[1] * scale];
+        let lit = self.hover.map_or(Color::TRANSPARENT, |h| h.1);
+        Some(Scene {
+            pill,
+            title: None,
+            title_size: None,
+            size,
+            full,
+            scale,
+            pieces,
+            labels,
+            label_keys,
+            hovers,
+            lit,
+            ops: self.ops,
+            ops_offset: [pad - b[0], pad - b[1]],
+        })
+    }
+}
+
+/// What code inside a prose label sits on: a faint wash of the text colour.
+pub(crate) fn code_pill(paint: &DiagramStyle) -> Color {
+    paint.text.alpha(if paint.surface.to_oklab()[0] < 0.5 {
+        0.09
+    } else {
+        0.07
+    })
+}

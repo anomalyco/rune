@@ -53,6 +53,10 @@ pub enum MermaidError {
     },
     /// An unexpected internal panic occurred while laying out the diagram.
     InternalError,
+    /// On browser `wasm32`, the lazily-fetched `mermaid.wasm` engine is still loading or could
+    /// not be loaded. Wait for [`crate::set_web_waker`] / [`crate::web_ready_generation`] and
+    /// retry.
+    ModuleUnavailable,
 }
 
 impl fmt::Display for MermaidError {
@@ -62,22 +66,37 @@ impl fmt::Display for MermaidError {
             Self::UnsupportedDiagram { header } => {
                 write!(f, "unsupported diagram type `{header}`")
             }
-            Self::ItemLimitExceeded { diagram, limit, kind } => {
+            Self::ItemLimitExceeded {
+                diagram,
+                limit,
+                kind,
+            } => {
                 write!(f, "{diagram} diagram exceeds maximum of {limit} {kind}")
             }
             Self::DepthLimitExceeded { diagram, limit } => {
-                write!(f, "{diagram} diagram exceeds maximum nesting depth of {limit}")
+                write!(
+                    f,
+                    "{diagram} diagram exceeds maximum nesting depth of {limit}"
+                )
             }
             Self::LayoutLimitExceeded { diagram } => {
                 write!(f, "{diagram} diagram exceeds layout complexity limit")
             }
-            Self::NoItems { diagram, line: Some(line), statement: Some(stmt) } => {
+            Self::NoItems {
+                diagram,
+                line: Some(line),
+                statement: Some(stmt),
+            } => {
                 write!(
                     f,
                     "{diagram} diagram has no valid items (first unrecognized statement at line {line}: `{stmt}`)"
                 )
             }
-            Self::NoItems { diagram, line: None, statement: Some(stmt) } => {
+            Self::NoItems {
+                diagram,
+                line: None,
+                statement: Some(stmt),
+            } => {
                 write!(
                     f,
                     "{diagram} diagram has no valid items (first unrecognized statement: `{stmt}`)"
@@ -87,6 +106,7 @@ impl fmt::Display for MermaidError {
                 write!(f, "{diagram} diagram has no valid items")
             }
             Self::InternalError => write!(f, "internal layout error"),
+            Self::ModuleUnavailable => write!(f, "mermaid wasm module is not ready"),
         }
     }
 }
@@ -95,6 +115,7 @@ impl std::error::Error for MermaidError {}
 
 /// A cleaned line of diagram source together with its original 1-based line number and leading
 /// indentation.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SourceLine<'a> {
     pub line: usize,
@@ -103,38 +124,55 @@ pub(crate) struct SourceLine<'a> {
 }
 
 /// Internal failure returned by an individual diagram parser before attaching the header keyword.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ParseFail {
-    ItemLimit { limit: usize, kind: &'static str },
+    ItemLimit {
+        limit: usize,
+        kind: &'static str,
+    },
     DepthLimit(usize),
-    NoItems { first_unrecognized: Option<(usize, String)> },
+    NoItems {
+        first_unrecognized: Option<(usize, String)>,
+    },
 }
 
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 impl ParseFail {
     #[cold]
     #[inline(never)]
     pub(crate) fn into_error(self, diagram: &str) -> MermaidError {
         let diagram = diagram.to_owned();
         match self {
-            Self::ItemLimit { limit, kind } => MermaidError::ItemLimitExceeded { diagram, limit, kind },
+            Self::ItemLimit { limit, kind } => MermaidError::ItemLimitExceeded {
+                diagram,
+                limit,
+                kind,
+            },
             Self::DepthLimit(limit) => MermaidError::DepthLimitExceeded { diagram, limit },
             Self::NoItems { first_unrecognized } => {
                 let (line, statement) = match first_unrecognized {
                     Some((l, s)) => (Some(l), Some(s)),
                     None => (None, None),
                 };
-                MermaidError::NoItems { diagram, line, statement }
+                MermaidError::NoItems {
+                    diagram,
+                    line,
+                    statement,
+                }
             }
         }
     }
 }
 
 /// Records the first unrecognized statement encountered while leniently parsing a diagram.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Skipped {
     first: Option<(usize, String)>,
 }
 
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 impl Skipped {
     pub(crate) fn record(&mut self, line: usize, stmt: &str) {
         if self.first.is_none() {
@@ -146,12 +184,15 @@ impl Skipped {
     }
 
     pub(crate) fn into_no_items(self) -> ParseFail {
-        ParseFail::NoItems { first_unrecognized: self.first }
+        ParseFail::NoItems {
+            first_unrecognized: self.first,
+        }
     }
 }
 
 /// `s` cut to `max_chars` chars with an ellipsis: the cut is found in place and copied once,
 /// never collected char by char into a prefix that is then copied again.
+#[cfg_attr(all(target_arch = "wasm32", target_os = "unknown"), allow(dead_code))]
 fn truncate_stmt(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
         Some((cut, _)) => {
@@ -164,6 +205,6 @@ fn truncate_stmt(s: &str, max_chars: usize) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
 #[path = "error_tests.rs"]
 mod tests;

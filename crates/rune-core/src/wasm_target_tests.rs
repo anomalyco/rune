@@ -62,6 +62,7 @@ fn foundation_manifests_gate_browser_deps_on_wasm32_unknown_os() {
         "rune-spell",
         "rune-edit",
         "rune-highlights",
+        "rune-mermaid",
         "rune-kit-core",
     ];
     for name in crates {
@@ -214,6 +215,25 @@ fn phase2_browser_source_cfgs_do_not_conflate_wasm32_with_browser() {
             "src/wasm_host.rs",
             "src/web_state.rs",
             "src/web_state_tests.rs",
+        ],
+    );
+
+    assert_no_bare_wasm32_cfgs(
+        "rune-mermaid",
+        &[
+            "src/lib.rs",
+            "src/error.rs",
+            "src/style.rs",
+            "src/wasm_host.rs",
+            "src/web_state.rs",
+            "src/web_state_tests.rs",
+            "src/wire/mod.rs",
+            "src/wire/tests.rs",
+            "src/canvas/mod.rs",
+            "src/canvas/model.rs",
+            "src/canvas/drawing.rs",
+            "src/canvas/scene.rs",
+            "src/canvas/scenes.rs",
         ],
     );
 

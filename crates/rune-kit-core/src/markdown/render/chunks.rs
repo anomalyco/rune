@@ -376,6 +376,10 @@ impl Renderer<'_> {
         #[cfg(feature = "mermaid")]
         if summary.flags & memo::HAS_MERMAID != 0 {
             self.diagram_frame_key.hash(&mut h);
+            let ready_gen = crate::mermaid::web_ready_generation();
+            if ready_gen != 0 {
+                ready_gen.hash(&mut h);
+            }
         }
         if summary.src_n > 0 {
             (src_at, summary.sources_digest).hash(&mut h);

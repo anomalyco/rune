@@ -163,7 +163,13 @@ impl Renderer<'_> {
             (self.wrap_code_default(), keys).hash(h);
         }
         #[cfg(feature = "mermaid")]
-        if flags & HAS_MERMAID != 0 { self.diagram_frame_key.hash(h); }
+        if flags & HAS_MERMAID != 0 {
+            self.diagram_frame_key.hash(h);
+            let ready_gen = crate::mermaid::web_ready_generation();
+            if ready_gen != 0 {
+                ready_gen.hash(h);
+            }
+        }
         self.hash_pre_links(links, h);
         true
     }
@@ -206,7 +212,13 @@ impl Renderer<'_> {
                     (Block::Mermaid(src), _) => {
                         if !self.can_memo_flags(HAS_MERMAID) { return false; }
                         #[cfg(feature = "mermaid")]
-                        self.diagram_frame_key.hash(h);
+                        {
+                            self.diagram_frame_key.hash(h);
+                            let ready_gen = crate::mermaid::web_ready_generation();
+                            if ready_gen != 0 {
+                                ready_gen.hash(h);
+                            }
+                        }
                         (5u8, src).hash(h);
                     }
                     (Block::Rule, _) => 6u8.hash(h),

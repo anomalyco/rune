@@ -1,0 +1,7 @@
+[package]
+name = "mermaid-rune-shim"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Minimal pure-Rust Rune primitive shim for the standalone mermaid.wasm guest"
