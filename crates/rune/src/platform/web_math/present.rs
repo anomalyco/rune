@@ -5,22 +5,24 @@ use super::WebDrawKind;
 
 /// What kind of external host activity touched a web canvas since its previous frame.
 ///
-/// Mirrors desktop `window::surface::TouchKind`: a wheel-only event disqualifies loop-only
-/// cycle ticks while still admitting `WebFrameDecision::PoseOnly`, whereas any unrelated input,
-/// resize, wake, theme change, or subtree capture promotes the turn to `Full` and always wins.
+/// Mirrors desktop `window::surface::TouchKind`: a pure scroll event (wheel/trackpad or active
+/// single-finger touch-scroll pan) disqualifies loop-only cycle ticks while still admitting
+/// `WebFrameDecision::PoseOnly`, whereas any unrelated input, resize, wake, theme change, or
+/// subtree capture promotes the turn to `Full` and always wins.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum WebFrameTouch {
     /// Only frame pacing, timers, or loops woke the canvas.
     #[default]
     Untouched,
-    /// Only wheel/trackpad scroll events arrived since the last frame.
-    WheelOnly,
-    /// Non-wheel input, resize, wake, theme change, or host request arrived (always wins -> `Full`).
+    /// Only wheel/trackpad or active single-finger touch-scroll pan events arrived since the last
+    /// frame.
+    ScrollOnly,
+    /// Non-scroll input, resize, wake, theme change, or host request arrived (always wins -> `Full`).
     Full,
 }
 
 impl WebFrameTouch {
-    /// Marks this frame as requiring a full runtime pass (overrides `Untouched` and `WheelOnly`).
+    /// Marks this frame as requiring a full runtime pass (overrides `Untouched` and `ScrollOnly`).
     #[inline]
     pub(crate) fn mark_full(&mut self) {
         *self = Self::Full;
@@ -34,12 +36,19 @@ impl WebFrameTouch {
         dirty
     }
 
-    /// Records a wheel/trackpad scroll arrival without overriding an already-latched `Full` touch.
+    /// Records a pure scroll arrival (wheel/trackpad or active single-finger touch-scroll pan)
+    /// without overriding an already-latched `Full` touch.
+    #[inline]
+    pub(crate) fn mark_scroll(&mut self) {
+        if *self == Self::Untouched {
+            *self = Self::ScrollOnly;
+        }
+    }
+
+    /// Alias for [`Self::mark_scroll`] used by wheel/trackpad scroll handlers.
     #[inline]
     pub(crate) fn mark_wheel(&mut self) {
-        if *self == Self::Untouched {
-            *self = Self::WheelOnly;
-        }
+        self.mark_scroll();
     }
 
     /// Consumes and resets the touch state back to `Untouched`.
@@ -52,6 +61,12 @@ impl WebFrameTouch {
     #[inline]
     pub(crate) fn is_untouched(self) -> bool {
         self == Self::Untouched
+    }
+
+    /// Whether only scroll-pan/wheel input touched this canvas since the previous frame.
+    #[inline]
+    pub(crate) fn is_scroll_only(self) -> bool {
+        self == Self::ScrollOnly
     }
 }
 
@@ -86,7 +101,7 @@ pub(crate) struct WebPoseGate {
 /// pending, and `RuntimeCore::can_pose_only_frame()` succeeded.
 #[inline]
 pub(crate) fn decide_web_frame_path(gate: WebPoseGate) -> WebFrameDecision {
-    let touch_ok = matches!(gate.touch, WebFrameTouch::Untouched | WebFrameTouch::WheelOnly);
+    let touch_ok = matches!(gate.touch, WebFrameTouch::Untouched | WebFrameTouch::ScrollOnly);
     if gate.draw == WebDrawKind::Gpu
         && gate.has_active_retained
         && touch_ok

@@ -170,6 +170,52 @@ impl RuntimeCore {
     #[inline]
     pub(crate) fn touching(&self) -> bool { self.pointer.touching() }
 
+    /// Whether the runtime is strictly inside an active single-finger touch-scroll pan
+    /// (`Mode::Pan` + `TouchScroll::Dragging` on the same viewport) with no drag, selection,
+    /// edge-drag, pinch, raw touch contact, gesture arena contact, or uncancelled press capture.
+    #[inline]
+    pub(crate) fn touch_pan_active(&self) -> bool {
+        self.touch_pan_viewport(None).is_some()
+    }
+
+    /// Like [`Self::touch_pan_active`], restricted to finger `id`.
+    #[cfg_attr(not(any(target_arch = "wasm32", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) fn touch_pan_active_for(&self, id: u64) -> bool {
+        self.touch_pan_viewport(Some(id)).is_some()
+    }
+
+    #[inline]
+    fn touch_pan_viewport(&self, finger_id: Option<u64>) -> Option<NodeId> {
+        let finger = self.pointer.touch.state.single()?;
+        if finger_id.is_some_and(|want| finger.id != want) {
+            return None;
+        }
+        let Mode::Pan { scroll, horizontal, .. } = finger.mode else {
+            return None;
+        };
+        if !matches!(
+            self.pointer.touch.scroll,
+            Some(scroll_touch::TouchScroll::Dragging { id, horizontal: th, .. })
+                if id == scroll && th == horizontal
+        ) {
+            return None;
+        }
+        if self.pointer.touch.raw.has_down_contact()
+            || self.pointer.gesture_arena.has_touch_contact()
+            || self.pointer.touch.active_edge.is_some()
+            || self.pointer.has_non_pan_capture()
+            || self.pointer.drags_open > 0
+            || self.has_active_drag_out()
+            || self.edit.selectable.phase.drag_active()
+            || self.text_selection().is_some_and(|(_, r)| !r.is_empty())
+            || self.has_pending_input()
+        {
+            return None;
+        }
+        Some(scroll)
+    }
+
     /// Whether the active touch already entered `Mode::Menu` (long press), so lifting it does
     /// nothing and must not activate DOM focus.
     #[inline]
@@ -271,7 +317,17 @@ impl RuntimeCore {
                     }
                     self.begin_touch_keyboard_dismiss(origin, horizontal, pan_id, self.pointer.touch.down_time);
                 }
-                TouchEffect::PanMove { scroll, along } => self.touch_scroll_move(scroll, along),
+                TouchEffect::PanMove { scroll, along } => {
+                    let before_offset = self
+                        .paint
+                        .has_active_retained_layers()
+                        .then(|| self.scroll.scrolls.get(&scroll).map(|s| (s.x.offset, s.offset)))
+                        .flatten();
+                    self.touch_scroll_move(scroll, along);
+                    if self.paint.has_active_retained_layers() {
+                        let _ = self.route_touch_scroll_to_retained_pose(scroll, before_offset);
+                    }
+                }
                 TouchEffect::EndScroll { scroll, velocity } => {
                     self.finish_touch_keyboard_dismiss(true);
                     self.touch_scroll_end(scroll, velocity);

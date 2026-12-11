@@ -56,6 +56,7 @@ impl IslandManager {
             if slot.control.take_redraw_requested() {
                 if let Some(r) = &mut *slot.running.borrow_mut() {
                     r.frame_touch.mark_full();
+                    r.note_redraw_requested();
                 }
                 slot.window.request_redraw();
             }
@@ -89,7 +90,7 @@ impl IslandManager {
                                 to_unmount.push(slot.id);
                             }
                         } else {
-                            slot.window.request_redraw();
+                            r.request_redraw(&slot.window);
                         }
                     }
                 }
@@ -120,7 +121,7 @@ impl IslandManager {
                     r.app.covered_wake();
                     r.commit_requests(&slot.window);
                 } else {
-                    slot.window.request_redraw();
+                    r.request_redraw(&slot.window);
                 }
             }
         }

@@ -8,15 +8,23 @@ use std::cell::RefCell;
 use std::ops::{Add, AddAssign, Sub, SubAssign};
 use std::time::Duration;
 
+thread_local!(static CLOCK: RefCell<Monotonic> = const { RefCell::new(Monotonic::new()) });
+
 /// A monotonic reading of the page clock, in the same terms as `std::time::Instant`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Instant(Duration);
 
 impl Instant {
     pub fn now() -> Self {
-        thread_local!(static CLOCK: RefCell<Monotonic> = const { RefCell::new(Monotonic::new()) });
         let ms = CLOCK.with(|clock| clock.borrow_mut().read(js::performance_now()));
         Instant(Duration::from_secs_f64(ms / 1000.0))
+    }
+
+    /// Recovers the raw `performance.now()` millisecond reading corresponding to this monotonic
+    /// instant (subtracting any offset added after a fake-clock jump), without crossing JS FFI.
+    #[doc(hidden)]
+    pub fn as_raw_page_ms(self) -> Option<f64> {
+        CLOCK.with(|clock| clock.borrow().raw_ms(self.0.as_secs_f64() * 1000.0))
     }
 
     pub fn duration_since(&self, earlier: Instant) -> Duration { self.saturating_duration_since(earlier) }
@@ -75,6 +83,11 @@ impl Monotonic {
         let t = source + self.offset;
         if t < self.last { self.offset = self.last - source; } else { self.last = t; }
         self.last
+    }
+
+    pub(crate) fn raw_ms(&self, instant_ms: f64) -> Option<f64> {
+        let raw = instant_ms - self.offset;
+        (raw.is_finite() && raw > 0.0).then_some(raw)
     }
 }
 

@@ -366,8 +366,10 @@ struct Running {
     shared: Arc<SharedCore>,
     clock: crate::frame::clock::FrameClock,
     suspended: bool,
-    /// External host activity since the previous frame (`Untouched`, `WheelOnly`, or `Full`).
+    /// External host activity since the previous frame (`Untouched`, `ScrollOnly`, or `Full`).
     frame_touch: web_math::present::WebFrameTouch,
+    /// Explicit rAF wake & occlusion pacing state (`Idle`, `Armed`, or `Occluded`).
+    raf_wake: web_math::raf_wake::WebRafState,
     embedded: bool,
     document: bool,
     /// The first frame is on screen.
@@ -785,7 +787,7 @@ impl Browser {
             initial_overlays,
         );
         *self.running.borrow_mut() = Some(Running { draw, app, shared: self.shared.clone(), input, web_images: Default::default(), native_views, clipboard, frame_capture, in_canvas,
-            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, embedded: self.embedded,
+            clock: crate::frame::clock::FrameClock::new(now), suspended: false, frame_touch: web_math::present::WebFrameTouch::Full, raf_wake: web_math::raf_wake::WebRafState::Idle, embedded: self.embedded,
             document, presented: false, cpu_blocked_on_gpu: false, last_presented: None, window_key: "main".into(), owns_gpu_device, band: None, size: physical, on_ready, frame_reports, observability,
             late_fonts, fonts: page_fonts, cursor, lifecycle, #[cfg(debug_assertions)] _dev_state, _font_watch, _location_watch, _menus: menus, shortcuts, prewarm_shaders });
         if !queued_shared.is_empty() {
@@ -811,7 +813,7 @@ impl Browser {
             self.enter_terminal_gpu_loss(reason.clone());
             let _ = self.notify_gpu_fallback(crate::GpuFallbackStage::Init, &reason);
         } else {
-            window.request_redraw();
+            self.request_primary_redraw();
         }
     }
 }

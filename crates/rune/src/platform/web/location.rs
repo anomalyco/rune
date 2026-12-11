@@ -29,7 +29,7 @@ impl LocationWatch {
                 return;
             };
             if let Some(r) = &mut *running && r.on_location_change(&href) {
-                cb_window.request_redraw();
+                r.request_redraw(&cb_window);
             }
         });
         let dispose = platform::watch_location(cb.as_ref().unchecked_ref());
@@ -44,7 +44,7 @@ impl LocationWatch {
                 return UrlSyncOutcome::Deferred;
             };
             if r.sync_programmatic_url(href) {
-                window.request_redraw();
+                r.request_redraw(&window);
             }
             UrlSyncOutcome::Synced
         });
